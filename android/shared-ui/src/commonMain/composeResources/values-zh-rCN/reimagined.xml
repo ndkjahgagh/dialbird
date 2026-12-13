@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="re_ui_layout">界面</string>
+    <string name="re_ui_classic">经典</string>
+    <string name="re_ui_display">显示面板</string>
+    <string name="re_ui_light">浅色</string>
+    <string name="re_ui_dark">深色</string>
+    <string name="re_ui_live_tv">电视直播</string>
+</resources>

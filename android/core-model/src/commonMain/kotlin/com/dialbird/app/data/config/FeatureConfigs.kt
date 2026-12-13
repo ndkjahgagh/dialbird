@@ -121,7 +121,10 @@ object CommercialSkipPolicy {
     val JUMP_OPTIONS_SEC: List<Int> = listOf(30, 60, 120, 180)
     const val DEFAULT_JUMP_SEC: Int = 120
 
-    fun clampJumpSec(sec: Int): Int = if (sec in JUMP_OPTIONS_SEC) sec else DEFAULT_JUMP_SEC
+    fun clampJumpSec(sec: Int): Int {
+        val clamped = sec.coerceIn(JUMP_OPTIONS_SEC.first(), JUMP_OPTIONS_SEC.last())
+        return JUMP_OPTIONS_SEC.minBy { kotlin.math.abs(it - clamped) }
+    }
 }
 
 object DvrPaddingPolicy {
@@ -215,7 +218,7 @@ data class EnabledAppModules(
     val isPlexOnly: Boolean get() = plex && !iptvLive && !iptvVod && !jellyfin
 
     fun ensureValidSelection(): EnabledAppModules =
-        if (!iptvLive && !hasAnyVod) copy(plex = true) else this
+        if (!iptvLive && !hasAnyVod) copy(iptvLive = true) else this
 }
 
 @Serializable

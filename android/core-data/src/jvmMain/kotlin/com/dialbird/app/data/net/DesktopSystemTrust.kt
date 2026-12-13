@@ -2,6 +2,7 @@ package com.dialbird.app.data.net
 
 import java.net.Socket
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.Locale
@@ -9,6 +10,7 @@ import java.util.logging.Level
 import java.util.logging.Logger
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509ExtendedTrustManager
 import javax.net.ssl.X509TrustManager
@@ -24,6 +26,7 @@ import javax.net.ssl.X509TrustManager
  */
 object DesktopSystemTrust {
     const val WINDOWS_ROOT_STORE_TYPE = "Windows-ROOT"
+    const val WINDOWS_DISALLOWED_STORE_TYPE = "Windows-DISALLOWED"
     private val log: Logger = Logger.getLogger("com.dialbird.app.tls")
 
     fun isWindowsOs(osName: String = System.getProperty("os.name").orEmpty()): Boolean =
@@ -84,30 +87,60 @@ object DesktopSystemTrust {
         }
     }
 
+    /** Loads SHA-256 thumbprints of certificates explicitly distrusted by Windows (`Windows-DISALLOWED`). */
+    fun loadWindowsDisallowedThumbprints(): Set<String> {
+        val ks = runCatching {
+            KeyStore.getInstance(WINDOWS_DISALLOWED_STORE_TYPE).apply { load(null, null) }
+        }.getOrNull() ?: return emptySet()
+        return runCatching {
+            val out = LinkedHashSet<String>()
+            val aliases = ks.aliases()
+            while (aliases.hasMoreElements()) {
+                val cert = ks.getCertificate(aliases.nextElement()) as? X509Certificate ?: continue
+                out.add(certSha256Hex(cert))
+            }
+            out
+        }.getOrDefault(emptySet())
+    }
+
+    internal fun certSha256Hex(cert: X509Certificate): String =
+        MessageDigest.getInstance("SHA-256").digest(cert.encoded)
+            .joinToString("") { "%02x".format(it) }
+
     /**
-     * The OkHttp trust configuration for this desktop process: JDK default + Windows `ROOT` on Windows.
+     * The OkHttp trust configuration for this desktop process: JDK default + Windows `ROOT` on Windows,
+     * rejecting any chain containing a certificate present in Windows `Windows-DISALLOWED`.
      * Null on other desktop OSes (the JDK default is kept) or when the Windows store is unavailable.
      */
     fun platformTlsTrust(
         isWindows: Boolean = isWindowsOs(),
         osTrustManagerProvider: () -> X509TrustManager? = ::windowsRootTrustManager,
         defaultTrustManagerProvider: () -> X509TrustManager = ::defaultJvmTrustManager,
+        disallowedThumbprintsProvider: () -> Set<String> = { if (isWindowsOs()) loadWindowsDisallowedThumbprints() else emptySet() },
     ): PlatformTlsTrust? {
         if (!isWindows) return null
         val osTrust = osTrustManagerProvider() ?: return null
-        val composite = CompositeX509TrustManager(listOf(defaultTrustManagerProvider(), osTrust))
+        val disallowed = runCatching { disallowedThumbprintsProvider() }.getOrDefault(emptySet())
+        val composite = CompositeX509TrustManager(
+            delegates = listOf(defaultTrustManagerProvider(), osTrust),
+            disallowedSha256Hex = disallowed,
+        )
         val ctx = SSLContext.getInstance("TLS")
         ctx.init(null, arrayOf(composite), null)
-        log.info("TLS trust: JDK default roots + $WINDOWS_ROOT_STORE_TYPE (${composite.acceptedIssuers.size} issuers)")
+        log.info("TLS trust: JDK default roots + $WINDOWS_ROOT_STORE_TYPE (${composite.acceptedIssuers.size} issuers, ${disallowed.size} disallowed)")
         return PlatformTlsTrust(ctx.socketFactory, composite, "jvm+windows-root")
     }
 }
 
 /**
- * Accepts a certificate chain when any delegate accepts it (delegates are tried in order). When every
- * delegate rejects the chain, the first rejection is thrown with the others attached as suppressed.
+ * Accepts a certificate chain when any delegate accepts it (delegates are tried in order) and no
+ * certificate in the chain is explicitly distrusted in [disallowedSha256Hex]. When every delegate
+ * rejects the chain, the first rejection is thrown with the others attached as suppressed.
  */
-internal class CompositeX509TrustManager(delegates: List<X509TrustManager>) : X509ExtendedTrustManager() {
+internal class CompositeX509TrustManager(
+    delegates: List<X509TrustManager>,
+    private val disallowedSha256Hex: Set<String> = emptySet(),
+) : X509ExtendedTrustManager() {
     private val delegates: List<X509TrustManager> = delegates.toList()
 
     init {
@@ -117,12 +150,26 @@ internal class CompositeX509TrustManager(delegates: List<X509TrustManager>) : X5
     private val issuers: Array<X509Certificate> by lazy {
         val seen = LinkedHashSet<X509Certificate>()
         for (d in this.delegates) {
-            runCatching { d.acceptedIssuers }.getOrNull()?.let { seen.addAll(it) }
+            runCatching { d.acceptedIssuers }.getOrNull()?.forEach { cert ->
+                if (disallowedSha256Hex.isEmpty() || DesktopSystemTrust.certSha256Hex(cert) !in disallowedSha256Hex) {
+                    seen.add(cert)
+                }
+            }
         }
         seen.toTypedArray()
     }
 
-    private inline fun firstAccepting(check: (X509TrustManager) -> Unit) {
+    private fun rejectIfDisallowed(chain: Array<out X509Certificate>?) {
+        if (disallowedSha256Hex.isEmpty() || chain.isNullOrEmpty()) return
+        for (cert in chain) {
+            if (DesktopSystemTrust.certSha256Hex(cert) in disallowedSha256Hex) {
+                throw CertificateException("Certificate is explicitly distrusted by OS store: ${cert.subjectX500Principal}")
+            }
+        }
+    }
+
+    private inline fun firstAccepting(chain: Array<out X509Certificate>?, check: (X509TrustManager) -> Unit) {
+        rejectIfDisallowed(chain)
         var firstFailure: CertificateException? = null
         for (d in delegates) {
             try {
@@ -136,30 +183,62 @@ internal class CompositeX509TrustManager(delegates: List<X509TrustManager>) : X5
         throw firstFailure ?: CertificateException("Certificate chain not trusted")
     }
 
+    private fun requiresExtendedValidation(socket: Socket?): Boolean {
+        val sslSocket = socket as? SSLSocket ?: return false
+        return !sslSocket.sslParameters?.endpointIdentificationAlgorithm.isNullOrBlank()
+    }
+
+    private fun requiresExtendedValidation(engine: SSLEngine?): Boolean =
+        !engine?.sslParameters?.endpointIdentificationAlgorithm.isNullOrBlank()
+
     override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) =
-        firstAccepting { it.checkClientTrusted(chain, authType) }
+        firstAccepting(chain) { it.checkClientTrusted(chain, authType) }
 
     override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) =
-        firstAccepting { it.checkServerTrusted(chain, authType) }
+        firstAccepting(chain) { it.checkServerTrusted(chain, authType) }
 
     override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) =
-        firstAccepting {
-            if (it is X509ExtendedTrustManager) it.checkClientTrusted(chain, authType, socket) else it.checkClientTrusted(chain, authType)
+        firstAccepting(chain) {
+            if (it is X509ExtendedTrustManager) {
+                it.checkClientTrusted(chain, authType, socket)
+            } else if (requiresExtendedValidation(socket)) {
+                throw CertificateException("Delegate trust manager does not support endpoint identification")
+            } else {
+                it.checkClientTrusted(chain, authType)
+            }
         }
 
     override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) =
-        firstAccepting {
-            if (it is X509ExtendedTrustManager) it.checkServerTrusted(chain, authType, socket) else it.checkServerTrusted(chain, authType)
+        firstAccepting(chain) {
+            if (it is X509ExtendedTrustManager) {
+                it.checkServerTrusted(chain, authType, socket)
+            } else if (requiresExtendedValidation(socket)) {
+                throw CertificateException("Delegate trust manager does not support endpoint identification")
+            } else {
+                it.checkServerTrusted(chain, authType)
+            }
         }
 
     override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) =
-        firstAccepting {
-            if (it is X509ExtendedTrustManager) it.checkClientTrusted(chain, authType, engine) else it.checkClientTrusted(chain, authType)
+        firstAccepting(chain) {
+            if (it is X509ExtendedTrustManager) {
+                it.checkClientTrusted(chain, authType, engine)
+            } else if (requiresExtendedValidation(engine)) {
+                throw CertificateException("Delegate trust manager does not support endpoint identification")
+            } else {
+                it.checkClientTrusted(chain, authType)
+            }
         }
 
     override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) =
-        firstAccepting {
-            if (it is X509ExtendedTrustManager) it.checkServerTrusted(chain, authType, engine) else it.checkServerTrusted(chain, authType)
+        firstAccepting(chain) {
+            if (it is X509ExtendedTrustManager) {
+                it.checkServerTrusted(chain, authType, engine)
+            } else if (requiresExtendedValidation(engine)) {
+                throw CertificateException("Delegate trust manager does not support endpoint identification")
+            } else {
+                it.checkServerTrusted(chain, authType)
+            }
         }
 
     override fun getAcceptedIssuers(): Array<X509Certificate> = issuers.clone()

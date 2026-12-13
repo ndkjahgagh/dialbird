@@ -1,0 +1,1046 @@
+package com.dialbird.app.ui.recording
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.unit.dp
+import com.dialbird.app.DialbirdStore
+import com.dialbird.app.data.config.CommercialSkipMode
+import com.dialbird.app.data.config.InMemoryPreferencesStore
+import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.data.config.ResolvedPlaybackRequest
+import com.dialbird.app.data.config.SmbDvrConfig
+import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ClassificationMode
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.ingest.DispatcharrRecordingStatus
+import com.dialbird.app.data.ingest.DispatcharrServerRecording
+import com.dialbird.app.player.BroadcastLoudnessMode
+import com.dialbird.app.player.StreamDiagnosticsSnapshot
+import com.dialbird.app.player.TrackType
+import com.dialbird.app.player.VideoDecoderMode
+import com.dialbird.app.player.api.PlaybackEngine
+import com.dialbird.app.player.api.PlaybackEngineListener
+import com.dialbird.app.player.api.PlayerSlotHandle
+import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.api.SlotPlaybackConfig
+import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.recording.AdBreakMarker
+import com.dialbird.app.recording.CommercialSkipMarkers
+import com.dialbird.app.recording.MultipartTimeline
+import com.dialbird.app.recording.Recording
+import com.dialbird.app.recording.RecordingRemoveResult
+import com.dialbird.app.recording.RecordingTarget
+import com.dialbird.app.recording.SmbTestResult
+import com.dialbird.app.sports.EspnFetchSnapshot
+import com.dialbird.app.ui.LocalDialbirdPlatformUi
+import com.dialbird.app.ui.LocalPlatformSavedVideoSurface
+import com.dialbird.app.ui.LocalSavedRecordingPlayerFactory
+import com.dialbird.app.ui.PlatformSavedRecordingPlayer
+import com.dialbird.app.ui.PlatformUiBridge
+import com.dialbird.app.ui.SavedRecordingPlaybackState
+import com.dialbird.app.ui.SavedRecordingPlayerFactory
+import com.dialbird.app.ui.resetJvmKeyRepeatState
+import com.dialbird.app.ui.theme.DialbirdAppTheme
+import com.dialbird.app.ui.theme.HybridTvOledPalette
+import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.vm.core.DvrPlatform
+import com.dialbird.app.vm.core.EspnFetcher
+import com.dialbird.app.vm.core.StorePlatformHost
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+
+@OptIn(ExperimentalTestApi::class, ExperimentalCoroutinesApi::class, ExperimentalComposeUiApi::class)
+class RecordingsRemediationTest {
+
+    @After
+    fun resetKeys() {
+        resetJvmKeyRepeatState()
+    }
+
+    private class StubPlaybackEngine : PlaybackEngine {
+        private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
+        private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
+        override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
+
+        override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
+            override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
+                _slots.update { cur ->
+                    cur + (
+                        slotId to PlayerSlotState(
+                            slotId = slotId,
+                            channelId = config.channelId,
+                            isLive = config.isLive,
+                            isMultiView = config.isMultiView,
+                            status = SlotPlaybackStatus.READY,
+                            playWhenReady = config.playWhenReady,
+                            isPlaying = config.playWhenReady,
+                        )
+                        )
+                }
+            }
+
+            override fun play() {}
+            override fun pause() {}
+            override fun seekTo(positionMs: Long) {}
+            override fun stop() {}
+            override fun setVolume(volume: Float) {}
+            override fun setPlaybackSpeed(speed: Float) {}
+            override fun setAudioDelayMs(delayMs: Long) {}
+            override fun setLoudnessMode(mode: BroadcastLoudnessMode) {}
+            override fun selectTrack(type: TrackType, trackId: String?) {}
+            override fun setVideoDecoderOverride(mode: VideoDecoderMode?) {}
+            override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot.EMPTY
+        }
+
+        override fun releaseSlot(slotId: Int) {
+            _slots.update { it - slotId }
+        }
+
+        override fun supportsSoftwareVideoDecoder(): Boolean = false
+        override fun recommendedMaxMultiViewSlots(): Int = 2
+        override fun addListener(listener: PlaybackEngineListener) {
+            listeners.addIfAbsent(listener)
+        }
+
+        override fun removeListener(listener: PlaybackEngineListener) {
+            listeners.remove(listener)
+        }
+    }
+
+    private class FakeSavedRecordingPlayer(
+        private val initialState: SavedRecordingPlaybackState = SavedRecordingPlaybackState(),
+        private val autoPlayOnPrepare: Boolean = true,
+    ) : PlatformSavedRecordingPlayer {
+        private val _state = MutableStateFlow(initialState)
+        override val state: StateFlow<SavedRecordingPlaybackState> = _state.asStateFlow()
+
+        val initialUris = mutableListOf<String>()
+        val appendedUris = mutableListOf<String>()
+        val seekCalls = mutableListOf<Pair<Int, Long>>()
+        var playCalls: Int = 0
+
+        override fun setMediaItems(uriStrings: List<String>, startPartIndex: Int, startPositionMs: Long) {
+            initialUris.clear()
+            initialUris.addAll(uriStrings)
+            val durations = if (_state.value.partDurationsMs.size == uriStrings.size) {
+                _state.value.partDurationsMs
+            } else {
+                List(uriStrings.size.coerceAtLeast(1)) { 0L }
+            }
+            _state.update {
+                it.copy(
+                    currentPartIndex = startPartIndex.coerceAtLeast(0),
+                    currentPositionMs = startPositionMs.coerceAtLeast(0L),
+                    partDurationsMs = durations,
+                )
+            }
+        }
+
+        override fun appendMediaItems(uriStrings: List<String>) {
+            if (uriStrings.isEmpty()) return
+            appendedUris.addAll(uriStrings)
+            _state.update { it.copy(partDurationsMs = it.partDurationsMs + List(uriStrings.size) { 0L }) }
+        }
+
+        override fun prepareAndPlay() {
+            if (autoPlayOnPrepare) {
+                _state.update { it.copy(isPlaying = true, isBuffering = false) }
+            }
+        }
+
+        override fun play() {
+            playCalls++
+            _state.update { it.copy(isPlaying = true, isEnded = false) }
+        }
+
+        override fun pause() {
+            _state.update { it.copy(isPlaying = false) }
+        }
+
+        override fun setPlayWhenReady(playWhenReady: Boolean) {
+            _state.update { it.copy(isPlaying = playWhenReady) }
+        }
+
+        override fun seekTo(partIndex: Int, positionMs: Long) {
+            seekCalls.add(partIndex to positionMs)
+            _state.update {
+                it.copy(
+                    currentPartIndex = partIndex.coerceAtLeast(0),
+                    currentPositionMs = positionMs.coerceAtLeast(0L),
+                    isEnded = false,
+                )
+            }
+        }
+
+        override fun setPlaybackSpeed(speed: Float) = Unit
+        override fun release() = Unit
+
+        fun updateState(transform: (SavedRecordingPlaybackState) -> SavedRecordingPlaybackState) {
+            _state.update(transform)
+        }
+    }
+
+    private class FakeDvrPlatform(
+        var urisProvider: (Recording) -> List<String> = { emptyList() },
+    ) : DvrPlatform {
+        override fun putDvrPadding(pre: Int, post: Int) = Unit
+        override fun putCommercialSkipMode(mode: CommercialSkipMode) = Unit
+        override fun putCommercialJumpSec(sec: Int) = Unit
+        override suspend fun scheduleRecording(item: Recording, prePaddingMinutes: Int, postPaddingMinutes: Int): Recording = item
+        override fun stopRecordingService(recordingId: String) = Unit
+        override suspend fun removeRecording(item: Recording, forceRemoveRowOnly: Boolean): RecordingRemoveResult =
+            RecordingRemoveResult.Removed
+        override fun clearSafTreeUri() = Unit
+        override fun isSafTreeWritable(treeUri: String): Boolean = false
+        override fun persistSafTreeUri(treeUri: String): Boolean = false
+        override fun saveSafTreeUri(treeUri: String) = Unit
+        override fun describeConfiguredTree(): String? = null
+        override fun resolvePlaybackUris(item: Recording): List<String> = urisProvider(item)
+        override fun isChasePlayReady(item: Recording): Boolean = true
+        override fun testSmbConnection(config: SmbDvrConfig): SmbTestResult = SmbTestResult(ok = false)
+    }
+
+    private data class StoreHarness(
+        val store: DialbirdStore,
+        val db: DialbirdDatabase,
+        val secrets: InMemorySecretStore,
+        val dvrPlatform: FakeDvrPlatform,
+        val cleanup: () -> Unit,
+    )
+
+    private fun createStoreHarness(
+        isTv: Boolean = false,
+        seedDb: suspend (DialbirdDatabase, InMemorySecretStore) -> Unit = { _, _ -> },
+    ): StoreHarness {
+        val originalLocale = Locale.getDefault()
+        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-rec-test-main") }
+        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        var tempDir: File? = null
+        var db: DialbirdDatabase? = null
+        var parentScope: CoroutineScope? = null
+        var store: DialbirdStore? = null
+        try {
+            Locale.setDefault(Locale.ENGLISH)
+            Dispatchers.setMain(mainDispatcher)
+            val createdDir = Files.createTempDirectory("dialbird-rec-remed-").toFile().also { tempDir = it }
+            val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db")).also { db = it }
+            val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
+            val secrets = InMemorySecretStore()
+            val dvrPlatform = FakeDvrPlatform()
+            runBlocking { seedDb(openedDb, secrets) }
+            val prefs = InMemoryPreferencesStore().apply {
+                edit(commit = true) { putBoolean("onboarding_completed", true) }
+            }
+            val noOpEspn = EspnFetcher { _, _, _, _, _ ->
+                EspnFetchSnapshot(
+                    scoreboardEventsByLeague = emptyMap(),
+                    teamSchedules = emptyMap(),
+                    allEvents = emptyList(),
+                    scoresStale = false,
+                    lastSuccessEpochSec = 0.0,
+                )
+            }
+            val platformHost = object : StorePlatformHost {
+                override fun isTvDevice(): Boolean = isTv
+            }
+            val createdStore = DialbirdStore(
+                parentScope = activeScope,
+                prefs = prefs,
+                parental = ParentalControls(prefs),
+                secretStore = secrets,
+                dbProvider = { openedDb },
+                playbackEngine = StubPlaybackEngine(),
+                storePlatform = platformHost,
+                dvrPlatform = dvrPlatform,
+                espnFetcher = noOpEspn,
+                mainImmediate = mainDispatcher,
+            ).also { store = it }
+            runBlocking {
+                withTimeout(5_000L) {
+                    createdStore.uiState.first { it.isTvDevice == isTv }
+                }
+            }
+            return StoreHarness(
+                store = createdStore,
+                db = openedDb,
+                secrets = secrets,
+                dvrPlatform = dvrPlatform,
+                cleanup = {
+                    store?.onCleared()
+                    runBlocking {
+                        withContext(NonCancellable) {
+                            parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                        }
+                    }
+                    runCatching { db?.close() }
+                    Dispatchers.resetMain()
+                    mainExecutor.shutdownNow()
+                    tempDir?.deleteRecursively()
+                    Locale.setDefault(originalLocale)
+                },
+            )
+        } catch (t: Throwable) {
+            store?.onCleared()
+            runBlocking {
+                withContext(NonCancellable) {
+                    parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                }
+            }
+            runCatching { db?.close() }
+            Dispatchers.resetMain()
+            mainExecutor.shutdownNow()
+            tempDir?.deleteRecursively()
+            Locale.setDefault(originalLocale)
+            throw t
+        }
+    }
+
+    // ==================== P1-5: Dispatcharr Polling Loop Resilience ====================
+
+    @Test
+    fun dispatcharrRefreshLoopContinuesWhenServerListDoesNotChangeAndStopsOnCompletion() = runTest {
+        var nowSec = 1095L
+        var rows = listOf(
+            DispatcharrServerRecording(
+                id = 7,
+                channelId = 10,
+                startEpochSec = 900L,
+                endEpochSec = 1100L,
+                status = DispatcharrRecordingStatus.RECORDING,
+            ),
+        )
+        var refreshCount = 0
+
+        runDispatcharrRefreshLoop(
+            recordingsProvider = { rows },
+            nowSecProvider = { nowSec },
+            delayFn = { ms -> nowSec += ms / 1_000L },
+            onRefresh = {
+                refreshCount++
+                // First 3 refreshes leave the RECORDING row unchanged (simulating fast-LAN <16ms
+                // StateFlow conflation or DispatcharrRefreshGate coalescing).
+                if (refreshCount >= 4) {
+                    rows = listOf(rows.first().copy(status = DispatcharrRecordingStatus.COMPLETED))
+                }
+            },
+        )
+
+        assertEquals(4, refreshCount)
+    }
+
+    @Test
+    fun dispatcharrRefreshLoopStopsAfterGraceWindowExpires() = runTest {
+        var nowSec = 1100L
+        val stuck = listOf(
+            DispatcharrServerRecording(
+                id = 8,
+                channelId = 10,
+                startEpochSec = 900L,
+                endEpochSec = 1100L,
+                status = DispatcharrRecordingStatus.RECORDING,
+            ),
+        )
+        var refreshCount = 0
+
+        runDispatcharrRefreshLoop(
+            recordingsProvider = { stuck },
+            nowSecProvider = { nowSec },
+            delayFn = { ms -> nowSec += ms / 1_000L },
+            onRefresh = { refreshCount++ },
+        )
+
+        assertTrue("Expected multiple polls across finalization window", refreshCount >= 5)
+        assertTrue("Loop must terminate once past endEpochSec + 300s", nowSec > 1400L)
+    }
+
+    // ==================== P1-13: Ended Guide Show Guard ====================
+
+    @Test
+    fun recordWindowRejectsEndedGuideProgramme() {
+        val nowMs = 2_000_000_000L
+        val ended = validateRecordWindow(
+            fromGuide = true,
+            timed = false,
+            nowMs = nowMs,
+            guideStartSec = (nowMs / 1000L) - 3600L,
+            guideEndSec = (nowMs / 1000L) - 5L,
+            customStartMs = nowMs,
+            durationMinutesText = "60",
+        )
+        assertEquals(RecordWindowResult.ErrDurationRange, ended)
+
+        val zeroLength = validateRecordWindow(
+            fromGuide = true,
+            timed = false,
+            nowMs = nowMs,
+            guideStartSec = (nowMs / 1000L) + 600L,
+            guideEndSec = (nowMs / 1000L) + 600L,
+            customStartMs = nowMs,
+            durationMinutesText = "60",
+        )
+        assertEquals(RecordWindowResult.ErrDurationRange, zeroLength)
+
+        val valid = validateRecordWindow(
+            fromGuide = true,
+            timed = false,
+            nowMs = nowMs,
+            guideStartSec = (nowMs / 1000L) - 600L,
+            guideEndSec = (nowMs / 1000L) + 1800L,
+            customStartMs = nowMs,
+            durationMinutesText = "60",
+        )
+        assertTrue(valid is RecordWindowResult.Valid)
+        val ok = valid as RecordWindowResult.Valid
+        assertEquals(nowMs, ok.startMs)
+        assertEquals(((nowMs / 1000L) + 1800L) * 1000L, ok.endMs)
+    }
+
+    @Test
+    fun recordDialogShowsDurationRangeErrorForEndedGuideShow() = runComposeUiTest {
+        val ch = ChannelEntity(
+            channelId = "ch-ended-1",
+            sourceId = "src-1",
+            streamRef = "https://example.invalid/live/1.m3u8",
+            title = "News 1",
+            visibility = "visible",
+        )
+        val harness = createStoreHarness { db, _ ->
+            db.playlistSourceDao().upsert(
+                PlaylistSourceEntity(
+                    id = "src-1",
+                    name = "Test Source",
+                    sourceType = SourceType.M3U_PLAYLIST.name,
+                    classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
+                    maxConnections = 2,
+                    enabled = true,
+                ),
+            )
+            db.channelDao().insertBatch(listOf(ch))
+        }
+        try {
+            runBlocking {
+                withTimeout(5_000L) {
+                    harness.store.uiState.first { it.visibleChannels.any { c -> c.channelId == ch.channelId } }
+                }
+            }
+            var dismissed = false
+            val nowSec = System.currentTimeMillis() / 1000L
+            setContent {
+                val bridge = remember { object : PlatformUiBridge {} }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides false,
+                    LocalDialbirdPlatformUi provides bridge,
+                ) {
+                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.size(900.dp, 700.dp)) {
+                            RecordDialog(
+                                channel = ch,
+                                programTitle = "Already Ended Show",
+                                startSec = nowSec - 3600L,
+                                endSec = nowSec - 30L,
+                                zone = TimeZone.getTimeZone("UTC"),
+                                viewModel = harness.store,
+                                onDismiss = { dismissed = true },
+                            )
+                        }
+                    }
+                }
+            }
+
+            onNodeWithText("Record now").performClick()
+            waitForIdle()
+
+            onNodeWithText("Enter a duration from 1 to 720 minutes.").assertIsDisplayed()
+            assertFalse("Ended guide show must not dismiss/schedule", dismissed)
+        } finally {
+            harness.cleanup()
+        }
+    }
+
+    // ==================== P1-13: Dispatcharr Bookmark Preservation on Failed Seek ====================
+
+    @Test
+    fun dispatcharrBookmarkTrackerPreservesBookmarkWhenInitialSeekFails() {
+        val tracker = DispatcharrBookmarkTracker(startMs = 1_800_000L, restart = false)
+        // Initial seek failed: playback starts from 0:00 and advances well below startMs - 5s.
+        assertFalse(tracker.onTick(200L, isPlaying = true, isBuffering = false, hasError = false))
+        assertFalse(tracker.onTick(450L, isPlaying = true, isBuffering = false, hasError = false))
+        assertFalse(tracker.onTick(5_000L, isPlaying = true, isBuffering = false, hasError = false))
+        assertFalse(tracker.onTick(1_700_000L, isPlaying = true, isBuffering = false, hasError = false))
+        assertFalse(tracker.hasAdvanced)
+
+        // Once seek lands within 5s tolerance (e.g., keyframe at 1_798_000L) and advances, it activates.
+        assertFalse(tracker.onTick(1_798_000L, isPlaying = true, isBuffering = false, hasError = false))
+        assertTrue(tracker.onTick(1_798_250L, isPlaying = true, isBuffering = false, hasError = false))
+        assertTrue(tracker.hasAdvanced)
+
+        // Explicit seek lifts the floor and waits for clock advancement from the new baseline.
+        val afterSeek = DispatcharrBookmarkTracker(startMs = 1_800_000L, restart = false)
+        assertFalse(afterSeek.onTick(250L, isPlaying = true, isBuffering = false, hasError = false))
+        afterSeek.markExplicitSeek()
+        assertFalse(afterSeek.onTick(60_000L, isPlaying = true, isBuffering = false, hasError = false))
+        assertTrue(afterSeek.onTick(60_300L, isPlaying = true, isBuffering = false, hasError = false))
+
+        // Restart starts at 0 and triggers once clock advances past 0.
+        val restartTracker = DispatcharrBookmarkTracker(startMs = 0L, restart = true)
+        assertFalse(restartTracker.onTick(0L, isPlaying = true, isBuffering = false, hasError = false))
+        assertTrue(restartTracker.onTick(250L, isPlaying = true, isBuffering = false, hasError = false))
+    }
+
+    // ==================== P1-13: Honest Skip Ad Return ====================
+
+    @Test
+    fun resolveSeekToCumulativeMsReturnsNullForUnresolvedPartAndHonestSkipAdInSavedPlayer() = runComposeUiTest {
+        val timeline = MultipartTimeline(2)
+        val unresolvedSnap = SavedRecordingPlaybackState(
+            isPlaying = true,
+            currentPartIndex = 0,
+            currentPositionMs = 585_000L,
+            durationMs = 600_000L,
+            partDurationsMs = listOf(600_000L, -1L),
+        )
+        assertNull(resolveSeekToCumulativeMs(timeline, unresolvedSnap, trackedPartCount = 2, targetCumMs = 650_000L))
+        val resolvedSnap = unresolvedSnap.copy(partDurationsMs = listOf(600_000L, 600_000L))
+        assertEquals(
+            1 to 50_000L,
+            resolveSeekToCumulativeMs(timeline, resolvedSnap, trackedPartCount = 2, targetCumMs = 650_000L),
+        )
+
+        val harness = createStoreHarness(isTv = false)
+        try {
+            harness.store.setCommercialSkipMode(CommercialSkipMode.PROMPT)
+            runBlocking {
+                withTimeout(5_000L) {
+                    harness.store.uiState.first { it.commercialSkipMode == CommercialSkipMode.PROMPT }
+                }
+            }
+            val fakePlayer = FakeSavedRecordingPlayer(
+                initialState = SavedRecordingPlaybackState(
+                    isPlaying = true,
+                    currentPartIndex = 0,
+                    currentPositionMs = 585_000L,
+                    durationMs = 600_000L,
+                    partDurationsMs = listOf(600_000L, -1L),
+                ),
+            )
+            val adJson = CommercialSkipMarkers.encode(listOf(AdBreakMarker(startMs = 580_000L, endMs = 650_000L)))
+            val rec = Recording(
+                id = "rec-ad-honest",
+                channelId = "ch-1",
+                sourceId = "src-1",
+                channelTitle = "Sports HD",
+                groupKey = "sports",
+                feedKey = "sports",
+                title = "Big Game",
+                startMs = 0L,
+                endMs = 1_200_000L,
+                status = Recording.COMPLETE,
+                adMarkersJson = adJson,
+            )
+
+            setContent {
+                val bridge = remember { object : PlatformUiBridge {} }
+                val factory = remember { SavedRecordingPlayerFactory { _, _, _, _, _, _ -> fakePlayer } }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides false,
+                    LocalDialbirdPlatformUi provides bridge,
+                    LocalSavedRecordingPlayerFactory provides factory,
+                ) {
+                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.size(1280.dp, 720.dp)) {
+                            SavedPlayer(
+                                item = rec,
+                                viewModel = harness.store,
+                                profileId = UserProfileEntity.DEFAULT_ID,
+                                overrideUris = listOf("file:///part0.ts", "file:///part1.ts"),
+                                onClose = {},
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Force currentPositionMs inside the ad break (setMediaItems starts at 0L when overrideUris != null).
+            fakePlayer.updateState {
+                it.copy(
+                    isPlaying = true,
+                    currentPartIndex = 0,
+                    currentPositionMs = 585_000L,
+                    durationMs = 600_000L,
+                    partDurationsMs = listOf(600_000L, -1L),
+                )
+            }
+            mainClock.advanceTimeBy(600L)
+            waitForIdle()
+
+            onNodeWithText("Skip Commercial (OK)").assertIsDisplayed()
+            onNodeWithText("Skip Commercial (OK)").performClick()
+            waitForIdle()
+
+            // Unresolved part 1 duration: must NOT seek, must keep button visible, must NOT lie.
+            assertTrue("Unresolved seek must not call seekTo", fakePlayer.seekCalls.isEmpty())
+            onNodeWithText("Skip Commercial (OK)").assertIsDisplayed()
+            onNodeWithText("Skipped commercial break").assertDoesNotExist()
+
+            // Once part 1 duration is known, clicking Skip Commercial seeks honestly and shows banner.
+            fakePlayer.updateState { it.copy(partDurationsMs = listOf(600_000L, 600_000L)) }
+            waitForIdle()
+            onNodeWithText("Skip Commercial (OK)").performClick()
+            waitForIdle()
+
+            assertEquals(listOf(1 to 50_000L), fakePlayer.seekCalls)
+            onNodeWithText("Skipped commercial break").assertIsDisplayed()
+            onNodeWithText("Skip Commercial (OK)").assertDoesNotExist()
+        } finally {
+            harness.cleanup()
+        }
+    }
+
+    // ==================== P1-6 & P1-1: SavedPlayer TV OSD Auto-Hide & Surface Isolation ====================
+
+    @Test
+    fun savedPlayerTvOsdAutoHidesWithInitialPlayPauseFocusAndIsolatesVideoSurface() = runComposeUiTest {
+        val harness = createStoreHarness(isTv = true)
+        try {
+            val fakePlayer = FakeSavedRecordingPlayer(
+                initialState = SavedRecordingPlaybackState(
+                    isPlaying = true,
+                    isBuffering = false,
+                    currentPartIndex = 0,
+                    currentPositionMs = 1_000L,
+                    durationMs = 600_000L,
+                    partDurationsMs = listOf(600_000L),
+                ),
+            )
+            val rec = Recording(
+                id = "rec-tv-osd",
+                channelId = "ch-1",
+                sourceId = "src-1",
+                channelTitle = "Cinema HD",
+                groupKey = "movies",
+                feedKey = "movies",
+                title = "Evening Movie",
+                startMs = 0L,
+                endMs = 600_000L,
+                status = Recording.COMPLETE,
+            )
+            var surfaceCompositions = 0
+
+            setContent {
+                val bridge = remember { object : PlatformUiBridge {} }
+                val factory = remember { SavedRecordingPlayerFactory { _, _, _, _, _, _ -> fakePlayer } }
+                val keyboardModeManager = remember {
+                    object : InputModeManager {
+                        override val inputMode: InputMode = InputMode.Keyboard
+                        override fun requestInputMode(inputMode: InputMode): Boolean = true
+                    }
+                }
+                val countingSurface: @Composable (PlatformSavedRecordingPlayer, Modifier) -> Unit = { _, mod ->
+                    surfaceCompositions++
+                    Box(mod)
+                }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalInputModeManager provides keyboardModeManager,
+                    LocalDialbirdPlatformUi provides bridge,
+                    LocalSavedRecordingPlayerFactory provides factory,
+                    LocalPlatformSavedVideoSurface provides countingSurface,
+                ) {
+                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.size(1280.dp, 720.dp)) {
+                            SavedPlayer(
+                                item = rec,
+                                viewModel = harness.store,
+                                profileId = UserProfileEntity.DEFAULT_ID,
+                                overrideUris = listOf("file:///movie.ts"),
+                                onClose = {},
+                            )
+                        }
+                    }
+                }
+            }
+
+            mainClock.advanceTimeBy(100L)
+            waitForIdle()
+            onNodeWithText("Pause").assertIsDisplayed()
+            onNodeWithText("Pause").assertIsFocused()
+
+            // P1-1: High-frequency position ticks must never recompose PlatformSavedVideoSurface.
+            val baselineCompositions = surfaceCompositions
+            for (tick in 1..10) {
+                fakePlayer.updateState { it.copy(currentPositionMs = tick * 1_000L) }
+                waitForIdle()
+            }
+            assertEquals(
+                "PlatformSavedVideoSurface must not recompose on position ticks",
+                baselineCompositions,
+                surfaceCompositions,
+            )
+
+            // P1-6: TV OSD must auto-hide after 4s even while initial playPauseFocus holds focus.
+            mainClock.advanceTimeBy(4_500L)
+            waitForIdle()
+            assertTrue(
+                "TV OSD controls should auto-hide after timeout even when Play/Pause initially had focus",
+                onAllNodesWithText("Pause").fetchSemanticsNodes().isEmpty(),
+            )
+        } finally {
+            harness.cleanup()
+        }
+    }
+
+    // ==================== P1-13: Local Start Over & Chase-Play Final Part Race ====================
+
+    @Test
+    fun savedPlayerLocalStartOverPreservesBookmarkUntilPlaybackAdvances() = runComposeUiTest {
+        val progressKey = PlaybackProgressEntity.buildKey("recording", "rec-local-restart")
+        val rec = Recording(
+            id = "rec-local-restart",
+            channelId = "ch-1",
+            sourceId = "src-1",
+            channelTitle = "Channel 1",
+            groupKey = "news",
+            feedKey = "news",
+            title = "Morning Show",
+            startMs = 0L,
+            endMs = 1_800_000L,
+            status = Recording.COMPLETE,
+        )
+        val harness = createStoreHarness { db, _ ->
+            db.playbackProgressDao().upsert(
+                PlaybackProgressEntity(
+                    itemKey = progressKey,
+                    itemType = "recording",
+                    itemId = rec.id,
+                    title = rec.title,
+                    channelId = rec.channelId,
+                    positionMs = 600_000L,
+                    durationMs = 1_800_000L,
+                    updatedAtEpochMs = System.currentTimeMillis(),
+                    profileId = UserProfileEntity.DEFAULT_ID,
+                ),
+            )
+        }
+        try {
+            harness.dvrPlatform.urisProvider = { listOf("file:///morning-0.ts") }
+            runBlocking {
+                withTimeout(5_000L) {
+                    harness.store.uiState.first { it.progressByKey[progressKey]?.positionMs == 600_000L }
+                }
+            }
+            val fakePlayer = FakeSavedRecordingPlayer(
+                initialState = SavedRecordingPlaybackState(
+                    isPlaying = true,
+                    isBuffering = false,
+                    currentPartIndex = 0,
+                    currentPositionMs = 0L,
+                    durationMs = 1_800_000L,
+                    partDurationsMs = listOf(1_800_000L),
+                ),
+            )
+
+            setContent {
+                val bridge = remember { object : PlatformUiBridge {} }
+                val factory = remember { SavedRecordingPlayerFactory { _, _, _, _, _, _ -> fakePlayer } }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides false,
+                    LocalDialbirdPlatformUi provides bridge,
+                    LocalSavedRecordingPlayerFactory provides factory,
+                ) {
+                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.size(1280.dp, 720.dp)) {
+                            SavedPlayer(
+                                item = rec,
+                                viewModel = harness.store,
+                                profileId = UserProfileEntity.DEFAULT_ID,
+                                restart = true,
+                                onClose = {},
+                            )
+                        }
+                    }
+                }
+            }
+
+            waitUntil(timeoutMillis = 5_000L) { fakePlayer.initialUris.isNotEmpty() }
+            waitForIdle()
+            mainClock.advanceTimeBy(500L)
+            waitForIdle()
+
+            // Clock still at 0L -> prior bookmark must remain intact.
+            assertEquals(600_000L, harness.store.uiState.value.progressByKey[progressKey]?.positionMs)
+
+            // Once playback clock advances past 0L, the prior bookmark is cleared.
+            fakePlayer.updateState { it.copy(currentPositionMs = 500L) }
+            mainClock.advanceTimeBy(300L)
+            waitForIdle()
+            runBlocking {
+                withTimeout(5_000L) {
+                    harness.store.uiState.first { it.progressByKey[progressKey] == null }
+                }
+            }
+            assertNull(harness.store.uiState.value.progressByKey[progressKey])
+        } finally {
+            harness.cleanup()
+        }
+    }
+
+    @Test
+    fun savedPlayerChasePlayCompletionAppendsFinalPartBeforeClearingProgress() = runComposeUiTest {
+        val progressKey = PlaybackProgressEntity.buildKey("recording", "rec-chase-race")
+        val activeRec = Recording(
+            id = "rec-chase-race",
+            channelId = "ch-1",
+            sourceId = "src-1",
+            channelTitle = "Channel 1",
+            groupKey = "sports",
+            feedKey = "sports",
+            title = "Live Match",
+            startMs = 0L,
+            endMs = 1_800_000L,
+            status = Recording.ACTIVE,
+        )
+        val harness = createStoreHarness { db, _ ->
+            db.playbackProgressDao().upsert(
+                PlaybackProgressEntity(
+                    itemKey = progressKey,
+                    itemType = "recording",
+                    itemId = activeRec.id,
+                    title = activeRec.title,
+                    channelId = activeRec.channelId,
+                    positionMs = 300_000L,
+                    durationMs = 1_800_000L,
+                    updatedAtEpochMs = System.currentTimeMillis(),
+                    profileId = UserProfileEntity.DEFAULT_ID,
+                ),
+            )
+        }
+        try {
+            var resolvedParts = listOf("file:///chase-0.ts")
+            harness.dvrPlatform.urisProvider = { resolvedParts }
+            runBlocking {
+                withTimeout(5_000L) {
+                    harness.store.uiState.first { it.progressByKey[progressKey]?.positionMs == 300_000L }
+                }
+            }
+            val fakePlayer = FakeSavedRecordingPlayer(
+                initialState = SavedRecordingPlaybackState(
+                    isPlaying = true,
+                    currentPartIndex = 0,
+                    currentPositionMs = 300_000L,
+                    durationMs = 600_000L,
+                    partDurationsMs = listOf(600_000L),
+                ),
+            )
+            var currentItem by mutableStateOf(activeRec)
+
+            setContent {
+                val bridge = remember { object : PlatformUiBridge {} }
+                val factory = remember { SavedRecordingPlayerFactory { _, _, _, _, _, _ -> fakePlayer } }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides false,
+                    LocalDialbirdPlatformUi provides bridge,
+                    LocalSavedRecordingPlayerFactory provides factory,
+                ) {
+                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.size(1280.dp, 720.dp)) {
+                            SavedPlayer(
+                                item = currentItem,
+                                viewModel = harness.store,
+                                profileId = UserProfileEntity.DEFAULT_ID,
+                                onClose = {},
+                            )
+                        }
+                    }
+                }
+            }
+
+            waitUntil(timeoutMillis = 5_000L) { fakePlayer.initialUris.isNotEmpty() }
+
+            // Recording finalizes with a newly rotated final TS part just as part 0 hits isEnded.
+            resolvedParts = listOf("file:///chase-0.ts", "file:///chase-1.ts")
+            currentItem = activeRec.copy(status = Recording.COMPLETE)
+            fakePlayer.updateState { it.copy(isEnded = true, isPlaying = false) }
+            waitUntil(timeoutMillis = 5_000L) {
+                fakePlayer.appendedUris.contains("file:///chase-1.ts") &&
+                    fakePlayer.seekCalls.contains(1 to 0L)
+            }
+
+            assertEquals(listOf("file:///chase-1.ts"), fakePlayer.appendedUris)
+            assertTrue("Expected seek into final appended part", fakePlayer.seekCalls.contains(1 to 0L))
+            assertNotNull(
+                "Local watch progress must not be cleared when a final rotated part was appended",
+                harness.store.uiState.value.progressByKey[progressKey],
+            )
+        } finally {
+            harness.cleanup()
+        }
+    }
+
+    // ==================== P2-4: RecordDialog Target Location Stability ====================
+
+    @Test
+    fun recordDialogTargetLocationUpgradesBeforeInteractionAndStaysStableMidEdit() = runComposeUiTest {
+        // Pure state-resolution contract checks.
+        assertEquals(
+            RecordingTarget.DISPATCHARR_SERVER,
+            resolveRecordTargetLocation(
+                current = RecordingTarget.THIS_DEVICE,
+                canServerRecord = true,
+                userChoseTargetLocation = false,
+            ),
+        )
+        assertEquals(
+            RecordingTarget.THIS_DEVICE,
+            resolveRecordTargetLocation(
+                current = RecordingTarget.THIS_DEVICE,
+                canServerRecord = true,
+                userChoseTargetLocation = true,
+            ),
+        )
+        assertEquals(
+            RecordingTarget.THIS_DEVICE,
+            resolveRecordTargetLocation(
+                current = RecordingTarget.DISPATCHARR_SERVER,
+                canServerRecord = false,
+                userChoseTargetLocation = true,
+            ),
+        )
+
+        // End-to-end RecordDialog UI check: user starts editing while Dispatcharr capability is not
+        // yet loaded; once Dispatcharr credentials become available asynchronously, target location
+        // stays on "This device" rather than flipping mid-edit.
+        val dspSource = PlaylistSourceEntity(
+            id = "src-dsp",
+            name = "Dispatcharr Server",
+            sourceType = SourceType.DISPATCHARR.name,
+            classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
+            maxConnections = 2,
+            enabled = true,
+        )
+        val ch = ChannelEntity(
+            channelId = "ch-dsp-1",
+            sourceId = dspSource.id,
+            streamRef = "https://example.invalid/live/dsp1.m3u8",
+            title = "Local Fox",
+            visibility = "visible",
+        )
+        val harness = createStoreHarness { db, _ ->
+            db.playlistSourceDao().upsert(dspSource)
+            db.channelDao().insertBatch(listOf(ch))
+        }
+        try {
+            runBlocking {
+                withTimeout(5_000L) {
+                    harness.store.uiState.first { it.visibleChannels.any { c -> c.channelId == ch.channelId } }
+                }
+            }
+            assertFalse(harness.store.canRecordOnDispatcharr(ch))
+
+            setContent {
+                val bridge = remember { object : PlatformUiBridge {} }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides false,
+                    LocalDialbirdPlatformUi provides bridge,
+                ) {
+                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.size(900.dp, 700.dp)) {
+                            RecordDialog(
+                                channel = ch,
+                                programTitle = "Late News",
+                                startSec = null,
+                                endSec = null,
+                                zone = TimeZone.getTimeZone("UTC"),
+                                viewModel = harness.store,
+                                onDismiss = {},
+                            )
+                        }
+                    }
+                }
+            }
+
+            waitForIdle()
+            // User interacts with the form before Dispatcharr capability finishes loading.
+            onNodeWithText("Late News").performTextInput(" Final")
+            waitForIdle()
+
+            // Async Dispatcharr DVR capability becomes available mid-edit.
+            harness.secrets.setSecrets(dspSource.id, SourceSecrets(dispatcharrApiToken = "tok-live"))
+            harness.store.dvr.invalidateDispatcharrCredentialCache(dspSource.id)
+            runBlocking {
+                harness.db.playlistSourceDao().upsert(dspSource.copy(name = "Dispatcharr Ready"))
+                withTimeout(5_000L) {
+                    harness.store.uiState.first { st ->
+                        st.sources.any { it.id == dspSource.id && it.name == "Dispatcharr Ready" }
+                    }
+                }
+            }
+            assertTrue(harness.store.canRecordOnDispatcharr(ch))
+            waitUntil(timeoutMillis = 5_000L) {
+                onAllNodesWithText("This device").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            onNodeWithText("This device").performScrollTo().assertIsDisplayed().assertIsSelected()
+            onNodeWithText("Record on Dispatcharr").performScrollTo().assertIsDisplayed().assertIsNotSelected()
+        } finally {
+            harness.cleanup()
+        }
+    }
+}

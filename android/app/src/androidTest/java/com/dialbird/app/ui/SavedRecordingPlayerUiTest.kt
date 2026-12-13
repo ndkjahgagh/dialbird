@@ -3,6 +3,7 @@ package com.dialbird.app.ui
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasAnySibling
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
@@ -40,6 +41,7 @@ class SavedRecordingPlayerUiTest {
         val db = DialbirdDatabase.getInstance(context)
         val now = System.currentTimeMillis()
         val recId = UUID.randomUUID().toString()
+        val uniqueTitle = "Saved Smoke Game ${recId.take(8)}"
         val recording = Recording(
             id = recId,
             channelId = "ch-osd-smoke",
@@ -47,7 +49,7 @@ class SavedRecordingPlayerUiTest {
             channelTitle = "Example Sports HD",
             groupKey = "Sports",
             feedKey = "feed-osd",
-            title = "Saved Smoke Game",
+            title = uniqueTitle,
             startMs = now - 60_000L,
             endMs = now,
             status = Recording.COMPLETE,
@@ -58,11 +60,9 @@ class SavedRecordingPlayerUiTest {
             dir.mkdirs()
             dir.resolve("stream.ts").writeBytes(tsBytes)
             dir.resolve("stream-1.ts").writeBytes(tsBytes)
+            // Never wipe pre-existing user recordings on real devices (APP-P1-14): insert only our
+            // uniquely named fixture row and remove only that row in finally.
             runBlocking {
-                db.recordingDao().getAll().forEach { existing ->
-                    db.recordingDao().deleteIdle(existing.id)
-                    db.recordingDao().deleteSharedIndexCacheRow(existing.id)
-                }
                 db.recordingDao().upsert(recording)
             }
             compose.setContent {
@@ -76,12 +76,14 @@ class SavedRecordingPlayerUiTest {
             }
 
             compose.waitUntil(timeoutMillis = 10_000) {
-                compose.onAllNodesWithText("Saved Smoke Game", substring = true)
+                compose.onAllNodesWithText(uniqueTitle, substring = true)
                     .fetchSemanticsNodes().isNotEmpty()
             }
-            compose.onNodeWithText("Saved Smoke Game", substring = true).performScrollTo().assertIsDisplayed()
-            // Collapse the overlaid TvNavigationRail by moving focus into RecordingsScreen first.
-            val playButton = compose.onAllNodes(hasText("Play") and hasClickAction())[0]
+            compose.onNodeWithText(uniqueTitle, substring = true).performScrollTo().assertIsDisplayed()
+            // Target the Play action specifically for our inserted recording rather than wiping other rows.
+            val playButton = compose.onAllNodes(
+                hasText("Play") and hasClickAction() and hasAnySibling(hasText(uniqueTitle, substring = true)),
+            )[0]
             playButton.performScrollTo().requestFocus()
             compose.waitForIdle()
             playButton.performClick()
@@ -91,7 +93,7 @@ class SavedRecordingPlayerUiTest {
                     .fetchSemanticsNodes().isNotEmpty()
             }
 
-            compose.onNode(hasAnyAncestor(isDialog()) and hasText("Saved Smoke Game")).assertIsDisplayed()
+            compose.onNode(hasAnyAncestor(isDialog()) and hasText(uniqueTitle)).assertIsDisplayed()
             compose.onNode(hasAnyAncestor(isDialog()) and hasText("Start Over")).assertExists()
             compose.onNode(hasAnyAncestor(isDialog()) and hasText("-15s")).assertExists()
             compose.onNode(hasAnyAncestor(isDialog()) and hasText("+15s")).assertExists()
@@ -116,7 +118,7 @@ class SavedRecordingPlayerUiTest {
             compose.waitUntil(timeoutMillis = 5_000) {
                 compose.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty()
             }
-            compose.onNodeWithText("Saved Smoke Game", substring = true).assertExists()
+            compose.onNodeWithText(uniqueTitle, substring = true).assertExists()
         } finally {
             runBlocking {
                 RecordingScheduler.remove(context, recording)

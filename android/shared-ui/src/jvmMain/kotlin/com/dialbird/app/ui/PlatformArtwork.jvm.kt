@@ -59,12 +59,34 @@ open class JvmPlatformArtworkHost(
         return File(System.getProperty("java.io.tmpdir", "."), "dialbird_jvm_cache_$userTag")
     }
 
+    private fun purgeDirectoryAsync(dir: File) {
+        if (!dir.exists()) return
+        val parent = dir.parentFile ?: return
+        val staged = File(parent, "${dir.name}_purge_${System.nanoTime()}")
+        val targetToDelete = if (dir.renameTo(staged)) staged else dir
+        cleanupScope.launch {
+            runCatching { targetToDelete.deleteRecursively() }
+        }
+    }
+
+    private fun sweepStalePurgeDirsAsync(base: File) {
+        cleanupScope.launch {
+            runCatching {
+                base.listFiles()?.forEach { child ->
+                    if (child.name.startsWith("jellyfin_image_cache_v2_purge_")) {
+                        runCatching { child.deleteRecursively() }
+                    }
+                }
+            }
+        }
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun defaultImageLoader(): ImageLoader {
         defaultLoaderRef?.let { return it }
         synchronized(cacheLock) {
             defaultLoaderRef?.let { return it }
-            val cacheDir = File(baseCacheRoot(), "image_cache").apply { mkdirs() }
+            val cacheDir = File(baseCacheRoot(), "image_cache")
             val loader = ImageLoader.Builder(PlatformContext.INSTANCE)
                 .components {
                     add(dialbirdOkHttpFetcherFactory { IptvHttpClient.createArtworkHttpClient() })
@@ -77,6 +99,7 @@ open class JvmPlatformArtworkHost(
                         .build()
                 }
                 .diskCache {
+                    cacheDir.mkdirs()
                     DiskCache.Builder()
                         .directory(cacheDir.toOkioPath())
                         .maxSizeBytes(64L * 1024L * 1024L)
@@ -104,11 +127,15 @@ open class JvmPlatformArtworkHost(
             if (lockedCur != null && lockedOrigin != null && IptvHttpClient.sameOrigin(lockedOrigin, allowedOrigin)) {
                 return lockedCur
             }
+            val baseRoot = baseCacheRoot()
+            val cacheDir = File(baseRoot, "jellyfin_image_cache_v2")
             if (lockedCur != null) {
                 runCatching { lockedCur.memoryCache?.clear() }
                 runCatching { lockedCur.shutdown() }
+                purgeDirectoryAsync(cacheDir)
+            } else {
+                sweepStalePurgeDirsAsync(baseRoot)
             }
-            val cacheDir = File(baseCacheRoot(), "jellyfin_image_cache_v2").apply { mkdirs() }
             val created = ImageLoader.Builder(PlatformContext.INSTANCE)
                 .components {
                     add(dialbirdOkHttpFetcherFactory { IptvHttpClient.createJellyfinArtworkHttpClient(allowedOrigin) })
@@ -121,6 +148,7 @@ open class JvmPlatformArtworkHost(
                         .build()
                 }
                 .diskCache {
+                    cacheDir.mkdirs()
                     DiskCache.Builder()
                         .directory(cacheDir.toOkioPath())
                         .maxSizeBytes(32L * 1024L * 1024L)
@@ -163,11 +191,11 @@ open class JvmPlatformArtworkHost(
                 runCatching { cur.memoryCache?.clear() }
                 runCatching { cur.shutdown() }
             }
+            purgeDirectoryAsync(File(baseCacheRoot(), "jellyfin_image_cache_v2"))
         }
     }
 
     fun shutdown() {
-        cleanupScope.cancel()
         shutdownJellyfinImageLoader()
         synchronized(cacheLock) {
             val cur = defaultLoaderRef
@@ -177,6 +205,7 @@ open class JvmPlatformArtworkHost(
                 runCatching { cur.shutdown() }
             }
         }
+        cleanupScope.cancel()
     }
 }
 

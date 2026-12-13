@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="vod_library_heading">लाइब्रेरी</string>
+    <string name="guide_compact_layout">छोटी गाइड</string>
+    <string name="guide_show_spotlight">प्रीव्यू दिखाएँ</string>
+    <string name="library_minutes_left">%1$d मिनट शेष</string>
+</resources>

@@ -1,6 +1,6 @@
 package com.dialbird.app.ui.onboarding
 
-import androidx.compose.foundation.Image
+import com.dialbird.app.ui.theme.PlayBird
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -13,9 +13,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.ui.*
 import com.dialbird.app.ui.theme.*
 import com.dialbird.shared.ui.generated.resources.*
@@ -26,7 +29,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
 
 private enum class DemoPage { SETUP, GUIDE, WATCH }
@@ -43,7 +45,10 @@ internal fun LocalTvDemo(onExit: () -> Unit) {
         }
     }
     PlatformBackHandler(enabled = true) { back() }
-    LaunchedEffect(page) { runCatching { focus.requestFocus() } }
+    LaunchedEffect(page) {
+        withFrameNanos { }
+        focus.requestFocusSafely()
+    }
 
     Box(
         Modifier.fillMaxSize().background(DialbirdObsidian).safeDrawingPadding().padding(16.dp),
@@ -59,7 +64,7 @@ internal fun LocalTvDemo(onExit: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Image(painterResource(Res.drawable.dialbird_mark), null, Modifier.size(44.dp))
+                PlayBird(Modifier.size(44.dp))
                 Text(
                     stringResource(if (setup) Res.string.demo_title else Res.string.nav_tv_guide),
                     style = MaterialTheme.typography.headlineSmall,
@@ -74,7 +79,7 @@ internal fun LocalTvDemo(onExit: () -> Unit) {
             ) {
                 Text(
                     stringResource(if (setup) Res.string.demo_source else Res.string.demo_channel),
-                    color = DialbirdGold,
+                    color = DialbirdAccentText,
                     fontWeight = FontWeight.SemiBold,
                 )
                 if (setup) {
@@ -84,7 +89,8 @@ internal fun LocalTvDemo(onExit: () -> Unit) {
                         Column(Modifier.weight(1f)) {
                             Text(stringResource(Res.string.common_now), color = DialbirdLiveGreen)
                             Text(stringResource(Res.string.demo_clip), color = DialbirdWhite, fontWeight = FontWeight.Bold)
-                            Text("00:15", color = DialbirdTextMuted)
+                            val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+                            Text(LocaleFormatters.formatDuration(15_000L, isRtl = isRtl), color = DialbirdTextMuted)
                         }
                         Column(Modifier.weight(1f)) {
                             Text(stringResource(Res.string.player_next_program), color = DialbirdTextMuted)

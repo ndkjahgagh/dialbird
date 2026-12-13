@@ -152,6 +152,7 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
         val nextGen = prepGenSeq.incrementAndGet()
         _slots.update { cur ->
             val prev = cur[slotId]
+            val sameChannel = prev != null && prev.channelId == config.channelId
             val next = (prev ?: PlayerSlotState(slotId = slotId)).copy(
                 slotId = slotId,
                 channelId = config.channelId,
@@ -170,6 +171,10 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
                 preferExtensionAudio = config.preferExtensionAudio,
                 hasMediaItem = streamUrl.isNotBlank(),
                 hasMediaSession = config.enableMediaSession,
+                formatFlipAttempted = if (sameChannel) prev.formatFlipAttempted else false,
+                audioExtensionRetryAttempted = if (sameChannel) prev.audioExtensionRetryAttempted else false,
+                codecRetryAttempted = if (sameChannel) prev.codecRetryAttempted else false,
+                jellyfinTranscodeFallbackAttempted = if (sameChannel) prev.jellyfinTranscodeFallbackAttempted else false,
                 backupDnsAttempted = config.backupDnsAttempted,
                 isConnecting = true,
                 audioGainPercent = config.engineConfig.clampedAudioGainPercent,

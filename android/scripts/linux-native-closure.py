@@ -4,6 +4,7 @@ from collections import deque
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -103,6 +104,18 @@ ADDITIONAL_RPM_PACKAGES = ("ca-certificates", "xdg-utils")
 RPM_64BIT_ARCHES = frozenset({"x86_64", "amd64", "aarch64", "arm64", "ppc64", "ppc64le", "s390x", "riscv64"})
 RPM_SCRIPTLETS = (("PRETRANS", "%pretrans"), ("PREIN", "%pre"), ("POSTIN", "%post"),
                   ("PREUN", "%preun"), ("POSTUN", "%postun"), ("POSTTRANS", "%posttrans"))
+ALLOWED_RPM_SCRIPTLET_PROGRAMS = frozenset({
+    "",
+    "/bin/sh",
+    "/bin/bash",
+    "/usr/bin/sh",
+    "/usr/bin/bash",
+    "/bin/lua",
+    "/usr/bin/lua",
+    "/sbin/ldconfig",
+    "/usr/sbin/ldconfig",
+    "<lua>",
+})
 RPM_HEADER_TAGS = ("NAME", "VERSION", "RELEASE", "EPOCH", "SUMMARY", "LICENSE", "VENDOR", "URL", "GROUP",
                    "PACKAGER", "ARCH")
 RPMFILE_CONFIG = 1 << 0
@@ -302,11 +315,19 @@ def rpm_package_requires(path) -> set[str]:
 
 
 def _spec_value(value: str) -> str:
+    if any(ch in value for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"Unsupported control character in RPM spec header value {value!r}")
     return value.replace("%", "%%")
 
 
+def _spec_multiline(value: str) -> str:
+    if "\x00" in value:
+        raise ValueError("Unsupported NUL byte in RPM spec multiline section")
+    return value.replace("\r\n", "\n").replace("\r", "\n").replace("%", "%%")
+
+
 def _spec_path(path: str) -> str:
-    if any(ch in path for ch in '"\\\n*?[]{}'):
+    if any(ch in path for ch in '"\\\r\n\x00*?[]{}'):
         raise ValueError(f"Unsupported character in packaged path {path!r}")
     return '"' + path.replace("%", "%%") + '"'
 
@@ -324,8 +345,11 @@ def build_rpm_spec(header, description, prefixes, provides, requires, scriptlets
         f"Version: {_spec_value(header['VERSION'])}",
         f"Release: {_spec_value(header['RELEASE'])}",
     ]
-    if header.get("EPOCH"):
-        lines.append(f"Epoch: {header['EPOCH']}")
+    epoch = header.get("EPOCH")
+    if epoch:
+        if not re.fullmatch(r"\d+", str(epoch)):
+            raise ValueError(f"Invalid non-integer RPM Epoch: {epoch!r}")
+        lines.append(f"Epoch: {epoch}")
     lines.append(f"Summary: {_spec_value(header.get('SUMMARY') or header['NAME'])}")
     lines.append(f"License: {_spec_value(header.get('LICENSE') or 'Unknown')}")
     for tag, key in (("Vendor", "VENDOR"), ("URL", "URL"), ("Group", "GROUP"), ("Packager", "PACKAGER")):
@@ -334,18 +358,27 @@ def build_rpm_spec(header, description, prefixes, provides, requires, scriptlets
     lines += [f"Prefix: {_spec_value(prefix)}" for prefix in prefixes]
     lines.append("AutoReqProv: no")
     lines += [f"Provides: {_spec_value(entry)}" for entry in provides]
-    lines += [f"Requires: {entry}" for entry in requires]
-    lines += ["", "%description", _spec_value(description or header.get("SUMMARY") or header["NAME"]), ""]
-    staging = str(staging_dir).replace("%", "%%")
-    lines += ["%install", 'mkdir -p "%{buildroot}"', f'cp -a "{staging}/." "%{{buildroot}}/"', ""]
+    lines += [f"Requires: {_spec_value(entry)}" for entry in requires]
+    lines += ["", "%description", _spec_multiline(description or header.get("SUMMARY") or header["NAME"]), ""]
+    staging_src = f"{staging_dir}/."
+    if any(ch in staging_src for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"Unsupported control character in staging directory {staging_src!r}")
+    quoted_staging = shlex.quote(staging_src).replace("%", "%%")
+    lines += ["%install", 'mkdir -p "%{buildroot}"', f'cp -a -- {quoted_staging} "%{{buildroot}}/"', ""]
     for section, (program, body) in scriptlets.items():
+        if section not in {sec for _, sec in RPM_SCRIPTLETS}:
+            raise ValueError(f"Unsupported RPM scriptlet section: {section!r}")
+        if program not in ALLOWED_RPM_SCRIPTLET_PROGRAMS:
+            raise ValueError(f"Unsupported RPM scriptlet program: {program!r}")
         program_arg = "" if program in ("", "/bin/sh") else f" -p {program}"
         lines.append(f"{section}{program_arg}")
         if body:
-            lines.append(body.replace("%", "%%"))
+            lines.append(_spec_multiline(body))
         lines.append("")
     lines.append("%files")
     for mode, user, group, flags, path in files:
+        if any(ch in f"{user}{group}" for ch in (",", ")", "\r", "\n", "\x00", "%")):
+            raise ValueError(f"Unsupported character in RPM file owner {user!r}:{group!r}")
         mode_text = "-" if stat.S_ISLNK(mode) else f"{stat.S_IMODE(mode):04o}"
         attr = f"%attr({mode_text},{user},{group})"
         prefix = ""

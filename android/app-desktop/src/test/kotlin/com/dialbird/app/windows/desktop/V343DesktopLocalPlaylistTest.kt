@@ -89,7 +89,21 @@ class V343DesktopLocalPlaylistTest {
             for (id in listOf("picked", "typed")) {
                 val titles = db.channelDao().getBySource(id).map { it.title }.toSet()
                 assertTrue("$id: $titles", "News One" in titles)
-                assertTrue("$id: LAN streams inside a local playlist are allowed: $titles", "LAN Tuner" in titles)
+                // P0-08: local playlists block private-LAN stream URLs by default unless explicitly opted in.
+                assertFalse("$id: LAN streams must be blocked unless allowPrivateLanForLocalPlaylist=true: $titles", "LAN Tuner" in titles)
+                assertEquals("", db.playlistSourceDao().getById(id)!!.lastSyncError)
+            }
+
+            // Explicit opt-in allows private-LAN tuner streams inside a local M3U playlist.
+            secrets.setSecrets("picked", SourceSecrets(playlistUrl = playlist.toURI().toString(), allowPrivateLanForLocalPlaylist = true))
+            secrets.setSecrets("typed", SourceSecrets(playlistUrl = playlist.absolutePath, allowPrivateLanForLocalPlaylist = true))
+            val lanSummary = repo.syncAllEnabledSources()
+            assertEquals(lanSummary.errorMessages.joinToString(), 0, lanSummary.failedSources)
+            assertEquals(2, lanSummary.syncedSources)
+            for (id in listOf("picked", "typed")) {
+                val titles = db.channelDao().getBySource(id).map { it.title }.toSet()
+                assertTrue("$id: $titles", "News One" in titles)
+                assertTrue("$id: LAN streams must be allowed when allowPrivateLanForLocalPlaylist=true: $titles", "LAN Tuner" in titles)
                 assertEquals("", db.playlistSourceDao().getById(id)!!.lastSyncError)
             }
 

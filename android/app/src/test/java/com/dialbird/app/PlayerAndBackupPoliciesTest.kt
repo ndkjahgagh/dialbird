@@ -410,7 +410,8 @@ class PlayerAndBackupPoliciesTest {
         )
         assertEquals(PlaybackEventDisposition.RELOAD_SAME_URL_ZERO_PENALTY, otherChanDisp)
 
-        // maxCodecExhaustedAttempts = 2 allows two reloads before giving up
+        // maxCodecExhaustedAttempts = 2 allows two reloads when codecRetryAlreadyAttempted = false,
+        // and immediately gives up when codecRetryAlreadyAttempted = true (P1-46).
         val (c1, _) = cb.classifyPlaybackEndingOrError(
             streamUrl = "http://provider.example/play.php?id=200",
             isCodecResourceExhausted = true,
@@ -420,18 +421,25 @@ class PlayerAndBackupPoliciesTest {
         val (c2, _) = cb.classifyPlaybackEndingOrError(
             streamUrl = "http://provider.example/play.php?id=200",
             isCodecResourceExhausted = true,
-            codecRetryAlreadyAttempted = true,
+            codecRetryAlreadyAttempted = false,
             nowMs = 31_000L,
         )
         val (c3, _) = cb.classifyPlaybackEndingOrError(
             streamUrl = "http://provider.example/play.php?id=200",
             isCodecResourceExhausted = true,
-            codecRetryAlreadyAttempted = true,
+            codecRetryAlreadyAttempted = false,
             nowMs = 32_000L,
+        )
+        val (cAlreadyRetried, _) = cb.classifyPlaybackEndingOrError(
+            streamUrl = "http://provider.example/play.php?id=201",
+            isCodecResourceExhausted = true,
+            codecRetryAlreadyAttempted = true,
+            nowMs = 33_000L,
         )
         assertEquals(PlaybackEventDisposition.RELOAD_SAME_URL_ZERO_PENALTY, c1)
         assertEquals(PlaybackEventDisposition.RELOAD_SAME_URL_ZERO_PENALTY, c2)
         assertEquals(PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE, c3)
+        assertEquals(PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE, cAlreadyRetried)
     }
 
     @Test

@@ -107,9 +107,11 @@ class PeriodicSyncWorker(
             plexSecretsInit.exceptionOrNull()?.let { if (it is CancellationException) throw it }
         }
 
+        var plexFailed = false
         if (flags.plexEnabled && plexCfg.isConfigured) {
             val plexPass = runSuspendCatching { runPlexSyncAndSmartDownloads(prefs, db, plexCfg) }
             plexPass.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            plexFailed = plexPass.isFailure || plexPass.getOrDefault(false) == false
             if (isStopped) return Result.retry()
         }
 
@@ -119,24 +121,23 @@ class PeriodicSyncWorker(
             truncate = !com.dialbird.app.data.sync.PlaybackActivityGate.isPlaybackActiveNow(),
         )
 
-        return when {
-            summary == null -> Result.success()
-            summary.syncedSources > 0 || summary.failedSources == 0 -> Result.success()
-            runAttemptCount < 3 -> Result.retry()
-            else -> Result.failure()
-        }
+        return resolveWorkerResult(
+            summary = summary,
+            plexFailed = plexFailed,
+            runAttemptCount = runAttemptCount,
+        )
     }
 
     private suspend fun runPlexSyncAndSmartDownloads(
         prefs: android.content.SharedPreferences,
         db: DialbirdDatabase,
         cfg: PlexConfig,
-    ) {
+    ): Boolean {
         val raceToken = resolvePlexSyncToken(cfg)
-        if (raceToken.isBlank()) return
+        if (raceToken.isBlank()) return true
         val plexClient = PlexClient()
         val racer = PlexEndpointRacer(plexClient = plexClient)
-        val winner = racer.raceBestEndpoint(config = cfg, token = raceToken) ?: return
+        val winner = racer.raceBestEndpoint(config = cfg, token = raceToken) ?: return false
         val model = Build.MODEL.orEmpty().trim()
         val deviceName = if (model.isNotEmpty()) "Dialbird ($model)" else "Dialbird"
 
@@ -152,7 +153,7 @@ class PeriodicSyncWorker(
                 shouldContinue = { !isStopped },
             )
         }
-        if (isStopped) return
+        if (isStopped) return false
 
         val downloadsDir = resolveAppDownloadsDir(applicationContext).absolutePath.toPath()
         val smartManager = PlexSmartDownloadManager(
@@ -178,6 +179,7 @@ class PeriodicSyncWorker(
                     ProfileController.allowsVodCategory(episodeItem.librarySectionTitle, profile)
             },
         )
+        return true
     }
 
     private suspend fun runIptvSyncPass(
@@ -268,15 +270,22 @@ class PeriodicSyncWorker(
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: UserProfileEntity.DEFAULT_ID
-        val activeProfile = db.userProfileDao().getById(savedProfileId)
+        val allProfiles = runSuspendCatching { db.userProfileDao().getAll() }.getOrDefault(emptyList())
+        val activeProfile = allProfiles.firstOrNull { it.id == savedProfileId }
+            ?: db.userProfileDao().getById(savedProfileId)
+            ?: allProfiles.firstOrNull { it.id == UserProfileEntity.DEFAULT_ID }
             ?: db.userProfileDao().getById(UserProfileEntity.DEFAULT_ID)
         val sharedParentRules = activeProfile?.let { ParentalGate.effectiveRules(rawParentRules, it) } ?: rawParentRules
+        // Evaluate household Auto-DVR rules against their owning (primary/adult) profile rather than
+        // whichever transient UI profile (e.g. a Kids profile) happened to be active before sleep (APP-P1-5).
+        val autoDvrOwnerProfile = resolveAutoDvrOwnerProfile(allProfiles, activeProfile)
+        val autoDvrParentRules = autoDvrOwnerProfile?.let { ParentalGate.effectiveRules(rawParentRules, it) } ?: rawParentRules
         var cachedAllSources: List<PlaylistSourceEntity>? = null
         var cachedChannels: List<ChannelEntity>? = null
         var cachedChannelPrefs: Map<String, com.dialbird.app.data.db.ChannelPrefEntity>? = null
 
         // Evaluate enabled Auto-DVR rules against newly refreshed EPG programs in background only when DVR is enabled.
-        if (flags.dvrEnabled && activeProfile != null) {
+        if (flags.dvrEnabled && autoDvrOwnerProfile != null) {
             val autoDvrPass = runSuspendCatching {
                 val autoDvrRules = db.autoDvrRuleDao().getEnabled()
                 if (autoDvrRules.isNotEmpty()) {
@@ -335,8 +344,10 @@ class PeriodicSyncWorker(
                         channelPrefs = channelPrefs,
                         parentAllows = { ch ->
                             val customGrp = channelPrefs[ch.channelId]?.customGroup
-                            ParentalGate.allowsChannel(ch, sharedParentRules, customGrp) &&
-                                ProfileController.allowsChannel(ch, activeProfile, customGrp, allSourcesById[ch.sourceId]?.sourceType)
+                            val source = allSourcesById[ch.sourceId]
+                            source?.enabled == true &&
+                                ParentalGate.allowsChannel(ch, autoDvrParentRules, customGrp) &&
+                                ProfileController.allowsChannel(ch, autoDvrOwnerProfile, customGrp, source.sourceType)
                         },
                         teamAliasesByQuery = teamAliases,
                         winningSourceByChannelId = winningSourceByCh,
@@ -513,6 +524,31 @@ class PeriodicSyncWorker(
         internal fun resolvePlexSyncToken(cfg: PlexConfig): String {
             if (cfg.homeSessionLocked) return ""
             return cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)
+        }
+
+        internal fun resolveAutoDvrOwnerProfile(
+            allProfiles: List<UserProfileEntity>,
+            fallbackProfile: UserProfileEntity?,
+        ): UserProfileEntity? {
+            return allProfiles.firstOrNull { it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile }
+                ?: allProfiles.firstOrNull { !it.isKidsProfile && it.allowedGroupsJson.isNullOrBlank() }
+                ?: allProfiles.firstOrNull { !it.isKidsProfile }
+                ?: allProfiles.firstOrNull { it.id == UserProfileEntity.DEFAULT_ID }
+                ?: fallbackProfile
+        }
+
+        internal fun resolveWorkerResult(
+            summary: SyncSummary?,
+            plexFailed: Boolean,
+            runAttemptCount: Int,
+        ): Result = when {
+            summary == null && !plexFailed -> Result.success()
+            summary == null && plexFailed -> if (runAttemptCount < 3) Result.retry() else Result.failure()
+            summary != null && (summary.syncedSources > 0 || summary.failedSources == 0) && !plexFailed -> Result.success()
+            summary != null && (summary.syncedSources > 0 || summary.failedSources == 0) && plexFailed ->
+                if (runAttemptCount < 3) Result.retry() else Result.failure()
+            runAttemptCount < 3 -> Result.retry()
+            else -> Result.failure()
         }
 
         internal fun readModuleFlags(prefs: android.content.SharedPreferences): WorkerModuleFlags {

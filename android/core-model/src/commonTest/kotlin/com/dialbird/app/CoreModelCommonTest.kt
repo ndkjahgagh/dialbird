@@ -158,9 +158,27 @@ class CoreModelCommonTest {
         assertTrue(sealed.startsWith(StreamFieldCipher.PREFIX))
         assertTrue(StreamFieldCipher.isSealed(sealed))
         assertEquals("https://cdn.example/live/123.ts", StreamFieldCipher.open(sealed, secrets))
-        // Legacy v1 envelope still opens even when caller passes channel/source AAD
+        // Legacy v1 envelope rejects non-empty AAD by default (P1-07) and requires explicit opt-in
         val aad = "src_1|ch_1".encodeToByteArray()
-        assertEquals("https://cdn.example/live/123.ts", StreamFieldCipher.open(sealed, secrets, aad))
+        assertFailsWith<IOException> {
+            StreamFieldCipher.open(sealed, secrets, aad)
+        }
+        assertEquals(
+            "https://cdn.example/live/123.ts",
+            StreamFieldCipher.open(sealed, secrets, aad, allowLegacyV1WithoutAad = true),
+        )
+        // Unsealed plaintext is rejected by default when a streamStorageKey is configured
+        assertFailsWith<IOException> {
+            StreamFieldCipher.open("https://cdn.example/live/123.ts", secrets)
+        }
+        assertEquals(
+            "https://cdn.example/live/123.ts",
+            StreamFieldCipher.open("https://cdn.example/live/123.ts", secrets, allowLegacyPlaintext = true),
+        )
+        assertEquals(
+            "https://cdn.example/live/123.ts",
+            StreamFieldCipher.open("https://cdn.example/live/123.ts", SourceSecrets()),
+        )
 
         // V2 AAD-bound envelope requires matching AAD
         val sealedV2 = cipher.seal("https://cdn.example/live/123.ts", aad)
@@ -183,7 +201,14 @@ class CoreModelCommonTest {
         assertFailsWith<IOException> { PureAes256Gcm.open(pureKey, pureIv, tampered) }
 
         assertEquals("2026-12-03", SourceExpiryPolicy.formatLocalDateIso(LocalDate(2026, 12, 3)))
-        assertEquals(SourceExpiryStatus.EXPIRING_SOON, SourceExpiryPolicy.classify(expiryEpochSec = 1000L, nowEpochSec = 900L))
+        assertEquals(
+            SourceExpiryStatus.EXPIRING_SOON,
+            SourceExpiryPolicy.classify(expiryEpochSec = 1_800_000_100L, nowEpochSec = 1_800_000_000L),
+        )
+        assertEquals(
+            SourceExpiryStatus.NONE,
+            SourceExpiryPolicy.classify(expiryEpochSec = 1L, nowEpochSec = 1_800_000_000L),
+        )
         assertEquals(429, DispatcharrHttpException(429).code)
         val eod = SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec("2028-02-29", TimeZone.UTC)
         assertEquals("2028-02-29", SourceExpiryPolicy.formatEpochSecToIsoDate(eod, TimeZone.UTC))

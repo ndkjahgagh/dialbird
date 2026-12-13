@@ -17,15 +17,14 @@ class VerifiedStreamStatsStore(
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val lock = Any()
+    private val loadLock = Any()
     private val entries = BoundedLruMap<VerifiedStreamStats>(MAX_ENTRIES)
     @Volatile
     private var loaded = false
 
     fun load(nowMs: Long = System.currentTimeMillis()): Map<String, VerifiedStreamStats> {
+        ensureLoadedOffLock(nowMs)
         synchronized(lock) {
-            if (!loaded && storageFile != null) {
-                loadLockedInternal(nowMs)
-            }
             return snapshotLocked(nowMs)
         }
     }
@@ -40,13 +39,11 @@ class VerifiedStreamStatsStore(
         nowMs: Long = System.currentTimeMillis(),
     ): Boolean {
         if (channelId.isBlank() || width <= 0 || height <= 0) return false
+        ensureLoadedOffLock(nowMs)
         val cleanHdr = normalizeHdrLabel(hdrFormat)
         val titleHash = channelTitle.hashCode()
         val safeFps = fps.coerceAtLeast(0)
         synchronized(lock) {
-            if (!loaded && storageFile != null) {
-                loadLockedInternal(nowMs)
-            }
             val cur = entries[channelId]
             val unchanged = cur != null &&
                 cur.width == width &&
@@ -75,11 +72,9 @@ class VerifiedStreamStatsStore(
         nowMs: Long = System.currentTimeMillis(),
     ): VerifiedStreamStats? {
         if (channelId.isBlank()) return null
+        ensureLoadedOffLock(nowMs)
         val titleHash = channelTitle.hashCode()
         synchronized(lock) {
-            if (!loaded && storageFile != null) {
-                loadLockedInternal(nowMs)
-            }
             val s = entries[channelId] ?: return null
             if (s.titleHash != titleHash || nowMs - s.observedAtMs > MAX_AGE_MS) {
                 entries.remove(channelId)
@@ -90,25 +85,49 @@ class VerifiedStreamStatsStore(
         }
     }
 
-    fun snapshot(nowMs: Long = System.currentTimeMillis()): Map<String, VerifiedStreamStats> =
-        synchronized(lock) {
-            if (!loaded && storageFile != null) {
-                loadLockedInternal(nowMs)
-            }
+    fun snapshot(nowMs: Long = System.currentTimeMillis()): Map<String, VerifiedStreamStats> {
+        ensureLoadedOffLock(nowMs)
+        return synchronized(lock) {
             snapshotLocked(nowMs)
         }
+    }
 
-    private fun loadLockedInternal(nowMs: Long) {
-        loaded = true
-        val f = storageFile ?: return
-        if (!f.isFile || f.length() !in 1L..MAX_DISK_BYTES) return
-        val decoded = runCatching {
-            json.decodeFromString<Map<String, VerifiedStreamStats>>(f.readText(Charsets.UTF_8))
-        }.getOrNull() ?: return
-        entries.clear()
-        for ((k, v) in decoded) {
-            if (v.width > 0 && v.height > 0 && nowMs - v.observedAtMs <= MAX_AGE_MS) {
-                entries[k] = v
+    fun flush() {
+        if (asyncPersist) AtomicJsonFileWriter.flush()
+    }
+
+    private fun ensureLoadedOffLock(nowMs: Long) {
+        if (loaded) return
+        val f = storageFile
+        if (f == null) {
+            loaded = true
+            return
+        }
+        synchronized(loadLock) {
+            if (loaded) return
+            val decoded = if (f.isFile && f.length() in 1L..MAX_DISK_BYTES) {
+                runCatching {
+                    json.decodeFromString<Map<String, VerifiedStreamStats>>(f.readText(Charsets.UTF_8))
+                }.getOrNull()
+            } else {
+                null
+            }
+            synchronized(lock) {
+                if (!loaded) {
+                    if (decoded != null) {
+                        val existing = entries.toMap()
+                        entries.clear()
+                        for ((k, v) in decoded) {
+                            if (v.width > 0 && v.height > 0 && nowMs - v.observedAtMs <= MAX_AGE_MS) {
+                                entries[k] = v
+                            }
+                        }
+                        for ((k, v) in existing) {
+                            entries[k] = v
+                        }
+                    }
+                    loaded = true
+                }
             }
         }
     }
@@ -132,8 +151,11 @@ class VerifiedStreamStatsStore(
         runCatching {
             var encoded = json.encodeToString(entries.toMap())
             while (encoded.toByteArray(Charsets.UTF_8).size > MAX_DISK_BYTES && entries.isNotEmpty()) {
-                val eldestKey = entries.keys.firstOrNull() ?: break
-                entries.remove(eldestKey)
+                val dropCount = maxOf(1, entries.keys.size / 10)
+                repeat(dropCount) {
+                    val eldestKey = entries.keys.firstOrNull() ?: return@repeat
+                    entries.remove(eldestKey)
+                }
                 encoded = json.encodeToString(entries.toMap())
             }
             if (encoded.toByteArray(Charsets.UTF_8).size > MAX_DISK_BYTES) return

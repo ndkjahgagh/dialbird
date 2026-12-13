@@ -29,6 +29,9 @@ class FeedHealthStore {
                 while (rec.recentFailuresMs.isNotEmpty() && (nowMs - rec.recentFailuresMs.first()) > 600_000L) {
                     rec.recentFailuresMs.removeFirst()
                 }
+                while (rec.recentFailuresMs.size >= MAX_RECENT_FAILURES_PER_CHANNEL) {
+                    rec.recentFailuresMs.removeFirst()
+                }
                 rec.recentFailuresMs.addLast(nowMs)
                 val durMs = maxOf(60_000L, penaltySec * 1000L)
                 rec.softPenaltyUntilMs = maxOf(rec.softPenaltyUntilMs, nowMs + durMs)
@@ -124,5 +127,9 @@ class FeedHealthStore {
             }
         }
         return out
+    }
+
+    companion object {
+        private const val MAX_RECENT_FAILURES_PER_CHANNEL = 32
     }
 }

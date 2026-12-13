@@ -108,6 +108,10 @@ class ConfigBackupCodecCapsAndFtsSanitizerTest {
         assertNull(FtsQuerySanitizer.sanitize("   "))
         assertNull(FtsQuerySanitizer.sanitize("*** \"\" ()"))
         assertNull(FtsQuerySanitizer.sanitize("AND OR NOT NEAR NEAR/3"))
+        // P1-47: Caps-Lock TV remote queries preserve words like NOT/OR/AND as harmless lowercase literals.
+        assertEquals("not AND dead AND yet", FtsQuerySanitizer.sanitize("NOT DEAD YET"))
+        assertEquals("us AND or AND them", FtsQuerySanitizer.sanitize("US OR THEM"))
+        assertEquals("espn* AND news*", FtsQuerySanitizer.sanitize(FtsQuerySanitizer.sanitize("espn* AND news*")!!))
     }
 
     @Test

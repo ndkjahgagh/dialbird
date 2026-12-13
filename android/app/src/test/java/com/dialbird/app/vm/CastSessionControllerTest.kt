@@ -90,16 +90,25 @@ class CastSessionControllerTest {
         var idle = false
         var awaitingHydration = false
         var sessionId: String? = "sid-1"
+        var deviceId: String? = "cast-dev-1"
         var activeRemoteMedia = false
         val calls = mutableListOf<String>()
 
-        fun connect() { stateFlow.value = stateFlow.value.copy(connectionState = CastConnectionState.CONNECTED) }
+        fun connect(devId: String = deviceId.orEmpty(), devName: String = stateFlow.value.deviceName.ifBlank { "Living Room TV" }) {
+            deviceId = devId.ifBlank { null }
+            stateFlow.value = stateFlow.value.copy(
+                connectionState = CastConnectionState.CONNECTED,
+                deviceName = devName,
+                deviceId = devId,
+            )
+        }
 
         override fun currentRemoteTargetRef() = remoteRef
         override fun currentRemoteContentHash() = remoteHash
         override fun isRemoteMediaIdle() = idle
         override fun isAwaitingResumeHydration() = awaitingHydration
         override fun currentSessionId() = sessionId
+        override fun currentDeviceId() = deviceId
         override fun initializeIfAllowed(isTvDevice: Boolean) { calls += "init" }
         override fun hasActiveRemoteMedia() = activeRemoteMedia
         override fun load(payload: CastMediaPayload): Boolean { calls += "load"; return true }
@@ -122,13 +131,14 @@ class CastSessionControllerTest {
     private class FakePrefs : CastPrefs {
         var sid: String? = null
         var json: String? = null
-        var ack = false
+        val scopedAcks = LinkedHashSet<String>()
+        val ack: Boolean get() = scopedAcks.isNotEmpty()
         override fun lastCastSessionId() = sid
         override fun lastCastRefJson() = json
         override fun clearLastCastRef() { sid = null; json = null }
         override fun putLastCastRef(json: String, sessionId: String) { this.json = json; sid = sessionId }
-        override fun isCastWarningAcknowledged() = ack
-        override fun acknowledgeCastWarning() { ack = true }
+        override fun isCastWarningAcknowledged(scopeKey: String) = scopeKey in scopedAcks
+        override fun acknowledgeCastWarning(scopeKey: String) { scopedAcks += scopeKey }
     }
 
     private class FakeHost : CastHost {
@@ -591,6 +601,33 @@ class CastSessionControllerTest {
         assertEquals(listOf(NavSection.SETTINGS), e2.host.sections)
         assertFalse(e2.cast.hasAcknowledgedCastWarning())
         assertTrue(e2.host.executed.isEmpty())
+    }
+
+    @Test
+    fun warningAckScopedByProfileAndDeviceIdNeverFriendlyNameAndFailsClosedOnBlankDeviceId() = runTest(dispatcher) {
+        val e = env(MainUiState(showCastCredentialWarning = true))
+        e.device.connect(devId = "chromecast-uuid-1", devName = "Living Room TV")
+        assertFalse(e.cast.hasAcknowledgedCastWarning())
+        e.cast.acknowledgeCastWarning()
+        assertTrue(e.cast.hasAcknowledgedCastWarning())
+
+        // Spoofed receiver advertising the exact same friendlyName with a different deviceId must NOT inherit trust.
+        e.device.connect(devId = "rogue-uuid-2", devName = "Living Room TV")
+        assertFalse(e.cast.hasAcknowledgedCastWarning())
+
+        // Blank deviceId must fail closed and never persist trust under any fallback key.
+        e.device.connect(devId = "", devName = "Living Room TV")
+        assertFalse(e.cast.hasAcknowledgedCastWarning())
+        val scopesBefore = e.prefs.scopedAcks.toSet()
+        e.cast.acknowledgeCastWarning()
+        assertEquals(scopesBefore, e.prefs.scopedAcks)
+        assertFalse(e.cast.hasAcknowledgedCastWarning())
+
+        // Cross-profile isolation on the exact same deviceId.
+        e.device.connect(devId = "chromecast-uuid-1", devName = "Living Room TV")
+        assertTrue(e.cast.hasAcknowledgedCastWarning())
+        e.ui.update { it.copy(activeProfile = it.activeProfile.copy(id = "profile_other", name = "Other")) }
+        assertFalse(e.cast.hasAcknowledgedCastWarning())
     }
 
     @Test

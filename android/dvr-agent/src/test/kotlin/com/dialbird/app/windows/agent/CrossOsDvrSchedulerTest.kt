@@ -38,7 +38,7 @@ class CrossOsDvrSchedulerTest {
             writeText("stub")
         }
         try {
-            val paths = WindowsPlatformPaths.detect(dataDir).ensureDirectories()
+            val paths = WindowsPlatformPaths.detect(dataDir)
             val commands = ArrayList<List<String>>()
             val scheduler = LinuxSystemdScheduler(
                 paths = paths,
@@ -159,7 +159,7 @@ class CrossOsDvrSchedulerTest {
             writeText("stub")
         }
         try {
-            val paths = WindowsPlatformPaths.detect(dataDir).ensureDirectories()
+            val paths = WindowsPlatformPaths.detect(dataDir)
             val commands = ArrayList<List<String>>()
             val scheduler = MacOsLaunchdScheduler(
                 paths = paths,
@@ -169,6 +169,7 @@ class CrossOsDvrSchedulerTest {
                     commands.add(cmd)
                     Result.success("OK")
                 },
+                domainTargetProvider = { "gui/501" },
             )
 
             val futureMs = System.currentTimeMillis() + 300_000L
@@ -212,7 +213,7 @@ class CrossOsDvrSchedulerTest {
             assertTrue(keyNames.contains("Hour"))
             assertTrue(keyNames.contains("Minute"))
 
-            assertTrue(commands.any { it == listOf("launchctl", "load", "-w", plistFile.absolutePath) })
+            assertTrue(commands.any { it == listOf("launchctl", "bootstrap", "gui/501", plistFile.absolutePath) })
             assertTrue(scheduler.queryTaskExists(label))
             assertTrue(scheduler.runTaskNow(label).isSuccess)
             assertTrue(commands.any { it == listOf("launchctl", "start", label) })
@@ -226,7 +227,8 @@ class CrossOsDvrSchedulerTest {
 
             assertTrue(scheduler.deleteRecordingTask("rec_mac-99"))
             assertFalse(plistFile.exists())
-            assertTrue(commands.any { it == listOf("launchctl", "unload", "-w", plistFile.absolutePath) })
+            assertTrue(commands.any { it == listOf("launchctl", "bootout", "gui/501/$label") })
+            assertFalse("Must never invoke deprecated launchctl unload -w", commands.any { "unload" in it || "-w" in it })
         } finally {
             rootParent.deleteRecursively()
         }

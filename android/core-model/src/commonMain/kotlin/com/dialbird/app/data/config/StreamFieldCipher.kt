@@ -14,6 +14,8 @@ expect object PlatformCrypto {
     fun randomBytes(count: Int): ByteArray
     fun sealAesGcm(keyBytes: ByteArray, iv: ByteArray, plaintext: ByteArray): ByteArray
     fun openAesGcm(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray): ByteArray
+    fun sealAesGcmWithAad(keyBytes: ByteArray, iv: ByteArray, plaintext: ByteArray, aad: ByteArray): ByteArray
+    fun openAesGcmWithAad(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray, aad: ByteArray): ByteArray
     fun sha256(data: ByteArray): ByteArray
     fun pbkdf2HmacSha256(password: CharArray, salt: ByteArray, iterations: Int, keyBitLen: Int): ByteArray
     fun constantTimeEquals(a: ByteArray, b: ByteArray): Boolean
@@ -29,6 +31,15 @@ interface AppleAesGcmDelegate {
     fun seal(keyBytes: ByteArray, iv: ByteArray, plaintext: ByteArray): ByteArray?
     fun open(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray): ByteArray?
     fun pbkdf2HmacSha256(password: String, salt: ByteArray, iterations: Int, keyBitLen: Int): ByteArray? = null
+}
+
+/**
+ * Extended Apple CryptoKit delegate supporting AES-256-GCM Additional Authenticated Data (AAD)
+ * without breaking backwards compatibility on [AppleAesGcmDelegate].
+ */
+interface AppleAesGcmAadDelegate : AppleAesGcmDelegate {
+    fun sealWithAad(keyBytes: ByteArray, iv: ByteArray, plaintext: ByteArray, aad: ByteArray): ByteArray?
+    fun openWithAad(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray, aad: ByteArray): ByteArray?
 }
 
 object AppleAesGcmBridge {
@@ -56,10 +67,32 @@ class StreamFieldCipher @OptIn(ExperimentalEncodingApi::class) constructor(encod
         return prefix + Base64.Default.encode(iv + sealed)
     }
 
+    /** Backwards-compatible 2-arg overload (preserves ObjC/Swift selector when SKIE default-arg interop is off). */
     @OptIn(ExperimentalEncodingApi::class)
     @Throws(IOException::class, IllegalArgumentException::class)
-    fun open(value: String, aad: ByteArray = ByteArray(0)): String =
-        openWithKeyBytes(value = value, keyBytes = keyBytes, aad = aad)
+    fun open(value: String, aad: ByteArray): String =
+        openWithKeyBytes(
+            value = value,
+            keyBytes = keyBytes,
+            aad = aad,
+            allowLegacyPlaintext = false,
+            allowLegacyV1WithoutAad = false,
+        )
+
+    @OptIn(ExperimentalEncodingApi::class)
+    @Throws(IOException::class, IllegalArgumentException::class)
+    fun open(
+        value: String,
+        aad: ByteArray = ByteArray(0),
+        allowLegacyPlaintext: Boolean = false,
+        allowLegacyV1WithoutAad: Boolean = false,
+    ): String = openWithKeyBytes(
+        value = value,
+        keyBytes = keyBytes,
+        aad = aad,
+        allowLegacyPlaintext = allowLegacyPlaintext,
+        allowLegacyV1WithoutAad = allowLegacyV1WithoutAad,
+    )
 
     companion object {
         const val PREFIX = "gdt-sealed:1:"
@@ -71,12 +104,29 @@ class StreamFieldCipher @OptIn(ExperimentalEncodingApi::class) constructor(encod
         fun newKey(): String = Base64.Default.encode(PlatformAesGcm.randomBytes(32))
 
         @OptIn(ExperimentalEncodingApi::class)
-        private fun openWithKeyBytes(value: String, keyBytes: ByteArray?, aad: ByteArray): String {
+        private fun openWithKeyBytes(
+            value: String,
+            keyBytes: ByteArray?,
+            aad: ByteArray,
+            allowLegacyPlaintext: Boolean,
+            allowLegacyV1WithoutAad: Boolean,
+        ): String {
+            if (value.isEmpty()) return ""
             val (prefix, effectiveAad) = when {
                 value.startsWith(PREFIX_V2) -> PREFIX_V2 to aad
-                // Legacy v1 envelopes were always sealed without AAD.
-                value.startsWith(PREFIX) -> PREFIX to ByteArray(0)
-                else -> return value
+                // Legacy v1 envelopes were sealed without AAD; reject by default when caller requires AAD.
+                value.startsWith(PREFIX) -> {
+                    if (aad.isNotEmpty() && !allowLegacyV1WithoutAad) {
+                        throw IOException("Legacy v1 sealed field rejected when AAD is required")
+                    }
+                    PREFIX to ByteArray(0)
+                }
+                else -> {
+                    if (!allowLegacyPlaintext) {
+                        throw IOException("Unsealed plaintext field rejected by StreamFieldCipher")
+                    }
+                    return value
+                }
             }
             if (keyBytes == null || keyBytes.size != 32) {
                 throw IOException("Missing or invalid stream storage key; re-sync source")
@@ -90,15 +140,39 @@ class StreamFieldCipher @OptIn(ExperimentalEncodingApi::class) constructor(encod
             return plain.decodeToString()
         }
 
+        /** Backwards-compatible 3-arg overload (preserves ObjC/Swift selector when SKIE default-arg interop is off). */
         @OptIn(ExperimentalEncodingApi::class)
         @Throws(IOException::class, IllegalArgumentException::class)
-        fun open(value: String, secrets: SourceSecrets, aad: ByteArray = ByteArray(0)): String {
+        fun open(value: String, secrets: SourceSecrets, aad: ByteArray): String =
+            open(
+                value = value,
+                secrets = secrets,
+                aad = aad,
+                allowLegacyPlaintext = secrets.streamStorageKey.isBlank(),
+                allowLegacyV1WithoutAad = false,
+            )
+
+        @OptIn(ExperimentalEncodingApi::class)
+        @Throws(IOException::class, IllegalArgumentException::class)
+        fun open(
+            value: String,
+            secrets: SourceSecrets,
+            aad: ByteArray = ByteArray(0),
+            allowLegacyPlaintext: Boolean = secrets.streamStorageKey.isBlank(),
+            allowLegacyV1WithoutAad: Boolean = false,
+        ): String {
             val keyBytes = if (isSealed(value)) {
                 runCatching { Base64.Default.decode(secrets.streamStorageKey.trim()) }.getOrNull()
             } else {
                 null
             }
-            return openWithKeyBytes(value = value, keyBytes = keyBytes, aad = aad)
+            return openWithKeyBytes(
+                value = value,
+                keyBytes = keyBytes,
+                aad = aad,
+                allowLegacyPlaintext = allowLegacyPlaintext,
+                allowLegacyV1WithoutAad = allowLegacyV1WithoutAad,
+            )
         }
     }
 }

@@ -1,0 +1,501 @@
+package com.dialbird.app.vm.jellyfin
+
+import com.dialbird.app.ActivePlaybackTarget
+import com.dialbird.app.JellyfinSkipSegmentMode
+import com.dialbird.app.JellyfinTrickplayInfo
+import com.dialbird.app.JellyfinTrickplayTileSpec
+import com.dialbird.app.data.config.JellyfinConfig
+import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.ingest.SyncRequests
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
+import com.dialbird.app.data.net.urlEncodeFormUtf8
+import com.dialbird.app.jellyfin.JellyfinClient
+import com.dialbird.app.jellyfin.JellyfinMediaSegment
+import com.dialbird.app.jellyfin.JellyfinPlayMethod
+import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
+import com.dialbird.app.player.PlaybackConstants
+import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.vm.ControllerAccessPolicy
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * Handles Jellyfin playback session lifecycle: media segments, auto-skip, trickplay sprite specs,
+ * progress heartbeats, stopped session reporting, restore stops, and bounded shutdown flushes.
+ */
+internal class JellyfinPlaybackSessionDelegate(
+    private val ctx: JellyfinControllerContext,
+) {
+    private var jellyfinProgressJob: Job? = null
+    private var jellyfinSegmentsJob: Job? = null
+    private val autoSkippedSegmentIds = LinkedHashSet<String>()
+    private val segmentSkipLock = SynchronizedObject()
+
+    internal data class PendingStopSnapshot(
+        val client: JellyfinClient,
+        val plan: JellyfinPlaybackPlan,
+        val positionMs: Long,
+        val isTranscoding: Boolean,
+        val deviceName: String,
+        val playMethod: JellyfinPlayMethod,
+    )
+
+    val activeMediaSegments: List<JellyfinMediaSegment>
+        get() = ctx.ui.value.singlePlayer.activeMediaSegments
+
+    fun activeSkipSegment(positionMs: Long): JellyfinMediaSegment? {
+        if (positionMs < 0L) return null
+        val segments = ctx.ui.value.singlePlayer.activeMediaSegments
+        if (segments.isEmpty()) return null
+        return segments.firstOrNull { seg ->
+            seg.type.isSkippable && positionMs >= seg.startMs && positionMs < seg.endMs
+        }
+    }
+
+    fun hydrateSkipSegmentMode() {
+        val raw = ctx.prefs?.getString(PREF_JELLYFIN_SKIP_MODE, null)?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val parsed = JellyfinSkipSegmentMode.entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: return
+        if (ctx.ui.value.jellyfinSkipMode != parsed) {
+            ctx.ui.update { it.copy(jellyfinSkipMode = parsed) }
+        }
+    }
+
+    fun setSkipSegmentMode(mode: JellyfinSkipSegmentMode) {
+        if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return
+        ctx.ui.update { it.copy(jellyfinSkipMode = mode) }
+        if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return
+        ctx.prefs?.edit { putString(PREF_JELLYFIN_SKIP_MODE, mode.name) }
+    }
+
+    private fun buildTrickplayTileSpec(
+        trickplay: JellyfinTrickplayInfo,
+        positionMs: Long,
+        serverUrl: String,
+        authHeaderValue: String,
+        allowPrivateLan: Boolean,
+    ): JellyfinTrickplayTileSpec? {
+        val cleanBase = serverUrl.trim().trimEnd('/')
+        if (cleanBase.isEmpty() || !StreamUrlResolver.isSafeHttpUrl(cleanBase)) return null
+        if (!allowPrivateLan && !StreamUrlResolver.isPublicNonLanHttpUrl(cleanBase)) return null
+        if (trickplay.itemId.isBlank() || trickplay.width <= 0 || trickplay.height <= 0) return null
+
+        val cols = trickplay.tileWidth.coerceAtLeast(1)
+        val rows = trickplay.tileHeight.coerceAtLeast(1)
+        val perSheet = cols * rows
+        val interval = trickplay.intervalMs.coerceAtLeast(1000L)
+        val maxThumbIdx = (trickplay.thumbnailCount - 1).coerceAtLeast(0)
+        val rawThumbIdx = (positionMs.coerceAtLeast(0L) / interval).toInt()
+        val thumbIdx = if (trickplay.thumbnailCount > 0) rawThumbIdx.coerceIn(0, maxThumbIdx) else rawThumbIdx
+        val tileIndex = thumbIdx / perSheet
+        val indexInTile = thumbIdx % perSheet
+        val row = indexInTile / cols
+        val column = indexInTile % cols
+        val mediaSrcQuery = trickplay.mediaSourceId.trim().takeIf { it.isNotEmpty() }
+            ?.let { "?mediaSourceId=${urlEncodeFormUtf8(it)}" }
+            .orEmpty()
+        val imageUrl = "$cleanBase/Videos/${urlEncodeFormUtf8(trickplay.itemId)}/Trickplay/${trickplay.width}/$tileIndex.jpg$mediaSrcQuery"
+        return JellyfinTrickplayTileSpec(
+            imageUrl = imageUrl,
+            authHeaderValue = authHeaderValue,
+            allowPrivateLan = allowPrivateLan,
+            tileIndex = tileIndex,
+            row = row,
+            column = column,
+            tileWidthPx = trickplay.width,
+            tileHeightPx = trickplay.height,
+            gridColumns = cols,
+            gridRows = rows,
+            offsetInTileMs = positionMs.coerceAtLeast(0L) % interval,
+        )
+    }
+
+    fun buildActiveTrickplayTileSpec(positionMs: Long): JellyfinTrickplayTileSpec? {
+        val trickplay = ctx.ui.value.singlePlayer.jellyfinTrickplay ?: return null
+        val jfTarget = ctx.playback.activeTarget as? ActivePlaybackTarget.JellyfinItemTarget
+        val serverUrl = ctx.ui.value.jellyfin.serverUrl
+        val authHeader = jfTarget?.plan?.authHeaderValue.orEmpty()
+        val allowLan = jfTarget?.plan?.allowPrivateLan ?: StreamUrlResolver.isPrivateLanHostString(
+            serverUrl.toParsedHttpUrlOrNull()?.host.orEmpty(),
+        )
+        return buildTrickplayTileSpec(
+            trickplay = trickplay,
+            positionMs = positionMs,
+            serverUrl = serverUrl,
+            authHeaderValue = authHeader,
+            allowPrivateLan = allowLan,
+        )
+    }
+
+    fun evaluateAutoSkipAtPosition(
+        positionMs: Long,
+        seekTo: (Long) -> Unit,
+    ): JellyfinMediaSegment? {
+        if (ctx.ui.value.jellyfinSkipMode != JellyfinSkipSegmentMode.AUTO_SKIP) return null
+        val seg = activeSkipSegment(positionMs) ?: return null
+        val alreadySkipped = synchronized(segmentSkipLock) {
+            !autoSkippedSegmentIds.add(seg.id)
+        }
+        if (alreadySkipped) return null
+        seekTo(seg.endMs)
+        return seg
+    }
+
+    fun cancelProgressHeartbeat() {
+        jellyfinProgressJob?.cancel()
+        jellyfinProgressJob = null
+    }
+
+    fun cancelPendingJellyfinPlaybackPlan() {
+        ctx.jellyfinPlaybackPlanGen.incrementAndGet()
+        ctx.jellyfinPlaybackPlanJob?.cancel()
+        ctx.jellyfinPlaybackPlanJob = null
+        clearMediaSegments()
+    }
+
+    fun cancelAllJobs() {
+        cancelProgressHeartbeat()
+        cancelPendingJellyfinPlaybackPlan()
+    }
+
+    fun loadMediaSegmentsForPlayback(itemId: String) {
+        jellyfinSegmentsJob?.cancel()
+        jellyfinSegmentsJob = null
+        ctx.ui.update { cur ->
+            if (cur.singlePlayer.activeMediaSegments.isEmpty()) cur
+            else cur.copy(singlePlayer = cur.singlePlayer.copy(activeMediaSegments = emptyList()))
+        }
+        val cleanId = itemId.trim()
+        if (cleanId.isEmpty() || !ctx.ui.value.jellyfin.isConfigured) return
+        val sessionGen = ctx.jellyfinSessionGen.get()
+        val client = ctx.getOrCreateJellyfinClient()
+        jellyfinSegmentsJob = ctx.scope.launch {
+            val segments = withContext(ctx.ioDispatcher) {
+                val cfg = runCatching { ctx.secretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
+                if (!cfg.isConfigured || ctx.jellyfinSessionGen.get() != sessionGen) {
+                    emptyList()
+                } else {
+                    runSuspendCatching {
+                        SyncRequests.run {
+                            client.fetchMediaSegments(cfg, cleanId, ctx.jellyfinDeviceName())
+                        }
+                    }.getOrDefault(emptyList())
+                }
+            }
+            withContext(ctx.mainImmediate) {
+                val st = ctx.ui.value
+                if (ctx.jellyfinSessionGen.get() != sessionGen) return@withContext
+                if (st.singlePlayer.isSinglePlayerOpen &&
+                    st.singlePlayer.isJellyfinPlayback &&
+                    st.singlePlayer.activeChannelId == cleanId
+                ) {
+                    ctx.ui.update { cur ->
+                        cur.copy(singlePlayer = cur.singlePlayer.copy(activeMediaSegments = segments))
+                    }
+                }
+            }
+        }
+    }
+
+    fun clearMediaSegments() {
+        jellyfinSegmentsJob?.cancel()
+        jellyfinSegmentsJob = null
+        synchronized(segmentSkipLock) {
+            autoSkippedSegmentIds.clear()
+        }
+        ctx.ui.update { cur ->
+            if (cur.singlePlayer.activeMediaSegments.isEmpty() &&
+                cur.singlePlayer.jellyfinChapters.isEmpty() &&
+                cur.singlePlayer.jellyfinTrickplay == null
+            ) {
+                cur
+            } else {
+                cur.copy(
+                    singlePlayer = cur.singlePlayer.copy(
+                        activeMediaSegments = emptyList(),
+                        jellyfinChapters = emptyList(),
+                        jellyfinTrickplay = null,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun reportStoppedForRestore(
+        oldJfClient: JellyfinClient,
+        previousJellyfinForStop: JellyfinConfig,
+        prevJfTarget: ActivePlaybackTarget.JellyfinItemTarget,
+        prevJfPosMs: Long,
+        devName: String,
+    ) {
+        val effectiveMethod = JellyfinClient.resolveEffectivePlayMethod(prevJfTarget.plan, prevJfTarget.usingTranscode)
+        ctx.scope.launch(ctx.ioDispatcher) {
+            ctx.jellyfinReportMutex.withLock {
+                if (prevJfTarget.plan.playSessionId !in ctx.stoppedJellyfinSessions) {
+                    if (ctx.stoppedJellyfinSessions.size >= 32) {
+                        ctx.stoppedJellyfinSessions.iterator().let { it.next(); it.remove() }
+                    }
+                    ctx.stoppedJellyfinSessions.add(prevJfTarget.plan.playSessionId)
+                    runSuspendCatching {
+                        oldJfClient.reportPlaybackStoppedAsync(
+                            config = previousJellyfinForStop,
+                            plan = prevJfTarget.plan,
+                            positionMs = prevJfPosMs,
+                            isTranscoding = prevJfTarget.usingTranscode,
+                            deviceName = devName,
+                            playMethod = effectiveMethod,
+                        )
+                    }
+                }
+            }
+            runCatching { oldJfClient.clearCache() }
+        }
+    }
+
+    fun onPlaybackPauseChanged(isPaused: Boolean, positionMs: Long? = null) {
+        val jfTarget = (ctx.playback.activeTarget as? ActivePlaybackTarget.JellyfinItemTarget)
+            ?: (ctx.host.activeCastTarget as? ActivePlaybackTarget.JellyfinItemTarget)
+            ?: return
+        val activePlan = jfTarget.plan
+        if (activePlan.playSessionId.isBlank()) return
+        val posMs = positionMs
+            ?: (if (jfTarget === ctx.host.activeCastTarget || ctx.ui.value.cast.isConnected) {
+                ctx.host.castPositionMs().takeIf { it >= 0L }
+            } else {
+                null
+            })
+            ?: ctx.playback.slot0PositionMs()?.takeIf { it >= 0L }
+            ?: 0L
+        reportJellyfinProgressAsync(
+            plan = activePlan,
+            positionMs = posMs,
+            isPaused = isPaused,
+            isTranscoding = jfTarget.usingTranscode,
+            stopped = false,
+            playMethod = JellyfinClient.resolveEffectivePlayMethod(activePlan, jfTarget.usingTranscode),
+            audioStreamIndex = activePlan.selectedAudioStreamIndex,
+            subtitleStreamIndex = activePlan.selectedSubtitleStreamIndex,
+        )
+    }
+
+    fun startJellyfinProgressHeartbeat(target: ActivePlaybackTarget.JellyfinItemTarget) {
+        jellyfinProgressJob?.cancel()
+        if (target.plan.playSessionId.isBlank()) {
+            jellyfinProgressJob = null
+            return
+        }
+        jellyfinProgressJob = ctx.scope.launch {
+            while (isActive &&
+                ctx.host.isHostForeground() &&
+                !ctx.ui.value.cast.isConnected &&
+                ctx.ui.value.singlePlayer.isSinglePlayerOpen &&
+                ctx.playback.activeTarget is ActivePlaybackTarget.JellyfinItemTarget
+            ) {
+                delay(PROGRESS_HEARTBEAT_INTERVAL_MS)
+                if (!isActive || !ctx.host.isHostForeground() || ctx.ui.value.cast.isConnected) break
+                val curTarget = ctx.playback.activeTarget as? ActivePlaybackTarget.JellyfinItemTarget ?: break
+                if (curTarget.plan.playSessionId != target.plan.playSessionId) break
+                if (ctx.host.slot0Status() == SlotPlaybackStatus.ENDED) {
+                    val endPosMs = ctx.playback.slot0PositionMs()?.takeIf { it >= 0L }
+                        ?: curTarget.item.durationMs.takeIf { it > 0L }
+                        ?: 0L
+                    stopActiveJellyfinSessionIfNeeded(curTarget, posMs = endPosMs, isPaused = true)
+                    break
+                }
+                if (ctx.ui.value.singlePlayer.upNextCountdownSec > 0 || ctx.ui.value.singlePlayer.isPaused) {
+                    continue
+                }
+                val posMs = ctx.playback.slot0PositionMs()?.takeIf { it >= 0L } ?: 0L
+                val activePlan = curTarget.plan
+                val method = JellyfinClient.resolveEffectivePlayMethod(activePlan, curTarget.usingTranscode)
+                reportJellyfinProgressAsync(
+                    plan = activePlan,
+                    positionMs = posMs,
+                    isPaused = false,
+                    isTranscoding = curTarget.usingTranscode,
+                    stopped = false,
+                    playMethod = method,
+                    audioStreamIndex = activePlan.selectedAudioStreamIndex,
+                    subtitleStreamIndex = activePlan.selectedSubtitleStreamIndex,
+                )
+            }
+        }
+    }
+
+    fun stopActiveJellyfinSessionIfNeeded(
+        target: ActivePlaybackTarget? = ctx.playback.activeTarget,
+        posMs: Long? = null,
+        isPaused: Boolean = true,
+    ) {
+        jellyfinProgressJob?.cancel()
+        jellyfinProgressJob = null
+        clearMediaSegments()
+        val jfTarget = target as? ActivePlaybackTarget.JellyfinItemTarget ?: return
+        val activePlan = jfTarget.plan
+        if (activePlan.playSessionId.isBlank()) return
+        val reportPosMs = posMs
+            ?: (if (jfTarget === ctx.host.activeCastTarget || ctx.ui.value.cast.isConnected) {
+                ctx.host.castPositionMs().takeIf { it > 0L }
+            } else {
+                null
+            })
+            ?: ctx.playback.slot0PositionMs()?.takeIf { it >= 0L }
+            ?: ctx.jellyfinBackgroundResumePosMs.takeIf { it > 0L }
+            ?: 0L
+        reportJellyfinProgressAsync(
+            plan = activePlan,
+            positionMs = reportPosMs,
+            isPaused = isPaused,
+            isTranscoding = jfTarget.usingTranscode,
+            stopped = true,
+            playMethod = JellyfinClient.resolveEffectivePlayMethod(activePlan, jfTarget.usingTranscode),
+            audioStreamIndex = activePlan.selectedAudioStreamIndex,
+            subtitleStreamIndex = activePlan.selectedSubtitleStreamIndex,
+        )
+    }
+
+    fun reportJellyfinProgressAsync(
+        plan: JellyfinPlaybackPlan,
+        positionMs: Long,
+        isPaused: Boolean,
+        isTranscoding: Boolean,
+        stopped: Boolean,
+        playMethod: JellyfinPlayMethod? = null,
+        audioStreamIndex: Int? = plan.selectedAudioStreamIndex,
+        subtitleStreamIndex: Int? = plan.selectedSubtitleStreamIndex,
+    ) {
+        if (plan.playSessionId.isBlank()) return
+        val client = ctx.jellyfinClientInstance ?: return
+        val sessionGen = ctx.jellyfinSessionGen.get()
+        val devName = ctx.jellyfinDeviceName()
+        val effectiveMethod = JellyfinClient.resolveEffectivePlayMethod(plan, isTranscoding, playMethod)
+        ctx.scope.launch(ctx.ioDispatcher) {
+            ctx.jellyfinReportMutex.withLock {
+                val cfg = runSuspendCatching { ctx.secretStore.getJellyfinConfig() }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .getOrNull()
+                    ?: return@withLock
+                if (!cfg.isConfigured || ctx.jellyfinSessionGen.get() != sessionGen) return@withLock
+                if (plan.playSessionId in ctx.stoppedJellyfinSessions) return@withLock
+                if (stopped) {
+                    if (ctx.stoppedJellyfinSessions.size >= 32) {
+                        ctx.stoppedJellyfinSessions.iterator().let { it.next(); it.remove() }
+                    }
+                    ctx.stoppedJellyfinSessions.add(plan.playSessionId)
+                    runSuspendCatching {
+                        client.reportPlaybackStoppedAsync(
+                            config = cfg,
+                            plan = plan,
+                            positionMs = positionMs,
+                            isTranscoding = isTranscoding,
+                            deviceName = devName,
+                            playMethod = effectiveMethod,
+                            audioStreamIndex = audioStreamIndex,
+                            subtitleStreamIndex = subtitleStreamIndex,
+                        )
+                    }.onFailure { if (it is CancellationException) throw it }
+                    ctx.jellyfinHomeStale = true
+                } else {
+                    runSuspendCatching {
+                        client.reportPlaybackProgressAsync(
+                            config = cfg,
+                            plan = plan,
+                            positionMs = positionMs,
+                            isPaused = isPaused,
+                            isTranscoding = isTranscoding,
+                            deviceName = devName,
+                            playMethod = effectiveMethod,
+                            audioStreamIndex = audioStreamIndex,
+                            subtitleStreamIndex = subtitleStreamIndex,
+                        )
+                    }.onFailure { if (it is CancellationException) throw it }
+                }
+            }
+        }
+    }
+
+    fun prepareShutdownStopSnapshot(
+        isCasting: Boolean,
+        activeTarget: ActivePlaybackTarget?,
+        slot0PositionMs: Long?,
+        cancelOtherJobs: () -> Unit,
+    ): PendingStopSnapshot? {
+        val activeJfTarget = (activeTarget as? ActivePlaybackTarget.JellyfinItemTarget)
+            ?.takeIf { !isCasting }
+        val activeJfPosMs = slot0PositionMs?.takeIf { it >= 0L }
+            ?: ctx.jellyfinBackgroundResumePosMs.takeIf { it > 0L }
+            ?: 0L
+        val existingJfClient = ctx.jellyfinClientInstance
+        val devName = ctx.jellyfinDeviceName()
+        ctx.jellyfinClientInstance = null
+        ctx.jellyfinBackgroundResumePosMs = PlaybackConstants.TIME_UNSET
+        ctx.jellyfinSessionGen.incrementAndGet()
+        ctx.jellyfinAuthAttemptGen.incrementAndGet()
+        cancelOtherJobs()
+        cancelAllJobs()
+        if (activeJfTarget == null || existingJfClient == null) {
+            existingJfClient?.clearCache()
+            return null
+        }
+        val activePlan = activeJfTarget.plan
+        val effectiveMethod = JellyfinClient.resolveEffectivePlayMethod(activePlan, activeJfTarget.usingTranscode)
+        return PendingStopSnapshot(
+            client = existingJfClient,
+            plan = activePlan,
+            positionMs = activeJfPosMs,
+            isTranscoding = activeJfTarget.usingTranscode,
+            deviceName = devName,
+            playMethod = effectiveMethod,
+        )
+    }
+
+    suspend fun executeShutdownStopSnapshot(snapshot: PendingStopSnapshot) {
+        withContext(NonCancellable + ctx.ioDispatcher) {
+            withTimeoutOrNull(SHUTDOWN_STOP_TIMEOUT_MS) {
+                ctx.jellyfinReportMutex.withLock {
+                    if (snapshot.plan.playSessionId.isBlank() ||
+                        snapshot.plan.playSessionId !in ctx.stoppedJellyfinSessions
+                    ) {
+                        if (snapshot.plan.playSessionId.isNotBlank()) {
+                            if (ctx.stoppedJellyfinSessions.size >= 32) {
+                                ctx.stoppedJellyfinSessions.iterator().let { it.next(); it.remove() }
+                            }
+                            ctx.stoppedJellyfinSessions.add(snapshot.plan.playSessionId)
+                        }
+                        val cfg = runSuspendCatching { ctx.secretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
+                        if (cfg.isConfigured) {
+                            runSuspendCatching {
+                                snapshot.client.reportPlaybackStoppedAsync(
+                                    config = cfg,
+                                    plan = snapshot.plan,
+                                    positionMs = snapshot.positionMs,
+                                    isTranscoding = snapshot.isTranscoding,
+                                    deviceName = snapshot.deviceName,
+                                    playMethod = snapshot.playMethod,
+                                    audioStreamIndex = snapshot.plan.selectedAudioStreamIndex,
+                                    subtitleStreamIndex = snapshot.plan.selectedSubtitleStreamIndex,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            runCatching { snapshot.client.clearCache() }
+        }
+    }
+
+    companion object {
+        private const val PREF_JELLYFIN_SKIP_MODE = "jellyfin_skip_mode"
+        private const val PROGRESS_HEARTBEAT_INTERVAL_MS = 15_000L
+        private const val SHUTDOWN_STOP_TIMEOUT_MS = 2_500L
+    }
+}

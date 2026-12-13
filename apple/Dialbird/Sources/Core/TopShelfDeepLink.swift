@@ -4,7 +4,7 @@ import TVServices
 #endif
 
 /// Shared App Group Top Shelf sports entry consumed by `DialbirdTopShelf`.
-struct TopShelfSportsEntry: Codable, Equatable {
+struct TopShelfSportsEntry: Codable, Equatable, Sendable {
     var gameId: String
     var title: String
     var leagueLabel: String
@@ -13,7 +13,7 @@ struct TopShelfSportsEntry: Codable, Equatable {
     var artworkUrl: String? = nil
 }
 
-struct TopShelfSportsSnapshot: Codable, Equatable {
+struct TopShelfSportsSnapshot: Codable, Equatable, Sendable {
     var sportsEnabled: Bool
     var parentalRestricted: Bool
     var liveGames: [TopShelfSportsEntry]

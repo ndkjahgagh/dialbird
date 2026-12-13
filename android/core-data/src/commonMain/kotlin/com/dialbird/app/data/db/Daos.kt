@@ -21,9 +21,32 @@ object FtsQuerySanitizer {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return null
         val rawParts = trimmed.split(WHITESPACE_RE)
+        val hasLowerAlpha = trimmed.any { it.isLetter() && it.isLowerCase() }
+        val hasUpperAlpha = trimmed.any { it.isLetter() && it.isUpperCase() }
+        val allCapsInput = hasUpperAlpha && !hasLowerAlpha
+        val nonOpWordPresent = rawParts.any { part ->
+            if (part == "AND" || part == "OR" || part == "NOT" || NEAR_OP_RE.matches(part)) {
+                false
+            } else {
+                part.split(TOKEN_SPLIT_RE).any { sub ->
+                    val core = sub.replace("*", "")
+                    core.isNotEmpty() &&
+                        core != "AND" &&
+                        core != "OR" &&
+                        core != "NOT" &&
+                        !NEAR_OP_RE.matches(core)
+                }
+            }
+        }
+        // Preserve Caps-Lock user searches like "NOT DEAD YET" or "US OR THEM" as lowercase literals (P1-47),
+        // while still stripping standalone FTS4 operators from operator-only inputs and keeping
+        // pre-formatted "espn* AND news*" re-sanitization idempotent.
+        val preserveCapsOperatorsAsLiterals = allCapsInput && nonOpWordPresent
         val outTerms = ArrayList<String>(rawParts.size)
         for (part in rawParts) {
-            if (part == "AND" || part == "OR" || part == "NOT" || NEAR_OP_RE.matches(part)) {
+            if (!preserveCapsOperatorsAsLiterals &&
+                (part == "AND" || part == "OR" || part == "NOT" || NEAR_OP_RE.matches(part))
+            ) {
                 continue
             }
             val subTokens = part.split(TOKEN_SPLIT_RE)
@@ -31,11 +54,9 @@ object FtsQuerySanitizer {
                 if (sub.isEmpty()) continue
                 val hasTrailingStar = sub.endsWith('*')
                 val rawCore = sub.replace("*", "")
-                if (rawCore.isEmpty() ||
-                    rawCore == "AND" ||
-                    rawCore == "OR" ||
-                    rawCore == "NOT" ||
-                    NEAR_OP_RE.matches(rawCore)
+                if (rawCore.isEmpty()) continue
+                if (!preserveCapsOperatorsAsLiterals &&
+                    (rawCore == "AND" || rawCore == "OR" || rawCore == "NOT" || NEAR_OP_RE.matches(rawCore))
                 ) {
                     continue
                 }
@@ -486,8 +507,17 @@ interface EpgProgramDao {
         distinctTvgIdsLower: List<String>,
         windowStartSec: Long,
         windowEndSec: Long,
-    ): List<EpgProgramEntity> = distinctTvgIdsLower.chunked(900).flatMap { chunk ->
-        getProgramsForTvgsInWindowChunk(chunk, windowStartSec, windowEndSec)
+    ): List<EpgProgramEntity> {
+        val priorityBySourceId = getPlaylistSourcesForRanking().associate { it.id to it.priority }
+        return distinctTvgIdsLower.chunked(900)
+            .flatMap { chunk -> getProgramsForTvgsInWindowChunk(chunk, windowStartSec, windowEndSec) }
+            .sortedWith(
+                compareBy<EpgProgramEntity>(
+                    { priorityBySourceId[it.sourceId] ?: EXTRA_EPG_FALLBACK_PRIORITY },
+                    { it.startEpochSec },
+                    { it.id },
+                ),
+            )
     }
 
     @Query(
@@ -582,7 +612,7 @@ interface EpgProgramDao {
             "AND e.sourceId = :sourceId AND e.tvgIdLower IN (:tvgIdsLower) AND e.endEpochSec >= :minEndSec " +
             "ORDER BY epg_programs_fts.docid LIMIT :pageSize"
     )
-    suspend fun searchWinningProgramsFtsPage(
+    suspend fun searchWinningProgramsFtsPageRaw(
         ftsQuery: String,
         sourceId: String,
         tvgIdsLower: List<String>,
@@ -590,6 +620,19 @@ interface EpgProgramDao {
         afterId: Long,
         pageSize: Int,
     ): List<EpgProgramEntity>
+
+    suspend fun searchWinningProgramsFtsPage(
+        ftsQuery: String,
+        sourceId: String,
+        tvgIdsLower: List<String>,
+        minEndSec: Long,
+        afterId: Long,
+        pageSize: Int,
+    ): List<EpgProgramEntity> {
+        if (tvgIdsLower.isEmpty() || pageSize <= 0) return emptyList()
+        val safe = FtsQuerySanitizer.sanitize(ftsQuery) ?: return emptyList()
+        return searchWinningProgramsFtsPageRaw(safe, sourceId, tvgIdsLower, minEndSec, afterId, pageSize)
+    }
 
     @Query(
         "SELECT e.* FROM epg_programs e " +
@@ -624,7 +667,7 @@ interface EpgProgramDao {
             "WHEN e.startEpochSec > :nowEpochSec THEN 1 ELSE 2 END ASC, " +
             "CASE WHEN e.startEpochSec > :nowEpochSec THEN e.startEpochSec ELSE 0 END ASC, " +
             "CASE WHEN e.endEpochSec <= :nowEpochSec THEN e.startEpochSec ELSE 0 END DESC, " +
-            "COALESCE(s.priority, 1000) ASC, e.startEpochSec ASC " +
+            "COALESCE(s.priority, 100000) ASC, e.startEpochSec ASC " +
             "LIMIT :limit"
     )
     suspend fun searchVisibleProgramsRankedFtsRaw(
@@ -686,7 +729,7 @@ interface EpgProgramDao {
             "WHEN e.startEpochSec > :nowEpochSec THEN 1 ELSE 2 END ASC, " +
             "CASE WHEN e.startEpochSec > :nowEpochSec THEN e.startEpochSec ELSE 0 END ASC, " +
             "CASE WHEN e.endEpochSec <= :nowEpochSec THEN e.startEpochSec ELSE 0 END DESC, " +
-            "COALESCE(s.priority, 1000) ASC, e.startEpochSec ASC " +
+            "COALESCE(s.priority, 100000) ASC, e.startEpochSec ASC " +
             "LIMIT :limit"
     )
     suspend fun searchVisibleProgramsRankedLikeRaw(
@@ -810,6 +853,13 @@ interface EpgProgramDao {
         limit: Int = 150,
     ): List<EpgProgramEntity>
 
+    /** Descriptive alias for [searchProgramsWithCatchup] (searches past and upcoming programs, not filtered by `hasCatchup`). */
+    suspend fun searchPastAndUpcomingPrograms(
+        query: String,
+        minEndSec: Long,
+        limit: Int = 150,
+    ): List<EpgProgramEntity> = searchProgramsWithCatchup(query, minEndSec, limit)
+
     @Query(
         "SELECT e.tvgIdLower AS tvgId, COALESCE(MIN(e.title), '') AS sampleTitle FROM epg_programs e " +
             "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
@@ -879,6 +929,66 @@ interface EpgProgramDao {
     )
 
     @Query("""
+        DELETE FROM epg_programs WHERE sourceId = :liveSourceId AND (
+            endEpochSec <= :winStart OR startEpochSec >= :winEnd OR
+            (feedKey != 0 AND feedKey NOT IN (:configuredKeys)) OR
+            (:deleteAllLegacy = 1 AND feedKey = 0) OR
+            (feedKey IN (:refreshedBodyKeys) AND EXISTS (
+                SELECT 1 FROM epg_programs AS fresh
+                WHERE fresh.sourceId = :stagingSourceId AND fresh.feedKey = epg_programs.feedKey
+                GROUP BY fresh.feedKey
+                HAVING epg_programs.startEpochSec < MAX(fresh.endEpochSec)
+                   AND epg_programs.endEpochSec > MIN(fresh.startEpochSec)
+            ))
+        )
+    """)
+    suspend fun removeExpiredUnconfiguredAndRefreshedLivePrograms(
+        liveSourceId: String,
+        stagingSourceId: String,
+        winStart: Long,
+        winEnd: Long,
+        configuredKeys: List<Long>,
+        refreshedBodyKeys: List<Long>,
+        deleteAllLegacy: Boolean,
+    )
+
+    @Query("""
+        DELETE FROM epg_programs WHERE sourceId = :stagingSourceId AND feedKey = :feedKey AND EXISTS (
+            SELECT 1 FROM epg_programs AS liveHigher INDEXED BY index_epg_programs_tvgIdLower_startEpochSec_endEpochSec
+            WHERE liveHigher.sourceId = :liveSourceId
+              AND liveHigher.feedKey IN (:higherPriorityKeys)
+              AND liveHigher.tvgIdLower = epg_programs.tvgIdLower
+              AND liveHigher.startEpochSec < epg_programs.endEpochSec
+              AND liveHigher.endEpochSec > epg_programs.startEpochSec
+        )
+    """)
+    suspend fun pruneLowerPriorityStagedAgainstLive(
+        stagingSourceId: String,
+        feedKey: Long,
+        liveSourceId: String,
+        higherPriorityKeys: List<Long>,
+    )
+
+    @Query("""
+        DELETE FROM epg_programs WHERE sourceId = :liveSourceId
+          AND feedKey IN (:lowerPriorityKeys)
+          AND EXISTS (
+            SELECT 1 FROM epg_programs AS stagedHigher INDEXED BY index_epg_programs_tvgIdLower_startEpochSec_endEpochSec
+            WHERE stagedHigher.sourceId = :stagingSourceId
+              AND stagedHigher.feedKey = :feedKey
+              AND stagedHigher.tvgIdLower = epg_programs.tvgIdLower
+              AND stagedHigher.startEpochSec < epg_programs.endEpochSec
+              AND stagedHigher.endEpochSec > epg_programs.startEpochSec
+        )
+    """)
+    suspend fun removeLowerPriorityLiveSupersededByStaged(
+        liveSourceId: String,
+        lowerPriorityKeys: List<Long>,
+        stagingSourceId: String,
+        feedKey: Long,
+    )
+
+    @Query("""
         SELECT * FROM epg_programs WHERE sourceId = :sourceId AND feedKey = :feedKey
           AND tvgIdLower = :tvgId AND startEpochSec = :start AND endEpochSec = :end LIMIT 1
     """)
@@ -898,9 +1008,50 @@ interface EpgProgramDao {
         winEnd: Long,
         configuredKeys: List<Long>,
         partialRefresh: Boolean,
+        refreshedBodyKeys: List<Long> = emptyList(),
     ): Int {
         require(configuredKeys.isNotEmpty())
-        removeSupersededPrograms(liveSourceId, stagingSourceId, winStart, winEnd, configuredKeys, partialRefresh)
+        val validRefreshed = refreshedBodyKeys.filter { it in configuredKeys }.distinct()
+        if (validRefreshed.isNotEmpty()) {
+            // Priority-aware multi-feed reconciliation (P1-39):
+            // 1) Purge expired rows, dropped feeds, and stale rows from every feed that returned a fresh body
+            //    (eliminating cancelled-show ghosts while keeping 304/failed feeds intact).
+            removeExpiredUnconfiguredAndRefreshedLivePrograms(
+                liveSourceId = liveSourceId,
+                stagingSourceId = stagingSourceId,
+                winStart = winStart,
+                winEnd = winEnd,
+                configuredKeys = configuredKeys,
+                refreshedBodyKeys = validRefreshed,
+                deleteAllLegacy = !partialRefresh,
+            )
+            // 2) Resolve cross-feed overlaps in configured priority order (index 0 = highest priority).
+            for (feedKey in validRefreshed) {
+                val idx = configuredKeys.indexOf(feedKey)
+                if (idx < 0) continue
+                val higherKeys = if (idx > 0) configuredKeys.subList(0, idx) else emptyList()
+                if (higherKeys.isNotEmpty()) {
+                    pruneLowerPriorityStagedAgainstLive(
+                        stagingSourceId = stagingSourceId,
+                        feedKey = feedKey,
+                        liveSourceId = liveSourceId,
+                        higherPriorityKeys = higherKeys,
+                    )
+                }
+                val lowerAndLegacyKeys = buildList {
+                    if (idx + 1 < configuredKeys.size) addAll(configuredKeys.subList(idx + 1, configuredKeys.size))
+                    add(0L)
+                }
+                removeLowerPriorityLiveSupersededByStaged(
+                    liveSourceId = liveSourceId,
+                    lowerPriorityKeys = lowerAndLegacyKeys,
+                    stagingSourceId = stagingSourceId,
+                    feedKey = feedKey,
+                )
+            }
+        } else {
+            removeSupersededPrograms(liveSourceId, stagingSourceId, winStart, winEnd, configuredKeys, partialRefresh)
+        }
         promoteStagingPrograms(stagingSourceId, liveSourceId)
         return countForSource(liveSourceId)
     }
@@ -1222,6 +1373,9 @@ interface PlaybackProgressDao {
 
     @Query("DELETE FROM playback_progress WHERE profileId = :profileId AND itemKey = :itemKey")
     suspend fun deleteByKey(itemKey: String, profileId: String = UserProfileEntity.DEFAULT_ID)
+
+    @Query("DELETE FROM playback_progress WHERE itemKey = :itemKey")
+    suspend fun deleteByKeyAllProfiles(itemKey: String)
 
     @Query("DELETE FROM playback_progress WHERE profileId = :profileId")
     suspend fun deleteForProfile(profileId: String)
@@ -1610,6 +1764,8 @@ interface PlexDownloadRuleDao {
     suspend fun deleteForProfile(profileId: String)
 }
 
+private const val EXTRA_EPG_FALLBACK_PRIORITY = 100_000
+
 internal fun visibleEpgProgramRankComparator(
     nowEpochSec: Long,
     priorityBySourceId: Map<String, Int>,
@@ -1632,8 +1788,8 @@ internal fun visibleEpgProgramRankComparator(
     val pastCmp = bPast.compareTo(aPast)
     if (pastCmp != 0) return@Comparator pastCmp
 
-    val aPriority = priorityBySourceId[a.sourceId] ?: 1000
-    val bPriority = priorityBySourceId[b.sourceId] ?: 1000
+    val aPriority = priorityBySourceId[a.sourceId] ?: EXTRA_EPG_FALLBACK_PRIORITY
+    val bPriority = priorityBySourceId[b.sourceId] ?: EXTRA_EPG_FALLBACK_PRIORITY
     val prioCmp = aPriority.compareTo(bPriority)
     if (prioCmp != 0) return@Comparator prioCmp
 

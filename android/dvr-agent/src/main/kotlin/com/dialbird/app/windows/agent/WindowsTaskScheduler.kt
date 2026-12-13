@@ -3,6 +3,7 @@ package com.dialbird.app.windows.agent
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import java.io.File
 import java.nio.charset.Charset
+import java.nio.file.Files
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -42,7 +43,25 @@ class WindowsTaskScheduler(
         return name
     }
 
-    override fun logonRecoveryTaskName(): String = "${taskFolder.trimEnd('\\')}\\DVR_LogonRecovery"
+    override fun logonRecoveryTaskName(): String {
+        // WP-01: Scope recovery task per normalized rootDir so independent portable/custom roots
+        // cannot overwrite each other's Windows Task Scheduler logon recovery target.
+        val canonical = runCatching { paths.rootDir.canonicalPath }.getOrDefault(paths.rootDir.absolutePath)
+            .lowercase(Locale.ROOT)
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(canonical.toByteArray(Charsets.UTF_8))
+        val suffix = digest.take(4).joinToString("") { "%02x".format(it) }
+        return "${taskFolder.trimEnd('\\')}\\DVR_LogonRecovery_$suffix"
+    }
+
+    private fun dataDirArgs(): List<String> {
+        val abs = paths.rootDir.absolutePath
+        return if (abs.any { it.code > 127 }) {
+            listOf("--data-dir-b64", com.dialbird.app.data.desktop.DesktopPlatformPaths.encodeDataDirArgBase64(abs))
+        } else {
+            listOf("--data-dir", abs)
+        }
+    }
 
     fun resolveAgentCommand(allowJvmFallback: Boolean = true): ResolvedAgentCommand {
         val explicitProp = System.getProperty(PROP_AGENT_EXE_OVERRIDE)?.trim()?.takeIf { it.isNotEmpty() }?.let(::File)
@@ -50,7 +69,7 @@ class WindowsTaskScheduler(
         if (overrideFile != null && overrideFile.isFile) {
             return ResolvedAgentCommand(
                 command = overrideFile.absolutePath,
-                baseArguments = listOf("--data-dir", paths.rootDir.absolutePath),
+                baseArguments = dataDirArgs(),
                 usesMsixAlias = false,
             )
         }
@@ -61,7 +80,7 @@ class WindowsTaskScheduler(
             val aliasExe = File(localAppData, "Microsoft\\WindowsApps\\$AGENT_EXE_NAME")
             return ResolvedAgentCommand(
                 command = aliasExe.absolutePath,
-                baseArguments = listOf("--data-dir", paths.rootDir.absolutePath),
+                baseArguments = dataDirArgs(),
                 usesMsixAlias = true,
             )
         }
@@ -72,7 +91,7 @@ class WindowsTaskScheduler(
         if (siblingAgent != null && siblingAgent.isFile) {
             return ResolvedAgentCommand(
                 command = siblingAgent.absolutePath,
-                baseArguments = listOf("--data-dir", paths.rootDir.absolutePath),
+                baseArguments = dataDirArgs(),
                 usesMsixAlias = false,
             )
         }
@@ -90,11 +109,7 @@ class WindowsTaskScheduler(
         val argsFile = DesktopSchedulerProcessRunner.writeJvmAgentArgsFile(paths)
         return ResolvedAgentCommand(
             command = javaExe,
-            baseArguments = listOf(
-                "@${argsFile.absolutePath}",
-                "--data-dir",
-                paths.rootDir.absolutePath,
-            ),
+            baseArguments = listOf("@${argsFile.absolutePath}") + dataDirArgs(),
             usesMsixAlias = false,
         )
     }
@@ -215,11 +230,16 @@ class WindowsTaskScheduler(
     override fun isRecordingActiveOrLocked(recordingId: String): Boolean =
         WindowsRecordingStorage.isRecordingLockHeld(paths, recordingId)
 
+    internal fun isLogonRecoveryTaskName(taskName: String): Boolean {
+        val base = "${taskFolder.trimEnd('\\')}\\DVR_LogonRecovery"
+        return taskName.equals(base, ignoreCase = true) ||
+            taskName.startsWith("${base}_", ignoreCase = true)
+    }
+
     override fun listScheduledRecordingIds(): Set<String> {
         val res = runSchtasks("schtasks", "/Query", "/FO", "CSV", "/NH")
         if (res.isFailure) return emptySet()
         val prefix = "${taskFolder.trimEnd('\\')}\\DVR_"
-        val recovery = logonRecoveryTaskName()
         val ids = LinkedHashSet<String>()
         for (line in res.getOrDefault("").lineSequence()) {
             val trimmed = line.trim()
@@ -230,7 +250,7 @@ class WindowsTaskScheduler(
             } else {
                 trimmed.substringBefore(',').trim()
             }
-            if (firstCol.equals(recovery, ignoreCase = true)) continue
+            if (isLogonRecoveryTaskName(firstCol)) continue
             if (!firstCol.startsWith(prefix, ignoreCase = true)) continue
             val candidateId = firstCol.substring(prefix.length)
             if (!candidateId.startsWith("Test_", ignoreCase = true) && isValidRecordingId(candidateId)) {
@@ -305,7 +325,8 @@ class WindowsTaskScheduler(
             wakeToRun = wakeToRun,
             executionTimeLimit = executionTimeLimit,
         )
-        val xmlFile = File(paths.dvrLogsDir, "task-${System.nanoTime()}.xml")
+        // Secure random temp file (`VP2-OPS-10`) rather than predictable System.nanoTime().
+        val xmlFile = Files.createTempFile(paths.dvrLogsDir.toPath(), "task-", ".xml").toFile()
         return try {
             val utf16Bytes = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + xml.toByteArray(Charsets.UTF_16LE)
             xmlFile.writeBytes(utf16Bytes)
@@ -449,6 +470,9 @@ class WindowsTaskScheduler(
             .replace("'", "&apos;")
 
         internal fun quoteIfNeeded(arg: String): String {
+            require(arg.none { it == '\r' || it == '\n' || it == '\u0000' }) {
+                "Windows Task Scheduler argument must not contain control/newline characters"
+            }
             if (arg.isEmpty()) return "\"\""
             val needsQuotes = arg.any { it.isWhitespace() || it == '"' || it == '&' || it == '|' || it == '<' || it == '>' || it == '^' }
             if (!needsQuotes) return arg

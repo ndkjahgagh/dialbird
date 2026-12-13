@@ -158,12 +158,12 @@ class V343ProfilePickerUiTest {
         val incorrect = runBlocking { getString(Res.string.parental_incorrect_pin) }
         waitForIdle()
 
-        // A wrong step-1 PIN is reported on step 1 itself.
+        // A wrong step-1 PIN is reported on step 1 itself (and rendered exactly once, UI-SH-P2-05).
         onNode(hasSetTextAction()).performTextInput("2222")
         onNodeWithText(unlock).performClick()
         waitForIdle()
         onNodeWithText(kidsExitTitle).assertIsDisplayed()
-        assertTrue(onAllNodesWithText(incorrect).fetchSemanticsNodes().isNotEmpty())
+        assertEquals(1, onAllNodesWithText(incorrect).fetchSemanticsNodes().size)
 
         onNode(hasSetTextAction()).performTextInput("1111")
         onNodeWithText(unlock).performClick()
@@ -171,12 +171,12 @@ class V343ProfilePickerUiTest {
         onNodeWithText(targetTitle).assertIsDisplayed()
         assertEquals("a new step starts clean", 0, onAllNodesWithText(incorrect).fetchSemanticsNodes().size)
 
-        // Step 2 fails: the target-PIN step and its inline error stay visible.
+        // Step 2 fails: the target-PIN step and its inline error stay visible (rendered exactly once).
         onNode(hasSetTextAction()).performTextInput("9999")
         onNodeWithText(unlock).performClick()
         waitForIdle()
         onNodeWithText(targetTitle).assertIsDisplayed()
-        assertTrue(onAllNodesWithText(incorrect).fetchSemanticsNodes().isNotEmpty())
+        assertEquals(1, onAllNodesWithText(incorrect).fetchSemanticsNodes().size)
         assertEquals(listOf(Triple("mom", "1111", "9999")), calls)
         assertEquals(listOf("2222", "1111"), verified)
         assertFalse(finished)
@@ -215,7 +215,7 @@ class V343ProfilePickerUiTest {
         onNodeWithText(unlock).performClick()
         waitForIdle()
         onNodeWithText(kidsExitTitle).assertIsDisplayed()
-        assertTrue("the error survives the restart", onAllNodesWithText(incorrect).fetchSemanticsNodes().isNotEmpty())
+        assertEquals("the error survives the restart without duplicating", 1, onAllNodesWithText(incorrect).fetchSemanticsNodes().size)
     }
 
     @Test

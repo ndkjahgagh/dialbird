@@ -1,9 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="demo_try">جرّب العرض</string>
     <string name="demo_title">عرض Dialbird التجريبي</string>
     <string name="demo_info">استكشف دليل القنوات وشغّل مقطعًا قصيرًا دون اتصال. لن تتغير إعداداتك أو سجل المشاهدة.</string>
     <string name="demo_source">مصدر تجريبي · قناة واحدة</string>
-    <string name="demo_channel">01   طبيعة Dialbird</string>
+    <string name="demo_channel">01 · طبيعة Dialbird</string>
     <string name="demo_summary">طيور تحلّق فوق بحيرة جبلية عند غروب الشمس.</string>
     <string name="demo_clip">بحيرة الغروب</string>
     <string name="demo_error">تعذّر تشغيل المقطع التجريبي.</string>

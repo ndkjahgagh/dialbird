@@ -145,7 +145,7 @@ fun dialbirdColorScheme(palette: DialbirdPalette): ColorScheme = if (palette.isD
         primaryContainer = palette.cardFocused,
         onPrimaryContainer = palette.textPrimary,
         secondary = palette.liveGreen,
-        onSecondary = palette.onAccent,
+        onSecondary = if (palette.liveGreen.luminance() > 0.177f) Color(0xFF0A110E) else Color.White,
         background = palette.canvas,
         onBackground = palette.textPrimary,
         surface = palette.card,
@@ -161,7 +161,7 @@ fun dialbirdColorScheme(palette: DialbirdPalette): ColorScheme = if (palette.isD
         outline = palette.fieldOutline,
         outlineVariant = palette.cardDivider,
         error = palette.error,
-        onError = palette.onAccent,
+        onError = if (palette.error.luminance() > 0.177f) Color(0xFF0A110E) else Color.White,
     )
 }
 

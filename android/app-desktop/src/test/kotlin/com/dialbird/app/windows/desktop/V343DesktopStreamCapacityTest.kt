@@ -152,6 +152,7 @@ class V343DesktopStreamCapacityTest {
         val request = ResolvedPlaybackRequest(
             url = "http://192.168.1.50:8080/live/ch1.ts",
             userAgent = "DialbirdDesktopTest/3.4.3",
+            allowPrivateLan = true,
             quota = quotaA,
         )
         try {
@@ -214,6 +215,7 @@ class V343DesktopStreamCapacityTest {
         val request = ResolvedPlaybackRequest(
             url = "http://192.168.1.50:8080/live/ch1.ts",
             userAgent = "DialbirdDesktopTest/3.4.3",
+            allowPrivateLan = true,
             quota = quotaA,
         )
         val config = SlotPlaybackConfig(channelId = "ch-1", isLive = true, playWhenReady = true)
@@ -399,5 +401,110 @@ class V343DesktopStreamCapacityTest {
             raw.releaseAll()
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun desktopPlaybackEngineReuseAfterReleaseAllStillDeliversRecordingHandoff() = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-v343-capacity-reuse-").toFile()
+        val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+        val raw = LibMpvPlaybackEngine(paths = paths)
+        raw.nativeInitHookForTest = { throw UnsatisfiedLinkError("test: libmpv-2.dll unavailable") }
+        val capacity = StreamCapacity()
+        val engine = DesktopPlaybackEngine(
+            delegate = raw,
+            viewerLeases = DesktopViewerCapacityLeases(capacity = capacity, ownerDispatcher = Dispatchers.Unconfined),
+        )
+        val unavailable = CopyOnWriteArrayList<Triple<Int, PlaybackErrorCode, String>>()
+        engine.addListener(
+            object : PlaybackEngineListener {
+                override fun onStreamUnavailable(slotId: Int, errorCode: PlaybackErrorCode, message: String) {
+                    unavailable.add(Triple(slotId, errorCode, message))
+                }
+            },
+        )
+        try {
+            // VP1-DSK-07: releaseAll() must cancel children only so subsequent opens still receive RECORDING_HANDOFF.
+            engine.releaseAll()
+            val slot = engine.acquireSlot(0)
+            val request = ResolvedPlaybackRequest(
+                url = "http://192.168.1.50:8080/live/ch1.ts",
+                userAgent = "DialbirdDesktopTest",
+                allowPrivateLan = true,
+                quota = quotaA,
+            )
+            slot.open(request, SlotPlaybackConfig(channelId = "ch-reused", isLive = true, playWhenReady = true))
+            assertTrue(slot.ownsCapacityLease())
+            assertTrue(capacity.record(Any(), quotaA))
+            withTimeout(5_000L) { while (unavailable.none { it.first == 0 && it.second == PlaybackErrorCode.RECORDING_HANDOFF }) delay(10) }
+            assertEquals(PlaybackErrorCode.RECORDING_HANDOFF, unavailable.first { it.first == 0 }.second)
+        } finally {
+            engine.releaseAll()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun stopCallsForgetSoQueuedPreemptionNeverClobbersStoppedSlot() = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-v343-capacity-stop-race-").toFile()
+        val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+        val raw = LibMpvPlaybackEngine(paths = paths)
+        raw.nativeInitHookForTest = { throw UnsatisfiedLinkError("test: libmpv-2.dll unavailable") }
+        val capacity = StreamCapacity()
+        val leases = DesktopViewerCapacityLeases(capacity = capacity, ownerDispatcher = Dispatchers.Unconfined)
+        val deferredFailureDispatcher = kotlinx.coroutines.test.StandardTestDispatcher()
+        val failureScope = CoroutineScope(deferredFailureDispatcher)
+        val handle = CapacityLeasedSlotHandle(
+            slotId = 0,
+            inner = raw.acquireSlot(0),
+            engine = raw,
+            leases = leases,
+            messages = { DesktopCapacityMessages.English },
+            failureScope = failureScope,
+        )
+        val request = ResolvedPlaybackRequest(
+            url = "http://192.168.1.50:8080/live/ch1.ts",
+            userAgent = "DialbirdDesktopTest",
+            allowPrivateLan = true,
+            quota = quotaA,
+        )
+        try {
+            handle.open(request, SlotPlaybackConfig(channelId = "ch-1", isLive = true, playWhenReady = true))
+            assertTrue(handle.ownsCapacityLease())
+
+            // Preemption queues onPreempted on deferredFailureDispatcher, then stop() runs BEFORE the queued coroutine executes.
+            assertTrue(capacity.record(Any(), quotaA))
+            handle.stop()
+            assertTrue("stop() must call forget() so ownsCapacityLease returns true", handle.ownsCapacityLease())
+
+            // Now let the queued onPreempted coroutine run: it must NOT overwrite the stopped slot with RECORDING_HANDOFF.
+            deferredFailureDispatcher.scheduler.advanceUntilIdle()
+            assertFalse(
+                "queued preemption must not overwrite a stopped slot with RECORDING_HANDOFF",
+                raw.slots.value[0]?.errorCode == PlaybackErrorCode.RECORDING_HANDOFF,
+            )
+        } finally {
+            raw.releaseAll()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun recordingCapacityMirrorExemptsDispatcharrServerManagedAndNullQuotaCaptures() {
+        val capacity = StreamCapacity()
+        val mirror = DesktopRecordingCapacityMirror(capacity = capacity)
+        val start = 20_000_000L
+        val dispatcharrServerRec = rec("disp-1", Recording.ACTIVE, start, start + 600_000L, sourceId = "src-disp")
+            .copy(originDevice = "Dispatcharr")
+        val nullQuotaRec = rec("local-exempt", Recording.ACTIVE, start, start + 600_000L, sourceId = "src-null")
+
+        val next = mirror.syncRecordings(
+            recordings = listOf(dispatcharrServerRec, nullQuotaRec),
+            nowMs = start + 1_000L,
+        ) { r ->
+            if (r.sourceId == "src-null") null else quotaA
+        }
+        assertNull("exempt server-managed and null-quota recordings must schedule no boundary", next)
+        assertTrue("exempt recordings must not consume local stream capacity", mirror.heldRecordingIds().isEmpty())
+        assertTrue(capacity.watch(Any(), quotaA) {})
     }
 }

@@ -37,6 +37,9 @@ object SportsReplayFilter {
     private val RACE_FORMAT = Regex("""(?i)\b(?:race|grand prix|qualifying|practice|sprint|gp)\b""")
     private val EXTRA = Regex("""(?i)\b(?:countdown|documentary|docuseries|the monday night war|(?:monday night|friday night)\s+(?:raw|smackdown)|smackdown|wwe raw|best of|highlights?|trailer|weigh[- ]in|press conference|recap)\b""")
     private val PERSON = Regex("""[\p{L}'’.-]+(?:\s+[\p{L}'’.-]+){1,3}""")
+    private val SPECIFIC_LEAGUE_CAT_RE = Regex(
+        """(?i)\b(?:nfl|ncaaf|cfb|nba|ncaab|wnba|nhl|mlb|mls|ufc|mma|wwe|aew|soccer|premier\s+league|ucl|la\s+liga|bundesliga|serie\s+a|tennis|rugby|cricket|afl|nrl|full\s+games?)\b""",
+    )
 
     fun isReplayItem(category: String, title: String): Boolean {
         if (!isSportsReplayCategory(category) || title.isBlank()) return false
@@ -46,10 +49,18 @@ object SportsReplayFilter {
         if (STRONG_EVENT.containsMatchIn(normalized)) return true
         val opponents = normalized.replace(RELEASE_YEAR, "").split(MATCHUP, limit = 2)
         if (RELEASE_YEAR.containsMatchIn(normalized)) {
-            // Providers also put film release years in boxing and race directories. A bare
-            // "vs" or "Grand Prix" is insufficient in that format.
-            return category.contains("boxing", true) && opponents.size == 2 &&
-                opponents.all { PERSON.matches(it.substringAfterLast(" - ").trim()) }
+            // Providers also put film release years in generic Sports and race directories
+            // (e.g., "Ford v Ferrari (2019)", "Alien vs. Predator (2004)", "Grand Prix (1966)").
+            // Permit matchups ending in (YYYY) inside Boxing (person-name check), explicit replay
+            // categories (e.g., "NBA Replays", "Sports Replays"), or specific league/combat-sport categories.
+            if (opponents.size != 2 || !opponents.all { it.any(Char::isLetter) }) return false
+            if (category.contains("boxing", true)) {
+                return opponents.all { PERSON.matches(it.substringAfterLast(" - ").trim()) }
+            }
+            val atVenue = normalized.contains(" at ", ignoreCase = true)
+            if (atVenue && !DATED_EVENT.containsMatchIn(normalized)) return false
+            val normCat = SmartChannelMapper.normalizeProviderText(category)
+            return SPORTS_REPLAY_CAT_RE.containsMatchIn(normCat) || SPECIFIC_LEAGUE_CAT_RE.containsMatchIn(normCat)
         }
         if (opponents.size == 2 && opponents.all { it.any(Char::isLetter) }) {
             val atVenue = normalized.contains(" at ", ignoreCase = true)

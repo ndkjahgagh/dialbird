@@ -121,7 +121,7 @@ sealed interface UiText {
         }
         is Plural -> {
             if (args.isEmpty()) {
-                getPluralString(id, quantity)
+                getPluralString(id, quantity, quantity)
             } else {
                 val resolved = Array<Any>(args.size) { i ->
                     val arg = args[i]
@@ -148,7 +148,7 @@ sealed interface UiText {
         }
         is Plural -> {
             if (args.isEmpty()) {
-                pluralStringResource(id, quantity)
+                pluralStringResource(id, quantity, quantity)
             } else {
                 val resolved = Array<Any>(args.size) { i ->
                     val arg = args[i]
@@ -232,6 +232,17 @@ object LocaleFormatters {
     ): String {
         val skeleton = if (use24Hour) "EEEMMMdHmz" else "EEEMMMdhmz"
         val fallback = if (use24Hour) "EEE, MMM d, HH:mm z" else "EEE, MMM d, h:mm a z"
+        return formatterFor(skeleton, fallback, locale, zoneId).format(Instant.ofEpochMilli(epochMillis))
+    }
+
+    fun formatTimeWithZone(
+        epochMillis: Long,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        use24Hour: Boolean = false,
+        locale: Locale = Locale.getDefault(),
+    ): String {
+        val skeleton = if (use24Hour) "Hmz" else "hmz"
+        val fallback = if (use24Hour) "HH:mm z" else "h:mm a z"
         return formatterFor(skeleton, fallback, locale, zoneId).format(Instant.ofEpochMilli(epochMillis))
     }
 

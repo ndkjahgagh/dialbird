@@ -42,7 +42,9 @@ import kotlin.math.roundToInt
  * - Full-bleed single playback on Windows with native `wid` enabled ([preferNativeWid] or
  *   [LibMpvPlaybackEngine.setNativeWidPreferred]): embeds a heavyweight AWT [AwtCanvas] native
  *   child-HWND (`Native.getComponentID`) running `vo=gpu-next`, `gpu-api=d3d11`, and `libplacebo`
- *   HDR / Dolby Vision presentation.
+ *   HDR / Dolby Vision presentation. When [suppressNativeOverlay] is `true` (modal dialogs, PIN
+ *   prompts, or OSD active), heavyweight `wid` detaches and Compose Skiko frames take over so
+ *   overlays remain unobstructed.
  */
 @Composable
 fun WindowsLiveVideoSurface(
@@ -52,6 +54,7 @@ fun WindowsLiveVideoSurface(
     onBoundsChanged: ((VideoBoundsPx?) -> Unit)?,
     modifier: Modifier = Modifier,
     preferNativeWid: Boolean = false,
+    suppressNativeOverlay: Boolean = false,
 ) {
     val slotMap by engine.slots.collectAsState()
     val isMultiView = slotMap[slotId]?.isMultiView == true
@@ -72,7 +75,14 @@ fun WindowsLiveVideoSurface(
         isMultiView = isMultiView,
         preferNativeWid = preferNativeWid,
         enginePreferWid = enginePreferWid,
+        suppressNativeOverlay = suppressNativeOverlay,
     )
+
+    LaunchedEffect(engine, slotId, suppressNativeOverlay) {
+        if (suppressNativeOverlay) {
+            engine.detachNativeWindow(slotId)
+        }
+    }
 
     if (useNativeWid) {
         WindowsNativeWidCanvas(
@@ -100,6 +110,7 @@ fun WindowsLiveVideoSurface(
 fun WindowsSavedVideoSurface(
     player: PlatformSavedRecordingPlayer,
     modifier: Modifier = Modifier,
+    aspectMode: VideoAspectMode = VideoAspectMode.FIT,
 ) {
     val winPlayer = player as? WindowsSavedRecordingPlayer
     if (winPlayer == null) {
@@ -109,7 +120,7 @@ fun WindowsSavedVideoSurface(
     val frame by winPlayer.frameFlow.collectAsState()
     WindowsFrameCanvas(
         frame = frame,
-        aspectMode = VideoAspectMode.FIT,
+        aspectMode = aspectMode,
         onViewportSize = { w, h -> winPlayer.updateViewportSize(w, h) },
         onBoundsChanged = null,
         modifier = modifier,
@@ -344,9 +355,10 @@ internal fun shouldUseNativeWidSurface(
     isMultiView: Boolean,
     preferNativeWid: Boolean,
     enginePreferWid: Boolean,
-): Boolean = isWindows && !isMultiView && (preferNativeWid || enginePreferWid)
+    suppressNativeOverlay: Boolean = false,
+): Boolean = isWindows && !isMultiView && !suppressNativeOverlay && (preferNativeWid || enginePreferWid)
 
-private fun computeAspectDestRect(
+internal fun computeAspectDestRect(
     containerW: Float,
     containerH: Float,
     videoW: Float,

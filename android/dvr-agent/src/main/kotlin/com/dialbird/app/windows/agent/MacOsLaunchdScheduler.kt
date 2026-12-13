@@ -5,6 +5,7 @@ import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.PosixFilePermissions
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -15,7 +16,9 @@ import java.util.Locale
  * Per-user macOS `launchd` LaunchAgent scheduler (`~/Library/LaunchAgents/com.dialbird.dvr.<id>.plist`).
  *
  * Generates XML plists with `StartCalendarInterval` and XML-escaped `<ProgramArguments>`,
- * loaded/unloaded via `launchctl`.
+ * loaded/unloaded via modern `launchctl bootstrap` / `bootout` against `gui/<uid>` (avoiding
+ * deprecated `load -w` / `unload -w` which bloat `/var/db/com.apple.xpc.launchd/disabled.<uid>.plist`,
+ * `VP2-OPS-09`).
  */
 class MacOsLaunchdScheduler(
     private val paths: WindowsPlatformPaths,
@@ -27,6 +30,7 @@ class MacOsLaunchdScheduler(
     private val selfCommandProvider: () -> File? = {
         ProcessHandle.current().info().command().orElse(null)?.let(::File)
     },
+    private val domainTargetProvider: () -> String = ::resolveUserGuiDomain,
 ) : DesktopDvrScheduler {
 
     data class ResolvedAgentCommand(
@@ -139,8 +143,9 @@ class MacOsLaunchdScheduler(
         val fireAtMs = maxOf(startEpochMs, nowEpochMs + 1_000L)
         val nowDt = LocalDateTime.ofInstant(Instant.ofEpochMilli(nowEpochMs), zoneId)
         val dt = LocalDateTime.ofInstant(Instant.ofEpochMilli(fireAtMs), zoneId)
-        // launchd StartCalendarInterval only has minute granularity; same-minute, imminent
-        // (minute-boundary <= 65s), or past targets would otherwise wait ~1 year until the next occurrence.
+        // launchd.plist(5) StartCalendarInterval has minute granularity and no Year key (Month/Day/Hour/Minute
+        // only); same-minute, imminent (<=65s), or past targets set RunAtLoad=true, and completed recordings
+        // always bootout/delete their plist via cleanupCompletedRecordingPlist so no yearly re-fire occurs.
         val isSameOrPastMinute = (fireAtMs - nowEpochMs) <= 65_000L ||
             !dt.truncatedTo(ChronoUnit.MINUTES).isAfter(nowDt.truncatedTo(ChronoUnit.MINUTES))
         val outLog = File(paths.dvrLogsDir, "$label.out.log").absolutePath
@@ -244,33 +249,41 @@ $argsXml
     }
 
     private fun installAndLoadPlist(label: String, plistXml: String): Result<String> = runCatching {
-        paths.ensureDirectories()
+        if (com.sun.jna.Platform.isMac()) {
+            paths.ensureDirectories()
+        }
         val dir = launchAgentsDir
         if (!dir.exists()) dir.mkdirs()
         val file = plistFile(label)
+        val domain = domainTargetProvider()
+        val serviceTarget = "$domain/$label"
         val previousBytes = if (file.isFile) runCatching { file.readBytes() }.getOrNull() else null
         val existingText = previousBytes?.toString(StandardCharsets.UTF_8)
         val wasLoaded = previousBytes != null && runLaunchctl("launchctl", "list", label).isSuccess
         if (existingText == plistXml && wasLoaded) {
             return@runCatching label
         }
-        val tmpFile = File(dir, ".$label.${System.nanoTime()}.plist.tmp")
+        val tmpPath = Files.createTempFile(dir.toPath(), ".$label.", ".plist.tmp")
+        val tmpFile = tmpPath.toFile()
+        runCatching {
+            Files.setPosixFilePermissions(tmpPath, PosixFilePermissions.fromString("rw-------"))
+        }
         try {
-            // Stage replacement plist before unloading any previously active LaunchAgent.
+            // Stage replacement plist before booting out any previously active LaunchAgent.
             tmpFile.writeText(plistXml, StandardCharsets.UTF_8)
             if (previousBytes != null) {
-                runLaunchctl("launchctl", "unload", "-w", file.absolutePath)
+                runLaunchctl("launchctl", "bootout", serviceTarget)
             }
             try {
                 Files.move(
-                    tmpFile.toPath(),
+                    tmpPath,
                     file.toPath(),
                     StandardCopyOption.REPLACE_EXISTING,
                     StandardCopyOption.ATOMIC_MOVE,
                 )
             } catch (_: Throwable) {
                 Files.move(
-                    tmpFile.toPath(),
+                    tmpPath,
                     file.toPath(),
                     StandardCopyOption.REPLACE_EXISTING,
                 )
@@ -280,7 +293,7 @@ $argsXml
             if (previousBytes != null) {
                 runCatching { DesktopSchedulerProcessRunner.writeBytesAtomic(dir, file, "$label.plist", previousBytes) }
                 if (wasLoaded) {
-                    runCatching { runLaunchctl("launchctl", "load", "-w", file.absolutePath) }
+                    runCatching { runLaunchctl("launchctl", "bootstrap", domain, file.absolutePath) }
                 }
             }
             throw err
@@ -288,16 +301,16 @@ $argsXml
             if (tmpFile.exists()) runCatching { tmpFile.delete() }
         }
         runCatching {
-            runLaunchctl("launchctl", "load", "-w", file.absolutePath).getOrThrow()
+            runLaunchctl("launchctl", "bootstrap", domain, file.absolutePath).getOrThrow()
         }.onFailure { err ->
             if (previousBytes != null) {
                 // Restore previously working registration rather than deleting it on reload failure.
                 runCatching { DesktopSchedulerProcessRunner.writeBytesAtomic(dir, file, "$label.plist", previousBytes) }
                 if (wasLoaded) {
-                    runCatching { runLaunchctl("launchctl", "load", "-w", file.absolutePath) }
+                    runCatching { runLaunchctl("launchctl", "bootstrap", domain, file.absolutePath) }
                 }
             } else {
-                // Do not leave an unloaded/orphaned plist behind when fresh launchctl load fails.
+                // Do not leave an unloaded/orphaned plist behind when fresh launchctl bootstrap fails.
                 runCatching { file.delete() }
             }
             throw err
@@ -321,13 +334,10 @@ $argsXml
         validateLabel(taskName)
         val file = plistFile(taskName)
         val existed = file.exists()
-        val unloadRes = if (existed) {
-            runLaunchctl("launchctl", "unload", "-w", file.absolutePath)
-        } else {
-            runLaunchctl("launchctl", "remove", taskName)
-        }
-        val unloadedOrAbsent = unloadRes.isSuccess ||
-            isLaunchctlAbsentError(unloadRes.exceptionOrNull()?.message.orEmpty()) ||
+        val domain = domainTargetProvider()
+        val bootoutRes = runLaunchctl("launchctl", "bootout", "$domain/$taskName")
+        val unloadedOrAbsent = bootoutRes.isSuccess ||
+            isLaunchctlAbsentError(bootoutRes.exceptionOrNull()?.message.orEmpty()) ||
             runLaunchctl("launchctl", "list", taskName).isFailure
         if (!unloadedOrAbsent) {
             return false
@@ -345,7 +355,9 @@ $argsXml
         return "could not find" in msg ||
             "no such process" in msg ||
             "not found" in msg ||
-            "could not unload" in msg
+            "could not unload" in msg ||
+            "boot-out failed: 3" in msg ||
+            "service could not be found" in msg
     }
 
     override fun isRecordingActiveOrLocked(recordingId: String): Boolean =
@@ -400,9 +412,26 @@ $argsXml
         val DESKTOP_LAUNCHER_NAMES = listOf("DialbirdDesktop", "dialbird-desktop")
         const val LABEL_PREFIX = "com.dialbird.dvr"
         const val RECOVERY_LABEL = "com.dialbird.dvr.recovery"
+        private const val DEFAULT_GUI_UID = "501"
 
         private val VALID_PREFIX_RE = Regex("^[A-Za-z0-9_-]{1,32}$")
         private val VALID_LABEL_RE = Regex("^[A-Za-z0-9._-]{1,128}$")
+        private val DIGITS_RE = Regex("^\\d+$")
+
+        private val cachedUserGuiDomain: String by lazy {
+            val osName = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT)
+            if ("win" in osName) return@lazy "gui/$DEFAULT_GUI_UID"
+            val uid = runCatching {
+                DesktopSchedulerProcessRunner.run(
+                    cmd = listOf("id", "-u"),
+                    toolLabel = "id",
+                    timeoutSeconds = 5L,
+                ).getOrNull()?.trim()
+            }.getOrNull()
+            if (uid != null && DIGITS_RE.matches(uid)) "gui/$uid" else "gui/$DEFAULT_GUI_UID"
+        }
+
+        internal fun resolveUserGuiDomain(): String = cachedUserGuiDomain
 
         fun resolveDefaultLaunchAgentsDir(
             homeDir: File = File(System.getProperty("user.home")),

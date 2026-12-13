@@ -9,7 +9,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.util.zip.GZIPInputStream
 
-private const val XZ_DICT_MEMORY_LIMIT_KB = 65_536
+private const val XZ_DICT_MEMORY_LIMIT_KB = 16_384
 
 class BoundedInputStream(
     delegate: InputStream,
@@ -40,6 +40,22 @@ class BoundedInputStream(
             }
         }
         return n
+    }
+
+    override fun skip(n: Long): Long {
+        if (n <= 0L) return 0L
+        SyncRequests.checkActive()
+        val remaining = (maxBytes - bytesRead).coerceAtLeast(0L)
+        // Request at most remaining + 1 so skipping past maxBytes triggers the limit without unbounded reads.
+        val request = if (n > remaining) remaining + 1L else n
+        val skipped = super.skip(request)
+        if (skipped > 0L) {
+            bytesRead += skipped
+            if (bytesRead > maxBytes) {
+                throw IOException("Decompressed stream exceeded $maxBytes byte limit")
+            }
+        }
+        return skipped
     }
 }
 

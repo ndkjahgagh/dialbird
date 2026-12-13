@@ -1,20 +1,37 @@
 package com.dialbird.app.windows.desktop
 
+import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.net.DesktopSystemTrust
 import com.dialbird.app.data.net.PlatformTrust
 import com.dialbird.app.vm.core.LocaleHost
 import com.dialbird.app.windows.desktop.player.OriginBoundPlaybackProxy
+import com.dialbird.app.windows.desktop.player.ProxyTrustStore
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.KeyPairGenerator
+import java.security.SecureRandom
+import java.security.Signature
+import java.security.cert.CertificateException
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import javax.security.auth.x500.X500Principal
 
 /** D-01 (packaging), D-09 (LAN editor page), D-10 (Windows trust store) and D-28 (Access Bridge) guards. */
 class V343DesktopPackagingRuntimeTest {
@@ -92,15 +109,144 @@ class V343DesktopPackagingRuntimeTest {
     }
 
     @Test
-    fun playbackProxyAndSyncShareTheWindowsMergedTrust() {
+    fun playbackProxyAndSyncShareMergedOsTrustAcrossDesktopPlatforms() {
         val proxyClient = OriginBoundPlaybackProxy.defaultClient()
-        val trust = PlatformTrust.current
-        if (!DesktopSystemTrust.isWindowsOs()) {
-            assertNull(trust)
-            return
+        if (DesktopSystemTrust.isWindowsOs()) {
+            val trust = PlatformTrust.current
+            assertNotNull("Windows desktop must merge Windows-ROOT into OkHttp trust", trust)
+            assertSame(trust!!.trustManager, proxyClient.x509TrustManager)
+            assertTrue(DesktopSystemTrust.loadWindowsRootCertificates().isNotEmpty())
+        } else {
+            val proxyTrust = ProxyTrustStore.currentTrust
+            if (proxyTrust != null) {
+                assertSame(proxyTrust.trustManager, proxyClient.x509TrustManager)
+                assertTrue(proxyTrust.trustManager.acceptedIssuers.isNotEmpty())
+            } else {
+                assertNotNull(proxyClient.x509TrustManager)
+            }
         }
-        assertNotNull("Windows desktop must merge Windows-ROOT into OkHttp trust", trust)
-        assertSame(trust!!.trustManager, proxyClient.x509TrustManager)
-        assertTrue(DesktopSystemTrust.loadWindowsRootCertificates().isNotEmpty())
+    }
+
+    @Test
+    fun proxyTrustStoreMergesValidatedOsCaCertificatesOffWindows() {
+        val osOnlyCa = generateTestCaCert("CN=Dialbird Test OS CA")
+        val unrelatedCa = generateTestCaCert("CN=Dialbird Unrelated Untrusted CA")
+        val jvmTm = DesktopSystemTrust.defaultJvmTrustManager()
+
+        // Raw JVM trust manager rejects the OS-only CA.
+        val rawRejected = runCatching { jvmTm.checkServerTrusted(arrayOf(osOnlyCa), "ECDHE_ECDSA") }.isFailure
+        assertTrue("JDK default trust must reject OS-only CA", rawRejected)
+
+        for (os in listOf(DesktopOs.LINUX, DesktopOs.MACOS)) {
+            val merged = ProxyTrustStore.buildMergedTlsTrust(
+                os = os,
+                osCertsProvider = { listOf(osOnlyCa) },
+                defaultTrustManagerProvider = { jvmTm },
+            )
+            assertNotNull("Expected merged trust for $os", merged)
+            assertTrue(merged!!.description.startsWith("jvm+os-ca-"))
+            // OS-only CA is now accepted, while an unrelated CA is still rejected.
+            merged.trustManager.checkServerTrusted(arrayOf(osOnlyCa), "ECDHE_ECDSA")
+            var rejectedUnrelated = false
+            try {
+                merged.trustManager.checkServerTrusted(arrayOf(unrelatedCa), "ECDHE_ECDSA")
+            } catch (_: CertificateException) {
+                rejectedUnrelated = true
+            }
+            assertTrue("Merged trust for $os must still reject untrusted certs", rejectedUnrelated)
+            // JVM issuers remain present in the merged trust manager.
+            assertTrue(merged.trustManager.acceptedIssuers.size >= jvmTm.acceptedIssuers.size)
+        }
+    }
+
+    @Test
+    fun gradleBuildStagesPlatformSpecificNativeInventoriesSeparatelyFromCommonLicenses() {
+        val buildText = repoFile("android/app-desktop/build.gradle.kts").readText()
+        assertTrue("commonDesktopLicenseFiles must exclude WINDOWS-NATIVE-INVENTORY.json", "exclude(windowsNativeInventoryFileName)" in buildText)
+        assertTrue("Linux builds must generate LINUX-NATIVE-INVENTORY.json", "LINUX-NATIVE-INVENTORY.json" in buildText)
+        assertTrue("Windows inventory must be gated on os.isWindows", "if (os.isWindows)" in buildText)
+        assertTrue(
+            "stagePackagedLicenseResources must stage into common/licenses",
+            "desktop-app-resources/common/licenses" in buildText,
+        )
+        assertFalse(
+            "requiredDesktopLicenseFiles must not be checked unconditionally inside stagePackagedLicenseResources",
+            buildText.substringAfter("val stagePackagedLicenseResources").substringBefore("val stageDesktopJpackageInput")
+                .contains("requiredDesktopLicenseFiles"),
+        )
+    }
+
+    private fun generateTestCaCert(subjectDn: String): X509Certificate {
+        val kp = KeyPairGenerator.getInstance("EC").apply { initialize(256) }.generateKeyPair()
+        val now = System.currentTimeMillis()
+        val notBefore = Date(now - 3_600_000L)
+        val notAfter = Date(now + 86_400_000L * 365L)
+        val serial = ByteArray(16).also(SecureRandom()::nextBytes).apply {
+            this[0] = ((this[0].toInt() and 0x7F) or 0x01).toByte()
+        }
+        val sigAlgId = derSeq(derTlv(0x06, byteArrayOf(0x2A, 0x86.toByte(), 0x48, 0xCE.toByte(), 0x3D, 0x04, 0x03, 0x02)))
+        val principalDer = X500Principal(subjectDn).encoded
+        val validity = derSeq(derTime(notBefore), derTime(notAfter))
+        val basicConstraintsCa = derSeq(
+            derTlv(0x06, byteArrayOf(0x55, 0x1D, 0x13)),
+            derTlv(0x01, byteArrayOf(0xFF.toByte())),
+            derTlv(0x04, derSeq(derTlv(0x01, byteArrayOf(0xFF.toByte())))),
+        )
+        val extensions = derTlv(0xA3, derSeq(basicConstraintsCa))
+        val tbsCert = derSeq(
+            derTlv(0xA0, derTlv(0x02, byteArrayOf(0x02))),
+            derTlv(0x02, serial),
+            sigAlgId,
+            principalDer,
+            validity,
+            principalDer,
+            kp.public.encoded,
+            extensions,
+        )
+        val sig = Signature.getInstance("SHA256withECDSA").apply {
+            initSign(kp.private)
+            update(tbsCert)
+        }.sign()
+        val fullCert = derSeq(tbsCert, sigAlgId, derTlv(0x03, byteArrayOf(0x00) + sig))
+        return CertificateFactory.getInstance("X.509")
+            .generateCertificate(ByteArrayInputStream(fullCert)) as X509Certificate
+    }
+
+    private fun derSeq(vararg parts: ByteArray): ByteArray {
+        val body = ByteArrayOutputStream()
+        for (p in parts) body.write(p)
+        return derTlv(0x30, body.toByteArray())
+    }
+
+    private fun derTlv(tag: Int, content: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream(content.size + 6)
+        out.write(tag)
+        val len = content.size
+        when {
+            len < 0x80 -> out.write(len)
+            len <= 0xFF -> {
+                out.write(0x81)
+                out.write(len)
+            }
+            else -> {
+                out.write(0x82)
+                out.write((len shr 8) and 0xFF)
+                out.write(len and 0xFF)
+            }
+        }
+        out.write(content)
+        return out.toByteArray()
+    }
+
+    private fun derTime(date: Date): ByteArray {
+        val utc = TimeZone.getTimeZone("UTC")
+        val cal = Calendar.getInstance(utc).apply { time = date }
+        return if (cal.get(Calendar.YEAR) in 1950..2049) {
+            val fmt = SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US).apply { timeZone = utc }
+            derTlv(0x17, fmt.format(date).toByteArray(Charsets.US_ASCII))
+        } else {
+            val fmt = SimpleDateFormat("yyyyMMddHHmmss'Z'", Locale.US).apply { timeZone = utc }
+            derTlv(0x18, fmt.format(date).toByteArray(Charsets.US_ASCII))
+        }
     }
 }

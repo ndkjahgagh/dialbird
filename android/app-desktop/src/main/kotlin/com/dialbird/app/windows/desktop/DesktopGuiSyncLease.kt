@@ -42,6 +42,7 @@ internal class DesktopGuiSyncLease(
 
     private val stateLock = Any()
     private var held: Closeable? = null
+    private var activeJob: Job? = null
     private var closed = false
 
     val isHeld: Boolean
@@ -53,6 +54,7 @@ internal class DesktopGuiSyncLease(
      * Call once, before the GUI can start any sync.
      */
     fun start(scope: CoroutineScope, ioDispatcher: CoroutineDispatcher = Dispatchers.IO): Job? {
+        if (isClosed()) return null
         when (val first = tryAcquire()) {
             is EpgRefreshLease.Attempt.Acquired -> {
                 adopt(first.lease)
@@ -60,7 +62,9 @@ internal class DesktopGuiSyncLease(
             }
             is EpgRefreshLease.Attempt.Unavailable -> {
                 reportUnavailable(first)
-                return scope.launch(ioDispatcher) { retryInBackground() }
+                val job = scope.launch(ioDispatcher) { retryInBackground() }
+                trackJob(job)
+                return job
             }
             EpgRefreshLease.Attempt.Busy -> Unit
         }
@@ -92,7 +96,30 @@ internal class DesktopGuiSyncLease(
         }
         // Also runs when the scope is cancelled before the job ever started: the gate must never stay locked.
         job.invokeOnCompletion { releaseGate() }
+        trackJob(job)
         return job
+    }
+
+    private fun trackJob(job: Job) {
+        val shouldCancel: Boolean
+        val previous: Job?
+        synchronized(stateLock) {
+            if (closed) {
+                shouldCancel = true
+                previous = null
+            } else {
+                shouldCancel = false
+                previous = activeJob
+                activeJob = job
+            }
+        }
+        previous?.cancel()
+        if (shouldCancel) job.cancel()
+        job.invokeOnCompletion {
+            synchronized(stateLock) {
+                if (activeJob === job) activeJob = null
+            }
+        }
     }
 
     private fun reportUnavailable(attempt: EpgRefreshLease.Attempt.Unavailable) {
@@ -105,6 +132,7 @@ internal class DesktopGuiSyncLease(
     private suspend fun retryInBackground() {
         while (currentCoroutineContext().isActive && !isClosed()) {
             delay(retryMs)
+            if (isClosed()) return
             (tryAcquire() as? EpgRefreshLease.Attempt.Acquired)?.let {
                 adopt(it.lease)
                 return
@@ -140,10 +168,14 @@ internal class DesktopGuiSyncLease(
     }
 
     override fun close() {
-        val lease = synchronized(stateLock) {
+        val lease: Closeable?
+        val jobToCancel: Job?
+        synchronized(stateLock) {
             closed = true
-            held.also { held = null }
+            lease = held.also { held = null }
+            jobToCancel = activeJob.also { activeJob = null }
         }
+        runCatching { jobToCancel?.cancel() }
         runCatching { lease?.close() }
     }
 

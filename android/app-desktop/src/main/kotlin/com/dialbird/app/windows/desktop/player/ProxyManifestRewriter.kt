@@ -1,0 +1,594 @@
+package com.dialbird.app.windows.desktop.player
+
+import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.net.ParsedHttpUrl
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
+import okhttp3.Response
+import org.w3c.dom.Attr
+import org.w3c.dom.Document
+import org.w3c.dom.Element
+import org.w3c.dom.Node
+import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.io.StringWriter
+import java.nio.charset.StandardCharsets
+import java.util.Locale
+import javax.xml.XMLConstants
+import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.transform.OutputKeys
+import javax.xml.transform.TransformerFactory
+import javax.xml.transform.dom.DOMSource
+import javax.xml.transform.stream.StreamResult
+
+/**
+ * HLS (`.m3u8`) and DASH (`.mpd`) manifest detection, sniffing, and proxy URL rewriter for
+ * [OriginBoundPlaybackProxy].
+ *
+ * Enforces resolved-zone origin pinning and carries [ManifestLineage] (`leftLanZone` and
+ * `stillSameOrigin`) forward into server-stored manifest sub-session records so public/cross-origin
+ * manifests can never bounce sub-requests back into the private LAN zone or re-attach credentials.
+ */
+internal class ProxyManifestRewriter(
+    private val buildQueryFetchUrl: (sessionId: String, upstreamUrl: String, lineage: ManifestLineage) -> String,
+    private val buildDashTemplateFetchUrl: (
+        sessionId: String,
+        upstreamBaseDir: String,
+        restoredTail: String,
+        lineage: ManifestLineage,
+    ) -> String,
+    private val onManifestTarget: (sessionId: String, upstreamUrl: String) -> Unit,
+) {
+    internal data class ManifestLineage(
+        val leftLanZone: Boolean,
+        val stillSameOrigin: Boolean,
+    )
+
+    private data class ResolvedEntry(
+        val url: ParsedHttpUrl,
+        val lineage: ManifestLineage,
+    )
+
+    fun rewriteHlsPlaylistForProxy(
+        manifestText: String,
+        playlistBaseUrl: ParsedHttpUrl,
+        session: OriginBoundPlaybackProxy.ProxySession,
+        manifestLeftLanZone: Boolean = false,
+        manifestStillSameOrigin: Boolean = ProxySsrfPolicy.isEquivalentSessionOrigin(
+            OriginBoundPlaybackProxy.OriginKey.from(playlistBaseUrl),
+            session,
+        ),
+    ): String {
+        // A UTF-8 BOM is not whitespace for trim(): strip it so it is not taken for a relative URI line.
+        val lines = manifestText.removePrefix("\uFEFF").replace("\r\n", "\n").replace('\r', '\n').split('\n')
+        val out = ArrayList<String>(lines.size)
+        // Indices in [out] of tags that describe only the next URI line (#EXTINF, #EXT-X-STREAM-INF, ...). When that
+        // URI is dropped they are dropped too, so they cannot attach to the following entry.
+        val pendingEntryTagIdx = ArrayList<Int>(4)
+        // Set when a tag describing the next URI line was dropped: that entry is dropped as well.
+        var dropNextEntry = false
+        // The next URI line is a variant playlist (#EXT-X-STREAM-INF), not a media segment.
+        var nextEntryIsPlaylist = false
+        for (rawLine in lines) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty()) {
+                out.add(rawLine)
+                continue
+            }
+            if (trimmed.startsWith("#")) {
+                val isNextUriTag = isHlsNextUriTag(trimmed)
+                // FFmpeg's hls demuxer (ff_parse_key_value) also accepts unquoted attribute values and a repeated
+                // URI attribute overrides an earlier one. Such a URI cannot be rewritten, and FFmpeg would open it
+                // itself (http is whitelisted for the demuxer), bypassing the proxy's origin/zone/DNS policy: the
+                // whole tag is dropped, like a blocked quoted URI.
+                if (UNQUOTED_URI_ATTR_RE.containsMatchIn(trimmed)) {
+                    if (isNextUriTag) dropNextEntry = true
+                    continue
+                }
+                if (trimmed.contains("URI=\"", ignoreCase = true)) {
+                    var blockedUri = false
+                    val playlistTag = isHlsPlaylistUriTag(trimmed)
+                    val rewrittenTag = URI_ATTR_RE.replace(rawLine) { mr ->
+                        val rawUri = mr.groupValues[1]
+                        // FFmpeg unescapes backslashes inside quoted values, so its view of where the value ends
+                        // would differ from this rewriter's: never emit such a tag.
+                        val resolved = if ('\\' in rawUri) {
+                            null
+                        } else {
+                            resolvePlaylistEntry(
+                                rawUri = rawUri,
+                                playlistBaseUrl = playlistBaseUrl,
+                                session = session,
+                                manifestLeftLanZone = manifestLeftLanZone,
+                                manifestStillSameOrigin = manifestStillSameOrigin,
+                            )
+                        }
+                        if (resolved == null) {
+                            blockedUri = true
+                            "URI=\"\""
+                        } else {
+                            if (playlistTag) onManifestTarget(session.sessionId, resolved.url.toString())
+                            "URI=\"${buildQueryFetchUrl(session.sessionId, resolved.url.toString(), resolved.lineage)}\""
+                        }
+                    }
+                    // A blocked URI is dropped with its whole tag: an empty URI="" would resolve to the playlist
+                    // itself in FFmpeg (rendition/key/init-section fetched from the manifest URL).
+                    if (blockedUri) {
+                        if (isNextUriTag) dropNextEntry = true
+                        continue
+                    }
+                    if (isNextUriTag) pendingEntryTagIdx.add(out.size)
+                    out.add(rewrittenTag)
+                } else {
+                    if (isNextUriTag) pendingEntryTagIdx.add(out.size)
+                    out.add(rawLine)
+                }
+                if (trimmed.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) nextEntryIsPlaylist = true
+            } else {
+                val resolved = if (dropNextEntry) {
+                    null
+                } else {
+                    resolvePlaylistEntry(
+                        rawUri = trimmed,
+                        playlistBaseUrl = playlistBaseUrl,
+                        session = session,
+                        manifestLeftLanZone = manifestLeftLanZone,
+                        manifestStillSameOrigin = manifestStillSameOrigin,
+                    )
+                }
+                if (resolved != null) {
+                    if (nextEntryIsPlaylist) onManifestTarget(session.sessionId, resolved.url.toString())
+                    out.add(buildQueryFetchUrl(session.sessionId, resolved.url.toString(), resolved.lineage))
+                } else {
+                    for (i in pendingEntryTagIdx.indices.reversed()) {
+                        out.removeAt(pendingEntryTagIdx[i])
+                    }
+                }
+                pendingEntryTagIdx.clear()
+                dropNextEntry = false
+                nextEntryIsPlaylist = false
+            }
+        }
+        return out.joinToString("\n")
+    }
+
+    fun rewriteDashManifestForProxy(
+        manifestText: String,
+        manifestBaseUrl: ParsedHttpUrl,
+        session: OriginBoundPlaybackProxy.ProxySession,
+        manifestLeftLanZone: Boolean = false,
+        manifestStillSameOrigin: Boolean = ProxySsrfPolicy.isEquivalentSessionOrigin(
+            OriginBoundPlaybackProxy.OriginKey.from(manifestBaseUrl),
+            session,
+        ),
+    ): String? {
+        val cleanXml = manifestText.trimStart('\uFEFF')
+        if (!looksLikeDashMpdBody(cleanXml)) return null
+        val doc: Document = try {
+            val dbf = DocumentBuilderFactory.newInstance().apply {
+                setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+                setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+                setFeature("http://xml.org/sax/features/external-general-entities", false)
+                setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+                setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
+                isXIncludeAware = false
+                isExpandEntityReferences = false
+                isNamespaceAware = true
+            }
+            dbf.newDocumentBuilder().parse(ByteArrayInputStream(cleanXml.toByteArray(StandardCharsets.UTF_8)))
+        } catch (_: Throwable) {
+            return null
+        }
+        val root = doc.documentElement ?: return null
+        if (!localXmlName(root).equals("MPD", ignoreCase = true)) return null
+
+        rewriteDashElement(
+            element = root,
+            parentBaseUrl = manifestBaseUrl,
+            session = session,
+            parentLeftLanZone = manifestLeftLanZone,
+            parentStillSameOrigin = manifestStillSameOrigin,
+        )
+
+        return try {
+            val tf = TransformerFactory.newInstance().apply {
+                setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+                runCatching { setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "") }
+                runCatching { setAttribute(XMLConstants.ACCESS_EXTERNAL_STYLESHEET, "") }
+            }
+            val transformer = tf.newTransformer().apply {
+                setOutputProperty(OutputKeys.ENCODING, "UTF-8")
+                setOutputProperty(OutputKeys.METHOD, "xml")
+                val hasXmlDecl = cleanXml.trimStart().startsWith("<?xml", ignoreCase = true)
+                setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, if (hasXmlDecl) "no" else "yes")
+            }
+            val writer = StringWriter()
+            transformer.transform(DOMSource(doc), StreamResult(writer))
+            writer.toString()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun rewriteDashElement(
+        element: Element,
+        parentBaseUrl: ParsedHttpUrl,
+        session: OriginBoundPlaybackProxy.ProxySession,
+        parentLeftLanZone: Boolean,
+        parentStillSameOrigin: Boolean,
+    ) {
+        val childElements = ArrayList<Element>()
+        val childNodes = element.childNodes
+        for (i in 0 until childNodes.length) {
+            val node = childNodes.item(i)
+            if (node.nodeType == Node.ELEMENT_NODE && node is Element) {
+                childElements.add(node)
+            }
+        }
+
+        var effectiveBaseUrl = parentBaseUrl
+        var effectiveLeftLanZone = parentLeftLanZone
+        var effectiveStillSameOrigin = parentStillSameOrigin
+        var adoptedBase = false
+        for (child in childElements) {
+            val name = localXmlName(child)
+            if (name.equals("BaseURL", ignoreCase = true)) {
+                val rawBase = child.textContent?.trim().orEmpty()
+                if (rawBase.isEmpty()) continue
+                val resolvedBase = resolvePlaylistEntry(
+                    rawUri = rawBase,
+                    playlistBaseUrl = parentBaseUrl,
+                    session = session,
+                    manifestLeftLanZone = parentLeftLanZone,
+                    manifestStillSameOrigin = parentStillSameOrigin,
+                )
+                if (resolvedBase != null) {
+                    if (!adoptedBase) {
+                        effectiveBaseUrl = resolvedBase.url
+                        effectiveLeftLanZone = resolvedBase.lineage.leftLanZone
+                        effectiveStillSameOrigin = resolvedBase.lineage.stillSameOrigin
+                        adoptedBase = true
+                    }
+                    child.textContent = buildQueryFetchUrl(
+                        session.sessionId,
+                        resolvedBase.url.toString(),
+                        resolvedBase.lineage,
+                    )
+                } else {
+                    element.removeChild(child)
+                }
+            } else if (name.equals("Location", ignoreCase = true)) {
+                val rawLoc = child.textContent?.trim().orEmpty()
+                if (rawLoc.isEmpty()) continue
+                val proxiedLoc = rewritePlaylistEntryUri(
+                    rawUri = rawLoc,
+                    playlistBaseUrl = effectiveBaseUrl,
+                    session = session,
+                    manifestLeftLanZone = effectiveLeftLanZone,
+                    manifestStillSameOrigin = effectiveStillSameOrigin,
+                )
+                if (proxiedLoc != null) {
+                    child.textContent = proxiedLoc
+                } else {
+                    element.removeChild(child)
+                }
+            }
+        }
+
+        for (attrName in DASH_URL_ATTR_NAMES) {
+            if (element.hasAttribute(attrName)) {
+                val rawVal = element.getAttribute(attrName).trim()
+                if (rawVal.isNotEmpty()) {
+                    val proxied = rewriteDashUrlAttribute(
+                        rawAttr = rawVal,
+                        activeBaseUrl = effectiveBaseUrl,
+                        session = session,
+                        manifestLeftLanZone = effectiveLeftLanZone,
+                        manifestStillSameOrigin = effectiveStillSameOrigin,
+                    )
+                    if (proxied != null) {
+                        element.setAttribute(attrName, proxied)
+                    } else {
+                        element.removeAttribute(attrName)
+                    }
+                }
+            }
+        }
+        val attrs = element.attributes
+        for (i in attrs.length - 1 downTo 0) {
+            val attr = attrs.item(i)
+            val attrLocal = attr.localName ?: attr.nodeName.substringAfter(':')
+            if (attrLocal == "href" && attr.nodeName.contains(":")) {
+                val rawHref = attr.nodeValue?.trim().orEmpty()
+                if (rawHref.isNotEmpty() && !rawHref.startsWith("urn:", ignoreCase = true)) {
+                    val proxied = rewritePlaylistEntryUri(
+                        rawUri = rawHref,
+                        playlistBaseUrl = effectiveBaseUrl,
+                        session = session,
+                        manifestLeftLanZone = effectiveLeftLanZone,
+                        manifestStillSameOrigin = effectiveStillSameOrigin,
+                    )
+                    if (proxied != null) {
+                        attr.nodeValue = proxied
+                    } else {
+                        element.removeAttributeNode(attr as Attr)
+                    }
+                }
+            }
+        }
+
+        for (child in childElements) {
+            val name = localXmlName(child)
+            if (!name.equals("BaseURL", ignoreCase = true) && !name.equals("Location", ignoreCase = true)) {
+                rewriteDashElement(
+                    element = child,
+                    parentBaseUrl = effectiveBaseUrl,
+                    session = session,
+                    parentLeftLanZone = effectiveLeftLanZone,
+                    parentStillSameOrigin = effectiveStillSameOrigin,
+                )
+            }
+        }
+    }
+
+    private fun rewriteDashUrlAttribute(
+        rawAttr: String,
+        activeBaseUrl: ParsedHttpUrl,
+        session: OriginBoundPlaybackProxy.ProxySession,
+        manifestLeftLanZone: Boolean,
+        manifestStillSameOrigin: Boolean,
+    ): String? {
+        val trimmed = rawAttr.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.any { it.code < 0x20 || it == '\u007F' }) return null
+        if (!DASH_TEMPLATE_TOKEN_RE.containsMatchIn(trimmed)) {
+            return rewritePlaylistEntryUri(
+                rawUri = trimmed,
+                playlistBaseUrl = activeBaseUrl,
+                session = session,
+                manifestLeftLanZone = manifestLeftLanZone,
+                manifestStillSameOrigin = manifestStillSameOrigin,
+            )
+        }
+        val schemeMatch = EXPLICIT_SCHEME_RE.find(trimmed)
+        if (schemeMatch != null) {
+            val scheme = schemeMatch.groupValues[1].lowercase(Locale.ROOT)
+            if (scheme != "http" && scheme != "https") {
+                return null
+            }
+        }
+        val tokens = ArrayList<String>()
+        val substituted = DASH_TEMPLATE_TOKEN_RE.replace(trimmed) { mr ->
+            val idx = tokens.size
+            tokens.add(mr.value)
+            "__DBTMPL_${idx}__"
+        }
+        val resolved = activeBaseUrl.resolve(substituted) ?: return null
+        val entryLineage = evaluateEntryZoneAndLineage(
+            resolved = resolved,
+            playlistBaseUrl = activeBaseUrl,
+            session = session,
+            manifestLeftLanZone = manifestLeftLanZone,
+            manifestStillSameOrigin = manifestStillSameOrigin,
+        ) ?: return null
+        if ("__DBTMPL_" in resolved.scheme || "__DBTMPL_" in resolved.host) return null
+
+        val resolvedStr = resolved.toString()
+        val firstTokenIdx = resolvedStr.indexOf("__DBTMPL_")
+        if (firstTokenIdx < 0) {
+            return buildQueryFetchUrl(session.sessionId, resolvedStr, entryLineage)
+        }
+        val authorityStart = resolvedStr.indexOf("://").let { if (it >= 0) it + 3 else return null }
+        val authoritySlash = resolvedStr.indexOf('/', authorityStart)
+        if (authoritySlash < 0 || firstTokenIdx <= authoritySlash) return null
+        val queryIdx = resolvedStr.indexOf('?').let { if (it >= 0) it else resolvedStr.length }
+        val searchLimit = minOf(firstTokenIdx, queryIdx)
+        val splitSlash = resolvedStr.lastIndexOf('/', searchLimit)
+        if (splitSlash < authoritySlash) return null
+
+        val upstreamBaseDir = resolvedStr.substring(0, splitSlash + 1)
+        val parsedDir = upstreamBaseDir.toParsedHttpUrlOrNull() ?: return null
+        if (!ProxySsrfPolicy.isAllowedUpstreamUrl(parsedDir, session)) return null
+
+        val rawTail = resolvedStr.substring(splitSlash + 1)
+        var restoredTail = rawTail
+        for ((idx, tok) in tokens.withIndex()) {
+            restoredTail = restoredTail.replace("__DBTMPL_${idx}__", tok)
+        }
+        return buildDashTemplateFetchUrl(session.sessionId, upstreamBaseDir, restoredTail, entryLineage)
+    }
+
+    private fun resolvePlaylistEntry(
+        rawUri: String,
+        playlistBaseUrl: ParsedHttpUrl,
+        session: OriginBoundPlaybackProxy.ProxySession,
+        manifestLeftLanZone: Boolean,
+        manifestStillSameOrigin: Boolean,
+    ): ResolvedEntry? {
+        val trimmed = rawUri.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.any { it.code < 0x20 || it == '\u007F' }) return null
+        val schemeMatch = EXPLICIT_SCHEME_RE.find(trimmed)
+        if (schemeMatch != null) {
+            val scheme = schemeMatch.groupValues[1].lowercase(Locale.ROOT)
+            if (scheme != "http" && scheme != "https") {
+                return null
+            }
+        }
+        val resolved = playlistBaseUrl.resolve(trimmed) ?: return null
+        val lineage = evaluateEntryZoneAndLineage(
+            resolved = resolved,
+            playlistBaseUrl = playlistBaseUrl,
+            session = session,
+            manifestLeftLanZone = manifestLeftLanZone,
+            manifestStillSameOrigin = manifestStillSameOrigin,
+        ) ?: return null
+        return ResolvedEntry(resolved, lineage)
+    }
+
+    private fun evaluateEntryZoneAndLineage(
+        resolved: ParsedHttpUrl,
+        playlistBaseUrl: ParsedHttpUrl,
+        session: OriginBoundPlaybackProxy.ProxySession,
+        manifestLeftLanZone: Boolean,
+        manifestStillSameOrigin: Boolean,
+    ): ManifestLineage? {
+        if (!ProxySsrfPolicy.isAllowedUpstreamUrl(resolved, session)) return null
+        // An https manifest (even one reached from an http session through a redirect) must not list http entries.
+        if (ProxySsrfPolicy.isBlockedHttpsDowngrade(playlistBaseUrl, resolved, session)) return null
+
+        val resolvedOrigin = OriginBoundPlaybackProxy.OriginKey.from(resolved)
+        val resolvedIsLoopback = ProxySsrfPolicy.isLoopbackHttpUrl(resolved.toString())
+        val baseOrigin = OriginBoundPlaybackProxy.OriginKey.from(playlistBaseUrl)
+        val playlistInLanZone = session.allowPrivateLan &&
+            !ProxySsrfPolicy.isLoopbackHostString(session.allowedOrigin.host) &&
+            session.effectiveOriginZone() == OriginBoundPlaybackProxy.OriginIpZone.PRIVATE_LAN &&
+            !manifestLeftLanZone &&
+            manifestStillSameOrigin &&
+            ProxySsrfPolicy.isEquivalentSessionOrigin(baseOrigin, session)
+
+        if (!playlistInLanZone && !resolvedIsLoopback) {
+            if (StreamUrlResolver.isPrivateLanHostString(resolved.host)) {
+                return null
+            }
+            // If this manifest came from outside the LAN zone (e.g. after redirecting to a public CDN),
+            // block bouncing back to a private-LAN session origin (including split-horizon LAN hostnames).
+            if (session.effectiveOriginZone() == OriginBoundPlaybackProxy.OriginIpZone.PRIVATE_LAN &&
+                ProxySsrfPolicy.isEquivalentSessionOrigin(resolvedOrigin, session)
+            ) {
+                return null
+            }
+        }
+
+        val entryStillSameOrigin = manifestStillSameOrigin &&
+            ProxySsrfPolicy.isEquivalentSessionOrigin(resolvedOrigin, session)
+        val entryLeftLanZone = manifestLeftLanZone || !playlistInLanZone || !entryStillSameOrigin
+        return ManifestLineage(
+            leftLanZone = entryLeftLanZone,
+            stillSameOrigin = entryStillSameOrigin,
+        )
+    }
+
+    private fun rewritePlaylistEntryUri(
+        rawUri: String,
+        playlistBaseUrl: ParsedHttpUrl,
+        session: OriginBoundPlaybackProxy.ProxySession,
+        manifestLeftLanZone: Boolean,
+        manifestStillSameOrigin: Boolean,
+    ): String? {
+        val resolved = resolvePlaylistEntry(
+            rawUri = rawUri,
+            playlistBaseUrl = playlistBaseUrl,
+            session = session,
+            manifestLeftLanZone = manifestLeftLanZone,
+            manifestStillSameOrigin = manifestStillSameOrigin,
+        ) ?: return null
+        return buildQueryFetchUrl(session.sessionId, resolved.url.toString(), resolved.lineage)
+    }
+
+    private fun localXmlName(el: Element): String =
+        el.localName ?: el.tagName.substringAfter(':')
+
+    companion object {
+        internal const val HLS_SNIFF_BYTES = 1024L
+        internal const val HLS_PLAYLIST_CONTENT_TYPE = "application/vnd.apple.mpegurl"
+
+        private val EXPLICIT_SCHEME_RE = Regex("""^([A-Za-z][A-Za-z0-9+.\-]*):""")
+        private val URI_ATTR_RE = Regex("""URI="([^"]*)"""", RegexOption.IGNORE_CASE)
+
+        /**
+         * A `URI=` attribute whose value is not double-quoted. FFmpeg starts an attribute key after the tag's `:`,
+         * a comma, whitespace or the closing quote of the previous value; matched case-insensitively (FFmpeg compares
+         * case-sensitively) to stay on the safe side.
+         */
+        private val UNQUOTED_URI_ATTR_RE = Regex("""(?:^|[:,\s"])URI=(?!")""", RegexOption.IGNORE_CASE)
+        private val DASH_TEMPLATE_TOKEN_RE = Regex("""\$[^$\r\n]*\$""")
+        private val DASH_MPD_ROOT_RE = Regex("""<(?:[A-Za-z_][\w.\-]*:)?MPD\b""", RegexOption.IGNORE_CASE)
+        private val DASH_URL_ATTR_NAMES = listOf("media", "initialization", "sourceURL", "index")
+
+        /** HLS tags that apply only to the URI line that follows them. */
+        private val HLS_NEXT_URI_TAGS = listOf(
+            "#EXTINF",
+            "#EXT-X-BYTERANGE",
+            "#EXT-X-STREAM-INF",
+            "#EXT-X-PROGRAM-DATE-TIME",
+            "#EXT-X-GAP",
+        )
+
+        /** HLS tags whose URI attribute references another playlist (rendition / I-frame playlist), not media data. */
+        private val HLS_PLAYLIST_URI_TAGS = listOf("#EXT-X-MEDIA", "#EXT-X-I-FRAME-STREAM-INF")
+
+        internal fun isHlsPlaylistUriTag(trimmedLine: String): Boolean =
+            HLS_PLAYLIST_URI_TAGS.any { tag ->
+                trimmedLine.startsWith(tag, ignoreCase = true) &&
+                    (trimmedLine.length == tag.length || trimmedLine[tag.length] == ':')
+            }
+
+        internal fun isHlsNextUriTag(trimmedLine: String): Boolean =
+            HLS_NEXT_URI_TAGS.any { tag ->
+                trimmedLine.startsWith(tag, ignoreCase = true) &&
+                    (trimmedLine.length == tag.length || trimmedLine[tag.length] == ':')
+            }
+
+        /** True if [text] (after an optional BOM and leading whitespace) is an M3U/HLS playlist. */
+        internal fun looksLikeHlsPlaylistText(text: String): Boolean =
+            text.trimStart('\uFEFF', ' ', '\t', '\r', '\n').startsWith("#EXTM3U")
+
+        internal fun isHlsPlaylistResponse(url: ParsedHttpUrl, contentType: String?): Boolean {
+            val ct = contentType?.lowercase(Locale.ROOT).orEmpty()
+            if ("mpegurl" in ct) return true
+            return url.encodedPath.endsWith(".m3u8", ignoreCase = true)
+        }
+
+        internal fun isExplicitDashManifest(url: ParsedHttpUrl, contentType: String?): Boolean {
+            val ct = contentType?.lowercase(Locale.ROOT).orEmpty()
+            if ("dash+xml" in ct) return true
+            return url.encodedPath.endsWith(".mpd", ignoreCase = true)
+        }
+
+        internal fun isCandidateXmlForDash(contentType: String?): Boolean {
+            val ct = contentType?.lowercase(Locale.ROOT).orEmpty()
+            return "xml" in ct && "ttml" !in ct
+        }
+
+        internal fun looksLikeDashMpdBody(rawText: String): Boolean {
+            val sample = rawText.trimStart('\uFEFF', ' ', '\t', '\r', '\n').take(4096)
+            if (sample.isEmpty()) return false
+            return DASH_MPD_ROOT_RE.containsMatchIn(sample)
+        }
+
+        internal fun bodyStartsWithExtM3u(resp: Response): Boolean {
+            val peeked = try {
+                resp.peekBody(HLS_SNIFF_BYTES).bytes()
+            } catch (_: IOException) {
+                return false
+            }
+            return looksLikeHlsPlaylistText(peeked.toString(StandardCharsets.UTF_8))
+        }
+
+        internal fun extractDashFetchTail(target: String): String? {
+            val raw = target.trimStart('/')
+            var slashes = 0
+            for (i in raw.indices) {
+                val ch = raw[i]
+                if (ch == '?') return null
+                if (ch == '/') {
+                    slashes++
+                    if (slashes == 4) {
+                        return raw.substring(i + 1)
+                    }
+                }
+            }
+            return ""
+        }
+
+        internal fun isSafeRelativeFetchTail(tail: String): Boolean {
+            if (tail.isEmpty()) return true
+            if (tail.startsWith("/") || '\\' in tail) return false
+            if (tail.any { it.code < 0x20 || it == '\u007F' }) return false
+            if (EXPLICIT_SCHEME_RE.containsMatchIn(tail.substringBefore('?'))) return false
+            val pathPart = tail.substringBefore('?').substringBefore('#')
+            if (pathPart.split('/').any { it == ".." }) return false
+            return true
+        }
+    }
+}

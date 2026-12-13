@@ -13,7 +13,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -22,6 +25,8 @@ import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -315,9 +320,15 @@ fun PlatformSubtitleOverlay(
         return
     }
     if (cues.isEmpty()) return
-    val normalized = captionStyle.normalized()
+    val normalized = if (systemCaptionStyleEnabled) {
+        // Desktop/fallback has no OS captioning manager API; apply neutral high-contrast system defaults.
+        CaptionStylePrefs().normalized()
+    } else {
+        captionStyle.normalized()
+    }
     val fgColor = Color(normalized.textColorArgb)
     val bgColor = Color.Black.copy(alpha = (normalized.bgAlphaPercent / 100f).coerceIn(0f, 1f))
+    val fontSize = (18f * (normalized.textScalePercent / 100f)).sp
     val edgeShadow = when (normalized.edgeType) {
         2 -> Shadow(
             color = Color.Black.copy(alpha = 0.85f),
@@ -327,7 +338,7 @@ fun PlatformSubtitleOverlay(
         1 -> Shadow(
             color = Color.Black,
             offset = Offset(0f, 0f),
-            blurRadius = 4f,
+            blurRadius = 2f,
         )
         else -> null
     }
@@ -344,28 +355,33 @@ fun PlatformSubtitleOverlay(
             cues.forEach { cue ->
                 val text = cue.text.trim()
                 if (text.isNotEmpty()) {
-                    Text(
-                        text = text,
-                        color = fgColor,
-                        fontSize = (18f * (normalized.textScalePercent / 100f)).sp,
-                        fontWeight = FontWeight.Medium,
-                        textAlign = TextAlign.Center,
-                        style = TextStyle(shadow = edgeShadow),
+                    Box(
                         modifier = Modifier
                             .background(bgColor, RoundedCornerShape(6.dp))
-                            .let { mod ->
-                                if (normalized.edgeType == 1) {
-                                    mod.border(
-                                        width = 0.5.dp,
-                                        color = Color.Black.copy(alpha = 0.6f),
-                                        shape = RoundedCornerShape(6.dp),
-                                    )
-                                } else {
-                                    mod
-                                }
-                            }
                             .padding(horizontal = 10.dp, vertical = 4.dp),
-                    )
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (normalized.edgeType == 1) {
+                            Text(
+                                text = text,
+                                color = Color.Black,
+                                fontSize = fontSize,
+                                fontWeight = FontWeight.Medium,
+                                textAlign = TextAlign.Center,
+                                style = TextStyle(
+                                    drawStyle = Stroke(width = 3.5f, join = StrokeJoin.Round),
+                                ),
+                            )
+                        }
+                        Text(
+                            text = text,
+                            color = fgColor,
+                            fontSize = fontSize,
+                            fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center,
+                            style = TextStyle(shadow = edgeShadow),
+                        )
+                    }
                 }
             }
         }
@@ -392,7 +408,11 @@ fun rememberDialbirdLocale(appLanguageTag: String = ""): Locale {
 @Composable
 fun rememberIs24HourFormat(): Boolean {
     val bridge = LocalDialbirdPlatformUi.current
-    return remember(bridge) { bridge.is24HourFormat() }
+    var is24Hour by remember(bridge) { mutableStateOf(bridge.is24HourFormat()) }
+    PlatformLifecycleObserver(
+        onResume = { is24Hour = bridge.is24HourFormat() },
+    )
+    return is24Hour
 }
 
 /** Triggers [onSecondaryClick] on mouse right-click (`PointerEventType.Press` + secondary button). */

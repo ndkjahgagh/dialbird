@@ -1,8 +1,10 @@
 package com.dialbird.app.sports
 
+import com.dialbird.app.data.ingest.HttpRequestSpec
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.SyncRequests
 import com.dialbird.app.data.net.urlEncodeFormUtf8
+import okio.IOException
 import kotlinx.atomicfu.atomic
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
@@ -100,22 +102,42 @@ class EspnClient(
         }
     }
 
+    private class HttpStatusException(val statusCode: Int) : IOException("HTTP $statusCode")
+
     private suspend fun fetchTextWithRateLimitBackoff(
         bucketKey: String,
         url: String,
         maxBytes: Int,
     ): String? {
-        val now = nowMillis()
-        val blocked = synchronized(cacheLock) {
-            val state = backoffByBucket[bucketKey]
-            state != null && now < state.blockedUntilMs
+        fun isBlocked(): Boolean {
+            val now = nowMillis()
+            return synchronized(cacheLock) {
+                val state = backoffByBucket[bucketKey]
+                state != null && now < state.blockedUntilMs
+            }
         }
-        if (blocked) return null
+        if (isBlocked()) return null
 
         return try {
             val text = requestSlots.withPermit {
-                textFetcher?.invoke(url) ?: httpClient.fetchTextAsync(url, maxBytes = maxBytes)
-            }
+                if (isBlocked()) return@withPermit null
+                val fetcher = textFetcher
+                if (fetcher != null) {
+                    fetcher.invoke(url)
+                } else {
+                    val resp = httpClient.executeRawAsync(
+                        HttpRequestSpec(
+                            url = url,
+                            maxResponseBytes = maxBytes.toLong(),
+                            allowPrivateLan = false,
+                        ),
+                    )
+                    if (resp.code !in 200..299) {
+                        throw HttpStatusException(resp.code)
+                    }
+                    resp.bodyText
+                }
+            } ?: return null
             synchronized(cacheLock) {
                 backoffByBucket.remove(bucketKey)
             }
@@ -204,6 +226,10 @@ class EspnClient(
                             if (cached != null && (nowMs - cached.fetchedAtMs) < ttlMs) {
                                 return@async cached.events
                             }
+                            val cleanSportPath = sb.sportPath.trim().trim('/')
+                            if (!SAFE_SPORT_PATH_RE.matches(cleanSportPath)) {
+                                return@async cached?.events ?: emptyList()
+                            }
                             val params = LinkedHashMap<String, String>().apply {
                                 put("dates", dayStr)
                                 put("limit", "200")
@@ -212,7 +238,7 @@ class EspnClient(
                             val qs = params.entries.joinToString("&") { (k, v) ->
                                 "${urlEncodeFormUtf8(k)}=${urlEncodeFormUtf8(v)}"
                             }
-                            val url = "$ESPN_SITE_BASE/${sb.sportPath}/scoreboard?$qs"
+                            val url = "$ESPN_SITE_BASE/$cleanSportPath/scoreboard?$qs"
                             val text = fetchTextWithRateLimitBackoff(
                                 bucketKey = "scoreboard:${sb.key}",
                                 url = url,
@@ -415,6 +441,7 @@ class EspnClient(
         val ranks = mutableListOf<Int>()
         var isSec = false
 
+        val isNcaaLeague = leagueKey.trim().lowercase() in NCAA_LEAGUES
         val competitors = comp?.get("competitors") as? JsonArray
         if (competitors != null) {
             for (cEl in competitors) {
@@ -424,14 +451,9 @@ class EspnClient(
                     ?.intOrNull
                     ?.takeIf { it in 1..25 }
                 if (curRank != null) ranks.add(curRank)
-                if (tObj?.str("conferenceId") == "8") isSec = true
+                if (isNcaaLeague && tObj?.str("conferenceId") == "8") isSec = true
 
-                val scoreEl = cObj["score"]
-                val scoreStr = when (scoreEl) {
-                    is JsonObject -> scoreEl.str("displayValue").ifBlank { scoreEl.str("value") }
-                    is JsonPrimitive -> scoreEl.contentOrNull.orEmpty()
-                    else -> ""
-                }
+                val scoreStr = cObj.scoreStr()
                 val info = TeamCompetitor(
                     espnId = tObj?.str("id").orEmpty(),
                     name = tObj?.str("displayName")?.ifBlank { tObj.str("shortDisplayName") }
@@ -477,10 +499,13 @@ class EspnClient(
             .ifBlank { "${awayTeam.name} at ${homeTeam.name}".trim() }
         val shortName = ev.str("shortName").ifBlank { title }
 
-        val matchedTeams = mutableListOf<String>()
+        val matchedTeams = LinkedHashSet<String>()
         for (mt in myTeams) {
             for (lg in mt.leagues) {
-                if (lg.leagueKey == leagueKey && (lg.espnId == homeTeam.espnId || lg.espnId == awayTeam.espnId)) {
+                if (lg.leagueKey == leagueKey &&
+                    lg.espnId.isNotBlank() &&
+                    (lg.espnId == homeTeam.espnId || lg.espnId == awayTeam.espnId)
+                ) {
                     matchedTeams.add(mt.key)
                     if (lg.leagueKey == "sec") isSec = true
                 }
@@ -518,7 +543,7 @@ class EspnClient(
             isTop25 = ranks.isNotEmpty(),
             bestRank = ranks.minOrNull(),
             isSec = isSec,
-            myTeamKeys = matchedTeams,
+            myTeamKeys = matchedTeams.toList(),
         )
     }
 
@@ -802,7 +827,7 @@ class EspnClient(
                 target.teamId = tObj?.str("id").orEmpty()
                 target.teamName = tObj?.str("displayName")?.ifBlank { tObj.str("name") }.orEmpty()
                 target.abbreviation = tObj?.str("abbreviation").orEmpty().uppercase()
-                target.score = cObj.str("score")
+                target.score = cObj.scoreStr()
                 target.linescores = (cObj["linescores"] as? JsonArray)?.mapNotNull { lsEl ->
                     (lsEl as? JsonObject)?.str("displayValue")?.takeIf { it.isNotEmpty() }
                 }.orEmpty()
@@ -849,10 +874,12 @@ class EspnClient(
                 val entry = pEl as? JsonObject ?: continue
                 val tObj = entry["team"] as? JsonObject
                 val tId = tObj?.str("id").orEmpty()
+                val ha = entry.str("homeAway").lowercase()
                 val target = when {
+                    ha == "home" -> home
+                    ha == "away" -> away
                     tId.isNotEmpty() && tId in sectionByTeamId -> sectionByTeamId[tId]!!
-                    idx == 0 && away.teamId.isEmpty() -> away
-                    idx == 0 && sectionByTeamId.isEmpty() -> away
+                    idx == 0 -> away
                     else -> home
                 }
                 val cats = (entry["statistics"] as? JsonArray)?.mapNotNull { catEl ->
@@ -917,29 +944,43 @@ class EspnClient(
     private fun JsonObject.str(key: String): String =
         (this[key] as? JsonPrimitive)?.contentOrNull.orEmpty().trim()
 
+    private fun JsonObject.scoreStr(key: String = "score"): String = when (val el = this[key]) {
+        is JsonObject -> el.str("displayValue").ifBlank { el.str("value") }
+        is JsonPrimitive -> el.contentOrNull.orEmpty().trim()
+        else -> ""
+    }
+
     companion object {
         const val ESPN_SITE_BASE = "https://site.api.espn.com/apis/site/v2/sports"
         const val ESPN_STANDINGS_BASE = "https://site.api.espn.com/apis/v2/sports"
         val SAFE_SPORT_PATH_RE = Regex("""^[a-z0-9-]+/[a-z0-9.-]+$""")
         val SAFE_ESPN_ID_RE = Regex("""^[A-Za-z0-9_-]{1,32}$""")
+        private val NCAA_LEAGUES = setOf("cfb", "ncaaf", "ncaab", "ncaaw", "college-baseball", "college-softball", "sec")
         private const val CACHE_MAX_AGE_MS = 3L * 3_600_000L
         private const val STANDINGS_TTL_MS = 900_000L
         private const val LIVE_BOXSCORE_TTL_MS = 30_000L
         const val DEFAULT_RATE_LIMIT_BACKOFF_MS = 30_000L
         const val MAX_RATE_LIMIT_BACKOFF_MS = 900_000L
         private const val MAX_JITTER_MS = 15_000L
-        private val HTTP_RATE_LIMIT_CODE_RE = Regex("""\bHTTP\s+(403|429)\b""", RegexOption.IGNORE_CASE)
+        private val HTTP_RATE_LIMIT_CODE_RE = Regex(
+            """\b(?:HTTP(?:/\d(?:\.\d)?)?|status(?:\s*code)?)\s*[:=]?\s*(403|429)\b""",
+            RegexOption.IGNORE_CASE,
+        )
         private val ISO_FALLBACK_RE = Regex(
             """^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:([zZ])|([+-])(\d{2}):?(\d{2}))?$""",
         )
 
-        internal fun extractRateLimitHttpCode(t: Throwable): Int? =
-            generateSequence(t) { it.cause }
-                .mapNotNull { err ->
-                    err.message?.let { msg ->
-                        HTTP_RATE_LIMIT_CODE_RE.find(msg)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                    }
+        internal fun extractRateLimitHttpCode(t: Throwable): Int? {
+            for (err in generateSequence(t) { it.cause }.take(8)) {
+                if (err is HttpStatusException && (err.statusCode == 403 || err.statusCode == 429)) {
+                    return err.statusCode
                 }
-                .firstOrNull()
+                val parsed = err.message?.let { msg ->
+                    HTTP_RATE_LIMIT_CODE_RE.find(msg)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                }
+                if (parsed != null) return parsed
+            }
+            return null
+        }
     }
 }

@@ -62,6 +62,14 @@ class WindowsDisplayAfrManager(
         fun restoreDefaultMode(deviceName: String?, baselineMode: DisplayModeSpec?): Boolean
     }
 
+    private data class ModeCacheKey(
+        val deviceName: String?,
+        val width: Int,
+        val height: Int,
+        val bitsPerPel: Int,
+        val displayOrientation: Int,
+    )
+
     private val lock = Any()
     private val afrExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "dialbird-win32-afr-worker").apply { isDaemon = true }
@@ -70,7 +78,7 @@ class WindowsDisplayAfrManager(
     private var baselineDeviceName: String? = null
     private var baselineMode: DisplayModeSpec? = null
     private var appliedMode: DisplayModeSpec? = null
-    private var cachedDeviceName: String? = null
+    private var cachedModeKey: ModeCacheKey? = null
     private var cachedModes: List<DisplayModeSpec> = emptyList()
     private var shutdownHook: Thread? = null
     private var closed = false
@@ -122,14 +130,28 @@ class WindowsDisplayAfrManager(
             }
 
             val current = backend.getCurrentMode(deviceName) ?: return false
-            if (baselineMode == null || baselineDeviceName != deviceName) {
+            val cacheKey = ModeCacheKey(
+                deviceName = deviceName,
+                width = current.width,
+                height = current.height,
+                bitsPerPel = current.bitsPerPel,
+                displayOrientation = current.displayOrientation,
+            )
+            val geometryChanged = cachedModeKey != null && cachedModeKey != cacheKey
+            val deviceChanged = baselineDeviceName != null && baselineDeviceName != deviceName
+            if (baselineMode == null || deviceChanged || geometryChanged) {
+                // Display device, resolution, bit depth, or orientation changed externally (hotplug / Display Settings):
+                // refresh baseline geometry so AFR matches the new display mode and never restores stale geometry.
                 baselineDeviceName = deviceName
                 baselineMode = current
+                if (deviceChanged || geometryChanged) {
+                    appliedMode = null
+                }
             }
             val base = baselineMode ?: current
 
-            if (cachedDeviceName != deviceName || cachedModes.isEmpty()) {
-                cachedDeviceName = deviceName
+            if (cachedModeKey != cacheKey || cachedModes.isEmpty()) {
+                cachedModeKey = cacheKey
                 cachedModes = backend.enumerateModes(deviceName)
             }
 
@@ -171,6 +193,8 @@ class WindowsDisplayAfrManager(
             if (closed) return
             closed = true
             restoreBaselineLocked()
+            cachedModeKey = null
+            cachedModes = emptyList()
             hookToRemove = shutdownHook
             shutdownHook = null
         }
@@ -279,40 +303,9 @@ class WindowsDisplayAfrManager(
         }
     }
 
-    @Structure.FieldOrder(
-        "cbSize",
-        "rcMonitorLeft",
-        "rcMonitorTop",
-        "rcMonitorRight",
-        "rcMonitorBottom",
-        "rcWorkLeft",
-        "rcWorkTop",
-        "rcWorkRight",
-        "rcWorkBottom",
-        "dwFlags",
-        "szDevice",
-    )
-    internal class MONITORINFOEXW : Structure() {
-        @JvmField var cbSize: Int = 0
-        @JvmField var rcMonitorLeft: Int = 0
-        @JvmField var rcMonitorTop: Int = 0
-        @JvmField var rcMonitorRight: Int = 0
-        @JvmField var rcMonitorBottom: Int = 0
-        @JvmField var rcWorkLeft: Int = 0
-        @JvmField var rcWorkTop: Int = 0
-        @JvmField var rcWorkRight: Int = 0
-        @JvmField var rcWorkBottom: Int = 0
-        @JvmField var dwFlags: Int = 0
-        @JvmField var szDevice = CharArray(32)
-
-        init {
-            cbSize = size()
-        }
-    }
-
     internal interface User32Display : StdCallLibrary {
         fun MonitorFromWindow(hwnd: WinDef.HWND, dwFlags: Int): Pointer?
-        fun GetMonitorInfoW(hMonitor: Pointer, lpmi: MONITORINFOEXW): Boolean
+        fun GetMonitorInfoW(hMonitor: Pointer, lpmi: Win32DisplayNative.MONITORINFOEXW): Boolean
         fun EnumDisplaySettingsExW(
             lpszDeviceName: WString?,
             iModeNum: Int,
@@ -343,10 +336,9 @@ class WindowsDisplayAfrManager(
             val u32 = User32Display.INSTANCE ?: return null
             val hwndPtr = runCatching { Native.getWindowPointer(window) }.getOrNull() ?: return null
             val hmon = u32.MonitorFromWindow(WinDef.HWND(hwndPtr), MONITOR_DEFAULTTONEAREST) ?: return null
-            val info = MONITORINFOEXW()
+            val info = Win32DisplayNative.MONITORINFOEXW()
             if (!u32.GetMonitorInfoW(hmon, info)) return null
-            val name = Native.toString(info.szDevice).trim()
-            return name.takeIf { it.isNotEmpty() }
+            return info.deviceNameString().takeIf { it.isNotEmpty() }
         }
 
         override fun getCurrentMode(deviceName: String?): DisplayModeSpec? {

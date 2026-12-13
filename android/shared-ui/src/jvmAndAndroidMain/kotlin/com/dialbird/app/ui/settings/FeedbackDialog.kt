@@ -1,19 +1,18 @@
 package com.dialbird.app.ui.settings
 
 import com.dialbird.app.DialbirdBuildConstants
+import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -23,7 +22,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -33,8 +35,7 @@ import com.dialbird.app.ui.DialbirdCheckGlyph
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformDialogWindowEffect
 import com.dialbird.app.ui.PlatformSystemInfo
-import com.dialbird.shared.ui.generated.resources.*
-import org.jetbrains.compose.resources.stringResource
+import com.dialbird.app.ui.readBoundedDocumentText
 import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -50,20 +51,31 @@ import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.TabularTextStyle
+import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import org.jetbrains.compose.resources.stringResource
+import java.io.IOException
+import java.net.URLEncoder
 import java.util.ArrayDeque
+import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /** Diagnostics are created from enum values. Arbitrary strings and application logs never enter this buffer. */
 object FeedbackEvents {
@@ -107,47 +119,80 @@ object FeedbackEvents {
         (listOf("Dialbird $appVersionName", PlatformSystemInfo.osLabel) + events).joinToString("\n")
 }
 
-private val feedbackClient = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS)
-    .followRedirects(false).retryOnConnectionFailure(false).build()
+private const val MAX_FEEDBACK_RESPONSE_BYTES = 8 * 1024
+
+private val feedbackClient: OkHttpClient by lazy {
+    IptvHttpClient.createGuardedClient(
+        defaultAllowPrivateLan = false,
+        blockHttpsToHttpDowngrade = true,
+    ).newBuilder()
+        .callTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(false)
+        .build()
+}
+
 private val FeedbackBoxShape = RoundedCornerShape(8.dp)
 private val FeedbackCardShape = RoundedCornerShape(10.dp)
 
 class CompiledSecretMatcher(val literal: String, val boundaryRegex: Regex?)
 
-fun compileActiveSecretMatchers(): List<CompiledSecretMatcher> {
-    val secrets = com.dialbird.app.data.config.StreamUrlResolver.activeConfiguredSecrets()
-    if (secrets.isEmpty()) return emptyList()
-    val out = ArrayList<CompiledSecretMatcher>(secrets.size * 2)
-    fun addVariant(variant: String) {
-        if (variant.length < 3) return
-        val regex = if (variant.length < 5) {
-            Regex("""(?<![A-Za-z0-9])${Regex.escape(variant)}(?![A-Za-z0-9])""")
-        } else {
-            null
+fun compileActiveSecretMatchers(): List<CompiledSecretMatcher> =
+    compileActiveSecretMatchers(emptyList())
+
+fun compileActiveSecretMatchers(extraSecrets: Collection<String>): List<CompiledSecretMatcher> {
+    val active = StreamUrlResolver.activeConfiguredSecrets()
+    val combined = if (extraSecrets.isEmpty()) {
+        active
+    } else {
+        ArrayList<String>(active.size + extraSecrets.size).apply {
+            addAll(active)
+            addAll(extraSecrets)
         }
-        out.add(CompiledSecretMatcher(variant, regex))
     }
-    for (rawSecret in secrets) {
+    if (combined.isEmpty()) return emptyList()
+    val variants = LinkedHashMap<String, String>(combined.size * 2)
+    fun recordVariant(variant: String) {
+        if (variant.length < 3) return
+        val key = variant.lowercase(Locale.ROOT)
+        variants.putIfAbsent(key, variant)
+    }
+    for (rawSecret in combined) {
         val secret = rawSecret.trim()
         if (secret.length < 3) continue
-        addVariant(secret)
-        val formEnc = runCatching { java.net.URLEncoder.encode(secret, "UTF-8") }.getOrDefault("")
-        if (formEnc.length >= 3 && formEnc != secret) {
-            addVariant(formEnc)
+        recordVariant(secret)
+        val formEnc = runCatching { URLEncoder.encode(secret, "UTF-8") }.getOrDefault("")
+        if (formEnc.length >= 3 && !formEnc.equals(secret, ignoreCase = true)) {
+            recordVariant(formEnc)
             val pctEnc = formEnc.replace("+", "%20")
-            if (pctEnc != formEnc) {
-                addVariant(pctEnc)
+            if (!pctEnc.equals(formEnc, ignoreCase = true)) {
+                recordVariant(pctEnc)
             }
         }
     }
-    return out
+    if (variants.isEmpty()) return emptyList()
+    // Match longer encoded variants before shorter raw substrings so partial remnants never survive.
+    return variants.values
+        .sortedByDescending { it.length }
+        .map { variant ->
+            val regex = if (variant.length < 5) {
+                Regex(
+                    """(?<![A-Za-z0-9])${Regex.escape(variant)}(?![A-Za-z0-9])""",
+                    RegexOption.IGNORE_CASE,
+                )
+            } else {
+                null
+            }
+            CompiledSecretMatcher(variant, regex)
+        }
 }
 
 fun redactFeedbackText(raw: String, matchers: List<CompiledSecretMatcher>): String {
     var out = PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(raw.trim())
     for (matcher in matchers) {
         out = matcher.boundaryRegex?.replace(out, "[redacted]")
-            ?: out.replace(matcher.literal, "[redacted]")
+            ?: out.replace(matcher.literal, "[redacted]", ignoreCase = true)
     }
     return out
 }
@@ -166,19 +211,91 @@ fun hasMeaningfulRedactedFeedback(clean: String): Boolean {
 fun hasMeaningfulFeedback(raw: String): Boolean =
     hasMeaningfulRedactedFeedback(redactFeedbackText(raw))
 
-@OptIn(ExperimentalLayoutApi::class)
+internal data class FeedbackSubmissionSnapshot(
+    val message: String,
+    val diagnostics: String?,
+)
+
+/**
+ * Builds the exact immutable submission snapshot on the Main thread from the message and the
+ * already-previewed diagnostics text, re-applying fresh secret matchers without pulling unpreviewed events.
+ */
+internal fun prepareFeedbackSubmissionSnapshot(
+    rawMessage: String,
+    includeDiagnostics: Boolean,
+    previewedDiagnostics: String,
+    matchers: List<CompiledSecretMatcher>,
+): FeedbackSubmissionSnapshot = FeedbackSubmissionSnapshot(
+    message = redactFeedbackText(rawMessage, matchers),
+    diagnostics = if (includeDiagnostics) redactFeedbackText(previewedDiagnostics, matchers) else null,
+)
+
+internal suspend fun submitFeedbackPayload(
+    endpointUrl: String,
+    snapshot: FeedbackSubmissionSnapshot,
+    client: OkHttpClient = feedbackClient,
+): String = withContext(Dispatchers.IO) {
+    val data = buildJsonObject {
+        put("message", snapshot.message)
+        snapshot.diagnostics?.let { put("diagnostics", it) }
+    }
+    val request = Request.Builder()
+        .url(endpointUrl)
+        .post(data.toString().toRequestBody("application/json".toMediaType()))
+        .build()
+    val call = client.newCall(request)
+    suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) cont.resumeWithException(e)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                try {
+                    val reference = response.use { res ->
+                        check(res.code == 201) { "Unexpected feedback HTTP status ${res.code}" }
+                        val bodyText = res.body?.byteStream()?.readBoundedDocumentText(MAX_FEEDBACK_RESPONSE_BYTES)
+                            ?: error("Feedback response empty or exceeded $MAX_FEEDBACK_RESPONSE_BYTES bytes")
+                        Json.parseToJsonElement(bodyText)
+                            .jsonObject["reference"]?.jsonPrimitive?.content
+                            ?.takeIf { it.isNotBlank() }
+                            ?: error("Missing feedback reference")
+                    }
+                    if (cont.isActive) cont.resume(reference)
+                } catch (t: Throwable) {
+                    if (cont.isActive) cont.resumeWithException(t)
+                }
+            }
+        })
+    }
+}
+
 @Composable
 fun FeedbackDialog(onDismiss: () -> Unit) {
+    FeedbackDialogContent(
+        onDismiss = onDismiss,
+        onSubmit = { endpointUrl, snapshot -> submitFeedbackPayload(endpointUrl, snapshot) },
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun FeedbackDialogContent(
+    onDismiss: () -> Unit,
+    onSubmit: suspend (endpointUrl: String, snapshot: FeedbackSubmissionSnapshot) -> String,
+) {
     val platformUi = LocalDialbirdPlatformUi.current
-    FeedbackEvents.appVersionName = platformUi.versionName
     LaunchedEffect(platformUi) {
         FeedbackEvents.appVersionName = platformUi.versionName
     }
     val feedbackEndpointUrl = stringResource(Res.string.feedback_endpoint_url)
     var message by remember { mutableStateOf("") }
     var include by remember { mutableStateOf(false) }
-    val secretMatchers = remember { compileActiveSecretMatchers() }
-    val diagnostics = remember(secretMatchers) { redactFeedbackText(FeedbackEvents.preview(), secretMatchers) }
+    var secretMatchers by remember { mutableStateOf(compileActiveSecretMatchers()) }
+    var diagnostics by remember {
+        mutableStateOf(redactFeedbackText(FeedbackEvents.preview(), secretMatchers))
+    }
     val clean = remember(message, secretMatchers) { redactFeedbackText(message, secretMatchers) }
     val meaningful = remember(clean) { hasMeaningfulRedactedFeedback(clean) }
     var sending by remember { mutableStateOf(false) }
@@ -211,29 +328,30 @@ fun FeedbackDialog(onDismiss: () -> Unit) {
                         accentTint = DialbirdGold,
                         enabled = !sending && meaningful,
                     ) {
-                        val rawSnapshot = message
-                        val submitClean = redactFeedbackText(rawSnapshot, secretMatchers)
-                        val submitDiagnostics = redactFeedbackText(FeedbackEvents.preview(), secretMatchers)
-                        if (!sending && hasMeaningfulRedactedFeedback(submitClean)) {
+                        if (sending) return@DialbirdActionPill
+                        val freshMatchers = compileActiveSecretMatchers()
+                        secretMatchers = freshMatchers
+                        val snapshot = prepareFeedbackSubmissionSnapshot(
+                            rawMessage = message,
+                            includeDiagnostics = include,
+                            previewedDiagnostics = diagnostics,
+                            matchers = freshMatchers,
+                        )
+                        if (snapshot.diagnostics != null) {
+                            diagnostics = snapshot.diagnostics
+                        }
+                        if (hasMeaningfulRedactedFeedback(snapshot.message)) {
                             sending = true
                             error = ""
                             scope.launch {
-                                val result = withContext(Dispatchers.IO) { runCatching {
-                                    val data = buildJsonObject {
-                                        put("message", submitClean)
-                                        if (include) put("diagnostics", submitDiagnostics)
+                                try {
+                                    val result = runSuspendCatching {
+                                        onSubmit(feedbackEndpointUrl, snapshot)
                                     }
-                                    val request = Request.Builder()
-                                        .url(feedbackEndpointUrl)
-                                        .post(data.toString().toRequestBody("application/json".toMediaType())).build()
-                                    feedbackClient.newCall(request).execute().use { response ->
-                                        check(response.code == 201)
-                                        Json.parseToJsonElement(response.body!!.string())
-                                            .jsonObject["reference"]!!.jsonPrimitive.content
-                                    }
-                                } }
-                                result.onSuccess { caseId = it }.onFailure { error = deliveryFailedMsg }
-                                sending = false
+                                    result.onSuccess { caseId = it }.onFailure { error = deliveryFailedMsg }
+                                } finally {
+                                    sending = false
+                                }
                             }
                         }
                     }
@@ -335,7 +453,14 @@ fun FeedbackDialog(onDismiss: () -> Unit) {
                             indication = diagIndication,
                             enabled = !sending,
                             role = Role.Checkbox,
-                            onValueChange = { include = it },
+                            onValueChange = { next ->
+                                if (next) {
+                                    val fresh = compileActiveSecretMatchers()
+                                    secretMatchers = fresh
+                                    diagnostics = redactFeedbackText(FeedbackEvents.preview(), fresh)
+                                }
+                                include = next
+                            },
                         )
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,

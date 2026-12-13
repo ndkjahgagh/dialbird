@@ -426,6 +426,30 @@ class Wave7BCoreVmUxFeaturesTest {
             playbackPositionTicks = 30_000L * 10_000L,
         )
 
+        val recA = Recording(
+            id = "rec-a",
+            channelId = "ch-espn",
+            sourceId = "src-1",
+            channelTitle = "ESPN HD",
+            groupKey = "Sports",
+            feedKey = "espn",
+            title = "Game Replay",
+            startMs = 1_796_490_000_000L,
+            endMs = 1_796_493_600_000L,
+            status = Recording.COMPLETE,
+        )
+        val progOrphan = PlaybackProgressEntity(
+            profileId = "default",
+            itemKey = PlaybackProgressEntity.buildKey("recording", "rec-deleted"),
+            itemType = "recording",
+            itemId = "rec-deleted",
+            title = "Deleted Or Restricted Recording",
+            channelId = "ch-espn",
+            positionMs = 40_000L,
+            durationMs = 100_000L,
+            updatedAtEpochMs = 1_796_500_003_000L,
+        )
+
         store.mutableUiState.update { cur ->
             cur.copy(
                 enabledModules = EnabledAppModules(
@@ -440,10 +464,12 @@ class Wave7BCoreVmUxFeaturesTest {
                 sources = listOf(src),
                 allEnabledChannels = listOf(ch),
                 visibleChannels = listOf(ch),
-                continueWatching = listOf(progResumable, progCompleted),
+                recordings = listOf(recA),
+                continueWatching = listOf(progResumable, progCompleted, progOrphan),
                 progressByKey = mapOf(
                     progResumable.itemKey to progResumable,
                     progCompleted.itemKey to progCompleted,
+                    progOrphan.itemKey to progOrphan,
                 ),
                 plex = cur.plex.copy(
                     isConfigured = true,
@@ -464,12 +490,13 @@ class Wave7BCoreVmUxFeaturesTest {
         // >= 80% threshold treated as watched
         assertNull(store.getSavedWatchProgress("recording", "rec-b"))
 
-        // Smart Continue Watching merges & excludes >= 80% item, sorted by recency
+        // Smart Continue Watching merges & excludes >= 80% item and fail-closed orphaned recordings, sorted by recency
         val unified = store.refreshUnifiedContinueWatching()
         assertTrue(unified.any { it.source == ContinueWatchingSource.PLEX && it.plexItem?.ratingKey == "plex-10" })
         assertTrue(unified.any { it.source == ContinueWatchingSource.JELLYFIN && it.jellyfinItem?.id == "jf-20" })
         assertTrue(unified.any { it.source == ContinueWatchingSource.DVR_RECORDING && it.key == progResumable.itemKey })
         assertFalse(unified.any { it.key == progCompleted.itemKey })
+        assertFalse(unified.any { it.key == progOrphan.itemKey })
         assertEquals(ContinueWatchingSource.DVR_RECORDING, unified.first().source)
 
         // Follow-a-Programme + auto-DVR hook

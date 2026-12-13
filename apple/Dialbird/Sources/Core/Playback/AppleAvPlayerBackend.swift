@@ -1,0 +1,608 @@
+import Foundation
+import AVFoundation
+import AVKit
+import CoreMedia
+import UIKit
+import DialbirdCore
+
+extension ApplePlayerSlotHandle {
+    #if !os(tvOS)
+    func setPipActiveFlag(_ active: Bool) {
+        stateLock.lock()
+        pipActiveFlag = active
+        stateLock.unlock()
+    }
+
+    func isPictureInPictureActive() -> Bool {
+        if Thread.isMainThread {
+            if let pip = pipController {
+                let active = pip.isPictureInPictureActive
+                setPipActiveFlag(active)
+                return active
+            }
+        }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return pipActiveFlag
+    }
+    #else
+    func isPictureInPictureActive() -> Bool {
+        false
+    }
+    #endif
+
+    static func computeAvPlayerVolume(baseVolume: Float, audioGainPercent: Int32) -> Float {
+        let clampedVol = max(0.0, min(1.0, baseVolume))
+        let clampedGain = Float(PlaybackConstants.shared.clampAudioGainPercent(percent: audioGainPercent)) / 100.0
+        return min(1.0, max(0.0, clampedVol * clampedGain))
+    }
+
+    #if !os(tvOS)
+    func canStartPictureInPicture() -> Bool {
+        guard currentBackend() == .avPlayer,
+              AVPictureInPictureController.isPictureInPictureSupported() else { return false }
+        if Thread.isMainThread {
+            return pipController?.isPictureInPicturePossible ?? false
+        }
+        return false
+    }
+
+    func togglePictureInPicture() {
+        Self.runOnMainAsync { [weak self] in
+            guard let self, let pip = self.pipController else { return }
+            if pip.isPictureInPictureActive {
+                pip.stopPictureInPicture()
+            } else if pip.isPictureInPicturePossible {
+                pip.startPictureInPicture()
+            }
+        }
+    }
+
+    func setupPipIfSupported(layer: AVPlayerLayer) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
+            pipController = nil
+            setPipActiveFlag(false)
+            return
+        }
+        if pipController?.playerLayer !== layer {
+            let controller = AVPictureInPictureController(playerLayer: layer)
+            let delegate = PipStateDelegate(owner: self)
+            controller?.delegate = delegate
+            pipDelegate = delegate
+            pipController = controller
+            setPipActiveFlag(controller?.isPictureInPictureActive ?? false)
+        }
+    }
+    #else
+    func setupPipIfSupported(layer: AVPlayerLayer) {
+        _ = layer
+    }
+    #endif
+
+    func startAvPlayer(
+        url: URL,
+        headers: [String: String],
+        config: SlotPlaybackConfig,
+        renderView: AppleSlotRenderView?,
+        expectedGeneration: UInt64
+    ) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard isCurrentGeneration(expectedGeneration) else { return }
+        guard Self.isAllowedAvPlayerURL(url) else {
+            engine?.emitSlotError(
+                slotId: slotId,
+                errorCode: .transportBlocked,
+                localizedMessage: "Blocked unsupported stream URL scheme",
+                httpStatusCode: nil,
+                transportErrorMessage: "Blocked unsupported stream URL scheme",
+                isBehindLiveWindow: false,
+                isUnrecognizedFormat: true,
+                isAudioDecoderError: false,
+                isDecoderFailure: false,
+                isCodecResourceExhausted: false,
+                retryAfterHeader: nil
+            )
+            return
+        }
+        teardownBackends(syncMain: false)
+        guard isCurrentGeneration(expectedGeneration) else { return }
+        boundRenderView = renderView
+
+        // Route all header-bearing HTTP(S) AVPlayer streams through our loopback origin-bound proxy
+        // instead of relying on undocumented private AVURLAsset HTTP header options.
+        let isNetworkUrl = AppleStreamSecurity.isAllowedNetworkMediaURL(url)
+        let needsProxy = isNetworkUrl && (AppleOriginBoundAuthProxy.shouldProxy(url: url, headers: headers) || !headers.isEmpty)
+        let loadUrl: URL
+        var createdRouteId: String? = nil
+
+        if needsProxy {
+            guard let registered = AppleOriginBoundAuthProxy.shared.registerRoute(targetUrl: url, headers: headers) else {
+                engine?.emitSlotError(
+                    slotId: slotId,
+                    errorCode: .unavailable,
+                    localizedMessage: "Failed to allocate local origin-bound auth proxy",
+                    httpStatusCode: nil,
+                    transportErrorMessage: "Failed to allocate local origin-bound auth proxy",
+                    isBehindLiveWindow: false,
+                    isUnrecognizedFormat: false,
+                    isAudioDecoderError: false,
+                    isDecoderFailure: false,
+                    isCodecResourceExhausted: false,
+                    retryAfterHeader: nil
+                )
+                return
+            }
+            createdRouteId = registered.routeId
+            loadUrl = registered.proxyUrl
+        } else {
+            loadUrl = url
+        }
+
+        stateLock.lock()
+        guard openGeneration == expectedGeneration else {
+            stateLock.unlock()
+            AppleOriginBoundAuthProxy.shared.revokeRoute(createdRouteId)
+            return
+        }
+        backend = .avPlayer
+        activeProxyRouteId = createdRouteId
+        let volSnapshot = currentVolume
+        let gainSnapshot = currentAudioGainPercent
+        let aspectSnapshot = currentAspectMode
+        let speedSnapshot = currentSpeed
+        stateLock.unlock()
+        engine?.updateSlotEngineBackend(slotId: slotId, backendName: "AVPlayer")
+
+        let asset = AVURLAsset(url: loadUrl)
+        let item = AVPlayerItem(asset: asset)
+        let player = AVPlayer(playerItem: item)
+        let effectiveVolume = config.isMultiView
+            ? Float(0.0)
+            : Self.computeAvPlayerVolume(baseVolume: volSnapshot, audioGainPercent: gainSnapshot)
+        player.volume = effectiveVolume
+        player.allowsExternalPlayback = !config.isMultiView
+
+        if let renderView {
+            let bgOnly = (engine?.backgroundAudioOnly == true)
+            renderView.avPlayerLayer.isHidden = bgOnly
+            renderView.avPlayerLayer.player = bgOnly ? nil : player
+            renderView.avPlayerLayer.videoGravity = Self.videoGravity(for: aspectSnapshot)
+            setupPipIfSupported(layer: renderView.avPlayerLayer)
+        }
+
+        statusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            Self.runOnMainAsync {
+                guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
+                self.handleAvItemStatusChange(item, expectedGeneration: expectedGeneration)
+            }
+        }
+        rateObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            Self.runOnMainAsync {
+                guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
+                let playing = player.timeControlStatus == .playing
+                let buffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                self.stateLock.lock()
+                let urlSnapshot = self.currentUrl
+                self.stateLock.unlock()
+                self.engine?.updateSlotPlaybackStatus(
+                    slotId: self.slotId,
+                    status: playing ? .ready : (buffering ? .buffering : .ready),
+                    isPlaying: playing,
+                    isBuffering: buffering,
+                    isConnecting: false
+                )
+                self.updateNowPlayingInfo(isPlaying: playing)
+                if playing {
+                    self.engine?.updateSlotFirstFrame(slotId: self.slotId, streamUrl: urlSnapshot)
+                }
+            }
+        }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
+            self.engine?.notifyStreamEnded(slotId: self.slotId)
+        }
+        errorObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] note in
+            guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
+            let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+            self.reportAvError(err, item: note.object as? AVPlayerItem, expectedGeneration: expectedGeneration)
+        }
+
+        stateLock.lock()
+        avPlayer = player
+        stateLock.unlock()
+
+        if let startMs = config.startPositionMs?.int64Value, startMs > 0 {
+            let t = CMTime(seconds: Double(startMs) / 1000.0, preferredTimescale: 1000)
+            player.seek(to: t)
+        }
+        if config.playWhenReady {
+            player.playImmediately(atRate: speedSnapshot)
+        }
+        updateNowPlayingInfo(isPlaying: config.playWhenReady)
+    }
+
+    private func handleAvItemStatusChange(_ item: AVPlayerItem, expectedGeneration: UInt64) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard isCurrentGeneration(expectedGeneration) else { return }
+        switch item.status {
+        case .readyToPlay:
+            let size = item.presentationSize
+            let itemBox = UncheckedSendable(value: item)
+            Task { @MainActor [weak self] in
+                guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
+                let metrics = await self.inspectAvMetrics(item: itemBox.value)
+                guard self.isCurrentGeneration(expectedGeneration) else { return }
+                let w = size.width > 0 ? Int32(size.width) : 0
+                let h = size.height > 0 ? Int32(size.height) : 0
+                if w > 0 && h > 0 {
+                    self.engine?.updateSlotVideoFormat(
+                        slotId: self.slotId,
+                        width: w,
+                        height: h,
+                        fps: Int32(metrics.fps.rounded()),
+                        fpsFloat: metrics.fps,
+                        displayAspectRatio: Float(size.width / size.height),
+                        hdrFormat: metrics.hdr
+                    )
+                    self.applyDisplayCriteriaAfrIfNeeded(fps: metrics.fps, hdrFormat: metrics.hdr, width: w, height: h)
+                }
+                self.stateLock.lock()
+                let doviMode = self.currentConfig?.engineConfig.doviProfile7Mode.name ?? ""
+                self.stateLock.unlock()
+                let tel = AppleStreamFormatClassifier.classify(
+                    gamma: metrics.hdr,
+                    videoCodec: metrics.videoSubType,
+                    audioCodec: metrics.audioCodec,
+                    audioCodecDesc: metrics.audioCodec,
+                    audioTrackTitle: metrics.audioTitle,
+                    audioChannels: metrics.audioChannels,
+                    audioSampleRateHz: metrics.audioSampleRateHz,
+                    mediaTitle: "",
+                    aspectRatio: (w > 0 && h > 0) ? Float(Double(w) / Double(h)) : 0,
+                    width: w,
+                    height: h,
+                    fps: metrics.fps,
+                    doviConversionMode: doviMode
+                )
+                self.engine?.updateFormatTelemetry(slotId: self.slotId, tel, bumpRevision: w > 0 && h > 0)
+            }
+            engine?.updateSlotSeekable(slotId: slotId, isSeekable: !item.seekableTimeRanges.isEmpty)
+            refreshAvTracks(item: item, expectedGeneration: expectedGeneration)
+            stateLock.lock()
+            let urlSnapshot = currentUrl
+            stateLock.unlock()
+            engine?.updateSlotPlaybackStatus(
+                slotId: slotId,
+                status: .ready,
+                isPlaying: avPlayer?.rate ?? 0 > 0,
+                isBuffering: false,
+                isConnecting: false
+            )
+            engine?.updateSlotFirstFrame(slotId: slotId, streamUrl: urlSnapshot)
+        case .failed:
+            reportAvError(item.error as NSError?, item: item, expectedGeneration: expectedGeneration)
+        default:
+            break
+        }
+    }
+
+    @MainActor
+    private func inspectAvMetrics(item: AVPlayerItem) async -> (
+        fps: Float,
+        hdr: String,
+        videoSubType: String,
+        audioCodec: String,
+        audioTitle: String,
+        audioChannels: Int32,
+        audioSampleRateHz: Int32
+    ) {
+        var nominalFps: Float = 0
+        var hdr = "SDR"
+        var videoSubType = ""
+        if let tracks = try? await item.asset.loadTracks(withMediaType: .video),
+           let videoTrack = tracks.first {
+            nominalFps = (try? await videoTrack.load(.nominalFrameRate)) ?? 0
+            if let descs = try? await videoTrack.load(.formatDescriptions), let desc = descs.first {
+                let subType = CMFormatDescriptionGetMediaSubType(desc)
+                videoSubType = Self.fourCCString(subType)
+                if let exts = CMFormatDescriptionGetExtensions(desc) as? [String: Any],
+                   let transfer = exts[kCVImageBufferTransferFunctionKey as String] as? String {
+                    if transfer == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String) {
+                        hdr = "HLG"
+                    } else if transfer == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String) {
+                        // 'dvh1' / 'dvhe' / 'dvav' / 'dva1' indicate Dolby Vision
+                        let isDv = (subType == 0x64766831 || subType == 0x64766865 || subType == 0x64766176 || subType == 0x64766131)
+                        hdr = isDv ? "Dolby Vision" : "HDR10"
+                    }
+                }
+            }
+        }
+        var audioCodec = ""
+        var audioTitle = ""
+        var audioChannels: Int32 = 2
+        var audioSampleRateHz: Int32 = 48000
+        if let audioTracks = try? await item.asset.loadTracks(withMediaType: .audio),
+           let aTrack = audioTracks.first {
+            if let descs = try? await aTrack.load(.formatDescriptions), let desc = descs.first {
+                audioCodec = Self.fourCCString(CMFormatDescriptionGetMediaSubType(desc))
+                if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee {
+                    if asbd.mChannelsPerFrame > 0 { audioChannels = Int32(asbd.mChannelsPerFrame) }
+                    if asbd.mSampleRate > 0 { audioSampleRateHz = Int32(asbd.mSampleRate) }
+                }
+            }
+        }
+        if let group = try? await item.asset.loadMediaSelectionGroup(for: .audible),
+           let selected = item.currentMediaSelection.selectedMediaOption(in: group) {
+            audioTitle = selected.displayName
+        }
+        return (nominalFps > 0 ? nominalFps : 0, hdr, videoSubType, audioCodec, audioTitle, audioChannels, audioSampleRateHz)
+    }
+
+    private static func fourCCString(_ code: FourCharCode) -> String {
+        let bytes: [UInt8] = [
+            UInt8((code >> 24) & 0xff),
+            UInt8((code >> 16) & 0xff),
+            UInt8((code >> 8) & 0xff),
+            UInt8(code & 0xff)
+        ]
+        return String(bytes: bytes, encoding: .ascii)?.trimmingCharacters(in: .controlCharacters) ?? ""
+    }
+
+    private func reportAvError(_ error: NSError?, item: AVPlayerItem?, expectedGeneration: UInt64) {
+        guard isCurrentGeneration(expectedGeneration) else { return }
+        let avPosMs: Int64?
+        if let player = currentAvPlayerRef() {
+            let sec = CMTimeGetSeconds(player.currentTime())
+            avPosMs = (sec.isFinite && sec > 0) ? Int64(sec * 1000.0) : nil
+        } else {
+            avPosMs = nil
+        }
+        if attemptSmbHttpFallbackIfEligible(resumePositionMs: avPosMs, expectedGeneration: expectedGeneration) {
+            return
+        }
+        let httpStatus = Self.extractAvHttpStatus(error: error, item: item)
+        let isAtsBlock = Self.isAppTransportSecurityError(error)
+        let msg = error?.localizedDescription ?? "Stream playback failed"
+        engine?.emitSlotError(
+            slotId: slotId,
+            errorCode: isAtsBlock ? .transportBlocked : .unavailable,
+            localizedMessage: msg,
+            httpStatusCode: httpStatus.map { KotlinInt(value: $0) },
+            transportErrorMessage: msg,
+            isBehindLiveWindow: false,
+            isUnrecognizedFormat: (error?.domain == AVFoundationErrorDomain),
+            isAudioDecoderError: false,
+            isDecoderFailure: false,
+            isCodecResourceExhausted: false,
+            retryAfterHeader: nil
+        )
+    }
+
+    static func extractAvHttpStatus(error: NSError?, item: AVPlayerItem?) -> Int32? {
+        if let events = item?.errorLog()?.events {
+            for event in events.reversed() {
+                let code = event.errorStatusCode
+                if code >= 400 && code <= 599 {
+                    return Int32(code)
+                }
+            }
+        }
+        var current: NSError? = error
+        var depth = 0
+        while let err = current, depth < 6 {
+            if let resp = err.userInfo["HTTPResponse"] as? HTTPURLResponse,
+               resp.statusCode >= 400 && resp.statusCode <= 599 {
+                return Int32(resp.statusCode)
+            }
+            if err.domain == "NSHTTPPropertyStatusCodeKey" || err.domain == "CoreMediaErrorDomain" {
+                // CoreMedia often wraps -12660 (403), -12661 (404), -12938 (404)
+                switch err.code {
+                case -12660: return 403
+                case -12661, -12938: return 404
+                default: break
+                }
+            }
+            if let statusNum = err.userInfo["statusCode"] as? Int, statusNum >= 400 && statusNum <= 599 {
+                return Int32(statusNum)
+            }
+            current = err.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return nil
+    }
+
+    private static func isAppTransportSecurityError(_ error: NSError?) -> Bool {
+        var current: NSError? = error
+        var depth = 0
+        while let err = current, depth < 6 {
+            if err.domain == NSURLErrorDomain && err.code == NSURLErrorAppTransportSecurityRequiresSecureConnection {
+                return true
+            }
+            current = err.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return false
+    }
+
+    private func refreshAvTracks(item: AVPlayerItem, expectedGeneration: UInt64) {
+        let itemBox = UncheckedSendable(value: item)
+        Task { @MainActor [weak self] in
+            guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
+            let item = itemBox.value
+            var audioOpts: [MediaTrackOption] = []
+            var subOpts: [MediaTrackOption] = []
+            if let audioGroup = try? await item.asset.loadMediaSelectionGroup(for: .audible) {
+                guard self.isCurrentGeneration(expectedGeneration) else { return }
+                let selected = item.currentMediaSelection.selectedMediaOption(in: audioGroup)
+                for (idx, opt) in audioGroup.options.enumerated() {
+                    audioOpts.append(
+                        AppleModelBuilders.shared.makeMediaTrackOption(
+                            groupIndex: 0,
+                            trackIndex: Int32(idx),
+                            label: opt.displayName,
+                            language: opt.locale?.identifier ?? "",
+                            isSelected: opt == selected,
+                            trackType: 1,
+                            rawLabel: opt.displayName,
+                            channelCount: 2,
+                            mimeType: "",
+                            isDefault: idx == 0,
+                            trackId: "av:audio:\(idx)"
+                        )
+                    )
+                }
+            }
+            if let textGroup = try? await item.asset.loadMediaSelectionGroup(for: .legible) {
+                guard self.isCurrentGeneration(expectedGeneration) else { return }
+                let selected = item.currentMediaSelection.selectedMediaOption(in: textGroup)
+                for (idx, opt) in textGroup.options.enumerated() {
+                    let isForced = opt.hasMediaCharacteristic(.containsOnlyForcedSubtitles)
+                    let isHearingImpaired = opt.hasMediaCharacteristic(.describesMusicAndSoundForAccessibility)
+                        || opt.hasMediaCharacteristic(.transcribesSpokenDialogForAccessibility)
+                    subOpts.append(
+                        AppleModelBuilders.shared.makeMediaTrackOption(
+                            groupIndex: 1,
+                            trackIndex: Int32(idx),
+                            label: opt.displayName,
+                            language: opt.locale?.identifier ?? "",
+                            isSelected: opt == selected,
+                            trackType: 3,
+                            rawLabel: opt.displayName,
+                            channelCount: 0,
+                            mimeType: "",
+                            isDefault: idx == 0,
+                            trackId: "av:sub:\(idx)",
+                            isForced: isForced,
+                            isHearingImpaired: isHearingImpaired
+                        )
+                    )
+                }
+            }
+            guard self.isCurrentGeneration(expectedGeneration) else { return }
+            self.engine?.updateSlotTracks(slotId: self.slotId, audioTracks: audioOpts, subtitleTracks: subOpts)
+        }
+    }
+
+    func selectAvPlayerTrack(type: TrackType, trackId: String?) {
+        let gen = currentOpenGeneration()
+        let char: AVMediaCharacteristic = type == .audio ? .audible : .legible
+        Task { @MainActor [weak self] in
+            guard let self, self.isCurrentGeneration(gen),
+                  let item = self.avPlayer?.currentItem,
+                  let group = try? await item.asset.loadMediaSelectionGroup(for: char),
+                  self.isCurrentGeneration(gen) else { return }
+            guard let trackId, !trackId.isEmpty,
+                  let idxStr = trackId.split(separator: ":").last,
+                  let idx = Int(idxStr),
+                  idx >= 0 && idx < group.options.count else {
+                item.select(nil, in: group)
+                self.refreshAvTracks(item: item, expectedGeneration: gen)
+                return
+            }
+            item.select(group.options[idx], in: group)
+            self.refreshAvTracks(item: item, expectedGeneration: gen)
+        }
+    }
+
+    func applyDisplayCriteriaAfrIfNeeded(
+        fps: Float,
+        hdrFormat: String,
+        width: Int32 = 1920,
+        height: Int32 = 1080
+    ) {
+        #if os(tvOS)
+        stateLock.lock()
+        let cfg = currentConfig
+        stateLock.unlock()
+        guard slotId == 0,
+              let cfg,
+              cfg.engineConfig.afrMode != .off,
+              fps > 1.0 else { return }
+        if let scope = engine?.afrScopeProvider?() {
+            if scope == .vodOnly && cfg.isLive { return }
+            if scope == .liveOnly && !cfg.isLive { return }
+        }
+
+        let primaries: CFString
+        let transfer: CFString
+        let matrix: CFString
+        let normalizedHdr = hdrFormat.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalizedHdr == "hlg" || normalizedHdr.contains("hlg") {
+            primaries = kCMFormatDescriptionColorPrimaries_ITU_R_2020
+            transfer = kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG
+            matrix = kCMFormatDescriptionYCbCrMatrix_ITU_R_2020
+        } else if normalizedHdr == "hdr10"
+            || normalizedHdr == "hdr10+"
+            || normalizedHdr == "hdr"
+            || normalizedHdr.contains("hdr10")
+            || normalizedHdr.contains("dolby") {
+            primaries = kCMFormatDescriptionColorPrimaries_ITU_R_2020
+            transfer = kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ
+            matrix = kCMFormatDescriptionYCbCrMatrix_ITU_R_2020
+        } else {
+            primaries = kCMFormatDescriptionColorPrimaries_ITU_R_709_2
+            transfer = kCMFormatDescriptionTransferFunction_ITU_R_709_2
+            matrix = kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2
+        }
+
+        let extDict: [CFString: Any] = [
+            kCMFormatDescriptionExtension_ColorPrimaries: primaries,
+            kCMFormatDescriptionExtension_TransferFunction: transfer,
+            kCMFormatDescriptionExtension_YCbCrMatrix: matrix,
+        ]
+        var formatDesc: CMVideoFormatDescription?
+        let status = CMVideoFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            codecType: kCMVideoCodecType_HEVC,
+            width: Int32(max(width, 1920)),
+            height: Int32(max(height, 1080)),
+            extensions: extDict as CFDictionary,
+            formatDescriptionOut: &formatDesc
+        )
+        guard status == noErr, let desc = formatDesc else { return }
+
+        Self.runOnMainAsync {
+            guard let window = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .flatMap({ $0.windows })
+                .first(where: { $0.isKeyWindow }) else { return }
+            window.avDisplayManager.preferredDisplayCriteria = AVDisplayCriteria(
+                refreshRate: fps,
+                formatDescription: desc
+            )
+        }
+        #else
+        _ = (fps, hdrFormat, width, height)
+        #endif
+    }
+
+    func clearDisplayCriteriaAfrIfNeeded() {
+        #if os(tvOS)
+        guard slotId == 0 else { return }
+        Self.runOnMainAsync {
+            for scene in UIApplication.shared.connectedScenes {
+                guard let ws = scene as? UIWindowScene else { continue }
+                for window in ws.windows {
+                    window.avDisplayManager.preferredDisplayCriteria = nil
+                }
+            }
+        }
+        #endif
+    }
+
+    static func videoGravity(for mode: VideoAspectMode) -> AVLayerVideoGravity {
+        switch mode {
+        case .fill: return .resizeAspectFill
+        default: return .resizeAspect
+        }
+    }
+}

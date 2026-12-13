@@ -188,12 +188,19 @@ class V343SyncM3uLocalAndExtensionsTest {
         assertFalse(LocalPlaylistReference.isLocal("https://example.invalid/list.m3u"))
         assertFalse(LocalPlaylistReference.isLocal("http://192.168.1.50/list.m3u"))
         assertFalse(LocalPlaylistReference.isLocal(""))
-        assertTrue(
+        assertFalse(
             StreamUrlResolver.isSourceConfiguredOnPrivateLan(
                 SourceType.M3U_PLAYLIST,
                 SourceSecrets(playlistUrl = "C:\\lists\\local.m3u"),
             ),
-            "local playlists may reference LAN streams, like content:// documents",
+            "P0-08: local playlists must NOT receive automatic private-LAN trust without explicit user opt-in",
+        )
+        assertTrue(
+            StreamUrlResolver.isSourceConfiguredOnPrivateLan(
+                SourceType.M3U_PLAYLIST,
+                SourceSecrets(playlistUrl = "C:\\lists\\local.m3u", allowPrivateLanForLocalPlaylist = true),
+            ),
+            "P0-08: local playlists allow LAN streams when user explicitly opts in",
         )
     }
 
@@ -379,13 +386,18 @@ class V343SyncM3uLocalAndExtensionsTest {
     }
 
     @Test
-    fun v11SchemaIsExported() {
+    fun v11AndV12SchemasAreExported() {
         val v11 = File("schemas/com.dialbird.app.data.db.DialbirdDatabase/11.json")
         assertTrue(v11.isFile, "Room schema 11.json must be exported for migration testing")
-        val text = v11.readText()
-        assertTrue("`tvgShiftMinutes` INTEGER NOT NULL DEFAULT 0" in text)
-        assertTrue("`catchupCorrectionMinutes` INTEGER NOT NULL DEFAULT 0" in text)
-        assertTrue("`streamHeadersRef` TEXT NOT NULL DEFAULT ''" in text)
+        val text11 = v11.readText()
+        assertTrue("`tvgShiftMinutes` INTEGER NOT NULL DEFAULT 0" in text11)
+        assertTrue("`catchupCorrectionMinutes` INTEGER NOT NULL DEFAULT 0" in text11)
+        assertTrue("`streamHeadersRef` TEXT NOT NULL DEFAULT ''" in text11)
+
+        val v12 = File("schemas/com.dialbird.app.data.db.DialbirdDatabase/12.json")
+        assertTrue(v12.isFile, "Room schema 12.json must be exported for migration testing")
+        val text12 = v12.readText()
+        assertTrue("`feedKey` INTEGER NOT NULL DEFAULT 0" in text12)
     }
 
     @Test

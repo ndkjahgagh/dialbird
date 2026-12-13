@@ -6,6 +6,7 @@ import com.dialbird.app.data.net.DialbirdIpUtils
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.net.urlEncodeFormUtf8
+import com.dialbird.app.data.platformElapsedRealtimeMs
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.darwin.Darwin
 import io.ktor.client.plugins.HttpTimeout
@@ -39,7 +40,6 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.datetime.Clock
 import okio.Buffer
 import okio.BufferedSource
 import okio.EOFException
@@ -76,6 +76,7 @@ import platform.darwin.NSUInteger
 import platform.posix.AF_INET
 import platform.posix.AF_INET6
 import platform.posix.AF_UNSPEC
+import platform.posix.EAI_NONAME
 import platform.posix.SOCK_STREAM
 import platform.posix.addrinfo
 import platform.posix.freeaddrinfo
@@ -96,6 +97,7 @@ private class AppleDnsCache(
     private val negative = LinkedHashMap<String, Long>()
 
     private class DohNameNotFound(host: String) : IOException("DoH NXDOMAIN for host: $host")
+    private class PosixNameNotFound(host: String, rc: Int) : IOException("Unable to resolve host: $host (getaddrinfo=$rc)")
 
     @OptIn(ExperimentalForeignApi::class)
     fun lookup(hostname: String): List<ByteArray> {
@@ -111,7 +113,7 @@ private class AppleDnsCache(
         }
 
         val cacheKey = cleanHost.lowercase()
-        val now = Clock.System.now().toEpochMilliseconds()
+        val now = platformElapsedRealtimeMs()
         synchronized(lock) {
             val hit = positive[cacheKey]
             if (hit != null && hit.expiresAtMs > now && hit.addresses.isNotEmpty()) {
@@ -135,16 +137,18 @@ private class AppleDnsCache(
                 resolvePosix(cleanHost)
             }
         } catch (e: IOException) {
-            if ((!useDoh || e is DohNameNotFound) && negativeTtlMs > 0L) {
+            val isDefinitiveNotFound = e is DohNameNotFound || e is PosixNameNotFound
+            if (isDefinitiveNotFound && negativeTtlMs > 0L) {
+                val negNow = platformElapsedRealtimeMs()
                 synchronized(lock) {
                     if (negative.size >= maxNegativeEntries) {
-                        val expired = negative.entries.filter { it.value <= now }.map { it.key }
+                        val expired = negative.entries.filter { it.value <= negNow }.map { it.key }
                         for (k in expired) negative.remove(k)
                         if (negative.size >= maxNegativeEntries) {
                             negative.entries.minByOrNull { it.value }?.key?.let { negative.remove(it) }
                         }
                     }
-                    negative[cacheKey] = now + negativeTtlMs
+                    negative[cacheKey] = negNow + negativeTtlMs
                 }
             }
             throw e
@@ -155,16 +159,17 @@ private class AppleDnsCache(
             throw IOException("Host resolved exclusively to blocked special addresses: $cleanHost")
         }
         val ordered = safe.sortedBy { if (it.size == 4) 0 else 1 }
+        val posNow = platformElapsedRealtimeMs()
         synchronized(lock) {
             negative.remove(cacheKey)
             if (positive.size >= 512) {
-                val expired = positive.entries.filter { it.value.expiresAtMs <= now }.map { it.key }
+                val expired = positive.entries.filter { it.value.expiresAtMs <= posNow }.map { it.key }
                 for (k in expired) positive.remove(k)
                 if (positive.size >= 512) {
                     positive.entries.minByOrNull { it.value.expiresAtMs }?.key?.let { positive.remove(it) }
                 }
             }
-            positive[cacheKey] = Entry(ordered, now + 90_000L)
+            positive[cacheKey] = Entry(ordered, posNow + 90_000L)
         }
         return ordered
     }
@@ -179,6 +184,9 @@ private class AppleDnsCache(
         val rc = getaddrinfo(host, null, hints.ptr, resultPtr.ptr)
         try {
             if (rc != 0 || resultPtr.value == null) {
+                if (rc == EAI_NONAME) {
+                    throw PosixNameNotFound(host, rc)
+                }
                 throw IOException("Unable to resolve host: $host (getaddrinfo=$rc)")
             }
             val out = ArrayList<ByteArray>(4)
@@ -292,7 +300,7 @@ private class AppleDnsCache(
     }
 }
 
-private class DarwinNetworkIOException(
+internal class DarwinNetworkIOException(
     val nsDomain: String,
     val nsCode: Long,
     message: String,
@@ -595,7 +603,12 @@ private object GuardedAppleHttpTransport {
         val task = session.dataTaskWithRequest(req)
         ctx.attachSessionAndTask(session, task)
         val cancelHook = SyncCancelHandle { ctx.cancelFromCaller() }
-        syncReqs?.registerCancel(cancelHook)
+        try {
+            syncReqs?.registerCancel(cancelHook)
+        } catch (t: Throwable) {
+            ctx.cancelFromCaller()
+            throw t
+        }
         task.resume()
         val outcome = try {
             withTimeoutOrNull(callTimeoutMs) {
@@ -670,10 +683,19 @@ private class GuardedChannelOkioSource(
                 return -1L
             }
             if (stagingBuffer.size > 0L) break
+            val effectiveReadTimeout = maxOf(1_000L, opened.readTimeoutMs)
             val awaited = try {
-                runBlocking { opened.ctx.dataQueue.receiveCatching() }
+                runBlocking {
+                    withTimeoutOrNull(effectiveReadTimeout) {
+                        opened.ctx.dataQueue.receiveCatching()
+                    }
+                }
             } catch (t: CancellationException) {
+                opened.close()
                 throw IOException("Cancelled", t)
+            } ?: run {
+                opened.close()
+                throw IOException("HTTP stream read timed out (${effectiveReadTimeout}ms)")
             }
             if (awaited.isSuccess) {
                 val chunk = awaited.getOrThrow()
@@ -682,7 +704,11 @@ private class GuardedChannelOkioSource(
             } else {
 
                 val err = awaited.exceptionOrNull()
-                    ?: runCatching { runBlocking { opened.ctx.completionDeferred.await() } }.getOrNull()
+                    ?: runCatching {
+                        runBlocking {
+                            withTimeoutOrNull(effectiveReadTimeout) { opened.ctx.completionDeferred.await() }
+                        }
+                    }.getOrNull()
 
                 if (err != null) {
                     throw (err as? IOException ?: IOException(err.message ?: "HTTP stream read error", err))
@@ -749,6 +775,7 @@ actual class IptvHttpClient actual constructor() {
         lastModified: String,
         longGuideImport: Boolean,
         allowPrivateLan: Boolean,
+        zonePolicy: OriginZonePolicy?,
     ): ConditionalBufferedResult = withContext(Dispatchers.IO) {
         val syncReqs = SyncRequests.currentSuspendOrNull()
         val reqHeaders = IptvHttpSecurity.sanitizeRequestHeaders(
@@ -765,7 +792,7 @@ actual class IptvHttpClient actual constructor() {
             formBody = null,
             rawBody = null,
             contentType = null,
-            zonePolicy = OriginZonePolicy(allowPrivateLan = allowPrivateLan),
+            zonePolicy = zonePolicy ?: OriginZonePolicy(allowPrivateLan = allowPrivateLan),
             connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
             readTimeoutMs = DEFAULT_READ_TIMEOUT_MS,
             callTimeoutMs = callTimeout,
@@ -872,6 +899,45 @@ actual class IptvHttpClient actual constructor() {
         }
     }
 
+    /**
+     * Headers-only status probe (used by [AppleEditorProbeRunner]) that returns the final HTTP status code
+     * after guarded redirects and closes the response stream immediately without buffering live media bodies.
+     */
+    internal suspend fun probeStatusAsync(spec: HttpRequestSpec): Int = withContext(Dispatchers.IO) {
+        val syncReqs = if (spec.registerWithSyncRequests) SyncRequests.currentSuspendOrNull() else null
+        syncReqs?.checkActive()
+        val policy = spec.zonePolicy ?: OriginZonePolicy(
+            allowPrivateLan = spec.allowPrivateLan,
+            lanOnly = spec.lanOnly,
+            rootOriginHost = spec.rootOriginHost,
+        )
+        val reqHeaders = IptvHttpSecurity.sanitizeRequestHeaders(spec.userAgent, spec.headers).apply {
+            if (spec.forceCloseConnection) put("Connection", "close")
+            spec.cookieHeader?.let(StreamUrlResolver::sanitizeHeaderValue)?.takeIf { it.isNotEmpty() }?.let { safeCookie ->
+                put("Cookie", safeCookie)
+            }
+        }
+        val readTimeout = spec.readTimeoutMs ?: DEFAULT_READ_TIMEOUT_MS
+        val opened = executeWithGuardedRedirects(
+            url = spec.url,
+            method = spec.method.trim().uppercase(),
+            headers = reqHeaders,
+            formBody = spec.formBody,
+            rawBody = spec.rawBody,
+            contentType = spec.contentType,
+            zonePolicy = policy,
+            connectTimeoutMs = spec.connectTimeoutMs ?: DEFAULT_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = readTimeout,
+            callTimeoutMs = spec.callTimeoutMs ?: DEFAULT_CALL_TIMEOUT_MS,
+            syncReqs = syncReqs,
+        )
+        try {
+            opened.meta.statusCode
+        } finally {
+            opened.close()
+        }
+    }
+
     private suspend fun readChannelBounded(
         opened: OpenedStream,
         maxBytes: Long,
@@ -940,6 +1006,7 @@ actual class IptvHttpClient actual constructor() {
         val finalUrl: ParsedHttpUrl,
         val syncReqs: SyncRequests?,
         val cancelHook: SyncCancelHandle,
+        val readTimeoutMs: Long,
     ) {
         fun close() {
             syncReqs?.unregisterCancel(cancelHook)
@@ -1081,13 +1148,18 @@ actual class IptvHttpClient actual constructor() {
             val ctx = openPair.first
             val meta = openPair.second
             val liveHook = SyncCancelHandle { ctx.cancelFromCaller() }
-            syncReqs?.registerCancel(liveHook)
+            try {
+                syncReqs?.registerCancel(liveHook)
+            } catch (t: Throwable) {
+                ctx.cancelFromCaller()
+                throw t
+            }
 
             val code = meta.statusCode
             if (code in IptvHttpSecurity.REDIRECT_CODES) {
                 val location = findHeaderIgnoreCase(meta.headers, "Location")?.trim().orEmpty()
                 if (location.isEmpty()) {
-                    return OpenedStream(ctx, meta, currentUrl, syncReqs, liveHook)
+                    return OpenedStream(ctx, meta, currentUrl, syncReqs, liveHook, readTimeoutMs)
                 }
                 ctx.cancelFromCaller()
                 runCatching { withTimeoutOrNull(250L) { ctx.completionDeferred.await() } }
@@ -1180,7 +1252,7 @@ actual class IptvHttpClient actual constructor() {
                 continue
             }
 
-            return OpenedStream(ctx, meta, currentUrl, syncReqs, liveHook)
+            return OpenedStream(ctx, meta, currentUrl, syncReqs, liveHook, readTimeoutMs)
         }
     }
 
@@ -1197,7 +1269,6 @@ actual class IptvHttpClient actual constructor() {
         private const val DEFAULT_CALL_TIMEOUT_MS = 240_000L
 
         private val sharedDns = AppleDnsCache(negativeTtlMs = 15_000L)
-        private val imageNegativeDns = AppleDnsCache(negativeTtlMs = 10L * 60_000L)
 
         private val dohClient: HttpClient by lazy {
             HttpClient(Darwin) {
@@ -1279,7 +1350,6 @@ actual class IptvHttpClient actual constructor() {
 
         actual fun clearNegativeDnsCache() {
             sharedDns.clearNegativeCache()
-            imageNegativeDns.clearNegativeCache()
         }
 
         actual fun configureDoh(enabled: Boolean, providerId: String) {

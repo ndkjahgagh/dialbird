@@ -178,8 +178,9 @@ class AdaptiveUiTest {
             compose.onNodeWithContentDescription("Stop Casting").assertIsDisplayed()
 
             compose.runOnIdle { showPlayerOverlay.value = true }
-            compose.onNodeWithText("PiP").assertIsDisplayed()
-            compose.onNodeWithText("Lock controls").assertIsDisplayed()
+            // On a compact phone the tools follow the transport controls in a scrollable row.
+            compose.onNodeWithText("Lock controls").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("PiP").performScrollTo().assertIsDisplayed()
 
             compose.runOnIdle {
                 inPip.value = true

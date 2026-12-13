@@ -25,9 +25,11 @@ import androidx.media3.common.util.ParsableByteArray;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.common.util.Util;
 import androidx.media3.decoder.DecoderInputBuffer;
+import androidx.media3.decoder.DecoderOutputBuffer;
 import androidx.media3.decoder.SimpleDecoder;
 import androidx.media3.decoder.SimpleDecoderOutputBuffer;
 import java.nio.ByteBuffer;
+import java.util.IdentityHashMap;
 import java.util.List;
 
 /** FFmpeg audio decoder. */
@@ -35,8 +37,14 @@ import java.util.List;
 public class FfmpegAudioDecoder
     extends SimpleDecoder<DecoderInputBuffer, SimpleDecoderOutputBuffer, FfmpegDecoderException> {
 
-  private static final int INITIAL_OUTPUT_BUFFER_SIZE_16BIT = 65535;
-  private static final int INITIAL_OUTPUT_BUFFER_SIZE_32BIT = INITIAL_OUTPUT_BUFFER_SIZE_16BIT * 2;
+  /**
+   * Initial 16-bit PCM output buffer size in bytes. Aligned to 65,280 bytes (divisible by 2, 4, 6,
+   * 8, 12, 16, 24, and 32) so mono, stereo, 5.1, and 7.1 frames never split across buffer edges.
+   */
+  public static final int INITIAL_OUTPUT_BUFFER_SIZE_16BIT = 65280;
+
+  /** Initial 32-bit float PCM output buffer size in bytes. */
+  public static final int INITIAL_OUTPUT_BUFFER_SIZE_32BIT = INITIAL_OUTPUT_BUFFER_SIZE_16BIT * 2;
 
   private static final int AUDIO_DECODER_ERROR_INVALID_DATA = -1;
   private static final int AUDIO_DECODER_ERROR_OTHER = -2;
@@ -47,15 +55,54 @@ public class FfmpegAudioDecoder
   private static final int FLAC_METADATA_BLOCK_HEADER_SIZE = 4;
   private static final int FLAC_STREAM_INFO_DATA_SIZE = 34;
 
+  /** Immutable snapshot of the PCM output format decoded into a specific output buffer. */
+  public static final class OutputPcmFormat {
+    public final int channelCount;
+    public final int sampleRate;
+    public final @C.PcmEncoding int encoding;
+    public final boolean formatChanged;
+
+    public OutputPcmFormat(
+        int channelCount,
+        int sampleRate,
+        @C.PcmEncoding int encoding,
+        boolean formatChanged) {
+      this.channelCount = channelCount;
+      this.sampleRate = sampleRate;
+      this.encoding = encoding;
+      this.formatChanged = formatChanged;
+    }
+  }
+
+  /** Output buffer carrying per-frame decoded PCM format metadata across the decoder queue. */
+  protected static final class FfmpegOutputBuffer extends SimpleDecoderOutputBuffer {
+    @Nullable volatile OutputPcmFormat decodedFormat;
+
+    FfmpegOutputBuffer(DecoderOutputBuffer.Owner<SimpleDecoderOutputBuffer> owner) {
+      super(owner);
+    }
+
+    @Override
+    public void clear() {
+      decodedFormat = null;
+      super.clear();
+    }
+  }
+
   private final String codecName;
   @Nullable private final byte[] extraData;
   private final @C.PcmEncoding int encoding;
   private int outputBufferSize;
 
   private long nativeContext; // May be reassigned on resetting the codec.
-  private boolean hasOutputFormat;
+  private volatile boolean hasOutputFormat;
   private volatile int channelCount;
   private volatile int sampleRate;
+  private volatile int formatChangeCount;
+
+  private final Object outputFormatLock = new Object();
+  private final IdentityHashMap<ByteBuffer, OutputPcmFormat> outputBufferFormats =
+      new IdentityHashMap<>();
 
   public FfmpegAudioDecoder(
       Format format,
@@ -115,7 +162,21 @@ public class FfmpegAudioDecoder
 
   @Override
   protected SimpleDecoderOutputBuffer createOutputBuffer() {
-    return new SimpleDecoderOutputBuffer(this::releaseOutputBuffer);
+    return new FfmpegOutputBuffer(this::releaseOutputBuffer);
+  }
+
+  @Override
+  protected void releaseOutputBuffer(SimpleDecoderOutputBuffer outputBuffer) {
+    ByteBuffer data = outputBuffer.data;
+    if (data != null) {
+      synchronized (outputFormatLock) {
+        outputBufferFormats.remove(data);
+      }
+    }
+    if (outputBuffer instanceof FfmpegOutputBuffer) {
+      ((FfmpegOutputBuffer) outputBuffer).decodedFormat = null;
+    }
+    super.releaseOutputBuffer(outputBuffer);
   }
 
   @Override
@@ -123,21 +184,32 @@ public class FfmpegAudioDecoder
     return new FfmpegDecoderException("Unexpected decode error", error);
   }
 
+  /**
+   * Returns a zero-positioned view over the remaining bytes of {@code inputData} so native JNI
+   * reads via {@code GetDirectBufferAddress} never consume stale bytes before {@code position()}.
+   */
+  public static ByteBuffer normalizeInputBuffer(ByteBuffer inputData) {
+    return inputData.position() == 0 ? inputData : inputData.slice();
+  }
+
   @Override
   @Nullable
   protected FfmpegDecoderException decode(
       DecoderInputBuffer inputBuffer, SimpleDecoderOutputBuffer outputBuffer, boolean reset) {
     if (reset) {
-      nativeContext = ffmpegReset(nativeContext, extraData);
+      hasOutputFormat = false;
+      clearOutputBufferFormats();
+      nativeContext = resetNativeContext(nativeContext, extraData);
       if (nativeContext == 0) {
         return new FfmpegDecoderException("Error resetting (see logcat).");
       }
     }
-    ByteBuffer inputData = Util.castNonNull(inputBuffer.data);
-    int inputSize = inputData.limit();
+    ByteBuffer rawInputData = Util.castNonNull(inputBuffer.data);
+    ByteBuffer inputData = normalizeInputBuffer(rawInputData);
+    int inputSize = inputData.remaining();
     ByteBuffer outputData = outputBuffer.init(inputBuffer.timeUs, outputBufferSize);
     int result =
-        ffmpegDecode(
+        decodeNative(
             nativeContext, inputData, inputSize, outputBuffer, outputData, outputBufferSize);
     if (result == AUDIO_DECODER_ERROR_OTHER) {
       return new FfmpegDecoderException("Error decoding (see logcat).");
@@ -154,25 +226,75 @@ public class FfmpegAudioDecoder
     } else if (result < 0) {
       return new FfmpegDecoderException("Error decoding (code " + result + ").");
     }
-    if (!hasOutputFormat) {
-      channelCount = ffmpegGetChannelCount(nativeContext);
-      sampleRate = ffmpegGetSampleRate(nativeContext);
-      if (sampleRate == 0 && "alac".equals(codecName)) {
-        checkNotNull(extraData);
-        // ALAC decoder did not set the sample rate in earlier versions of FFmpeg. See
-        // https://trac.ffmpeg.org/ticket/6096.
-        ParsableByteArray parsableExtraData = new ParsableByteArray(extraData);
-        parsableExtraData.setPosition(extraData.length - 4);
-        sampleRate = parsableExtraData.readUnsignedIntToInt();
-      }
-      hasOutputFormat = true;
+
+    int decodedChannelCount = getNativeChannelCount(nativeContext);
+    int decodedSampleRate = getNativeSampleRate(nativeContext);
+    if (decodedSampleRate == 0
+        && "alac".equals(codecName)
+        && extraData != null
+        && extraData.length >= 4) {
+      // ALAC decoder did not set the sample rate in earlier versions of FFmpeg. See
+      // https://trac.ffmpeg.org/ticket/6096.
+      ParsableByteArray parsableExtraData = new ParsableByteArray(extraData);
+      parsableExtraData.setPosition(extraData.length - 4);
+      decodedSampleRate = parsableExtraData.readUnsignedIntToInt();
     }
+
+    boolean formatChanged = false;
+    if (!hasOutputFormat) {
+      channelCount = decodedChannelCount;
+      sampleRate = decodedSampleRate;
+      hasOutputFormat = true;
+    } else {
+      int effectiveChannelCount = decodedChannelCount > 0 ? decodedChannelCount : channelCount;
+      int effectiveSampleRate = decodedSampleRate > 0 ? decodedSampleRate : sampleRate;
+      if (effectiveChannelCount != channelCount || effectiveSampleRate != sampleRate) {
+        channelCount = effectiveChannelCount;
+        sampleRate = effectiveSampleRate;
+        formatChangeCount++;
+        formatChanged = true;
+      }
+    }
+
     // Get a new reference to the output ByteBuffer in case the native decode method reallocated the
     // buffer to grow its size.
     outputData = checkNotNull(outputBuffer.data);
     outputData.position(0);
     outputData.limit(result);
+    recordOutputBufferFormat(
+        outputBuffer,
+        outputData,
+        new OutputPcmFormat(channelCount, sampleRate, encoding, formatChanged));
     return null;
+  }
+
+  private void recordOutputBufferFormat(
+      SimpleDecoderOutputBuffer outputBuffer, ByteBuffer outputData, OutputPcmFormat pcmFormat) {
+    if (outputBuffer instanceof FfmpegOutputBuffer) {
+      ((FfmpegOutputBuffer) outputBuffer).decodedFormat = pcmFormat;
+    }
+    synchronized (outputFormatLock) {
+      outputBufferFormats.put(outputData, pcmFormat);
+    }
+  }
+
+  private void clearOutputBufferFormats() {
+    synchronized (outputFormatLock) {
+      outputBufferFormats.clear();
+    }
+  }
+
+  /**
+   * Returns the decoded PCM format associated with {@code outputData}, or {@code null} if unknown.
+   */
+  @Nullable
+  public OutputPcmFormat getOutputFormatForBuffer(@Nullable ByteBuffer outputData) {
+    if (outputData == null) {
+      return null;
+    }
+    synchronized (outputFormatLock) {
+      return outputBufferFormats.get(outputData);
+    }
   }
 
   // Called from native code
@@ -188,6 +310,7 @@ public class FfmpegAudioDecoder
     try {
       super.release();
     } finally {
+      clearOutputBufferFormats();
       if (nativeContext != 0) {
         releaseNativeContext(nativeContext);
         nativeContext = 0;
@@ -213,12 +336,50 @@ public class FfmpegAudioDecoder
     return ffmpegInitialize(codecName, extraData, outputFloat, sampleRate, channelCount);
   }
 
+  protected long resetNativeContext(long context, @Nullable byte[] extraData) {
+    return ffmpegReset(context, extraData);
+  }
+
+  protected int decodeNative(
+      long context,
+      ByteBuffer inputData,
+      int inputSize,
+      SimpleDecoderOutputBuffer decoderOutputBuffer,
+      ByteBuffer outputData,
+      int outputSize) {
+    return ffmpegDecode(
+        context, inputData, inputSize, decoderOutputBuffer, outputData, outputSize);
+  }
+
+  protected int getNativeChannelCount(long context) {
+    return ffmpegGetChannelCount(context);
+  }
+
+  protected int getNativeSampleRate(long context) {
+    return ffmpegGetSampleRate(context);
+  }
+
   protected void releaseNativeContext(long context) {
     ffmpegRelease(context);
   }
 
   protected void configureInitialInputBufferSize(int initialInputBufferSize) {
     setInitialInputBufferSize(initialInputBufferSize);
+  }
+
+  /** Returns whether at least one frame has established an output format since init/reset. */
+  public boolean hasOutputFormat() {
+    return hasOutputFormat;
+  }
+
+  /** Returns the count of mid-stream output channel/sample-rate switches observed by this decoder. */
+  public int getFormatChangeCount() {
+    return formatChangeCount;
+  }
+
+  /** Returns the current output buffer allocation size in bytes. */
+  public int getOutputBufferSize() {
+    return outputBufferSize;
   }
 
   /** Returns the channel count of output audio. */

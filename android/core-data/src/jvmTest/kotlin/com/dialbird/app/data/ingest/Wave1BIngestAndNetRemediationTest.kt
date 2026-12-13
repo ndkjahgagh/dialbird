@@ -178,8 +178,12 @@ class Wave1BIngestAndNetRemediationTest {
             .build()
         assertEquals(listOf("bad%ZZseg"), built.pathSegments)
 
-        val rootFrag = ParsedHttpUrl.parseOrNull("https://example.com/#bad%2G")
-        assertEquals("bad%2G", rootFrag?.fragment)
+        // parseOrNull rejects malformed percent escapes uniformly across path, query, and fragment.
+        assertNull(ParsedHttpUrl.parseOrNull("https://example.com/#bad%2G"))
+        assertNull(ParsedHttpUrl.parseOrNull("https://example.com/bad%ZZseg"))
+        assertNull(ParsedHttpUrl.parseOrNull("https://example.com/live?token=%ZZ"))
+        assertEquals("ok frag", ParsedHttpUrl.parseOrNull("https://example.com/#ok%20frag")?.fragment)
+        assertEquals("ok%20frag", ParsedHttpUrl.parseOrNull("https://example.com/#ok%20frag")?.encodedFragment)
     }
 
     @Test

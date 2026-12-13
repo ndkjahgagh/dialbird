@@ -53,27 +53,33 @@ class DesktopGlobalMediaKeys(
     }
 
     private val lock = Any()
+
+    @Volatile
     private var active = false
     private var closed = false
 
-    val isActive: Boolean get() = synchronized(lock) { active }
+    val isActive: Boolean get() = active
 
     fun setActive(shouldHold: Boolean) {
         val b = backend ?: return
         synchronized(lock) {
             if (closed || active == shouldHold) return
             active = shouldHold
+            runCatching { b.setRegistered(shouldHold) }
         }
-        runCatching { b.setRegistered(shouldHold) }
     }
 
     override fun close() {
         synchronized(lock) {
             if (closed) return
             closed = true
+            val wasActive = active
             active = false
+            if (wasActive) {
+                runCatching { backend?.setRegistered(false) }
+            }
+            runCatching { backend?.close() }
         }
-        runCatching { backend?.close() }
     }
 
     companion object {
@@ -106,8 +112,18 @@ class DesktopGlobalMediaKeys(
  * `RegisterHotKey(NULL, ...)` posts `WM_HOTKEY` to the registering thread's queue, so registration, the message
  * loop and unregistration all run on one dedicated daemon thread driven by `PostThreadMessage`.
  */
-private class Win32HotKeyBackend(
+internal class Win32HotKeyBackend(
     private val onMediaKey: (Int) -> Unit,
+    private val postMessageFn: (Int, Int) -> Unit = { tid, msg ->
+        User32.INSTANCE.PostThreadMessage(tid, msg, WinDef.WPARAM(0), WinDef.LPARAM(0))
+    },
+    private val threadStarter: (Runnable) -> Unit = { task ->
+        Thread(task, "dialbird-global-media-keys").apply {
+            isDaemon = true
+            start()
+        }
+    },
+    private val loopRunner: ((onThreadReady: (Int) -> Unit) -> Unit)? = null,
 ) : DesktopGlobalMediaKeys.Backend {
     private val ready = CountDownLatch(1)
 
@@ -117,21 +133,34 @@ private class Win32HotKeyBackend(
     @Volatile
     private var started = false
 
+    @Volatile
+    private var closed = false
+
     private val registeredIds = HashSet<Int>()
 
     private fun ensureThread(): Boolean {
-        if (!started) {
-            synchronized(this) {
-                if (!started) {
-                    started = true
-                    Thread(::runLoop, "dialbird-global-media-keys").apply {
-                        isDaemon = true
-                        start()
+        synchronized(this) {
+            if (closed) return false
+            if (!started) {
+                started = true
+                val task = if (loopRunner != null) {
+                    Runnable {
+                        try {
+                            loopRunner.invoke { tid ->
+                                threadId = tid
+                                ready.countDown()
+                            }
+                        } finally {
+                            ready.countDown()
+                        }
                     }
+                } else {
+                    Runnable(::runLoop)
                 }
+                threadStarter(task)
             }
         }
-        return ready.await(2, TimeUnit.SECONDS) && threadId != 0
+        return ready.await(2, TimeUnit.SECONDS) && threadId != 0 && !closed
     }
 
     private fun runLoop() {
@@ -144,7 +173,11 @@ private class Win32HotKeyBackend(
         } finally {
             ready.countDown()
         }
-        while (true) {
+        if (closed) {
+            unregisterAll(user32)
+            return
+        }
+        while (!closed) {
             val r = user32.GetMessage(msg, null, 0, 0)
             if (r == 0 || r == -1) break
             when (msg.message) {
@@ -154,7 +187,7 @@ private class Win32HotKeyBackend(
                         ?.let { DesktopMediaKeys.ALL[it] }
                     if (vk != null) runCatching { onMediaKey(vk) }
                 }
-                WM_APP_REGISTER -> registerAll(user32)
+                WM_APP_REGISTER -> if (!closed) registerAll(user32)
                 WM_APP_UNREGISTER -> unregisterAll(user32)
             }
         }
@@ -177,26 +210,36 @@ private class Win32HotKeyBackend(
     }
 
     override fun setRegistered(registered: Boolean) {
+        if (closed) return
         if (!registered && !started) return
         if (!ensureThread()) return
-        User32.INSTANCE.PostThreadMessage(
-            threadId,
-            if (registered) WM_APP_REGISTER else WM_APP_UNREGISTER,
-            WinDef.WPARAM(0),
-            WinDef.LPARAM(0),
-        )
+        val tid = threadId
+        if (tid != 0 && !closed) {
+            postMessageFn(tid, if (registered) WM_APP_REGISTER else WM_APP_UNREGISTER)
+        }
     }
 
     override fun close() {
-        if (!started || threadId == 0) return
-        User32.INSTANCE.PostThreadMessage(threadId, WinUser.WM_QUIT, WinDef.WPARAM(0), WinDef.LPARAM(0))
+        val wasStarted: Boolean
+        synchronized(this) {
+            if (closed) return
+            closed = true
+            wasStarted = started
+        }
+        if (!wasStarted) return
+        runCatching { ready.await(CLOSE_READY_WAIT_MS, TimeUnit.MILLISECONDS) }
+        val tid = threadId
+        if (tid != 0) {
+            runCatching { postMessageFn(tid, WinUser.WM_QUIT) }
+        }
     }
 
-    private companion object {
+    internal companion object {
         const val HOTKEY_ID_BASE = 0xB100
         const val MOD_NOREPEAT = 0x4000
         const val PM_NOREMOVE = 0x0000
         const val WM_APP_REGISTER = 0x8000 + 0x31
         const val WM_APP_UNREGISTER = 0x8000 + 0x32
+        const val CLOSE_READY_WAIT_MS = 500L
     }
 }

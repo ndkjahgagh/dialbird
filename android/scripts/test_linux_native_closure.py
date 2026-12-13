@@ -339,11 +339,48 @@ class LinuxNativeClosureTest(unittest.TestCase):
         self.assertIn('%config(noreplace) %attr(0644,root,root) "/opt/dialbird/lib/app/Dialbird.cfg"', lines)
         self.assertIn("%post", lines)
         self.assertIn("%preun -p /usr/bin/lua", lines)
-        self.assertIn('cp -a "/tmp/payload/." "%{buildroot}/"', lines)
+        self.assertIn('cp -a -- /tmp/payload/. "%{buildroot}/"', lines)
         self.assertIn("%global __os_install_post %{nil}", lines)
         with self.assertRaisesRegex(ValueError, "Unsupported character"):
             closure.build_rpm_spec({"NAME": "x", "VERSION": "1", "RELEASE": "1"}, "", [], [], [], {},
                                    [(0o100644, "root", "root", 0, "/opt/x/a*b")], Path("/tmp/p"))
+
+    def test_build_rpm_spec_prevents_shell_macro_and_header_injection(self):
+        # VP1-OPS-08: staging path with $(), backticks, $VAR, quotes, and % must be single-quoted via shlex.quote
+        # with % escaped to %% so neither bash nor rpmbuild expands it.
+        tricky_stage = PurePosixPath('/tmp/dir $(id) `uname` $HOME "q" 100%')
+        spec = closure.build_rpm_spec(
+            header={"NAME": "dialbird", "VERSION": "3.5.4", "RELEASE": "1", "EPOCH": "2", "SUMMARY": "App",
+                    "LICENSE": "Proprietary", "VENDOR": "", "URL": "", "GROUP": "", "PACKAGER": "", "ARCH": "x86_64"},
+            description="Desc",
+            prefixes=[],
+            provides=[],
+            requires=[],
+            scriptlets={"%post": ("/bin/sh", "echo ok")},
+            files=[(0o100644, "root", "root", 0, "/opt/dialbird/app")],
+            staging_dir=tricky_stage,
+        )
+        self.assertIn("Epoch: 2", spec.splitlines())
+        self.assertIn(
+            """cp -a -- '/tmp/dir $(id) `uname` $HOME "q" 100%%/.' "%{buildroot}/" """.rstrip(),
+            spec.splitlines(),
+        )
+        with self.assertRaisesRegex(ValueError, "Invalid non-integer RPM Epoch"):
+            closure.build_rpm_spec(
+                {"NAME": "x", "VERSION": "1", "RELEASE": "1", "EPOCH": "1\n%post\nid"},
+                "", [], [], [], {}, [(0o100644, "root", "root", 0, "/opt/x/a")], PurePosixPath("/tmp/p"),
+            )
+        with self.assertRaisesRegex(ValueError, "Unsupported RPM scriptlet program"):
+            closure.build_rpm_spec(
+                {"NAME": "x", "VERSION": "1", "RELEASE": "1"},
+                "", [], [], [], {"%post": ("/bin/sh -c id", "echo hi")},
+                [(0o100644, "root", "root", 0, "/opt/x/a")], PurePosixPath("/tmp/p"),
+            )
+        with self.assertRaisesRegex(ValueError, "Unsupported control character"):
+            closure.build_rpm_spec(
+                {"NAME": "x", "VERSION": "1\n%post", "RELEASE": "1"},
+                "", [], [], [], {}, [(0o100644, "root", "root", 0, "/opt/x/a")], PurePosixPath("/tmp/p"),
+            )
 
     def test_normalize_rpm_dependencies_rebuilds_payload_with_portable_requires(self):
         rpm_path = self.stage / "dialbird-3.4.3-1.x86_64.rpm"

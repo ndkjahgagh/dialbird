@@ -127,6 +127,8 @@ interface StorePlatformHost {
     fun supportsHandheldPip(): Boolean = false
     fun appVersionName(): String = DialbirdBuildConstants.VERSION_NAME
     fun elapsedRealtimeMs(): Long = vmElapsedRealtimeMs()
+    /** Non-negative OS boot counter matching [elapsedRealtimeMs], or -1 when unavailable (P0-01). */
+    fun bootCount(): Int = -1
     fun currentTimeMs(): Long = vmCurrentTimeMs()
 
     fun savedStateGetString(key: String): String? = null
@@ -191,8 +193,23 @@ interface StorePlatformHost {
 
     fun recordSyncFeedbackEvent(completed: Boolean) {}
 
-    fun redactDiagnosticText(raw: String): String =
-        StreamUrlResolver.redactSecretsForLog(PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(raw), SourceSecrets())
+    fun redactDiagnosticText(raw: String): String {
+        var out = StreamUrlResolver.redactSecretsForLog(
+            PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(raw),
+            SourceSecrets(),
+        )
+        for (rawSecret in StreamUrlResolver.activeConfiguredSecrets()) {
+            val secret = rawSecret.trim()
+            if (secret.length < 3) continue
+            out = if (secret.length < 5) {
+                Regex("(?<![A-Za-z0-9])${Regex.escape(secret)}(?![A-Za-z0-9])", RegexOption.IGNORE_CASE)
+                    .replace(out, "[redacted]")
+            } else {
+                out.replace(secret, "[redacted]", ignoreCase = true)
+            }
+        }
+        return out
+    }
 
     fun formatRedactedPlaybackDiagnostics(
         appVersion: String,
@@ -236,6 +253,12 @@ interface StorePlatformHost {
         SportsConfigLoader(prefs = prefs, seedVersion = DialbirdBuildConstants.VERSION_CODE)
 
     fun onEnabledAppModulesChanged(modules: EnabledAppModules) {}
+
+    /** Flushes any asynchronous local preference/stats persistence before store teardown. */
+    fun flushPlatformStores() {}
 }
 
-class JvmStorePlatformHost : StorePlatformHost
+class JvmStorePlatformHost : StorePlatformHost {
+    override fun elapsedRealtimeMs(): Long = platformOsElapsedRealtimeMs()
+    override fun bootCount(): Int = platformOsBootCount()
+}

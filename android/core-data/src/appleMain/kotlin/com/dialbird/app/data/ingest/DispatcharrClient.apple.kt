@@ -7,6 +7,9 @@ import io.ktor.client.plugins.HttpRequestTimeoutException
 internal actual fun platformClassifyDispatcharrNetworkError(e: Throwable): DispatcharrProbeError {
     var t: Throwable? = e
     while (t != null) {
+        if (t is DarwinNetworkIOException && t.nsDomain == "NSURLErrorDomain" && t.nsCode == -1001L) {
+            return DispatcharrProbeError.TIMEOUT
+        }
         if (t is HttpRequestTimeoutException ||
             t is ConnectTimeoutException ||
             t is SocketTimeoutException ||

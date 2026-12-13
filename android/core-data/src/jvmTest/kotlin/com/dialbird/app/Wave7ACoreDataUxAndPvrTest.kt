@@ -188,32 +188,35 @@ class Wave7ACoreDataUxAndPvrTest {
             title = "Late Show",
         )
         StreamUrlResolver.registerProgrammeCatchupId(source.id, "ch1.us", startSec, "cid-98765")
-        // Apply per-channel catchup-correction = +1 hour (+60 min)
-        StreamUrlResolver.registerChannelTimeOffsets(
-            channelId = channel.channelId,
-            tvgShiftMinutes = 120,
-            catchupCorrectionMinutes = StreamUrlResolver.parseCatchupCorrectionMinutes("1"),
-        )
-        assertEquals(120, StreamUrlResolver.getChannelTvgShiftMinutes(channel.channelId))
-        assertEquals(60, StreamUrlResolver.getChannelCatchupCorrectionMinutes(channel.channelId))
-        assertEquals(-90, StreamUrlResolver.parseTvgShiftMinutes("-1.5"))
-        assertEquals(90, StreamUrlResolver.parseTvgShiftMinutes("+01:30"))
+        try {
+            // Apply per-channel catchup-correction = +1 hour (+60 min)
+            StreamUrlResolver.registerChannelTimeOffsets(
+                channelId = channel.channelId,
+                tvgShiftMinutes = 120,
+                catchupCorrectionMinutes = StreamUrlResolver.parseCatchupCorrectionMinutes("1"),
+            )
+            assertEquals(120, StreamUrlResolver.getChannelTvgShiftMinutes(channel.channelId))
+            assertEquals(60, StreamUrlResolver.getChannelCatchupCorrectionMinutes(channel.channelId))
+            assertEquals(-90, StreamUrlResolver.parseTvgShiftMinutes("-1.5"))
+            assertEquals(90, StreamUrlResolver.parseTvgShiftMinutes("+01:30"))
 
-        val req = StreamUrlResolver.resolveCatchupPlayback(
-            channel = channel,
-            program = program,
-            source = source,
-            secrets = secrets,
-            nowEpochSec = nowSec,
-        )
-        assertNotNull(req)
-        // With +1h catchup-correction: start becomes 01:00Z (1796432400), end clamps to nowSec 02:00Z (1796436000) -> 60m duration, 60m offset
-        assertEquals(
-            "https://archive.example.com/replay/cid-98765/start=202612050100&s2=20261205-01-00&end=2026-12-05T02:00:00&now=$nowSec&lutc=$nowSec&ts=${startSec + 3600L}&off=60&dur=60.m3u8",
-            req.url,
-        )
-        StreamUrlResolver.registerChannelTimeOffsets(channel.channelId, 0, 0)
-        StreamUrlResolver.clearProgrammeCatchupIds()
+            val req = StreamUrlResolver.resolveCatchupPlayback(
+                channel = channel,
+                program = program,
+                source = source,
+                secrets = secrets,
+                nowEpochSec = nowSec,
+            )
+            assertNotNull(req)
+            // With +1h catchup-correction: start becomes 01:00Z (1796432400), end clamps to nowSec 02:00Z (1796436000) -> 60m duration, 60m offset
+            assertEquals(
+                "https://archive.example.com/replay/cid-98765/start=202612050100&s2=20261205-01-00&end=2026-12-05T02:00:00&now=$nowSec&lutc=$nowSec&ts=${startSec + 3600L}&off=60&dur=60.m3u8",
+                req.url,
+            )
+        } finally {
+            StreamUrlResolver.registerChannelTimeOffsets(channel.channelId, 0, 0)
+            StreamUrlResolver.clearProgrammeCatchupIds()
+        }
     }
 
     @Test

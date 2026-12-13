@@ -18,6 +18,19 @@ interface PlexPlatform {
         shareName: String,
         relativePath: String,
     ): Boolean = false
+
+    suspend fun probeSmbShare(
+        config: PlexConfig,
+        host: String,
+        shareName: String,
+        relativePath: String,
+        isConnectivityProbe: Boolean,
+    ): Boolean = probeSmbShare(
+        config = config,
+        host = host,
+        shareName = shareName,
+        relativePath = if (isConnectivityProbe && relativePath.isBlank()) "probe" else relativePath,
+    )
     fun publishWatchNext(items: List<PlexMediaItem>, plexConfig: PlexConfig) {}
 
     companion object {

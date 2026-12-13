@@ -39,7 +39,9 @@ class CatalogIntegrityTest {
     }
 
     @Test fun guideReuseRequiresAValidatorOnTheEffectiveRequest() {
+        val seenIfNoneMatch = ArrayList<String?>()
         val mock = OkHttpClient.Builder().addInterceptor { chain ->
+            seenIfNoneMatch += chain.request().header("If-None-Match")
             Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
                 .code(304).message("Not Modified").body("".toResponseBody()).build()
         }.build()
@@ -47,6 +49,7 @@ class CatalogIntegrityTest {
         val url = "https://fixture.example/guide"
         assertTrue(runCatching { http.openStreamConditional(url) }.exceptionOrNull() is IOException)
         assertEquals(ConditionalHttpResult.NotModified, http.openStreamConditional(url, etag = "fixture-v1"))
+        assertEquals(listOf(null, "fixture-v1"), seenIfNoneMatch)
     }
 
     @Test fun unrelatedAndFutureBackupsFailBeforeApplication() {

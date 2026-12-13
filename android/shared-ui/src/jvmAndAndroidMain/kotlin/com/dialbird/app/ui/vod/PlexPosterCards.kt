@@ -1,0 +1,172 @@
+package com.dialbird.app.ui.vod
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import coil3.ImageLoader
+import com.dialbird.app.PlexOwnership
+import com.dialbird.app.PlexUiState
+import com.dialbird.app.data.config.PlexPlaybackMode
+import com.dialbird.app.data.config.PlexRouteTier
+import com.dialbird.app.plex.PlexClient
+import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.ui.theme.LocalReimagined
+import com.dialbird.shared.ui.generated.resources.*
+import org.jetbrains.compose.resources.StringResource
+import org.jetbrains.compose.resources.stringResource
+import java.util.Locale
+
+fun plexRouteTierLabelRes(tier: PlexRouteTier): StringResource = when (tier) {
+    PlexRouteTier.OFFLINE -> Res.string.plex_route_offline
+    PlexRouteTier.LAN_SMB -> Res.string.plex_route_lan_smb
+    PlexRouteTier.LAN_HTTP -> Res.string.plex_route_lan
+    PlexRouteTier.TAILSCALE -> Res.string.plex_route_tailscale
+    PlexRouteTier.WAN -> Res.string.plex_route_wan
+}
+
+fun plexPlaybackModeLabelRes(mode: PlexPlaybackMode): StringResource = when (mode) {
+    PlexPlaybackMode.AUTO -> Res.string.plex_mode_auto
+    PlexPlaybackMode.FORCE_DIRECT_PLAY -> Res.string.plex_mode_direct_play
+    PlexPlaybackMode.FORCE_DIRECT_STREAM -> Res.string.plex_mode_direct_stream
+    PlexPlaybackMode.CONTROLLED_TRANSCODE -> Res.string.plex_mode_transcode
+}
+
+/** Extracts concise media capability badges (`4K`, `DV`, `HDR10`, `TrueHD`, `DTS-HD`, `PGS`, `ASS`, bitrate). */
+fun plexFormatBadges(item: PlexMediaItem): List<String> {
+    val badges = LinkedHashSet<String>()
+    val ver = item.primaryMedia
+    val part = item.primaryPart
+    if (ver != null) {
+        when {
+            ver.height >= 2000 || ver.width >= 3800 -> badges.add("4K")
+            ver.height >= 1000 || ver.width >= 1900 -> badges.add("1080p")
+            ver.height >= 700 || ver.width >= 1200 -> badges.add("720p")
+        }
+        val streams = part?.streams.orEmpty()
+        val videoStream = streams.firstOrNull { it.isVideo }
+        when {
+            videoStream?.isDolbyVision == true -> badges.add("DV")
+            videoStream?.colorTransfer.equals("smpte2084", ignoreCase = true) ||
+                videoStream?.colorSpace.equals("bt2020nc", ignoreCase = true) -> badges.add("HDR10")
+        }
+        val audioCodec = (streams.firstOrNull { it.isAudio && it.selected }?.codec
+            ?: streams.firstOrNull { it.isAudio }?.codec
+            ?: ver.audioCodec).lowercase(Locale.ROOT)
+        when {
+            "truehd" in audioCodec -> badges.add("TrueHD")
+            "dts" in audioCodec && ("hd" in audioCodec || "ma" in audioCodec || "x" in audioCodec) -> badges.add("DTS-HD")
+            "dts" in audioCodec -> badges.add("DTS")
+            "eac3" in audioCodec -> badges.add("EAC3")
+            "ac3" in audioCodec -> badges.add("AC3")
+            "aac" in audioCodec -> badges.add("AAC")
+        }
+        if (streams.any { it.isSubtitle && it.isImageSubtitle }) badges.add("PGS")
+        if (streams.any { it.isSubtitle && it.isAssSubtitle }) badges.add("ASS")
+        if (ver.bitrateKbps >= 1_000) {
+            val mbps = (ver.bitrateKbps / 1_000.0)
+            val formatted = if (mbps >= 10.0) "${mbps.toInt()} Mbps" else String.format(Locale.US, "%.1f Mbps", mbps)
+            badges.add(formatted)
+        }
+    }
+    return badges.toList()
+}
+
+fun plexItemArtworkUrl(
+    plex: PlexUiState,
+    item: PlexMediaItem,
+    maxWidth: Int = 400,
+    maxHeight: Int = 600,
+): String {
+    val rawPath = item.thumb.ifBlank { item.parentThumb }.ifBlank { item.grandparentThumb }
+    if (rawPath.isBlank() || plex.activeBaseUrl.isBlank()) return ""
+    // Token is attached securely by IptvHttpClient.createArtworkHttpClient() for the configured Plex origin.
+    return PlexClient.buildImageUrl(
+        baseUrl = plex.activeBaseUrl,
+        thumbOrArtPath = rawPath,
+        token = "",
+        maxWidth = maxWidth,
+        maxHeight = maxHeight,
+    )
+}
+
+@Composable
+fun PlexPosterCard(
+    item: PlexMediaItem,
+    plex: PlexUiState,
+    imageLoader: ImageLoader,
+    modifier: Modifier = Modifier,
+    retryGeneration: Int = 0,
+    seriesFirst: Boolean = false,
+    landscape: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val wide = landscape && LocalReimagined.current
+    val path = item.shelfArtworkPath(wide)
+    val artworkKey = remember(
+        plex.artworkScope,
+        plex.artworkProfileId,
+        plex.activeHomeUserUuid,
+        plex.serverMachineId,
+        plex.sessionRevision,
+        item.ratingKey,
+        path,
+        wide,
+    ) {
+        PlexOwnership.artwork(plex, item, path, if (wide) "landscape:640x360:448x252" else "poster:400x600:280x420")
+    }
+    val posterUrl = remember(plex.activeBaseUrl, path, wide) {
+        when {
+            !wide -> plexItemArtworkUrl(plex, item)
+            plex.activeBaseUrl.isBlank() || path.isBlank() -> ""
+            else -> PlexClient.buildImageUrl(
+                baseUrl = plex.activeBaseUrl,
+                thumbOrArtPath = path,
+                token = "",
+                maxWidth = 640,
+                maxHeight = 360,
+            )
+        }
+    }
+    val episode = if (seriesFirst) item.episodeCaption() else null
+    val subtitle = episode?.subtitle ?: remember(item.type, item.grandparentTitle, item.year, item.parentIndex, item.index) {
+        when {
+            item.type.equals("episode", ignoreCase = true) -> {
+                val epTag = if (item.parentIndex != null && item.index != null) {
+                    "S${item.parentIndex}E${item.index}"
+                } else ""
+                listOfNotNull(item.grandparentTitle.takeIf { it.isNotBlank() }, epTag.takeIf { it.isNotBlank() })
+                    .joinToString(" · ")
+            }
+            else -> item.year?.toString().orEmpty()
+        }
+    }
+    val progress = remember(item.viewOffsetMs, item.durationMs, item.viewCount) {
+        when {
+            item.durationMs > 0L && item.viewOffsetMs > 0L ->
+                (item.viewOffsetMs.toFloat() / item.durationMs.toFloat()).coerceIn(0f, 1f)
+            item.isWatched -> 1f
+            else -> 0f
+        }
+    }
+    val ratingText = remember(item.audienceRating, item.rating) {
+        val r = item.audienceRating ?: item.rating
+        r?.let { String.format(Locale.US, "%.1f", it) }.orEmpty()
+    }
+    VodPosterCardBase(
+        title = episode?.title ?: item.title,
+        subtitle = if (item.type.equals("collection", true)) stringResource(Res.string.plex_collections) else subtitle,
+        rating = ratingText,
+        posterUrl = posterUrl,
+        imageLoader = imageLoader,
+        progressFraction = progress,
+        retryGeneration = retryGeneration,
+        cacheKey = artworkKey,
+        landscape = wide,
+        remainingMs = remainingPlaybackMs(item.durationMs, item.viewOffsetMs),
+        decodeWidthPx = if (wide) 448 else 280,
+        decodeHeightPx = if (wide) 252 else 420,
+        isJellyfinArtwork = false,
+        modifier = modifier,
+        onClick = onClick,
+    )
+}

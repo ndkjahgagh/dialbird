@@ -50,7 +50,10 @@ class AssOverlayController {
     private var surfaceHeight: Int = 0
     private var videoWidth: Int = 0
     private var videoHeight: Int = 0
+    @Volatile
     private var surfaceReady: Boolean = false
+    @Volatile
+    private var hasReceivedNativeVideoTimeCallback: Boolean = false
     private var hasDrawnFrame: Boolean = false
     private var released: Boolean = false
     private var hdrBrightnessPercent: Int = PgsMergeSubtitleParserFactory.MAX_BRIGHTNESS_PERCENT
@@ -97,6 +100,25 @@ class AssOverlayController {
         }
 
     /**
+     * `true` once a bound `ass-media` [AssHandler] is actively driving renders through
+     * `videoTimeCallback`. Callers should NOT run a concurrent Compose polling loop when
+     * this is `true` (`PL-P1-4`).
+     */
+    val isDrivenByNativeVideoTimeCallback: Boolean
+        get() = synchronized(lock) {
+            !released && assTrack == null && boundAssHandler != null && hasReceivedNativeVideoTimeCallback
+        }
+
+    /**
+     * `true` when rendering is backed by a bound `ass-media` [AssHandler] (rather than a
+     * manually loaded [assTrack]).
+     */
+    val hasBoundAssHandler: Boolean
+        get() = synchronized(lock) {
+            !released && assTrack == null && boundAssHandler != null
+        }
+
+    /**
      * Binds a Media3 `ass-media:0.5.1` [AssHandler] to this overlay controller so embedded MKV
      * and external ASS/SSA subtitle tracks render on the isolated overlay [SurfaceView].
      */
@@ -112,6 +134,7 @@ class AssOverlayController {
             }
             boundAssHandler = handler
             boundAssRender = handler?.render
+            hasReceivedNativeVideoTimeCallback = false
             hasDrawnFrame = false
             if (handler != null) {
                 handler.renderCallback = { render ->
@@ -132,7 +155,10 @@ class AssOverlayController {
                     _renderRevision.update { it + 1 }
                 }
                 handler.videoTimeCallback = { timeMs ->
-                    if (timeMs >= 0L) {
+                    if (!hasReceivedNativeVideoTimeCallback) {
+                        hasReceivedNativeVideoTimeCallback = true
+                    }
+                    if (timeMs >= 0L && surfaceReady) {
                         renderAtTimeMs(timeMs)
                     }
                 }
@@ -372,6 +398,7 @@ class AssOverlayController {
             ass = null
             boundAssHandler = null
             boundAssRender = null
+            hasReceivedNativeVideoTimeCallback = false
             runCatching {
                 handler?.renderCallback = null
                 handler?.videoTimeCallback = null

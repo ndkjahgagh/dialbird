@@ -1,5 +1,6 @@
 ﻿param(
     [switch]$SkipTests,
+    [switch]$SkipCiGuards,
     [switch]$Clean
 )
 
@@ -110,6 +111,18 @@ $javaVerOut | Select-Object -First 2 | Write-Host
 Write-Host "      JAVA_HOME=$JdkHome"
 Write-Host "      ANDROID_HOME=$SdkRoot (build-tools=$(Split-Path -Leaf $BuildToolsDir))"
 Write-Host "      KEYSTORE_PROPS=$KeystoreProps"
+
+if (-not $SkipCiGuards) {
+    $CiGuardsPy = Join-Path $AndroidDir "scripts\ci_guards.py"
+    Write-Host "[1b/4] Running CI static (LGPL/version/7-locale XML parity) & repo-wide credential guards..."
+    Push-Location $RepoDir
+    try {
+        Invoke-NativeChecked { & $PythonExe -B $CiGuardsPy static } "ci_guards.py static failed" | Write-Host
+        Invoke-NativeChecked { & $PythonExe -B $CiGuardsPy credentials } "ci_guards.py credentials failed" | Write-Host
+    } finally {
+        Pop-Location
+    }
+}
 
 $GradleTasks = @()
 if ($Clean) { $GradleTasks += "clean" }

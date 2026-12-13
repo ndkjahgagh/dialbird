@@ -192,6 +192,13 @@ android {
         }
     }
 
+    testOptions {
+        unitTests.all {
+            it.systemProperty("dialbird.appDir", projectDir.absolutePath)
+            it.systemProperty("dialbird.androidDir", rootProject.projectDir.absolutePath)
+        }
+    }
+
     sourceSets {
         getByName("androidTest").assets.srcDirs("../core-data/schemas")
         if (customSeedFilePath.isNotEmpty()) {
@@ -447,22 +454,56 @@ val verifyReleaseBuildConfig = tasks.register("verifyReleaseBuildConfig") {
     }
 }
 
-// The keystore gate guards only the tasks that package or sign a shippable release artifact
-// (APK/AAB, including per-ABI splits and universal APKs built from the bundle). Non-shipping
-// release tasks such as lintRelease, testReleaseUnitTest and R8 (minifyReleaseWithR8) must run
-// for contributors and CI without access to the private upload keystore.
-val releaseShippingTaskNames = setOf(
-    "assembleRelease",
-    "bundleRelease",
-    "packageRelease",
-    "packageReleaseBundle",
-    "packageReleaseUniversalApk",
-    "signReleaseBundle",
-    "validateSigningRelease",
-)
+// The keystore & custom-seed gates guard ALL tasks that package, assemble, bundle, sign, or
+// publish a shippable release or candidate artifact — including per-ABI split tasks
+// (e.g. assembleArm64-v8aRelease, packageArm64-v8aRelease, validateSigningArm64-v8aRelease,
+// assembleCandidate, packageCandidate) and universal APKs built from the bundle.
+// Non-shipping release tasks such as lintRelease, testReleaseUnitTest, and minifyReleaseWithR8
+// must run for contributors and CI without access to the private upload keystore.
+fun isShippingTaskPrefix(taskName: String): Boolean =
+    taskName.startsWith("assemble") ||
+        taskName.startsWith("package") ||
+        taskName.startsWith("bundle") ||
+        taskName.startsWith("sign") ||
+        taskName.startsWith("validateSigning") ||
+        taskName.startsWith("publish")
+
 fun isReleaseShippingTask(taskName: String): Boolean =
-    taskName in releaseShippingTaskNames ||
-        (taskName.startsWith("sign") && taskName.contains("Release"))
+    isShippingTaskPrefix(taskName) &&
+        taskName.contains("Release") &&
+        !taskName.contains("UnitTest") &&
+        !taskName.contains("AndroidTest")
+
+fun isCandidateShippingTask(taskName: String): Boolean =
+    isShippingTaskPrefix(taskName) &&
+        taskName.contains("Candidate") &&
+        !taskName.contains("UnitTest") &&
+        !taskName.contains("AndroidTest")
+
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        val capName = variant.name.replaceFirstChar { it.uppercase() }
+        tasks.matching { task ->
+            isShippingTaskPrefix(task.name) &&
+                task.name.contains(capName) &&
+                !task.name.contains("UnitTest") &&
+                !task.name.contains("AndroidTest")
+        }.configureEach {
+            dependsOn(verifyReleaseBuildConfig, verifyNoUnintendedCustomSeed)
+        }
+    }
+    onVariants(selector().withBuildType("candidate")) { variant ->
+        val capName = variant.name.replaceFirstChar { it.uppercase() }
+        tasks.matching { task ->
+            isShippingTaskPrefix(task.name) &&
+                task.name.contains(capName) &&
+                !task.name.contains("UnitTest") &&
+                !task.name.contains("AndroidTest")
+        }.configureEach {
+            dependsOn(verifyNoUnintendedCustomSeed)
+        }
+    }
+}
 
 tasks.configureEach {
     if (customSeedFilePath.isNotEmpty() &&
@@ -472,5 +513,7 @@ tasks.configureEach {
     }
     if (isReleaseShippingTask(name)) {
         dependsOn(verifyReleaseBuildConfig, verifyNoUnintendedCustomSeed)
+    } else if (isCandidateShippingTask(name)) {
+        dependsOn(verifyNoUnintendedCustomSeed)
     }
 }

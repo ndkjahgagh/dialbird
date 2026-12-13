@@ -34,6 +34,16 @@ import com.dialbird.app.vm.ToastController
 import com.dialbird.app.vm.core.EspnFetcher
 import com.dialbird.app.data.config.StartupCacheStats
 import com.dialbird.app.data.config.StartupCatalogSnapshot
+import com.dialbird.app.data.config.FollowedProgrammeRule
+import com.dialbird.app.data.config.UxPreferencesStore
+import com.dialbird.app.data.config.VodWatchlistItem
+import com.dialbird.app.jellyfin.JellyfinItem
+import com.dialbird.app.jellyfin.JellyfinLibraryView
+import com.dialbird.app.sports.LiveScoreAlert
+import com.dialbird.app.vm.DvrController
+import com.dialbird.app.vod.VodCatalogItem
+import com.dialbird.app.vod.VodCategory
+import com.dialbird.app.vod.VodKind
 import com.dialbird.app.vm.core.JvmSourceSyncPlatform
 import com.dialbird.app.vm.core.JvmStorePlatformHost
 import com.dialbird.app.vm.core.SourceSyncPlatform
@@ -893,5 +903,230 @@ class V343ProfileSecurityTest {
         assertTrue(store.switchProfile("prof_mom", pinInput = "2222"))
         withTimeout(10_000) { while (f.tvHome.homeSyncs.isEmpty()) delay(20) }
         assertEquals(listOf("ch-a"), f.tvHome.homeSyncs.last())
+    }
+
+    @Test
+    fun p0_01_processRestartWithHighDeviceUptimeDoesNotBypassProfilePinLockout(): Unit = runBlocking {
+        val prefs = InMemoryPreferencesStore()
+        val tempDir = Files.createTempDirectory("dialbird-p0-01-lockout-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
+        val scope = CoroutineScope(SupervisorJob() + testDispatcher)
+        try {
+            var now = 1_750_000_000_000L
+            var uptime = 2L * 3_600_000L // 2 hours of Android/Apple device uptime (> 30 min max lockout)
+            val parental = ParentalControls(prefs, elapsed = { uptime }, wall = { now })
+            fun buildProcess(): Pair<ProfileController, MutableStateFlow<MainUiState>> {
+                val flow = MutableStateFlow(MainUiState())
+                val ui = object : UiStateAccess {
+                    override val value: MainUiState get() = flow.value
+                    override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
+                }
+                // Deliberately omit bootCount to exercise ProfileController's default ({ -1 }):
+                // force-closing & relaunching with high device uptime must NEVER wipe the active lockout.
+                val controller = ProfileController(
+                    parent = scope,
+                    ui = ui,
+                    prefs = prefs,
+                    parental = parental,
+                    dbProvider = { db },
+                    host = object : ProfileHost {
+                        override suspend fun onProfileSwitched(previous: UserProfileEntity, next: UserProfileEntity) = Unit
+                    },
+                    toasts = ToastController(scope, mainImmediate = testDispatcher),
+                    ioDispatcher = Dispatchers.IO,
+                    mainImmediate = testDispatcher,
+                    nowMs = { now },
+                    defaultDispatcher = Dispatchers.Default,
+                    elapsedMs = { uptime },
+                )
+                return controller to flow
+            }
+            val (proc1, _) = buildProcess()
+            proc1.initialize()
+            val mom = proc1.createProfile(name = "Mom", pin = "2222")
+            repeat(5) {
+                assertFalse(proc1.switchProfile(mom.id, pinInput = "9999"))
+            }
+            val lockBeforeRestart = proc1.pinLockoutRemainingSeconds(ProfileController.PinGate.TARGET_PROFILE)
+            assertTrue((lockBeforeRestart ?: 0) > 30, "expected active 60s lockout, got $lockBeforeRestart")
+
+            // Simulate process kill & immediate reopen 2s later on same device boot (high uptime).
+            now += 2_000L
+            uptime += 2_000L
+            val (proc2, _) = buildProcess()
+            proc2.initialize()
+            val lockAfterRestart = proc2.pinLockoutRemainingSeconds(ProfileController.PinGate.TARGET_PROFILE)
+            assertTrue((lockAfterRestart ?: 0) > 30, "process restart must preserve lockout, got $lockAfterRestart")
+            assertFalse(proc2.switchProfile(mom.id, pinInput = "2222"), "correct PIN must still be blocked during lockout")
+        } finally {
+            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
+            runCatching { db.close() }
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p0_04_p1_30_p2_12_forProfileClearsTransientStateAndUpdateProfileDistinguishesPolicyVsCosmetic(): Unit = runBlocking {
+        val prefs = InMemoryPreferencesStore()
+        val tempDir = Files.createTempDirectory("dialbird-p0-04-profile-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
+        val scope = CoroutineScope(SupervisorJob() + testDispatcher)
+        try {
+            val beforeCalls = CopyOnWriteArrayList<Pair<UserProfileEntity, UserProfileEntity>>()
+            val switchedCalls = CopyOnWriteArrayList<Pair<UserProfileEntity, UserProfileEntity>>()
+            val flow = MutableStateFlow(MainUiState())
+            val ui = object : UiStateAccess {
+                override val value: MainUiState get() = flow.value
+                override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
+            }
+            val controller = ProfileController(
+                parent = scope,
+                ui = ui,
+                prefs = prefs,
+                parental = ParentalControls(prefs),
+                dbProvider = { db },
+                host = object : ProfileHost {
+                    override suspend fun onBeforeProfileSwitchCommitted(previous: UserProfileEntity, next: UserProfileEntity) {
+                        beforeCalls += previous to next
+                    }
+                    override suspend fun onProfileSwitched(previous: UserProfileEntity, next: UserProfileEntity) {
+                        switchedCalls += previous to next
+                    }
+                },
+                toasts = ToastController(scope, mainImmediate = testDispatcher),
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = testDispatcher,
+                defaultDispatcher = Dispatchers.Default,
+            )
+            controller.initialize()
+            val kid = controller.createProfile(name = "Kid", isKidsProfile = true)
+
+            // Populate profile-scoped transient fields that previously leaked across profile switches.
+            flow.update {
+                it.copy(
+                    jellyfin = JellyfinUiState(
+                        isConfigured = true,
+                        serverUrl = "https://jf.example.com",
+                        views = listOf(JellyfinLibraryView("v1", "Movies")),
+                        resumeItems = listOf(JellyfinItem("jf1", "Adult Movie", "Movie")),
+                        nextUpItems = listOf(JellyfinItem("jf2", "Next Up", "Episode")),
+                        latestItems = listOf(JellyfinItem("jf3", "Latest", "Movie")),
+                        browseItems = listOf(JellyfinItem("jf4", "Browse", "Movie")),
+                    ),
+                    iptvVod = IptvVodUiState(
+                        categories = listOf(VodCategory("c1", "Action", VodKind.MOVIE)),
+                        items = listOf(VodCatalogItem("m1", "src1", VodKind.MOVIE, "Action Film", "c1", "Action")),
+                    ),
+                    upcomingFollowedMatches = listOf(
+                        FollowedProgrammeMatch("r1", "Show", "ch1", "Ch 1", "Show Ep 1", 100L, 200L),
+                    ),
+                    activeReminderBanner = ReminderBannerState(
+                        reminder = ReminderEntity(
+                            reminderId = "rem1",
+                            title = "Show",
+                            channelId = "ch1",
+                            triggerEpochSec = 100L,
+                        ),
+                        channelTitle = "Ch 1",
+                    ),
+                    activeScoreAlert = LiveScoreAlert("g1", "NBA", "BOS 100", "Q4"),
+                    catchupDiagnostics = CatchupDiagnosticsState(isLoading = true, channelId = "ch1"),
+                )
+            }
+
+            // Cosmetic edit on active profile must NOT run forProfile teardown or onProfileSwitched (P2-12).
+            beforeCalls.clear()
+            switchedCalls.clear()
+            controller.updateProfile(UserProfileEntity.DEFAULT_ID, name = "Family Admin", avatarColor = "#F59E0B")
+            assertTrue(beforeCalls.isEmpty(), "cosmetic edit must not invoke onBeforeProfileSwitchCommitted")
+            assertTrue(switchedCalls.isEmpty(), "cosmetic edit must not invoke onProfileSwitched")
+            assertEquals(1, flow.value.jellyfin.resumeItems.size, "cosmetic edit must keep loaded catalog intact")
+
+            // Policy edit on active profile MUST invoke onBeforeProfileSwitchCommitted + forProfile + onProfileSwitched (P1-30).
+            controller.updateProfile(UserProfileEntity.DEFAULT_ID, allowedGroupsJson = """["News"]""")
+            assertEquals(1, beforeCalls.size, "policy edit must invoke onBeforeProfileSwitchCommitted")
+            assertEquals(1, switchedCalls.size, "policy edit must invoke onProfileSwitched")
+            assertTrue(flow.value.jellyfin.resumeItems.isEmpty(), "forProfile must synchronously clear jellyfin resumeItems")
+            assertTrue(flow.value.jellyfin.views.isEmpty(), "forProfile must synchronously clear jellyfin views")
+            assertTrue(flow.value.jellyfin.isConfigured, "forProfile must preserve jellyfin server connection metadata")
+            assertTrue(flow.value.iptvVod.items.isEmpty(), "forProfile must synchronously clear iptvVod")
+            assertTrue(flow.value.upcomingFollowedMatches.isEmpty(), "forProfile must clear upcomingFollowedMatches")
+            assertNull(flow.value.activeReminderBanner, "forProfile must clear activeReminderBanner")
+            assertNull(flow.value.activeScoreAlert, "forProfile must clear activeScoreAlert")
+            assertEquals("", flow.value.catchupDiagnostics.channelId, "forProfile must clear catchupDiagnostics")
+
+            // deleteProfile must remove all orphaned profile-scoped preference keys (P1-30).
+            prefs.edit(commit = true) {
+                putString(ProfileController.lastChannelPrefKey(kid.id), "ch-kid")
+                putStringSet(DvrController.localTrashPrefKey(kid.id), setOf("rec-1"))
+                putString("vod_watchlist_${kid.id}", "legacy")
+                putString("followed_programmes_${kid.id}", "legacy")
+            }
+            UxPreferencesStore.upsertVodWatchlistItem(
+                prefs,
+                VodWatchlistItem(profileId = kid.id, itemKey = "movie:1", itemKind = "MOVIE", itemId = "1", title = "Kid Movie"),
+            )
+            UxPreferencesStore.upsertFollowedProgramme(
+                prefs,
+                FollowedProgrammeRule(id = "fp-kid", profileId = kid.id, titleQuery = "Cartoon"),
+            )
+            assertTrue(controller.deleteProfile(kid.id))
+            assertNull(prefs.getString(ProfileController.lastChannelPrefKey(kid.id), null))
+            assertTrue(prefs.getStringSet(DvrController.localTrashPrefKey(kid.id)).isEmpty())
+            assertNull(prefs.getString("vod_watchlist_${kid.id}", null))
+            assertNull(prefs.getString("followed_programmes_${kid.id}", null))
+            assertTrue(UxPreferencesStore.readVodWatchlist(prefs, profileId = kid.id, includeDeleted = true).isEmpty())
+            assertTrue(UxPreferencesStore.readFollowedProgrammes(prefs, profileId = kid.id, includeDeleted = true).isEmpty())
+        } finally {
+            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
+            runCatching { db.close() }
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p2_01_allowsChannelEnforcesKidsRulesWithAllowedGroupsAndRespectsCustomGroup() {
+        val kidsWithGroups = UserProfileEntity(
+            id = "kid-g",
+            name = "Kid",
+            isKidsProfile = true,
+            allowedGroupsJson = """["Kids","Adult XXX"]""",
+        )
+        val adultChannel = ChannelEntity(
+            channelId = "ch-adult",
+            sourceId = "s1",
+            streamRef = "https://example.invalid/adult.ts",
+            title = "XXX Late Night",
+            bucket = "Adult XXX",
+            rawGroup = "Adult XXX",
+        )
+        assertFalse(
+            ProfileController.allowsChannel(adultChannel, kidsWithGroups),
+            "Kids profile must still apply Kids parental rules even when allowedGroupsJson is non-empty",
+        )
+        assertFalse(
+            ProfileController.allowsVodCategory("Adult XXX", kidsWithGroups),
+            "Kids profile VOD category check must enforce Kids rules even when allowedGroupsJson is non-empty",
+        )
+
+        val scopedAdult = UserProfileEntity(
+            id = "scoped",
+            name = "Scoped",
+            isKidsProfile = false,
+            allowedGroupsJson = """["Kids"]""",
+        )
+        val movedChannel = ChannelEntity(
+            channelId = "ch-moved",
+            sourceId = "s1",
+            streamRef = "https://example.invalid/ch.ts",
+            title = "Moved Channel",
+            bucket = "Kids",
+            rawGroup = "Kids",
+        )
+        assertTrue(ProfileController.allowsChannel(movedChannel, scopedAdult, customGroup = null))
+        assertFalse(
+            ProfileController.allowsChannel(movedChannel, scopedAdult, customGroup = "Late Night"),
+            "Stale rawGroup must NOT bypass allowedGroupsJson once moved to a disallowed customGroup",
+        )
     }
 }

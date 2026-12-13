@@ -125,6 +125,27 @@ class QuickCloneAndBackupSecurityTest {
         assertEquals("superSecretNasPassword!", decoded.settings.smbPassword)
         assertTrue(decoded.settings.smbAllowUnencryptedSmb2Fallback)
         assertEquals(listOf("ch_1"), decoded.favoriteChannelIds)
+
+        // AEAD ciphertext bit-flip tampering MUST be rejected with InvalidBackupPassphraseException / validation failure
+        val parsedEnv = kotlinx.serialization.json.Json.parseToJsonElement(encrypted) as kotlinx.serialization.json.JsonObject
+        for (tamperField in listOf("ciphertext", "iv", "salt")) {
+            val origB64 = (parsedEnv[tamperField] as? kotlinx.serialization.json.JsonPrimitive)?.content
+            if (!origB64.isNullOrEmpty()) {
+                val bytes = java.util.Base64.getDecoder().decode(origB64)
+                bytes[bytes.size / 2] = (bytes[bytes.size / 2].toInt() xor 0x01).toByte()
+                val mutated = kotlinx.serialization.json.JsonObject(
+                    parsedEnv.toMutableMap().apply {
+                        put(tamperField, kotlinx.serialization.json.JsonPrimitive(java.util.Base64.getEncoder().encodeToString(bytes)))
+                    },
+                ).toString()
+                try {
+                    ConfigBackupCodec.decodeJson(mutated, passphrase = "correct-horse-battery")
+                    fail("Expected AEAD tamper rejection for flipped $tamperField")
+                } catch (_: Exception) {
+                    // Expected authenticated-encryption tamper failure
+                }
+            }
+        }
     }
 
     @Test

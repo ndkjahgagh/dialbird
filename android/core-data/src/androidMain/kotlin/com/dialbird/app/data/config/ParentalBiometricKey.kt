@@ -55,11 +55,9 @@ object AndroidKeyStoreBiometricBackend : BiometricKeyBackend {
     }
 
     override fun deleteKey() {
-        runCatching {
-            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            if (ks.containsAlias(KEY_ALIAS)) {
-                ks.deleteEntry(KEY_ALIAS)
-            }
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        if (ks.containsAlias(KEY_ALIAS)) {
+            ks.deleteEntry(KEY_ALIAS)
         }
     }
 
@@ -78,12 +76,15 @@ object ParentalBiometricKey {
 
     fun enrollOrResetKey(backend: BiometricKeyBackend = AndroidKeyStoreBiometricBackend): Boolean = runCatching {
         backend.deleteKey()
+        check(!backend.keyExists()) { "Biometric parental key could not be cleared before enrollment" }
         backend.ensureKeyCreated()
+        check(backend.keyExists()) { "Biometric parental key missing after enrollment" }
+        backend.initEncryptCipher()
         true
     }.getOrDefault(false)
 
     fun deleteKey(backend: BiometricKeyBackend = AndroidKeyStoreBiometricBackend) {
-        backend.deleteKey()
+        runCatching { backend.deleteKey() }
     }
 
     fun preparePromptCipher(

@@ -300,6 +300,10 @@ class V340CoreVmPlexAndModulesTest {
                                 ]}]
                             }]
                         }]}}"""
+                    "/library/metadata/777" in urlStr ->
+                        """{"MediaContainer":{"Metadata":[{
+                            "ratingKey":"777","key":"/library/metadata/777","type":"episode","title":"Offline Ep","duration":1000000,"viewOffset":$serverViewOffsetMs,"viewCount":$serverViewCount,"librarySectionID":"2","librarySectionTitle":"TV Shows"
+                        }]}}"""
                     "/:/timeline" in urlStr -> {
                         onTimeline(urlStr)
                         """{"MediaContainer":{"size":0}}"""
@@ -572,7 +576,7 @@ class V340CoreVmPlexAndModulesTest {
             assertEquals(NavSection.VOD_LIBRARY, after.activeSection)
             assertEquals(after.enabledModules, reportedModules.last())
 
-            // Turning ALL modules off normalizes back to plex=true + shows toast warning
+            // Turning ALL modules off normalizes back to iptvLive=true (P2-31) + shows toast warning
             store.setEnabledAppModules(
                 EnabledAppModules(
                     iptvLive = false,
@@ -583,7 +587,7 @@ class V340CoreVmPlexAndModulesTest {
                     plex = false,
                 ),
             )
-            assertTrue(store.uiState.value.enabledModules.plex)
+            assertTrue(store.uiState.value.enabledModules.iptvLive)
             assertTrue(store.toastState.value?.message?.contains(VmStringKey.MODULES_AT_LEAST_ONE_REQUIRED.name) == true)
 
             // Re-enable IPTV and turn Plex off -> saved Plex credentials remain preserved in store
@@ -1563,8 +1567,9 @@ class V340CoreVmPlexAndModulesTest {
             assertEquals("", strictCfg.effectiveTokenForUser(strict = true))
             assertEquals("", strictCfg.copy(activeHomeUserUuid = "").effectiveTokenForUser(strict = true))
             assertEquals("tok-admin", strictCfg.effectiveTokenForUser("u-admin", strict = true))
-            // Legacy default remains backward compatible when strict = false
-            assertEquals("srv-owner", strictCfg.effectiveTokenForUser("u-kids"))
+            // P1-09: Non-owner Home users must fail closed without falling back to owner tokens
+            assertEquals("", strictCfg.effectiveTokenForUser("u-kids"))
+            assertEquals("", strictCfg.effectiveTokenForUser("u-kids", strict = false))
 
             // Sign in as User A (u-admin) and verify hubs/sections/artwork are populated
             controller.startPinAuth()

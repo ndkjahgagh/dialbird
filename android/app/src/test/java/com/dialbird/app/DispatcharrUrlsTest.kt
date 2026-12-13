@@ -122,7 +122,8 @@ class DispatcharrUrlsTest {
     @Test
     fun originAndProxyPathChecks() {
         val cfg = DispatcharrConfig(baseUrl = "https://tv.example.com/dispatcharr")
-        assertTrue(DispatcharrUrls.isSameOrigin(cfg, "http://tv.example.com/proxy/ts/stream/$uuid".toHttpUrl()))
+        // Scheme-aware origin check (P2-38 / APP-P2-10): http:// downgrade is NOT same origin as https://
+        assertFalse(DispatcharrUrls.isSameOrigin(cfg, "http://tv.example.com/proxy/ts/stream/$uuid".toHttpUrl()))
         assertTrue(DispatcharrUrls.isSameOrigin(cfg, "https://TV.example.com:443/x".toHttpUrl()))
         assertFalse(DispatcharrUrls.isSameOrigin(cfg, "http://tv.example.com:8080/x".toHttpUrl()))
         val lan = DispatcharrConfig(baseUrl = base)

@@ -1,6 +1,5 @@
 package com.dialbird.app.ui.settings
 
-import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -19,8 +18,11 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -28,6 +30,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -42,9 +49,15 @@ import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.PlexSmbPathMapping
 import com.dialbird.app.data.config.PlexSubtitlePolicy
+import com.dialbird.app.data.config.QrMatrix
 import com.dialbird.app.plex.PlexHomeUser
+import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.PlatformDialogWindowEffect
+import com.dialbird.app.ui.PlatformSystemInfo
+import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.TvFocusRestoreScope
+import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdBorderSubtle
@@ -55,12 +68,15 @@ import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.vod.PlexHomePinDialog
 import com.dialbird.app.ui.vod.PlexQuickSignInCard
 import com.dialbird.app.ui.vod.plexPlaybackModeLabelRes
 import com.dialbird.app.ui.vod.plexRouteTierLabelRes
 import com.dialbird.shared.ui.generated.resources.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.stringResource
 import kotlin.math.roundToInt
 
@@ -86,6 +102,7 @@ internal fun EnabledModulesSettingsCard(
             subtitle = stringResource(Res.string.onboarding_modules_plex_subtitle),
             checked = mods.plex,
             onCheckedChange = { checked -> viewModel.setEnabledAppModules(mods.copy(plex = checked)) },
+            modifier = Modifier.settingTargetAnchor(SettingTarget.PlexModule),
         )
         SettingToggleRow(
             focusRequester = LocalSettingRequesters.current[SettingTarget.JellyfinModule],
@@ -93,6 +110,7 @@ internal fun EnabledModulesSettingsCard(
             subtitle = stringResource(Res.string.onboarding_modules_jellyfin_subtitle),
             checked = mods.jellyfin,
             onCheckedChange = { checked -> viewModel.setEnabledAppModules(mods.copy(jellyfin = checked)) },
+            modifier = Modifier.settingTargetAnchor(SettingTarget.JellyfinModule),
         )
         SettingToggleRow(
             focusRequester = LocalSettingRequesters.current[SettingTarget.LiveModule],
@@ -100,6 +118,7 @@ internal fun EnabledModulesSettingsCard(
             subtitle = stringResource(Res.string.onboarding_modules_iptv_live_subtitle),
             checked = mods.iptvLive,
             onCheckedChange = { checked -> viewModel.setEnabledAppModules(mods.copy(iptvLive = checked)) },
+            modifier = Modifier.settingTargetAnchor(SettingTarget.LiveModule),
         )
         SettingToggleRow(
             title = stringResource(Res.string.onboarding_modules_sports_title),
@@ -115,6 +134,7 @@ internal fun EnabledModulesSettingsCard(
             checked = mods.dvrRecordings,
             enabled = mods.iptvLive,
             onCheckedChange = { checked -> viewModel.setEnabledAppModules(mods.copy(dvrRecordings = checked)) },
+            modifier = Modifier.settingTargetAnchor(SettingTarget.DvrModule),
         )
         SettingToggleRow(
             focusRequester = LocalSettingRequesters.current[SettingTarget.VodModule],
@@ -122,6 +142,7 @@ internal fun EnabledModulesSettingsCard(
             subtitle = stringResource(Res.string.onboarding_modules_iptv_vod_subtitle),
             checked = mods.iptvVod,
             onCheckedChange = { checked -> viewModel.setEnabledAppModules(mods.copy(iptvVod = checked)) },
+            modifier = Modifier.settingTargetAnchor(SettingTarget.VodModule),
         )
         SettingToggleRow(
             title = stringResource(Res.string.settings_modules_pin_plex_title),
@@ -153,31 +174,63 @@ internal fun PlexAvSettingsCard(
     state: MainUiState,
     viewModel: DialbirdStore,
     cardModifier: Modifier = Modifier,
-    focusRestore: com.dialbird.app.ui.TvFocusRestoreScope? = null,
+    focusRestore: TvFocusRestoreScope? = null,
     onOpenSignInModal: () -> Unit,
     onOpenHomeUserSwitcher: () -> Unit,
     onConfirmDisconnect: () -> Unit,
 ) {
     val plex = state.plex
-    var allowSmb by remember(plex.sessionRevision, plex.allowSmbDirectPath) { mutableStateOf(plex.allowSmbDirectPath) }
-    var smbHost by remember(plex.sessionRevision, plex.smbHostOverride) { mutableStateOf(plex.smbHostOverride) }
-    var smbUser by remember(plex.sessionRevision, plex.smbUsername) { mutableStateOf(plex.smbUsername) }
-    var smbPass by remember(plex.sessionRevision, plex.smbHostOverride, plex.smbUsername, plex.smbDomain) { mutableStateOf("") }
-    var smbDomain by remember(plex.sessionRevision, plex.smbDomain) { mutableStateOf(plex.smbDomain) }
-    var smbFallback by remember(plex.sessionRevision, plex.smbAllowUnencryptedSmb2Fallback) {
-        mutableStateOf(plex.smbAllowUnencryptedSmb2Fallback)
+    val scope = rememberCoroutineScope()
+    val isAndroidPlatform = PlatformSystemInfo.sdkInt > 0
+
+    // Key SMB drafts on plex.isConfigured (never sessionRevision) so adding a path mapping never wipes unsaved edits.
+    var smbDirty by remember(plex.isConfigured) { mutableStateOf(false) }
+    var allowSmb by remember(plex.isConfigured) { mutableStateOf(plex.allowSmbDirectPath) }
+    var smbHost by remember(plex.isConfigured) { mutableStateOf(plex.smbHostOverride) }
+    var smbUser by remember(plex.isConfigured) { mutableStateOf(plex.smbUsername) }
+    var smbPass by remember(plex.isConfigured) { mutableStateOf("") }
+    var smbDomain by remember(plex.isConfigured) { mutableStateOf(plex.smbDomain) }
+    var smbFallback by remember(plex.isConfigured) { mutableStateOf(plex.smbAllowUnencryptedSmb2Fallback) }
+    var smbError by remember(plex.isConfigured) { mutableStateOf<String?>(null) }
+    var savingSmb by remember(plex.isConfigured) { mutableStateOf(false) }
+    var mappingError by remember(plex.isConfigured) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(
+        plex.allowSmbDirectPath,
+        plex.smbHostOverride,
+        plex.smbUsername,
+        plex.smbDomain,
+        plex.smbAllowUnencryptedSmb2Fallback,
+    ) {
+        if (!smbDirty) {
+            allowSmb = plex.allowSmbDirectPath
+            smbHost = plex.smbHostOverride
+            smbUser = plex.smbUsername
+            smbDomain = plex.smbDomain
+            smbFallback = plex.smbAllowUnencryptedSmb2Fallback
+        }
     }
+
     var newPrefix by rememberSaveable { mutableStateOf("") }
     var newShare by rememberSaveable { mutableStateOf("") }
     var newSubdir by rememberSaveable { mutableStateOf("") }
 
+    val errNonLan = stringResource(Res.string.settings_dvr_smb_err_non_lan)
+    val errInvalidShare = stringResource(Res.string.settings_dvr_smb_err_invalid_share)
+    val errInvalidSubdir = stringResource(Res.string.settings_dvr_smb_err_invalid_subdir)
+
     SettingsCard(
-        title = stringResource(Res.string.settings_plex_av_title),
-        subtitle = stringResource(Res.string.settings_plex_av_subtitle),
+        title = stringResource(if (state.enabledModules.plex) Res.string.settings_plex_av_title else Res.string.settings_av_only_title),
+        subtitle = stringResource(if (state.enabledModules.plex) Res.string.settings_plex_av_subtitle else Res.string.settings_av_only_subtitle),
         modifier = cardModifier,
     ) {
+        // AND-09: Hide Plex account/server/transcode settings when the Plex module is disabled,
+        // while keeping shared High-Quality A/V controls below accessible.
+        if (state.enabledModules.plex) {
         // Plex Connection & Home User Status
         OptionChipGroup(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.PlexSignIn],
+            modifier = Modifier.settingTargetAnchor(SettingTarget.PlexSignIn),
             title = if (plex.isConfigured) {
                 stringResource(
                     Res.string.settings_plex_status_connected,
@@ -252,6 +305,7 @@ internal fun PlexAvSettingsCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .settingTargetAnchor(SettingTarget.PlexSmb)
                 .clip(RoundedCornerShape(10.dp))
                 .background(DialbirdDrawerBlack)
                 .border(0.75.dp, DialbirdBorderSubtle.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
@@ -274,11 +328,15 @@ internal fun PlexAvSettingsCard(
                 smbDomain.trim() != plex.smbDomain.trim() ||
                 (!plex.smbAllowUnencryptedSmb2Fallback && smbFallback)
             SettingToggleRow(
+                focusRequester = LocalSettingRequesters.current[SettingTarget.PlexSmb],
                 title = stringResource(Res.string.settings_plex_smb_allow_direct_title),
                 subtitle = stringResource(Res.string.settings_plex_smb_subtitle),
                 checked = allowSmb,
+                enabled = !savingSmb,
                 onCheckedChange = { next ->
                     allowSmb = next
+                    smbDirty = next
+                    smbError = null
                     if (!next) {
                         viewModel.updatePlexSmbCredentials(
                             allowSmbDirectPath = false,
@@ -295,24 +353,54 @@ internal fun PlexAvSettingsCard(
             if (allowSmb) {
                 ClubhouseTextField(
                     value = smbHost,
-                    onValueChange = { smbHost = it },
+                    onValueChange = {
+                        smbHost = it
+                        smbDirty = true
+                        smbError = null
+                    },
+                    enabled = !savingSmb,
                     label = { Text(stringResource(Res.string.settings_plex_smb_host_label), fontSize = 12.sp) },
                     singleLine = true,
                     forceLtr = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 ClubhouseTextField(
                     value = smbUser,
-                    onValueChange = { smbUser = it },
+                    onValueChange = {
+                        smbUser = it
+                        smbDirty = true
+                        smbError = null
+                    },
+                    enabled = !savingSmb,
                     label = { Text(stringResource(Res.string.settings_plex_smb_username_label), fontSize = 12.sp) },
                     singleLine = true,
                     forceLtr = true,
+                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 ClubhouseTextField(
                     value = smbPass,
-                    onValueChange = { smbPass = it },
+                    onValueChange = {
+                        smbPass = it
+                        smbDirty = true
+                        smbError = null
+                    },
+                    enabled = !savingSmb,
                     label = { Text(stringResource(Res.string.settings_plex_smb_password_label), fontSize = 12.sp) },
+                    supportingText = if (plex.hasSmbPassword && smbPass.isEmpty()) {
+                        {
+                            if (smbTargetChanged) {
+                                Text(
+                                    stringResource(Res.string.settings_smb_password_reenter_warning),
+                                    color = DialbirdRose,
+                                    fontSize = 12.sp,
+                                )
+                            } else {
+                                Text(stringResource(Res.string.settings_smb_password_saved_hint), fontSize = 12.sp)
+                            }
+                        }
+                    } else null,
                     singleLine = true,
                     forceLtr = true,
                     visualTransformation = PasswordVisualTransformation(),
@@ -321,34 +409,78 @@ internal fun PlexAvSettingsCard(
                 )
                 ClubhouseTextField(
                     value = smbDomain,
-                    onValueChange = { smbDomain = it },
+                    onValueChange = {
+                        smbDomain = it
+                        smbDirty = true
+                        smbError = null
+                    },
+                    enabled = !savingSmb,
                     label = { Text(stringResource(Res.string.settings_plex_smb_domain_label), fontSize = 12.sp) },
                     singleLine = true,
                     forceLtr = true,
+                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 SettingToggleRow(
                     title = stringResource(Res.string.settings_plex_smb_fallback_title),
                     subtitle = stringResource(Res.string.settings_dvr_smb_legacy_subtitle),
                     checked = smbFallback,
-                    onCheckedChange = { smbFallback = it },
+                    enabled = !savingSmb,
+                    onCheckedChange = {
+                        smbFallback = it
+                        smbDirty = true
+                        smbError = null
+                    },
                 )
+                smbError?.let { err ->
+                    Text(
+                        text = err,
+                        color = DialbirdRose,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
                 DialbirdActionPill(
                     label = stringResource(Res.string.settings_plex_smb_save_btn),
                     selected = true,
                     accentTint = DialbirdLiveGreen,
-                    enabled = smbHost.trim().isNotEmpty() && smbUser.trim().isNotEmpty(),
+                    enabled = !savingSmb && smbHost.trim().isNotEmpty() && smbUser.trim().isNotEmpty(),
                     onClick = {
-                        viewModel.updatePlexSmbCredentials(
-                            allowSmbDirectPath = allowSmb,
-                            smbHostOverride = smbHost.trim(),
-                            smbUsername = smbUser.trim(),
-                            smbPassword = smbPass,
-                            keepExistingPassword = smbPass.isBlank() && !smbTargetChanged,
-                            smbDomain = smbDomain.trim(),
-                            smbAllowUnencryptedSmb2Fallback = smbFallback,
-                        )
-                        viewModel.racePlexEndpoints(forceRefresh = true)
+                        if (savingSmb) return@DialbirdActionPill
+                        val cleanHost = smbHost.trim()
+                        val cleanUser = smbUser.trim()
+                        val cleanDomain = smbDomain.trim()
+                        val passSnapshot = smbPass
+                        val keepPassword = passSnapshot.isEmpty() && !smbTargetChanged
+                        val fallbackSnapshot = smbFallback
+                        val allowSnapshot = allowSmb
+                        savingSmb = true
+                        smbError = null
+                        scope.launch {
+                            try {
+                                val hostAllowed = withContext(Dispatchers.IO) {
+                                    SmbRecordingStorage.isAllowedLanSmbHost(cleanHost)
+                                }
+                                if (!hostAllowed) {
+                                    smbError = errNonLan
+                                    return@launch
+                                }
+                                viewModel.updatePlexSmbCredentials(
+                                    allowSmbDirectPath = allowSnapshot,
+                                    smbHostOverride = cleanHost,
+                                    smbUsername = cleanUser,
+                                    smbPassword = passSnapshot,
+                                    keepExistingPassword = keepPassword,
+                                    smbDomain = cleanDomain,
+                                    smbAllowUnencryptedSmb2Fallback = fallbackSnapshot,
+                                )
+                                smbPass = ""
+                                smbDirty = false
+                            } finally {
+                                savingSmb = false
+                            }
+                        }
                     },
                 )
 
@@ -387,7 +519,10 @@ internal fun PlexAvSettingsCard(
                 }
                 ClubhouseTextField(
                     value = newPrefix,
-                    onValueChange = { newPrefix = it },
+                    onValueChange = {
+                        newPrefix = it
+                        mappingError = null
+                    },
                     label = { Text(stringResource(Res.string.settings_plex_smb_prefix_label), fontSize = 12.sp) },
                     singleLine = true,
                     forceLtr = true,
@@ -395,7 +530,10 @@ internal fun PlexAvSettingsCard(
                 )
                 ClubhouseTextField(
                     value = newShare,
-                    onValueChange = { newShare = it },
+                    onValueChange = {
+                        newShare = it
+                        mappingError = null
+                    },
                     label = { Text(stringResource(Res.string.settings_plex_smb_share_label), fontSize = 12.sp) },
                     singleLine = true,
                     forceLtr = true,
@@ -403,22 +541,45 @@ internal fun PlexAvSettingsCard(
                 )
                 ClubhouseTextField(
                     value = newSubdir,
-                    onValueChange = { newSubdir = it },
+                    onValueChange = {
+                        newSubdir = it
+                        mappingError = null
+                    },
                     label = { Text(stringResource(Res.string.settings_plex_smb_subdir_label), fontSize = 12.sp) },
                     singleLine = true,
                     forceLtr = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                mappingError?.let { err ->
+                    Text(
+                        text = err,
+                        color = DialbirdRose,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
                 DialbirdActionPill(
                     label = stringResource(Res.string.settings_plex_smb_add_mapping_btn),
                     accentTint = DialbirdGold,
                     enabled = newPrefix.isNotBlank() && newShare.isNotBlank(),
                     onClick = {
+                        val sanitizedShare = SmbRecordingStorage.sanitizeShareName(newShare.trim())
+                        if (sanitizedShare == null) {
+                            mappingError = errInvalidShare
+                            return@DialbirdActionPill
+                        }
+                        val sanitizedSubdir = SmbRecordingStorage.sanitizeSubdir(newSubdir.trim())
+                        if (sanitizedSubdir == null) {
+                            mappingError = errInvalidSubdir
+                            return@DialbirdActionPill
+                        }
+                        mappingError = null
                         viewModel.upsertPlexSmbMapping(
                             PlexSmbPathMapping(
                                 serverPathPrefix = newPrefix.trim(),
-                                smbShare = newShare.trim(),
-                                smbSubdir = newSubdir.trim(),
+                                smbShare = sanitizedShare,
+                                smbSubdir = sanitizedSubdir,
                             ),
                         )
                         newPrefix = ""
@@ -432,7 +593,9 @@ internal fun PlexAvSettingsCard(
         // Play Mode Default
         OptionChipGroup(
             focusRequester = LocalSettingRequesters.current[SettingTarget.Mode],
-            title = stringResource(Res.string.settings_plex_play_mode_title)) {
+            modifier = Modifier.settingTargetAnchor(SettingTarget.Mode),
+            title = stringResource(Res.string.settings_plex_play_mode_title),
+        ) {
             PlexPlaybackMode.entries.forEach { mode ->
                 DialbirdActionPill(
                     label = stringResource(plexPlaybackModeLabelRes(mode)),
@@ -447,7 +610,9 @@ internal fun PlexAvSettingsCard(
         // Remote Bitrate Cap
         OptionChipGroup(
             focusRequester = LocalSettingRequesters.current[SettingTarget.Cap],
-            title = stringResource(Res.string.settings_plex_remote_cap_title)) {
+            modifier = Modifier.settingTargetAnchor(SettingTarget.Cap),
+            title = stringResource(Res.string.settings_plex_remote_cap_title),
+        ) {
             PLEX_REMOTE_CAP_KBPS.forEach { kbps ->
                 DialbirdActionPill(
                     label = if (kbps <= 0) {
@@ -463,10 +628,12 @@ internal fun PlexAvSettingsCard(
             }
         }
 
-        // QSV Transcode Cap
+        // Hardware Transcode Cap
         OptionChipGroup(
             focusRequester = LocalSettingRequesters.current[SettingTarget.Qsv],
-            title = stringResource(Res.string.settings_plex_qsv_cap_title)) {
+            modifier = Modifier.settingTargetAnchor(SettingTarget.Qsv),
+            title = stringResource(Res.string.settings_plex_qsv_cap_title),
+        ) {
             PLEX_QSV_CAP_KBPS.forEach { kbps ->
                 DialbirdActionPill(
                     label = stringResource(Res.string.settings_plex_bitrate_mbps, kbps / 1_000),
@@ -477,32 +644,37 @@ internal fun PlexAvSettingsCard(
                 )
             }
         }
+        } // end if (state.enabledModules.plex)
 
-        // Dolby Vision Profile 7 Mode
-        OptionChipGroup(
-            focusRequester = LocalSettingRequesters.current[SettingTarget.DolbyVision],
-            title = stringResource(Res.string.settings_av_dovi_title),
-            subtitle = stringResource(Res.string.settings_av_dovi_subtitle),
-        ) {
-            DoviProfile7Mode.entries.forEach { mode ->
-                val labelRes = when (mode) {
-                    DoviProfile7Mode.CONVERT_TO_8_1 -> Res.string.settings_av_dovi_convert_81
-                    DoviProfile7Mode.PASS_RAW -> Res.string.settings_av_dovi_pass_raw
-                    DoviProfile7Mode.FORCE_HDR10 -> Res.string.settings_av_dovi_force_hdr10
+        // Android-HAL-only Dolby Vision Profile 7 & Forced TrueHD controls (hidden on Desktop libmpv).
+        if (isAndroidPlatform) {
+            OptionChipGroup(
+                focusRequester = LocalSettingRequesters.current[SettingTarget.DolbyVision],
+                modifier = Modifier.settingTargetAnchor(SettingTarget.DolbyVision),
+                title = stringResource(Res.string.settings_av_dovi_title),
+                subtitle = stringResource(Res.string.settings_av_dovi_subtitle),
+            ) {
+                DoviProfile7Mode.entries.forEach { mode ->
+                    val labelRes = when (mode) {
+                        DoviProfile7Mode.CONVERT_TO_8_1 -> Res.string.settings_av_dovi_convert_81
+                        DoviProfile7Mode.PASS_RAW -> Res.string.settings_av_dovi_pass_raw
+                        DoviProfile7Mode.FORCE_HDR10 -> Res.string.settings_av_dovi_force_hdr10
+                    }
+                    DialbirdActionPill(
+                        label = stringResource(labelRes),
+                        selected = state.doviProfile7Mode == mode,
+                        accentTint = DialbirdGold,
+                        selectable = true,
+                        onClick = { viewModel.setDoviProfile7Mode(mode) },
+                    )
                 }
-                DialbirdActionPill(
-                    label = stringResource(labelRes),
-                    selected = state.doviProfile7Mode == mode,
-                    accentTint = DialbirdGold,
-                    selectable = true,
-                    onClick = { viewModel.setDoviProfile7Mode(mode) },
-                )
             }
         }
 
-        // TCL eARC Audio Passthrough Codec Toggles
+        // eARC Audio Passthrough Codec Toggles (multi-select checkboxes)
         OptionChipGroup(
             focusRequester = LocalSettingRequesters.current[SettingTarget.Passthrough],
+            modifier = Modifier.settingTargetAnchor(SettingTarget.Passthrough),
             title = stringResource(Res.string.settings_av_earc_codecs_title),
             subtitle = stringResource(Res.string.settings_av_earc_codecs_subtitle),
             isRadioGroup = false,
@@ -520,6 +692,7 @@ internal fun PlexAvSettingsCard(
                     selected = active,
                     accentTint = DialbirdLiveGreen,
                     selectable = true,
+                    role = Role.Checkbox,
                     onClick = {
                         val next = state.plexAudioPassthroughCodecs.toMutableSet().apply {
                             if (active) remove(codec) else add(codec)
@@ -530,15 +703,22 @@ internal fun PlexAvSettingsCard(
             }
         }
 
-        SettingToggleRow(
-            focusRequester = LocalSettingRequesters.current[SettingTarget.TrueHd],
-            title = stringResource(Res.string.settings_av_force_truehd_title),
-            subtitle = stringResource(Res.string.settings_av_force_truehd_subtitle),
-            checked = state.forceTrueHdPassthrough,
-            onCheckedChange = viewModel::setForceTrueHdPassthrough,
-        )
+        if (isAndroidPlatform) {
+            SettingToggleRow(
+                focusRequester = LocalSettingRequesters.current[SettingTarget.TrueHd],
+                modifier = Modifier.settingTargetAnchor(SettingTarget.TrueHd),
+                title = stringResource(Res.string.settings_av_force_truehd_title),
+                subtitle = stringResource(Res.string.settings_av_force_truehd_subtitle),
+                checked = state.forceTrueHdPassthrough,
+                onCheckedChange = viewModel::setForceTrueHdPassthrough,
+            )
+        }
 
-        // PGS HDR Brightness Slider + Presets
+        // PGS HDR Brightness Slider + Presets (display live sliderPct during drag)
+        var sliderPct by remember(state.pgsHdrBrightnessPercent) {
+            mutableStateOf(state.pgsHdrBrightnessPercent.toFloat())
+        }
+        val displayedPgsPct = if (!state.isTvDevice) sliderPct.roundToInt() else state.pgsHdrBrightnessPercent
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -549,7 +729,7 @@ internal fun PlexAvSettingsCard(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                text = stringResource(Res.string.settings_av_pgs_brightness_title, state.pgsHdrBrightnessPercent),
+                text = stringResource(Res.string.settings_av_pgs_brightness_title, displayedPgsPct),
                 color = DialbirdWhite,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
@@ -560,9 +740,6 @@ internal fun PlexAvSettingsCard(
                 fontSize = 12.sp,
             )
             if (!state.isTvDevice) {
-                var sliderPct by remember(state.pgsHdrBrightnessPercent) {
-                    mutableStateOf(state.pgsHdrBrightnessPercent.toFloat())
-                }
                 Slider(
                     value = sliderPct,
                     onValueChange = { sliderPct = it },
@@ -581,11 +758,14 @@ internal fun PlexAvSettingsCard(
             ) {
                 PGS_BRIGHTNESS_PRESETS.forEach { pct ->
                     DialbirdActionPill(
-                        label = "$pct%",
-                        selected = state.pgsHdrBrightnessPercent == pct,
+                        label = stringResource(Res.string.settings_unit_percent_fmt, pct.toString()),
+                        selected = displayedPgsPct == pct,
                         accentTint = DialbirdGold,
                         selectable = true,
-                        onClick = { viewModel.setPgsHdrBrightnessPercent(pct) },
+                        onClick = {
+                            sliderPct = pct.toFloat()
+                            viewModel.setPgsHdrBrightnessPercent(pct)
+                        },
                     )
                 }
             }
@@ -593,28 +773,33 @@ internal fun PlexAvSettingsCard(
 
         SettingToggleRow(
             focusRequester = LocalSettingRequesters.current[SettingTarget.Ass],
+            modifier = Modifier.settingTargetAnchor(SettingTarget.Ass),
             title = stringResource(Res.string.settings_av_libass_title),
             subtitle = stringResource(Res.string.settings_av_libass_subtitle),
             checked = state.useLibassForAss,
             onCheckedChange = viewModel::setUseLibassForAss,
         )
 
-        // Preferred Plex Subtitle Policy
-        OptionChipGroup(
-            focusRequester = LocalSettingRequesters.current[SettingTarget.Captions],
-            title = stringResource(Res.string.settings_av_subtitle_policy_title)) {
-            PlexSubtitlePolicy.entries.forEach { policy ->
-                val labelRes = when (policy) {
-                    PlexSubtitlePolicy.CLIENT_SIDE_NEVER_BURN -> Res.string.settings_av_subtitle_never_burn
-                    PlexSubtitlePolicy.ALLOW_BURN_IF_FORCED -> Res.string.settings_av_subtitle_allow_forced
+        if (state.enabledModules.plex) {
+            // Preferred Plex Subtitle Policy
+            OptionChipGroup(
+                focusRequester = LocalSettingRequesters.current[SettingTarget.Captions],
+                modifier = Modifier.settingTargetAnchor(SettingTarget.Captions),
+                title = stringResource(Res.string.settings_av_subtitle_policy_title),
+            ) {
+                PlexSubtitlePolicy.entries.forEach { policy ->
+                    val labelRes = when (policy) {
+                        PlexSubtitlePolicy.CLIENT_SIDE_NEVER_BURN -> Res.string.settings_av_subtitle_never_burn
+                        PlexSubtitlePolicy.ALLOW_BURN_IF_FORCED -> Res.string.settings_av_subtitle_allow_forced
+                    }
+                    DialbirdActionPill(
+                        label = stringResource(labelRes),
+                        selected = state.plexSubtitlePolicy == policy,
+                        accentTint = DialbirdGold,
+                        selectable = true,
+                        onClick = { viewModel.setPlexSubtitlePolicy(policy) },
+                    )
                 }
-                DialbirdActionPill(
-                    label = stringResource(labelRes),
-                    selected = state.plexSubtitlePolicy == policy,
-                    accentTint = DialbirdGold,
-                    selectable = true,
-                    onClick = { viewModel.setPlexSubtitlePolicy(policy) },
-                )
             }
         }
     }
@@ -627,10 +812,33 @@ internal fun PlexSignInSettingsDialog(
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val primaryFocus = remember { FocusRequester() }
+    val initialRevision = remember { state.plex.sessionRevision }
+
+    // Auto-dismiss as soon as PIN authentication finishes and updates sessionRevision.
+    LaunchedEffect(state.plex.sessionRevision, state.plex.isConfigured) {
+        if (state.plex.sessionRevision > initialRevision && state.plex.isConfigured) {
+            onDismiss()
+        }
+    }
+
+    // Offload QR matrix generation to Dispatchers.Default so TV/desktop UI frames never stutter.
+    val qrMatrix by produceState<QrMatrix?>(initialValue = null, state.plex.pinLinkUrl) {
+        val url = state.plex.pinLinkUrl
+        value = if (url.isNotBlank()) {
+            withContext(Dispatchers.Default) {
+                viewModel.generateQrMatrix(url, 220)
+            }
+        } else {
+            null
+        }
+    }
+
     AdaptiveDialogScaffold(
         title = stringResource(Res.string.settings_plex_sign_in_btn),
         onDismissRequest = onDismiss,
         maxWidth = 640.dp,
+        initialFocusRequester = primaryFocus,
     ) {
         PlatformDialogWindowEffect(secure = true)
         Column(
@@ -639,18 +847,22 @@ internal fun PlexSignInSettingsDialog(
                 .heightIn(max = 540.dp)
                 .verticalScroll(rememberScrollState()),
         ) {
-            PlexQuickSignInCard(
-                plex = state.plex,
-                qrMatrixProvider = { url -> viewModel.generateQrMatrix(url, 220) },
-                onStartPinAuth = viewModel::startPlexPinAuth,
-                onCancelPinAuth = viewModel::cancelPlexAuth,
-                onConfigureManualServer = { url, token, name, machineId ->
-                    scope.launch {
-                        val ok = viewModel.configurePlexServerManually(url, token, name, machineId)
-                        if (ok) onDismiss()
-                    }
-                },
-            )
+            // Re-evaluate PlexQuickSignInCard's internal remember once when async QR finishes if pinCode is already visible.
+            key(state.plex.pinCode.isNotBlank() && qrMatrix != null) {
+                PlexQuickSignInCard(
+                    plex = state.plex,
+                    qrMatrixProvider = { url -> if (url == state.plex.pinLinkUrl) qrMatrix else null },
+                    onStartPinAuth = viewModel::startPlexPinAuth,
+                    onCancelPinAuth = viewModel::cancelPlexAuth,
+                    onConfigureManualServer = { url, token, name, machineId ->
+                        scope.launch {
+                            val ok = viewModel.configurePlexServerManually(url, token, name, machineId)
+                            if (ok) onDismiss()
+                        }
+                    },
+                    primaryFocusRequester = primaryFocus,
+                )
+            }
         }
     }
 }
@@ -661,11 +873,29 @@ internal fun PlexHomeUserSwitcherDialog(
     activeUserUuid: String,
     onSwitchUser: suspend (String, String?) -> Boolean,
     onDismiss: () -> Unit,
+    homeSessionLocked: Boolean = false,
 ) {
     val scope = rememberCoroutineScope()
+    val isTv = LocalIsTvDevice.current
     val firstUserFocus = remember { FocusRequester() }
+    val focusRestore = rememberTvFocusRestoreScope()
     var busy by remember { mutableStateOf(false) }
     var pendingPinUser by remember { mutableStateOf<PlexHomeUser?>(null) }
+
+    // Reconcile pendingPinUser if users changes while the PIN overlay is open.
+    LaunchedEffect(users) {
+        val pending = pendingPinUser ?: return@LaunchedEffect
+        if (users.none { it.uuid.equals(pending.uuid, ignoreCase = true) }) {
+            pendingPinUser = null
+        }
+    }
+
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = pendingPinUser != null,
+        restoreTargetProvider = { focusRestore.restoreTarget() },
+        fallbackTarget = firstUserFocus,
+        enabled = isTv,
+    )
 
     AdaptiveDialogScaffold(
         title = stringResource(Res.string.settings_plex_switch_user_btn),
@@ -684,16 +914,31 @@ internal fun PlexHomeUserSwitcherDialog(
         ) {
             users.forEachIndexed { index, user ->
                 val isActive = activeUserUuid.isNotBlank() && user.uuid.equals(activeUserUuid, ignoreCase = true)
-                val label = if (user.protected) "${user.title} 🔒" else user.title
+                val label = if (user.protected) {
+                    stringResource(Res.string.plex_profile_pin_protected_label, user.title)
+                } else {
+                    user.title
+                }
+                val userKey = "plex_home_${user.uuid}"
+                val pillFocus = if (index == 0) {
+                    firstUserFocus
+                } else {
+                    focusRestore.rememberRequester(userKey)
+                }
                 DialbirdActionPill(
                     label = label,
-                    focusRequester = firstUserFocus.takeIf { index == 0 },
+                    focusRequester = pillFocus,
                     enabled = !busy,
-                    selected = isActive,
+                    selected = isActive && !homeSessionLocked,
                     accentTint = DialbirdLiveGreen,
                     modifier = Modifier.fillMaxWidth(),
                     onClick = {
+                        if (isActive && !homeSessionLocked) {
+                            onDismiss()
+                            return@DialbirdActionPill
+                        }
                         if (user.protected) {
+                            if (index == 0) focusRestore.record(firstUserFocus) else focusRestore.mark(userKey)
                             pendingPinUser = user
                         } else {
                             busy = true

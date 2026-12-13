@@ -1,5 +1,7 @@
 package com.dialbird.app.player
 
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
@@ -15,11 +17,15 @@ enum class PlaybackEventDisposition {
 }
 
 /**
- * Self-contained IPTV failover circuit breaker:
+ * Thread-safe, self-contained IPTV failover circuit breaker:
  * - Zero-penalty retries for clean live TS EOF rolls, BehindLiveWindowException,
  *   one automatic TS<->HLS format flip on UnrecognizedInputFormatException, and Dolby FFmpeg audio fallback.
  * - Caps cross-channel feed hops at <= 3 per 60s with exponential backoff (500ms, 1500ms, 3500ms).
  * - Triggers clean fallback to single-view if hardware MediaCodec instances exhaust during Multi-View.
+ *
+ * @param maxRapidEofsIn10s maximum rapid live EOF count permitted within [rapidEofWindowMs]
+ *   (default 30 s; parameter name retained for source compatibility).
+ * @param random injectable jitter source for HTTP 429 backoff (defaults to [Random.Default]).
  */
 class FailoverCircuitBreaker(
     private val maxHopsPerWindow: Int = 3,
@@ -29,7 +35,9 @@ class FailoverCircuitBreaker(
     private val maxCodecExhaustedAttempts: Int = 2,
     private val rapidEofWindowMs: Long = 30_000L,
     private val maxBehindLiveWindowReloadsPerWindow: Int = 4,
+    private val random: Random = Random.Default,
 ) {
+    private val lock = SynchronizedObject()
     private val failureWindowMs: Long = 600_000L
     private val hopTimestampsMs = ArrayDeque<Long>()
     private val endedTimestampsByUrl = LinkedHashMap<String, ArrayDeque<Long>>()
@@ -37,7 +45,7 @@ class FailoverCircuitBreaker(
     private val consecutiveFailuresByChannel = LinkedHashMap<String, ArrayDeque<Long>>()
     private val consecutiveCodecExhaustedByChannel = LinkedHashMap<String, ArrayDeque<Long>>()
 
-    private fun getOrPutBounded(
+    private fun getOrPutBoundedLocked(
         map: LinkedHashMap<String, ArrayDeque<Long>>,
         key: String,
     ): ArrayDeque<Long> {
@@ -51,7 +59,7 @@ class FailoverCircuitBreaker(
         return deque
     }
 
-    private fun pruneTimestampDequeMap(map: LinkedHashMap<String, ArrayDeque<Long>>, cutoffMs: Long) {
+    private fun pruneTimestampDequeMapLocked(map: LinkedHashMap<String, ArrayDeque<Long>>, cutoffMs: Long) {
         val it = map.entries.iterator()
         while (it.hasNext()) {
             val deque = it.next().value
@@ -62,8 +70,12 @@ class FailoverCircuitBreaker(
         }
     }
 
-    private fun recordWindowedAttempt(map: LinkedHashMap<String, ArrayDeque<Long>>, key: String, nowMs: Long): Int {
-        val deque = getOrPutBounded(map, key)
+    private fun recordWindowedAttemptLocked(
+        map: LinkedHashMap<String, ArrayDeque<Long>>,
+        key: String,
+        nowMs: Long,
+    ): Int {
+        val deque = getOrPutBoundedLocked(map, key)
         val cutoff = nowMs - failureWindowMs
         while (deque.isNotEmpty() && deque.first() < cutoff) {
             deque.removeFirst()
@@ -72,39 +84,58 @@ class FailoverCircuitBreaker(
         return deque.size
     }
 
+    private fun isVolatileQueryKey(key: String): Boolean =
+        key in VOLATILE_QUERY_KEYS ||
+            key.endsWith("_token") ||
+            key.endsWith("-token") ||
+            key.endsWith("_sig") ||
+            key.endsWith("_signature") ||
+            key.endsWith("_expires") ||
+            key.endsWith("_nonce") ||
+            key.endsWith("_session")
+
     private fun canonicalKey(streamUrl: String): String {
-        val base = streamUrl.substringBefore('?')
-        val query = streamUrl.substringAfter('?', "").trim()
+        val withoutFragment = streamUrl.substringBefore('#')
+        val base = withoutFragment.substringBefore('?')
+        val query = withoutFragment.substringAfter('?', "").trim()
         if (query.isEmpty()) return base
-        val identifying = query.split('&')
+        val retained = query.split('&')
             .mapNotNull { part ->
-                val eq = part.indexOf('=')
-                if (eq <= 0) {
+                val trimmed = part.trim()
+                if (trimmed.isEmpty()) return@mapNotNull null
+                val eq = trimmed.indexOf('=')
+                if (eq < 0) {
+                    val k = trimmed.lowercase()
+                    if (isVolatileQueryKey(k)) null else k
+                } else if (eq == 0) {
                     null
                 } else {
-                    val k = part.substring(0, eq).trim().lowercase()
-                    val v = part.substring(eq + 1).trim()
-                    if (k in IDENTIFYING_QUERY_KEYS && v.isNotEmpty()) "$k=$v" else null
+                    val k = trimmed.substring(0, eq).trim().lowercase()
+                    val v = trimmed.substring(eq + 1).trim()
+                    if (k.isEmpty() || v.isEmpty() || isVolatileQueryKey(k)) null else "$k=$v"
                 }
             }
             .sorted()
-        return if (identifying.isEmpty()) base else "$base?${identifying.joinToString("&")}"
+        return if (retained.isEmpty()) base else "$base?${retained.joinToString("&")}"
     }
 
     fun resetChannelFailures(streamUrl: String? = null) {
-        if (streamUrl == null) {
-            consecutiveFailuresByChannel.clear()
-            consecutiveCodecExhaustedByChannel.clear()
-            endedTimestampsByUrl.clear()
-            behindLiveTimestampsByUrl.clear()
-        } else {
-            val key = canonicalKey(streamUrl)
-            consecutiveFailuresByChannel.remove(key)
-            consecutiveCodecExhaustedByChannel.remove(key)
-            endedTimestampsByUrl.remove(key)
-            endedTimestampsByUrl.remove(streamUrl)
-            behindLiveTimestampsByUrl.remove(key)
-            behindLiveTimestampsByUrl.remove(streamUrl)
+        synchronized(lock) {
+            if (streamUrl == null) {
+                hopTimestampsMs.clear()
+                consecutiveFailuresByChannel.clear()
+                consecutiveCodecExhaustedByChannel.clear()
+                endedTimestampsByUrl.clear()
+                behindLiveTimestampsByUrl.clear()
+            } else {
+                val key = canonicalKey(streamUrl)
+                consecutiveFailuresByChannel.remove(key)
+                consecutiveCodecExhaustedByChannel.remove(key)
+                endedTimestampsByUrl.remove(key)
+                endedTimestampsByUrl.remove(streamUrl)
+                behindLiveTimestampsByUrl.remove(key)
+                behindLiveTimestampsByUrl.remove(streamUrl)
+            }
         }
     }
 
@@ -123,32 +154,32 @@ class FailoverCircuitBreaker(
         isAudioCodecFallbackCandidate: Boolean = false,
         audioFallbackAlreadyAttempted: Boolean = false,
         retryAfterMs: Long? = null,
-    ): Pair<PlaybackEventDisposition, Long> {
+    ): Pair<PlaybackEventDisposition, Long> = synchronized(lock) {
         val chanKey = canonicalKey(streamUrl)
         val pruneHorizon = nowMs - maxOf(windowMs, rapidEofWindowMs, failureWindowMs)
-        pruneTimestampDequeMap(endedTimestampsByUrl, pruneHorizon)
-        pruneTimestampDequeMap(behindLiveTimestampsByUrl, pruneHorizon)
-        pruneTimestampDequeMap(consecutiveFailuresByChannel, pruneHorizon)
-        pruneTimestampDequeMap(consecutiveCodecExhaustedByChannel, pruneHorizon)
+        pruneTimestampDequeMapLocked(endedTimestampsByUrl, pruneHorizon)
+        pruneTimestampDequeMapLocked(behindLiveTimestampsByUrl, pruneHorizon)
+        pruneTimestampDequeMapLocked(consecutiveFailuresByChannel, pruneHorizon)
+        pruneTimestampDequeMapLocked(consecutiveCodecExhaustedByChannel, pruneHorizon)
 
         if (isStreamEnded) {
             if (!isLiveStream) {
-                return PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE to 0L
+                return@synchronized PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE to 0L
             }
-            val deque = getOrPutBounded(endedTimestampsByUrl, chanKey)
+            val deque = getOrPutBoundedLocked(endedTimestampsByUrl, chanKey)
             while (deque.isNotEmpty() && (nowMs - deque.first()) > rapidEofWindowMs) {
                 deque.removeFirst()
             }
             deque.addLast(nowMs)
             if (deque.size >= maxRapidEofsIn10s || (isMultiViewTile && deque.size >= 2)) {
-                return PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE to 0L
+                return@synchronized PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE to 0L
             }
             val delay = if (deque.size > 4) 1_000L else 0L
-            return PlaybackEventDisposition.RELOAD_SAME_URL_ZERO_PENALTY to delay
+            return@synchronized PlaybackEventDisposition.RELOAD_SAME_URL_ZERO_PENALTY to delay
         }
 
         if (isBehindLiveWindow) {
-            val deque = getOrPutBounded(behindLiveTimestampsByUrl, chanKey)
+            val deque = getOrPutBoundedLocked(behindLiveTimestampsByUrl, chanKey)
             while (deque.isNotEmpty() && (nowMs - deque.first()) > windowMs) {
                 deque.removeFirst()
             }
@@ -160,53 +191,51 @@ class FailoverCircuitBreaker(
                     3 -> 1_000L
                     else -> 1_500L
                 }
-                return PlaybackEventDisposition.RELOAD_SAME_URL_ZERO_PENALTY to backoffMs
+                return@synchronized PlaybackEventDisposition.RELOAD_SAME_URL_ZERO_PENALTY to backoffMs
             }
         }
 
         if (isUnrecognizedFormat && !formatFlipAlreadyAttempted) {
-            return PlaybackEventDisposition.RETRY_ALTERNATE_FORMAT_ZERO_PENALTY to 100L
+            return@synchronized PlaybackEventDisposition.RETRY_ALTERNATE_FORMAT_ZERO_PENALTY to 100L
         }
 
         if (httpStatusCode == 429) {
-            val attempt = recordWindowedAttempt(consecutiveFailuresByChannel, chanKey, nowMs)
+            val attempt = recordWindowedAttemptLocked(consecutiveFailuresByChannel, chanKey, nowMs)
             if (attempt >= maxConsecutiveFailuresPerUrl || (retryAfterMs ?: 0) > 300_000L) {
-                return PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE to 0L
+                return@synchronized PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE to 0L
             }
-            val backoff = (5_000L shl (attempt - 1).coerceAtMost(5)) + Random.nextLong(0, 1_001)
-            return PlaybackEventDisposition.CIRCUIT_OPEN_HOLD_CURRENT to maxOf(backoff, retryAfterMs ?: 0)
+            val backoff = (5_000L shl (attempt - 1).coerceAtMost(5)) + random.nextLong(0, 1_001)
+            return@synchronized PlaybackEventDisposition.CIRCUIT_OPEN_HOLD_CURRENT to maxOf(backoff, retryAfterMs ?: 0)
         }
 
         if (isAudioCodecFallbackCandidate && !audioFallbackAlreadyAttempted) {
-            return PlaybackEventDisposition.RELOAD_SAME_URL_ZERO_PENALTY to 150L
+            return@synchronized PlaybackEventDisposition.RELOAD_SAME_URL_ZERO_PENALTY to 150L
         }
 
         if (isCodecResourceExhausted) {
             if (isMultiViewTile) {
-                return PlaybackEventDisposition.FALLBACK_SINGLE_VIEW to 0L
+                return@synchronized PlaybackEventDisposition.FALLBACK_SINGLE_VIEW to 0L
             }
-            val codecAttempts = recordWindowedAttempt(consecutiveCodecExhaustedByChannel, chanKey, nowMs)
-            if (codecAttempts > maxCodecExhaustedAttempts ||
-                (codecRetryAlreadyAttempted && maxCodecExhaustedAttempts <= 1)
-            ) {
-                return PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE to 0L
+            val codecAttempts = recordWindowedAttemptLocked(consecutiveCodecExhaustedByChannel, chanKey, nowMs)
+            if (codecRetryAlreadyAttempted || codecAttempts > maxCodecExhaustedAttempts) {
+                return@synchronized PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE to 0L
             }
-            return PlaybackEventDisposition.RELOAD_SAME_URL_ZERO_PENALTY to (250L * codecAttempts)
+            return@synchronized PlaybackEventDisposition.RELOAD_SAME_URL_ZERO_PENALTY to (250L * codecAttempts)
         }
 
-        val failCount = recordWindowedAttempt(consecutiveFailuresByChannel, chanKey, nowMs)
+        val failCount = recordWindowedAttemptLocked(consecutiveFailuresByChannel, chanKey, nowMs)
         if (failCount >= maxConsecutiveFailuresPerUrl) {
-            return PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE to 0L
+            return@synchronized PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE to 0L
         }
 
         if (isMultiViewTile) {
-            return PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE to 0L
+            return@synchronized PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE to 0L
         }
 
-        pruneOldHops(nowMs)
+        pruneOldHopsLocked(nowMs)
         if (hopTimestampsMs.size >= maxHopsPerWindow) {
             val holdMs = minOf(30_000L, 5_000L * (1L shl (failCount - 1).coerceIn(0, 3)))
-            return PlaybackEventDisposition.CIRCUIT_OPEN_HOLD_CURRENT to holdMs
+            return@synchronized PlaybackEventDisposition.CIRCUIT_OPEN_HOLD_CURRENT to holdMs
         }
         val hopIndex = hopTimestampsMs.size
         hopTimestampsMs.addLast(nowMs)
@@ -215,15 +244,15 @@ class FailoverCircuitBreaker(
             1 -> 1_500L
             else -> 3_500L
         }
-        return PlaybackEventDisposition.FAILOVER_NEXT_FEED_WITH_BACKOFF to backoffMs
+        PlaybackEventDisposition.FAILOVER_NEXT_FEED_WITH_BACKOFF to backoffMs
     }
 
-    fun recentHopCount(nowMs: Long): Int {
-        pruneOldHops(nowMs)
-        return hopTimestampsMs.size
+    fun recentHopCount(nowMs: Long): Int = synchronized(lock) {
+        pruneOldHopsLocked(nowMs)
+        hopTimestampsMs.size
     }
 
-    private fun pruneOldHops(nowMs: Long) {
+    private fun pruneOldHopsLocked(nowMs: Long) {
         while (hopTimestampsMs.isNotEmpty() && (nowMs - hopTimestampsMs.first()) > windowMs) {
             hopTimestampsMs.removeFirst()
         }
@@ -238,7 +267,8 @@ class FailoverCircuitBreaker(
         )
 
         private val RFC1123_RE = Regex(
-            """^(?:[A-Za-z]{3},\s+)?(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})\s+(\d{2}):(\d{2}):(\d{2})\s+(GMT|UTC|UT|[+-]\d{4})$""",
+            """^(?:[A-Za-z]{3},\s+)?(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})\s+(\d{2}):(\d{2}):(\d{2})\s+(GMT|UTC|UT|[-+](?:[01]\d|2[0-3])[0-5]\d)$""",
+            RegexOption.IGNORE_CASE,
         )
 
         private fun parseRfc1123EpochMs(raw: String): Long? {
@@ -258,6 +288,7 @@ class FailoverCircuitBreaker(
                     val sign = if (tzRaw[0] == '-') -1 else 1
                     val hh = tzRaw.substring(1, 3).toIntOrNull() ?: return null
                     val mm = tzRaw.substring(3, 5).toIntOrNull() ?: return null
+                    if (hh !in 0..23 || mm !in 0..59) return null
                     sign * (hh * 3600 + mm * 60)
                 }
                 else -> return null
@@ -278,6 +309,15 @@ class FailoverCircuitBreaker(
             return (targetMs - nowEpochMs).coerceAtLeast(0L)
         }
 
-        private val IDENTIFYING_QUERY_KEYS = setOf("id", "ch", "channel", "stream", "cid", "live", "v")
+        private val VOLATILE_QUERY_KEYS = setOf(
+            "token", "tok", "auth", "sig", "signature", "hmac", "hash",
+            "expires", "exp", "e", "t", "ts", "time", "timestamp", "nonce",
+            "session", "sid", "session_id", "jwt", "access_token", "api_key",
+            "apikey", "key", "k", "wmsauthsign", "md5", "st", "hdnts", "hdnea",
+            "policy", "key-pair-id", "x-amz-signature", "x-amz-credential",
+            "x-amz-date", "x-amz-expires", "x-amz-security-token",
+            "x-plex-token", "x-plex-session-identifier",
+            "cache", "cb", "_", "rand", "rnd", "r",
+        )
     }
 }

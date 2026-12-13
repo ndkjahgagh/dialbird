@@ -32,8 +32,10 @@ class AndroidJellyfinPlatform(private val app: Application) : JellyfinPlatform {
     }.getOrNull()
 }
 
-class CredentialJellyfinSecretStore(private val store: CredentialStore) : JellyfinSecretStore {
-    override fun getJellyfinConfig(): JellyfinConfig = store.getJellyfinConfig()
-    override fun setJellyfinConfig(config: JellyfinConfig) = store.setJellyfinConfig(config)
-    override fun clearJellyfinConfig() = store.clearJellyfinConfig()
+class CredentialJellyfinSecretStore(private val storeProvider: () -> CredentialStore) : JellyfinSecretStore {
+    constructor(store: CredentialStore) : this({ store })
+
+    override fun getJellyfinConfig(): JellyfinConfig = storeProvider().getJellyfinConfig()
+    override fun setJellyfinConfig(config: JellyfinConfig) = storeProvider().setJellyfinConfig(config)
+    override fun clearJellyfinConfig() = storeProvider().clearJellyfinConfig()
 }

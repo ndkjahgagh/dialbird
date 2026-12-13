@@ -58,6 +58,9 @@ object AutoDvrRuleEvaluator {
     private const val DEDUP_START_TOLERANCE_MS = 15L * 60_000L
     private const val DEFAULT_GAME_DURATION_SEC = 3L * 3600L
     private const val LONG_GAME_DURATION_SEC = 3L * 3600L + 1800L
+    private const val SQLITE_IN_CHUNK_SIZE = 500
+    private const val AUTO_DVR_TERM_PAGE_LIMIT = 500
+    private const val MAX_AUTO_DVR_TERM_ROWS = 2_000
 
     private val DEDUP_STATUSES = setOf(
         Recording.SCHEDULED,
@@ -158,7 +161,7 @@ object AutoDvrRuleEvaluator {
         for (rule in activeRules) {
             val type = AutoDvrRuleTypes.normalize(rule.ruleType)
             val query = rule.matchQuery.trim()
-            if (type == AutoDvrRuleTypes.CHANNEL_SHOW) {
+            if (type == AutoDvrRuleTypes.CHANNEL_SHOW || !rule.channelId.isNullOrBlank()) {
                 val ch = rule.channelId?.let { chById[it] } ?: continue
                 val customTvg = channelPrefs[ch.channelId]?.customEpgTvgId?.trim()?.lowercase().orEmpty()
                 val effTvg = customTvg.ifEmpty { ch.tvgIdLower.trim().lowercase() }
@@ -174,23 +177,57 @@ object AutoDvrRuleEvaluator {
                 val clean = term.trim()
                 if (clean.length < 2) continue
                 val tokens = clean.split(NON_ALNUM_SPLIT_RE).filter { it.length >= 2 }
-                val ftsHits = if (tokens.isNotEmpty() && tokens.size == clean.trim().split(WHITESPACE_SPLIT_RE).size) {
-                    val ftsExpr = tokens.joinToString(" AND ") { "${it.lowercase()}*" }
-                    runSuspendCatching { epgDao.searchProgramsForAutoDvrFts(ftsExpr, windowStartSec, windowEndSec, limit = 200) }
-                        .getOrNull()
+                val ftsExpr = if (tokens.isNotEmpty() && tokens.size == clean.trim().split(WHITESPACE_SPLIT_RE).size) {
+                    tokens.joinToString(" AND ") { "${it.lowercase()}*" }
                 } else {
                     null
                 }
-                val rows = if (!ftsHits.isNullOrEmpty()) {
-                    ftsHits
-                } else {
-                    epgDao.searchProgramsForAutoDvrLike(clean, windowStartSec, windowEndSec, limit = 200)
+                var pageStartSec = windowStartSec
+                var fetchedForTerm = 0
+                var pages = 0
+                var useFts = ftsExpr != null
+                while (pageStartSec < windowEndSec && fetchedForTerm < MAX_AUTO_DVR_TERM_ROWS && pages < 4) {
+                    pages++
+                    val pageLimit = minOf(AUTO_DVR_TERM_PAGE_LIMIT, MAX_AUTO_DVR_TERM_ROWS - fetchedForTerm)
+                    val ftsHits = if (useFts && ftsExpr != null) {
+                        runSuspendCatching {
+                            epgDao.searchProgramsForAutoDvrFts(ftsExpr, pageStartSec, windowEndSec, limit = pageLimit)
+                        }.getOrNull()
+                    } else {
+                        null
+                    }
+                    val rows = if (!ftsHits.isNullOrEmpty()) {
+                        ftsHits
+                    } else {
+                        if (useFts && fetchedForTerm > 0) {
+                            emptyList()
+                        } else {
+                            useFts = false
+                            epgDao.searchProgramsForAutoDvrLike(clean, pageStartSec, windowEndSec, limit = pageLimit)
+                        }
+                    }
+                    if (rows.isEmpty()) break
+                    val beforeDedup = dedup.size
+                    acceptAll(rows)
+                    val newlyAdded = dedup.size - beforeDedup
+                    fetchedForTerm += newlyAdded
+                    if (rows.size < pageLimit) break
+                    val maxStart = rows.maxOf { it.startEpochSec }
+                    val minEnd = rows.minOf { it.endEpochSec }
+                    val nextStartSec = when {
+                        newlyAdded == 0 -> maxOf(pageStartSec + 1L, rows.maxOf { it.endEpochSec })
+                        maxStart >= minEnd -> maxOf(pageStartSec + 1L, maxStart)
+                        else -> maxOf(pageStartSec + 1L, minEnd)
+                    }
+                    if (nextStartSec >= windowEndSec) break
+                    pageStartSec = nextStartSec
                 }
-                acceptAll(rows)
             }
         }
         if (channelTvgs.isNotEmpty()) {
-            acceptAll(epgDao.getProgramsForTvgsInWindow(channelTvgs.toList(), windowStartSec, windowEndSec))
+            for (chunk in channelTvgs.toList().chunked(SQLITE_IN_CHUNK_SIZE)) {
+                acceptAll(epgDao.getProgramsForTvgsInWindow(chunk, windowStartSec, windowEndSec))
+            }
         }
         val matchedPrograms = dedup.values.map { prog ->
             val srcOff = enabledSourcesById[prog.sourceId]?.epgOffsetMinutes ?: 0
@@ -206,8 +243,14 @@ object AutoDvrRuleEvaluator {
                 effTvg in matchedTvgs
             }
         }
-        val availPairs = if (matchedTvgs.isEmpty()) emptyList() else {
-            epgDao.getAvailableTvgSourcePairs(matchedTvgs.toList(), windowStartSec)
+        val availPairs = if (matchedTvgs.isEmpty()) {
+            emptyList()
+        } else {
+            buildList {
+                for (chunk in matchedTvgs.toList().chunked(SQLITE_IN_CHUNK_SIZE)) {
+                    addAll(epgDao.getAvailableTvgSourcePairs(chunk, windowStartSec))
+                }
+            }
         }
         val winners = com.dialbird.app.sports.GuideSummaryCache.resolveWinningSourceByChannel(
             channels = relevantChannels,
@@ -731,21 +774,7 @@ object AutoDvrRuleEvaluator {
         winningSourceByChannelId: Map<String, String> = emptyMap(),
         scheduleFn: (suspend (Recording, Int, Int) -> Unit)? = null,
         trimFn: (suspend (ScheduledWindowTrim) -> Unit)? = null,
-        scheduleWithTrimsFn: suspend (Recording, Int, Int, List<ScheduledWindowTrim>) -> Unit = { item, pre, post, trims ->
-            if (scheduleFn != null) {
-                scheduleFn(item, pre, post)
-                if (trimFn != null) {
-                    for (trim in trims) {
-                        try {
-                            trimFn(trim)
-                        } catch (e: kotlinx.coroutines.CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                        }
-                    }
-                }
-            }
-        },
+        scheduleWithTrimsFn: (suspend (Recording, Int, Int, List<ScheduledWindowTrim>) -> Unit)? = null,
     ): AutoDvrEvaluationResult {
         val plan = planNewProgramsToSchedule(
             rules = rules,
@@ -761,6 +790,100 @@ object AutoDvrRuleEvaluator {
             winningSourceByChannelId = winningSourceByChannelId,
         )
         val candidates = plan.candidates
+        val currentWindowByRecId = HashMap<String, ScheduledWindowTrim>(existingRecordings.size)
+        for (rec in existingRecordings) {
+            currentWindowByRecId[rec.id] = ScheduledWindowTrim(
+                recordingId = rec.id,
+                startMs = rec.startMs,
+                endMs = rec.endMs,
+                prePaddingMinutes = rec.prePaddingMinutes,
+                postPaddingMinutes = rec.postPaddingMinutes,
+                trimStart = false,
+                trimEnd = false,
+            )
+        }
+
+        fun revalidateTrims(rawTrims: List<ScheduledWindowTrim>): List<ScheduledWindowTrim> {
+            if (rawTrims.isEmpty()) return emptyList()
+            val out = ArrayList<ScheduledWindowTrim>(rawTrims.size)
+            for (trim in rawTrims) {
+                val cur = currentWindowByRecId[trim.recordingId]
+                val effective = if (cur != null) {
+                    val mergedStartMs = if (trim.trimStart) trim.startMs else cur.startMs
+                    val mergedEndMs = if (trim.trimEnd) trim.endMs else cur.endMs
+                    val mergedPre = if (trim.trimStart) trim.prePaddingMinutes else cur.prePaddingMinutes
+                    val mergedPost = if (trim.trimEnd) trim.postPaddingMinutes else cur.postPaddingMinutes
+                    trim.copy(
+                        startMs = mergedStartMs,
+                        endMs = mergedEndMs,
+                        prePaddingMinutes = mergedPre,
+                        postPaddingMinutes = mergedPost,
+                    )
+                } else {
+                    trim
+                }
+                if (effective.endMs > effective.startMs &&
+                    (cur == null ||
+                        effective.startMs != cur.startMs ||
+                        effective.endMs != cur.endMs ||
+                        effective.prePaddingMinutes != cur.prePaddingMinutes ||
+                        effective.postPaddingMinutes != cur.postPaddingMinutes)
+                ) {
+                    out.add(effective)
+                }
+            }
+            return out
+        }
+
+        val executor: suspend (Recording, Int, Int, List<ScheduledWindowTrim>) -> Unit =
+            scheduleWithTrimsFn ?: { item, pre, post, trims ->
+                if (scheduleFn != null) {
+                    val appliedRollbacks = ArrayList<Pair<ScheduledWindowTrim, ScheduledWindowTrim?>>(trims.size)
+                    if (trimFn != null && trims.isNotEmpty()) {
+                        try {
+                            for (trim in trims) {
+                                val prev = currentWindowByRecId[trim.recordingId]
+                                val rollback = prev?.let {
+                                    ScheduledWindowTrim(
+                                        recordingId = trim.recordingId,
+                                        startMs = it.startMs,
+                                        endMs = it.endMs,
+                                        prePaddingMinutes = it.prePaddingMinutes,
+                                        postPaddingMinutes = it.postPaddingMinutes,
+                                        trimStart = trim.trimStart,
+                                        trimEnd = trim.trimEnd,
+                                    )
+                                }
+                                trimFn(trim)
+                                appliedRollbacks.add(trim to rollback)
+                                currentWindowByRecId[trim.recordingId] = trim
+                            }
+                        } catch (trimErr: Throwable) {
+                            for ((applied, rb) in appliedRollbacks.asReversed()) {
+                                if (rb != null) {
+                                    runSuspendCatching { trimFn(rb) }
+                                    currentWindowByRecId[applied.recordingId] = rb
+                                }
+                            }
+                            throw trimErr
+                        }
+                    }
+                    try {
+                        scheduleFn(item, pre, post)
+                    } catch (schedErr: Throwable) {
+                        if (trimFn != null && appliedRollbacks.isNotEmpty()) {
+                            for ((applied, rb) in appliedRollbacks.asReversed()) {
+                                if (rb != null) {
+                                    runSuspendCatching { trimFn(rb) }
+                                    currentWindowByRecId[applied.recordingId] = rb
+                                }
+                            }
+                        }
+                        throw schedErr
+                    }
+                }
+            }
+
         var scheduled = 0
         var skipped = 0
         for (cand in candidates) {
@@ -776,8 +899,14 @@ object AutoDvrRuleEvaluator {
                 startMs = cand.startEpochSec * 1000L,
                 endMs = cand.endEpochSec * 1000L,
             )
+            val effectiveTrims = revalidateTrims(cand.requiredTrims)
             try {
-                scheduleWithTrimsFn(recording, cand.prePaddingMinutes, cand.postPaddingMinutes, cand.requiredTrims)
+                executor(recording, cand.prePaddingMinutes, cand.postPaddingMinutes, effectiveTrims)
+                if (scheduleWithTrimsFn != null) {
+                    for (t in effectiveTrims) {
+                        currentWindowByRecId[t.recordingId] = t
+                    }
+                }
                 scheduled++
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e

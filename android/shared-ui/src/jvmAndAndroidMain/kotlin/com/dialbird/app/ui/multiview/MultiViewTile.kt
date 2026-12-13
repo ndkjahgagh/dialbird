@@ -1,0 +1,534 @@
+package com.dialbird.app.ui.multiview
+
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.player.VideoAspectMode
+import com.dialbird.app.player.api.PlaybackEngine
+import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.ui.DialbirdSpeakerGlyph
+import com.dialbird.app.ui.PlatformVideoSurface
+import com.dialbird.app.ui.collectAsStateMultiplatform
+import com.dialbird.app.ui.dialbirdRepeatCount
+import com.dialbird.app.ui.isConfirmKey
+import com.dialbird.app.ui.isDpadDownKey
+import com.dialbird.app.ui.isDpadLeftKey
+import com.dialbird.app.ui.isDpadRightKey
+import com.dialbird.app.ui.theme.ClubhouseFocus
+import com.dialbird.app.ui.theme.DialbirdAccentText
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdBorderSubtle
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdLiveGreen
+import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.theme.LocalMotionEnabled
+import com.dialbird.app.ui.theme.LocalReimagined
+import com.dialbird.app.ui.theme.LocalDialbirdColors
+import com.dialbird.app.ui.theme.TabularTextStyle
+import com.dialbird.shared.ui.generated.resources.*
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import org.jetbrains.compose.resources.stringResource
+
+private val MvTileShapeTv = RectangleShape
+private val MvTileShapeHandheld = RoundedCornerShape(6.dp)
+private val MvAudioPillShape = RoundedCornerShape(5.dp)
+private val MvIndexBadgeShape = RoundedCornerShape(4.dp)
+private val MvErrorCardShape = RoundedCornerShape(10.dp)
+private val MvTileBottomScrim = Brush.verticalGradient(
+    listOf(Color.Transparent, Color(0x88080D0B), Color(0xF2070B09)),
+)
+private val MvAudioBadgeFill = Color(0xCC181409)
+private val ModernTileScrim = Brush.verticalGradient(
+    listOf(Color.Transparent, Color(0xBF070A0F), Color(0xFA070A0F)),
+)
+
+internal data class TileVideoVisualState(
+    val showPicture: Boolean,
+    val displayAspectRatio: Float,
+)
+
+internal data class TileSurfaceConfig(
+    val mountSurface: Boolean,
+    val useTextureView: Boolean,
+    val isOverlaySurface: Boolean,
+)
+
+internal fun extractTileVideoVisualState(
+    slots: Map<Int, PlayerSlotState>,
+    tileIndex: Int,
+    channelId: String,
+): TileVideoVisualState {
+    val slotState = slots[tileIndex]
+    val showPicture = slotState != null &&
+        slotState.firstFrameRendered &&
+        slotState.status != SlotPlaybackStatus.ERROR &&
+        slotState.channelId == channelId
+    val dar = (slotState?.displayAspectRatio ?: (16f / 9f)).coerceIn(0.4f, 3.2f)
+    return TileVideoVisualState(showPicture = showPicture, displayAspectRatio = dar)
+}
+
+/**
+ * Contract synchronized with `AndroidVideoSurfaces.kt` (`P0-08` / `UI-PB-P1-2`):
+ * - On TV, ALL layouts (including PiP) use `SurfaceView` (`useTextureView = false`) so `1+3 -> PiP`
+ *   never switches a live HW decoder from `SurfaceView` to `TextureView`.
+ * - ONLY the PiP inset tile (`isPipSecondary`) sets `isOverlaySurface = true` (triggering pre-attach
+ *   `SurfaceView.setZOrderMediaOverlay(true)` in `AndroidVideoSurfaces.kt`). Primary and non-PiP
+ *   zoomed tiles stay `isOverlaySurface = false` (zero surface recreation on zoom).
+ * - In PiP zoom (`pipPair && isZoomedOutHidden`), unmounting the hidden inset surface avoids both
+ *   offscreen TextureView GPU uploads on handhelds and `setZOrderMediaOverlay(true)` punch-through on TV.
+ * - In non-PiP zoom (`!pipPair && isZoomedOutHidden`), the surface remains mounted via `movableContentOf`
+ *   at 0x0 with `isOverlaySurface = false` so un-zooming incurs zero surface teardown/rebuffer.
+ */
+internal fun resolveTileSurfaceConfig(
+    isTv: Boolean,
+    pipPair: Boolean,
+    isPipSecondary: Boolean,
+    isZoomedOutHidden: Boolean,
+): TileSurfaceConfig = TileSurfaceConfig(
+    mountSurface = !(pipPair && isZoomedOutHidden),
+    useTextureView = !isTv,
+    isOverlaySurface = isPipSecondary,
+)
+
+/** The inset sits inside the main tile, so spatial focus search cannot reliably reach it. */
+internal fun Modifier.pipPeerNavigation(peer: FocusRequester?, hasErrorActions: Boolean): Modifier {
+    if (peer == null) return this
+    return onKeyEvent { event ->
+        // Keep Up for the toolbar and horizontal keys for the Retry / Swap actions.
+        val move = event.isDpadDownKey() || (!hasErrorActions && (event.isDpadLeftKey() || event.isDpadRightKey()))
+        if (!move) return@onKeyEvent false
+        val repeats = event.dialbirdRepeatCount // Desktop also tracks releases to re-arm the same key.
+        if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+        if (repeats == 0) peer.requestFocus()
+        true
+    }
+}
+
+/**
+ * Isolated leaf composable subscribing solely to per-tile visual state (`showPicture` & `displayAspectRatio`)
+ * so high-frequency `PlaybackEngine.slots` updates never recompose `MultiViewScreen` or tile chrome (`UI-PB-P1-1`),
+ * while preserving the underlying `PlatformVideoSurface` across non-PiP zoom via `movableContentOf` (`UI-PB-P1-2`).
+ */
+@Composable
+private fun MultiViewTileVideoSurface(
+    playbackEngine: PlaybackEngine,
+    tileIndex: Int,
+    channelId: String,
+    surfaceConfig: TileSurfaceConfig,
+    hasError: Boolean,
+    isZoomedOutHidden: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val initialVisualState = remember(playbackEngine, tileIndex, channelId) {
+        extractTileVideoVisualState(playbackEngine.slots.value, tileIndex, channelId)
+    }
+    val visualState by remember(playbackEngine, tileIndex, channelId) {
+        playbackEngine.slots
+            .map { slots -> extractTileVideoVisualState(slots, tileIndex, channelId) }
+            .distinctUntilChanged()
+    }.collectAsStateMultiplatform(initial = initialVisualState)
+
+    val movableSurface = remember(tileIndex) {
+        movableContentOf<Boolean, Boolean, Modifier> { useTextureView, isOverlaySurface, videoMod ->
+            PlatformVideoSurface(
+                slotId = tileIndex,
+                aspectMode = VideoAspectMode.FIT,
+                useTextureView = useTextureView,
+                isOverlaySurface = isOverlaySurface,
+                modifier = videoMod,
+            )
+        }
+    }
+
+    if (!surfaceConfig.mountSurface) return
+
+    val safeDar = visualState.displayAspectRatio
+    BoxWithConstraints(modifier = modifier, contentAlignment = Alignment.Center) {
+        val videoMod = if (isZoomedOutHidden) {
+            Modifier.fillMaxSize()
+        } else {
+            val boxRatio = if (maxHeight > 0.dp) maxWidth / maxHeight else safeDar
+            if (boxRatio > safeDar) {
+                Modifier.fillMaxHeight().aspectRatio(safeDar, matchHeightConstraintsFirst = true)
+            } else {
+                Modifier.fillMaxWidth().aspectRatio(safeDar, matchHeightConstraintsFirst = false)
+            }
+        }
+        movableSurface(surfaceConfig.useTextureView, surfaceConfig.isOverlaySurface, videoMod)
+        if (!visualState.showPicture || hasError || isZoomedOutHidden) {
+            Box(Modifier.matchParentSize().background(Color.Black))
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun MultiViewGridTile(
+    playbackEngine: PlaybackEngine,
+    tileIndex: Int,
+    channel: ChannelEntity,
+    isFocusedTile: Boolean,
+    isAudioPlaying: Boolean,
+    pipPair: Boolean = false,
+    isPipSecondary: Boolean = false,
+    isZoomedOutHidden: Boolean = false,
+    errorMessage: String?,
+    overlayStartInset: Dp = 0.dp,
+    overlayEndInset: Dp = 0.dp,
+    overlayBottomInset: Dp = 0.dp,
+    showHudInlineFullscreen: Boolean = true,
+    tileFocusRequester: FocusRequester,
+    onFocusTile: () -> Unit,
+    onPromoteFullscreen: () -> Unit,
+    onRetry: () -> Unit,
+    onSwap: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isTv = LocalIsTvDevice.current
+    val modern = LocalReimagined.current
+    val palette = LocalDialbirdColors.current
+    val speakerFill = if (modern) palette.accent else MvAudioBadgeFill
+    val speakerInk = if (modern) palette.onAccent else DialbirdAccentText
+    val motionEnabled = LocalMotionEnabled.current
+    var dpadFocused by remember { mutableStateOf(false) }
+    var hasEverFocused by remember { mutableStateOf(false) }
+    val shape = if (isTv) MvTileShapeTv else MvTileShapeHandheld
+    val cornerDp = if (isTv) 0.dp else 6.dp
+    // Keep the outer keyboard focus stroke independent of the selected audio source.
+    val borderColor = when {
+        modern && dpadFocused -> Color.White
+        modern -> Color(0xCC080B10)
+        dpadFocused -> ClubhouseFocus
+        isAudioPlaying -> DialbirdAccentText
+        isFocusedTile -> Color(0x99FFFFFF)
+        else -> DialbirdBorderSubtle
+    }
+    val borderWidthDp = when {
+        dpadFocused -> 3.dp
+        modern -> 1.dp
+        isAudioPlaying -> 2.5.dp
+        isFocusedTile -> 1.5.dp
+        else -> 1.dp
+    }
+    val surfaceConfig = resolveTileSurfaceConfig(
+        isTv = isTv,
+        pipPair = pipPair,
+        isPipSecondary = isPipSecondary,
+        isZoomedOutHidden = isZoomedOutHidden,
+    )
+    // Never scale SurfaceView containers on TV via graphicsLayer: SurfaceFlinger hole-punch layers
+    // do not inherit Compose canvas scale transforms, causing border/video edge misalignment.
+    // On handhelds with motion enabled, keep the graphicsLayer modifier structurally stable and only
+    // lazily instantiate Animatable on first focus so keyboard/D-pad focus is never detached.
+    val tileScaleAnim = remember(isTv, motionEnabled, hasEverFocused) {
+        if (!isTv && motionEnabled && hasEverFocused) Animatable(1f) else null
+    }
+    if (tileScaleAnim != null) {
+        LaunchedEffect(dpadFocused, tileScaleAnim) {
+            val target = if (dpadFocused) 1.012f else 1f
+            if (tileScaleAnim.value != target) {
+                tileScaleAnim.animateTo(
+                    targetValue = target,
+                    animationSpec = tween(120, easing = FastOutSlowInEasing),
+                )
+            }
+        }
+    }
+    val interactionSource = remember { MutableInteractionSource() }
+    val indication = LocalIndication.current
+    val interactiveMod = if (errorMessage != null || isZoomedOutHidden) {
+        Modifier
+    } else {
+        Modifier
+            .focusRequester(tileFocusRequester)
+            .onKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown &&
+                    ev.dialbirdRepeatCount == 0 &&
+                    isConfirmKey(ev.key)
+                ) {
+                    // Pressing OK on an already-focused tile promotes it to fullscreen (U-M2)
+                    if (isFocusedTile) onPromoteFullscreen() else onFocusTile()
+                    true
+                } else {
+                    false
+                }
+            }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = indication,
+            ) {
+                if (!isTv && showHudInlineFullscreen) {
+                    onFocusTile()
+                } else if (isFocusedTile) {
+                    onPromoteFullscreen()
+                } else {
+                    onFocusTile()
+                }
+            }
+    }
+    val tileDesc = stringResource(Res.string.a11y_multiview_tile, tileIndex + 1, channel.title)
+    val audioStateDesc = stringResource(if (isAudioPlaying) Res.string.multiview_audio_on else Res.string.multiview_muted)
+    val openFullscreenDesc = stringResource(Res.string.a11y_open_fullscreen, channel.title)
+    Box(
+        modifier = modifier
+            .zIndex(if (dpadFocused) 1f else 0f)
+            .then(if (isZoomedOutHidden) Modifier.clearAndSetSemantics { } else Modifier)
+            .then(
+                if (!isTv && motionEnabled && !isZoomedOutHidden) {
+                    Modifier.graphicsLayer {
+                        val s = tileScaleAnim?.value ?: 1f
+                        scaleX = s
+                        scaleY = s
+                    }
+                } else {
+                    Modifier
+                },
+            )
+            .clip(shape)
+            .drawWithCache {
+                val sw = borderWidthDp.toPx()
+                val half = sw / 2f
+                val cornerPx = cornerDp.toPx()
+                val outerStroke = Stroke(width = sw)
+                val outerOrigin = Offset(half, half)
+                val outerSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
+                val outerCr = CornerRadius((cornerPx - half).coerceAtLeast(0f))
+                val innerSw = 1.dp.toPx()
+                val innerInset = sw + innerSw / 2f
+                val innerStroke = Stroke(width = innerSw)
+                val innerOrigin = Offset(innerInset, innerInset)
+                val innerSize = Size((size.width - innerInset * 2f).coerceAtLeast(0f), (size.height - innerInset * 2f).coerceAtLeast(0f))
+                val innerCr = CornerRadius((cornerPx - innerInset).coerceAtLeast(0f))
+                val innerSepColor = Color(0xE6000000)
+                val audioStroke = if (modern && isAudioPlaying) Stroke(width = 2.dp.toPx()) else null
+                val audioInset = sw + (if (dpadFocused) innerSw else 0f) + (audioStroke?.width ?: 0f) / 2f
+                val audioOrigin = Offset(audioInset, audioInset)
+                val audioBounds = Size((size.width - 2 * audioInset).coerceAtLeast(0f), (size.height - 2 * audioInset).coerceAtLeast(0f))
+                val audioCr = CornerRadius((cornerPx - audioInset).coerceAtLeast(0f))
+                onDrawWithContent {
+                    drawContent()
+                    if (!isZoomedOutHidden) {
+                        if (dpadFocused) {
+                            if (cornerPx > 0f) {
+                                drawRoundRect(innerSepColor, innerOrigin, innerSize, innerCr, style = innerStroke)
+                            } else {
+                                drawRect(innerSepColor, innerOrigin, innerSize, style = innerStroke)
+                            }
+                        }
+                        if (cornerPx > 0f) {
+                            drawRoundRect(borderColor, outerOrigin, outerSize, outerCr, style = outerStroke)
+                        } else {
+                            drawRect(borderColor, outerOrigin, outerSize, style = outerStroke)
+                        }
+                        if (audioStroke != null && audioBounds.width > 0f && audioBounds.height > 0f) {
+                            drawRoundRect(speakerFill, audioOrigin, audioBounds, audioCr, style = audioStroke)
+                        }
+                    }
+                }
+            }
+            .semantics {
+                if (!isZoomedOutHidden) {
+                    contentDescription = tileDesc
+                    stateDescription = audioStateDesc
+                }
+            }
+            .onFocusChanged {
+                dpadFocused = it.hasFocus
+                if (it.hasFocus) {
+                    if (!hasEverFocused) hasEverFocused = true
+                    onFocusTile()
+                }
+            }
+            .then(interactiveMod),
+    ) {
+        MultiViewTileVideoSurface(
+            playbackEngine = playbackEngine,
+            tileIndex = tileIndex,
+            channelId = channel.channelId,
+            surfaceConfig = surfaceConfig,
+            hasError = errorMessage != null,
+            isZoomedOutHidden = isZoomedOutHidden,
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        if (errorMessage != null && !isZoomedOutHidden) {
+            val compactInsetError = isPipSecondary
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(if (compactInsetError) 4.dp else 8.dp)
+                    .clip(MvErrorCardShape)
+                    .background(Color(0xEB0C1110))
+                    .border(1.dp, DialbirdRose, MvErrorCardShape)
+                    .padding(if (compactInsetError) 6.dp else 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(if (compactInsetError) 4.dp else 8.dp),
+            ) {
+                Text(
+                    text = stringResource(Res.string.multiview_tile_error, tileIndex + 1, errorMessage),
+                    color = Color(0xFFFFB09A),
+                    fontSize = if (compactInsetError) 10.sp else 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = if (compactInsetError) 2 else 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                // UI-P1-18: Wrap Retry & Swap in FlowRow so verbose locales (e.g. Portuguese) never clip on 2x2 phones.
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    DialbirdActionPill(stringResource(Res.string.common_retry), selected = true, accentTint = DialbirdGold, focusRequester = tileFocusRequester, onClick = onRetry)
+                    DialbirdActionPill(stringResource(Res.string.multiview_swap), onClick = onSwap)
+                }
+            }
+        }
+
+        // UI-P0-09: Keep inline Fullscreen pill strictly for touch devices so TV D-pad never bounces into a nested pill.
+        // Anchored TopEnd (and hidden while top HUD already shows Fullscreen) so the bottom scorebug strip stays slim on 2x2 phones.
+        if (!isTv && !isZoomedOutHidden && isFocusedTile && errorMessage == null && showHudInlineFullscreen) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 8.dp, end = 8.dp + overlayEndInset),
+            ) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.multiview_fullscreen),
+                    accentTint = DialbirdLiveGreen,
+                    contentDescription = openFullscreenDesc,
+                    onClick = onPromoteFullscreen,
+                )
+            }
+        }
+
+        if (!isZoomedOutHidden && !(isPipSecondary && errorMessage != null)) {
+            Row(
+                modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth()
+                    .background(if (modern) ModernTileScrim else MvTileBottomScrim)
+                    .padding(
+                        start = 10.dp + overlayStartInset,
+                        end = 10.dp + overlayEndInset,
+                        top = 10.dp,
+                        bottom = 8.dp + overlayBottomInset,
+                    ),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // Compact tabular tile index pip so viewers know tile 1..4 at a glance
+                val pipActive = isAudioPlaying || isFocusedTile
+                Box(
+                    modifier = Modifier
+                        .clip(MvIndexBadgeShape)
+                        .background(if (modern) palette.overlayCard else if (pipActive) MvAudioBadgeFill else Color(0xAA0C1110))
+                        .border(
+                            1.dp,
+                            if (isAudioPlaying) DialbirdAccentText.copy(alpha = 0.78f) else Color(0x47A5B2AA),
+                            MvIndexBadgeShape,
+                        )
+                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "${tileIndex + 1}",
+                        color = if (isAudioPlaying) DialbirdAccentText else Color(0xFFD5DCD6),
+                        style = TabularTextStyle,
+                        fontSize = if (modern && isTv && !isPipSecondary) 12.sp else 10.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                Text(
+                    text = channel.title,
+                    modifier = Modifier.weight(1f),
+                    color = when {
+                        modern -> palette.overlayText
+                        isAudioPlaying || isFocusedTile -> Color(0xFFEAE7DE)
+                        else -> Color(0xC8E6E3DA)
+                    },
+                    fontSize = if (modern && isTv && !isPipSecondary) 15.sp else 13.sp,
+                    fontWeight = if (isAudioPlaying || isFocusedTile) FontWeight.Bold else FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (isAudioPlaying) {
+                    // UI-P2-07: Crisp Compose speaker vector inside dark-tinted badge for immediate 10-foot recognition.
+                    Row(
+                        modifier = Modifier
+                            .clip(MvAudioPillShape)
+                            .background(speakerFill)
+                            .border(1.dp, DialbirdAccentText.copy(alpha = 0.78f), MvAudioPillShape)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        DialbirdSpeakerGlyph(tint = speakerInk, size = if (modern && isTv) 14.dp else 12.dp)
+                        Text(
+                            text = stringResource(Res.string.multiview_audio_on),
+                            color = speakerInk,
+                            fontSize = if (isTv) 12.sp else 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

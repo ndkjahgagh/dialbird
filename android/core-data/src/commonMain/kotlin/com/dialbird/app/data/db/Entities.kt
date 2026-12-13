@@ -206,6 +206,21 @@ data class EpgProgramEntity(
         return copy(startEpochSec = providerStartEpochSec() + totalOffset, endEpochSec = providerEndEpochSec() + totalOffset)
             .also { it.displayOffsetSeconds = totalOffset }
     }
+
+    /**
+     * Copies this entity while preserving the transient [displayOffsetSeconds] invariant (P1-47)
+     * so callers mutating `sourceId`/`feedKey` never silently lose the offset used by
+     * [providerStartEpochSec] and [providerEndEpochSec].
+     */
+    fun copyPreservingDisplayOffset(
+        sourceId: String = this.sourceId,
+        tvgIdLower: String = this.tvgIdLower,
+        feedKey: Long = this.feedKey,
+    ): EpgProgramEntity = copy(
+        sourceId = sourceId,
+        tvgIdLower = tvgIdLower,
+        feedKey = feedKey,
+    ).also { it.displayOffsetSeconds = this.displayOffsetSeconds }
 }
 
 @Fts4(

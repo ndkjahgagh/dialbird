@@ -5,7 +5,6 @@ import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
-import java.util.concurrent.ConcurrentHashMap
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
@@ -15,12 +14,15 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.extractor.text.CuesWithTiming
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.SubtitleParser
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Wraps a Media3 [SubtitleParser.Factory] (defaulting to [DefaultSubtitleParserFactory]) to:
  * 1. Report [Format.CUE_REPLACEMENT_BEHAVIOR_MERGE] for bitmap subtitle formats (`application/pgs`,
  *    `application/vobsub`, and `application/dvbsubs`) while preventing `C.TIME_UNSET` duration
- *    crashes in Media3's `MergingCuesResolver` and preserving `Cue.bitmap` across overlapping cues.
+ *    crashes in Media3's `MergingCuesResolver`, preserving `Cue.bitmap` across overlapping cues,
+ *    and enforcing bounded cue-count and total bitmap pixel budgets to prevent OOM spikes on
+ *    low-RAM Android TV devices.
  * 2. Provide HDR/Dolby Vision SDR-white luminance dimming (`dimBitmapForHdr` / `dimBitmapCuesForHdr`)
  *    so white Blu-ray PGS, DVD VobSub, and DVB bitmap subtitles don't sear at 1000+ nits on HDR/DV TVs.
  */
@@ -90,6 +92,18 @@ class PgsMergeSubtitleParserFactory(
         const val MAX_BRIGHTNESS_PERCENT: Int = PlayerEngineConfig.MAX_PGS_HDR_BRIGHTNESS_PERCENT
         const val DEFAULT_BITMAP_CUE_DURATION_US: Long = 5_000_000L
 
+        /** Maximum concurrent merged bitmap/text cues retained across overlapping display sets. */
+        const val MAX_MERGED_CUES: Int = 16
+
+        /**
+         * Maximum combined bitmap pixels retained across merged PGS/VobSub/DVB cues
+         * (`4_194_304` pixels = 16 MiB ARGB_8888). Oldest bitmap cues are evicted first when exceeded.
+         */
+        const val MAX_MERGED_PIXELS: Long = 4_194_304L
+
+        /** Equivalent ARGB_8888 byte budget for [MAX_MERGED_PIXELS] (16 MiB). */
+        const val MAX_MERGED_BITMAP_BYTES: Long = MAX_MERGED_PIXELS * 4L
+
         private val colorFilterCache = ConcurrentHashMap<Int, ColorMatrixColorFilter>()
 
         private val BITMAP_SUBTITLE_MIME_TYPES = setOf(
@@ -106,6 +120,64 @@ class PgsMergeSubtitleParserFactory(
             return BITMAP_SUBTITLE_MIME_TYPES.any { it.equals(mime, ignoreCase = true) }
         }
 
+        internal fun estimateCueBitmapPixels(cue: Cue): Long {
+            val bmp = cue.bitmap ?: return 0L
+            val w = runCatching { bmp.width }.getOrDefault(0).toLong()
+            val h = runCatching { bmp.height }.getOrDefault(0).toLong()
+            if (w <= 0L || h <= 0L) return 0L
+            return w * h
+        }
+
+        /**
+         * Enforces bounded maximum cue count ([maxCues]) and total bitmap pixel budget
+         * ([maxBitmapPixels]) across [cues], dropping oldest cues / oldest bitmap cues first
+         * while preserving the newest cues in their original chronological order.
+         */
+        fun enforceCueMemoryBudget(
+            cues: List<Cue>,
+            maxCues: Int = MAX_MERGED_CUES,
+            maxBitmapPixels: Long = MAX_MERGED_PIXELS,
+            pixelCounter: (Cue) -> Long = ::estimateCueBitmapPixels,
+        ): List<Cue> {
+            if (cues.isEmpty()) return cues
+            val safeMaxCues = maxCues.coerceAtLeast(1)
+            val safeMaxPixels = maxBitmapPixels.coerceAtLeast(0L)
+
+            val trimmed = if (cues.size > safeMaxCues) {
+                ArrayList(cues.subList(cues.size - safeMaxCues, cues.size))
+            } else {
+                null
+            }
+            val working = trimmed ?: cues
+            val pixelCounts = LongArray(working.size)
+            var totalPixels = 0L
+            for (i in working.indices) {
+                val px = pixelCounter(working[i]).coerceAtLeast(0L)
+                pixelCounts[i] = px
+                totalPixels += px
+            }
+            if (totalPixels <= safeMaxPixels) {
+                return working
+            }
+
+            val dropped = BooleanArray(working.size)
+            for (i in working.indices) {
+                if (totalPixels <= safeMaxPixels) break
+                val px = pixelCounts[i]
+                if (px > 0L) {
+                    dropped[i] = true
+                    totalPixels -= px
+                }
+            }
+            val bounded = ArrayList<Cue>(working.size)
+            for (i in working.indices) {
+                if (!dropped[i]) {
+                    bounded.add(working[i])
+                }
+            }
+            return bounded
+        }
+
         /**
          * Normalizes [emitted] for Media3's `MergingCuesResolver`:
          * - `MergingCuesResolver.addCues` throws `IllegalArgumentException` if `durationUs == C.TIME_UNSET`.
@@ -114,7 +186,8 @@ class PgsMergeSubtitleParserFactory(
          * - Preserves `C.TIME_UNSET` `startTimeUs` when [fallbackStartTimeUs] is `C.TIME_UNSET` so
          *   Media3's `SubtitleTranscodingTrackOutput` substitutes the container PTS; otherwise clamps
          *   negative timestamps safely.
-         * - Preserves every [Cue] carrying a [Cue.bitmap] or non-empty text.
+         * - Preserves every [Cue] carrying a [Cue.bitmap] or non-empty text within the bounded
+         *   cue-count and bitmap-pixel memory budgets.
          */
         fun normalizeBitmapCuesWithTiming(
             emitted: CuesWithTiming,
@@ -128,16 +201,18 @@ class PgsMergeSubtitleParserFactory(
                 else -> C.TIME_UNSET
             }
             val safeFallbackDuration = fallbackDurationUs.coerceAtLeast(1_000_000L)
+            val filteredCues = emitted.cues.filter { it.bitmap != null || !it.text.isNullOrEmpty() }
+            val safeCues = enforceCueMemoryBudget(filteredCues)
             val durationUs = when {
                 emitted.durationUs != C.TIME_UNSET && emitted.durationUs > 0L -> emitted.durationUs
                 preserveUnsetDuration -> C.TIME_UNSET
-                emitted.cues.isEmpty() -> 0L
+                safeCues.isEmpty() -> 0L
                 else -> safeFallbackDuration
             }
-            val safeCues = emitted.cues.filter { it.bitmap != null || !it.text.isNullOrEmpty() }
             return if (startUs == emitted.startTimeUs &&
                 durationUs == emitted.durationUs &&
-                safeCues.size == emitted.cues.size
+                safeCues.size == emitted.cues.size &&
+                safeCues == emitted.cues
             ) {
                 emitted
             } else {
@@ -146,12 +221,16 @@ class PgsMergeSubtitleParserFactory(
         }
 
         /**
-         * Merges all [activeSets] overlapping at [atTimeUs] while strictly preserving [Cue.bitmap]
-         * and deduplicating identical bitmap/text cues.
+         * Merges all [activeSets] overlapping at [atTimeUs] while strictly preserving [Cue.bitmap],
+         * deduplicating identical bitmap/text cues, and enforcing [maxCues] / [maxBitmapPixels]
+         * memory budgets (evicting oldest bitmap cues first when exceeded).
          */
         fun mergeOverlappingCues(
             activeSets: List<CuesWithTiming>,
             atTimeUs: Long,
+            maxCues: Int = MAX_MERGED_CUES,
+            maxBitmapPixels: Long = MAX_MERGED_PIXELS,
+            pixelCounter: (Cue) -> Long = ::estimateCueBitmapPixels,
         ): List<Cue> {
             if (activeSets.isEmpty()) return emptyList()
             val merged = ArrayList<Cue>()
@@ -168,7 +247,12 @@ class PgsMergeSubtitleParserFactory(
                     }
                 }
             }
-            return merged
+            return enforceCueMemoryBudget(
+                cues = merged,
+                maxCues = maxCues,
+                maxBitmapPixels = maxBitmapPixels,
+                pixelCounter = pixelCounter,
+            )
         }
 
         fun clampBrightnessPercent(brightnessPercent: Int): Int =

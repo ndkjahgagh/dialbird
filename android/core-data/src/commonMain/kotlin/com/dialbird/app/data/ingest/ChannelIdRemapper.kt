@@ -1,0 +1,190 @@
+package com.dialbird.app.data.ingest
+
+import com.dialbird.app.data.db.ChannelPrefEntity
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.FavoriteChannelEntity
+import com.dialbird.app.data.db.RecentChannelEntity
+import com.dialbird.app.data.mapping.SmartChannelMapper
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+/**
+ * Remaps user-owned channel references (favorites, recents, channel preferences, reminders,
+ * playback progress, Auto-DVR rules, and Multi-View presets) across catalog ID transitions
+ * without losing preferences on chain swaps (`old1 -> old2`, `old2 -> new3`) or target collisions
+ * (`P1-45`, `P3-1`, `P3-2`).
+ */
+internal object ChannelIdRemapper {
+    suspend fun collectUserReferencedIds(db: DialbirdDatabase): Set<String> {
+        val ids = HashSet<String>()
+        ids.addAll(db.favoriteDao().getAllIdsAcrossProfiles())
+        db.recentChannelDao().getAllAcrossProfiles(1000).forEach { ids.add(it.channelId) }
+        db.channelPrefDao().getAll().forEach { pref ->
+            ids.add(pref.channelId)
+            pref.backupChannelId?.takeIf { it.isNotEmpty() }?.let(ids::add)
+        }
+        db.reminderDao().getAll().forEach { if (it.channelId.isNotEmpty()) ids.add(it.channelId) }
+        db.playbackProgressDao().getAllWithChannelId().forEach { it.channelId?.takeIf(String::isNotEmpty)?.let(ids::add) }
+        db.autoDvrRuleDao().getAll().forEach { it.channelId?.takeIf(String::isNotEmpty)?.let(ids::add) }
+        for (preset in db.multiViewPresetDao().getAll()) {
+            runCatching { Json.decodeFromString<List<String>>(preset.channelIdsJson) }
+                .getOrNull()
+                ?.forEach { if (it.isNotEmpty()) ids.add(it) }
+        }
+        return ids
+    }
+
+    suspend fun computeRemapByStreamRef(
+        db: DialbirdDatabase,
+        sourceId: String,
+        seenIds: Set<String>,
+    ): Map<String, String> {
+        val refIds = collectUserReferencedIds(db)
+        if (refIds.isEmpty()) return emptyMap()
+        val oldRows = refIds.chunked(500)
+            .flatMap { chunk -> db.channelDao().getByIds(chunk) }
+            .filter { it.sourceId == sourceId && it.channelId !in seenIds }
+        return buildMap {
+            for (old in oldRows) {
+                val candidateNewId = SmartChannelMapper.makeDeterministicChannelId(sourceId, old.streamRef)
+                if (candidateNewId in seenIds && candidateNewId != old.channelId) {
+                    put(old.channelId, candidateNewId)
+                }
+            }
+        }
+    }
+
+    suspend fun computeRemapByTvgOrNumber(
+        db: DialbirdDatabase,
+        sourceId: String,
+        seenIds: Set<String>,
+        newIdByTvgLower: Map<String, String>,
+        newIdByNum: Map<Int, String?>,
+    ): Map<String, String> {
+        val refIds = collectUserReferencedIds(db)
+        if (refIds.isEmpty()) return emptyMap()
+        val oldRows = refIds.chunked(500)
+            .flatMap { chunk -> db.channelDao().getByIds(chunk) }
+            .filter { it.sourceId == sourceId && it.channelId !in seenIds }
+        return buildMap {
+            for (old in oldRows) {
+                val candidateNewId = newIdByTvgLower[old.tvgIdLower]
+                    ?: old.channelNumber?.let { newIdByNum[it] }
+                if (candidateNewId != null && candidateNewId in seenIds && candidateNewId != old.channelId) {
+                    put(old.channelId, candidateNewId)
+                }
+            }
+        }
+    }
+
+    suspend fun remapChannelIdsLocked(db: DialbirdDatabase, oldToNew: Map<String, String>) {
+        if (oldToNew.isEmpty()) return
+
+        val favs = db.favoriteDao().getAllAcrossProfiles()
+        val favRemapped = favs.filter { it.channelId in oldToNew && oldToNew.getValue(it.channelId) != it.channelId }
+        if (favRemapped.isNotEmpty()) {
+            favRemapped.map { it.channelId }.distinct().chunked(500).forEach { chunk ->
+                db.favoriteDao().deleteByIdsAllProfiles(chunk)
+            }
+            val dedupedFavs = LinkedHashMap<Pair<String, String>, FavoriteChannelEntity>(favRemapped.size)
+            for (fav in favRemapped) {
+                val targetId = oldToNew.getValue(fav.channelId)
+                val key = fav.profileId to targetId
+                if (key !in dedupedFavs) {
+                    dedupedFavs[key] = fav.copy(channelId = targetId)
+                }
+            }
+            db.favoriteDao().upsertAll(dedupedFavs.values.toList())
+        }
+
+        val recRemapped = oldToNew.keys.toList()
+            .chunked(500)
+            .flatMap { chunk -> db.recentChannelDao().getByChannelIdsAllProfiles(chunk) }
+            .filter { oldToNew[it.channelId]?.let { next -> next != it.channelId } == true }
+        if (recRemapped.isNotEmpty()) {
+            recRemapped.map { it.channelId }.distinct().chunked(500).forEach { chunk ->
+                db.recentChannelDao().deleteByIdsAllProfiles(chunk)
+            }
+            val dedupedRecs = LinkedHashMap<Pair<String, String>, RecentChannelEntity>(recRemapped.size)
+            for (rec in recRemapped) {
+                val targetId = oldToNew.getValue(rec.channelId)
+                val key = rec.profileId to targetId
+                val existing = dedupedRecs[key]
+                if (existing == null || rec.lastWatchedEpochSec > existing.lastWatchedEpochSec) {
+                    dedupedRecs[key] = rec.copy(channelId = targetId)
+                }
+            }
+            db.recentChannelDao().upsertAll(dedupedRecs.values.toList())
+        }
+
+        // Chain-swap safe ChannelPref remapping (P1-45):
+        // Subtract IDs being moved out before checking collisions so `old1 -> old2` + `old2 -> new3`
+        // preserves both preferences instead of dropping `old1`.
+        val prefs = db.channelPrefDao().getAll()
+        val existingPrefIds = prefs.mapTo(HashSet(prefs.size)) { it.channelId }
+        val deletingPrefIds = HashSet<String>()
+        for (pref in prefs) {
+            val nextId = oldToNew[pref.channelId]
+            if (nextId != null && nextId != pref.channelId) {
+                deletingPrefIds.add(pref.channelId)
+            }
+        }
+        val survivingExistingIds = existingPrefIds - deletingPrefIds
+        val prefsToUpsertById = LinkedHashMap<String, ChannelPrefEntity>()
+        for (pref in prefs) {
+            val nextId = oldToNew[pref.channelId]?.takeIf { it != pref.channelId }
+            val targetId = nextId ?: pref.channelId
+            val remappedBackup = pref.backupChannelId?.let { oldToNew[it] ?: it }
+                ?.takeIf { it.isNotEmpty() && it != targetId }
+            if (nextId != null || remappedBackup != pref.backupChannelId) {
+                if (nextId == null) {
+                    // Surviving pref whose backupChannelId changed takes precedence over any remapped collision.
+                    prefsToUpsertById[targetId] = pref.copy(channelId = targetId, backupChannelId = remappedBackup)
+                } else if (targetId !in survivingExistingIds) {
+                    val existing = prefsToUpsertById[targetId]
+                    val candidate = pref.copy(channelId = targetId, backupChannelId = remappedBackup)
+                    // Deduplicate colliding targets deterministically (preferring non-default prefs).
+                    if (existing == null || (existing.isDefault() && !candidate.isDefault())) {
+                        prefsToUpsertById[targetId] = candidate
+                    }
+                }
+            }
+        }
+        if (deletingPrefIds.isNotEmpty()) {
+            db.channelPrefDao().deleteByIds(deletingPrefIds.toList())
+        }
+        if (prefsToUpsertById.isNotEmpty()) {
+            db.channelPrefDao().upsertAll(prefsToUpsertById.values.toList())
+        }
+
+        val remUpdates = db.reminderDao().getAll().mapNotNull { rem ->
+            val nextId = oldToNew[rem.channelId] ?: return@mapNotNull null
+            rem.copy(channelId = nextId)
+        }
+        if (remUpdates.isNotEmpty()) db.reminderDao().upsertAll(remUpdates)
+
+        val progUpdates = db.playbackProgressDao().getAllWithChannelId().mapNotNull { prog ->
+            val chId = prog.channelId ?: return@mapNotNull null
+            val nextId = oldToNew[chId] ?: return@mapNotNull null
+            prog.copy(channelId = nextId)
+        }
+        if (progUpdates.isNotEmpty()) db.playbackProgressDao().upsertAll(progUpdates)
+
+        val ruleUpdates = db.autoDvrRuleDao().getAll().mapNotNull { rule ->
+            val chId = rule.channelId ?: return@mapNotNull null
+            val nextId = oldToNew[chId] ?: return@mapNotNull null
+            rule.copy(channelId = nextId)
+        }
+        if (ruleUpdates.isNotEmpty()) db.autoDvrRuleDao().upsertAll(ruleUpdates)
+
+        val presetUpdates = db.multiViewPresetDao().getAll().mapNotNull { preset ->
+            val list = runCatching { Json.decodeFromString<List<String>>(preset.channelIdsJson) }.getOrNull()
+                ?: return@mapNotNull null
+            val updated = list.map { oldToNew[it] ?: it }
+            if (updated == list) null else preset.copy(
+                channelIdsJson = Json.encodeToString(updated),
+            )
+        }
+        if (presetUpdates.isNotEmpty()) db.multiViewPresetDao().upsertAll(presetUpdates)
+    }
+}

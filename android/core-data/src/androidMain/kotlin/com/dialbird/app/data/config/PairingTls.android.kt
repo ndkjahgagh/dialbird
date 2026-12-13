@@ -10,17 +10,22 @@ import java.security.spec.ECGenParameterSpec
 import java.util.Calendar
 import javax.security.auth.x500.X500Principal
 
+private val androidTlsIdentityLock = Any()
+
 internal actual fun loadOrCreateTlsIdentity(
     alias: String,
     rotateKey: Boolean,
-): PlatformTlsIdentity {
+): PlatformTlsIdentity = synchronized(androidTlsIdentityLock) {
     val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     if (rotateKey && store.containsAlias(alias)) {
-        runCatching { store.deleteEntry(alias) }
+        store.deleteEntry(alias)
+        check(!store.containsAlias(alias)) { "Failed to rotate AndroidKeyStore TLS key for alias: $alias" }
     } else if (!rotateKey && store.containsAlias(alias)) {
-        val valid = runCatching { (store.getCertificate(alias) as? X509Certificate)?.checkValidity() }.isSuccess
+        val cert = store.getCertificate(alias) as? X509Certificate
+        val valid = cert != null && runCatching { cert.checkValidity() }.isSuccess
         if (!valid) {
-            runCatching { store.deleteEntry(alias) }
+            store.deleteEntry(alias)
+            check(!store.containsAlias(alias)) { "Failed to clear invalid AndroidKeyStore TLS key for alias: $alias" }
         }
     }
     if (!store.containsAlias(alias)) {
@@ -43,5 +48,5 @@ internal actual fun loadOrCreateTlsIdentity(
     }
     val entry = store.getEntry(alias, null) as KeyStore.PrivateKeyEntry
     val chain = entry.certificateChain.map { it as X509Certificate }.toTypedArray()
-    return PlatformTlsIdentity(privateKey = entry.privateKey as PrivateKey, certificateChain = chain)
+    PlatformTlsIdentity(privateKey = entry.privateKey as PrivateKey, certificateChain = chain)
 }

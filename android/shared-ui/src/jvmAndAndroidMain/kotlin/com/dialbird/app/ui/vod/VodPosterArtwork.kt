@@ -1,0 +1,608 @@
+package com.dialbird.app.ui.vod
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil3.Extras
+import coil3.ImageLoader
+import coil3.compose.AsyncImagePainter
+import coil3.compose.LocalPlatformContext
+import coil3.compose.rememberAsyncImagePainter
+import coil3.network.HttpException
+import coil3.request.ImageRequest
+import coil3.request.crossfade
+import coil3.size.Precision
+import com.dialbird.app.data.ingest.NonImageArtworkResponseException
+import com.dialbird.app.ui.PlatformLogging
+import com.dialbird.app.ui.configureSoftwareArgb8888
+import com.dialbird.app.ui.extractBadgeCode
+import com.dialbird.app.ui.rememberPlatformArtworkHost
+import com.dialbird.app.ui.settings.FeedbackEvents
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
+import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.theme.LocalDialbirdColors
+import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.theme.LocalReimagined
+import com.dialbird.app.ui.theme.LocalReimaginedColors
+import com.dialbird.app.ui.theme.TabularTextStyle
+import com.dialbird.shared.ui.generated.resources.*
+import org.jetbrains.compose.resources.pluralStringResource
+import org.jetbrains.compose.resources.stringResource
+import java.security.MessageDigest
+import java.util.Collections
+import java.util.Locale
+
+internal val RETRY_EXTRA_KEY: Extras.Key<Int> = Extras.Key(default = 0)
+
+internal fun remainingPlaybackMs(durationMs: Long, positionMs: Long): Long? =
+    if (positionMs > 0 && durationMs > positionMs) durationMs - positionMs else null
+
+private val HEX_CHARS = charArrayOf(
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+)
+
+internal fun buildJellyfinCacheAccountKey(
+    profileId: String,
+    serverUrl: String,
+    username: String,
+): String {
+    val payload = listOf(profileId, serverUrl, username)
+        .joinToString("|") { "${it.length}:$it" }
+    val digest = MessageDigest.getInstance("SHA-256").digest(payload.toByteArray(Charsets.UTF_8))
+    return buildString(digest.size * 2) {
+        for (b in digest) {
+            val v = b.toInt() and 0xFF
+            append(HEX_CHARS[v ushr 4])
+            append(HEX_CHARS[v and 0x0F])
+        }
+    }
+}
+
+private val ALLOWED_ARTWORK_MIME_TYPES = setOf("text", "application", "image", "audio", "video", "multipart")
+private val ALLOWED_ARTWORK_MIME_SUBTYPE_RE = Regex("^[a-z][a-z0-9.+_-]{0,31}$")
+private const val MAX_TRACKED_ARTWORK_OUTCOMES = 64
+private val reportedArtworkBannerKeys = Collections.synchronizedSet(LinkedHashSet<String>())
+
+internal fun sanitizeMimeToken(raw: String): String {
+    val normalized = raw.substringBefore(';').trim().lowercase(Locale.US)
+    if (normalized == "empty") return "empty"
+    val slash = normalized.indexOf('/')
+    if (slash <= 0 || slash != normalized.lastIndexOf('/')) return "unknown"
+    val type = normalized.substring(0, slash)
+    val subtype = normalized.substring(slash + 1)
+    return if (type in ALLOWED_ARTWORK_MIME_TYPES && ALLOWED_ARTWORK_MIME_SUBTYPE_RE.matches(subtype)) {
+        "$type/$subtype"
+    } else {
+        "unknown"
+    }
+}
+
+private fun classifySingleArtworkThrowable(t: Throwable): String? = when (t) {
+    is HttpException -> when (val code = t.response.code) {
+        504 -> "HTTP 504 (offline)"
+        401 -> "HTTP 401"
+        403 -> "HTTP 403"
+        404 -> "HTTP 404"
+        500 -> "HTTP 500"
+        else -> "HTTP $code"
+    }
+    is NonImageArtworkResponseException -> "non-image (${sanitizeMimeToken(t.mimeType)})"
+    is okhttp3.internal.http2.StreamResetException,
+    is okhttp3.internal.http2.ConnectionShutdownException,
+    -> "http2-reset"
+    is java.io.EOFException -> "stream-eof"
+    is javax.net.ssl.SSLException -> "tls-error"
+    is java.net.SocketTimeoutException -> "timeout"
+    is java.net.UnknownHostException -> "dns-error"
+    is IllegalStateException -> "decode-failed"
+    is java.io.IOException -> {
+        val msg = t.message.orEmpty()
+        when {
+            msg.contains("cross-origin", ignoreCase = true) -> "cross-origin-blocked"
+            msg.contains("private LAN", ignoreCase = true) || msg.contains("LAN-only", ignoreCase = true) -> "lan-zone-blocked"
+            msg.contains("special address", ignoreCase = true) -> "special-ip-blocked"
+            msg.contains("Too many redirects", ignoreCase = true) -> "too-many-redirects"
+            msg.contains("redirect", ignoreCase = true) -> "redirect-blocked"
+            msg.contains("unsafe", ignoreCase = true) -> "unsafe-url-blocked"
+            msg.contains("NXDOMAIN", ignoreCase = true) -> "dns-nxdomain"
+            else -> null
+        }
+    }
+    else -> null
+}
+
+fun classifyArtworkFailure(t: Throwable): String {
+    var cur: Throwable? = t
+    var depth = 0
+    while (cur != null && depth < 4) {
+        classifySingleArtworkThrowable(cur)?.let { return it }
+        val next = cur.cause
+        cur = if (next === cur) null else next
+        depth++
+    }
+    return "load-error"
+}
+
+fun safeArtworkFailureDetail(t: Throwable): String =
+    classifyArtworkFailure(t).takeUnless { it == "load-error" }.orEmpty()
+
+private fun mapArtworkFailureToFeedbackReason(code: String): FeedbackEvents.ArtworkFailureReason = when {
+    code == "HTTP 504 (offline)" -> FeedbackEvents.ArtworkFailureReason.HTTP_504_OFFLINE
+    code == "HTTP 401" -> FeedbackEvents.ArtworkFailureReason.HTTP_401
+    code == "HTTP 403" -> FeedbackEvents.ArtworkFailureReason.HTTP_403
+    code == "HTTP 404" -> FeedbackEvents.ArtworkFailureReason.HTTP_404
+    code == "HTTP 500" -> FeedbackEvents.ArtworkFailureReason.HTTP_500
+    code.startsWith("HTTP ") -> FeedbackEvents.ArtworkFailureReason.HTTP_OTHER
+    code.startsWith("non-image") -> FeedbackEvents.ArtworkFailureReason.NON_IMAGE
+    code == "http2-reset" -> FeedbackEvents.ArtworkFailureReason.HTTP2_RESET
+    code == "stream-eof" -> FeedbackEvents.ArtworkFailureReason.STREAM_EOF
+    code == "tls-error" -> FeedbackEvents.ArtworkFailureReason.TLS_ERROR
+    code == "timeout" -> FeedbackEvents.ArtworkFailureReason.TIMEOUT
+    code == "dns-error" -> FeedbackEvents.ArtworkFailureReason.DNS_ERROR
+    code == "decode-failed" -> FeedbackEvents.ArtworkFailureReason.DECODE_FAILED
+    code == "cross-origin-blocked" -> FeedbackEvents.ArtworkFailureReason.CROSS_ORIGIN_BLOCKED
+    code == "lan-zone-blocked" -> FeedbackEvents.ArtworkFailureReason.LAN_ZONE_BLOCKED
+    code == "special-ip-blocked" -> FeedbackEvents.ArtworkFailureReason.SPECIAL_IP_BLOCKED
+    code == "too-many-redirects" -> FeedbackEvents.ArtworkFailureReason.TOO_MANY_REDIRECTS
+    code == "redirect-blocked" -> FeedbackEvents.ArtworkFailureReason.REDIRECT_BLOCKED
+    code == "unsafe-url-blocked" -> FeedbackEvents.ArtworkFailureReason.UNSAFE_URL_BLOCKED
+    code == "dns-nxdomain" -> FeedbackEvents.ArtworkFailureReason.DNS_NXDOMAIN
+    else -> FeedbackEvents.ArtworkFailureReason.LOAD_ERROR
+}
+
+internal data class JellyfinArtworkBannerState(
+    val reason: String,
+    val failedCount: Int,
+)
+
+@Stable
+internal class JellyfinArtworkHealthState {
+    private val loadedKeys = LinkedHashSet<String>()
+    private val failedByKey = LinkedHashMap<String, String>()
+    private val failedCacheKeys = LinkedHashSet<String>()
+    var bannerState by mutableStateOf<JellyfinArtworkBannerState?>(null)
+        private set
+
+    fun recordResult(itemKey: String, success: Boolean, errorCode: String?, cacheKey: String?) {
+        if (success) {
+            failedByKey.remove(itemKey)
+            if (!cacheKey.isNullOrBlank()) {
+                failedCacheKeys.remove(cacheKey)
+            }
+            if (loadedKeys.size < MAX_TRACKED_ARTWORK_OUTCOMES) {
+                loadedKeys.add(itemKey)
+            }
+        } else if (itemKey !in loadedKeys) {
+            if (failedByKey.size < MAX_TRACKED_ARTWORK_OUTCOMES || itemKey in failedByKey) {
+                failedByKey[itemKey] = errorCode ?: "load-error"
+            }
+            if (!cacheKey.isNullOrBlank() && failedCacheKeys.size < MAX_TRACKED_ARTWORK_OUTCOMES) {
+                failedCacheKeys.add(cacheKey)
+            }
+        }
+        val loadedCount = loadedKeys.size
+        val failedCount = failedByKey.size
+        val non404FailedCount = failedByKey.values.count { it != "HTTP 404" }
+        val next = if (loadedCount == 0 && (non404FailedCount >= 2 || failedCount >= 3)) {
+            val non404Counts = failedByKey.values.filter { it != "HTTP 404" }.groupingBy { it }.eachCount()
+            val counts = if (non404Counts.isNotEmpty()) non404Counts else failedByKey.values.groupingBy { it }.eachCount()
+            val primaryReason = counts.maxByOrNull { it.value }?.key ?: "load-error"
+            JellyfinArtworkBannerState(reason = primaryReason, failedCount = failedCount)
+        } else {
+            null
+        }
+        if (bannerState != next) {
+            bannerState = next
+        }
+    }
+
+    fun snapshotFailedCacheKeys(): List<String> = failedCacheKeys.toList()
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+internal fun JellyfinArtworkBannerSlot(
+    artworkHealth: JellyfinArtworkHealthState,
+    sessionRevision: Int,
+    onRetryArtwork: () -> Unit,
+) {
+    val banner = artworkHealth.bannerState ?: return
+    val artworkHost = rememberPlatformArtworkHost()
+    LaunchedEffect(sessionRevision, banner.reason) {
+        val reason = mapArtworkFailureToFeedbackReason(banner.reason)
+        val dedupeKey = "$sessionRevision:${reason.name}"
+        val shouldRecord = synchronized(reportedArtworkBannerKeys) {
+            if (reportedArtworkBannerKeys.size >= 32) {
+                reportedArtworkBannerKeys.clear()
+            }
+            reportedArtworkBannerKeys.add(dedupeKey)
+        }
+        if (shouldRecord) {
+            FeedbackEvents.recordArtworkFailure(reason)
+        }
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(VodBannerShape)
+            .background(DialbirdRose.copy(alpha = 0.14f))
+            .border(1.dp, DialbirdRose.copy(alpha = 0.5f), VodBannerShape)
+            .padding(10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = pluralStringResource(Res.plurals.jellyfin_artwork_load_failed, banner.failedCount, banner.reason, banner.failedCount),
+            color = DialbirdWhite,
+            fontSize = 13.sp,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(8.dp))
+        DialbirdActionPill(
+            label = stringResource(Res.string.jellyfin_retry_artwork),
+            modifier = Modifier.focusProperties {
+                start = FocusRequester.Cancel
+                end = FocusRequester.Cancel
+            },
+            onClick = {
+                val keys = artworkHealth.snapshotFailedCacheKeys()
+                if (keys.isNotEmpty()) {
+                    artworkHost.evictJellyfinDiskCacheKeysAsync(keys)
+                }
+                onRetryArtwork()
+            },
+        )
+    }
+}
+
+@Composable
+private fun PosterMonogramPlaceholder(title: String) {
+    val palette = LocalDialbirdColors.current
+    val monogram = remember(title) { extractBadgeCode(title, maxGraphemes = 2, fallback = "TV") }
+    val topColor = if (palette.isDark) Color(0xFF172420) else palette.pillIdle
+    val botColor = if (palette.isDark) Color(0xFF0C1411) else palette.card
+    val rimColor = palette.cardDivider
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .drawWithCache {
+                val bgBrush = Brush.linearGradient(
+                    colors = listOf(topColor, botColor),
+                    start = Offset.Zero,
+                    end = Offset(size.width, size.height),
+                )
+                val sw = 1.dp.toPx()
+                val inset = 6.dp.toPx()
+                val frameSize = Size((size.width - inset * 2f).coerceAtLeast(0f), (size.height - inset * 2f).coerceAtLeast(0f))
+                val frameCr = CornerRadius(6.dp.toPx())
+                val stroke = Stroke(width = sw)
+                onDrawBehind {
+                    drawRect(bgBrush)
+                    if (frameSize.width > 0f && frameSize.height > 0f) {
+                        drawRoundRect(rimColor, Offset(inset, inset), frameSize, frameCr, style = stroke)
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = monogram,
+            color = DialbirdTextMuted,
+            fontSize = 22.sp,
+            fontWeight = FontWeight.Bold,
+        )
+    }
+}
+
+@Composable
+internal fun VodPosterArtwork(
+    title: String,
+    posterUrl: String,
+    imageLoader: ImageLoader?,
+    decodeWidthPx: Int,
+    decodeHeightPx: Int,
+    cacheKey: String?,
+    modifier: Modifier = Modifier,
+    rawOriginalUrl: String = "",
+    forceJpgUrl: String = "",
+    retryGeneration: Int = 0,
+    itemKey: String? = null,
+    onTerminalLoadResult: ((itemKey: String, success: Boolean, errorCode: String?, cacheKey: String?) -> Unit)? = null,
+    isJellyfinArtwork: Boolean = cacheKey?.startsWith("jf4:") == true,
+) {
+    val platformCtx = LocalPlatformContext.current
+    val artworkHost = rememberPlatformArtworkHost()
+    // 0 = primary, 1 = rawOriginal (on HTTP 500), 2 = forceJpg (on decode failure); max 1 automatic fallback step per card.
+    var fallbackMode by remember(posterUrl, retryGeneration) { mutableIntStateOf(0) }
+    val latestItemKey by rememberUpdatedState(itemKey)
+    val latestOnTerminalResult by rememberUpdatedState(onTerminalLoadResult)
+    val latestIsJellyfin by rememberUpdatedState(isJellyfinArtwork)
+    val activeUrl = when (fallbackMode) {
+        1 -> rawOriginalUrl.ifBlank { posterUrl }
+        2 -> forceJpgUrl.ifBlank { posterUrl }
+        else -> posterUrl
+    }
+    val activeCacheKey = remember(cacheKey, fallbackMode) {
+        if (cacheKey.isNullOrBlank()) {
+            null
+        } else {
+            when (fallbackMode) {
+                1 -> "$cacheKey:raw"
+                2 -> "$cacheKey:jpg"
+                else -> cacheKey
+            }
+        }
+    }
+    val latestActiveCacheKey by rememberUpdatedState(activeCacheKey)
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        if (activeUrl.isNotBlank()) {
+            val effectiveLoader = imageLoader ?: artworkHost.defaultImageLoader()
+            val req = remember(platformCtx, activeUrl, decodeWidthPx, decodeHeightPx, activeCacheKey, retryGeneration) {
+                ImageRequest.Builder(platformCtx)
+                    .data(activeUrl)
+                    .size(decodeWidthPx, decodeHeightPx)
+                    .precision(Precision.INEXACT)
+                    .configureSoftwareArgb8888()
+                    .apply {
+                        extras[RETRY_EXTRA_KEY] = retryGeneration
+                        if (!activeCacheKey.isNullOrBlank()) {
+                            memoryCacheKey(activeCacheKey)
+                            diskCacheKey(activeCacheKey)
+                        }
+                    }
+                    .crossfade(false)
+                    .build()
+            }
+            key(effectiveLoader, activeUrl, retryGeneration) {
+                val painter = rememberAsyncImagePainter(
+                    model = req,
+                    imageLoader = effectiveLoader,
+                    contentScale = ContentScale.Crop,
+                    onSuccess = {
+                        latestItemKey?.let { keyId ->
+                            latestOnTerminalResult?.invoke(keyId, true, null, latestActiveCacheKey)
+                        }
+                    },
+                    onError = { err ->
+                        val t = err.result.throwable
+                        val httpCode = (t as? HttpException)?.response?.code
+                        val code = classifyArtworkFailure(t)
+                        val isDecodeFailure = t is IllegalStateException
+                        val failedKey = latestActiveCacheKey
+                        if (isDecodeFailure && latestIsJellyfin && !failedKey.isNullOrBlank()) {
+                            artworkHost.evictJellyfinDiskCacheKeysAsync(listOf(failedKey))
+                        }
+                        val canFallbackRaw = fallbackMode == 0 && httpCode == 500 && rawOriginalUrl.isNotBlank() && rawOriginalUrl != activeUrl
+                        val canFallbackJpg = fallbackMode == 0 && isDecodeFailure && forceJpgUrl.isNotBlank() && forceJpgUrl != activeUrl
+                        if (canFallbackRaw) {
+                            PlatformLogging.warn("DialbirdArtwork", "Poster load failed ($code); retrying raw original")
+                            fallbackMode = 1
+                        } else if (canFallbackJpg) {
+                            PlatformLogging.warn("DialbirdArtwork", "Poster load failed ($code); retrying jpg fallback")
+                            fallbackMode = 2
+                        } else {
+                            PlatformLogging.warn("DialbirdArtwork", "Poster load failed ($code)")
+                            latestItemKey?.let { keyId ->
+                                latestOnTerminalResult?.invoke(keyId, false, code, failedKey)
+                            }
+                        }
+                    },
+                )
+                val painterState by painter.state.collectAsState()
+                if (painterState is AsyncImagePainter.State.Success) {
+                    Image(
+                        painter = painter,
+                        contentDescription = title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    PosterMonogramPlaceholder(title)
+                }
+            }
+        } else {
+            PosterMonogramPlaceholder(title)
+        }
+    }
+}
+
+@Composable
+internal fun VodPosterCardBase(
+    title: String,
+    subtitle: String,
+    rating: String,
+    posterUrl: String,
+    imageLoader: ImageLoader?,
+    progressFraction: Float,
+    modifier: Modifier = Modifier,
+    decodeWidthPx: Int = 280,
+    decodeHeightPx: Int = 420,
+    cacheKey: String? = null,
+    rawOriginalUrl: String = "",
+    forceJpgUrl: String = "",
+    retryGeneration: Int = 0,
+    itemKey: String? = null,
+    isInWatchlist: Boolean = false,
+    onToggleWatchlist: (() -> Unit)? = null,
+    onTerminalLoadResult: ((itemKey: String, success: Boolean, errorCode: String?, cacheKey: String?) -> Unit)? = null,
+    isJellyfinArtwork: Boolean = cacheKey?.startsWith("jf4:") == true,
+    landscape: Boolean = false,
+    remainingMs: Long? = null,
+    onClick: () -> Unit,
+) {
+    val isTv = LocalIsTvDevice.current
+    val palette = LocalDialbirdColors.current
+    val design = if (LocalReimagined.current) LocalReimaginedColors.current else null
+    val wide = design != null && landscape
+    DialbirdDoubleRingCard(
+        modifier = modifier,
+        onLongClick = onToggleWatchlist,
+        onClick = onClick,
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(if (wide) 16f / 9f else 2f / 3f),
+                contentAlignment = Alignment.Center,
+            ) {
+                VodPosterArtwork(
+                    title = title,
+                    posterUrl = posterUrl,
+                    rawOriginalUrl = rawOriginalUrl,
+                    forceJpgUrl = forceJpgUrl,
+                    imageLoader = imageLoader,
+                    retryGeneration = retryGeneration,
+                    decodeWidthPx = decodeWidthPx,
+                    decodeHeightPx = decodeHeightPx,
+                    cacheKey = cacheKey,
+                    itemKey = itemKey,
+                    onTerminalLoadResult = onTerminalLoadResult,
+                    isJellyfinArtwork = isJellyfinArtwork,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                if (isInWatchlist) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp)
+                            .clip(VodRatingBadgeShape)
+                            .background(VodScrimBadgeFill)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = "★",
+                            color = VodScrimRatingGold,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+                if (!isTv && rating.isNotBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .clip(VodRatingBadgeShape)
+                            .background(VodScrimBadgeFill)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = "★ $rating",
+                            color = VodScrimRatingGold,
+                            style = TabularTextStyle,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+                if (wide && remainingMs != null && remainingMs > 0L) {
+                    Text(
+                        text = stringResource(Res.string.library_minutes_left, ((remainingMs - 1L) / 60_000L + 1L).toInt()),
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp)
+                            .clip(VodRatingBadgeShape).background(VodScrimBadgeFill)
+                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                    )
+                }
+                if (progressFraction > 0.01f || (wide && progressFraction > 0f)) {
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .drawBehind {
+                                    drawRect(VodScrimTrack)
+                                    val w = (size.width * progressFraction.coerceIn(0f, 1f)).coerceAtLeast(0f)
+                                    if (w > 0f) {
+                                        drawRect(design?.action ?: if (isTv) palette.accent else VodScrimProgressGreen, size = Size(w, size.height))
+                                    }
+                                },
+                        )
+                    }
+                }
+            }
+            // Transparent over DialbirdDoubleRingCard's own surface so TV cardFocused elevation shines through with zero overdraw.
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = title,
+                    color = design?.text ?: DialbirdWhite,
+                    fontSize = if (design != null) 14.sp else if (isTv) 13.sp else 12.sp,
+                    lineHeight = if (design != null) 18.sp else 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    minLines = if (isTv && !wide) 2 else 1,
+                    maxLines = if (isTv && !wide) 2 else 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (isTv && rating.isNotBlank()) {
+                        listOfNotNull(subtitle.takeIf { it.isNotBlank() }, "★ $rating").joinToString(" · ")
+                    } else subtitle.ifBlank { " " },
+                    color = design?.secondary ?: DialbirdTextMuted,
+                    fontSize = if (design != null) 12.sp else 10.sp,
+                    lineHeight = if (design != null) 15.sp else 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}

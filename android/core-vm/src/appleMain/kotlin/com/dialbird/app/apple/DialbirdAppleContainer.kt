@@ -71,7 +71,6 @@ import com.dialbird.app.vm.ProviderHealth
 import com.dialbird.app.vm.ToastState
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.dvrScheduleFailureForCode
-import com.dialbird.app.vm.core.InMemorySecretStore
 import com.dialbird.app.vm.core.InProcessPeriodicSyncScheduler
 import com.dialbird.app.vm.core.JellyfinPlatform
 import com.dialbird.app.vm.core.JellyfinSecretStore
@@ -86,6 +85,8 @@ import com.dialbird.app.vm.core.StorePlatformHost
 import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.VmAtomicReference
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
+import com.dialbird.app.vm.core.platformOsBootCount
+import com.dialbird.app.vm.core.platformOsElapsedRealtimeMs
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
@@ -707,9 +708,13 @@ class AppleDvrPlatform(
     }
 
     override fun clearPendingNasManifestRemoval(entry: PendingNasManifestRemoval) {
-        val cur = prefs.getStringSet("pending_nas_manifest_removals", emptySet()).toMutableSet()
-        if (cur.remove(entry.encode())) {
-            prefs.edit { putStringSet("pending_nas_manifest_removals", cur) }
+        val cur = prefs.getStringSet("pending_nas_manifest_removals", emptySet())
+        val next = cur.filterTo(LinkedHashSet()) { raw ->
+            val decoded = PendingNasManifestRemoval.decode(raw)
+            decoded != entry && raw != entry.encode()
+        }
+        if (next.size != cur.size) {
+            prefs.edit { putStringSet("pending_nas_manifest_removals", next) }
         }
     }
 }
@@ -764,6 +769,24 @@ class ApplePlexPlatform(
         shareName: String,
         relativePath: String,
     ): Boolean {
+        val trimmedRel = relativePath.trim()
+        val leaf = trimmedRel.substringAfterLast('\\').substringAfterLast('/')
+        return probeSmbShare(
+            config = config,
+            host = host,
+            shareName = shareName,
+            relativePath = relativePath,
+            isConnectivityProbe = trimmedRel.isEmpty() || leaf == "probe",
+        )
+    }
+
+    override suspend fun probeSmbShare(
+        config: PlexConfig,
+        host: String,
+        shareName: String,
+        relativePath: String,
+        isConnectivityProbe: Boolean,
+    ): Boolean {
         val cleanHost = host.trim()
         val cleanShare = shareName.trim().trim('/', '\\')
         if (cleanHost.isEmpty() || cleanShare.isEmpty()) return false
@@ -787,8 +810,7 @@ class ApplePlexPlatform(
                 }.getOrDefault(SmbSizeResult.Unreachable)
             } ?: SmbSizeResult.Unreachable
         }
-        val leaf = trimmedRel.substringAfterLast('\\').substringAfterLast('/')
-        return if (trimmedRel.isEmpty() || leaf == "probe") {
+        return if (isConnectivityProbe) {
             res is SmbSizeResult.Found || res is SmbSizeResult.NotFound
         } else {
             res is SmbSizeResult.Found
@@ -871,6 +893,8 @@ class AppleStorePlatformHost(
     override fun isTvDevice(): Boolean = isTvDeviceFlag
     override fun supportsHandheldPip(): Boolean = supportsPip && !isTvDeviceFlag
     override fun appVersionName(): String = appVersion
+    override fun elapsedRealtimeMs(): Long = platformOsElapsedRealtimeMs()
+    override fun bootCount(): Int = platformOsBootCount()
     override fun consumeCredentialStoreCorruptionRecoveryFlag(): Boolean = keychain?.consumeCorruptionFlag() ?: false
     override fun savedStateGetString(key: String): String? = prefs.getString("saved_state_$key")
     override fun savedStateSetString(key: String, value: String?) {
@@ -1164,9 +1188,10 @@ class AppleStorePlatformHost(
             val secret = rawSecret.trim()
             if (secret.length < 3) continue
             out = if (secret.length < 5) {
-                Regex("(?<![A-Za-z0-9])${Regex.escape(secret)}(?![A-Za-z0-9])").replace(out, "[redacted]")
+                Regex("(?<![A-Za-z0-9])${Regex.escape(secret)}(?![A-Za-z0-9])", RegexOption.IGNORE_CASE)
+                    .replace(out, "[redacted]")
             } else {
-                out.replace(secret, "[redacted]")
+                out.replace(secret, "[redacted]", ignoreCase = true)
             }
         }
         return out
@@ -1218,8 +1243,11 @@ class AppleStorePlatformHost(
     private fun persistVerifiedLocked() {
         var encoded = json.encodeToString(verifiedEntries.toMap())
         while (encoded.encodeToByteArray().size.toLong() > MAX_VERIFIED_DISK_BYTES && verifiedEntries.isNotEmpty()) {
-            val eldest = verifiedEntries.keys.firstOrNull() ?: break
-            verifiedEntries.remove(eldest)
+            val dropCount = maxOf(1, verifiedEntries.size / 10)
+            repeat(dropCount) {
+                val eldest = verifiedEntries.keys.firstOrNull() ?: return@repeat
+                verifiedEntries.remove(eldest)
+            }
             encoded = json.encodeToString(verifiedEntries.toMap())
         }
         if (encoded.encodeToByteArray().size.toLong() <= MAX_VERIFIED_DISK_BYTES) {
@@ -1247,8 +1275,11 @@ class AppleStorePlatformHost(
     private fun persistVodPrefsLocked() {
         var encoded = json.encodeToString(vodPrefEntries.values.toList())
         while (encoded.encodeToByteArray().size.toLong() > MAX_VOD_PREFS_DISK_BYTES && vodPrefEntries.isNotEmpty()) {
-            val eldest = vodPrefEntries.keys.firstOrNull() ?: break
-            vodPrefEntries.remove(eldest)
+            val dropCount = maxOf(1, vodPrefEntries.size / 10)
+            repeat(dropCount) {
+                val eldest = vodPrefEntries.keys.firstOrNull() ?: return@repeat
+                vodPrefEntries.remove(eldest)
+            }
             encoded = json.encodeToString(vodPrefEntries.values.toList())
         }
         if (encoded.encodeToByteArray().size.toLong() <= MAX_VOD_PREFS_DISK_BYTES) {
@@ -1278,8 +1309,11 @@ class AppleStorePlatformHost(
     private fun persistVodOffsetsLocked() {
         var encoded = json.encodeToString(vodOffsetEntries.values.toList())
         while (encoded.encodeToByteArray().size.toLong() > MAX_VOD_PREFS_DISK_BYTES && vodOffsetEntries.isNotEmpty()) {
-            val eldest = vodOffsetEntries.keys.firstOrNull() ?: break
-            vodOffsetEntries.remove(eldest)
+            val dropCount = maxOf(1, vodOffsetEntries.size / 10)
+            repeat(dropCount) {
+                val eldest = vodOffsetEntries.keys.firstOrNull() ?: return@repeat
+                vodOffsetEntries.remove(eldest)
+            }
             encoded = json.encodeToString(vodOffsetEntries.values.toList())
         }
         if (encoded.encodeToByteArray().size.toLong() <= MAX_VOD_PREFS_DISK_BYTES) {
@@ -1444,14 +1478,18 @@ class DialbirdAppleContainer(
 ) {
     val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     val prefs: PreferencesStore = AppleUserDefaultsPreferencesStore(suiteName = preferencesSuiteName)
-    private val appleSecretStore: AppleSecretStore? = keychainStore?.let(::AppleSecretStore)
-    private val fallbackSecretStore: InMemorySecretStore? = if (appleSecretStore == null) InMemorySecretStore() else null
-    val secretStore: SourceSecretProvider = appleSecretStore ?: fallbackSecretStore!!
-    private val smbSecretStore: SmbDvrSecretStore = appleSecretStore ?: fallbackSecretStore!!
-    private val jellyfinSecretStore: JellyfinSecretStore = appleSecretStore ?: fallbackSecretStore!!
-    private val plexSecretStore: PlexSecretStore = appleSecretStore ?: fallbackSecretStore!!
-    private val tmdbSecretStore: TmdbSecretStore = appleSecretStore ?: fallbackSecretStore!!
-    private val userSyncSecretStore: UserSyncSecretStore = appleSecretStore ?: fallbackSecretStore!!
+    private val appleSecretStore: AppleSecretStore = AppleSecretStore(
+        keychainStore
+            ?: throw IllegalStateException(
+                "DialbirdAppleContainer requires a non-null AppleKeychainStringStore; refusing fail-open ephemeral RAM fallback.",
+            ),
+    )
+    val secretStore: SourceSecretProvider = appleSecretStore
+    private val smbSecretStore: SmbDvrSecretStore = appleSecretStore
+    private val jellyfinSecretStore: JellyfinSecretStore = appleSecretStore
+    private val plexSecretStore: PlexSecretStore = appleSecretStore
+    private val tmdbSecretStore: TmdbSecretStore = appleSecretStore
+    private val userSyncSecretStore: UserSyncSecretStore = appleSecretStore
     private val resolvedVodDownloadHost: VodDownloadPlatformHost = vodDownloadPlatformHost
         ?: AppleVodDownloadPlatformHost(
             downloadsDirPath = platformDownloadsDir?.takeIf { it.isNotBlank() }

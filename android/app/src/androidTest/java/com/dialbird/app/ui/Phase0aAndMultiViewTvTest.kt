@@ -1,9 +1,12 @@
 package com.dialbird.app.ui
 
 import android.content.Context
+import android.graphics.Rect
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.SurfaceView
 import android.view.TextureView
+import android.view.View
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.input.InputMode
@@ -37,6 +40,7 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.MainViewModel
 import com.dialbird.app.MultiViewLayoutPreset
 import com.dialbird.app.NavSection
+import com.dialbird.app.player.IptvPlayerPool
 import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.SourceSecrets
@@ -396,12 +400,12 @@ class MultiViewPlaybackSmokeTest {
             val mv = model.uiState.value.multiView
             mv.layoutPreset == MultiViewLayoutPreset.FOCUS_1_PLUS_3 && mv.tileChannels.size == 4
         }
-        compose.waitForIdle()
+        val rail = awaitLayoutFrames(model, MultiViewLayoutPreset.FOCUS_1_PLUS_3, primary = 0)
         compose.runOnUiThread { model.store.setMultiViewLayoutPreset(MultiViewLayoutPreset.PIP) }
-        awaitPipFrames(model, primary = 0)
+        var bounds = awaitLayoutFrames(model, MultiViewLayoutPreset.PIP, primary = 0, previous = rail)
         for (target in listOf(1, 0)) {
             compose.runOnUiThread { model.store.swapFocusBetweenTilesZeroRebuffer(target) }
-            awaitPipFrames(model, primary = target)
+            bounds = awaitLayoutFrames(model, MultiViewLayoutPreset.PIP, primary = target, previous = bounds)
         }
     }
 
@@ -409,7 +413,12 @@ class MultiViewPlaybackSmokeTest {
         val slot = model.playerPool.getSlot(i)
         val view = slot?.tileView?.get()
         val player = slot?.player
+        val decoder = slot?.let {
+            if (it.activeVideoDecoderName.isBlank()) "pending (${it.requestedVideoDecoderMode} requested)"
+            else IptvPlayerPool.formatDecoderModeLabel(it.activeVideoDecoderName, it.requestedVideoDecoderMode)
+        }
         "slot $i size=${view?.width}x${view?.height} state=${player?.playbackState} " +
+            "decoder=$decoder view=${view?.javaClass?.simpleName} " +
             "pos=${player?.currentPosition} buf=${player?.totalBufferedDuration} loading=${player?.isLoading} " +
             "volume=${player?.volume} audio=${player?.currentTracks?.isTypeSelected(C.TRACK_TYPE_AUDIO)} " +
             "playing=${player?.isPlaying} suppressed=${player?.playbackSuppressionReason} " +
@@ -418,46 +427,116 @@ class MultiViewPlaybackSmokeTest {
             "dropped=${player?.videoDecoderCounters?.droppedBufferCount}"
     }
 
-    private fun awaitPipFrames(model: MainViewModel, primary: Int) {
-        // READY and decoder counters can advance even with a frozen image. Observe both
-        // TextureViews consuming frames after each change, independent of the UI animation.
-        val timestamps = LongArray(2)
+    private data class FrameTarget(
+        val player: Player,
+        val generation: Long,
+        val view: View,
+        val bounds: Rect,
+        val output: Any,
+        val decoderCounters: Any? = null,
+    )
+
+    private fun frameSample(slot: IptvPlayerPool.ManagedSlot): Pair<FrameTarget, Long>? {
+        val player = slot.player
+        val view = slot.tileView?.get() ?: return null
+        if (!player.isPlaying || !view.isAttachedToWindow || !view.isShown ||
+            view.width <= 0 || view.height <= 0
+        ) return null
+        val xy = IntArray(2)
+        view.getLocationInWindow(xy)
+        val bounds = Rect(xy[0], xy[1], xy[0] + view.width, xy[1] + view.height)
+        return when (view) {
+            is TextureView -> {
+                if (!view.isAvailable) return null
+                val texture = view.surfaceTexture ?: return null
+                FrameTarget(player, slot.prepGen, view, bounds, texture) to texture.timestamp
+            }
+            is SurfaceView -> {
+                val surface = view.holder.surface ?: return null
+                // The previous output may still have decoder callbacks during a layout change.
+                if (!surface.isValid || slot.renderedSurface !== surface) return null
+                val counters = player.videoDecoderCounters ?: return null
+                counters.ensureUpdated()
+                FrameTarget(player, slot.prepGen, view, bounds, surface, counters) to
+                    counters.renderedOutputBufferCount.toLong()
+            }
+            else -> null
+        }
+    }
+
+    private fun awaitLayoutFrames(
+        model: MainViewModel,
+        layout: MultiViewLayoutPreset,
+        primary: Int,
+        previous: List<Rect> = emptyList(),
+    ): List<Rect> {
+        compose.waitForIdle()
+        val tileCount = if (layout == MultiViewLayoutPreset.PIP) 2 else 4
+        var baseline: List<Pair<FrameTarget, Long>>? = null
         val changes = IntArray(2)
         val deadline = SystemClock.elapsedRealtime() + 15_000L
         compose.waitUntil(timeoutMillis = 20_000L) {
-            var audioMatches = 0
+            var samples: List<Pair<FrameTarget, Long>>? = null
             compose.runOnUiThread {
                 val mv = model.uiState.value.multiView
                 if (SystemClock.elapsedRealtime() >= deadline) {
                     val slots = describePlayers(model)
                     throw AssertionError(
-                        "Expected primary=$primary, got ${mv.primaryTileIndex}, audio=${mv.audioPlayingTileIndex}, " +
-                            "timestamp changes=${changes.toList()}, slots=$slots",
+                        "Expected $layout primary=$primary, got ${mv.layoutPreset} primary=${mv.primaryTileIndex}, audio=${mv.audioPlayingTileIndex}, " +
+                            "frame changes=${changes.toList()}, slots=$slots",
                     )
                 }
-                if (mv.layoutPreset != MultiViewLayoutPreset.PIP || mv.tileChannels.size != 2 ||
+                if (mv.layoutPreset != layout || mv.tileChannels.size != tileCount ||
                     mv.primaryTileIndex != primary || mv.audioPlayingTileIndex != primary
                 ) return@runOnUiThread
                 assertNull("Audio swap zoomed the picture", mv.zoomedTileIndex)
                 assertTrue("Unexpected tile error", mv.tileErrors.isEmpty())
-                for (index in timestamps.indices) {
+                val pair = changes.indices.map { index ->
                     val slot = model.playerPool.getSlot(index) ?: return@runOnUiThread
                     val player = slot.player
                     val audible = player.isPlaying && player.volume > 0f &&
                         player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
-                    if (audible == (index == primary)) audioMatches++
-                    val view = slot.tileView?.get() as? TextureView ?: continue
-                    if (!view.isShown || !view.isAvailable || view.width == 0 || view.height == 0) continue
-                    val stamp = view.surfaceTexture?.timestamp ?: continue
-                    if (timestamps[index] > 0L && stamp > timestamps[index]) changes[index]++
-                    timestamps[index] = stamp
+                    if (audible != (index == primary)) return@runOnUiThread
+                    frameSample(slot) ?: return@runOnUiThread
                 }
+                val bounds = pair.map { it.first.bounds }
+                val hero = bounds[primary]
+                val peer = bounds[1 - primary]
+                if (bounds == previous || hero.width() <= peer.width() || hero.height() <= peer.height()) {
+                    return@runOnUiThread
+                }
+                samples = pair
             }
-            audioMatches == 2 && changes.all { it >= 3 }
+            // Start both baselines together. Never accumulate progress across a remount,
+            // changing geometry, stalled player, invalid surface or restarted decoder.
+            val old = baseline
+            val current = samples
+            baseline = current
+            if (current == null || old == null || changes.indices.any {
+                    current[it].first != old[it].first || current[it].second < old[it].second
+                }
+            ) {
+                changes.fill(0)
+                return@waitUntil false
+            }
+            for (index in changes.indices) {
+                if (old[index].second > 0L && current[index].second > old[index].second) changes[index]++
+            }
+            changes.all { it >= 3 }
         }
         compose.runOnUiThread {
-            android.util.Log.i("DialbirdPipTest", "Primary $primary, updates=${changes.toList()}, ${describePlayers(model)}")
+            if (model.uiState.value.isTvDevice) {
+                for (index in 0..1) {
+                    val view = model.playerPool.getSlot(index)?.tileView?.get()
+                    assertTrue(
+                        "P0-08: Expected TV $layout slot $index to render on SurfaceView, got ${view?.javaClass?.simpleName}",
+                        view is SurfaceView,
+                    )
+                }
+            }
+            android.util.Log.i("DialbirdPipTest", "Primary $primary, updates=${changes.toList()}, layout=$layout, ${describePlayers(model)}")
         }
+        return checkNotNull(baseline).map { it.first.bounds }
     }
 
     private fun withPlayingQuad(progressive: Boolean = false, verify: (MainViewModel) -> Unit) {

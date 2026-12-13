@@ -17,7 +17,7 @@ object ParentalGate {
     private val REPLAY_LIKE_TYPES = setOf("replay", "vod", "catchup", "iptv_vod")
     private val RECORDING_TYPES = setOf("recording", "dvr")
     private val ADULT_CATEGORY_RE = Regex(
-        """\b(?:adults?|xxx\w*|porn\w*|eroti\w*|playboy|hustler|penthouse|brazzers|sex\w*|after[\s-]*dark|nsfw|nc[\s-]*17|tv[\s-]*ma|r[\s-]*rated)\b|(?:^|\D)18\s*\+""",
+        """\b(?:adults?|xxx\w*|porn\w*|eroti\w*|playboy|hustler|penthouse|brazzers|sex\w*|after[\s-]*dark|nsfw|nc[\s-]*17|tv[\s-]*ma|r[\s-]*rated)\b|(?:^|[^A-Za-z0-9]|[xr])18\s*\+""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -57,13 +57,18 @@ object ParentalGate {
         return token
     }
 
+    private val ADULT_RATING_TOKENS = setOf(
+        "NC-17", "NC17", "X", "XX", "XXX", "AO", "X18+", "ADULT",
+    )
+
     private fun ratingRankExact(clean: String): Int? = when (clean) {
         "TV-Y", "TVY", "Y", "G", "TV-G", "TVG", "U", "ALL", "E", "L", "AL", "TP", "APTA" -> 0
         "TV-Y7", "TVY7", "TV-Y7-FV", "TVY7FV", "Y7" -> 1
         "PG", "TV-PG", "TVPG" -> 2
-        "PG-13", "PG13", "TV-14", "TV14", "12", "12A", "13+", "14+", "15", "16", "M", "UA" -> 3
-        "R", "TV-MA", "TVMA", "NC-17", "NC17", "X", "XX", "XXX", "AO", "18", "18+", "MA", "ADULT", "NR", "UNRATED",
-        "NOT RATED", "MA15+", "MA 15+", "MA15", "R18+", "R 18+", "R18", "X18+", "RC", "A", "18A", "R-18", "R-18+" -> 4
+        "PG-13", "PG13", "TV-14", "TV14", "12", "12A", "13+", "14+", "M", "UA" -> 3
+        "R", "TV-MA", "TVMA", "15", "16", "18", "18+", "MA",
+        "MA15+", "MA 15+", "MA15", "R18+", "R 18+", "R18", "RC", "A", "18A", "R-18", "R-18+" -> 4
+        "NC-17", "NC17", "X", "XX", "XXX", "AO", "X18+", "ADULT", "NR", "UNRATED", "NOT RATED" -> 5
         else -> null
     }
 
@@ -71,8 +76,25 @@ object ParentalGate {
         age <= 5 -> 0
         age <= 8 -> 1
         age <= 11 -> 2
-        age <= 16 -> 3
+        age <= 14 -> 3
         else -> 4
+    }
+
+    private fun isExplicitAdultRatingToken(raw: String): Boolean {
+        var clean = raw.trim().uppercase().replace(WHITESPACE_RE, " ")
+        if (clean.isEmpty()) return false
+        SLASH_BOARD_PREFIX_RE.matchEntire(clean)?.let { m ->
+            clean = m.groupValues[1].trim()
+        }
+        if (clean in ADULT_RATING_TOKENS) return true
+        repeat(2) {
+            val stripped = RATING_PREFIX_RE.find(clean)?.let { m -> clean.substring(m.range.last + 1).trim() }
+            if (!stripped.isNullOrEmpty() && stripped != clean) {
+                clean = stripped
+                if (clean in ADULT_RATING_TOKENS) return true
+            }
+        }
+        return false
     }
 
     /**
@@ -111,13 +133,19 @@ object ParentalGate {
     }
 
     internal fun stricterMaxRating(a: String?, b: String?): String? {
-        val rankA = ratingRank(a)
-        val rankB = ratingRank(b)
+        val cleanA = a?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanB = b?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanA == null) return cleanB
+        if (cleanB == null) return cleanA
+        val rankA = ratingRank(cleanA)
+        val rankB = ratingRank(cleanB)
         return when {
-            rankA == null -> b?.trim()?.takeIf { it.isNotEmpty() }
-            rankB == null -> a?.trim()?.takeIf { it.isNotEmpty() }
-            rankA <= rankB -> a!!.trim()
-            else -> b!!.trim()
+            // Unrecognized non-blank ceilings fail closed in allowsRating (strictest possible).
+            // Never relax an unrecognized non-blank ceiling to a looser known tier (e.g. Kids "TV-PG").
+            rankA == null -> cleanA
+            rankB == null -> cleanB
+            rankA <= rankB -> cleanA
+            else -> cleanB
         }
     }
 
@@ -138,7 +166,7 @@ object ParentalGate {
         return when (ratingRank(clean)) {
             2 -> "PG"
             3 -> "PG-13"
-            4 -> "R"
+            4, 5 -> "R"
             else -> "G"
         }
     }
@@ -194,7 +222,7 @@ object ParentalGate {
         val raw = contentRating?.trim().orEmpty()
         val ceiling = rules.maxRating?.trim().orEmpty()
         if (raw.isEmpty()) return ceiling.isEmpty()
-        if (rules.blockAdult && isAdultCategory(raw)) return false
+        if (rules.blockAdult && (isAdultCategory(raw) || isExplicitAdultRatingToken(raw))) return false
         if (ceiling.isEmpty()) return true
         val ceilingRank = ratingRank(ceiling) ?: return false
         val itemRank = ratingRank(raw) ?: return false
@@ -275,6 +303,7 @@ object ParentalGate {
             if (rules.blockAdult && (isAdultCategory(recording.channelTitle) || isAdultCategory(recording.title))) {
                 return false
             }
+            var matchedLocalChannel = false
             val feedKey = recording.feedKey.trim()
             if (feedKey.isNotEmpty()) {
                 val feedMatches = if (channelsByFeedKey != null) {
@@ -282,8 +311,11 @@ object ParentalGate {
                 } else {
                     channelsById.values.filter { it.canonicalKey == feedKey }
                 }
-                if (feedMatches.any { !allowsChannel(it, rules, channelPrefs[it.channelId]?.customGroup) }) {
-                    return false
+                if (feedMatches.isNotEmpty()) {
+                    matchedLocalChannel = true
+                    if (feedMatches.any { !allowsChannel(it, rules, channelPrefs[it.channelId]?.customGroup) }) {
+                        return false
+                    }
                 }
             }
             val normTitle = normalizeTitleForMatch(recording.channelTitle)
@@ -293,11 +325,15 @@ object ParentalGate {
                 } else {
                     channelsById.values.filter { normalizeTitleForMatch(it.title) == normTitle }
                 }
-                if (titleMatches.any { !allowsChannel(it, rules, channelPrefs[it.channelId]?.customGroup) }) {
-                    return false
+                if (titleMatches.isNotEmpty()) {
+                    matchedLocalChannel = true
+                    if (titleMatches.any { !allowsChannel(it, rules, channelPrefs[it.channelId]?.customGroup) }) {
+                        return false
+                    }
                 }
             }
-            return true
+            // Fail closed when a shared NAS recording matches zero local channels under restricted rules.
+            return matchedLocalChannel
         }
         return false
     }
@@ -350,8 +386,12 @@ object ParentalGate {
                     }
                     val chId = item.channelId?.takeIf { it.isNotBlank() }
                     if (typeLower == "iptv_vod") {
-                        if (rules.restricted && ((rules.blockAdult || rules.groups.isNotEmpty()) && (chId == null || !allowsVodCategory(chId, rules)))) {
-                            return@filter false
+                        if (rules.restricted) {
+                            // PlaybackProgressEntity does not carry an item contentRating; fail closed under any rating ceiling.
+                            if (rules.hasRatingCeiling) return@filter false
+                            if ((rules.blockAdult || rules.groups.isNotEmpty()) && (chId == null || !allowsVodCategory(chId, rules))) {
+                                return@filter false
+                            }
                         }
                     } else if (chId != null) {
                         val ch = chById[chId]

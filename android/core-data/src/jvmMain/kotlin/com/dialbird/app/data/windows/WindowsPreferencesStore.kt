@@ -2,6 +2,10 @@ package com.dialbird.app.data.windows
 
 import com.dialbird.app.data.config.PreferencesEditor
 import com.dialbird.app.data.config.PreferencesStore
+import com.dialbird.app.data.desktop.DesktopCredentialStore
+import com.dialbird.app.data.desktop.DesktopEncryptedVaultCodec
+import com.dialbird.app.data.desktop.DesktopOs
+import com.dialbird.app.data.desktop.DesktopPlatformPaths
 import com.sun.jna.Platform
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -17,8 +21,9 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
-/** Encrypts and authenticates the sealed parental store payload (Windows DPAPI in production, fakes in tests). */
+/** Encrypts and authenticates the sealed parental store payload (DPAPI on Windows, OS-keyed AES-GCM on macOS/Linux, fakes in tests). */
 internal interface PrefsPayloadProtector {
+    val protectionTag: String get() = WindowsPreferencesStore.PROTECTION_DPAPI
     fun protect(plaintext: ByteArray): ByteArray
     fun unprotect(ciphertext: ByteArray): ByteArray
 }
@@ -26,10 +31,39 @@ internal interface PrefsPayloadProtector {
 /** Windows DPAPI, CurrentUser scope, with Dialbird-specific entropy so other apps' blobs never decrypt here. */
 internal object DpapiParentalPayloadProtector : PrefsPayloadProtector {
     private val entropy = "Dialbird.ParentalPrefs.v1".encodeToByteArray()
+    override val protectionTag: String = WindowsPreferencesStore.PROTECTION_DPAPI
     override fun protect(plaintext: ByteArray): ByteArray =
         WindowsDpapi.protect(plaintext, entropy, "Dialbird parental controls")
 
     override fun unprotect(ciphertext: ByteArray): ByteArray = WindowsDpapi.unprotect(ciphertext, entropy)
+}
+
+/**
+ * macOS / Linux AES-256-GCM payload protector backed by [DesktopCredentialStore]'s OS vault key provider
+ * (macOS Keychain `/usr/bin/security`, Linux `/usr/bin/secret-tool`, or `0600` key fallback when headless).
+ */
+internal class AesGcmParentalPayloadProtector(
+    private val targetFile: File,
+    private val keyProvider: DesktopCredentialStore.AesVaultKeyProvider,
+) : PrefsPayloadProtector {
+    constructor(targetFile: File, os: DesktopOs) : this(
+        targetFile = targetFile,
+        keyProvider = DesktopCredentialStore.CachingAesVaultKeyProvider(
+            DesktopCredentialStore.createOsVaultKeyProvider(
+                os = os,
+                fallbackKeyFile = DesktopCredentialStore.fallbackKey(targetFile),
+                vaultAccount = DesktopCredentialStore.accountForVaultFile(targetFile, os),
+            ),
+        ),
+    )
+
+    override val protectionTag: String = WindowsPreferencesStore.PROTECTION_AES_GCM
+
+    override fun protect(plaintext: ByteArray): ByteArray =
+        DesktopEncryptedVaultCodec.sealAesGcmRaw(targetFile, plaintext, keyProvider)
+
+    override fun unprotect(ciphertext: ByteArray): ByteArray =
+        DesktopEncryptedVaultCodec.openAesGcmRaw(targetFile, ciphertext, keyProvider)
 }
 
 /**
@@ -108,10 +142,27 @@ class WindowsPreferencesStore internal constructor(
 
     /**
      * Opens the dedicated, sealed parental store (`parental-prefs.json`), first moving any legacy parental keys out
-     * of this shared store. DPAPI-protected on Windows; plaintext plus the sealed marker elsewhere.
+     * of this shared store. Sealed on ALL desktop OSes: DPAPI on Windows, OS-keyed AES-256-GCM on macOS/Linux.
      */
-    fun openParentalStore(paths: WindowsPlatformPaths): WindowsPreferencesStore =
-        openParentalStore(paths, if (Platform.isWindows()) DpapiParentalPayloadProtector else null)
+    fun openParentalStore(paths: WindowsPlatformPaths): WindowsPreferencesStore {
+        val os = paths.asDesktopPaths().os
+        val protector: PrefsPayloadProtector = if (Platform.isWindows() && os == DesktopOs.WINDOWS) {
+            DpapiParentalPayloadProtector
+        } else {
+            AesGcmParentalPayloadProtector(paths.parentalPrefsFile, os)
+        }
+        return openParentalStore(paths, protector)
+    }
+
+    /** Convenience overload accepting [DesktopPlatformPaths] directly. */
+    fun openParentalStore(paths: DesktopPlatformPaths): WindowsPreferencesStore {
+        val protector: PrefsPayloadProtector = if (Platform.isWindows() && paths.os == DesktopOs.WINDOWS) {
+            DpapiParentalPayloadProtector
+        } else {
+            AesGcmParentalPayloadProtector(paths.parentalPrefsFile, paths.os)
+        }
+        return openParentalStore(WindowsPlatformPaths.fromDesktopPaths(paths), protector)
+    }
 
     internal fun openParentalStore(paths: WindowsPlatformPaths, protector: PrefsPayloadProtector?): WindowsPreferencesStore {
         require(prefsFile.absoluteFile == paths.prefsFile.absoluteFile)
@@ -159,9 +210,21 @@ class WindowsPreferencesStore internal constructor(
 
     private fun readStoredFileFromDisk(file: File): StoredPrefsFile? {
         if (!file.isFile) return null
-        val raw = file.readText(Charsets.UTF_8)
+        val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return null
         if (raw.isBlank()) return null
-        return json.decodeFromString(StoredPrefsFile.serializer(), raw)
+        return try {
+            json.decodeFromString(StoredPrefsFile.serializer(), raw)
+        } catch (e: Throwable) {
+            // Only unsealed prefs.json quarantines and recovers cleanly; sealed parental stores use readSealedLocked()
+            // and always fail closed on decode failure.
+            if (seal != null) throw e
+            val backup = File(file.parentFile ?: File("."), "${file.name}.corrupt.${System.currentTimeMillis()}")
+            runCatching { Files.move(file.toPath(), backup.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
+            System.err.println(
+                "Dialbird: preferences file ${file.name} was corrupted (${e.javaClass.simpleName}); quarantined and reset.",
+            )
+            null
+        }
     }
 
     /** Reads one entry straight from disk under the file lock, without touching this instance's cache/listeners. */
@@ -197,8 +260,9 @@ class WindowsPreferencesStore internal constructor(
         val outer = runCatching { json.decodeFromString(StoredPrefsFile.serializer(), raw) }.getOrNull()
             ?: return SealedRead.Tampered
         if (outer.protection != null) {
-            if (outer.protection != PROTECTION_DPAPI) return SealedRead.Tampered
             val protector = sealing.protector ?: return SealedRead.Tampered
+            val acceptedTag = outer.protection == protector.protectionTag
+            if (!acceptedTag) return SealedRead.Tampered
             val inner = runCatching {
                 val clear = protector.unprotect(Base64.Default.decode(outer.payload.orEmpty()))
                 json.decodeFromString(StoredPrefsFile.serializer(), clear.decodeToString())
@@ -235,12 +299,13 @@ class WindowsPreferencesStore internal constructor(
                 StoredPrefsFile.serializer(),
                 StoredPrefsFile(
                     version = 2,
-                    protection = PROTECTION_DPAPI,
+                    protection = protector.protectionTag,
                     payload = Base64.Default.encode(protector.protect(inner.encodeToByteArray())),
                 ),
             )
         }
         WindowsDpapi.writeUtf8Atomic(prefsFile, encoded)
+        DesktopCredentialStore.applyPosixOwnerOnlyPermissions(prefsFile)
         if (hasVerifier) sealing.setSealed(true)
     }
 
@@ -340,9 +405,26 @@ class WindowsPreferencesStore internal constructor(
     }
 
     override fun edit(commit: Boolean, block: PreferencesEditor.() -> Unit): Boolean {
+        var rejectedTampered = false
         val changedKeys = synchronized(inProcessLock) {
             WindowsDpapi.withLockedFile(prefsFile) {
-                val diskEntries = readDiskEntriesLocked()
+                val sealing = seal
+                val diskEntries: HashMap<String, StoredEntry> = if (sealing != null) {
+                    when (val read = readSealedLocked(sealing)) {
+                        is SealedRead.Loaded -> HashMap(read.entries)
+                        SealedRead.Tampered -> {
+                            // Never overwrite a tampered parental store on disk or allow remove("verifier") to unseal it.
+                            entries = HashMap(failClosedEntries)
+                            lastLoadedStamp = currentFileStamp()
+                            lastStatMonoNs = System.nanoTime()
+                            lastSeenInProcessGen = inProcessGenerationFor(prefsPath).get()
+                            rejectedTampered = true
+                            return@withLockedFile emptySet()
+                        }
+                    }
+                } else {
+                    HashMap(readStoredFileFromDisk(prefsFile)?.entries.orEmpty())
+                }
                 val staged = HashMap(diskEntries)
                 val editor = object : PreferencesEditor {
                     override fun putBoolean(key: String, value: Boolean) = apply {
@@ -372,7 +454,6 @@ class WindowsPreferencesStore internal constructor(
                 editor.block()
                 val diff = (diskEntries.keys + staged.keys).filter { k -> diskEntries[k] != staged[k] }.toSet()
                 if (diff.isNotEmpty() || !prefsFile.exists()) {
-                    val sealing = seal
                     if (sealing != null) {
                         writeSealedLocked(sealing, staged)
                     } else {
@@ -390,6 +471,7 @@ class WindowsPreferencesStore internal constructor(
                 diff
             }
         }
+        if (rejectedTampered) return false
         if (changedKeys.isNotEmpty()) {
             listeners.forEach { listener -> runCatching { listener(changedKeys) } }
         }
@@ -399,7 +481,8 @@ class WindowsPreferencesStore internal constructor(
     companion object {
         /** Main-prefs marker: the parental store holds a PIN and is sealed (D-43). Never part of backups. */
         const val KEY_PARENTAL_STORE_SEALED = "parental_store_sealed"
-        private const val PROTECTION_DPAPI = "dpapi-v1"
+        internal const val PROTECTION_DPAPI = "dpapi-v1"
+        internal const val PROTECTION_AES_GCM = "aes-gcm-v1"
 
         /** Sentinel verifier that never matches a PIN (no salt), so a tampered store stays locked. */
         internal const val FAIL_CLOSED_VERIFIER = com.dialbird.app.data.config.ParentalControls.INTEGRITY_FAILED_VERIFIER

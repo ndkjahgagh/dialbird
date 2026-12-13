@@ -1,7 +1,5 @@
 package com.dialbird.app.windows.desktop.player
 
-import com.sun.jna.Callback
-import com.sun.jna.Library
 import com.sun.jna.Native
 import com.sun.jna.NativeLibrary
 import com.sun.jna.Platform
@@ -12,13 +10,19 @@ import com.sun.jna.win32.StdCallLibrary
 import com.sun.jna.win32.W32APIOptions
 import java.awt.Component
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.logging.Logger
 
 internal object Win32GlContext {
-    private const val WS_OVERLAPPEDWINDOW = 0x00CF0000
+    internal const val WS_POPUP = Int.MIN_VALUE // 0x80000000
+    internal const val WM_CLOSE = 0x0010
+    internal const val HWND_MESSAGE_VALUE = -3L
+    internal val HWND_MESSAGE: Pointer = Pointer.createConstant(HWND_MESSAGE_VALUE)
+
     private const val PFD_DRAW_TO_WINDOW = 0x00000004
     private const val PFD_SUPPORT_OPENGL = 0x00000020
     private const val PFD_DOUBLEBUFFER = 0x00000001
     private const val PFD_TYPE_RGBA = 0
+    private val log: Logger = Logger.getLogger("com.dialbird.app.gl.win32")
 
     @Structure.FieldOrder(
         "nSize", "nVersion", "dwFlags", "iPixelType", "cColorBits", "cRedBits", "cRedShift",
@@ -56,7 +60,7 @@ internal object Win32GlContext {
         @JvmField var dwDamageMask: Int = 0
     }
 
-    internal interface WndProcCallback : Callback {
+    internal interface WndProcCallback : StdCallLibrary.StdCallCallback {
         fun invoke(hwnd: Pointer?, uMsg: Int, wParam: Pointer?, lParam: Pointer?): Pointer?
     }
 
@@ -79,7 +83,7 @@ internal object Win32GlContext {
         @JvmField var hIconSm: Pointer? = null
     }
 
-    private interface User32Gl : StdCallLibrary {
+    internal interface User32Gl : StdCallLibrary {
         fun RegisterClassExW(lpwcx: WNDCLASSEXW): Short
         fun CreateWindowExW(
             dwExStyle: Int,
@@ -97,6 +101,7 @@ internal object Win32GlContext {
         ): Pointer?
         fun DefWindowProcW(hWnd: Pointer?, Msg: Int, wParam: Pointer?, lParam: Pointer?): Pointer?
         fun DestroyWindow(hWnd: Pointer?): Boolean
+        fun PostMessageW(hWnd: Pointer?, msg: Int, wParam: Pointer?, lParam: Pointer?): Boolean
         fun GetDC(hWnd: Pointer?): Pointer?
         fun ReleaseDC(hWnd: Pointer?, hDC: Pointer?): Int
 
@@ -132,14 +137,45 @@ internal object Win32GlContext {
     private const val ERROR_CLASS_ALREADY_EXISTS = 1410
     private const val WINDOW_CLASS = "DialbirdHiddenWglSurfaceClass"
     private val defWndProc = object : WndProcCallback {
-        override fun invoke(hwnd: Pointer?, uMsg: Int, wParam: Pointer?, lParam: Pointer?): Pointer? =
-            User32Gl.INSTANCE.DefWindowProcW(hwnd, uMsg, wParam, lParam)
+        override fun invoke(hwnd: Pointer?, uMsg: Int, wParam: Pointer?, lParam: Pointer?): Pointer? {
+            if (uMsg == WM_CLOSE && hwnd != null) {
+                runCatching { User32Gl.INSTANCE.DestroyWindow(hwnd) }
+                return null
+            }
+            return User32Gl.INSTANCE.DefWindowProcW(hwnd, uMsg, wParam, lParam)
+        }
     }
 
     fun resolveComponentHwnd(component: Component?): Long {
         if (!Platform.isWindows() || component == null || !component.isDisplayable) return 0L
         return runCatching { Native.getComponentID(component) }.getOrDefault(0L)
     }
+
+    internal fun destroyHiddenWindowForThread(
+        hwnd: Pointer,
+        ownerThreadId: Long,
+        currentThreadId: Long = Thread.currentThread().id,
+        destroyWindow: (Pointer) -> Boolean = { User32Gl.INSTANCE.DestroyWindow(it) },
+        postCloseMessage: (Pointer) -> Boolean = { User32Gl.INSTANCE.PostMessageW(it, WM_CLOSE, null, null) },
+    ): Boolean {
+        if (currentThreadId == ownerThreadId) {
+            return runCatching { destroyWindow(hwnd) }.getOrDefault(false)
+        }
+        log.warning(
+            "Win32GlContext.close() invoked cross-thread (ownerThread=$ownerThreadId, currentThread=$currentThreadId); posting WM_CLOSE instead of calling DestroyWindow directly",
+        )
+        return runCatching { postCloseMessage(hwnd) }.getOrDefault(false)
+    }
+
+    internal data class HiddenWindowCreationSpec(
+        val dwStyle: Int,
+        val hWndParent: Pointer,
+    )
+
+    internal fun hiddenWindowCreationSpec(): HiddenWindowCreationSpec = HiddenWindowCreationSpec(
+        dwStyle = WS_POPUP,
+        hWndParent = HWND_MESSAGE,
+    )
 
     /**
      * Offscreen WGL context + FBO + double-buffered PBO pipeline (`Approach A2 GL_PBO`)
@@ -150,6 +186,7 @@ internal object Win32GlContext {
         private val hdc: Pointer,
         val hglrc: Pointer,
         private val openGlLib: NativeLibrary,
+        internal val ownerThreadId: Long = Thread.currentThread().id,
     ) : DesktopGlContext {
         private val opengl32 = OpenGl32.INSTANCE
         private val closed = AtomicBoolean(false)
@@ -178,7 +215,7 @@ internal object Win32GlContext {
             val addr = wgl?.let { Pointer.nativeValue(it) } ?: 0L
             if (addr > 3L || addr < -1L) return wgl
             return runCatching { openGlLib.getGlobalVariableAddress(name) }.getOrNull()
-                ?: runCatching { openGlLib.getFunction(name) }.getOrNull()
+                ?: runCatching { openGlLib.getFunction(name, DesktopGlContext.glCallingConvention()) }.getOrNull()
         }
 
         override fun ensureSize(w: Int, h: Int): Boolean = !closed.get() && pipeline.ensureSize(w, h)
@@ -192,8 +229,9 @@ internal object Win32GlContext {
 
         override fun close() {
             if (!closed.compareAndSet(false, true)) return
+            val onOwnerThread = Thread.currentThread().id == ownerThreadId
             runCatching {
-                if (opengl32.wglMakeCurrent(hdc, hglrc)) {
+                if (onOwnerThread && opengl32.wglMakeCurrent(hdc, hglrc)) {
                     try {
                         pipeline.releaseTargets()
                     } finally {
@@ -203,7 +241,7 @@ internal object Win32GlContext {
                 opengl32.wglDeleteContext(hglrc)
             }
             runCatching { User32Gl.INSTANCE.ReleaseDC(hwnd, hdc) }
-            runCatching { User32Gl.INSTANCE.DestroyWindow(hwnd) }
+            destroyHiddenWindowForThread(hwnd = hwnd, ownerThreadId = ownerThreadId)
         }
     }
 
@@ -228,13 +266,15 @@ internal object Win32GlContext {
                     }
                 }
             }
+            val spec = hiddenWindowCreationSpec()
+            // Message-only window (HWND_MESSAGE + WS_POPUP) never receives or stalls HWND_BROADCAST messages.
             val hwnd = user32.CreateWindowExW(
                 0,
                 WString(WINDOW_CLASS),
                 WString("DialbirdOffscreenGL"),
-                WS_OVERLAPPEDWINDOW,
+                spec.dwStyle,
                 0, 0, 16, 16,
-                null, null, null, null,
+                spec.hWndParent, null, null, null,
             ) ?: return null
             val hdc = user32.GetDC(hwnd) ?: run {
                 user32.DestroyWindow(hwnd)
@@ -272,7 +312,13 @@ internal object Win32GlContext {
                 return null
             }
             val openGlLib = NativeLibrary.getInstance("opengl32")
-            val surface = OffscreenPboSurface(hwnd, hdc, hglrc, openGlLib)
+            val surface = OffscreenPboSurface(
+                hwnd = hwnd,
+                hdc = hdc,
+                hglrc = hglrc,
+                openGlLib = openGlLib,
+                ownerThreadId = Thread.currentThread().id,
+            )
             if (!surface.isReady) {
                 surface.close()
                 return null

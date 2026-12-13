@@ -1,18 +1,35 @@
 package com.dialbird.app.windows.desktop
 
+import com.dialbird.app.data.config.InMemoryPreferencesStore
+import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
+import com.dialbird.app.player.api.SlotPlaybackConfig
+import com.dialbird.app.recording.Recording
+import com.dialbird.app.windows.agent.DesktopDvrScheduler
+import com.dialbird.app.windows.agent.SchedulerReconcileResult
+import com.dialbird.app.windows.agent.WindowsRecordingStorage
 import com.dialbird.app.windows.desktop.player.LibMpvNative
+import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
 import com.dialbird.app.windows.desktop.player.WindowsSavedRecordingPlayer
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.net.URI
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 class WindowsPlatformBridgeAndHostsTest {
 
@@ -129,5 +146,284 @@ class WindowsPlatformBridgeAndHostsTest {
         assertEquals(2, fields.size)
         assertEquals("Accept: text/html,application/xhtml+xmlX-Injected: evil", fields[0])
         assertEquals("X-Test: val1, val2", fields[1])
+    }
+
+    @Test
+    fun readBundledResourceTextBlocksTraversalDrivePathsControlsAndSymlinks() {
+        val tempRoot = Files.createTempDirectory("dialbird-bundled-res-").toFile()
+        try {
+            val baseDir = File(tempRoot, "app").apply { mkdirs() }
+            val licensesDir = File(baseDir, "licenses").apply { mkdirs() }
+            File(licensesDir, "THIRD-PARTY-NOTICES.txt").writeText("Valid notice", Charsets.UTF_8)
+            val outsideSecret = File(tempRoot, "secret.txt").apply { writeText("TOP SECRET", Charsets.UTF_8) }
+
+            assertEquals(
+                "Valid notice",
+                WindowsPlatformUiBridge.readBundledResourceTextFromDirs(
+                    assetPath = "licenses/THIRD-PARTY-NOTICES.txt",
+                    baseDirs = listOf(baseDir),
+                    allowClasspath = false,
+                ),
+            )
+
+            val forbiddenPaths = listOf(
+                "../secret.txt",
+                "..\\secret.txt",
+                "licenses/../../secret.txt",
+                "licenses/..\\..\\secret.txt",
+                "C:\\Windows\\win.ini",
+                "C:/Windows/win.ini",
+                "/etc/passwd",
+                "licenses/evil\u0000.txt",
+                "licenses/sub/nested.txt",
+                "prefs.json",
+                "desktop-ui.wakeup",
+                outsideSecret.absolutePath,
+            )
+            for (bad in forbiddenPaths) {
+                assertNull(
+                    "VP1-DSK-01: path '$bad' must be rejected",
+                    WindowsPlatformUiBridge.readBundledResourceTextFromDirs(
+                        assetPath = bad,
+                        baseDirs = listOf(baseDir),
+                        allowClasspath = false,
+                    ),
+                )
+            }
+
+            // Symlink escaping baseDir must be rejected even if its filename is allow-listed.
+            val symlinkTarget = File(licensesDir, "symlinked.txt").toPath()
+            val symlinkCreated = runCatching {
+                Files.createSymbolicLink(symlinkTarget, outsideSecret.toPath())
+                true
+            }.getOrDefault(false)
+            if (symlinkCreated) {
+                assertNull(
+                    "VP1-DSK-01: symlinked bundled file must be rejected",
+                    WindowsPlatformUiBridge.readBundledResourceTextFromDirs(
+                        assetPath = "licenses/symlinked.txt",
+                        baseDirs = listOf(baseDir),
+                        allowClasspath = false,
+                    ),
+                )
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun multiViewVolumeScrollToZeroAndBackUpUnmutesFocusedAudioTileAndSyncVolumeIsLazy() = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-mv-vol-").toFile()
+        val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+        val prefs = InMemoryPreferencesStore()
+        val engine = LibMpvPlaybackEngine(paths = paths)
+        engine.nativeInitHookForTest = { throw UnsatisfiedLinkError("test: no native libmpv") }
+        val bridge = WindowsPlatformUiBridge(
+            localeHost = WindowsLocaleHost(prefs) {},
+            playbackEngine = engine,
+            initialDirProvider = { paths.recordingsDir },
+            prefs = prefs,
+        )
+        try {
+            // VP2-DSK-05: syncSlotVolume(0) at startup must NOT eagerly allocate slot 0.
+            bridge.syncSlotVolume(0)
+            assertFalse("syncSlotVolume(0) must not eagerly allocate slot 0", engine.hasSlot(0))
+
+            // Open two Multi-View slots (0 and 1), focus audio on slot 1.
+            val req = com.dialbird.app.data.config.ResolvedPlaybackRequest(
+                url = "http://192.168.1.50:8080/live/ch.ts",
+                userAgent = "DialbirdTest",
+                allowPrivateLan = true,
+            )
+            engine.acquireSlot(0).open(req, SlotPlaybackConfig(channelId = "ch-0", isLive = true, isMultiView = true))
+            engine.acquireSlot(1).open(req, SlotPlaybackConfig(channelId = "ch-1", isLive = true, isMultiView = true))
+            engine.setFocusedAudioSlot(1)
+            assertEquals(1, engine.focusedAudioSlotId())
+
+            // Scroll down to 0% -> mutes all slots.
+            bridge.setMediaVolumeFraction(0f)
+            assertTrue(engine.getSlotMute(0))
+            assertTrue(engine.getSlotMute(1))
+
+            // VP1-DSK-06: scrolling back above 0% must unmute the focused audio tile (1) while keeping tile 0 muted.
+            bridge.setMediaVolumeFraction(0.5f)
+            assertTrue("unfocused Multi-View tile stays muted", engine.getSlotMute(0))
+            assertFalse("focused Multi-View audio tile must unmute when volume scrolls above 0%", engine.getSlotMute(1))
+        } finally {
+            bridge.close()
+            engine.releaseAll()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun folderPickerScriptIncludesOwnerHwndAndParsesLastResultLine() {
+        val withOwner = Win32WindowStyle.buildDirectoryPickerPowerShellLines(hasInitialDir = true, hasOwnerHwnd = true)
+            .joinToString("\n")
+        assertTrue(withOwner.contains("IWin32Window"))
+        assertTrue(withOwner.contains("DIALBIRD_OWNER_HWND"))
+
+        val noisyStdout = "WARNING: Profile initialized\nSome module banner\nOK:C:\\Recordings\\Dialbird\n"
+        val (completed, dir) = Win32WindowStyle.parseDirectoryPickerOutput(noisyStdout)
+        assertTrue(completed)
+        assertEquals(File("C:\\Recordings\\Dialbird"), dir)
+
+        val (cancelled, cancelDir) = Win32WindowStyle.parseDirectoryPickerOutput("banner\nCANCEL\n")
+        assertTrue(cancelled)
+        assertNull(cancelDir)
+    }
+
+    @Test
+    fun reconcileAlarmsAndRecordingsPreservesActiveIdsAndSerializesConcurrentRuns() = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-reconcile-active-").toFile()
+        val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+        val prefs = WindowsPreferencesStore(paths).apply {
+            edit { putBoolean("module_dvr_enabled", true) }
+        }
+        val db = DialbirdDatabase.buildJvmDatabase(paths.databaseFile)
+        val recordedActiveIds = CopyOnWriteArrayList<Set<String>>()
+        val inFlight = AtomicInteger(0)
+        val maxConcurrent = AtomicInteger(0)
+        val fakeScheduler = object : DesktopDvrScheduler {
+            override fun recordingTaskName(recordingId: String, prefix: String): String = "$prefix$recordingId"
+            override fun logonRecoveryTaskName(): String = "DVR_LOGON"
+            override fun scheduleRecordingTask(
+                recordingId: String,
+                startEpochMs: Long,
+                taskName: String,
+                wakeToRun: Boolean,
+                allowLoopback: Boolean,
+            ): Result<String> = Result.success(taskName)
+            override fun registerLogonRecoveryTask(): Result<String> = Result.success("DVR_LOGON")
+            override fun runTaskNow(taskName: String): Result<Unit> = Result.success(Unit)
+            override fun queryTaskExists(taskName: String): Boolean = true
+            override fun deleteTask(taskName: String): Boolean = true
+            override fun reconcileRecordingTasks(
+                desiredSchedules: Map<String, Long>,
+                activeRecordingIds: Set<String>,
+                wakeToRun: Boolean,
+                allowLoopback: Boolean,
+                desiredEnds: Map<String, Long>,
+            ): SchedulerReconcileResult {
+                val cur = inFlight.incrementAndGet()
+                maxConcurrent.accumulateAndGet(cur, ::maxOf)
+                try {
+                    Thread.sleep(50L)
+                    recordedActiveIds.add(activeRecordingIds)
+                    return SchedulerReconcileResult()
+                } finally {
+                    inFlight.decrementAndGet()
+                }
+            }
+        }
+        val activeLock = WindowsRecordingStorage.tryAcquireRecordingLock(paths, "rec-active-1")
+        try {
+            assertNotNull("recording lock must be acquired to simulate active capture", activeLock)
+            val now = System.currentTimeMillis()
+            db.recordingDao().upsert(
+                Recording(
+                    id = "rec-active-1",
+                    channelId = "ch-1",
+                    sourceId = "src-1",
+                    channelTitle = "News",
+                    groupKey = "g",
+                    feedKey = "f",
+                    title = "Live Broadcast",
+                    startMs = now - 60_000L,
+                    endMs = now + 600_000L,
+                    status = Recording.ACTIVE,
+                ),
+            )
+            val host = WindowsStorePlatformHost(
+                paths = paths,
+                prefs = prefs,
+                scheduler = fakeScheduler,
+                dbProvider = { db },
+            )
+            val a = async { host.reconcileAlarmsAndRecordings() }
+            val b = async { host.reconcileAlarmsAndRecordings() }
+            a.await()
+            b.await()
+
+            assertEquals("VP2-DSK-01: reconcileMutex must serialize concurrent invocations", 1, maxConcurrent.get())
+            assertTrue(recordedActiveIds.isNotEmpty())
+            assertTrue(
+                "VP2-DSK-01: STILL_RUNNING recording ID must be passed in activeRecordingIds (got $recordedActiveIds)",
+                recordedActiveIds.all { "rec-active-1" in it },
+            )
+        } finally {
+            activeLock?.close()
+            db.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun desktopExtraOssComponentsCoverAllBundledNativeLibrariesAndInventory() {
+        val names = WindowsPlatformUiBridge.DESKTOP_EXTRA_OSS_COMPONENTS.map { it.name.lowercase() }
+        val required = listOf(
+            "libmpv",
+            "ffmpeg",
+            "libplacebo",
+            "libbluray",
+            "libudfread",
+            "fribidi",
+            "libass",
+            "freetype",
+            "fontconfig",
+            "harfbuzz",
+            "expat",
+            "libunibreak",
+        )
+        for (lib in required) {
+            assertTrue("VP2-DSK-11: DESKTOP_EXTRA_OSS_COMPONENTS missing '$lib'", names.any { lib in it })
+        }
+
+        val invFile = listOf(
+            File("src/main/resources/licenses/WINDOWS-NATIVE-INVENTORY.json"),
+            File("app-desktop/src/main/resources/licenses/WINDOWS-NATIVE-INVENTORY.json"),
+        ).first { it.isFile }
+        val lgplKeys = Json.parseToJsonElement(invFile.readText(Charsets.UTF_8))
+            .jsonObject.getValue("lgpl_components").jsonObject.keys
+        for (key in lgplKeys) {
+            assertTrue("inventory component '$key' must appear in DESKTOP_EXTRA_OSS_COMPONENTS", names.any { key.lowercase() in it })
+        }
+    }
+
+    @Test
+    fun bootCountIsPositiveAndStableAcrossHostInstancesAndNonWindowsPlexSmbProbesViaSmbClient() = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-bootcount-").toFile()
+        try {
+            val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+            val prefs = WindowsPreferencesStore(paths)
+            val host1 = WindowsStorePlatformHost(paths = paths, prefs = prefs)
+            val host2 = WindowsStorePlatformHost(paths = paths, prefs = prefs)
+            assertTrue("bootCount must be positive", host1.bootCount() > 0)
+            assertEquals("bootCount must stay stable across instances on same OS boot", host1.bootCount(), host2.bootCount())
+            assertTrue(host1.elapsedRealtimeMs() >= 0L)
+
+            val probed = mutableListOf<Triple<String, String, Boolean>>()
+            val linuxPlex = WindowsPlexPlatform(
+                storePlatform = host1,
+                osProvider = { DesktopOs.LINUX },
+                smbClientProbe = { cfg, rel, isConn ->
+                    probed += Triple("${cfg.host}/${cfg.share}", rel, isConn)
+                    true
+                },
+            )
+            assertTrue(
+                linuxPlex.probeSmbShare(
+                    config = PlexConfig(smbUsername = "u", smbPassword = "p"),
+                    host = "192.168.1.50",
+                    shareName = "media",
+                    relativePath = "Movies/Film.mkv",
+                    isConnectivityProbe = false,
+                ),
+            )
+            assertEquals(listOf(Triple("192.168.1.50/media", "Movies/Film.mkv", false)), probed)
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

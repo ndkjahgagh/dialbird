@@ -112,9 +112,6 @@ object DispatcharrUrls : DispatcharrUrlsBase() {
     fun tokenUrl(cfg: DispatcharrConfig): String =
         baseBuilder(cfg).addPathSegments("api/accounts/token/").build().toString()
 
-    fun tokenRefreshUrl(cfg: DispatcharrConfig): String =
-        baseBuilder(cfg).addPathSegments("api/accounts/token/refresh/").build().toString()
-
     fun meUrl(cfg: DispatcharrConfig): String =
         baseBuilder(cfg).addPathSegments("api/accounts/users/me/").build().toString()
 

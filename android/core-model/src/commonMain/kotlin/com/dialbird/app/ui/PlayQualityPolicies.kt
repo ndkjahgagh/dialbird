@@ -71,13 +71,13 @@ object PlayQualityPolicies {
         )
     }
 
-    /** When user hasn't customized in-app captions, honor Android's system CaptioningManager style. */
+    /** When user hasn't customized in-app caption styling, honor Android's system CaptioningManager style (ignoring lip-sync offset). */
     fun shouldFollowSystemCaptions(prefs: CaptionStylePrefs): Boolean =
-        prefs.normalized() == CaptionStylePrefs()
+        prefs.normalized().copy(offsetMs = 0L) == CaptionStylePrefs()
 
     /** Caps non-TV Large/Extra-Large desktop & tablet forms/grids so controls never stretch wall-to-wall. */
     fun largeScreenContentMaxWidthDp(isTvDevice: Boolean, windowWidthDp: Float): Float? =
-        if (!isTvDevice && windowWidthDp >= LARGE_SCREEN_BREAKPOINT_DP) {
+        if (!isTvDevice && windowWidthDp.isFinite() && windowWidthDp >= LARGE_SCREEN_BREAKPOINT_DP) {
             LARGE_SCREEN_MAX_CONTENT_WIDTH_DP
         } else {
             null

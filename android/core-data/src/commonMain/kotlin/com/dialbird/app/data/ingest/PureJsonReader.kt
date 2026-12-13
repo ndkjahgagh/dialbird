@@ -25,7 +25,12 @@ enum class PureJsonToken {
 internal class PureJsonReader(
     private val source: BufferedSource,
     private val lenient: Boolean = true,
+    private val maxStringChars: Int = DEFAULT_MAX_STRING_CHARS,
 ) : Closeable {
+    private val buf = ByteArray(8192)
+    private var pos = 0
+    private var limit = 0
+    private var rawEof = false
     private var stack = IntArray(32)
     private var stackSize = 0
     private var peeked = PEEKED_NONE
@@ -103,6 +108,24 @@ internal class PureJsonReader(
         return result
     }
 
+    /**
+     * Reads at most [maxChars] characters of the next string/number token and drains any remaining
+     * characters of that token without allocating them on the heap.
+     */
+    fun nextStringTruncated(maxChars: Int): String {
+        val cap = maxChars.coerceAtLeast(0)
+        val result = when (val p = effectivePeek()) {
+            PEEKED_UNQUOTED -> nextUnquotedValue(truncateAt = cap)
+            PEEKED_SINGLE_QUOTED -> nextQuotedValue('\'', truncateAt = cap)
+            PEEKED_DOUBLE_QUOTED -> nextQuotedValue('"', truncateAt = cap)
+            PEEKED_NUMBER -> (peekedString ?: throw IOException("Missing number token")).take(cap)
+            else -> throw IOException("Expected a string but was ${peek()} ($p)")
+        }
+        peeked = PEEKED_NONE
+        peekedString = null
+        return result
+    }
+
     fun nextBoolean(): Boolean {
         val p = effectivePeek()
         peeked = PEEKED_NONE
@@ -135,9 +158,9 @@ internal class PureJsonReader(
                     stackSize--
                     count--
                 }
-                PEEKED_UNQUOTED_NAME, PEEKED_UNQUOTED -> nextUnquotedValue()
-                PEEKED_SINGLE_QUOTED_NAME, PEEKED_SINGLE_QUOTED -> nextQuotedValue('\'')
-                PEEKED_DOUBLE_QUOTED_NAME, PEEKED_DOUBLE_QUOTED -> nextQuotedValue('"')
+                PEEKED_UNQUOTED_NAME, PEEKED_UNQUOTED -> skipUnquotedValue()
+                PEEKED_SINGLE_QUOTED_NAME, PEEKED_SINGLE_QUOTED -> skipQuotedValue('\'')
+                PEEKED_DOUBLE_QUOTED_NAME, PEEKED_DOUBLE_QUOTED -> skipQuotedValue('"')
                 PEEKED_NUMBER -> peekedString = null
                 PEEKED_EOF -> {
                     peeked = PEEKED_NONE
@@ -152,12 +175,17 @@ internal class PureJsonReader(
     override fun close() {
         peeked = PEEKED_NONE
         stackSize = 0
+        pos = 0
+        limit = 0
         runCatching { source.close() }
     }
 
     private fun pushScope(newTop: Int) {
+        if (stackSize > MAX_NESTING_DEPTH) {
+            throw IOException("JSON nesting depth exceeds $MAX_NESTING_DEPTH")
+        }
         if (stackSize == stack.size) {
-            stack = stack.copyOf(stackSize * 2)
+            stack = stack.copyOf(minOf(stackSize * 2, MAX_NESTING_DEPTH + 1))
         }
         stack[stackSize++] = newTop
     }
@@ -214,7 +242,7 @@ internal class PureJsonReader(
                 }
                 '}'.code -> {
                     consumeByte()
-                    if (peekStack != NONEMPTY_OBJECT) {
+                    if (peekStack != NONEMPTY_OBJECT || lenient) {
                         PEEKED_END_OBJECT.also { peeked = it }
                     } else {
                         throw IOException("Expected name")
@@ -236,7 +264,7 @@ internal class PureJsonReader(
             if (c != ':'.code) {
                 if (c == '='.code) {
                     checkLenient()
-                    if (source.request(1) && peekByte() == '>'.code) consumeByte()
+                    if (ensureBuffered(1) && peekByte() == '>'.code) consumeByte()
                 } else {
                     throw IOException("Expected ':'")
                 }
@@ -264,7 +292,7 @@ internal class PureJsonReader(
         if (c < 0) return PEEKED_EOF.also { peeked = it }
         when (c) {
             ']'.code -> {
-                if (peekStack == EMPTY_ARRAY) {
+                if (peekStack == EMPTY_ARRAY || (peekStack == NONEMPTY_ARRAY && lenient)) {
                     consumeByte()
                     return PEEKED_END_ARRAY.also { peeked = it }
                 }
@@ -320,36 +348,36 @@ internal class PureJsonReader(
             else -> return null
         }
         val length = kw.length
-        if (!source.request(length.toLong())) return null
+        if (!ensureBuffered(length)) return null
         for (i in 0 until length) {
-            val b = source.buffer[i.toLong()].toInt() and 0xFF
+            val b = buf[pos + i].toInt() and 0xFF
             if (b != kw[i].code && b != kwUpper[i].code) return null
         }
-        if (source.request((length + 1).toLong()) && isLiteralChar(source.buffer[length.toLong()].toInt() and 0xFF)) {
+        if (ensureBuffered(length + 1) && isLiteralChar(buf[pos + length].toInt() and 0xFF)) {
             return null
         }
-        source.skip(length.toLong())
+        pos += length
         peeked = peeking
         return peeking
     }
 
     private fun peekNumber(): Int? {
-        if (!source.request(1)) return null
-        val c0 = source.buffer[0].toInt() and 0xFF
+        if (!ensureBuffered(1)) return null
+        val c0 = buf[pos].toInt() and 0xFF
         if (c0 !in '0'.code..'9'.code && c0 != '-'.code) return null
-        var idx = 0L
-        while (source.request(idx + 1)) {
-            val b = source.buffer[idx].toInt() and 0xFF
+        var len = 0
+        while (ensureBuffered(len + 1)) {
+            val b = buf[pos + len].toInt() and 0xFF
             if (!isLiteralChar(b)) break
-            idx++
-            if (idx > 64) return null
+            len++
+            if (len > 64) return null
         }
-        if (idx == 0L) return null
-        val candidate = buildString(idx.toInt()) {
-            for (k in 0 until idx.toInt()) append((source.buffer[k.toLong()].toInt() and 0xFF).toChar())
+        if (len == 0) return null
+        val candidate = buildString(len) {
+            for (k in 0 until len) append((buf[pos + k].toInt() and 0xFF).toChar())
         }
         if (!isValidJsonNumber(candidate)) return null
-        source.skip(idx)
+        pos += len
         peekedString = candidate
         peeked = PEEKED_NUMBER
         return PEEKED_NUMBER
@@ -381,53 +409,183 @@ internal class PureJsonReader(
         return i == s.length
     }
 
-    private fun nextQuotedValue(quote: Char): String {
-        val sb = StringBuilder(32)
+    private fun nextQuotedValue(quote: Char, truncateAt: Int = -1): String {
+        val quoteByte = quote.code
+        val sb = StringBuilder(if (truncateAt in 0..32) truncateAt else 32)
         while (true) {
-            if (!source.request(1)) throw IOException("Unterminated string")
-            val first = source.buffer[0].toInt() and 0xFF
+            if (pos >= limit && !ensureBuffered(1)) throw IOException("Unterminated string")
+            val start = pos
+            while (pos < limit) {
+                val b = buf[pos].toInt()
+                if (b < 0 || b == quoteByte || b == '\\'.code) break
+                pos++
+            }
+            if (pos > start) {
+                val runLen = pos - start
+                if (truncateAt >= 0) {
+                    val take = minOf(runLen, truncateAt - sb.length)
+                    for (i in 0 until take) sb.append(buf[start + i].toChar())
+                    if (sb.length >= truncateAt) {
+                        skipQuotedValue(quote)
+                        return sb.toString()
+                    }
+                } else {
+                    if (sb.length + runLen > maxStringChars) {
+                        throw IOException("JSON string exceeds $maxStringChars character limit")
+                    }
+                    for (i in 0 until runLen) sb.append(buf[start + i].toChar())
+                }
+            }
+            if (pos >= limit) continue
+            val b0 = buf[pos].toInt() and 0xFF
             when {
-                first == quote.code -> {
-                    source.skip(1)
+                b0 == quoteByte -> {
+                    pos++
                     return sb.toString()
                 }
-                first == '\\'.code -> {
-                    source.skip(1)
-                    sb.appendCodePointCompat(readEscapeCharacter())
-                }
-                first < 0x80 -> {
-                    source.skip(1)
-                    sb.append(first.toChar())
+                b0 == '\\'.code -> {
+                    pos++
+                    val esc = readEscapeCharacter()
+                    if (truncateAt >= 0) {
+                        if (sb.length < truncateAt) sb.append(esc.toChar())
+                        if (sb.length >= truncateAt) {
+                            skipQuotedValue(quote)
+                            return sb.toString()
+                        }
+                    } else {
+                        if (sb.length >= maxStringChars) {
+                            throw IOException("JSON string exceeds $maxStringChars character limit")
+                        }
+                        sb.append(esc.toChar())
+                    }
                 }
                 else -> {
-                    sb.appendCodePointCompat(source.readUtf8CodePoint())
+                    val cp = readUtf8CodePointFromBuf()
+                    val needed = if (cp in 0x10000..0x10FFFF) 2 else 1
+                    if (truncateAt >= 0) {
+                        if (sb.length + needed <= truncateAt) {
+                            appendUtf16CodePoint(sb, cp)
+                            if (sb.length >= truncateAt) {
+                                skipQuotedValue(quote)
+                                return sb.toString()
+                            }
+                        } else {
+                            skipQuotedValue(quote)
+                            return sb.toString()
+                        }
+                    } else {
+                        if (sb.length + needed > maxStringChars) {
+                            throw IOException("JSON string exceeds $maxStringChars character limit")
+                        }
+                        appendUtf16CodePoint(sb, cp)
+                    }
                 }
             }
         }
     }
 
-    private fun nextUnquotedValue(): String {
-        val sb = StringBuilder(32)
-        while (source.request(1)) {
-            val b = peekByte()
-            if (!isLiteralChar(b)) break
-            if (b < 0x80) {
-                consumeByte()
-                sb.append(b.toChar())
+    private fun skipQuotedValue(quote: Char) {
+        val quoteByte = quote.code
+        var skipped = 0L
+        while (true) {
+            if (pos >= limit && !ensureBuffered(1)) throw IOException("Unterminated string")
+            val start = pos
+            while (pos < limit) {
+                val b = buf[pos].toInt() and 0xFF
+                if (b == quoteByte) {
+                    pos++
+                    return
+                }
+                if (b == '\\'.code) {
+                    pos++
+                    readEscapeCharacter()
+                    break
+                }
+                pos++
+            }
+            skipped += (pos - start)
+            if (skipped >= 65_536L) {
+                skipped = 0L
+                SyncRequests.checkActive()
+            }
+        }
+    }
+
+    private fun nextUnquotedValue(truncateAt: Int = -1): String {
+        val sb = StringBuilder(if (truncateAt in 0..32) truncateAt else 32)
+        while (pos < limit || ensureBuffered(1)) {
+            val start = pos
+            while (pos < limit) {
+                val b = buf[pos].toInt()
+                if (b < 0 || !isLiteralChar(b)) break
+                pos++
+            }
+            if (pos > start) {
+                val runLen = pos - start
+                if (truncateAt >= 0) {
+                    val take = minOf(runLen, truncateAt - sb.length)
+                    for (i in 0 until take) sb.append(buf[start + i].toChar())
+                    if (sb.length >= truncateAt) {
+                        skipUnquotedValue()
+                        return sb.toString()
+                    }
+                } else {
+                    if (sb.length + runLen > maxStringChars) {
+                        throw IOException("JSON string exceeds $maxStringChars character limit")
+                    }
+                    for (i in 0 until runLen) sb.append(buf[start + i].toChar())
+                }
+            }
+            if (pos >= limit) continue
+            val b0 = buf[pos].toInt() and 0xFF
+            if (!isLiteralChar(b0)) break
+            val cp = readUtf8CodePointFromBuf()
+            val needed = if (cp in 0x10000..0x10FFFF) 2 else 1
+            if (truncateAt >= 0) {
+                if (sb.length + needed <= truncateAt) {
+                    appendUtf16CodePoint(sb, cp)
+                    if (sb.length >= truncateAt) {
+                        skipUnquotedValue()
+                        return sb.toString()
+                    }
+                } else {
+                    skipUnquotedValue()
+                    return sb.toString()
+                }
             } else {
-                sb.appendCodePointCompat(source.readUtf8CodePoint())
+                if (sb.length + needed > maxStringChars) {
+                    throw IOException("JSON string exceeds $maxStringChars character limit")
+                }
+                appendUtf16CodePoint(sb, cp)
             }
         }
         return sb.toString()
     }
 
+    private fun skipUnquotedValue() {
+        var skipped = 0L
+        while (pos < limit || ensureBuffered(1)) {
+            val start = pos
+            while (pos < limit && isLiteralChar(buf[pos].toInt() and 0xFF)) {
+                pos++
+            }
+            val moved = pos - start
+            if (moved == 0) break
+            skipped += moved
+            if (skipped >= 65_536L) {
+                skipped = 0L
+                SyncRequests.checkActive()
+            }
+        }
+    }
+
     private fun readEscapeCharacter(): Int {
-        if (!source.request(1)) throw IOException("Unterminated escape sequence")
+        if (!ensureBuffered(1)) throw IOException("Unterminated escape sequence")
         return when (val esc = consumeByte()) {
             'u'.code -> {
                 var result = 0
                 repeat(4) {
-                    if (!source.request(1)) throw IOException("Unterminated unicode escape")
+                    if (!ensureBuffered(1)) throw IOException("Unterminated unicode escape")
                     val d = consumeByte().toChar().digitToIntOrNull(16) ?: throw IOException("Invalid \\u escape")
                     result = (result shl 4) or d
                 }
@@ -446,89 +604,178 @@ internal class PureJsonReader(
         }
     }
 
-    private fun peekByte(): Int = if (source.request(1)) source.buffer[0].toInt() and 0xFF else -1
+    private fun readUtf8CodePointFromBuf(): Int {
+        if (!ensureBuffered(1)) return 0xFFFD
+        val b0 = buf[pos].toInt() and 0xFF
+        if (b0 < 0x80) {
+            pos++
+            return b0
+        }
+        val expectedLen = when {
+            (b0 and 0xE0) == 0xC0 -> 2
+            (b0 and 0xF0) == 0xE0 -> 3
+            (b0 and 0xF8) == 0xF0 -> 4
+            else -> {
+                pos++
+                return 0xFFFD
+            }
+        }
+        if (!ensureBuffered(expectedLen)) {
+            pos++
+            while (pos < limit && ((buf[pos].toInt() and 0xC0) == 0x80)) pos++
+            return 0xFFFD
+        }
+        val b1 = buf[pos + 1].toInt() and 0xFF
+        if ((b1 and 0xC0) != 0x80) {
+            pos++
+            return 0xFFFD
+        }
+        return when (expectedLen) {
+            2 -> {
+                pos += 2
+                val cp = ((b0 and 0x1F) shl 6) or (b1 and 0x3F)
+                if (cp >= 0x80) cp else 0xFFFD
+            }
+            3 -> {
+                val b2 = buf[pos + 2].toInt() and 0xFF
+                if ((b2 and 0xC0) != 0x80) {
+                    pos += 2
+                    0xFFFD
+                } else {
+                    pos += 3
+                    val cp = ((b0 and 0x0F) shl 12) or ((b1 and 0x3F) shl 6) or (b2 and 0x3F)
+                    if (cp >= 0x800 && cp !in 0xD800..0xDFFF) cp else 0xFFFD
+                }
+            }
+            else -> {
+                val b2 = buf[pos + 2].toInt() and 0xFF
+                if ((b2 and 0xC0) != 0x80) {
+                    pos += 2
+                    0xFFFD
+                } else {
+                    val b3 = buf[pos + 3].toInt() and 0xFF
+                    if ((b3 and 0xC0) != 0x80) {
+                        pos += 3
+                        0xFFFD
+                    } else {
+                        pos += 4
+                        val cp = ((b0 and 0x07) shl 18) or ((b1 and 0x3F) shl 12) or ((b2 and 0x3F) shl 6) or (b3 and 0x3F)
+                        if (cp in 0x10000..0x10FFFF) cp else 0xFFFD
+                    }
+                }
+            }
+        }
+    }
 
-    private fun consumeByte(): Int = source.readByte().toInt() and 0xFF
+    private fun ensureBuffered(minBytes: Int): Boolean {
+        if (limit - pos >= minBytes) return true
+        if (rawEof) return false
+        val rem = limit - pos
+        if (pos > 0) {
+            if (rem > 0) buf.copyInto(buf, destinationOffset = 0, startIndex = pos, endIndex = limit)
+            pos = 0
+            limit = rem
+        }
+        while (limit < minBytes) {
+            val n = source.read(buf, limit, buf.size - limit)
+            if (n < 0) {
+                rawEof = true
+                return false
+            }
+            if (n == 0) continue
+            limit += n
+        }
+        return true
+    }
+
+    private fun peekByte(): Int = if (pos < limit || ensureBuffered(1)) buf[pos].toInt() and 0xFF else -1
+
+    private fun consumeByte(): Int {
+        if (pos >= limit && !ensureBuffered(1)) throw IOException("End of JSON input")
+        return buf[pos++].toInt() and 0xFF
+    }
 
     private fun skipUtf8Bom() {
-        if (source.request(3) &&
-            source.buffer[0] == 0xEF.toByte() &&
-            source.buffer[1] == 0xBB.toByte() &&
-            source.buffer[2] == 0xBF.toByte()
+        if (ensureBuffered(3) &&
+            buf[pos] == 0xEF.toByte() &&
+            buf[pos + 1] == 0xBB.toByte() &&
+            buf[pos + 2] == 0xBF.toByte()
         ) {
-            source.skip(3)
+            pos += 3
         }
     }
 
     private fun consumeLenientNonExecutePrefix() {
         // Gson consumes optional ")]}'\n" (or CRLF variant) non-execute prefix in lenient mode
-        if (source.request(5) &&
-            source.buffer[0] == ')'.code.toByte() &&
-            source.buffer[1] == ']'.code.toByte() &&
-            source.buffer[2] == '}'.code.toByte() &&
-            source.buffer[3] == '\''.code.toByte()
+        if (ensureBuffered(5) &&
+            buf[pos] == ')'.code.toByte() &&
+            buf[pos + 1] == ']'.code.toByte() &&
+            buf[pos + 2] == '}'.code.toByte() &&
+            buf[pos + 3] == '\''.code.toByte()
         ) {
-            if (source.buffer[4] == '\n'.code.toByte()) {
-                source.skip(5)
-            } else if (source.request(6) &&
-                source.buffer[4] == '\r'.code.toByte() &&
-                source.buffer[5] == '\n'.code.toByte()
+            if (buf[pos + 4] == '\n'.code.toByte()) {
+                pos += 5
+            } else if (ensureBuffered(6) &&
+                buf[pos + 4] == '\r'.code.toByte() &&
+                buf[pos + 5] == '\n'.code.toByte()
             ) {
-                source.skip(6)
+                pos += 6
             }
         }
     }
 
-    /** Leaves the returned non-whitespace byte buffered as `source.buffer[0]`. */
+    /** Leaves the returned non-whitespace byte buffered at `buf[pos]`. */
     private fun nextNonWhitespace(throwOnEof: Boolean): Int {
-        while (source.request(1)) {
-            val c = peekByte()
-            if (c == '\n'.code || c == ' '.code || c == '\r'.code || c == '\t'.code) {
-                consumeByte()
-                continue
-            }
-            if (c == '/'.code && source.request(2)) {
-                val second = source.buffer[1].toInt() and 0xFF
-                when (second) {
-                    '*'.code -> {
-                        checkLenient()
-                        source.skip(2)
-                        skipCStyleComment()
-                        continue
-                    }
-                    '/'.code -> {
-                        checkLenient()
-                        source.skip(2)
-                        skipToEndOfLine()
-                        continue
-                    }
-                    else -> return c
+        while (pos < limit || ensureBuffered(1)) {
+            while (pos < limit) {
+                val c = buf[pos].toInt() and 0xFF
+                if (c == '\n'.code || c == ' '.code || c == '\r'.code || c == '\t'.code) {
+                    pos++
+                    continue
                 }
+                if (c == '/'.code && ensureBuffered(2)) {
+                    val second = buf[pos + 1].toInt() and 0xFF
+                    when (second) {
+                        '*'.code -> {
+                            checkLenient()
+                            pos += 2
+                            skipCStyleComment()
+                            continue
+                        }
+                        '/'.code -> {
+                            checkLenient()
+                            pos += 2
+                            skipToEndOfLine()
+                            continue
+                        }
+                        else -> return c
+                    }
+                }
+                if (c == '#'.code) {
+                    checkLenient()
+                    pos++
+                    skipToEndOfLine()
+                    continue
+                }
+                return c
             }
-            if (c == '#'.code) {
-                checkLenient()
-                consumeByte()
-                skipToEndOfLine()
-                continue
-            }
-            return c
         }
         if (throwOnEof) throw IOException("End of JSON input")
         return -1
     }
 
     private fun skipToEndOfLine() {
-        while (source.request(1)) {
-            val c = consumeByte()
+        while (pos < limit || ensureBuffered(1)) {
+            val c = buf[pos++].toInt() and 0xFF
             if (c == '\n'.code || c == '\r'.code) break
         }
     }
 
     private fun skipCStyleComment() {
-        while (source.request(1)) {
-            val c = consumeByte()
-            if (c == '*'.code && source.request(1) && peekByte() == '/'.code) {
-                consumeByte()
+        while (pos < limit || ensureBuffered(1)) {
+            val c = buf[pos++].toInt() and 0xFF
+            if (c == '*'.code && (pos < limit || ensureBuffered(1)) && (buf[pos].toInt() and 0xFF) == '/'.code) {
+                pos++
                 return
             }
         }
@@ -546,40 +793,33 @@ internal class PureJsonReader(
         if (!lenient) throw IOException("Strict JSON syntax error")
     }
 
-    private fun StringBuilder.appendCodePointCompat(cp: Int) {
-        if (cp <= 0xFFFF) {
-            append(cp.toChar())
-        } else {
-            val offset = cp - 0x10000
-            append(((offset ushr 10) + 0xD800).toChar())
-            append(((offset and 0x3FF) + 0xDC00).toChar())
-        }
-    }
+    internal companion object {
+        const val MAX_NESTING_DEPTH = 256
+        const val DEFAULT_MAX_STRING_CHARS = 262_144
 
-    private companion object {
-        const val EMPTY_ARRAY = 1
-        const val NONEMPTY_ARRAY = 2
-        const val EMPTY_OBJECT = 3
-        const val DANGLING_NAME = 4
-        const val NONEMPTY_OBJECT = 5
-        const val EMPTY_DOCUMENT = 6
-        const val NONEMPTY_DOCUMENT = 7
+        private const val EMPTY_ARRAY = 1
+        private const val NONEMPTY_ARRAY = 2
+        private const val EMPTY_OBJECT = 3
+        private const val DANGLING_NAME = 4
+        private const val NONEMPTY_OBJECT = 5
+        private const val EMPTY_DOCUMENT = 6
+        private const val NONEMPTY_DOCUMENT = 7
 
-        const val PEEKED_NONE = 0
-        const val PEEKED_BEGIN_OBJECT = 1
-        const val PEEKED_END_OBJECT = 2
-        const val PEEKED_BEGIN_ARRAY = 3
-        const val PEEKED_END_ARRAY = 4
-        const val PEEKED_TRUE = 5
-        const val PEEKED_FALSE = 6
-        const val PEEKED_NULL = 7
-        const val PEEKED_SINGLE_QUOTED = 8
-        const val PEEKED_DOUBLE_QUOTED = 9
-        const val PEEKED_UNQUOTED = 10
-        const val PEEKED_DOUBLE_QUOTED_NAME = 12
-        const val PEEKED_SINGLE_QUOTED_NAME = 13
-        const val PEEKED_UNQUOTED_NAME = 14
-        const val PEEKED_NUMBER = 16
-        const val PEEKED_EOF = 17
+        private const val PEEKED_NONE = 0
+        private const val PEEKED_BEGIN_OBJECT = 1
+        private const val PEEKED_END_OBJECT = 2
+        private const val PEEKED_BEGIN_ARRAY = 3
+        private const val PEEKED_END_ARRAY = 4
+        private const val PEEKED_TRUE = 5
+        private const val PEEKED_FALSE = 6
+        private const val PEEKED_NULL = 7
+        private const val PEEKED_SINGLE_QUOTED = 8
+        private const val PEEKED_DOUBLE_QUOTED = 9
+        private const val PEEKED_UNQUOTED = 10
+        private const val PEEKED_DOUBLE_QUOTED_NAME = 12
+        private const val PEEKED_SINGLE_QUOTED_NAME = 13
+        private const val PEEKED_UNQUOTED_NAME = 14
+        private const val PEEKED_NUMBER = 16
+        private const val PEEKED_EOF = 17
     }
 }

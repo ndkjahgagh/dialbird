@@ -92,11 +92,15 @@ class GuideFeedCorrectionTest {
             windowStartEpochSec = 0, windowEndEpochSec = 2_000_000_000L, deferCatchupPublication = true,
         ) { rows.addAll(it) }
         val published = rows.single().copy(sourceId = "isolation", feedKey = 43)
-        assertNull(StreamUrlResolver.resolveProgrammeCatchupId(published.copy(feedKey = 0)))
-        StreamUrlResolver.publishProgrammeIds("isolation", mapOf(43L to stats.catchupIdsByProgramKey))
-        assertEquals("event-1", StreamUrlResolver.resolveProgrammeCatchupId(published))
-        assertNull(StreamUrlResolver.resolveProgrammeCatchupId(published.copy(feedKey = 44)))
-        StreamUrlResolver.publishProgrammeIds("isolation", mapOf(43L to emptyMap()))
-        assertNull(StreamUrlResolver.resolveProgrammeCatchupId(published))
+        try {
+            assertNull(StreamUrlResolver.resolveProgrammeCatchupId(published.copy(feedKey = 0)))
+            StreamUrlResolver.publishProgrammeIds("isolation", mapOf(43L to stats.catchupIdsByProgramKey))
+            assertEquals("event-1", StreamUrlResolver.resolveProgrammeCatchupId(published))
+            assertNull(StreamUrlResolver.resolveProgrammeCatchupId(published.copy(feedKey = 44)))
+            StreamUrlResolver.publishProgrammeIds("isolation", mapOf(43L to emptyMap()))
+            assertNull(StreamUrlResolver.resolveProgrammeCatchupId(published))
+        } finally {
+            StreamUrlResolver.publishProgrammeIds("isolation", emptyMap())
+        }
     }
 }

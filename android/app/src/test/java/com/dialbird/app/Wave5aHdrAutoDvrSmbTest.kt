@@ -232,6 +232,20 @@ class Wave5aHdrAutoDvrSmbTest {
         assertFalse(titles.any { it.contains("Bulls vs Heat") })
         assertEquals(30, candidates.first { it.rule.id == "r_team" }.postPaddingMinutes)
         assertEquals(10, candidates.first { it.rule.id == "r_show" }.postPaddingMinutes)
+
+        // Enforce maxPerRule cap strictly when a rule matches more candidates than allowed
+        val cappedCandidates = AutoDvrRuleEvaluator.findNewProgramsToSchedule(
+            rules = rules,
+            upcomingPrograms = programs,
+            channels = listOf(espn, lockedCh, news),
+            existingRecordings = existingRecordings,
+            nowSec = nowSec,
+            maxPerRule = 1,
+            matchedGames = matchedGames,
+            parentAllows = { it.channelId != "ch_locked" },
+        )
+        assertEquals(1, cappedCandidates.count { it.rule.id == "r_team" })
+        assertEquals(1, cappedCandidates.count { it.rule.id == "r_show" })
     }
 
     // -------------------------------------------------------------------------

@@ -26,6 +26,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import okio.Buffer
 import okio.IOException
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
@@ -99,32 +100,135 @@ class StalkerPortal(
         }
     }
 
-    suspend fun channelsAsync(accept: suspend (MappedChannelCandidate, String) -> Unit) {
+    private fun lanPinForEndpoint(endpoint: ParsedHttpUrl): LanArtworkOriginPolicy.Pin? =
+        if (StreamUrlResolver.isSafeHostString(endpoint.host) && StreamUrlResolver.isPrivateLanHostString(endpoint.host)) {
+            LanArtworkOriginPolicy.pinOf(endpoint.host, endpoint.port)
+        } else {
+            null
+        }
+
+    suspend fun channelsAsync(accept: suspend (MappedChannelCandidate, String) -> Unit) =
+        channelsAsync(lanOrigin = null, accept = accept)
+
+    suspend fun channelsAsync(
+        lanOrigin: LanArtworkOriginPolicy.Pin?,
+        accept: suspend (MappedChannelCandidate, String) -> Unit,
+    ) {
         val currentEndpoint = endpointRef.value ?: throw IOException("Portal endpoint not initialized")
+        val effectiveLanPin = lanOrigin ?: lanPinForEndpoint(currentEndpoint)
         val groups = callAsync("itv", "get_genres").rows().associate { it.string("id") to it.string("title") }
-        val rows = callAsync("itv", "get_all_channels").rows()
-        if (rows.isEmpty()) throw IOException("Portal returned no live channels")
-        for ((index, row) in rows.withIndex()) {
-            val id = row.string("id")
-            val command = row.string("cmd")
-            val title = row.string("name")
-            if (id.isBlank() || command.isBlank() || title.isBlank()) continue
-            val epgId = row.string("xmltv_id").ifBlank { id }
-            val logo = row.string("logo").takeIf { it.isNotBlank() }?.let { currentEndpoint.resolve(it) }
-                ?.toString()?.let(StreamUrlResolver::sanitizePublicLogoUrl).orEmpty()
-            accept(
-                MappedChannelCandidate(
-                    streamRef = "stalker:$id",
-                    tvgId = epgId,
-                    tvgName = title,
-                    title = title,
-                    rawGroup = groups[row.string("tv_genre_id")].orEmpty(),
-                    channelNumber = row.string("number").toIntOrNull(),
-                    logoUrl = logo,
-                    sortOrder = index,
-                ),
-                command,
-            )
+        val rawBytes = callRawBytesAsync("itv", "get_all_channels")
+        var emitted = 0
+        var idx = 0
+        PureJsonReader(Buffer().write(rawBytes), lenient = true).use { reader ->
+            if (reader.peek() != PureJsonToken.BEGIN_OBJECT) throw IOException("Unexpected portal channel list")
+            reader.beginObject()
+            var sawJs = false
+            while (reader.hasNext()) {
+                if (reader.nextName() == "js") {
+                    sawJs = true
+                    when (reader.peek()) {
+                        PureJsonToken.BEGIN_OBJECT -> {
+                            reader.beginObject()
+                            while (reader.hasNext()) {
+                                if (reader.nextName() == "data" && reader.peek() == PureJsonToken.BEGIN_ARRAY) {
+                                    reader.beginArray()
+                                    while (reader.hasNext()) {
+                                        val next = readChannelRow(reader, currentEndpoint, groups, effectiveLanPin, idx++)
+                                        if (next != null) {
+                                            emitted++
+                                            accept(next.first, next.second)
+                                        }
+                                    }
+                                    reader.endArray()
+                                } else {
+                                    reader.skipValue()
+                                }
+                            }
+                            reader.endObject()
+                        }
+                        PureJsonToken.BEGIN_ARRAY -> {
+                            reader.beginArray()
+                            while (reader.hasNext()) {
+                                val next = readChannelRow(reader, currentEndpoint, groups, effectiveLanPin, idx++)
+                                if (next != null) {
+                                    emitted++
+                                    accept(next.first, next.second)
+                                }
+                            }
+                            reader.endArray()
+                        }
+                        else -> throw IOException("Unexpected portal channel list")
+                    }
+                } else {
+                    reader.skipValue()
+                }
+            }
+            reader.endObject()
+            if (!sawJs) throw IOException("Invalid reply to portal get_all_channels")
+        }
+        if (emitted == 0) throw IOException("Portal returned no live channels")
+    }
+
+    private fun readChannelRow(
+        reader: PureJsonReader,
+        currentEndpoint: ParsedHttpUrl,
+        groups: Map<String, String>,
+        lanOrigin: LanArtworkOriginPolicy.Pin?,
+        index: Int,
+    ): Pair<MappedChannelCandidate, String>? {
+        if (reader.peek() != PureJsonToken.BEGIN_OBJECT) {
+            reader.skipValue()
+            return null
+        }
+        var id = ""
+        var command = ""
+        var title = ""
+        var xmltvId = ""
+        var rawLogo = ""
+        var genreId = ""
+        var numberStr = ""
+        reader.beginObject()
+        while (reader.hasNext()) {
+            when (reader.nextName()) {
+                "id" -> id = readScalarString(reader)
+                "cmd" -> command = readScalarString(reader)
+                "name" -> title = readScalarString(reader)
+                "xmltv_id" -> xmltvId = readScalarString(reader)
+                "logo" -> rawLogo = readScalarString(reader)
+                "tv_genre_id" -> genreId = readScalarString(reader)
+                "number" -> numberStr = readScalarString(reader)
+                else -> reader.skipValue()
+            }
+        }
+        reader.endObject()
+        if (id.isBlank() || command.isBlank() || title.isBlank()) return null
+        val epgId = xmltvId.ifBlank { id }
+        val logo = rawLogo.takeIf { it.isNotBlank() }?.let { currentEndpoint.resolve(it) }
+            ?.toString()?.let { StreamUrlResolver.sanitizeSourceScopedLogoUrl(it, lanOrigin) }.orEmpty()
+        return MappedChannelCandidate(
+            streamRef = "stalker:$id",
+            tvgId = epgId,
+            tvgName = title,
+            title = title,
+            rawGroup = groups[genreId].orEmpty(),
+            channelNumber = numberStr.toIntOrNull(),
+            logoUrl = logo,
+            sortOrder = index,
+        ) to command
+    }
+
+    private fun readScalarString(reader: PureJsonReader): String = when (reader.peek()) {
+        PureJsonToken.NULL -> {
+            reader.nextNull()
+            ""
+        }
+        PureJsonToken.STRING -> reader.nextStringTruncated(4096)
+        PureJsonToken.NUMBER -> reader.nextStringTruncated(64)
+        PureJsonToken.BOOLEAN -> reader.nextBoolean().toString()
+        else -> {
+            reader.skipValue()
+            ""
         }
     }
 
@@ -227,8 +331,10 @@ class StalkerPortal(
         categoryName: String,
         page: Int = 1,
         searchQuery: String = "",
+        lanOrigin: LanArtworkOriginPolicy.Pin? = null,
     ): VodCategoryPageResult {
         val currentEndpoint = endpointRef.value ?: throw IOException("Portal endpoint not initialized")
+        val effectiveLanPin = lanOrigin ?: lanPinForEndpoint(currentEndpoint)
         val params = LinkedHashMap<String, String>().apply {
             put("category", categoryId.ifBlank { "*" })
             put("p", page.coerceAtLeast(1).toString())
@@ -250,7 +356,7 @@ class StalkerPortal(
             if (!seenIds.add(fullId)) continue
             val isSeries = row.string("is_series") == "1" || (row["series"] as? JsonArray)?.isNotEmpty() == true
             val poster = row.string("screenshot_uri").takeIf { it.isNotBlank() }?.let { currentEndpoint.resolve(it) }
-                ?.toString()?.let(StreamUrlResolver::sanitizePublicLogoUrl).orEmpty()
+                ?.toString()?.let { StreamUrlResolver.sanitizeSourceScopedLogoUrl(it, effectiveLanPin) }.orEmpty()
             val year = row.string("year").trim().take(4)
             val rating = row.string("rating_imdb").trim().takeIf { it.isNotEmpty() && it != "0" && it != "N/A" }.orEmpty()
             items.add(
@@ -277,12 +383,28 @@ class StalkerPortal(
     /** Fetches Stalker series seasons/episodes lazily when a user opens a series item. */
     suspend fun vodSeriesEpisodesAsync(item: VodCatalogItem): VodDetailInfo {
         val seasonsMap = LinkedHashMap<Int, MutableList<VodEpisodeItem>>()
-        val reply = callAsync("vod", "get_ordered_list", mapOf("movie_id" to item.providerItemId, "season_id" to "0", "p" to "1"))
-        val rows = reply.rows()
-        if (rows.isNotEmpty()) {
-            var epCounter = 1
-            val seenEpisodeIds = HashSet<String>(rows.size)
+        val seenEpisodeIds = HashSet<String>()
+        val seenPageFirstIds = HashSet<String>()
+        var epCounter = 1
+        var seenRows = 0
+        for (page in 1..MAX_SERIES_EPISODE_PAGES) {
+            val reply = callAsync(
+                "vod",
+                "get_ordered_list",
+                mapOf("movie_id" to item.providerItemId, "season_id" to "0", "p" to page.toString()),
+            )
+            val rows = reply.rows()
+            if (rows.isEmpty()) break
+            val pageFirstKey = "${rows.first().string("id")}|${rows.first().string("name")}"
+            if (page > 1 && !seenPageFirstIds.add(pageFirstKey)) break
+            if (page == 1) seenPageFirstIds.add(pageFirstKey)
+
+            val pageInfo = reply as? JsonObject
+            val total = pageInfo?.string("total_items")?.toIntOrNull()
+            val pageSize = pageInfo?.string("max_page_items")?.toIntOrNull()?.takeIf { it > 0 }
+
             for (row in rows) {
+                if (seenEpisodeIds.size >= MAX_SERIES_EPISODES) break
                 val epId = row.string("id").ifBlank { "${item.providerItemId}_${epCounter++}" }
                 val epCmd = row.string("cmd").ifBlank { item.stalkerCmd }
                 val seriesNums = (row["series"] as? JsonArray)
@@ -293,6 +415,7 @@ class StalkerPortal(
                         ?: row.string("name").filter(Char::isDigit).toIntOrNull()
                         ?: 1
                     for (numStr in seriesNums) {
+                        if (seenEpisodeIds.size >= MAX_SERIES_EPISODES) break
                         val epNum = numStr.toIntOrNull() ?: epCounter++
                         val fullId = "st_ep:${item.sourceId}:${epId}_$numStr"
                         if (!seenEpisodeIds.add(fullId)) continue
@@ -324,6 +447,10 @@ class StalkerPortal(
                     )
                 }
             }
+            seenRows += rows.size
+            if (seenEpisodeIds.size >= MAX_SERIES_EPISODES) break
+            if (total != null && seenRows >= total) break
+            if (total == null && (pageSize == null || rows.size < pageSize)) break
         }
         val sortedSeasons = LinkedHashMap<Int, List<VodEpisodeItem>>(seasonsMap.size)
         for (seasonNum in seasonsMap.keys.sorted()) {
@@ -342,7 +469,7 @@ class StalkerPortal(
             "create_link",
             mapOf("cmd" to command, "series" to seriesEpisode, "forced_storage" to "0", "disable_ad" to "0", "download" to "0"),
         ).asObject()
-        val link = reply.string("cmd").trim().removePrefix("ffmpeg ").removePrefix("ffrt ").removePrefix("auto ").trim()
+        val link = reply.string("cmd").trim().replaceFirst(CMD_PREFIX_RE, "").trim()
         val parsedLink = link.toParsedHttpUrlOrNull()
         if (parsedLink == null || !StreamUrlResolver.isSafeHttpUrl(link)) {
             throw IOException("Portal did not return a playable HTTP stream")
@@ -351,8 +478,87 @@ class StalkerPortal(
         if (!allowLan && StreamUrlResolver.isPrivateLanHostString(parsedLink.host)) {
             throw IOException("Portal returned a blocked cross-zone private network stream")
         }
+        if (currentEndpoint.isHttps && !parsedLink.isHttps &&
+            (StreamUrlResolver.isStrictHttpsCredentialsEnabled() ||
+                !StreamUrlResolver.isCredentialSafeTransport(link, credentialed = false))
+        ) {
+            throw CredentialTransportException(downgraded = true)
+        }
         // The streaming URL is a separate grant. Portal cookies and session tokens stay at the control endpoint.
         return ResolvedPlaybackRequest(link, agent, allowPrivateLan = allowLan)
+    }
+
+    private suspend fun callRawBytesAsync(
+        type: String,
+        action: String,
+        params: Map<String, String> = emptyMap(),
+        authenticated: Boolean = true,
+        post: Boolean = false,
+        allowReauth: Boolean = true,
+    ): ByteArray {
+        val currentEndpoint = endpointRef.value ?: throw IOException("Portal endpoint not initialized")
+        val fields = mapOf("type" to type, "action" to action, "JsHttpRequest" to "1-xml") + params
+        val allowLan = StreamUrlResolver.isPrivateLanHostString(currentEndpoint.host)
+        val usedToken = tokenRef.value
+        val hdrs = LinkedHashMap<String, String>().apply {
+            put("User-Agent", agent)
+            put("X-User-Agent", "Model: MAG254; Link: Ethernet")
+            if (authenticated) put("Authorization", "Bearer $usedToken")
+        }
+        val targetUrl = if (post) {
+            currentEndpoint.toString()
+        } else {
+            currentEndpoint.newBuilder().apply {
+                fields.forEach { (k, v) -> addQueryParameter(k, v) }
+            }.build().toString()
+        }
+
+        val resp = httpClient.executeRawAsync(
+            HttpRequestSpec(
+                url = targetUrl,
+                method = if (post) "POST" else "GET",
+                headers = hdrs,
+                userAgent = null,
+                formBody = if (post) fields.entries.map { it.key to it.value } else null,
+                zonePolicy = IptvHttpClient.OriginZonePolicy(
+                    allowPrivateLan = allowLan,
+                    lanOnly = allowLan,
+                    rootOriginHost = currentEndpoint.host,
+                ),
+                maxResponseBytes = 32L * 1024L * 1024L,
+                cookieHeader = "mac=" + secrets.portalMac.uppercase() + "; stb_lang=en; timezone=UTC",
+            ),
+        )
+        val canReauth = authenticated && allowReauth
+        if (resp.code == 404 || resp.code == 405) throw MissingEndpoint()
+        if ((resp.code == 401 || resp.code == 403) && canReauth) {
+            connectMutex.withLock {
+                if (!connectedRef.value || tokenRef.value == usedToken) connectLocked()
+            }
+            return callRawBytesAsync(type, action, params, authenticated = true, post = post, allowReauth = false)
+        }
+        if (resp.code !in 200..299) throw IOException("Portal $action failed (HTTP ${resp.code})")
+        if (resp.bodyBytes.isEmpty()) throw IOException("Empty portal reply")
+        // Detect small HTTP 200 JSON / text auth-failure replies without materializing giant 32 MiB payloads as String.
+        if (authenticated && resp.bodyBytes.size <= 4096) {
+            val headText = resp.bodyBytes.decodeToString().trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+            val isAuthErr = headText.contains("Authorization failed", ignoreCase = true) ||
+                runCatching {
+                    val obj = Json.parseToJsonElement(headText) as? JsonObject ?: return@runCatching false
+                    val js = obj["js"]
+                    js == null || js is JsonNull
+                }.getOrDefault(false)
+            if (isAuthErr) {
+                if (canReauth) {
+                    connectMutex.withLock {
+                        if (!connectedRef.value || tokenRef.value == usedToken) connectLocked()
+                    }
+                    return callRawBytesAsync(type, action, params, authenticated = true, post = post, allowReauth = false)
+                }
+                throw IOException("Portal did not authorize this device")
+            }
+        }
+        return resp.bodyBytes
     }
 
     private suspend fun callAsync(
@@ -387,7 +593,11 @@ class StalkerPortal(
                 headers = hdrs,
                 userAgent = null,
                 formBody = if (post) fields.entries.map { it.key to it.value } else null,
-                zonePolicy = IptvHttpClient.OriginZonePolicy(allowPrivateLan = allowLan),
+                zonePolicy = IptvHttpClient.OriginZonePolicy(
+                    allowPrivateLan = allowLan,
+                    lanOnly = allowLan,
+                    rootOriginHost = currentEndpoint.host,
+                ),
                 maxResponseBytes = 32L * 1024L * 1024L,
                 cookieHeader = "mac=" + secrets.portalMac.uppercase() + "; stb_lang=en; timezone=UTC",
             ),
@@ -403,14 +613,25 @@ class StalkerPortal(
             val raw = resp.bodyText.trimStart('\uFEFF', ' ', '\r', '\n', '\t')
             val root = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
             if (root == null && !authenticated && raw.startsWith("<")) throw MissingEndpoint()
-            if (root == null && authenticated && raw.contains("Authorization failed", ignoreCase = true)) {
+            val js = root?.get("js")?.takeUnless { it is JsonNull }
+            val textErr = root?.string("text").orEmpty()
+            val isJsonAuthFailure = authenticated && (
+                (root == null && raw.contains("Authorization failed", ignoreCase = true)) ||
+                    (js == null && (
+                        textErr.contains("Authorization failed", ignoreCase = true) ||
+                            textErr.contains("Unauthorized", ignoreCase = true) ||
+                            raw.contains("Authorization failed", ignoreCase = true) ||
+                            (root != null && "js" in root && root["js"] is JsonNull)
+                        ))
+                )
+            if (isJsonAuthFailure) {
                 if (canReauth) {
                     needsReauth = true
                 } else {
                     throw IOException("Portal did not authorize this device")
                 }
             } else {
-                return root?.get("js")?.takeUnless { it is JsonNull } ?: throw IOException("Invalid reply to portal $action")
+                return js ?: throw IOException("Invalid reply to portal $action")
             }
         }
         if (needsReauth) {
@@ -430,6 +651,10 @@ class StalkerPortal(
             ?: throw IOException("Unexpected portal channel list")).filterIsInstance<JsonObject>()
 
     companion object : StalkerPortalCompanionBase() {
+        private val CMD_PREFIX_RE = Regex("""^(?:ffmpeg|ffrt\d*|auto)\s+""", RegexOption.IGNORE_CASE)
+        private const val MAX_SERIES_EPISODE_PAGES = 50
+        private const val MAX_SERIES_EPISODES = 2_000
+
         fun validMac(mac: String) = StreamUrlResolver.isValidMacAddress(mac)
 
         fun computeVodHasMore(page: Int, rowCount: Int, pageSize: Int?, total: Int?): Boolean = when {
@@ -451,13 +676,7 @@ class StalkerPortal(
             val root = path.removeSuffix("/c")
             return listOf("portal.php", "server/load.php").map { leaf ->
                 val joined = "${root.trimEnd('/')}/$leaf"
-                val builder = url.newBuilder().query(null).fragment(null)
-                // Rebuild clean path matching OkHttp encodedPath("$root/$it")
-                val cleanUrl = url.toString().substringBefore('?').substringBefore('#')
-                val schemeEnd = cleanUrl.indexOf("://") + 3
-                val slashIdx = cleanUrl.indexOf('/', schemeEnd)
-                val authority = if (slashIdx >= 0) cleanUrl.substring(0, slashIdx) else cleanUrl
-                "$authority$joined".toParsedHttpUrlOrNull() ?: builder.build()
+                url.newBuilder().query(null).fragment(null).encodedPath(joined).build()
             }
         }
     }

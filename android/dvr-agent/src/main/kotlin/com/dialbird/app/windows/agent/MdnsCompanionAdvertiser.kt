@@ -12,6 +12,7 @@ import java.net.MulticastSocket
 import java.net.NetworkInterface
 import java.net.StandardSocketOptions
 import java.util.Locale
+import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -24,19 +25,29 @@ class MdnsCompanionAdvertiser(
     private val fingerprint: String,
     private val instanceName: String = defaultInstanceName(),
     private val hostLabel: String = defaultHostLabel(),
-    private val addressProvider: () -> Inet4Address? = ::resolveBestLanIpv4,
+    private val addressProvider: () -> Inet4Address? = DEFAULT_ADDRESS_PROVIDER,
 ) : Closeable {
 
     private val running = AtomicBoolean(false)
+    private val sendLock = Any()
+    private val rateLimitLock = Any()
+    private val hasCustomAddressProvider = (addressProvider !== DEFAULT_ADDRESS_PROVIDER)
 
     @Volatile
     private var socket: MulticastSocket? = null
+
+    @Volatile
+    private var joinedInterfaces: List<NetworkInterface> = emptyList()
 
     @Volatile
     private var responderThread: Thread? = null
 
     @Volatile
     private var announcerThread: Thread? = null
+
+    private var lastMulticastResponseMs: Long = Long.MIN_VALUE
+    private var lastGlobalUnicastResponseMs: Long = Long.MIN_VALUE
+    private val lastUnicastByPeerMs = LinkedHashMap<String, Long>(64, 0.75f, true)
 
     val serviceFqdn: String = "$SERVICE_TYPE$LOCAL_DOMAIN"
     val instanceFqdn: String = "${sanitizeLabel(instanceName)}.$serviceFqdn"
@@ -54,27 +65,28 @@ class MdnsCompanionAdvertiser(
         }
         socket = sock
 
-        val joinedInterfaces = ArrayList<NetworkInterface>()
+        val joined = ArrayList<NetworkInterface>()
         runCatching {
             val ifaces = NetworkInterface.getNetworkInterfaces().toList()
             for (iface in ifaces) {
                 if (!isUsableLanInterface(iface) || !iface.supportsMulticast()) continue
-                val hasV4 = iface.inetAddresses.toList().any { it is Inet4Address && !it.isLoopbackAddress && !it.isLinkLocalAddress }
+                val hasV4 = resolveIpv4ForInterface(iface) != null
                 if (!hasV4) continue
                 runCatching {
                     sock.joinGroup(InetSocketAddress(mcastGroup, MDNS_PORT), iface)
-                    joinedInterfaces.add(iface)
+                    joined.add(iface)
                 }.onFailure { err ->
                     System.err.println("MdnsCompanionAdvertiser failed to join multicast on ${iface.name}: ${err.message}")
                 }
             }
-            if (joinedInterfaces.isEmpty()) {
+            if (joined.isEmpty()) {
                 @Suppress("DEPRECATION")
                 sock.joinGroup(mcastGroup)
             }
         }.onFailure { err ->
             System.err.println("MdnsCompanionAdvertiser multicast group join failed: ${err.message}")
         }
+        joinedInterfaces = joined.toList()
 
         responderThread = Thread {
             val buf = ByteArray(4096)
@@ -89,20 +101,33 @@ class MdnsCompanionAdvertiser(
                 }
                 val questions = parseQueryQuestions(pkt.data, pkt.length)
                 if (questions.isEmpty() || !shouldRespondToQuestions(questions)) continue
-                val ipv4 = addressProvider() ?: continue
-                val respBytes = buildAnnouncementPacket(
-                    ipv4 = ipv4,
-                    ttlSeconds = DEFAULT_TTL_SEC,
-                )
                 val wantsUnicast = questions.any { it.unicastResponse }
                 if (wantsUnicast && (pkt.port <= 0 || !DialbirdIpUtils.isAllowedLanAddressBytes(pkt.address.address))) continue
-                val destAddr = if (wantsUnicast) {
-                    InetSocketAddress(pkt.address, pkt.port)
+                val peerKey = pkt.address?.hostAddress.orEmpty()
+                if (!shouldAllowResponse(isUnicast = wantsUnicast, peerKey = peerKey)) continue
+
+                if (wantsUnicast) {
+                    val ipv4 = addressProvider() ?: continue
+                    val respBytes = buildAnnouncementPacket(
+                        ipv4 = ipv4,
+                        ttlSeconds = DEFAULT_TTL_SEC,
+                    )
+                    val destAddr = InetSocketAddress(pkt.address, pkt.port)
+                    synchronized(sendLock) {
+                        runCatching {
+                            sock.send(DatagramPacket(respBytes, respBytes.size, destAddr))
+                        }
+                    }
                 } else {
-                    InetSocketAddress(mcastGroup, MDNS_PORT)
-                }
-                runCatching {
-                    sock.send(DatagramPacket(respBytes, respBytes.size, destAddr))
+                    // RFC 6762 §6: wait a random 20-120 ms before transmitting a shared multicast response.
+                    val delayMs = ThreadLocalRandom.current().nextLong(MULTICAST_JITTER_MIN_MS, MULTICAST_JITTER_MAX_MS + 1L)
+                    try {
+                        Thread.sleep(delayMs)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    if (!running.get() || sock.isClosed) break
+                    sendMulticastOnJoinedInterfaces(sock, mcastGroup, DEFAULT_TTL_SEC)
                 }
             }
         }.apply {
@@ -112,15 +137,10 @@ class MdnsCompanionAdvertiser(
         }
 
         announcerThread = Thread {
-            val target = InetSocketAddress(mcastGroup, MDNS_PORT)
             // Initial unsolicited announcement burst per RFC 6762 section 8.3, then periodic refresh.
             var burst = 0
             while (running.get() && !sock.isClosed) {
-                val ipv4 = addressProvider()
-                if (ipv4 != null) {
-                    val bytes = buildAnnouncementPacket(ipv4 = ipv4, ttlSeconds = DEFAULT_TTL_SEC)
-                    runCatching { sock.send(DatagramPacket(bytes, bytes.size, target)) }
-                }
+                sendMulticastOnJoinedInterfaces(sock, mcastGroup, DEFAULT_TTL_SEC)
                 val sleepMs = if (burst < 2) {
                     burst++
                     1_000L
@@ -141,6 +161,80 @@ class MdnsCompanionAdvertiser(
             name = "dialbird-mdns-announcer"
             start()
         }
+    }
+
+    /**
+     * Transmits an announcement (or goodbye when `ttlSeconds == 0`) explicitly on every joined LAN
+     * interface so multi-homed hosts (WSL/Hyper-V/Docker/VPN) never misroute mDNS onto a virtual NIC (`VP2-OPS-07`).
+     */
+    private fun sendMulticastOnJoinedInterfaces(
+        sock: MulticastSocket,
+        mcastGroup: InetAddress,
+        ttlSeconds: Int,
+    ) {
+        val target = InetSocketAddress(mcastGroup, MDNS_PORT)
+        val ifaces = joinedInterfaces
+        synchronized(sendLock) {
+            if (sock.isClosed) return
+            if (ifaces.isNotEmpty()) {
+                for (iface in ifaces) {
+                    val ipv4 = if (hasCustomAddressProvider) {
+                        addressProvider()
+                    } else {
+                        resolveIpv4ForInterface(iface) ?: addressProvider()
+                    } ?: continue
+                    val bytes = buildAnnouncementPacket(ipv4 = ipv4, ttlSeconds = ttlSeconds)
+                    runCatching {
+                        sock.networkInterface = iface
+                        sock.send(DatagramPacket(bytes, bytes.size, target))
+                    }
+                }
+            } else {
+                val ipv4 = addressProvider() ?: return
+                val bytes = buildAnnouncementPacket(ipv4 = ipv4, ttlSeconds = ttlSeconds)
+                runCatching {
+                    sock.send(DatagramPacket(bytes, bytes.size, target))
+                }
+            }
+        }
+    }
+
+    /**
+     * RFC 6762 §6 response rate-limiter: enforces at most 1 multicast response per second and bounds
+     * unicast `QU` responses both globally and per peer (`VP2-OPS-07`).
+     */
+    internal fun shouldAllowResponse(
+        isUnicast: Boolean,
+        peerKey: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean = synchronized(rateLimitLock) {
+        if (!isUnicast) {
+            if (lastMulticastResponseMs != Long.MIN_VALUE && nowMs - lastMulticastResponseMs < MULTICAST_MIN_INTERVAL_MS) {
+                return@synchronized false
+            }
+            lastMulticastResponseMs = nowMs
+            return@synchronized true
+        }
+        if (lastGlobalUnicastResponseMs != Long.MIN_VALUE &&
+            nowMs - lastGlobalUnicastResponseMs < UNICAST_GLOBAL_MIN_INTERVAL_MS
+        ) {
+            return@synchronized false
+        }
+        val key = peerKey.ifBlank { "unknown" }
+        val lastPeer = lastUnicastByPeerMs[key]
+        if (lastPeer != null && nowMs - lastPeer < UNICAST_PEER_MIN_INTERVAL_MS) {
+            return@synchronized false
+        }
+        lastGlobalUnicastResponseMs = nowMs
+        lastUnicastByPeerMs[key] = nowMs
+        if (lastUnicastByPeerMs.size > MAX_RATE_LIMIT_PEERS) {
+            val iter = lastUnicastByPeerMs.entries.iterator()
+            if (iter.hasNext()) {
+                iter.next()
+                iter.remove()
+            }
+        }
+        true
     }
 
     internal fun buildAnnouncementPacket(
@@ -229,19 +323,20 @@ class MdnsCompanionAdvertiser(
         socket = null
         if (sock != null && !sock.isClosed) {
             runCatching {
-                val ipv4 = addressProvider()
-                if (ipv4 != null) {
-                    val goodbye = buildAnnouncementPacket(ipv4 = ipv4, ttlSeconds = 0)
-                    val target = InetSocketAddress(InetAddress.getByName(MDNS_GROUP_V4), MDNS_PORT)
-                    sock.send(DatagramPacket(goodbye, goodbye.size, target))
-                }
+                val mcastGroup = InetAddress.getByName(MDNS_GROUP_V4)
+                sendMulticastOnJoinedInterfaces(sock, mcastGroup, ttlSeconds = 0)
             }
             runCatching { sock.close() }
         }
-        announcerThread?.interrupt()
-        responderThread?.interrupt()
+        val ann = announcerThread
+        val resp = responderThread
+        ann?.interrupt()
+        resp?.interrupt()
+        runCatching { ann?.join(SHUTDOWN_JOIN_MS) }
+        runCatching { resp?.join(SHUTDOWN_JOIN_MS) }
         announcerThread = null
         responderThread = null
+        joinedInterfaces = emptyList()
     }
 
     internal fun shouldRespondToQuestions(questions: List<DnsQuestion>): Boolean {
@@ -269,6 +364,15 @@ class MdnsCompanionAdvertiser(
     companion object {
         const val MDNS_GROUP_V4 = "224.0.0.251"
         const val MDNS_PORT = 5353
+        const val MULTICAST_MIN_INTERVAL_MS = 1_000L
+        const val UNICAST_PEER_MIN_INTERVAL_MS = 1_000L
+        const val UNICAST_GLOBAL_MIN_INTERVAL_MS = 200L
+        private const val MULTICAST_JITTER_MIN_MS = 20L
+        private const val MULTICAST_JITTER_MAX_MS = 120L
+        private const val MAX_RATE_LIMIT_PEERS = 256
+        private const val SHUTDOWN_JOIN_MS = 500L
+
+        private val DEFAULT_ADDRESS_PROVIDER: () -> Inet4Address? = ::resolveBestLanIpv4
 
         internal fun createMulticastSocket(port: Int = MDNS_PORT): MulticastSocket =
             MulticastSocket(null).apply {
@@ -278,6 +382,7 @@ class MdnsCompanionAdvertiser(
                 soTimeout = 1_500
                 bind(InetSocketAddress(port))
             }
+
         const val SERVICE_TYPE = "_dialbird-dvr._tcp."
         const val LOCAL_DOMAIN = "local."
         const val DNS_SD_ENUM_FQDN = "_services._dns-sd._udp.local."
@@ -322,6 +427,13 @@ class MdnsCompanionAdvertiser(
             if (!iface.isUp || iface.isLoopback || iface.isVirtual || iface.isPointToPoint) return false
             if (isVirtualOrTunnelInterfaceName(iface.name.orEmpty(), iface.displayName.orEmpty())) return false
             return true
+        }
+
+        internal fun resolveIpv4ForInterface(iface: NetworkInterface): Inet4Address? {
+            val addrs = iface.inetAddresses.toList()
+                .filterIsInstance<Inet4Address>()
+                .filter { !it.isLoopbackAddress && !it.isLinkLocalAddress && !it.isMulticastAddress && !it.isAnyLocalAddress }
+            return addrs.firstOrNull { it.isSiteLocalAddress } ?: addrs.firstOrNull()
         }
 
         fun resolveBestLanIpv4(): Inet4Address? = runCatching {

@@ -39,7 +39,6 @@ data class XmltvFallbackTarget(
  */
 object XmltvStreamParser : XmltvStreamParserBase() {
     private const val MAX_DECOMPRESSED_BYTES = 512L * 1024L * 1024L
-    private const val XZ_DICT_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024
     private val DATE_RE = Regex("""^(\d{12,14})(?:\s*([+-]\d{2}:?\d{2}|Z))?$""", RegexOption.IGNORE_CASE)
     private val ONSCREEN_SE_RE = Regex("""\bS\s*(\d{1,3})\s*E\s*(\d{1,4})\b""", RegexOption.IGNORE_CASE)
     private val ONSCREEN_X_RE = Regex("""\b(\d{1,3})\s*[xX]\s*(\d{1,4})\b""")
@@ -95,6 +94,8 @@ object XmltvStreamParser : XmltvStreamParserBase() {
         batchSize: Int = 500,
         fallbackCharsetName: String? = null,
         fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
+        canonicalSourceId: String? = null,
+        lanOrigin: LanArtworkOriginPolicy.Pin? = null,
         onBatch: (List<EpgProgramEntity>) -> Unit,
     ): XmltvParseStats {
         if (activeTvgIdsLower.isEmpty() && displayNameToTvgIdLower.isEmpty() && fallbackTargets.isEmpty()) {
@@ -111,6 +112,8 @@ object XmltvStreamParser : XmltvStreamParserBase() {
             batchSize = batchSize,
             fallbackCharsetName = fallbackCharsetName,
             fallbackTargets = fallbackTargets,
+            explicitCanonicalSourceId = canonicalSourceId,
+            lanOrigin = lanOrigin,
         )
         return state.parseAll { emitBatch -> onBatch(emitBatch) }
     }
@@ -127,6 +130,8 @@ object XmltvStreamParser : XmltvStreamParserBase() {
         fallbackCharsetName: String? = null,
         fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
         deferCatchupPublication: Boolean = false,
+        canonicalSourceId: String? = null,
+        lanOrigin: LanArtworkOriginPolicy.Pin? = null,
         onBatch: suspend (List<EpgProgramEntity>) -> Unit,
     ): XmltvParseStats {
         if (activeTvgIdsLower.isEmpty() && displayNameToTvgIdLower.isEmpty() && fallbackTargets.isEmpty()) {
@@ -143,6 +148,8 @@ object XmltvStreamParser : XmltvStreamParserBase() {
             batchSize = batchSize,
             fallbackCharsetName = fallbackCharsetName,
             fallbackTargets = fallbackTargets,
+            explicitCanonicalSourceId = canonicalSourceId,
+            lanOrigin = lanOrigin,
         )
         state.deferCatchupPublication = deferCatchupPublication
         return state.parseAllAsync { emitBatch -> onBatch(emitBatch) }
@@ -159,6 +166,8 @@ object XmltvStreamParser : XmltvStreamParserBase() {
         private val batchSize: Int,
         private val fallbackCharsetName: String?,
         fallbackTargets: List<XmltvFallbackTarget>,
+        explicitCanonicalSourceId: String? = null,
+        private val lanOrigin: LanArtworkOriginPolicy.Pin? = null,
     ) {
         private val pendingBatches = ArrayDeque<List<EpgProgramEntity>>()
         private val batch = ArrayList<EpgProgramEntity>(batchSize)
@@ -219,7 +228,8 @@ object XmltvStreamParser : XmltvStreamParserBase() {
             return effective to StreamingXmlCharReader(effective, encoding)
         }
 
-        private val canonicalSourceId = sourceId.removeSuffix("__staging_feed").removeSuffix("__staging")
+        private val canonicalSourceId = explicitCanonicalSourceId?.takeIf { it.isNotBlank() }
+            ?: sourceId.removeSuffix("__staging_feed").removeSuffix("__staging")
         var deferCatchupPublication = false
 
         private fun pendingCatchupKey(channelIdLower: String, template: EpgProgramEntity): String =
@@ -357,7 +367,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     "icon" -> {
                         if (curIconUrl.isEmpty()) {
                             val src = attrSrc?.trim().orEmpty()
-                            val safeIcon = StreamUrlResolver.sanitizePublicLogoUrl(src)
+                            val safeIcon = StreamUrlResolver.sanitizeSourceScopedLogoUrl(src, lanOrigin)
                             if (safeIcon.isNotEmpty() && safeIcon.length <= 512) {
                                 curIconUrl = safeIcon
                             }
@@ -399,6 +409,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                             if (targets.isNullOrEmpty()) {
                                 for (template in held) pendingCatchupIds.remove(pendingCatchupKey(curChanIdLower, template))
                                 skipped += held.size
+                                unmatchedChannel += held.size
                             } else {
                                 for (template in held) {
                                     val cid = pendingCatchupIds.remove(pendingCatchupKey(curChanIdLower, template)).orEmpty()
@@ -465,9 +476,9 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                 }
                 if (tagLower in PROGRAMME_TEXT_TAGS) {
                     when (tagLower) {
-                        "title" -> if (curTitle.isNotEmpty()) hasLockedTitle = true
-                        "sub-title" -> if (curSubTitle.isNotEmpty()) hasLockedSubTitle = true
-                        "desc" -> if (curDesc.isNotEmpty()) hasLockedDesc = true
+                        "title" -> if (curTitle.isNotBlank()) hasLockedTitle = true else curTitle.setLength(0)
+                        "sub-title" -> if (curSubTitle.isNotBlank()) hasLockedSubTitle = true else curSubTitle.setLength(0)
+                        "desc" -> if (curDesc.isNotBlank()) hasLockedDesc = true else curDesc.setLength(0)
                         "episode-num" -> {
                             val parsedEp = parseEpisodeNum(curEpisodeSystem, curEpisodeRaw.toString())
                             val prio = when (curEpisodeSystem) {
@@ -762,8 +773,17 @@ class XmltvChannelAliasIndex(
     }
 
     /** Records one `<display-name>` of channel [channelIdLower]; resolves it immediately once finalized. */
+    private val declaredDisplayNamesByChannelId = HashMap<String, MutableSet<String>>()
+
     fun addDisplayName(channelIdLower: String, displayName: String) {
         if (channelIdLower.isEmpty()) return
+        if (channelIdLower in activeTvgIdsLower) {
+            val rawLower = displayName.trim().lowercase()
+            val normDisp = SmartChannelMapper.normalizeSearchBlob(displayName)
+            val set = declaredDisplayNamesByChannelId.getOrPut(channelIdLower) { HashSet(4) }
+            if (rawLower.isNotEmpty()) set.add(rawLower)
+            if (normDisp.isNotEmpty()) set.add(normDisp)
+        }
         if (displayNameToTvgIdLower.isNotEmpty()) {
             val normDisp = SmartChannelMapper.normalizeSearchBlob(displayName)
             val mappedId = displayNameToTvgIdLower[normDisp]
@@ -901,6 +921,19 @@ class XmltvChannelAliasIndex(
         val candTarget = displayNameToTvgIdLower[chAttrLower]
             ?: displayNameToTvgIdLower[SmartChannelMapper.normalizeSearchBlob(chAttrLower)]
         if (candTarget != null) {
+            // Allow an undeclared programme channel attribute that matches a declared active channel's
+            // own <display-name> (e.g. <channel id="wfaa.us"><display-name>WFAA ABC 8</display-name></channel>
+            // followed by <programme channel="WFAA ABC 8">), while still blocking unrelated hijack attempts
+            // against declared or Tier-1-granted channels (P1-44).
+            val ownNames = declaredDisplayNamesByChannelId[candTarget]
+            if (ownNames != null &&
+                (chAttrLower in ownNames || SmartChannelMapper.normalizeSearchBlob(chAttrLower) in ownNames)
+            ) {
+                return listOf(candTarget)
+            }
+            if (candTarget in declaredChannelIds || candTarget in tier1GrantedTargets) {
+                return recordNegativeProgramme(chAttrLower)
+            }
             val owner = fallbackOwnerByTarget[candTarget]
             if (owner == chAttrLower) return listOf(candTarget)
             if (owner == null && claimantsByTarget[candTarget].isNullOrEmpty()) {
@@ -955,6 +988,7 @@ class XmltvChannelAliasIndex(
     private fun revokeTarget(target: String) {
         negativeProgrammeCache.clear()
         tier1GrantedTargets.remove(target)
+        fallbackOwnerByTarget.remove(target)
         val claimants = claimantsByTarget[target]
         if (claimants != null) {
             for (claimant in claimants) {

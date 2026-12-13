@@ -130,7 +130,6 @@
     <string name="common_replay">REPETICIÓN</string>
     <string name="common_new">NUEVO</string>
     <string name="common_offline">SIN CONEXIÓN</string>
-    <string name="common_offline_title">Sin conexión</string>
     <string name="common_active">ACTIVO</string>
     <string name="common_active_title">Activo</string>
     <string name="common_upcoming">PRÓXIMO</string>
@@ -217,9 +216,7 @@
     <string name="onboarding_title_favorite_teams">Equipos favoritos</string>
     <string name="onboarding_title_connect_provider">Conectar un proveedor</string>
     <string name="onboarding_skip_setup">Omitir configuración</string>
-    <string name="onboarding_back_with_arrow">%1$s Atrás</string>
-    <string name="onboarding_get_started_with_arrow">Comenzar %1$s</string>
-    <string name="onboarding_continue_with_arrow">Continuar %1$s</string>
+    <string name="onboarding_get_started">Comenzar</string>
     <string name="onboarding_finish_setup">Finalizar configuración</string>
     <string name="onboarding_welcome_heading">Configura tu guía de TV</string>
     <string name="onboarding_welcome_body_1">Elige tus canales locales, ligas y equipos. Luego conecta tu proveedor para ver canales en vivo y repeticiones deportivas.</string>
@@ -264,7 +261,6 @@
     <string name="guide_no_favorites_title">Aún no tienes canales favoritos</string>
     <string name="guide_no_group_channels_title">No hay canales en este grupo</string>
     <string name="guide_no_channels_title">No hay canales disponibles</string>
-    <string name="guide_loading_channels_body">Tu fuente está actualizando la guía.</string>
     <string name="guide_no_favorites_body">Selecciona la estrella junto a un canal para guardarlo aquí.</string>
     <string name="guide_no_group_channels_body">Elige otro grupo o vuelve a todos los canales.</string>
     <string name="guide_no_channels_body">Sincroniza tu fuente para actualizar su lista de canales.</string>
@@ -420,7 +416,6 @@
     <string name="sports_choose_broadcast">Elegir transmisión</string>
     <string name="sports_active_check">✓ ACTIVA</string>
     <string name="sports_recommended_badge">RECOMENDADA</string>
-    <string name="sports_recommended_title">Recomendada</string>
     <string name="sports_broadcast_fallback">Transmisión</string>
     <string name="sports_no_upcoming_for_team">No hay próximos partidos listados para %1$s.</string>
     <string name="sports_status_postponed">Pospuesto</string>
@@ -477,10 +472,7 @@
     <string name="player_stats_header">ESTADÍSTICAS PARA NERDS</string>
     <string name="player_stats_sampling">Analizando transmisión…</string>
     <string name="player_stats_video_line">Video: %1$s @ %2$s · %3$s%4$s</string>
-    <string name="player_stats_audio_prefix">Audio: %1$s</string>
     <string name="player_stats_buffer_line">Búfer: %1$s · Perdidos: %2$d%3$s%4$s</string>
-    <string name="player_brightness_hud">Brillo %1$d%</string>
-    <string name="player_volume_hud">Volumen %1$d%</string>
     <string name="player_stall_prompt">Carga lenta de la transmisión — elige una acción de recuperación</string>
     <string name="player_view_recordings">Ver grabaciones</string>
     <string name="player_retry_now">Reintentar ahora</string>
@@ -519,7 +511,6 @@
     <string name="player_audio_sync_label">Sinc. de audio · %1$d ms</string>
     <string name="player_caption_style_pct">Estilo de subtítulos · %1$d%</string>
     <string name="player_caption_bg_pct">Fondo de subtítulos · %1$d%</string>
-    <string name="player_caption_edge_offset">Borde y desfase de subtítulos</string>
     <string name="player_video_decoder">Decodificador de video</string>
     <string name="player_try_backup_feed">Probar señal de respaldo</string>
     <string name="player_audio_tracks">Pistas de audio</string>
@@ -542,7 +533,6 @@
     <string name="multiview_choose_channels">Elegir canales</string>
     <string name="multiview_autofill_sports">Autocompletar deportes</string>
     <string name="multiview_load_saved_preset">Cargar preajuste guardado (%1$d)</string>
-    <string name="multiview_layout_2split">2 divididos</string>
     <string name="multiview_layout_2x2">Cuadrícula 2x2</string>
     <string name="multiview_layout_1plus3">1+3 lateral</string>
     <string name="multiview_fullscreen">Pantalla completa</string>
@@ -642,7 +632,7 @@
     <string name="recordings_storage_internal_summary">Guardada en almacenamiento interno usando una conexión del proveedor.</string>
     <string name="recordings_storage_external_summary">Guardada en carpeta externa (%1$s) usando una conexión del proveedor.</string>
     <string name="recordings_preemption_warning">Esta cuenta alcanzó su límite de transmisiones. Grabar %1$s detendrá una vista en vivo.</string>
-    <string name="recordings_android15_limit_note">Android limita la grabación en segundo plano a seis horas diarias en total. Abrir la app reinicia ese límite.</string>
+    <string name="recordings_android15_limit_note">La grabación en segundo plano se ejecuta como un servicio en primer plano. Mantén Dialbird sin restricciones en los ajustes de batería de Android para grabaciones largas sin interrupciones.</string>
     <string name="recordings_alarm_permission_prompt">Permite alarmas y recordatorios en Configuración de Android para que Dialbird inicie a tiempo.</string>
     <string name="recordings_allow_scheduled">Permitir grabaciones programadas</string>
     <string name="recordings_alarm_settings_fallback">Abre Configuración de Android · Apps · Acceso especial · Alarmas y recordatorios.</string>
@@ -873,7 +863,7 @@
     <string name="settings_privacy_b4">Elimina una fuente en Configuración para borrar su información. En Android, borra el almacenamiento de Dialbird en Configuración para eliminar los registros locales. En el escritorio, cierra Dialbird y elimina su carpeta de datos locales. Las copias guardadas o compartidas deben eliminarse por separado. Los proveedores y ESPN controlan los registros que reciben según sus propias políticas.</string>
     <string name="settings_privacy_b5">Los comentarios que envías se guardan en una bandeja de soporte privada. El diagnóstico opcional incluye la versión de la aplicación, el nivel de API de Android o la versión de Java en el escritorio y códigos de eventos recientes con fecha y hora que pueden incluir el motivo de un fallo. Conserva la referencia del caso para solicitar su eliminación.</string>
     <string name="settings_privacy_h5">Consultas sobre privacidad</string>
-    <string name="settings_privacy_b6">Dialbird es el responsable de esta política. Usa el formulario de privacidad en línea para contactar al responsable o solicitar la eliminación de una consulta previa. El formulario guarda tu correo de respuesta, mensaje, hora de envío y una referencia en una base de datos de soporte privada alojada mediante Sites, y se utilizan para responder tu consulta. Guarda la referencia de la página de confirmación. Por favor, omite contraseñas de proveedores, enlaces de listas y tokens de cuentas en tu mensaje.</string>
+    <string name="settings_privacy_b6">Dialbird es el responsable de esta política. Usa el formulario de privacidad en línea para contactar al responsable o solicitar la eliminación de una consulta previa. El formulario guarda tu correo de respuesta, mensaje, hora de envío y una referencia en una base de datos de soporte privada alojada por el proveedor del formulario, y se utilizan para responder tu consulta. Guarda la referencia de la página de confirmación. Por favor, omite contraseñas de proveedores, enlaces de listas y tokens de cuentas en tu mensaje.</string>
     <string name="settings_privacy_open_public">Abrir política de privacidad pública</string>
     <string name="settings_privacy_contact">Contactar a Dialbird</string>
     <string name="settings_privacy_browser_unavailable">Abre la dirección mostrada en un navegador.</string>
@@ -1020,7 +1010,7 @@
     <string name="parental_already_enabled">El control parental ya está activado.</string>
     <string name="parental_pin_digit_requirement">Usa entre 4 y 8 dígitos.</string>
     <string name="parental_incorrect_pin">PIN incorrecto.</string>
-    <string name="parental_store_integrity_failed">No se pudieron verificar los datos del control parental en este equipo (se movieron, se copiaron desde otra cuenta de Windows u otro PC, o se modificaron fuera de Dialbird), por lo que ningún PIN puede desbloquearlo. Para restablecer el control parental, cierra Dialbird, elimina parental-prefs.json y quita la entrada parental_store_sealed de prefs.json en la carpeta de datos de Dialbird; después crea un PIN nuevo.</string>
+    <string name="parental_store_integrity_failed">No se pudieron verificar los datos del control parental en este equipo (se movieron, se copiaron desde otra cuenta de usuario u otro equipo, o se modificaron fuera de Dialbird), por lo que ningún PIN puede desbloquearlo. Para restablecer el control parental, cierra Dialbird, borra los archivos guardados de control parental en la carpeta de datos de Dialbird y después crea un PIN nuevo.</string>
     <string name="parental_update_failed">No se pudo actualizar el control parental.</string>
     <string name="parental_access_required">Se requiere acceso parental.</string>
     <string name="parental_access_required_channel">Se requiere acceso parental para este canal.</string>
@@ -1086,9 +1076,6 @@
     <string name="caption_edge_drop_shadow">Sombra paralela</string>
     <string name="caption_timing_offset">Desfase de subtítulos (%1$s)</string>
     <string name="caption_timing_offset_sub">Adelanta o retrasa los subtítulos para sincronizarlos con el audio</string>
-    <string name="caption_offset_plus_half_s">+0.5s</string>
-    <string name="caption_offset_plus_1s">+1s</string>
-    <string name="caption_offset_plus_2s">+2s</string>
 
     <!-- Notifications -->
     <string name="notif_bg_audio_channel_name">Audio en vivo en segundo plano</string>
@@ -1204,7 +1191,7 @@
     <string name="err_external_insecure_creds">Usa una fuente HTTPS para abrir una transmisión con credenciales en otro reproductor.</string>
     <string name="err_external_unavailable">No hay ningún reproductor de video externo compatible disponible.</string>
     <string name="err_external_disclosure_required">Confirma el aviso del reproductor externo antes de abrir esta transmisión en otra aplicación.</string>
-    <string name="settings_afr_subtitle_desktop">Iguala la frecuencia de actualización del monitor con el video en Windows. Solo sin cortes cambia únicamente la frecuencia a la resolución actual y solo cuando la actual causaría tirones; Igualar siempre cambia siempre a la frecuencia más cercana.</string>
+    <string name="settings_afr_subtitle_desktop">Iguala la frecuencia de actualización del monitor con el video en escritorio. Solo sin cortes cambia únicamente la frecuencia a la resolución actual y solo cuando la actual causaría tirones; Igualar siempre cambia siempre a la frecuencia más cercana.</string>
     <string name="err_external_player_not_found_desktop">No se encontró mpv ni VLC. Instala uno o copia la dirección de la transmisión y ábrela en tu reproductor.</string>
     <string name="external_player_copy_url">Copiar URL</string>
     <string name="external_player_url_copied">Dirección de la transmisión copiada al portapapeles. Puede contener tu inicio de sesión del proveedor.</string>
@@ -1599,11 +1586,11 @@
     <string name="err_limit_autodvr_rules">Se alcanzó el máximo de %1$d reglas de Auto-DVR.</string>
     <string name="dvr_my_teams_none_enabled">Sigue al menos un equipo en Mis equipos para grabar tus equipos automáticamente.</string>
     <string name="err_limit_extra_epg_sources">Se alcanzó el máximo de %1$d fuentes EPG adicionales.</string>
-    <string name="err_limit_multiview_presets">Se alcanzó el máximo de %1$d ajustes preestablecidos de Multi-View.</string>
+    <string name="err_limit_multiview_presets">Se alcanzó el máximo de %1$d ajustes preestablecidos de Multivista.</string>
     <string name="settings_extra_epg_host_hidden">Guardado de forma segura en el dispositivo</string>
     <string name="cast_reject_dns_blocked">El destino de transmisión de Chromecast no superó la comprobación de seguridad de red privada.</string>
     <!-- Dialbird 2.7.0: Country Channel Filter, Title Optimizer & Backup Hardening -->
-    <string name="err_backup_invalid_preset_id">ID de ajuste preestablecido de Multi-View no válido en la copia.</string>
+    <string name="err_backup_invalid_preset_id">ID de ajuste preestablecido de Multivista no válido en la copia.</string>
     <string name="err_backup_too_many_sources">La copia contiene demasiadas fuentes de listas (máx. %1$d).</string>
     <string name="settings_channel_filter_card_title">Filtro de canales y limpieza de títulos</string>
     <string name="settings_channel_filter_card_subtitle">Limita la guía a países específicos y oculta etiquetas técnicas del proveedor en los nombres mostrados.</string>
@@ -1664,7 +1651,7 @@
     <string name="settings_jellyfin_quality_subtitle">Automático usa Reproducción directa sin CPU del servidor; niveles menores usan transcodificación HLS.</string>
     <string name="settings_jellyfin_dialog_title">Conectar servidor Jellyfin</string>
     <string name="settings_jellyfin_url_label">URL del servidor Jellyfin</string>
-    <string name="settings_jellyfin_quick_connect_tab">Quick Connect (TV)</string>
+    <string name="settings_jellyfin_quick_connect_tab">Conexión rápida (TV)</string>
     <string name="settings_jellyfin_password_tab">Usuario y contraseña</string>
     <string name="settings_jellyfin_quick_connect_hint">Introduce la URL del servidor, obtén un código de 6 dígitos y apruébalo desde la app o web de Jellyfin.</string>
     <string name="settings_jellyfin_get_code_btn">Obtener código de 6 dígitos</string>
@@ -1688,13 +1675,12 @@
     <string name="jellyfin_err_connect_failed">No se pudo conectar al servidor Jellyfin</string>
     <string name="jellyfin_err_auth_failed">Error al iniciar sesión en Jellyfin</string>
     <string name="jellyfin_err_username_required">Introduce tu usuario de Jellyfin</string>
-    <string name="jellyfin_err_quick_connect_disabled">Quick Connect está desactivado en este servidor. Usa usuario y contraseña.</string>
-    <string name="jellyfin_err_quick_connect_expired">El código de Quick Connect expiró. Solicita uno nuevo.</string>
+    <string name="jellyfin_err_quick_connect_disabled">Conexión rápida está desactivada en este servidor. Usa usuario y contraseña.</string>
+    <string name="jellyfin_err_quick_connect_expired">El código de Conexión rápida expiró. Solicita uno nuevo.</string>
     <string name="jellyfin_err_load_failed">No se pudo cargar la biblioteca de Jellyfin</string>
     <string name="jellyfin_err_playback_failed">No se pudo iniciar la reproducción de Jellyfin</string>
     <plurals name="jellyfin_artwork_load_failed">
         <item quantity="one">No se pudo cargar la carátula (%1$s · %2$d fallida)</item>
-        <item quantity="many">No se pudieron cargar las carátulas (%1$s · %2$d fallidas)</item>
         <item quantity="other">No se pudieron cargar las carátulas (%1$s · %2$d fallidas)</item>
     </plurals>
     <string name="jellyfin_retry_artwork">Reintentar carátulas</string>
@@ -1716,14 +1702,13 @@
     <string name="vod_watched">Visto</string>
     <string name="vod_season_label">Temporada %1$d</string>
     <string name="vod_next_episode">Siguiente episodio</string>
-    <string name="source_catchup_offset_label">Ajuste Catch-Up (min)</string>
+    <string name="source_catchup_offset_label">Ajuste de diferido (min)</string>
     <string name="source_catchup_offset_hint">Ajusta la hora de inicio del archivo cuando el reloj del proveedor difiere de la guía (-720 a 720 min)</string>
-    <string name="source_err_catchup_offset">El ajuste de Catch-Up debe estar en minutos enteros (-720 a 720).</string>
+    <string name="source_err_catchup_offset">El ajuste de diferido debe estar en minutos enteros (-720 a 720).</string>
     <string name="settings_score_alerts_title">Alertas de marcador en reproductor</string>
     <string name="settings_score_alerts_subtitle">Mostrar avisos breves de marcador durante la reproducción para equipos seguidos (opcional)</string>
     <string name="settings_score_alerts_spoiler_safe_title">Alertas sin spoilers</string>
     <string name="settings_score_alerts_spoiler_safe_subtitle">Ocultar el marcador numérico en los avisos durante la reproducción</string>
-    <string name="settings_lan_editor_btn">Editor web LAN de listas y EPG</string>
     <string name="source_lan_editor_hint">Editor de listas y EPG: %1$s</string>
     <string name="settings_smb_saved_toast">Configuración de SMB NAS guardada</string>
     <!-- Dispatcharr -->
@@ -1777,20 +1762,20 @@
     <string name="player_quality_feeds_count">Calidad / Streams (%1$d)</string>
     <string name="player_next_program">Siguiente programa</string>
     <string name="vod_up_next_in">Siguiente episodio en %1$ds</string>
-    <string name="vod_up_next_catchup_in">Siguiente programa Catch-Up en %1$ds</string>
+    <string name="vod_up_next_catchup_in">Siguiente programa en diferido en %1$ds</string>
     <string name="vod_play_now">Reproducir ahora</string>
     <string name="settings_afr_scope_all">Todo el contenido</string>
     <string name="settings_afr_scope_vod_only">Solo VOD</string>
     <string name="settings_afr_scope_live_only">Solo TV en vivo</string>
     <string name="settings_afr_scope_title">Alcance de tasa de fotogramas</string>
     <string name="settings_afr_scope_subtitle">Elige si el ajuste de frecuencia se aplica a todo el vídeo, solo VOD o solo TV en vivo.</string>
-    <string name="settings_auto_play_next_title">Reproducción automática siguiente episodio y Catch-Up</string>
-    <string name="settings_auto_play_next_subtitle">Muestra una cuenta regresiva de 10 s al finalizar episodios VOD y programas Catch-Up.</string>
+    <string name="settings_auto_play_next_title">Reproducción automática de siguiente episodio y diferido</string>
+    <string name="settings_auto_play_next_subtitle">Muestra una cuenta regresiva de 10 s al finalizar episodios VOD y programas en diferido.</string>
     <string name="settings_loudness_subtitle">Suaviza en tiempo real los saltos de volumen entre anuncios y cambios de canal.</string>
     <string name="settings_preferred_vod_audio_title">Idioma de audio VOD predeterminado</string>
     <string name="settings_preferred_vod_audio_subtitle">Se aplica al iniciar títulos bajo demanda sin preferencia guardada por título o serie.</string>
     <string name="settings_preferred_vod_subtitle_title">Idioma de subtítulos VOD predeterminado</string>
-    <string name="settings_preferred_vod_subtitle_subtitle">Se usa en películas, series y Catch-Up cuando no hay preferencia guardada.</string>
+    <string name="settings_preferred_vod_subtitle_subtitle">Se usa en películas, series y programas en diferido cuando no hay preferencia guardada.</string>
     <string name="settings_vod_lang_auto">Auto (Predeterminado)</string>
     <string name="settings_auto_preview_guide_title">Vista previa automática al desplazarse</string>
     <string name="settings_auto_preview_guide_subtitle">Previsualiza el canal enfocado tras 0,75 s de pausa; pulsa OK para pantalla completa.</string>
@@ -1891,7 +1876,6 @@
     <string name="profiles_country_preset_all">Todos los países</string>
     <string name="profiles_card_title">Perfiles del hogar y Modo Infantil</string>
     <string name="profiles_card_subtitle">Crea perfiles separados para la familia con bloqueo por PIN opcional y Modo Infantil.</string>
-    <string name="profiles_active_label">Activo: %1$s</string>
     <string name="profiles_switch_btn">Cambiar de perfil</string>
     <string name="profiles_unlock_kids_settings">Desbloquear ajustes infantiles</string>
     <string name="profiles_lock_kids_settings">Bloquear ajustes infantiles</string>
@@ -1914,8 +1898,8 @@
     <string name="player_lookback_2h">-2h</string>
     <string name="player_lookback_3h">-3h</string>
     <string name="player_lookback_6h">-6h</string>
-    <string name="player_test_catchup">Probar Catch-Up</string>
-    <string name="player_catchup_diag_title">Diagnóstico de Catch-Up</string>
+    <string name="player_test_catchup">Probar diferido</string>
+    <string name="player_catchup_diag_title">Diagnóstico de diferido</string>
     <string name="player_catchup_diag_loading">Comprobando el servidor de archivo catch-up…</string>
     <string name="player_catchup_diag_archive_type">Tipo de archivo: %1$s</string>
     <string name="player_catchup_diag_window_bounds">Ventana: %1$d días · Plantilla: %2$s</string>
@@ -2008,9 +1992,9 @@
     <string name="onboarding_modules_plex_title">Plex Media Server</string>
     <string name="onboarding_modules_plex_subtitle">4K HDR, Dolby Vision, TrueHD/DTS-HD, SMB en LAN y descargas sin conexión</string>
     <string name="onboarding_modules_jellyfin_title">Jellyfin</string>
-    <string name="onboarding_modules_jellyfin_subtitle">Reproduce películas, series y Quick Connect desde tu servidor Jellyfin</string>
+    <string name="onboarding_modules_jellyfin_subtitle">Reproduce películas, series y Conexión rápida desde tu servidor Jellyfin</string>
     <string name="onboarding_modules_iptv_live_title">TV en vivo / IPTV</string>
-    <string name="onboarding_modules_iptv_live_subtitle">Guía EPG, favoritos, directorio de canales y Multi-View</string>
+    <string name="onboarding_modules_iptv_live_subtitle">Guía EPG, favoritos, directorio de canales y Multivista</string>
     <string name="onboarding_modules_sports_title">Centro de Deportes</string>
     <string name="onboarding_modules_sports_subtitle">Marcadores en vivo, Mis equipos y calendario de partidos</string>
     <string name="onboarding_modules_dvr_title">Grabaciones DVR</string>
@@ -2053,10 +2037,8 @@
     <string name="plex_mode_direct_play">Forzar reproducción directa</string>
     <string name="plex_mode_direct_stream">Forzar transmisión directa</string>
     <string name="plex_mode_transcode">Transcodificar</string>
-    <string name="plex_home_users_label">Plex Home:</string>
     <string name="plex_home_pin_title">Introduce el PIN de Plex Home</string>
     <string name="plex_home_pin_body">Introduce el PIN de 4 dígitos para %1$s</string>
-    <string name="plex_home_pin_hint">PIN de 4 dígitos</string>
     <string name="plex_tab_home">Inicio</string>
     <string name="plex_tab_downloads">Descargas</string>
     <string name="plex_search_placeholder">Buscar películas, series y episodios en Plex</string>
@@ -2069,12 +2051,10 @@
     <string name="plex_subtitle_tracks_title">Subtítulos</string>
     <string name="plex_subtitles_off">Desactivados</string>
     <string name="plex_download_original">Descargar original (Directo)</string>
-    <string name="plex_download_qsv_1080p">Ahorro de espacio QSV 1080p</string>
-    <string name="plex_download_qsv_720p">Ahorro de espacio QSV 720p</string>
+    <string name="plex_download_qsv_1080p">Ahorro de espacio 1080p</string>
+    <string name="plex_download_qsv_720p">Ahorro de espacio 720p</string>
     <string name="plex_smart_rule_next_n">Guardar próximos 3 sin ver</string>
     <string name="plex_smart_rule_active">Guardando próximos %1$d sin ver</string>
-    <string name="plex_smart_rule_saved">Regla inteligente sin conexión guardada</string>
-    <string name="plex_smart_rule_removed">Regla inteligente sin conexión eliminada</string>
     <string name="settings_cat_modules">Funciones</string>
     <string name="settings_cat_plex_av">Plex y A/V</string>
     <string name="settings_modules_title">Funciones de la app y módulos activados</string>
@@ -2106,11 +2086,11 @@
     <string name="settings_plex_smb_save_btn">Guardar SMB y probar ruta</string>
     <string name="settings_plex_play_mode_title">Modo de reproducción Plex predeterminado</string>
     <string name="settings_plex_remote_cap_title">Límite de bitrate WAN remoto</string>
-    <string name="settings_plex_qsv_cap_title">Límite de bitrate de transcodificación QSV</string>
+    <string name="settings_plex_qsv_cap_title">Límite de bitrate de transcodificación por hardware</string>
     <string name="settings_plex_bitrate_original">Original</string>
     <string name="settings_plex_bitrate_mbps">%1$d Mbps</string>
     <string name="settings_av_dovi_title">Modo Dolby Vision Perfil 7</string>
-    <string name="settings_av_dovi_subtitle">Convierte Perfil 7 FEL a Perfil 8.1 en Android TV/Apple o fuerza HDR10</string>
+    <string name="settings_av_dovi_subtitle">Convierte Perfil 7 FEL a Perfil 8.1 en dispositivos de TV compatibles o fuerza HDR10</string>
     <string name="settings_av_dovi_convert_81">Convertir a 8.1</string>
     <string name="settings_av_dovi_pass_raw">Pasar sin cambios</string>
     <string name="settings_av_dovi_force_hdr10">Forzar HDR10</string>
@@ -2132,7 +2112,6 @@
     <string name="player_subtitle_sync_label">Sincronía de subtítulos</string>
     <string name="player_subtitle_sync_reset">Restablecer</string>
     <string name="player_stats_rebuffers_line">Rebúferes: %1$d · Subdesbordamientos de audio: %2$d</string>
-    <string name="player_episodes_button">Episodios</string>
     <string name="player_switch_stream_button">Señal</string>
     <string name="player_chapters_button">Capítulos</string>
     <string name="player_auto_skip_label">Omitiendo automáticamente %1$s</string>
@@ -2195,7 +2174,6 @@
     <string name="player_stats_memory_pss_heap">PSS %1$d MB · Heap %2$d MB</string>
     <string name="player_stats_memory_heap">Heap %1$d MB</string>
     <string name="settings_licenses_gpl_ref">GNU GPL v3.0 (Referencia LGPLv3 §4(b))</string>
-    <string name="player_stats_audio_raw_bitstream">Bitstream sin procesar</string>
     <string name="settings_introdb_title">Marcadores IntroDB (opcional)</string>
     <string name="settings_introdb_subtitle">Actívalo para consultar marcas de tiempo de intro colaborativas en api.introdb.app para series VOD de IPTV.</string>
     <string name="settings_jellyfin_skip_mode_title">Salto de intro y segmentos</string>
@@ -2227,6 +2205,91 @@
     <string name="user_sync_reachable">Se pudo conectar al servidor de sincronización</string>
     <string name="user_sync_unreachable">No se pudo conectar al servidor de sincronización</string>
     <string name="user_sync_counts">Perfiles sincronizados: %1$d. Favoritos sincronizados: %2$d.</string>
-    <string name="tmdb_key_saved">Clave API de TMDB guardada</string>
-    <string name="tmdb_key_cleared">Clave API de TMDB borrada</string>
+    <string name="tmdb_key_saved">Token de TMDB guardado</string>
+    <string name="tmdb_key_cleared">Token de TMDB borrado</string>
+
+    <!-- Remediation Plurals & Localized Strings -->
+    <plurals name="settings_mv_cap_tiles_plural">
+        <item quantity="one">%1$d panel</item>
+        <item quantity="other">%1$d paneles</item>
+    </plurals>
+    <plurals name="settings_startup_cache_channels_plural">
+        <item quantity="one">%1$d canal</item>
+        <item quantity="other">%1$d canales</item>
+    </plurals>
+    <plurals name="settings_startup_cache_epg_plural">
+        <item quantity="one">%1$d guía EPG</item>
+        <item quantity="other">%1$d guías EPG</item>
+    </plurals>
+    <plurals name="tv_clone_sas_verify_prompt_plural">
+        <item quantity="one">Escribe el código de seguridad que aparece en la TV que comparte (al menos el primer %1$d carácter). Tu PIN solo se envía si coincide.</item>
+        <item quantity="other">Escribe el código de seguridad que aparece en la TV que comparte (al menos los primeros %1$d caracteres). Tu PIN solo se envía si coincide.</item>
+    </plurals>
+    <plurals name="tv_clone_sas_err_short_plural">
+        <item quantity="one">Introduce al menos %1$d carácter del código de seguridad.</item>
+        <item quantity="other">Introduce al menos %1$d caracteres del código de seguridad.</item>
+    </plurals>
+    <plurals name="source_dispatcharr_tuners_plural">
+        <item quantity="one">%1$d sintonizador detectado</item>
+        <item quantity="other">%1$d sintonizadores detectados</item>
+    </plurals>
+    <plurals name="source_dispatcharr_channels_plural">
+        <item quantity="one">%1$d canal</item>
+        <item quantity="other">%1$d canales</item>
+    </plurals>
+    <plurals name="recordings_detail_failover_recovered_plural">
+        <item quantity="one">Recuperada con señal de respaldo (%1$d cambio)</item>
+        <item quantity="other">Recuperada con señal de respaldo (%1$d cambios)</item>
+    </plurals>
+    <plurals name="recordings_err_device_limit_plural">
+        <item quantity="one">Se puede realizar hasta %1$d grabación a la vez en este dispositivo.</item>
+        <item quantity="other">Se pueden superponer hasta %1$d grabaciones a la vez en este dispositivo.</item>
+    </plurals>
+    <plurals name="player_catchup_diag_window_bounds_plural">
+        <item quantity="one">Ventana: %1$d día · Plantilla: %2$s</item>
+        <item quantity="other">Ventana: %1$d días · Plantilla: %2$s</item>
+    </plurals>
+    <plurals name="recordings_badge_ad_breaks_plural">
+        <item quantity="one">%1$d corte</item>
+        <item quantity="other">%1$d cortes</item>
+    </plurals>
+    <string name="sports_espn_quarter_fmt">C%1$s</string>
+    <string name="sports_espn_ot_fmt">%1$sTE</string>
+    <string name="settings_mv_cap_subtitle_v2">Límite actual: mín(Conexiones=%1$d, Tope=%2$d) = %3$s (%4$s)</string>
+    <string name="settings_startup_cache_stats_sub_v2">En caché: %1$s · %2$s (%3$s). Instantánea sin credenciales para inicio inmediato.</string>
+    <string name="source_dispatcharr_test_ok_v2">Dispatcharr %1$s · %2$s · %3$s</string>
+    <string name="source_dispatcharr_test_ok_no_tuners_v2">Dispatcharr %1$s · %2$s</string>
+    <string name="common_ended">Finalizado</string>
+    <string name="browse_stop_preview">Detener vista previa</string>
+    <string name="profile_color_sky">Azul cielo</string>
+    <string name="profile_color_amber">Ámbar</string>
+    <string name="profile_color_emerald">Esmeralda</string>
+    <string name="profile_color_rose">Rosa intenso</string>
+    <string name="profile_color_violet">Violeta</string>
+    <string name="profile_color_pink">Rosa</string>
+    <string name="settings_smb_password_reenter_warning">Cambiaron el servidor, recurso compartido, usuario, dominio o ajuste SMB2: vuelve a ingresar la contraseña para conservarla.</string>
+    <string name="settings_smb_password_saved_hint">Contraseña guardada — déjala en blanco para conservarla</string>
+    <string name="settings_smb_save_failed">No se pudo guardar la configuración SMB. Revisa los campos e inténtalo de nuevo.</string>
+    <string name="settings_backup_no_doc_picker">No hay ningún selector de archivos disponible en este dispositivo.</string>
+    <string name="settings_user_sync_clear_confirm_body">Esto borra las credenciales de sincronización guardadas y desactiva la sincronización de usuario en este dispositivo. Los archivos remotos no se eliminan.</string>
+    <string name="settings_remove_token_a11y">Quitar %1$s</string>
+    <string name="settings_unit_mbps_fmt">%1$s Mbps</string>
+    <string name="settings_unit_kbps_fmt">%1$s kbps</string>
+    <string name="settings_unit_fps_fmt">%1$s fps</string>
+    <string name="settings_unit_ms_fmt">%1$s ms</string>
+    <string name="settings_unit_bytes_fmt">%1$s B</string>
+    <string name="settings_unit_kib_fmt">%1$s KiB</string>
+    <string name="settings_unit_percent_fmt">%1$s%</string>
+    <string name="settings_score_out_of_100_fmt">%1$d/100</string>
+    <string name="plex_profile_pin_protected_label">%1$s (requiere PIN)</string>
+    <string name="tv_clone_err_invalid_port">El puerto debe estar entre 1 y 65535.</string>
+    <string name="tv_clone_err_probe_failed">No se pudo conectar con la TV que comparte.</string>
+    <string name="tv_clone_err_import_failed">No se pudieron importar los ajustes desde la TV que comparte.</string>
+    <string name="settings_picker_hour_label">Hora</string>
+    <string name="settings_picker_minute_label">Minuto</string>
+    <string name="settings_picker_decrease_a11y">Disminuir %1$s</string>
+    <string name="settings_picker_increase_a11y">Aumentar %1$s</string>
+    <string name="settings_cat_av">A/V de alta calidad</string>
+    <string name="settings_av_only_title">A/V de alta calidad</string>
+    <string name="settings_av_only_subtitle">Dolby Vision, passthrough eARC y subtítulos en el cliente</string>
 </resources>

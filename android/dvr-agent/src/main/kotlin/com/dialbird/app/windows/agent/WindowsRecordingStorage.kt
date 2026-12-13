@@ -33,6 +33,7 @@ object WindowsRecordingStorage {
     data class CompanionStreamFallback(
         val streamUrl: String,
         val userAgent: String = "",
+        val sourceId: String = "",
     )
 
     class ActiveRecordingLock internal constructor(
@@ -157,6 +158,23 @@ object WindowsRecordingStorage {
         }
     }
 
+    /**
+     * Returns true when any per-recording lock file under `dvrLogsDir/locks/` is currently held
+     * (either in-process or by an out-of-process OS-scheduled `--record` worker).
+     */
+    fun hasAnyHeldRecordingLock(paths: WindowsPlatformPaths): Boolean {
+        val locksDir = File(paths.dvrLogsDir, "locks")
+        if (!locksDir.isDirectory) return false
+        val lockFiles = locksDir.listFiles { f -> f.isFile && f.name.endsWith(".lock") }.orEmpty()
+        for (file in lockFiles) {
+            val recordingId = file.name.removeSuffix(".lock")
+            if (WindowsTaskScheduler.isValidRecordingId(recordingId) && isRecordingLockHeld(paths, recordingId)) {
+                return true
+            }
+        }
+        return false
+    }
+
     private const val COMPANION_VAULT_KEY = "companion_stream"
 
     @Serializable
@@ -213,8 +231,9 @@ object WindowsRecordingStorage {
         recordingId: String,
         streamUrl: String,
         userAgent: String,
+        sourceId: String = "",
     ) {
-        saveCompanionStreamFallback(paths, recordingId, streamUrl, userAgent, DesktopVaultBackend)
+        saveCompanionStreamFallback(paths, recordingId, streamUrl, userAgent, DesktopVaultBackend, sourceId)
     }
 
     internal fun saveCompanionStreamFallback(
@@ -223,13 +242,14 @@ object WindowsRecordingStorage {
         streamUrl: String,
         userAgent: String,
         vaultBackend: CompanionVaultBackend,
+        sourceId: String = "",
     ) {
         val file = companionStreamFile(paths, recordingId, createDir = true)
         if (file.isFile && !isEncryptedVaultFile(file)) {
             // Remove any legacy plaintext JSON before writing the encrypted vault envelope.
             runCatching { file.delete() }
         }
-        val payload = CompanionStreamFallback(streamUrl = streamUrl, userAgent = userAgent)
+        val payload = CompanionStreamFallback(streamUrl = streamUrl, userAgent = userAgent, sourceId = sourceId)
         val encoded = companionJson.encodeToString(CompanionStreamFallback.serializer(), payload)
         vaultBackend.write(file, COMPANION_VAULT_KEY, encoded)
         if (!isEncryptedVaultFile(file)) {

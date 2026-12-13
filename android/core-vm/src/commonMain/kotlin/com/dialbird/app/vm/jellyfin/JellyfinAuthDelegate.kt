@@ -1,0 +1,517 @@
+package com.dialbird.app.vm.jellyfin
+
+import com.dialbird.app.ActivePlaybackTarget
+import com.dialbird.app.JellyfinUiState
+import com.dialbird.app.NavSection
+import com.dialbird.app.data.config.JellyfinConfig
+import com.dialbird.app.data.config.JellyfinQualityPreset
+import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.jellyfin.JellyfinAuthResult
+import com.dialbird.app.jellyfin.JellyfinClient
+import com.dialbird.app.player.PlaybackConstants
+import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.vm.ControllerAccessPolicy
+import com.dialbird.app.vm.core.VmStringKey
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlin.concurrent.Volatile
+
+/**
+ * Handles Jellyfin Quick Connect, password sign-in, LAN phone onboarding, bitrate configuration,
+ * and account disconnect with strict parental/profile mutation guards and attempt-generation fencing.
+ */
+internal class JellyfinAuthDelegate(
+    private val ctx: JellyfinControllerContext,
+    private val onCancelNonAuthJobs: () -> Unit,
+) {
+    private var jellyfinQuickConnectJob: Job? = null
+    private var jellyfinPasswordAuthJob: Job? = null
+    @Volatile private var quickConnectSecret: String = ""
+
+    fun cancelAllJobs() {
+        jellyfinQuickConnectJob?.cancel()
+        jellyfinQuickConnectJob = null
+        quickConnectSecret = ""
+        jellyfinPasswordAuthJob?.cancel()
+        jellyfinPasswordAuthJob = null
+    }
+
+    fun cancelAuthForRestriction() {
+        cancelAllJobs()
+        ctx.jellyfinAuthAttemptGen.incrementAndGet()
+    }
+
+    suspend fun configureJellyfinFromLan(serverUrl: String, username: String, password: String): String {
+        val expectedCredGen = ctx.jellyfinCredentialGen.get()
+        val expectedAuthGen = ctx.jellyfinAuthAttemptGen.incrementAndGet()
+        return connectJellyfinFromPhone(
+            rawServerUrl = serverUrl,
+            username = username,
+            password = password,
+            expectedCredGen = expectedCredGen,
+            expectedAuthGen = expectedAuthGen,
+        )
+    }
+
+    fun startJellyfinQuickConnect(rawServerUrl: String) {
+        if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return
+        jellyfinQuickConnectJob?.cancel()
+        jellyfinPasswordAuthJob?.cancel()
+        jellyfinPasswordAuthJob = null
+        quickConnectSecret = ""
+        val attemptGen = ctx.jellyfinAuthAttemptGen.incrementAndGet()
+        val expectedCredGen = ctx.jellyfinCredentialGen.get()
+        ctx.ui.update { cur ->
+            if (ctx.jellyfinAuthAttemptGen.get() != attemptGen) return@update cur
+            cur.copy(
+                jellyfin = cur.jellyfin.copy(
+                    authBusy = true,
+                    authError = null,
+                    quickConnectCode = "",
+                    quickConnectPolling = false,
+                ),
+            )
+        }
+        jellyfinQuickConnectJob = ctx.scope.launch {
+            val normalizedUrl = runCatching { JellyfinClient.normalizeServerUrl(rawServerUrl) }.getOrElse { err ->
+                ctx.ui.update { cur ->
+                    if (ctx.jellyfinAuthAttemptGen.get() != attemptGen) return@update cur
+                    cur.copy(
+                        jellyfin = cur.jellyfin.copy(
+                            authBusy = false,
+                            authError = ctx.scrubErrorMessage(err.message, VmStringKey.JELLYFIN_ERR_INVALID_URL),
+                        ),
+                    )
+                }
+                return@launch
+            }
+            if (ctx.jellyfinAuthAttemptGen.get() != attemptGen || ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
+                return@launch
+            }
+            val existingDeviceId = withContext(ctx.ioDispatcher) {
+                runCatching { ctx.secretStore.getJellyfinConfig().deviceId }.getOrDefault("")
+            }.ifBlank { JellyfinClient.generateDeviceId() }
+            val devName = ctx.jellyfinDeviceName()
+            val client = ctx.getOrCreateJellyfinClient()
+            val initResult = withContext(ctx.ioDispatcher) {
+                runSuspendCatching {
+                    val (info, canonicalUrl) = client.probeServerCanonicalAsync(normalizedUrl)
+                    val enabled = client.isQuickConnectEnabledAsync(canonicalUrl)
+                    if (!enabled) throw IllegalStateException(ctx.str(VmStringKey.JELLYFIN_ERR_QUICK_CONNECT_DISABLED))
+                    val qc = client.initiateQuickConnectAsync(canonicalUrl, existingDeviceId, devName)
+                    Triple(info, canonicalUrl, qc)
+                }
+            }
+            val (serverInfo, canonicalUrl, qcState) = initResult.getOrElse { err ->
+                if (err is CancellationException) throw err
+                ctx.ui.update { cur ->
+                    if (ctx.jellyfinAuthAttemptGen.get() != attemptGen) return@update cur
+                    cur.copy(
+                        jellyfin = cur.jellyfin.copy(
+                            authBusy = false,
+                            authError = ctx.scrubErrorMessage(err.message, VmStringKey.JELLYFIN_ERR_CONNECT_FAILED),
+                        ),
+                    )
+                }
+                return@launch
+            }
+            if (ctx.jellyfinAuthAttemptGen.get() != attemptGen || ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
+                return@launch
+            }
+            quickConnectSecret = qcState.secret
+            ctx.ui.update { cur ->
+                if (ctx.jellyfinAuthAttemptGen.get() != attemptGen) return@update cur
+                cur.copy(
+                    jellyfin = cur.jellyfin.copy(
+                        serverUrl = canonicalUrl,
+                        serverName = serverInfo.serverName,
+                        quickConnectCode = qcState.code,
+                        quickConnectPolling = true,
+                        authBusy = false,
+                        authError = null,
+                    ),
+                )
+            }
+            val deadlineMs = ctx.platform.elapsedRealtime() + 180_000L
+            while (isActive &&
+                ctx.jellyfinAuthAttemptGen.get() == attemptGen &&
+                !ControllerAccessPolicy.isMutationBlocked(ctx.ui.value) &&
+                ctx.platform.elapsedRealtime() < deadlineMs
+            ) {
+                delay(3_000L)
+                if (!isActive || ctx.jellyfinAuthAttemptGen.get() != attemptGen || ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
+                    return@launch
+                }
+                val secret = quickConnectSecret.ifBlank { qcState.secret }
+                val poll = withContext(ctx.ioDispatcher) {
+                    runSuspendCatching { client.pollQuickConnectAsync(canonicalUrl, secret, existingDeviceId, devName) }
+                }.getOrNull() ?: continue
+                if (poll.authenticated) {
+                    val authRes = withContext(ctx.ioDispatcher) {
+                        runSuspendCatching { client.authenticateWithQuickConnectAsync(canonicalUrl, secret, existingDeviceId, devName) }
+                    }
+                    authRes.onSuccess { auth ->
+                        try {
+                            saveJellyfinSession(
+                                serverUrl = canonicalUrl,
+                                serverName = serverInfo.serverName,
+                                auth = auth,
+                                deviceId = existingDeviceId,
+                                expectedCredGen = expectedCredGen,
+                                expectedAuthGen = attemptGen,
+                            )
+                            if (ctx.jellyfinAuthAttemptGen.get() == attemptGen) {
+                                quickConnectSecret = ""
+                                ctx.showToast(ctx.str(VmStringKey.JELLYFIN_CONNECTED_TOAST, serverInfo.serverName.ifBlank { auth.user.name }))
+                            }
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (err: Exception) {
+                            if (ctx.jellyfinAuthAttemptGen.get() == attemptGen) {
+                                quickConnectSecret = ""
+                            }
+                            ctx.ui.update { cur ->
+                                if (ctx.jellyfinAuthAttemptGen.get() != attemptGen) return@update cur
+                                cur.copy(
+                                    jellyfin = cur.jellyfin.copy(
+                                        quickConnectPolling = false,
+                                        authError = ctx.scrubErrorMessage(err.message, VmStringKey.ERR_SOURCE_SAVE_FAILED),
+                                    ),
+                                )
+                            }
+                        }
+                    }.onFailure { err ->
+                        if (err is CancellationException) throw err
+                        if (ctx.jellyfinAuthAttemptGen.get() == attemptGen) {
+                            quickConnectSecret = ""
+                        }
+                        ctx.ui.update { cur ->
+                            if (ctx.jellyfinAuthAttemptGen.get() != attemptGen) return@update cur
+                            cur.copy(
+                                jellyfin = cur.jellyfin.copy(
+                                    quickConnectPolling = false,
+                                    authError = ctx.scrubErrorMessage(err.message, VmStringKey.JELLYFIN_ERR_AUTH_FAILED),
+                                ),
+                            )
+                        }
+                    }
+                    return@launch
+                }
+            }
+            if (!isActive || ctx.jellyfinAuthAttemptGen.get() != attemptGen) return@launch
+            quickConnectSecret = ""
+            ctx.ui.update { cur ->
+                if (ctx.jellyfinAuthAttemptGen.get() != attemptGen) return@update cur
+                cur.copy(
+                    jellyfin = cur.jellyfin.copy(
+                        quickConnectPolling = false,
+                        quickConnectCode = "",
+                        authError = ctx.str(VmStringKey.JELLYFIN_ERR_QUICK_CONNECT_EXPIRED),
+                    ),
+                )
+            }
+        }
+    }
+
+    fun cancelJellyfinQuickConnect() {
+        ctx.jellyfinAuthAttemptGen.incrementAndGet()
+        cancelAllJobs()
+        ctx.ui.update { cur ->
+            cur.copy(
+                jellyfin = cur.jellyfin.copy(
+                    quickConnectCode = "",
+                    quickConnectPolling = false,
+                    authBusy = false,
+                    authError = null,
+                ),
+            )
+        }
+    }
+
+    fun signInJellyfinWithPassword(rawServerUrl: String, username: String, password: String) {
+        if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return
+        jellyfinQuickConnectJob?.cancel()
+        jellyfinQuickConnectJob = null
+        quickConnectSecret = ""
+        jellyfinPasswordAuthJob?.cancel()
+        val attemptGen = ctx.jellyfinAuthAttemptGen.incrementAndGet()
+        val expectedCredGen = ctx.jellyfinCredentialGen.get()
+        ctx.ui.update { cur ->
+            if (ctx.jellyfinAuthAttemptGen.get() != attemptGen) return@update cur
+            cur.copy(jellyfin = cur.jellyfin.copy(authBusy = true, authError = null))
+        }
+        jellyfinPasswordAuthJob = ctx.scope.launch {
+            val res = runSuspendCatching {
+                connectJellyfinFromPhone(
+                    rawServerUrl = rawServerUrl,
+                    username = username,
+                    password = password,
+                    expectedCredGen = expectedCredGen,
+                    expectedAuthGen = attemptGen,
+                )
+            }
+            res.onSuccess { msg ->
+                if (ctx.jellyfinAuthAttemptGen.get() == attemptGen) {
+                    ctx.showToast(msg)
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                ctx.ui.update { cur ->
+                    if (ctx.jellyfinAuthAttemptGen.get() != attemptGen) return@update cur
+                    cur.copy(
+                        jellyfin = cur.jellyfin.copy(
+                            authBusy = false,
+                            authError = ctx.scrubErrorMessage(err.message, VmStringKey.JELLYFIN_ERR_AUTH_FAILED),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun connectJellyfinFromPhone(
+        rawServerUrl: String,
+        username: String,
+        password: String,
+        expectedCredGen: Long,
+        expectedAuthGen: Long,
+    ): String {
+        check(!ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) { ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
+        val normalizedUrl = JellyfinClient.normalizeServerUrl(rawServerUrl)
+        val cleanUser = username.trim()
+        require(cleanUser.isNotEmpty()) { ctx.str(VmStringKey.JELLYFIN_ERR_USERNAME_REQUIRED) }
+        val existingDeviceId = withContext(ctx.ioDispatcher) { ctx.secretStore.getJellyfinConfig().deviceId }
+            .ifBlank { JellyfinClient.generateDeviceId() }
+        val devName = ctx.jellyfinDeviceName()
+        val client = ctx.getOrCreateJellyfinClient()
+        val (serverInfo, canonicalUrl, auth) = withContext(ctx.ioDispatcher) {
+            val (info, resolvedUrl) = client.probeServerCanonicalAsync(normalizedUrl)
+            val a = client.authenticateByNameAsync(resolvedUrl, cleanUser, password, existingDeviceId, devName)
+            Triple(info, resolvedUrl, a)
+        }
+        saveJellyfinSession(
+            serverUrl = canonicalUrl,
+            serverName = serverInfo.serverName,
+            auth = auth,
+            deviceId = existingDeviceId,
+            expectedCredGen = expectedCredGen,
+            expectedAuthGen = expectedAuthGen,
+        )
+        return ctx.str(VmStringKey.JELLYFIN_CONNECTED_TOAST, serverInfo.serverName.ifBlank { cleanUser })
+    }
+
+    private suspend fun saveJellyfinSession(
+        serverUrl: String,
+        serverName: String,
+        auth: JellyfinAuthResult,
+        deviceId: String,
+        expectedCredGen: Long,
+        expectedAuthGen: Long,
+    ) {
+        val committed = withContext(NonCancellable + ctx.ioDispatcher) {
+            ctx.configMutex.withLock {
+                check(!ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
+                    ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED)
+                }
+                if (ctx.jellyfinCredentialGen.get() != expectedCredGen || ctx.jellyfinAuthAttemptGen.get() != expectedAuthGen) {
+                    return@withLock null
+                }
+                val prev = runCatching { ctx.secretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
+                val updated = JellyfinConfig(
+                    enabled = true,
+                    serverUrl = serverUrl,
+                    serverName = serverName.ifBlank { serverUrl },
+                    serverId = auth.serverId,
+                    userId = auth.user.id,
+                    username = auth.user.name,
+                    accessToken = auth.accessToken,
+                    deviceId = deviceId,
+                    maxStreamingBitrateBps = prev.maxStreamingBitrateBps,
+                )
+                ctx.secretStore.setJellyfinConfig(updated)
+                ctx.host.refreshActiveConfiguredSecrets()
+                val committedCredGen = ctx.jellyfinCredentialGen.incrementAndGet()
+                ctx.jellyfinSessionGen.incrementAndGet()
+                updated to committedCredGen
+            }
+        } ?: throw CancellationException("Jellyfin authentication attempt was cancelled or superseded")
+        val (next, committedCredGen) = committed
+        ctx.jellyfinClientInstance?.clearCache()
+        withContext(ctx.mainImmediate) {
+            if (ctx.jellyfinCredentialGen.get() != committedCredGen) return@withContext
+            // Always flush and rotate the Jellyfin image loader on fresh login/reconnect so stale/poisoned artwork caches clear.
+            ctx.platform.shutdownJellyfinImageLoader()
+            ctx.platform.clearJellyfinArtworkAuth()
+            ctx.syncJellyfinArtworkAuth(next)
+            ctx.ui.update { cur ->
+                cur.copy(
+                    jellyfin = ctx.jellyfinConfigToUiState(
+                        next,
+                        JellyfinUiState(sessionRevision = cur.jellyfin.sessionRevision + 1),
+                    ),
+                )
+            }
+        }
+    }
+
+    fun setJellyfinMaxBitrateBps(bitrateBps: Int) {
+        if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return
+        val preset = JellyfinQualityPreset.fromBitrateBps(bitrateBps)
+        persistAndApplyBitrateBps(preset.maxBitrateBps, usePresetClamp = true)
+    }
+
+    private fun persistAndApplyBitrateBps(bitrateBps: Int, usePresetClamp: Boolean) {
+        val normalizedBps = if (usePresetClamp) {
+            JellyfinQualityPreset.fromBitrateBps(bitrateBps).maxBitrateBps
+        } else {
+            bitrateBps.coerceAtLeast(0)
+        }
+        ctx.scope.launch {
+            val updated = try {
+                withContext(ctx.ioDispatcher) {
+                    ctx.configMutex.withLock {
+                        if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return@withLock null
+                        val cur = ctx.secretStore.getJellyfinConfig()
+                        val next = cur.copy(maxStreamingBitrateBps = normalizedBps)
+                        ctx.secretStore.setJellyfinConfig(next)
+                        withContext(ctx.mainImmediate) {
+                            ctx.ui.update { state -> state.copy(jellyfin = state.jellyfin.copy(maxStreamingBitrateBps = next.maxStreamingBitrateBps)) }
+                        }
+                        next
+                    }
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Exception) {
+                ctx.showToast(ctx.str(VmStringKey.ERR_SOURCE_SAVE_FAILED))
+                return@launch
+            } ?: return@launch
+            val activeJf = ctx.playback.activeTarget as? ActivePlaybackTarget.JellyfinItemTarget
+            if (activeJf != null && ctx.ui.value.singlePlayer.isSinglePlayerOpen && !ctx.ui.value.cast.isConnected) {
+                val rawPosMs = ctx.playback.slot0PositionMs()
+                val restartAtZero = ctx.host.slot0Status() == SlotPlaybackStatus.READY && rawPosMs == 0L
+                ctx.host.openJellyfinPlayback(
+                    item = activeJf.item,
+                    nextEpisode = activeJf.nextEpisode,
+                    episodeQueue = activeJf.episodeQueue,
+                    startOver = restartAtZero,
+                    forceTranscode = normalizedBps > 0,
+                    overrideStartPositionMs = rawPosMs?.takeIf { it > 0L } ?: PlaybackConstants.TIME_UNSET,
+                )
+            }
+        }
+    }
+
+    fun disconnectJellyfin() {
+        if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
+            ctx.showToast(ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+            return
+        }
+        val prevCastJf = ctx.host.activeCastTarget as? ActivePlaybackTarget.JellyfinItemTarget
+        val prevLocalJf = ctx.playback.activeTarget as? ActivePlaybackTarget.JellyfinItemTarget
+        val activeJfTarget = prevCastJf ?: prevLocalJf
+        val activeJfPosMs = if (prevCastJf != null) {
+            ctx.host.castPositionMs().coerceAtLeast(0L)
+        } else {
+            ctx.playback.slot0PositionMs()?.takeIf { it >= 0L }
+                ?: ctx.jellyfinBackgroundResumePosMs.takeIf { it > 0L }
+                ?: 0L
+        }
+        val disconnectCredGen = ctx.jellyfinCredentialGen.get()
+        val devName = ctx.jellyfinDeviceName()
+        ctx.scope.launch(ctx.ioDispatcher) {
+            val clearOutcome = withContext(NonCancellable) {
+                ctx.configMutex.withLock {
+                    if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value) ||
+                        ctx.jellyfinCredentialGen.get() != disconnectCredGen
+                    ) {
+                        return@withLock Result.success(null)
+                    }
+                    val cur = runCatching { ctx.secretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
+                    runCatching { ctx.secretStore.clearJellyfinConfig() }
+                        .map { cur }
+                        .also { res ->
+                            if (res.isSuccess) {
+                                ctx.jellyfinCredentialGen.incrementAndGet()
+                                ctx.jellyfinSessionGen.incrementAndGet()
+                                ctx.jellyfinAuthAttemptGen.incrementAndGet()
+                                ctx.host.refreshActiveConfiguredSecrets()
+                            }
+                        }
+                }
+            }
+            val prevCfg = clearOutcome.getOrElse {
+                withContext(ctx.mainImmediate) {
+                    ctx.showToast(ctx.str(VmStringKey.ERR_SOURCE_CHANGE_FAILED))
+                }
+                return@launch
+            } ?: return@launch
+
+            val clientToClear = withContext(NonCancellable + ctx.mainImmediate) {
+                val existingClient = ctx.jellyfinClientInstance
+                ctx.jellyfinClientInstance = null
+                ctx.jellyfinBackgroundResumePosMs = PlaybackConstants.TIME_UNSET
+                cancelAllJobs()
+                onCancelNonAuthJobs()
+                ctx.platform.shutdownJellyfinImageLoader()
+                ctx.platform.clearJellyfinArtworkAuth()
+                if (ctx.host.pendingCastTarget is ActivePlaybackTarget.JellyfinItemTarget) {
+                    ctx.host.cancelCastCredentialWarning()
+                }
+                if (prevCastJf != null) {
+                    ctx.host.disconnectCast()
+                }
+                if (prevLocalJf != null) {
+                    ctx.playback.closeSinglePlayer()
+                }
+                ctx.ui.update { cur ->
+                    val updated = cur.copy(jellyfin = JellyfinUiState(sessionRevision = cur.jellyfin.sessionRevision + 1))
+                    val nextSection = if (updated.activeSection == NavSection.VOD_LIBRARY && !updated.showOnDemandTab) {
+                        if (updated.enabledModules.iptvLive) NavSection.TV_GUIDE else NavSection.HOME
+                    } else {
+                        updated.activeSection
+                    }
+                    updated.copy(
+                        activeSection = nextSection,
+                        selectedOnDemandSourceKey = if (cur.selectedOnDemandSourceKey == "jellyfin") "" else cur.selectedOnDemandSourceKey,
+                    )
+                }
+                ctx.showToast(ctx.str(VmStringKey.JELLYFIN_DISCONNECTED_TOAST))
+                existingClient
+            }
+
+            ctx.jellyfinReportMutex.withLock {
+                if (prevCfg.isConfigured) {
+                    val logoutClient = clientToClear ?: ctx.clientFactory()
+                    if (activeJfTarget != null && activeJfTarget.plan.playSessionId.isNotBlank() &&
+                        activeJfTarget.plan.playSessionId !in ctx.stoppedJellyfinSessions
+                    ) {
+                        if (ctx.stoppedJellyfinSessions.size >= 32) {
+                            ctx.stoppedJellyfinSessions.iterator().let { it.next(); it.remove() }
+                        }
+                        ctx.stoppedJellyfinSessions.add(activeJfTarget.plan.playSessionId)
+                        runSuspendCatching {
+                            logoutClient.reportPlaybackStoppedAsync(
+                                config = prevCfg,
+                                plan = activeJfTarget.plan,
+                                positionMs = activeJfPosMs,
+                                isTranscoding = activeJfTarget.usingTranscode,
+                                deviceName = devName,
+                            )
+                        }
+                    }
+                    runSuspendCatching { logoutClient.logoutAsync(prevCfg, devName) }
+                    runCatching { logoutClient.clearCache() }
+                } else {
+                    runCatching { clientToClear?.clearCache() }
+                }
+            }
+        }
+    }
+}

@@ -404,16 +404,19 @@ class V330CoreDataJvmTest {
         """.trimIndent()
 
         val result = M3uStreamParser.parse(simplePayload, redactionCtx)
+        val cipher = StreamFieldCipher(secrets.streamStorageKey)
         assertEquals(2, result.candidates.size)
         assertEquals("News Live HD", result.candidates[0].title)
-        assertEquals("https://cdn.example.com/live/101.m3u8", StreamUrlResolver.resolveStreamRef(result.candidates[0].streamRef, secrets, useBackupDns = false))
-        val sealed0 = StreamFieldCipher(secrets.streamStorageKey).seal(result.candidates[0].streamRef)
+        val sealed0 = cipher.seal(result.candidates[0].streamRef)
         assertTrue(sealed0.startsWith(StreamFieldCipher.PREFIX))
         assertEquals("https://cdn.example.com/live/101.m3u8", StreamFieldCipher.open(sealed0, secrets))
+        assertEquals("https://cdn.example.com/live/101.m3u8", StreamUrlResolver.resolveStreamRef(sealed0, secrets, useBackupDns = false))
+        assertFailsWith<okio.IOException> { StreamUrlResolver.resolveStreamRef(result.candidates[0].streamRef, secrets, useBackupDns = false) }
 
         assertEquals("Sports Main (60fps)", result.candidates[1].title)
         assertEquals("DialbirdPlayer/3.3", result.candidates[1].streamUserAgent)
-        assertEquals("https://cdn.example.com/live/102.ts", StreamUrlResolver.resolveStreamRef(result.candidates[1].streamRef, secrets, useBackupDns = false))
+        val sealed1 = cipher.seal(result.candidates[1].streamRef)
+        assertEquals("https://cdn.example.com/live/102.ts", StreamUrlResolver.resolveStreamRef(sealed1, secrets, useBackupDns = false))
 
         val htmlPayload = "<!DOCTYPE html><html><body><h1>403 Forbidden</h1></body></html>"
         val jsonPayload = """{"error":"unauthorized","status":401}"""

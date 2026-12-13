@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="vod_library_heading">المكتبة</string>
+    <string name="guide_compact_layout">دليل مختصر</string>
+    <string name="guide_show_spotlight">إظهار المعاينة</string>
+    <string name="library_minutes_left">متبقٍ %1$d د</string>
+</resources>

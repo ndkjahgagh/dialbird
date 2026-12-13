@@ -1,3 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="player_radio_station_badge">广播电台</string>
     <string name="player_stats_input_line">音频源 · %1$s</string>

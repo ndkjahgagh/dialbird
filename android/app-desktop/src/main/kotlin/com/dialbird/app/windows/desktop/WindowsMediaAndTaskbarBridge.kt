@@ -61,6 +61,9 @@ class WindowsMediaAndTaskbarBridge(
     @Volatile
     private var lastTaskbarKey: Pair<Long, TaskbarProgressState>? = null
 
+    val isSupportedOnCurrentOs: Boolean
+        get() = isWindowsHost()
+
     private fun getOrCreateBackend(): TaskbarProgressBackend? {
         if (closed.get()) return null
         return synchronized(backendLock) {
@@ -110,6 +113,7 @@ class WindowsMediaAndTaskbarBridge(
             if (!closed.compareAndSet(false, true)) return
             backendToClose = taskbarBackend
             taskbarBackend = null
+            lastTaskbarKey = null
         }
         if (backendToClose != null) {
             runCatching { backendToClose.close() }
@@ -137,28 +141,30 @@ class WindowsMediaAndTaskbarBridge(
 
         override fun apply(hwnd: Pointer?, state: TaskbarProgressState) {
             if (closed.get() || hwnd == null || taskbarBackendDisabled) return
-            staExecutor.execute {
-                if (closed.get() || taskbarBackendDisabled) return@execute
-                if (!comReady) {
-                    val ok = runCatching { comBridge.init() }.getOrElse {
-                        runCatching { comBridge.release() }
-                        false
+            runCatching {
+                staExecutor.execute {
+                    if (closed.get() || taskbarBackendDisabled) return@execute
+                    if (!comReady) {
+                        val ok = runCatching { comBridge.init() }.getOrElse {
+                            runCatching { comBridge.release() }
+                            false
+                        }
+                        if (!ok) {
+                            taskbarBackendDisabled = true
+                            return@execute
+                        }
+                        comReady = true
                     }
-                    if (!ok) {
-                        taskbarBackendDisabled = true
-                        return@execute
-                    }
-                    comReady = true
-                }
-                runCatching {
-                    comBridge.setProgressState(hwnd, state.flag.win32Flag)
-                    if (state.flag == TaskbarProgressFlag.NORMAL ||
-                        state.flag == TaskbarProgressFlag.PAUSED ||
-                        state.flag == TaskbarProgressFlag.ERROR
-                    ) {
-                        val safeTotal = state.total.coerceAtLeast(1L)
-                        val safeCompleted = state.completed.coerceIn(0L, safeTotal)
-                        comBridge.setProgressValue(hwnd, safeCompleted, safeTotal)
+                    runCatching {
+                        comBridge.setProgressState(hwnd, state.flag.win32Flag)
+                        if (state.flag == TaskbarProgressFlag.NORMAL ||
+                            state.flag == TaskbarProgressFlag.PAUSED ||
+                            state.flag == TaskbarProgressFlag.ERROR
+                        ) {
+                            val safeTotal = state.total.coerceAtLeast(1L)
+                            val safeCompleted = state.completed.coerceIn(0L, safeTotal)
+                            comBridge.setProgressValue(hwnd, safeCompleted, safeTotal)
+                        }
                     }
                 }
             }

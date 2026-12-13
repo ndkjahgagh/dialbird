@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="vod_library_heading">媒体库</string>
+    <string name="guide_compact_layout">紧凑节目表</string>
+    <string name="guide_show_spotlight">显示预览</string>
+    <string name="library_minutes_left">剩余 %1$d 分钟</string>
+</resources>

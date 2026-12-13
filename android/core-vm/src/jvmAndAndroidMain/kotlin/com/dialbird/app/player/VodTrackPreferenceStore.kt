@@ -4,11 +4,21 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 internal object AtomicJsonFileWriter {
     private val persistExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "dialbird-json-store").apply { isDaemon = true }
+    }
+
+    init {
+        runCatching {
+            Runtime.getRuntime().addShutdownHook(
+                Thread({ flush(timeoutMs = 1_500L) }, "dialbird-json-store-flush"),
+            )
+        }
     }
 
     fun write(target: File, encoded: String, async: Boolean) {
@@ -19,13 +29,21 @@ internal object AtomicJsonFileWriter {
         }
     }
 
+    fun flush(timeoutMs: Long = 2_000L) {
+        runCatching {
+            persistExecutor.submit { }.get(timeoutMs.coerceAtLeast(100L), TimeUnit.MILLISECONDS)
+        }
+    }
+
     private fun writeSync(target: File, encoded: String) {
         runCatching {
             target.parentFile?.mkdirs()
             val tmp = File(target.parentFile, "${target.name}.tmp")
-            tmp.writeText(encoded, Charsets.UTF_8)
-            // File.renameTo never replaces an existing target on Windows (desktop host), so prefer an
-            // atomic NIO replace and only fall back to an in-place rewrite when the filesystem refuses it.
+            FileOutputStream(tmp).use { out ->
+                out.write(encoded.toByteArray(Charsets.UTF_8))
+                out.flush()
+                runCatching { out.fd.sync() }
+            }
             val moved = runCatching {
                 java.nio.file.Files.move(
                     tmp.toPath(),
@@ -33,9 +51,14 @@ internal object AtomicJsonFileWriter {
                     java.nio.file.StandardCopyOption.REPLACE_EXISTING,
                     java.nio.file.StandardCopyOption.ATOMIC_MOVE,
                 )
+            }.isSuccess || runCatching {
+                java.nio.file.Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
             }.isSuccess || tmp.renameTo(target)
             if (!moved) {
-                target.writeText(encoded, Charsets.UTF_8)
                 tmp.delete()
             }
         }
@@ -90,6 +113,8 @@ class VodTrackPreferenceStore(
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val lock = Any()
+    private val entriesLoadLock = Any()
+    private val offsetsLoadLock = Any()
     private val entries = BoundedLruMap<VodTrackPreferenceEntry>(MAX_ENTRIES)
     private val captionOffsets = BoundedLruMap<VodCaptionOffsetEntry>(MAX_ENTRIES)
 
@@ -102,18 +127,22 @@ class VodTrackPreferenceStore(
     private val captionOffsetFile: File?
         get() = storageFile?.let { File(it.parentFile, CAPTION_OFFSETS_FILE_NAME) }
 
+    fun flush() {
+        if (asyncPersist) AtomicJsonFileWriter.flush()
+    }
+
     fun get(scopeKey: String, nowMs: Long = System.currentTimeMillis()): VodTrackPreferenceEntry? {
         if (scopeKey.isBlank()) return null
+        ensureLoadedOffLock(nowMs)
         synchronized(lock) {
-            ensureLoadedLocked(nowMs)
             return entries[scopeKey]
         }
     }
 
     fun getCaptionOffsetMs(scopeKey: String, nowMs: Long = System.currentTimeMillis()): Int {
         if (scopeKey.isBlank()) return 0
+        ensureOffsetsLoadedOffLock(nowMs)
         synchronized(lock) {
-            ensureOffsetsLoadedLocked(nowMs)
             return captionOffsets[scopeKey]?.captionOffsetMs?.coerceIn(MIN_CAPTION_OFFSET_MS, MAX_CAPTION_OFFSET_MS) ?: 0
         }
     }
@@ -124,9 +153,9 @@ class VodTrackPreferenceStore(
         nowMs: Long = System.currentTimeMillis(),
     ) {
         if (scopeKey.isBlank()) return
+        ensureOffsetsLoadedOffLock(nowMs)
         val clamped = offsetMs.coerceIn(MIN_CAPTION_OFFSET_MS, MAX_CAPTION_OFFSET_MS)
         synchronized(lock) {
-            ensureOffsetsLoadedLocked(nowMs)
             if (clamped == 0) {
                 if (captionOffsets.remove(scopeKey) != null) {
                     persistOffsetsLocked()
@@ -144,8 +173,8 @@ class VodTrackPreferenceStore(
 
     fun clearCaptionOffsetMs(scopeKey: String) {
         if (scopeKey.isBlank()) return
+        ensureOffsetsLoadedOffLock(System.currentTimeMillis())
         synchronized(lock) {
-            ensureOffsetsLoadedLocked(System.currentTimeMillis())
             if (captionOffsets.remove(scopeKey) != null) {
                 persistOffsetsLocked()
             }
@@ -158,6 +187,7 @@ class VodTrackPreferenceStore(
         nowMs: Long = System.currentTimeMillis(),
     ) {
         if (scopeKey.isBlank()) return
+        ensureLoadedOffLock(nowMs)
         val descriptor = SavedTrackDescriptor(
             language = VodTrackMatcher.normalizeLanguageCode(option.language),
             label = option.rawLabel.ifBlank { option.label }.trim(),
@@ -165,7 +195,6 @@ class VodTrackPreferenceStore(
             mimeType = option.mimeType.trim(),
         )
         synchronized(lock) {
-            ensureLoadedLocked(nowMs)
             val prev = entries[scopeKey]
             entries[scopeKey] = (prev ?: VodTrackPreferenceEntry(scopeKey = scopeKey)).copy(
                 audio = descriptor,
@@ -181,8 +210,8 @@ class VodTrackPreferenceStore(
         nowMs: Long = System.currentTimeMillis(),
     ) {
         if (scopeKey.isBlank()) return
+        ensureLoadedOffLock(nowMs)
         synchronized(lock) {
-            ensureLoadedLocked(nowMs)
             val prev = entries[scopeKey]
             val base = prev ?: VodTrackPreferenceEntry(scopeKey = scopeKey)
             entries[scopeKey] = if (option == null) {
@@ -210,8 +239,8 @@ class VodTrackPreferenceStore(
     }
 
     fun resetSubtitle(scopeKey: String) {
+        ensureLoadedOffLock(System.currentTimeMillis())
         synchronized(lock) {
-            ensureLoadedLocked(System.currentTimeMillis())
             val previous = entries[scopeKey] ?: return
             if (previous.audio == null) entries.remove(scopeKey)
             else entries[scopeKey] = previous.copy(subtitleMode = SavedSubtitleMode.UNSET, subtitle = null)
@@ -219,18 +248,38 @@ class VodTrackPreferenceStore(
         }
     }
 
-    private fun ensureLoadedLocked(nowMs: Long) {
+    private fun ensureLoadedOffLock(nowMs: Long) {
         if (loaded) return
-        loaded = true
-        val f = storageFile ?: return
-        if (!f.isFile || f.length() !in 1L..MAX_DISK_BYTES) return
-        val decoded = runCatching {
-            json.decodeFromString<List<VodTrackPreferenceEntry>>(f.readText(Charsets.UTF_8))
-        }.getOrNull() ?: return
-        entries.clear()
-        for (item in decoded) {
-            if (item.scopeKey.isNotBlank() && (nowMs - item.updatedAtMs) <= MAX_AGE_MS) {
-                entries[item.scopeKey] = item
+        val f = storageFile
+        if (f == null) {
+            loaded = true
+            return
+        }
+        synchronized(entriesLoadLock) {
+            if (loaded) return
+            val decoded = if (f.isFile && f.length() in 1L..MAX_DISK_BYTES) {
+                runCatching {
+                    json.decodeFromString<List<VodTrackPreferenceEntry>>(f.readText(Charsets.UTF_8))
+                }.getOrNull()
+            } else {
+                null
+            }
+            synchronized(lock) {
+                if (!loaded) {
+                    if (decoded != null) {
+                        val existing = entries.toMap()
+                        entries.clear()
+                        for (item in decoded) {
+                            if (item.scopeKey.isNotBlank() && (nowMs - item.updatedAtMs) <= MAX_AGE_MS) {
+                                entries[item.scopeKey] = item
+                            }
+                        }
+                        for ((k, v) in existing) {
+                            entries[k] = v
+                        }
+                    }
+                    loaded = true
+                }
             }
         }
     }
@@ -239,28 +288,51 @@ class VodTrackPreferenceStore(
         val f = storageFile ?: return
         var encoded = runCatching { json.encodeToString(entries.values.toList()) }.getOrNull() ?: return
         while (encoded.toByteArray(Charsets.UTF_8).size > MAX_DISK_BYTES && entries.isNotEmpty()) {
-            val eldestKey = entries.keys.firstOrNull() ?: break
-            entries.remove(eldestKey)
+            val dropCount = maxOf(1, entries.keys.size / 10)
+            repeat(dropCount) {
+                val eldestKey = entries.keys.firstOrNull() ?: return@repeat
+                entries.remove(eldestKey)
+            }
             encoded = runCatching { json.encodeToString(entries.values.toList()) }.getOrNull() ?: return
         }
         if (encoded.toByteArray(Charsets.UTF_8).size > MAX_DISK_BYTES) return
         AtomicJsonFileWriter.write(f, encoded, async = asyncPersist)
     }
 
-    private fun ensureOffsetsLoadedLocked(nowMs: Long) {
+    private fun ensureOffsetsLoadedOffLock(nowMs: Long) {
         if (offsetsLoaded) return
-        offsetsLoaded = true
-        val f = captionOffsetFile ?: return
-        if (!f.isFile || f.length() !in 1L..MAX_DISK_BYTES) return
-        val decoded = runCatching {
-            json.decodeFromString<List<VodCaptionOffsetEntry>>(f.readText(Charsets.UTF_8))
-        }.getOrNull() ?: return
-        captionOffsets.clear()
-        for (item in decoded) {
-            if (item.scopeKey.isNotBlank() && (nowMs - item.updatedAtMs) <= MAX_AGE_MS) {
-                captionOffsets[item.scopeKey] = item.copy(
-                    captionOffsetMs = item.captionOffsetMs.coerceIn(MIN_CAPTION_OFFSET_MS, MAX_CAPTION_OFFSET_MS),
-                )
+        val f = captionOffsetFile
+        if (f == null) {
+            offsetsLoaded = true
+            return
+        }
+        synchronized(offsetsLoadLock) {
+            if (offsetsLoaded) return
+            val decoded = if (f.isFile && f.length() in 1L..MAX_DISK_BYTES) {
+                runCatching {
+                    json.decodeFromString<List<VodCaptionOffsetEntry>>(f.readText(Charsets.UTF_8))
+                }.getOrNull()
+            } else {
+                null
+            }
+            synchronized(lock) {
+                if (!offsetsLoaded) {
+                    if (decoded != null) {
+                        val existing = captionOffsets.toMap()
+                        captionOffsets.clear()
+                        for (item in decoded) {
+                            if (item.scopeKey.isNotBlank() && (nowMs - item.updatedAtMs) <= MAX_AGE_MS) {
+                                captionOffsets[item.scopeKey] = item.copy(
+                                    captionOffsetMs = item.captionOffsetMs.coerceIn(MIN_CAPTION_OFFSET_MS, MAX_CAPTION_OFFSET_MS),
+                                )
+                            }
+                        }
+                        for ((k, v) in existing) {
+                            captionOffsets[k] = v
+                        }
+                    }
+                    offsetsLoaded = true
+                }
             }
         }
     }
@@ -269,8 +341,11 @@ class VodTrackPreferenceStore(
         val f = captionOffsetFile ?: return
         var encoded = runCatching { json.encodeToString(captionOffsets.values.toList()) }.getOrNull() ?: return
         while (encoded.toByteArray(Charsets.UTF_8).size > MAX_DISK_BYTES && captionOffsets.isNotEmpty()) {
-            val eldestKey = captionOffsets.keys.firstOrNull() ?: break
-            captionOffsets.remove(eldestKey)
+            val dropCount = maxOf(1, captionOffsets.keys.size / 10)
+            repeat(dropCount) {
+                val eldestKey = captionOffsets.keys.firstOrNull() ?: return@repeat
+                captionOffsets.remove(eldestKey)
+            }
             encoded = runCatching { json.encodeToString(captionOffsets.values.toList()) }.getOrNull() ?: return
         }
         if (encoded.toByteArray(Charsets.UTF_8).size > MAX_DISK_BYTES) return

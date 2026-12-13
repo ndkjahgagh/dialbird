@@ -15,6 +15,7 @@ import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.ingest.AndroidArtworkLoaders
+import com.dialbird.app.data.ingest.CredentialTransportException
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.NonImageArtworkResponseException
 import com.dialbird.app.data.mapping.SmartChannelMapper
@@ -658,7 +659,8 @@ class V300AuditAndFeaturesRegressionTest {
             assertEquals(IptvHttpClient.COIL_ACCEPT_HEADER, seenReq?.header("Accept"))
             assertEquals(StreamUrlResolver.DEFAULT_USER_AGENT, seenReq?.header("User-Agent"))
 
-            // 2. Strict HTTPS prevents Authorization on cleartext HTTP origin
+            // 2. Strict HTTPS prevents Authorization on cleartext HTTP origin (with configured secrets initialized)
+            StreamUrlResolver.updateActiveConfiguredSecrets(emptyList())
             var strictSeenReq: Request? = null
             val strictLanClient = IptvHttpClient.createJellyfinArtworkHttpClient(
                 allowedOrigin = lanOrigin,
@@ -839,7 +841,11 @@ class V300AuditAndFeaturesRegressionTest {
                     .execute().close()
                 fail("Expected strict HTTPS downgrade artwork redirect to be blocked")
             } catch (e: IOException) {
-                assertTrue(e.message.orEmpty().contains("cross-origin", ignoreCase = true))
+                assertTrue(
+                    "Expected strict HTTPS downgrade block (CredentialTransportException or cross-origin), got: $e",
+                    e is CredentialTransportException ||
+                        e.message.orEmpty().contains("cross-origin", ignoreCase = true),
+                )
             }
 
             // 6. Direct cross-origin request is still blocked
@@ -852,6 +858,7 @@ class V300AuditAndFeaturesRegressionTest {
             }
         } finally {
             IptvHttpClient.clearJellyfinArtworkAuth()
+            StreamUrlResolver.resetConfiguredSecretsForTest()
             assertNull(IptvHttpClient.resolveJellyfinArtworkAuthHeader(lanOrigin))
         }
     }
@@ -965,7 +972,15 @@ class V300AuditAndFeaturesRegressionTest {
                 else -> listOf(InetAddress.getByName("93.184.216.34"))
             }
         }
+        val networkAttempted = java.util.concurrent.atomic.AtomicBoolean(false)
         val probeClient = IptvHttpClient.createGuardedClient(upstreamDns = lanIpDns, defaultAllowPrivateLan = false)
+            .newBuilder()
+            .addInterceptor { _ ->
+                networkAttempted.set(true)
+                fail("SSRF guard must reject private LAN resolution before any network hop executes")
+                error("unreachable")
+            }
+            .build()
         val probeHandler = LanPlaylistEditorHandler(
             isParentalRestricted = { false },
             loadCatalogSnapshot = {
@@ -999,6 +1014,7 @@ class V300AuditAndFeaturesRegressionTest {
         assertEquals(1, probeResp.results.size)
         assertFalse(probeResp.results.single().ok)
         assertEquals("IOException", probeResp.results.single().error)
+        assertFalse("Expected SSRF interceptor to short-circuit before network execution", networkAttempted.get())
     }
 
     @Test
@@ -1139,9 +1155,10 @@ class V300AuditAndFeaturesRegressionTest {
     }
 
     @Test
-    fun v301_jellyfinHomeFeed_respectsAllowedLibrariesAndTagsMultiLibraryItems() {
-        // 7b. JellyfinClient.fetchHomeFeed suppresses cross-library Home rails when allowedViewPredicate excludes a library,
-        // keeps multi-library Home items blank when unlocked/untagged, and tags them when tagMultiViewHomeItems=true
+    fun v301_jellyfinHomeFeed_respectsAllowedLibrariesAndNeverStampsKidsOntoAdultItems() {
+        // 7b. JellyfinClient.fetchHomeFeed issues per-view ParentId queries whenever libraries are
+        // filtered OR multi-view tagging is requested — NEVER querying excluded libraries and NEVER
+        // mis-stamping "Kids" onto "Adult" items (P0-15).
         val jfRequests = mutableListOf<String>()
         val viewsPayload = """
             {
@@ -1151,27 +1168,24 @@ class V300AuditAndFeaturesRegressionTest {
               ]
             }
         """.trimIndent()
-        val sampleItemsPayload = """
-            {
-              "Items": [
-                {"Id": "m-1", "Name": "Sample Item", "Type": "Movie"}
-              ],
-              "TotalRecordCount": 1
-            }
-        """.trimIndent()
-        val latestArrayPayload = """
-            [
-              {"Id": "m-2", "Name": "Latest Sample", "Type": "Movie"}
-            ]
-        """.trimIndent()
         val fakeClient = okhttp3.OkHttpClient.Builder()
             .addInterceptor { chain ->
-                val path = chain.request().url.encodedPath
-                jfRequests += path
+                val url = chain.request().url
+                val path = url.encodedPath
+                val parentId = url.queryParameter("ParentId").orEmpty()
+                jfRequests += if (parentId.isNotEmpty()) "$path?ParentId=$parentId" else path
                 val body = when {
                     path.endsWith("/Views") -> viewsPayload
-                    path.endsWith("/Items/Latest") -> latestArrayPayload
-                    else -> sampleItemsPayload
+                    path.endsWith("/Items/Latest") -> when (parentId) {
+                        "v-kids" -> """[{"Id": "k-latest", "Name": "Kids Latest", "Type": "Movie"}]"""
+                        "v-adult" -> """[{"Id": "a-latest", "Name": "Adult Latest", "Type": "Movie"}]"""
+                        else -> """[{"Id": "all-latest", "Name": "Unfiltered Latest", "Type": "Movie"}]"""
+                    }
+                    else -> when (parentId) {
+                        "v-kids" -> """{"Items": [{"Id": "k-item", "Name": "Kids Item", "Type": "Movie"}], "TotalRecordCount": 1}"""
+                        "v-adult" -> """{"Items": [{"Id": "a-item", "Name": "Adult Item", "Type": "Movie"}], "TotalRecordCount": 1}"""
+                        else -> """{"Items": [{"Id": "all-item", "Name": "Unfiltered Item", "Type": "Movie"}], "TotalRecordCount": 1}"""
+                    }
                 }
                 Response.Builder()
                     .request(chain.request())
@@ -1196,10 +1210,11 @@ class V300AuditAndFeaturesRegressionTest {
             tagMultiViewHomeItems = true,
         )
         assertEquals(listOf("Kids"), restrictedHome.views.map { it.name })
-        assertTrue(restrictedHome.resumeItems.isEmpty())
-        assertTrue(restrictedHome.nextUpItems.isEmpty())
-        assertTrue(restrictedHome.latestItems.isEmpty())
-        assertEquals(listOf("/Users/u1/Views"), jfRequests)
+        assertTrue("Adult library must never be queried when excluded: $jfRequests", jfRequests.none { "ParentId=v-adult" in it })
+        assertTrue("Allowed Kids library must be queried with ParentId=v-kids", jfRequests.any { "ParentId=v-kids" in it })
+        assertEquals(listOf("Kids"), restrictedHome.resumeItems.map { it.libraryViewName })
+        assertEquals(listOf("Kids"), restrictedHome.nextUpItems.map { it.libraryViewName })
+        assertEquals(listOf("Kids"), restrictedHome.latestItems.map { it.libraryViewName })
 
         jfRequests.clear()
         val unlockedMultiHome = jfClient.fetchHomeFeed(
@@ -1213,14 +1228,15 @@ class V300AuditAndFeaturesRegressionTest {
         assertEquals(listOf(""), unlockedMultiHome.latestItems.map { it.libraryViewName })
 
         jfRequests.clear()
-        val restrictedAllAllowedHome = jfClient.fetchHomeFeed(
+        val taggedMultiHome = jfClient.fetchHomeFeed(
             config = jfCfg,
             allowedViewPredicate = { true },
             tagMultiViewHomeItems = true,
         )
-        assertEquals(listOf("Kids"), restrictedAllAllowedHome.resumeItems.map { it.libraryViewName })
-        assertEquals(listOf("Kids"), restrictedAllAllowedHome.nextUpItems.map { it.libraryViewName })
-        assertEquals(listOf("Kids"), restrictedAllAllowedHome.latestItems.map { it.libraryViewName })
+        // Each item MUST keep its true library tag; Adult items must NEVER be stamped as "Kids".
+        assertEquals(mapOf("k-item" to "Kids", "a-item" to "Adult"), taggedMultiHome.resumeItems.associate { it.id to it.libraryViewName })
+        assertEquals(mapOf("k-item" to "Kids", "a-item" to "Adult"), taggedMultiHome.nextUpItems.associate { it.id to it.libraryViewName })
+        assertEquals(mapOf("k-latest" to "Kids", "a-latest" to "Adult"), taggedMultiHome.latestItems.associate { it.id to it.libraryViewName })
     }
 
     @Test
@@ -1512,14 +1528,23 @@ class V300AuditAndFeaturesRegressionTest {
             assertTrue(e.message.orEmpty().contains("cross-zone", ignoreCase = true))
         }
 
-        // 5. JellyfinClient.probeServerCanonical captures canonical post-redirect origin/subpath and refuses HTTPS->HTTP downgrade
+        // 5. JellyfinClient.probeServerCanonical captures same-host canonical post-redirect origin/subpath,
+        // refuses cross-host hijack (P2-33), and refuses HTTPS->HTTP downgrade
         val canonicalHttp = IptvHttpClient.createGuardedClient(
             upstreamDns = fakeDns,
             defaultAllowPrivateLan = true,
         ).newBuilder().addInterceptor { chain ->
             val req = chain.request()
             when {
-                req.url.host == "jf.example.com" && !req.url.isHttps -> Response.Builder()
+                req.url.host == "jf.example.com" && !req.url.isHttps && req.url.port == 8096 -> Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(301)
+                    .message("Moved Permanently")
+                    .header("Location", "https://jf.example.com:8443/jellyfin/System/Info/Public")
+                    .body("".toResponseBody("text/plain".toMediaType()))
+                    .build()
+                req.url.host == "jf.example.com" && !req.url.isHttps && req.url.port == 8097 -> Response.Builder()
                     .request(req)
                     .protocol(Protocol.HTTP_1_1)
                     .code(301)
@@ -1527,12 +1552,12 @@ class V300AuditAndFeaturesRegressionTest {
                     .header("Location", "https://media.example.com:8443/jellyfin/System/Info/Public")
                     .body("".toResponseBody("text/plain".toMediaType()))
                     .build()
-                req.url.host == "jf.example.com" && req.url.isHttps -> Response.Builder()
+                req.url.host == "jf.example.com" && req.url.isHttps && req.url.port == 443 -> Response.Builder()
                     .request(req)
                     .protocol(Protocol.HTTP_1_1)
                     .code(302)
                     .message("Found")
-                    .header("Location", "http://media.example.com/System/Info/Public")
+                    .header("Location", "http://jf.example.com/System/Info/Public")
                     .body("".toResponseBody("text/plain".toMediaType()))
                     .build()
                 else -> Response.Builder()
@@ -1547,7 +1572,10 @@ class V300AuditAndFeaturesRegressionTest {
         val canonicalClient = JellyfinClient(canonicalHttp)
         val (canonInfo, canonUrl) = canonicalClient.probeServerCanonical("http://jf.example.com:8096")
         assertEquals("Canonical JF", canonInfo.serverName)
-        assertEquals("https://media.example.com:8443/jellyfin", canonUrl)
+        assertEquals("https://jf.example.com:8443/jellyfin", canonUrl)
+        // Cross-host redirect must NOT overwrite the persisted canonical base URL (P2-33)
+        val (_, crossHostUrl) = canonicalClient.probeServerCanonical("http://jf.example.com:8097")
+        assertEquals("http://jf.example.com:8097", crossHostUrl)
         // Backward-compatible probeServer still returns JellyfinPublicSystemInfo
         assertEquals("Canonical JF", canonicalClient.probeServer("http://jf.example.com:8096").serverName)
         // HTTPS input redirecting to cleartext HTTP must NOT persist the downgraded HTTP base URL

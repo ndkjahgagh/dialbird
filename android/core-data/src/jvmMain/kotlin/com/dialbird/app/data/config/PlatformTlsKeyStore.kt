@@ -32,6 +32,39 @@ interface PlatformTlsKeyStore {
     fun load(alias: String): StoredTlsKeyMaterial?
     fun save(alias: String, material: StoredTlsKeyMaterial)
     fun delete(alias: String)
+
+    /**
+     * Atomically loads an existing valid identity or creates and persists a new one under a single
+     * backing-store lock so multi-process callers (GUI + DVR agent) cannot split-brain race.
+     */
+    fun loadOrCreate(
+        alias: String,
+        rotateKey: Boolean = false,
+        isValid: (StoredTlsKeyMaterial) -> Boolean = { true },
+        create: () -> StoredTlsKeyMaterial,
+    ): StoredTlsKeyMaterial {
+        if (!rotateKey) {
+            load(alias)?.let { existing ->
+                val copy = StoredTlsKeyMaterial(
+                    pkcs8PrivateKey = existing.pkcs8PrivateKey.copyOf(),
+                    certDerChain = existing.certDerChain,
+                )
+                if (isValid(copy)) return copy
+                copy.pkcs8PrivateKey.fill(0)
+            }
+        } else {
+            runCatching { delete(alias) }
+        }
+        val created = create()
+        save(
+            alias,
+            StoredTlsKeyMaterial(
+                pkcs8PrivateKey = created.pkcs8PrivateKey.copyOf(),
+                certDerChain = created.certDerChain,
+            ),
+        )
+        return created
+    }
 }
 
 object PlatformTlsKeyStoreRegistry {

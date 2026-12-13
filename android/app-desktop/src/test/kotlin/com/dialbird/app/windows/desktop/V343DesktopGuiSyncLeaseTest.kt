@@ -216,4 +216,24 @@ class V343DesktopGuiSyncLeaseTest {
         tray.setCopyPairingSecretVisible(false)
         assertEquals(false, tray.isCopyPairingSecretVisible)
     }
+
+    @Test
+    fun closeCancelsActiveRetryJobImmediately() = withRoot { _ ->
+        val mutex = Mutex()
+        val lease = DesktopGuiSyncLease(
+            tryAcquire = { EpgRefreshLease.Attempt.Unavailable(IOException("ENOLCK")) },
+            syncMutex = mutex,
+            retryMs = 60_000L,
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val job = lease.start(scope)!!
+            assertTrue("retry job should be active while open", job.isActive)
+            lease.close()
+            runBlocking { withTimeout(2_000L) { job.join() } }
+            assertTrue("VP1-DSK-15: close() must cancel the retry job", job.isCancelled)
+        } finally {
+            scope.cancel()
+        }
+    }
 }

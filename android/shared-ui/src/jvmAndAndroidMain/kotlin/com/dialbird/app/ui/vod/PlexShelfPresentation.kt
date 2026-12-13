@@ -46,6 +46,14 @@ internal fun plexHomeShelves(
 internal fun PlexHub.isViewingActivity(): Boolean =
     hubIdentifier == PLEX_CONTINUE_WATCHING_HUB_ID || hubIdentifier == PLEX_WATCH_HISTORY_HUB_ID
 
+internal fun PlexMediaItem.shelfArtworkPath(landscape: Boolean): String {
+    val poster = thumb.ifBlank { parentThumb }.ifBlank { grandparentThumb }
+    if (!landscape) return poster
+    // An episode thumb is the scene still. Movie thumbs are typically portrait posters.
+    return if (type.equals("episode", true)) thumb.ifBlank { art }.ifBlank { poster }
+    else art.ifBlank { poster }
+}
+
 internal fun PlexHub.shelfKey(): String = when {
     isViewingActivity() -> hubIdentifier
     else -> "library:${hubIdentifier.length}:$hubIdentifier:$title"

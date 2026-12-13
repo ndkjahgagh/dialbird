@@ -634,7 +634,8 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
         }
 
         override fun onStreamEnded(slotId: Int) {
-            if (!isOwnerForSlot(slotId)) return
+            if (!ownsOutput(slotId)) return
+            rebuildUnifiedSlots()
             listeners.forEach { it.onStreamEnded(slotId) }
         }
 

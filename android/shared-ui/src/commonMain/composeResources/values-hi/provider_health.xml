@@ -1,3 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="provider_health_title">प्रदाता की स्थिति</string>
     <string name="provider_health_fallback">प्रदाता</string>

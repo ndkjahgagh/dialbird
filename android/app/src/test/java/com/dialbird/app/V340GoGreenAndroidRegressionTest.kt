@@ -55,6 +55,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -179,7 +180,9 @@ class V340GoGreenAndroidRegressionTest {
             override fun stopCastPlaybackIfMatches(predicate: (ActivePlaybackTarget?) -> Boolean) = Unit
         }
         val device = object : CastDevice {
-            val stateFlow = MutableStateFlow(CastSessionUiState(isSupported = true, deviceName = "Living Room TV"))
+            val stateFlow = MutableStateFlow(
+                CastSessionUiState(isSupported = true, deviceName = "Living Room TV", deviceId = "cast-dev-living"),
+            )
             val progressFlow = MutableStateFlow(CastPlaybackProgress())
             override val state: StateFlow<CastSessionUiState> get() = stateFlow
             override val progress: StateFlow<CastPlaybackProgress> get() = progressFlow
@@ -225,8 +228,6 @@ class V340GoGreenAndroidRegressionTest {
             override fun lastCastRefJson() = json
             override fun clearLastCastRef() { sid = null; json = null }
             override fun putLastCastRef(json: String, sessionId: String) { this.json = json; sid = sessionId }
-            override fun isCastWarningAcknowledged() = false
-            override fun acknowledgeCastWarning() = Unit
             override fun isCastWarningAcknowledged(scopeKey: String) = scopeKey in scopedAcks
             override fun acknowledgeCastWarning(scopeKey: String) { scopedAcks += scopeKey }
         }
@@ -248,14 +249,16 @@ class V340GoGreenAndroidRegressionTest {
         controller.wireCastControllerIfNeeded()
         runCurrent()
 
-        // B103: Warning ack is isolated by (profileId, receiverName)
+        // Warning ack is isolated by (profileId, deviceId) — never friendlyName alone.
         assertFalse(controller.hasAcknowledgedCastWarning())
         controller.acknowledgeCastWarning()
         assertTrue(controller.hasAcknowledgedCastWarning())
         ui.update { it.copy(activeProfile = UserProfileEntity(id = "prof_b", name = "Profile B")) }
         assertFalse("Ack from Profile A must NOT bleed into Profile B", controller.hasAcknowledgedCastWarning())
         ui.update { it.copy(activeProfile = UserProfileEntity(id = "prof_a", name = "Profile A")) }
-        device.stateFlow.value = device.stateFlow.value.copy(deviceName = "Bedroom TV")
+        device.stateFlow.value = device.stateFlow.value.copy(deviceName = "Living Room TV", deviceId = "cast-dev-rogue")
+        assertFalse("Ack from deviceId A must NOT bleed into different deviceId with same friendlyName", controller.hasAcknowledgedCastWarning())
+        device.stateFlow.value = device.stateFlow.value.copy(deviceName = "Bedroom TV", deviceId = "cast-dev-bedroom")
         assertFalse("Ack from Living Room TV must NOT bleed into Bedroom TV", controller.hasAcknowledgedCastWarning())
 
         // B106: Empty or mismatched contentHash must NOT adopt when remoteHash is non-empty; exact match adopts
@@ -402,7 +405,7 @@ class V340GoGreenAndroidRegressionTest {
                     .protocol(okhttp3.Protocol.HTTP_1_1)
                     .code(200)
                     .message("OK")
-                    .body(okhttp3.ResponseBody.Companion.create(null, ""))
+                    .body("".toResponseBody(null))
                     .build()
             }
             .build()

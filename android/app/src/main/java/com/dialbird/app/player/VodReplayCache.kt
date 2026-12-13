@@ -2,6 +2,7 @@ package com.dialbird.app.player
 
 import android.content.Context
 import android.net.Uri
+import android.os.Looper
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
@@ -12,8 +13,10 @@ import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheKeyFactory
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.io.File
@@ -28,6 +31,10 @@ import java.security.MessageDigest
  *    upstream with [UriHidingDataSource] so Media3 never persists raw provider URLs, credentials,
  *    or `exo_redir` redirected URLs into unencrypted `exoplayer_internal.db` / `cached_content_index.exi`.
  *  - All filesystem / `/proc/self/fd` / SQLite cache opens run off the Main thread via [acquireCacheOffMain].
+ *  - Tracks active `CacheDataSource` reader refcounts so [clear] and [release] NEVER tear down a
+ *    live `SimpleCache` or wipe its directory under active readers; while readers are active, cached
+ *    keys are evicted safely in-place and full release/wipe is deferred asynchronously onto
+ *    [Dispatchers.IO] once the reader refcount returns to zero.
  *  - Storage cap is `min(128 MiB, 5% usableSpace)` and bypassed below 200 MiB free or high FD pressure.
  */
 @UnstableApi
@@ -42,6 +49,81 @@ object VodReplayCache {
     @Volatile
     private var cache: SimpleCache? = null
     private var dbProvider: StandaloneDatabaseProvider? = null
+    private var activeReaders: Int = 0
+    private var deferredClearContext: Context? = null
+    private var deferredReleasePending: Boolean = false
+
+    /**
+     * Pure lifecycle coordinator for refcount-safe cache eviction vs teardown, testable on JVM
+     * without instantiating Android SQLite / `SimpleCache`.
+     */
+    internal class ActiveCacheLifecycleCoordinator {
+        enum class ClearAction {
+            EVICT_KEYS_AND_DEFER_WIPE,
+            RELEASE_AND_WIPE_NOW,
+        }
+
+        private val guard = Any()
+        private var readerCount: Int = 0
+        private var wipePending: Boolean = false
+        private var releasePending: Boolean = false
+
+        fun activeReaderCount(): Int = synchronized(guard) { readerCount }
+
+        fun isWipeDeferred(): Boolean = synchronized(guard) { wipePending }
+
+        fun onReaderOpened() {
+            synchronized(guard) {
+                readerCount++
+            }
+        }
+
+        /**
+         * Decrements reader count and returns whether a deferred wipe or release should now run
+         * (`Pair(shouldWipe, shouldRelease)`).
+         */
+        fun onReaderClosed(): Pair<Boolean, Boolean> = synchronized(guard) {
+            if (readerCount > 0) readerCount--
+            if (readerCount == 0) {
+                val shouldWipe = wipePending
+                val shouldRelease = releasePending
+                wipePending = false
+                releasePending = false
+                shouldWipe to shouldRelease
+            } else {
+                false to false
+            }
+        }
+
+        fun requestClear(hasLiveCache: Boolean): ClearAction = synchronized(guard) {
+            if (hasLiveCache && readerCount > 0) {
+                wipePending = true
+                ClearAction.EVICT_KEYS_AND_DEFER_WIPE
+            } else {
+                wipePending = false
+                releasePending = false
+                ClearAction.RELEASE_AND_WIPE_NOW
+            }
+        }
+
+        fun requestRelease(): Boolean = synchronized(guard) {
+            if (readerCount > 0) {
+                releasePending = true
+                false
+            } else {
+                releasePending = false
+                true
+            }
+        }
+
+        fun resetForTest() {
+            synchronized(guard) {
+                readerCount = 0
+                wipePending = false
+                releasePending = false
+            }
+        }
+    }
 
     internal val SECRET_FREE_CACHE_KEY_FACTORY = CacheKeyFactory { dataSpec ->
         dataSpec.key?.takeIf { it.isNotBlank() } ?: sha256CacheKey(dataSpec.uri.toString())
@@ -91,6 +173,88 @@ object VodReplayCache {
         }
     }
 
+    /**
+     * Reference-counting [DataSource] wrapper around `CacheDataSource` so [VodReplayCache] knows
+     * whenever any live playback reader holds an open handle against `SimpleCache`.
+     */
+    internal class RefCountedCacheDataSource(
+        private val delegate: DataSource,
+        private val onAcquireReader: () -> Unit,
+        private val onReleaseReader: () -> Unit,
+    ) : DataSource {
+        private var readerHeld = false
+
+        override fun addTransferListener(transferListener: TransferListener) {
+            delegate.addTransferListener(transferListener)
+        }
+
+        override fun open(dataSpec: DataSpec): Long = openInternal { delegate.open(dataSpec) }
+
+        internal fun openInternal(openAction: () -> Long): Long {
+            if (!readerHeld) {
+                onAcquireReader()
+                readerHeld = true
+            }
+            return try {
+                openAction()
+            } catch (t: Throwable) {
+                if (readerHeld) {
+                    readerHeld = false
+                    onReleaseReader()
+                }
+                throw t
+            }
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+            delegate.read(buffer, offset, length)
+
+        override fun getUri(): Uri? = delegate.uri
+
+        override fun getResponseHeaders(): Map<String, List<String>> = delegate.responseHeaders
+
+        override fun close() {
+            try {
+                delegate.close()
+            } finally {
+                if (readerHeld) {
+                    readerHeld = false
+                    onReleaseReader()
+                }
+            }
+        }
+    }
+
+    private fun onCacheReaderAcquired() {
+        synchronized(lock) {
+            activeReaders++
+        }
+    }
+
+    private fun onCacheReaderReleased() {
+        val deferredCtx: Context?
+        val shouldReleaseOnly: Boolean
+        synchronized(lock) {
+            if (activeReaders > 0) activeReaders--
+            if (activeReaders == 0) {
+                deferredCtx = deferredClearContext
+                deferredClearContext = null
+                shouldReleaseOnly = deferredCtx == null && deferredReleasePending
+                deferredReleasePending = false
+            } else {
+                deferredCtx = null
+                shouldReleaseOnly = false
+            }
+        }
+        if (deferredCtx != null) {
+            cleanupScope.launch { clearOffMain(deferredCtx) }
+        } else if (shouldReleaseOnly) {
+            cleanupScope.launch { releaseIfIdle() }
+        }
+    }
+
+    internal fun activeReaderCountForTest(): Int = synchronized(lock) { activeReaders }
+
     /** Call ONLY on a background/IO thread (performs `/proc/self/fd`, `usableSpace`, and SQLite init). */
     fun acquireCacheOffMain(context: Context): SimpleCache? {
         if (DeviceProfile.isFdPressureHigh()) return null
@@ -115,6 +279,8 @@ object VodReplayCache {
                 ).also {
                     cache = it
                     dbProvider = provider
+                    deferredClearContext = null
+                    deferredReleasePending = false
                 }
             }.onFailure {
                 runCatching { provider.close() }
@@ -132,44 +298,131 @@ object VodReplayCache {
         val sinkFactory = CacheDataSink.Factory()
             .setCache(simpleCache)
             .setFragmentSize(FRAGMENT_SIZE_BYTES)
-        return CacheDataSource.Factory()
+        val cacheFactory = CacheDataSource.Factory()
             .setCache(simpleCache)
             .setCacheKeyFactory(SECRET_FREE_CACHE_KEY_FACTORY)
             .setUpstreamDataSourceFactory(hidingUpstream)
             .setCacheWriteDataSinkFactory(sinkFactory)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        return DataSource.Factory {
+            RefCountedCacheDataSource(
+                delegate = cacheFactory.createDataSource(),
+                onAcquireReader = ::onCacheReaderAcquired,
+                onReleaseReader = ::onCacheReaderReleased,
+            )
+        }
     }
 
-    /** Clears all cached VOD fragments and metadata on disk. Must be called off Main thread. */
+    /**
+     * Clears cached VOD fragments and metadata.
+     *
+     * - If invoked on Android's Main thread, dispatches asynchronously onto [Dispatchers.IO] so
+     *   caller/Main thread is never blocked by flash/SQLite I/O.
+     * - If live [CacheDataSource] readers are active, evicts cached resources in-place without
+     *   releasing [SimpleCache] or deleting the directory, deferring full teardown until the last
+     *   active reader closes.
+     */
     fun clear(context: Context) {
         val appCtx = context.applicationContext
-        synchronized(lock) {
-            runCatching { cache?.release() }
-            cache = null
-            runCatching { dbProvider?.close() }
-            dbProvider = null
-            val dir = File(appCtx.cacheDir, DIR_NAME)
-            val deleteDb = StandaloneDatabaseProvider(appCtx)
-            try {
-                runCatching { SimpleCache.delete(dir, deleteDb) }
-            } finally {
-                runCatching { deleteDb.close() }
+        if (isMainThread()) {
+            clearAsync(appCtx)
+            return
+        }
+        clearOffMain(appCtx)
+    }
+
+    private fun clearOffMain(appCtx: Context) {
+        val activeCacheToEvict: SimpleCache? = synchronized(lock) {
+            val liveCache = cache
+            if (liveCache != null && activeReaders > 0) {
+                deferredClearContext = appCtx
+                liveCache
+            } else {
+                deferredClearContext = null
+                deferredReleasePending = false
+                runCatching { liveCache?.release() }
+                cache = null
+                runCatching { dbProvider?.close() }
+                dbProvider = null
+                val dir = File(appCtx.cacheDir, DIR_NAME)
+                val deleteDb = StandaloneDatabaseProvider(appCtx)
+                try {
+                    runCatching { SimpleCache.delete(dir, deleteDb) }
+                } finally {
+                    runCatching { deleteDb.close() }
+                }
+                runCatching { dir.deleteRecursively() }
+                null
             }
-            runCatching { dir.deleteRecursively() }
+        }
+        if (activeCacheToEvict != null) {
+            val keys = runCatching { activeCacheToEvict.keys.toList() }.getOrDefault(emptyList())
+            for (key in keys) {
+                runCatching { activeCacheToEvict.removeResource(key) }
+            }
         }
     }
 
     fun clearAsync(context: Context) {
         val appCtx = context.applicationContext
-        cleanupScope.launch { clear(appCtx) }
+        cleanupScope.launch { clearOffMain(appCtx) }
+    }
+
+    /**
+     * Asynchronously sweeps orphaned temporary files under [cacheRoot]`/media3_vod_cache` on
+     * [dispatcher] (defaulting to [Dispatchers.IO]) without touching active cache instances.
+     */
+    internal fun sweepOrphanCacheFilesAsync(
+        cacheRoot: File,
+        dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ): Job = CoroutineScope(SupervisorJob() + dispatcher).launch {
+        synchronized(lock) {
+            if (cache != null || activeReaders > 0) return@launch
+            val dir = File(cacheRoot, DIR_NAME)
+            if (!dir.exists() || !dir.isDirectory) return@launch
+            dir.listFiles()?.forEach { child ->
+                if (child.name.endsWith(".tmp") || child.name.endsWith(".orphan")) {
+                    runCatching { child.deleteRecursively() }
+                }
+            }
+        }
     }
 
     fun release() {
+        val shouldReleaseNow = synchronized(lock) {
+            if (activeReaders > 0) {
+                deferredReleasePending = true
+                false
+            } else {
+                deferredReleasePending = false
+                true
+            }
+        }
+        if (shouldReleaseNow) {
+            if (isMainThread()) {
+                cleanupScope.launch { releaseIfIdle() }
+            } else {
+                releaseIfIdle()
+            }
+        }
+    }
+
+    private fun releaseIfIdle() {
         synchronized(lock) {
+            if (activeReaders > 0) {
+                deferredReleasePending = true
+                return
+            }
             runCatching { cache?.release() }
             cache = null
             runCatching { dbProvider?.close() }
             dbProvider = null
+            deferredReleasePending = false
         }
     }
+
+    private fun isMainThread(): Boolean = runCatching {
+        val mainLooper = Looper.getMainLooper()
+        mainLooper != null && Looper.myLooper() === mainLooper
+    }.getOrDefault(false)
 }

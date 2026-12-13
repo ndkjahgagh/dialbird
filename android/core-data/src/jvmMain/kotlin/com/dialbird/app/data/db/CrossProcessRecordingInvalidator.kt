@@ -48,6 +48,7 @@ class CrossProcessRecordingInvalidator internal constructor(
         driver: SQLiteDriver = BundledSQLiteDriver(),
     ) : this(db, dbFile, pollIntervalMs, driver, nudgeOverride = null)
 
+    private val lifecycleLock = Any()
     private val mutex = Mutex()
     private var connection: SQLiteConnection? = null
     private var lastDataVersion: Long? = null
@@ -60,9 +61,12 @@ class CrossProcessRecordingInvalidator internal constructor(
     private var job: Job? = null
 
     /** Starts polling on [scope] (IO dispatcher) until [close] or scope cancellation. */
-    fun start(scope: CoroutineScope): Job {
-        job?.let { if (it.isActive) return it }
-        return scope.launch(Dispatchers.IO) {
+    fun start(scope: CoroutineScope): Job = synchronized(lifecycleLock) {
+        if (closed) {
+            return@synchronized Job().apply { cancel() }
+        }
+        job?.let { if (it.isActive) return@synchronized it }
+        scope.launch(Dispatchers.IO) {
             try {
                 while (isActive && !closed) {
                     runSuspendCatching { pollOnce() }
@@ -84,29 +88,47 @@ class CrossProcessRecordingInvalidator internal constructor(
      */
     suspend fun pollOnce(): Boolean {
         mutex.withLock {
-            if (closed) return false
-            val conn = connection ?: openConnectionLocked() ?: return false
-            val version = try {
-                conn.prepare("PRAGMA data_version").use { stmt -> if (stmt.step()) stmt.getLong(0) else null }
-            } catch (t: Throwable) {
+            if (closed) {
                 closeConnectionLocked()
-                throw t
-            } ?: return false
-            if (version == lastDataVersion) return false
-            // Unreadable right now (another writer holds the lock past busy_timeout): retry on the next poll.
-            val signature = readRecordingsSignature(conn) ?: return false
-            val previous = lastSignature
-            val changed = previous != null && previous != signature
-            if (changed) {
-                // Held under the mutex so a concurrent poll cannot record this change as seen before it is replayed.
-                val override = nudgeOverride
-                if (override != null) override() else nudgeRoomObservers()
+                return false
             }
-            lastDataVersion = version
-            lastSignature = signature
-            return changed
+            try {
+                val conn = connection ?: openConnectionLocked() ?: return false
+                val version = try {
+                    readDataVersion(conn)
+                } catch (t: Throwable) {
+                    closeConnectionLocked()
+                    throw t
+                } ?: return false
+                if (version == lastDataVersion) return false
+                // Unreadable right now (another writer holds the lock past busy_timeout): retry on the next poll.
+                val signature = readRecordingsSignature(conn) ?: return false
+                val previous = lastSignature
+                val changed = previous != null && previous != signature
+                if (changed) {
+                    // Held under the mutex so a concurrent poll cannot record this change as seen before it is replayed.
+                    val override = nudgeOverride
+                    if (override != null) override() else nudgeRoomObservers()
+                }
+                // Re-read PRAGMA data_version after our own sentinel nudge commits so we don't re-scan recordings
+                // on the very next poll solely because of our own in-process sentinel transaction.
+                lastDataVersion = if (changed) {
+                    runCatching { readDataVersion(conn) }.getOrNull() ?: version
+                } else {
+                    version
+                }
+                lastSignature = signature
+                return changed
+            } finally {
+                if (closed) {
+                    closeConnectionLocked()
+                }
+            }
         }
     }
+
+    private fun readDataVersion(conn: SQLiteConnection): Long? =
+        conn.prepare("PRAGMA data_version").use { stmt -> if (stmt.step()) stmt.getLong(0) else null }
 
     private fun openConnectionLocked(): SQLiteConnection? {
         // Never create the database file here: Room owns creation, migrations and journal mode.
@@ -158,9 +180,12 @@ class CrossProcessRecordingInvalidator internal constructor(
     }
 
     override fun close() {
-        closed = true
-        val running = job
-        job = null
+        val running = synchronized(lifecycleLock) {
+            closed = true
+            val current = job
+            job = null
+            current
+        }
         if (running != null && running.isActive) {
             // The polling loop's finally block closes the dedicated connection once the poll in flight ends.
             running.cancel()
@@ -171,6 +196,8 @@ class CrossProcessRecordingInvalidator internal constructor(
                 mutex.unlock()
             }
         }
+        // If mutex.tryLock() returned false, an in-flight pollOnce() holds mutex and will see `closed == true`
+        // inside its finally block and close the connection deterministically.
     }
 
     /**

@@ -258,10 +258,10 @@ object ChannelDirectoryPolicy {
     fun formatQualityBadge(heightPx: Int, fpsTier: Int): String = when {
         heightPx >= 2160 && fpsTier >= 2 -> "4K60"
         heightPx >= 2160 -> "4K"
-        heightPx == 1080 && fpsTier >= 2 -> "FHD60"
-        heightPx == 1080 -> "FHD"
-        heightPx == 720 && fpsTier >= 2 -> "HD60"
-        heightPx == 720 -> "HD"
+        heightPx >= 1080 && fpsTier >= 2 -> "FHD60"
+        heightPx >= 1080 -> "FHD"
+        heightPx >= 720 && fpsTier >= 2 -> "HD60"
+        heightPx >= 720 -> "HD"
         heightPx > 0 -> "${heightPx}p${if (fpsTier >= 2) "60" else ""}"
         else -> "HD"
     }
@@ -383,7 +383,10 @@ object MyTeamsSchedulePolicy {
         fun putGame(g: GameEventItem?) {
             if (g == null || g.gameId.isBlank()) return
             val existing = byId[g.gameId]
-            if (existing == null || (g.isLive && !existing.isLive) || (g.feeds.size > existing.feeds.size)) {
+            if (existing == null ||
+                (g.isLive && !existing.isLive) ||
+                (g.isLive == existing.isLive && g.feeds.size > existing.feeds.size)
+            ) {
                 byId[g.gameId] = g
             }
         }
@@ -409,7 +412,7 @@ object MyTeamsSchedulePolicy {
             .sortedWith(compareBy<GameEventItem> { !it.isLive }.thenBy { it.isCompleted }.thenBy { it.startTs }.thenBy { it.gameId })
     }
 
-        fun buildSchedule(
+    fun buildSchedule(
         teams: List<MyTeamCard>,
         nowEpochSec: Long,
         timeZoneId: String = platformCurrentTimeZoneId(),
@@ -425,7 +428,10 @@ object MyTeamsSchedulePolicy {
         fun register(teamKey: String, g: GameEventItem?) {
             if (g == null || g.gameId.isBlank()) return
             val cur = gameById[g.gameId]
-            if (cur == null || (g.isLive && !cur.isLive) || (g.feeds.size > cur.feeds.size)) {
+            if (cur == null ||
+                (g.isLive && !cur.isLive) ||
+                (g.isLive == cur.isLive && g.feeds.size > cur.feeds.size)
+            ) {
                 gameById[g.gameId] = g
             }
             val set = matchedTeamKeysByGameId.getOrPut(g.gameId) { LinkedHashSet() }
@@ -441,7 +447,7 @@ object MyTeamsSchedulePolicy {
             for (g in team.upcoming14d) register(team.key, g)
         }
 
-                val effTzId = timeZoneId.ifBlank { platformCurrentTimeZoneId() }
+        val effTzId = timeZoneId.ifBlank { platformCurrentTimeZoneId() }
         val ktxTz = runCatching { KtxTimeZone.of(effTzId) }.getOrElse { KtxTimeZone.currentSystemDefault() }
         val todayDate = Instant.fromEpochSeconds(nowEpochSec).toLocalDateTime(ktxTz).date
         val dayBoundariesSec = LongArray(10) { idx ->
@@ -483,8 +489,6 @@ object MyTeamsSchedulePolicy {
             }
         }
 
-        
-
         fun annotateBucket(items: List<Pair<GameEventItem, List<MyTeamCard>>>): List<ScheduledMyTeamGame> {
             val teamDaySports = HashMap<Pair<String, String>, HashSet<String>>()
             for ((game, mTeams) in items) {
@@ -518,7 +522,7 @@ object MyTeamsSchedulePolicy {
         val next7Groups = (1..7).mapNotNull { d ->
             val dayItems = rawByDayOffset[d] ?: return@mapNotNull null
             val sortedDayRaw = dayItems.sortedWith(compareBy<Pair<GameEventItem, List<MyTeamCard>>> { it.first.startTs }.thenBy { it.first.gameId })
-                        val dayEpochMs = dayBoundariesSec[d] * 1000L
+            val dayEpochMs = dayBoundariesSec[d] * 1000L
             val header = if (d == 1) {
                 tomorrowLabel
             } else {
@@ -538,13 +542,13 @@ object GameScorecardPolicy {
         "live_event",
         "verified_event",
     )
+    private val LIVE_PREFIX_RE = Regex("""^\s*LIVE\s*[·•-]?\s*""", RegexOption.IGNORE_CASE)
 
     fun isVerifiedLiveBroadcast(feed: GameFeedOption?): Boolean {
         if (feed == null) return false
         val conf = feed.carriageConfidence.trim().lowercase()
         if (conf !in VERIFIED_LIVE_CONFIDENCES) return false
-        if (feed.rankTier in 5..98) return false
-        return true
+        return feed.rankTier in 1..4
     }
 
     fun classifyGameStatus(game: GameEventItem): GameStatusCategory {
@@ -610,7 +614,7 @@ object GameScorecardPolicy {
         PrimaryActionKind.NONE -> "No broadcast available"
     }
 
-        fun formatScheduledStartTime(
+    fun formatScheduledStartTime(
         startTs: Long,
         includeDate: Boolean = false,
         timeZoneId: String = platformCurrentTimeZoneId(),
@@ -626,7 +630,7 @@ object GameScorecardPolicy {
         return "$dateStr · $timeStr"
     }
 
-        fun formatTopStatus(
+    fun formatTopStatus(
         game: GameEventItem,
         includeDateForScheduled: Boolean = false,
         timeZoneId: String = platformCurrentTimeZoneId(),
@@ -638,7 +642,7 @@ object GameScorecardPolicy {
         GameStatusCategory.LIVE -> {
             val cleaned = game.statusDetail
                 .replace("•", "·")
-                .replace(Regex("""^\s*LIVE\s*[·•-]?\s*""", RegexOption.IGNORE_CASE), "")
+                .replace(LIVE_PREFIX_RE, "")
                 .trim()
             if (cleaned.isNotEmpty()) "LIVE · $cleaned" else "LIVE"
         }

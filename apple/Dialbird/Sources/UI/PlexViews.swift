@@ -275,7 +275,7 @@ struct PlexQuickSignInCard: View {
         }
     }
 
-    private static func renderQrCode(for urlString: String, dimension: CGFloat) -> UIImage? {
+    nonisolated private static func renderQrCode(for urlString: String, dimension: CGFloat) -> UIImage? {
         guard !urlString.isEmpty,
               let filter = CIFilter(name: "CIQRCodeGenerator") else {
             return nil
@@ -286,7 +286,7 @@ struct PlexQuickSignInCard: View {
         let scaleX = max(1.0, dimension / max(1.0, output.extent.width))
         let scaleY = max(1.0, dimension / max(1.0, output.extent.height))
         let scaled = output.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
-        guard let cgImg = DialbirdSharedCIContext.shared.createCGImage(scaled, from: scaled.extent) else {
+        guard let cgImg = DialbirdSharedCIContext.createCGImage(scaled, from: scaled.extent) else {
             return nil
         }
         return UIImage(cgImage: cgImg)

@@ -19,6 +19,8 @@ import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.UiStateAccess
 import com.dialbird.app.vm.core.VmAtomicLong
 import com.dialbird.app.vm.core.vmIoDispatcher
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +31,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.concurrent.Volatile
 
 /**
  * LanOnboardingServer lifecycle (start/stop, generation-guarded auto-stop, timeout/lockout notices,
@@ -49,104 +52,121 @@ class LanOnboardingController(
     private val lanLifecycleMutex = Mutex()
     private val lanSessionSeq = VmAtomicLong(0L)
     private var lanStartJob: Job? = null
+    private val serverCreateLock = SynchronizedObject()
+    @Volatile private var serverInstance: LanOnboardingEndpoint? = null
+    @Volatile private var serverInitialized: Boolean = false
+    @Volatile private var pendingLanguageTag: String? = null
 
     private fun showToast(msg: String) = toasts.showToast(msg)
     private fun str(key: VmStringKey, vararg args: Any): String = strings.str(key, *args)
 
-    private val lanOnboardingServer: LanOnboardingEndpoint? by lazy {
-        platform.createOnboardingEndpoint(
-            LanOnboardingCallbacks(
-                onAddSource = { source, secrets ->
-                    val st = ui.value
-                    check(!st.isMutationRestricted && !ParentalGate.effectiveRules(st.parent, st.activeProfile).restricted) {
-                        str(VmStringKey.PARENTAL_ACCESS_REQUIRED)
-                    }
-                    val gen = lanOnboardingServer?.currentGeneration ?: 0L
-                    host.persistSource(source, secrets)
-                    scope.launch {
-                        host.syncSingleSource(source.id)
-                        delay(350L)
-                        stopLanOnboardingIfGeneration(gen)
-                    }
-                    str(VmStringKey.SOURCE_LAN_SAVED_SYNC, source.name)
-                },
-                onImportBackupJson = { raw ->
-                    val gen = lanOnboardingServer?.currentGeneration ?: 0L
-                    val result = host.importBackupJson(raw)
-                    scope.launch {
-                        delay(350L)
-                        stopLanOnboardingIfGeneration(gen)
-                    }
-                    result
-                },
-                onImportBackupJsonWithPassphrase = { raw, passphrase ->
-                    val gen = lanOnboardingServer?.currentGeneration ?: 0L
-                    val result = host.importBackupJson(raw, passphrase)
-                    scope.launch {
-                        delay(350L)
-                        stopLanOnboardingIfGeneration(gen)
-                    }
-                    result
-                },
-                onTimeoutStop = {
-                    scope.launch(mainImmediate) {
-                        if (lanOnboardingServer?.isRunning != true) {
-                            ui.update { it.copy(lanSetup = LanSetupUiState()) }
-                            showToast(str(VmStringKey.ERR_LAN_TIMER_EXPIRED))
+    private fun getOrCreateServer(): LanOnboardingEndpoint? {
+        if (serverInitialized) return serverInstance
+        return synchronized(serverCreateLock) {
+            if (serverInitialized) return@synchronized serverInstance
+            val initialLang = pendingLanguageTag?.takeIf { it.isNotBlank() }
+                ?: platform.storedLanguageTag().ifEmpty { platform.activeLocaleTag() }
+            val created = platform.createOnboardingEndpoint(
+                LanOnboardingCallbacks(
+                    onAddSource = { source, secrets ->
+                        val st = ui.value
+                        check(!ControllerAccessPolicy.isMutationBlocked(st) && !ParentalGate.effectiveRules(st.parent, st.activeProfile).restricted) {
+                            str(VmStringKey.PARENTAL_ACCESS_REQUIRED)
                         }
-                    }
-                },
-                defaultLangTag = platform.storedLanguageTag()
-                    .ifEmpty { platform.activeLocaleTag() },
-                onExportBackupJson = { includeCreds ->
-                    val gen = lanOnboardingServer?.currentGeneration ?: 0L
-                    val exported = host.exportQuickClonePayload(includeCredentials = includeCreds)
-                    scope.launch {
-                        delay(600L)
-                        stopLanOnboardingIfGeneration(gen)
-                    }
-                    exported
-                },
-                onLockoutStop = {
-                    scope.launch(mainImmediate) {
-                        if (lanOnboardingServer?.isRunning != true) {
-                            ui.update { it.copy(lanSetup = LanSetupUiState()) }
-                            showToast(str(VmStringKey.ERR_LAN_PIN_LOCKED_SESSION))
+                        val gen = serverInstance?.currentGeneration ?: 0L
+                        host.persistSource(source, secrets)
+                        scope.launch {
+                            host.syncSingleSource(source.id)
+                            delay(350L)
+                            stopLanOnboardingIfGeneration(gen)
                         }
-                    }
-                },
-                timeZoneProvider = { host.timeZone() },
-                onConfigureJellyfin = { serverUrl, username, password ->
-                    val st = ui.value
-                    check(!st.isMutationRestricted && !ParentalGate.effectiveRules(st.parent, st.activeProfile).restricted) {
-                        str(VmStringKey.PARENTAL_ACCESS_REQUIRED)
-                    }
-                    val gen = lanOnboardingServer?.currentGeneration ?: 0L
-                    val msg = host.configureJellyfin(serverUrl, username, password)
-                    scope.launch {
-                        delay(350L)
-                        stopLanOnboardingIfGeneration(gen)
-                    }
-                    msg
-                },
-                onConfigureSmb = { sub ->
-                    val gen = lanOnboardingServer?.currentGeneration ?: 0L
-                    val msg = host.configureSmb(sub)
-                    scope.launch {
-                        delay(350L)
-                        stopLanOnboardingIfGeneration(gen)
-                    }
-                    msg
-                },
-                editorHandler = editorHandlerFactory(),
-                editorHtmlProvider = { readAssetText("lan_editor.html").takeIf { it.isNotBlank() } },
-            ),
-        )
+                        str(VmStringKey.SOURCE_LAN_SAVED_SYNC, source.name)
+                    },
+                    onImportBackupJson = { raw ->
+                        val gen = serverInstance?.currentGeneration ?: 0L
+                        val result = host.importBackupJson(raw)
+                        scope.launch {
+                            delay(350L)
+                            stopLanOnboardingIfGeneration(gen)
+                        }
+                        result
+                    },
+                    onImportBackupJsonWithPassphrase = { raw, passphrase ->
+                        val gen = serverInstance?.currentGeneration ?: 0L
+                        val result = host.importBackupJson(raw, passphrase)
+                        scope.launch {
+                            delay(350L)
+                            stopLanOnboardingIfGeneration(gen)
+                        }
+                        result
+                    },
+                    onTimeoutStop = {
+                        scope.launch(mainImmediate) {
+                            if (serverInstance?.isRunning != true) {
+                                ui.update { it.copy(lanSetup = LanSetupUiState()) }
+                                showToast(str(VmStringKey.ERR_LAN_TIMER_EXPIRED))
+                            }
+                        }
+                    },
+                    defaultLangTag = initialLang,
+                    onExportBackupJson = { includeCreds ->
+                        val gen = serverInstance?.currentGeneration ?: 0L
+                        val exported = host.exportQuickClonePayload(includeCredentials = includeCreds)
+                        scope.launch {
+                            delay(600L)
+                            stopLanOnboardingIfGeneration(gen)
+                        }
+                        exported
+                    },
+                    onLockoutStop = {
+                        scope.launch(mainImmediate) {
+                            if (serverInstance?.isRunning != true) {
+                                ui.update { it.copy(lanSetup = LanSetupUiState()) }
+                                showToast(str(VmStringKey.ERR_LAN_PIN_LOCKED_SESSION))
+                            }
+                        }
+                    },
+                    timeZoneProvider = { host.timeZone() },
+                    onConfigureJellyfin = { serverUrl, username, password ->
+                        val st = ui.value
+                        check(!ControllerAccessPolicy.isMutationBlocked(st) && !ParentalGate.effectiveRules(st.parent, st.activeProfile).restricted) {
+                            str(VmStringKey.PARENTAL_ACCESS_REQUIRED)
+                        }
+                        val gen = serverInstance?.currentGeneration ?: 0L
+                        val msg = host.configureJellyfin(serverUrl, username, password)
+                        scope.launch {
+                            delay(350L)
+                            stopLanOnboardingIfGeneration(gen)
+                        }
+                        msg
+                    },
+                    onConfigureSmb = { sub ->
+                        val gen = serverInstance?.currentGeneration ?: 0L
+                        val msg = host.configureSmb(sub)
+                        scope.launch {
+                            delay(350L)
+                            stopLanOnboardingIfGeneration(gen)
+                        }
+                        msg
+                    },
+                    editorHandler = editorHandlerFactory(),
+                    editorHtmlProvider = { readAssetText("lan_editor.html").takeIf { it.isNotBlank() } },
+                ),
+            )
+            pendingLanguageTag?.takeIf { it.isNotBlank() }?.let { created?.setDefaultLanguage(it) }
+            serverInstance = created
+            serverInitialized = true
+            created
+        }
     }
 
-    /** lanOnboardingServer?.setDefaultLanguage(tag) (constructs the lazy server if supported). */
+    /** Records [langTag] without eagerly constructing the LAN server if onboarding was never started. */
     fun setDefaultLanguage(langTag: String) {
-        lanOnboardingServer?.setDefaultLanguage(langTag)
+        val existing = synchronized(serverCreateLock) {
+            pendingLanguageTag = langTag
+            serverInstance
+        }
+        existing?.setDefaultLanguage(langTag)
     }
 
     internal fun isLoopbackIpString(ip: String): Boolean {
@@ -173,7 +193,7 @@ class LanOnboardingController(
         cloneIncludeCredentials: Boolean = false,
     ) {
         val st = ui.value
-        if (st.isMutationRestricted || ParentalGate.effectiveRules(st.parent, st.activeProfile).restricted) {
+        if (ControllerAccessPolicy.isMutationBlocked(st) || ParentalGate.effectiveRules(st.parent, st.activeProfile).restricted) {
             return host.openSettings()
         }
         val mySeq = lanSessionSeq.incrementAndGet()
@@ -187,8 +207,9 @@ class LanOnboardingController(
                     return@withLock
                 }
                 val effectiveLang = ui.value.appLanguageTag
+                    .ifEmpty { pendingLanguageTag.orEmpty() }
                     .ifEmpty { platform.activeLocaleTag() }
-                val endpoint = lanOnboardingServer ?: run {
+                val endpoint = getOrCreateServer() ?: run {
                     showToast(str(VmStringKey.ERR_LAN_SERVER_OPEN_FAILED, ip))
                     return@withLock
                 }
@@ -263,7 +284,7 @@ class LanOnboardingController(
         expectedFingerprintPrefix: String,
     ): String {
         val st = ui.value
-        check(!st.isMutationRestricted && !ParentalGate.effectiveRules(st.parent, st.activeProfile).restricted) {
+        check(!ControllerAccessPolicy.isMutationBlocked(st) && !ParentalGate.effectiveRules(st.parent, st.activeProfile).restricted) {
             str(VmStringKey.PARENTAL_UNLOCK_BEFORE_EXPORT)
         }
         val rawJson = try {
@@ -299,10 +320,11 @@ class LanOnboardingController(
         lanStartJob?.cancel()
         lanStartJob = null
         ui.update { it.copy(lanSetup = LanSetupUiState()) }
+        val existing = serverInstance ?: return
         scope.launch(ioDispatcher) {
             lanLifecycleMutex.withLock {
                 if (lanSessionSeq.get() == stopSeq) {
-                    lanOnboardingServer?.stop(notifyTimeout = false)
+                    existing.stop(notifyTimeout = false)
                 }
             }
         }
@@ -312,7 +334,7 @@ class LanOnboardingController(
         if (expectedGen <= 0L) return
         scope.launch(ioDispatcher) {
             lanLifecycleMutex.withLock {
-                val endpoint = lanOnboardingServer ?: return@withLock
+                val endpoint = serverInstance ?: return@withLock
                 if (endpoint.currentGeneration == expectedGen) {
                     endpoint.stopIfGeneration(expectedGen, notifyTimeout = false)
                     withContext(mainImmediate) {
@@ -325,9 +347,9 @@ class LanOnboardingController(
         }
     }
 
-    /** Unconditional: constructs the lazy server if needed and stops it, exactly as the VM did. */
+    /** Stops the LAN onboarding server only if it was actually instantiated. */
     override fun onCleared() {
         super.onCleared()
-        lanOnboardingServer?.stop(notifyTimeout = false)
+        serverInstance?.stop(notifyTimeout = false)
     }
 }

@@ -10,7 +10,14 @@ import platform.posix.arc4random_buf
 internal actual object PlatformAesGcm {
     @OptIn(ExperimentalForeignApi::class)
     actual fun randomBytes(count: Int): ByteArray {
-        AppleAesGcmBridge.delegate?.let { return it.randomBytes(count) }
+        require(count >= 0) { "count must be non-negative, got $count" }
+        AppleAesGcmBridge.delegate?.let { delegate ->
+            val out = delegate.randomBytes(count)
+            check(out.size == count) {
+                "AppleAesGcmDelegate.randomBytes($count) returned ${out.size} bytes"
+            }
+            return out
+        }
         val bytes = ByteArray(count)
         if (count > 0) {
             bytes.usePinned { pinned ->
@@ -21,21 +28,50 @@ internal actual object PlatformAesGcm {
     }
 
     actual fun seal(keyBytes: ByteArray, iv: ByteArray, plaintext: ByteArray, aad: ByteArray): ByteArray {
-        if (aad.isEmpty()) {
-            AppleAesGcmBridge.delegate?.let { delegate ->
-                return delegate.seal(keyBytes, iv, plaintext)
-                    ?: throw IllegalStateException("AES-GCM encryption failed")
+        require(keyBytes.size == 32) { "Expected 32-byte AES-256 key, got ${keyBytes.size}" }
+        require(iv.size == 12) { "Expected 12-byte GCM IV, got ${iv.size}" }
+        val delegate = AppleAesGcmBridge.delegate
+        if (delegate is AppleAesGcmAadDelegate) {
+            val out = delegate.sealWithAad(keyBytes, iv, plaintext, aad)
+                ?: throw IllegalStateException("AES-GCM encryption failed")
+            check(out.size == plaintext.size + 16) {
+                "AppleAesGcmAadDelegate.sealWithAad returned ${out.size} bytes, expected ${plaintext.size + 16}"
             }
+            return out
+        }
+        if (aad.isEmpty() && delegate != null) {
+            val out = delegate.seal(keyBytes, iv, plaintext)
+                ?: throw IllegalStateException("AES-GCM encryption failed")
+            check(out.size == plaintext.size + 16) {
+                "AppleAesGcmDelegate.seal returned ${out.size} bytes, expected ${plaintext.size + 16}"
+            }
+            return out
         }
         return PureAes256Gcm.seal(keyBytes, iv, plaintext, aad)
     }
 
     actual fun open(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray, aad: ByteArray): ByteArray {
-        if (aad.isEmpty()) {
-            AppleAesGcmBridge.delegate?.let { delegate ->
-                return delegate.open(keyBytes, iv, ciphertextWithTag)
-                    ?: throw IOException("AES-GCM decryption/authentication failed")
+        require(keyBytes.size == 32) { "Expected 32-byte AES-256 key, got ${keyBytes.size}" }
+        require(iv.size == 12) { "Expected 12-byte GCM IV, got ${iv.size}" }
+        if (ciphertextWithTag.size < 16) {
+            throw IOException("Corrupted sealed stream reference")
+        }
+        val delegate = AppleAesGcmBridge.delegate
+        if (delegate is AppleAesGcmAadDelegate) {
+            val out = delegate.openWithAad(keyBytes, iv, ciphertextWithTag, aad)
+                ?: throw IOException("AES-GCM decryption/authentication failed")
+            check(out.size == ciphertextWithTag.size - 16) {
+                "AppleAesGcmAadDelegate.openWithAad returned ${out.size} bytes, expected ${ciphertextWithTag.size - 16}"
             }
+            return out
+        }
+        if (aad.isEmpty() && delegate != null) {
+            val out = delegate.open(keyBytes, iv, ciphertextWithTag)
+                ?: throw IOException("AES-GCM decryption/authentication failed")
+            check(out.size == ciphertextWithTag.size - 16) {
+                "AppleAesGcmDelegate.open returned ${out.size} bytes, expected ${ciphertextWithTag.size - 16}"
+            }
+            return out
         }
         return PureAes256Gcm.open(keyBytes, iv, ciphertextWithTag, aad)
     }
@@ -50,6 +86,12 @@ actual object PlatformCrypto {
     actual fun openAesGcm(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray): ByteArray =
         PlatformAesGcm.open(keyBytes, iv, ciphertextWithTag)
 
+    actual fun sealAesGcmWithAad(keyBytes: ByteArray, iv: ByteArray, plaintext: ByteArray, aad: ByteArray): ByteArray =
+        PlatformAesGcm.seal(keyBytes, iv, plaintext, aad)
+
+    actual fun openAesGcmWithAad(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray, aad: ByteArray): ByteArray =
+        PlatformAesGcm.open(keyBytes, iv, ciphertextWithTag, aad)
+
     actual fun sha256(data: ByteArray): ByteArray = PureSha256Pbkdf2.sha256(data)
 
     actual fun pbkdf2HmacSha256(
@@ -58,8 +100,18 @@ actual object PlatformCrypto {
         iterations: Int,
         keyBitLen: Int,
     ): ByteArray {
-        val asString = password.concatToString()
-        AppleAesGcmBridge.delegate?.pbkdf2HmacSha256(asString, salt, iterations, keyBitLen)?.let { return it }
+        require(iterations > 0) { "iterations must be positive" }
+        require(keyBitLen > 0 && keyBitLen % 8 == 0) { "keyBitLen must be positive and byte-aligned" }
+        val expectedLen = keyBitLen / 8
+        AppleAesGcmBridge.delegate?.let { delegate ->
+            val asString = password.concatToString()
+            delegate.pbkdf2HmacSha256(asString, salt, iterations, keyBitLen)?.let { dk ->
+                check(dk.size == expectedLen) {
+                    "AppleAesGcmDelegate.pbkdf2HmacSha256 returned ${dk.size} bytes, expected $expectedLen"
+                }
+                return dk
+            }
+        }
         return PureSha256Pbkdf2.pbkdf2HmacSha256(password, salt, iterations, keyBitLen)
     }
 

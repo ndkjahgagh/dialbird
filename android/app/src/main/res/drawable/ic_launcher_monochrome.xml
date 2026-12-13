@@ -1,34 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Dialbird Play. Keep the aerials within Android's 66dp adaptive safe circle. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
+    android:viewportWidth="112"
+    android:viewportHeight="112">
     <group
-        android:pivotX="54"
-        android:pivotY="54"
-        android:scaleX="0.90"
-        android:scaleY="0.90">
-        <!-- Material You Android 13-16 monochrome silhouette -->
+        android:pivotX="56"
+        android:pivotY="56"
+        android:scaleX="0.52"
+        android:scaleY="0.52">
         <path
-            android:fillColor="#FFFFFFFF"
+            android:fillColor="#FFFFFF"
             android:fillType="evenOdd"
-            android:pathData="M36,37 C46,35.5 58,35.5 66,37.5 C71.5,39 73.5,44 73.5,53.5 C73.5,63.5 71.5,68.5 66,70 C58,71.5 46,71.5 36,70 C30.5,68.5 28.5,63.5 28.5,53.5 C28.5,44 30.5,39 36,37 Z M37,42 C45,41 53.5,41 59.5,42.5 C63,43.5 64,47 64,53.5 C64,60 63,63.5 59.5,64.5 C53.5,65.5 45,65.5 37,64.5 C33.5,63.5 32.5,60 32.5,53.5 C32.5,47 33.5,43.5 37,42 Z M68,43.9 A2.6,2.6 0 1,0 68,49.1 A2.6,2.6 0 1,0 68,43.9 Z" />
+            android:pathData="M48 26.2C74 26.2 86 27.1 88.5 43.6L102.5 50.2Q106.8 52.4 102.6 55.2L88.8 62.2C88.6 84.8 83.2 89.9 50 89.9C15.5 89.9 10.6 84.4 10.6 58.9C10.6 33.4 15.2 26.2 48 26.2Z M36.3 48C36.3 43.8 39.8 41.8 43.4 44L61.3 54.7Q67.8 58.7 61.3 62.7L43.4 73.4C39.8 75.6 36.3 73.7 36.3 69.4Z M72.2 42.1a4.9 4.9 0 1 0 9.8 0a4.9 4.9 0 1 0-9.8 0Z" />
         <path
-            android:fillColor="#FFFFFFFF"
-            android:pathData="M72.5,47.2 L81.8,51.2 Q82.5,51.5 81.8,51.9 L72.5,55.5 Z" />
-        <path
-            android:fillColor="@android:color/transparent"
-            android:strokeColor="#FFFFFFFF"
-            android:strokeWidth="3.2"
-            android:strokeLineCap="round"
-            android:pathData="M37.5,38 L32.2,26.8 M36.5,38.5 L27.6,31.4" />
-        <path
-            android:fillColor="@android:color/transparent"
-            android:strokeColor="#FFFFFFFF"
-            android:strokeWidth="3.0"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="7"
             android:strokeLineCap="round"
             android:strokeLineJoin="round"
-            android:pathData="M42.5,69.5 L40.5,75.5 M40.5,75.5 L35.5,78.2 M40.5,75.5 L40.0,80.0 M40.5,75.5 L45.0,78.5 M59.5,69.5 L61.5,75.5 M61.5,75.5 L57.0,78.5 M61.5,75.5 L62.0,80.0 M61.5,75.5 L66.5,78.2" />
+            android:pathData="M11.6 18.9L32.5 31.8L22 7.6" />
+        <path
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="6.2"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:pathData="M34.5 87L28.7 104.7M21 101.1L30.9 96.4L38.6 101.4M63.4 87L69.6 104.7M60.1 101.6L66.7 96.4L77.1 101.3" />
     </group>
 </vector>

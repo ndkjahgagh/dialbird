@@ -362,7 +362,7 @@ class Wave5EHboMaxResiliencyTest {
     @Test
     fun failFastPolicyRequestsTrackFallbackOnParserExceptionWhenAlternativeExists() {
         val policy = IptvPlayerPool.FailFastLoadErrorHandlingPolicy(maxRetryCount = 2, retryDelayMs = 400L)
-        val dummyLoad = allocateInstance<LoadEventInfo>()
+        val dummyLoad = newDummyLoadEventInfo()
         val dummyMedia = MediaLoadData(C.DATA_TYPE_MEDIA)
 
         val directParserEx = ParserException.createForMalformedContainer("bad atom", null)
@@ -653,12 +653,16 @@ class Wave5EHboMaxResiliencyTest {
         assertEquals(691_200, amlogicAvcMax.inputSize)
     }
 
-    private inline fun <reified T> allocateInstance(): T {
-        val unsafeClass = Class.forName("sun.misc.Unsafe")
-        val unsafeField = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }
-        val unsafe = unsafeField.get(null)
-        val allocateMethod = unsafeClass.getMethod("allocateInstance", Class::class.java)
-        @Suppress("UNCHECKED_CAST")
-        return allocateMethod.invoke(unsafe, T::class.java) as T
+    private fun newDummyLoadEventInfo(): LoadEventInfo {
+        val ctor = LoadEventInfo::class.java.getConstructor(
+            Long::class.javaPrimitiveType,
+            androidx.media3.datasource.DataSpec::class.java,
+            android.net.Uri::class.java,
+            Map::class.java,
+            Long::class.javaPrimitiveType,
+            Long::class.javaPrimitiveType,
+            Long::class.javaPrimitiveType,
+        )
+        return ctor.newInstance(1L, null, null, emptyMap<String, List<String>>(), 0L, 0L, 0L)
     }
 }

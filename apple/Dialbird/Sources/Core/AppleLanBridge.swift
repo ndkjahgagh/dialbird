@@ -6,7 +6,7 @@ import DialbirdCore
 /// Native Apple LAN onboarding & TV-to-TV Quick Clone bridge (`AppleLanBridgeDelegate`).
 /// Provides local IPv4 discovery, QR matrix generation, UDP LAN broadcast probe (`49812`),
 /// and fingerprint-pinned HTTPS clone pull (`POST /api/clone-export`).
-final class AppleLanBridge: NSObject, AppleLanBridgeDelegate {
+final class AppleLanBridge: NSObject, AppleLanBridgeDelegate, @unchecked Sendable {
     static let shared = AppleLanBridge()
     private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
 

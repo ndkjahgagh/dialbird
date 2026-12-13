@@ -48,7 +48,16 @@ TEST_ALLOWED_TOKENS = {
     "tok123",
     "srv-tok",
     "secret",
+    "secret-tok",
     "SuperSecretPlexTok99",
+    "plexTokSecret11",
+    "plexQuery55",
+    "plexJson66",
+    "plexMap99",
+    "plexPipe12",
+    "LEAKED_SECRET",
+    "TOP_SECRET",
+    "url-secret-888",
 }
 
 FORBIDDEN_NATIVE_MARKERS = (
@@ -139,9 +148,11 @@ def is_match_allowlisted(rule: str, match_text: str, rel_path: str) -> bool:
     return False
 
 
-def cmd_credentials() -> int:
+def cmd_credentials(include_untracked: bool = False, root: pathlib.Path | None = None) -> int:
+    repo_root = root or pathlib.Path(".")
     res = subprocess.run(
-        ["git", "ls-files", "-z", "--", "android", "apple", "windows"],
+        ["git", "ls-files", "-z"],
+        cwd=repo_root,
         capture_output=True,
         check=False,
     )
@@ -149,12 +160,29 @@ def cmd_credentials() -> int:
         print(f"::error::git ls-files credential guard failed with exit code {res.returncode}")
         return res.returncode or 1
 
+    raw_paths = list(res.stdout.split(b"\x00"))
+    if include_untracked:
+        untracked = subprocess.run(
+            ["git", "ls-files", "-z", "--others", "--exclude-standard"],
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+        )
+        if untracked.returncode != 0:
+            print(f"::error::git ls-files --others credential guard failed with exit code {untracked.returncode}")
+            return untracked.returncode or 1
+        raw_paths.extend(untracked.stdout.split(b"\x00"))
+
+    seen_paths: set[str] = set()
     findings = []
-    for raw_rel in res.stdout.split(b"\x00"):
+    for raw_rel in raw_paths:
         if not raw_rel:
             continue
         rel_path = raw_rel.decode("utf-8", errors="replace")
-        p = pathlib.Path(rel_path)
+        if rel_path in seen_paths:
+            continue
+        seen_paths.add(rel_path)
+        p = repo_root / rel_path
         if not p.is_file():
             continue
         raw_bytes = p.read_bytes()
@@ -172,7 +200,8 @@ def cmd_credentials() -> int:
             print(item)
         print("::error::Potential hardcoded IPTV credential or private key detected in repository!")
         return 1
-    print("Credential guard clean (per-match evaluation).")
+    scope_desc = "tracked + untracked" if include_untracked else "tracked repo-wide"
+    print(f"Credential guard clean ({scope_desc}, {len(seen_paths)} files evaluated).")
     return 0
 
 
@@ -219,11 +248,14 @@ def check_version_single_source(root: pathlib.Path) -> str | None:
             found = match.group(1) if match else None
             return f"Version drift in {rel}: expected {expected!r} (android/gradle.properties), found {found!r}"
 
-    for rel in ("apple/Dialbird/Sources/Core/AppModel.swift", "apple/Dialbird/Sources/UI/SettingsView.swift"):
-        text = (root / rel).read_text(encoding="utf-8")
-        for fallback in re.findall(r'CFBundleShortVersionString"\]\s*as\?\s*String\s*\?\?\s*"([^"]*)"', text):
-            if fallback != name:
-                return f"Version drift in {rel}: CFBundleShortVersionString fallback {fallback!r} != {name!r}"
+    apple_sources = root / "apple/Dialbird/Sources"
+    if apple_sources.is_dir():
+        for swift_file in sorted(apple_sources.rglob("*.swift")):
+            rel = swift_file.relative_to(root).as_posix()
+            text = swift_file.read_text(encoding="utf-8", errors="replace")
+            for fallback in re.findall(r'CFBundleShortVersionString"\]\s*as\?\s*String\s*\?\?\s*"([^"]*)"', text):
+                if fallback != name:
+                    return f"Version drift in {rel}: CFBundleShortVersionString fallback {fallback!r} != {name!r}"
 
     hardcoded = re.compile(r'(?:const\s+val\s+\w*VERSION\w*|appVersionName\(\)\s*:\s*String|val\s+versionName\s*:\s*String)\s*=\s*"\d+\.\d+\.\d+"')
     for kt in sorted((root / "android").rglob("*.kt")):
@@ -239,8 +271,94 @@ def check_version_single_source(root: pathlib.Path) -> str | None:
     return None
 
 
-def cmd_static() -> int:
-    root = pathlib.Path(".")
+def check_locale_xml_parity(res_root: pathlib.Path) -> str | None:
+    """Enforce 7-locale XML file-set, key/plural, printf-signature, and banned-string parity across ALL string XMLs."""
+    night_dir = res_root / "values-night"
+    if night_dir.is_dir() and (night_dir / "strings.xml").is_file():
+        return f"Unexpected strings.xml inside UI-mode directory {night_dir}"
+    dirs = {p.name for p in res_root.glob("values*") if p.is_dir() and p.name != "values-night"}
+    if dirs != EXPECTED_LOCALE_DIRS:
+        return f"Locale directory drift in {res_root}: got {sorted(dirs)}, expected {sorted(EXPECTED_LOCALE_DIRS)}"
+
+    values_dir = res_root / "values"
+    base_xml_paths = sorted(p for p in values_dir.glob("*.xml") if p.is_file())
+    if not any(p.name == "strings.xml" for p in base_xml_paths):
+        return f"Missing required base strings.xml in {values_dir}"
+
+    translatable_bases: dict[str, tuple[set[str], set[str], dict[str, tuple[str, ...]], set[str], dict[str, dict[str, tuple[str, ...]]]]] = {}
+    for base_xml in base_xml_paths:
+        base_txt = base_xml.read_text(encoding="utf-8")
+        if "libvlc" in base_txt.casefold():
+            return f"Stale LibVLC string in {base_xml}"
+        base_root = ET.parse(base_xml).getroot()
+        base_strings = base_root.findall("string")
+        base_plurals = base_root.findall("plurals")
+        if base_xml.name != "strings.xml" and not base_strings and not base_plurals:
+            # Non-localized Android resource XML (e.g. colors.xml, themes.xml).
+            continue
+        req_keys = {el.attrib["name"] for el in base_strings if el.attrib.get("translatable", "true") != "false"}
+        all_base_keys = {el.attrib["name"] for el in base_strings}
+        base_fmt = {el.attrib["name"]: format_signature(element_text(el)) for el in base_strings}
+        req_plurals = {el.attrib["name"] for el in base_plurals}
+        plural_fmt = {
+            el.attrib["name"]: {item.attrib["quantity"]: format_signature(element_text(item)) for item in el.findall("item")}
+            for el in base_plurals
+        }
+        translatable_bases[base_xml.name] = (req_keys, all_base_keys, base_fmt, req_plurals, plural_fmt)
+
+    expected_xml_names = set(translatable_bases.keys())
+    for loc_dir in sorted(EXPECTED_LOCALE_DIRS - {"values"}):
+        loc_root = res_root / loc_dir
+        loc_xml_names = {p.name for p in loc_root.glob("*.xml") if p.is_file()}
+        if loc_xml_names != expected_xml_names:
+            missing_files = sorted(expected_xml_names - loc_xml_names)
+            extra_files = sorted(loc_xml_names - expected_xml_names)
+            return (
+                f"Locale XML file-set drift in {loc_root}: "
+                f"missing={missing_files} extra={extra_files}"
+            )
+        for xml_name in sorted(expected_xml_names):
+            req_keys, all_base_keys, base_fmt, req_plurals, plural_fmt = translatable_bases[xml_name]
+            xml_path = loc_root / xml_name
+            txt = xml_path.read_text(encoding="utf-8")
+            if "libvlc" in txt.casefold():
+                return f"Stale LibVLC string in {xml_path}"
+            doc = ET.parse(xml_path).getroot()
+            s_elems = doc.findall("string")
+            p_elems = doc.findall("plurals")
+            s_keys = {el.attrib["name"] for el in s_elems}
+            p_keys = {el.attrib["name"] for el in p_elems}
+            miss_s = sorted(req_keys - s_keys)
+            miss_p = sorted(req_plurals - p_keys)
+            extra_s = sorted(s_keys - all_base_keys)
+            extra_p = sorted(p_keys - req_plurals)
+            if miss_s or miss_p:
+                return f"Missing keys in {xml_path}: strings={miss_s[:10]} plurals={miss_p[:10]}"
+            if extra_s or extra_p:
+                return f"Extra keys in {xml_path}: strings={extra_s[:10]} plurals={extra_p[:10]}"
+            for el in s_elems:
+                name = el.attrib["name"]
+                loc_sig = format_signature(element_text(el))
+                if loc_sig != base_fmt.get(name, ()):
+                    return f"Format mismatch in {xml_path} key={name}: base={base_fmt.get(name)} loc={loc_sig}"
+            for el in p_elems:
+                name = el.attrib["name"]
+                base_p_map = plural_fmt.get(name, {})
+                expected_sigs = set(base_p_map.values())
+                if len(expected_sigs) == 1:
+                    expected_sig = next(iter(expected_sigs))
+                    for item in el.findall("item"):
+                        loc_sig = format_signature(element_text(item))
+                        if loc_sig != expected_sig:
+                            return (
+                                f"Plural format mismatch in {xml_path} "
+                                f"key={name}[{item.attrib.get('quantity')}]: base={expected_sig} loc={loc_sig}"
+                            )
+    return None
+
+
+def cmd_static(root: pathlib.Path | None = None) -> int:
+    root = root or pathlib.Path(".")
     gpl_files = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in {".git", ".gradle", "build"}]
@@ -270,65 +388,10 @@ def cmd_static() -> int:
             return 1
 
     for res_root in (root / "android/shared-ui/src/commonMain/composeResources", root / "android/app/src/main/res"):
-        dirs = {p.name for p in res_root.glob("values*") if p.is_dir()}
-        if dirs != EXPECTED_LOCALE_DIRS:
-            print(f"Locale directory drift in {res_root}: got {sorted(dirs)}, expected {sorted(EXPECTED_LOCALE_DIRS)}")
+        locale_err = check_locale_xml_parity(res_root)
+        if locale_err:
+            print(locale_err)
             return 1
-
-        base_root = ET.parse(res_root / "values/strings.xml").getroot()
-        base_txt = (res_root / "values/strings.xml").read_text(encoding="utf-8")
-        if "libvlc" in base_txt.casefold():
-            print(f"Stale LibVLC string in {res_root / 'values/strings.xml'}")
-            return 1
-
-        base_strings = base_root.findall("string")
-        req_keys = {el.attrib["name"] for el in base_strings if el.attrib.get("translatable", "true") != "false"}
-        all_base_keys = {el.attrib["name"] for el in base_strings}
-        base_fmt = {el.attrib["name"]: format_signature(element_text(el)) for el in base_strings}
-        req_plurals = {el.attrib["name"] for el in base_root.findall("plurals")}
-        plural_fmt = {
-            el.attrib["name"]: {item.attrib["quantity"]: format_signature(element_text(item)) for item in el.findall("item")}
-            for el in base_root.findall("plurals")
-        }
-
-        for loc_dir in sorted(EXPECTED_LOCALE_DIRS - {"values"}):
-            xml_path = res_root / loc_dir / "strings.xml"
-            txt = xml_path.read_text(encoding="utf-8")
-            if "libvlc" in txt.casefold():
-                print(f"Stale LibVLC string in {xml_path}")
-                return 1
-            doc = ET.parse(xml_path).getroot()
-            s_elems = doc.findall("string")
-            p_elems = doc.findall("plurals")
-            s_keys = {el.attrib["name"] for el in s_elems}
-            p_keys = {el.attrib["name"] for el in p_elems}
-            miss_s = sorted(req_keys - s_keys)
-            miss_p = sorted(req_plurals - p_keys)
-            extra_s = sorted(s_keys - all_base_keys)
-            extra_p = sorted(p_keys - req_plurals)
-            if miss_s or miss_p:
-                print(f"Missing keys in {xml_path}: strings={miss_s[:10]} plurals={miss_p[:10]}")
-                return 1
-            if extra_s or extra_p:
-                print(f"Extra keys in {xml_path}: strings={extra_s[:10]} plurals={extra_p[:10]}")
-                return 1
-            for el in s_elems:
-                name = el.attrib["name"]
-                loc_sig = format_signature(element_text(el))
-                if loc_sig != base_fmt.get(name, ()):
-                    print(f"Format mismatch in {xml_path} key={name}: base={base_fmt.get(name)} loc={loc_sig}")
-                    return 1
-            for el in p_elems:
-                name = el.attrib["name"]
-                base_p_map = plural_fmt.get(name, {})
-                expected_sigs = set(base_p_map.values())
-                if len(expected_sigs) == 1:
-                    expected_sig = next(iter(expected_sigs))
-                    for item in el.findall("item"):
-                        loc_sig = format_signature(element_text(item))
-                        if loc_sig != expected_sig:
-                            print(f"Plural format mismatch in {xml_path} key={name}[{item.attrib.get('quantity')}]: base={expected_sig} loc={loc_sig}")
-                            return 1
 
     manifest_path = root / "android/app/src/main/AndroidManifest.xml"
     manifest_root = ET.parse(manifest_path).getroot()
@@ -495,7 +558,12 @@ def cmd_android_test_results(results_dir_str: str) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("credentials")
+    cred = sub.add_parser("credentials")
+    cred.add_argument(
+        "--include-untracked",
+        action="store_true",
+        help="Also scan untracked non-ignored files in the working tree",
+    )
     sub.add_parser("static")
     pb = sub.add_parser("post-build")
     pb.add_argument("--apk-dir", default="android/app/build/outputs/apk/debug")
@@ -506,7 +574,7 @@ def main() -> int:
 
     args = parser.parse_args()
     if args.cmd == "credentials":
-        return cmd_credentials()
+        return cmd_credentials(include_untracked=args.include_untracked)
     if args.cmd == "static":
         return cmd_static()
     if args.cmd == "post-build":

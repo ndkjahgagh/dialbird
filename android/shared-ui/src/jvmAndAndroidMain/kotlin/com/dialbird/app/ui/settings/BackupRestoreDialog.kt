@@ -1,0 +1,498 @@
+package com.dialbird.app.ui.settings
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.dialbird.app.DialbirdStore
+import com.dialbird.app.LocalizedBackupRestoreException
+import com.dialbird.app.data.config.BackupValidationError
+import com.dialbird.app.data.config.BackupValidationException
+import com.dialbird.app.data.config.ConfigBackupCodec
+import com.dialbird.app.data.config.EncryptedBackupPassphraseRequiredException
+import com.dialbird.app.data.config.InvalidBackupPassphraseException
+import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.ui.AdaptiveDialogScaffold
+import com.dialbird.app.ui.DialbirdConfirmDialog
+import com.dialbird.app.ui.DocumentOpenOutcome
+import com.dialbird.app.ui.DocumentOpenResult
+import com.dialbird.app.ui.DocumentSaveOutcome
+import com.dialbird.app.ui.LocalDialbirdPlatformUi
+import com.dialbird.app.ui.PlatformDialogWindowEffect
+import com.dialbird.app.ui.PlatformSystemInfo
+import com.dialbird.app.ui.rememberPlatformOpenTextDocumentResultLauncher
+import com.dialbird.app.ui.rememberPlatformSaveTextDocumentLauncher
+import com.dialbird.app.ui.theme.ClubhouseTextField
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdCardDivider
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdObsidian
+import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.shared.ui.generated.resources.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.jetbrains.compose.resources.PluralStringResource
+import org.jetbrains.compose.resources.StringResource
+import org.jetbrains.compose.resources.getPluralString
+import org.jetbrains.compose.resources.getString
+import org.jetbrains.compose.resources.stringResource
+
+internal const val MAX_BACKUP_FILE_BYTES = ConfigBackupCodec.MAX_BACKUP_BYTES
+
+@Composable
+internal fun BackupRestoreDialog(
+    viewModel: DialbirdStore,
+    onDismiss: () -> Unit,
+) {
+    BackupRestoreDialog(
+        onExportBackup = { includeCredentials, passphrase ->
+            viewModel.exportBackupJson(includeCredentials = includeCredentials, passphrase = passphrase)
+        },
+        onImportBackup = { raw, passphrase ->
+            viewModel.importBackupJson(raw, passphrase = passphrase)
+        },
+        onDismiss = onDismiss,
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun BackupRestoreDialog(
+    onExportBackup: suspend (includeCredentials: Boolean, passphrase: String?) -> String,
+    onImportBackup: suspend (rawJson: String, passphrase: String?) -> String,
+    onDismiss: () -> Unit,
+    rememberSaveLauncher: @Composable ((DocumentSaveOutcome) -> Unit) -> (String, String) -> Unit = { onResult ->
+        rememberPlatformSaveTextDocumentLauncher(onResult)
+    },
+    rememberOpenLauncher: @Composable (Int, (DocumentOpenResult) -> Unit) -> (Array<String>) -> Unit = { maxBytes, onResult ->
+        rememberPlatformOpenTextDocumentResultLauncher(maxBytes, onResult)
+    },
+) {
+    val scope = rememberCoroutineScope()
+    val platformUi = LocalDialbirdPlatformUi.current
+
+    var jsonText by remember { mutableStateOf("") }
+    var backupPassphrase by remember { mutableStateOf("") }
+    var includesCreds by remember { mutableStateOf(false) }
+    var confirmShareWithCreds by remember { mutableStateOf(false) }
+    var confirmCopyWithCreds by remember { mutableStateOf(false) }
+    var preview by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var restoring by remember { mutableStateOf(false) }
+    var exporting by remember { mutableStateOf(false) }
+    var previewing by remember { mutableStateOf(false) }
+    val busy = restoring || exporting || previewing
+    var confirmSaveWithCreds by remember { mutableStateOf(false) }
+    val initialStatus = stringResource(Res.string.settings_backup_initial_status)
+    val clipLabel = stringResource(Res.string.settings_backup_clip_label)
+    val shareChooserTitle = stringResource(Res.string.settings_backup_share_chooser)
+    var statusText by remember { mutableStateOf(initialStatus) }
+    val firstFocus = remember { FocusRequester() }
+
+    fun updateStatus(res: StringResource, vararg args: Any) {
+        scope.launch {
+            statusText = getString(res, *args)
+        }
+    }
+
+    fun jsonHasPlaintextSecrets(raw: String): Boolean =
+        ConfigBackupCodec.containsSensitiveSecrets(raw)
+
+    fun jsonHasSensitiveSecrets(raw: String): Boolean =
+        jsonHasPlaintextSecrets(raw) || ConfigBackupCodec.isEncryptedEnvelope(raw)
+
+    val saveFileLauncher = rememberSaveLauncher { outcome ->
+        when (outcome) {
+            DocumentSaveOutcome.SAVED -> updateStatus(Res.string.settings_backup_saved_file)
+            DocumentSaveOutcome.FAILED -> updateStatus(Res.string.settings_backup_write_failed)
+            DocumentSaveOutcome.UNAVAILABLE -> updateStatus(Res.string.settings_backup_no_doc_saver)
+            // D-39: dismissing the save dialog is not an error; leave the status untouched.
+            DocumentSaveOutcome.CANCELLED -> Unit
+        }
+    }
+    val openFileLauncher = rememberOpenLauncher(MAX_BACKUP_FILE_BYTES) { result ->
+        when (result.outcome) {
+            DocumentOpenOutcome.LOADED -> {
+                val content = result.content
+                if (content != null) {
+                    jsonText = content
+                    includesCreds = false
+                    preview = null
+                    confirmShareWithCreds = false
+                    confirmCopyWithCreds = false
+                    confirmSaveWithCreds = false
+                    updateStatus(Res.string.settings_backup_loaded_file)
+                } else {
+                    updateStatus(Res.string.settings_backup_read_failed)
+                }
+            }
+            DocumentOpenOutcome.CANCELLED -> Unit
+            DocumentOpenOutcome.UNAVAILABLE -> updateStatus(Res.string.settings_backup_no_doc_picker)
+            DocumentOpenOutcome.FAILED -> updateStatus(Res.string.settings_backup_read_failed)
+        }
+    }
+
+    AdaptiveDialogScaffold(
+        title = stringResource(Res.string.settings_backup_title),
+        onDismissRequest = { if (!busy) onDismiss() },
+        maxWidth = 620.dp,
+        dismissEnabled = !busy,
+        initialFocusRequester = firstFocus,
+        footer = {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                DialbirdActionPill(
+                    label = stringResource(if (confirmSaveWithCreds) Res.string.settings_backup_confirm_save_creds else Res.string.settings_backup_save_file),
+                    accentTint = if (confirmSaveWithCreds) DialbirdRose else null,
+                    selected = confirmSaveWithCreds,
+                    enabled = !busy && jsonText.isNotBlank(),
+                ) {
+                    if (jsonText.isNotBlank()) {
+                        if (jsonHasPlaintextSecrets(jsonText)) {
+                            confirmSaveWithCreds = false
+                            updateStatus(Res.string.settings_backup_refuse_plaintext_share)
+                            return@DialbirdActionPill
+                        }
+                        val isSensitive = jsonHasSensitiveSecrets(jsonText)
+                        if (isSensitive && !confirmSaveWithCreds) {
+                            confirmSaveWithCreds = true
+                            updateStatus(Res.string.settings_backup_warn_save_creds)
+                        } else {
+                            confirmSaveWithCreds = false
+                            runCatching { saveFileLauncher("dialbird-backup.json", jsonText) }
+                                .onFailure { updateStatus(Res.string.settings_backup_no_doc_saver) }
+                        }
+                    }
+                }
+                DialbirdActionPill(
+                    label = stringResource(if (confirmCopyWithCreds) Res.string.settings_backup_confirm_copy_creds else Res.string.settings_backup_copy),
+                    accentTint = if (confirmCopyWithCreds) DialbirdRose else null,
+                    selected = confirmCopyWithCreds,
+                    enabled = !busy && jsonText.isNotBlank(),
+                ) {
+                    if (jsonText.isNotBlank()) {
+                        if (jsonHasPlaintextSecrets(jsonText)) {
+                            confirmCopyWithCreds = false
+                            updateStatus(Res.string.settings_backup_refuse_plaintext_share)
+                            return@DialbirdActionPill
+                        }
+                        val isSensitive = jsonHasSensitiveSecrets(jsonText)
+                        if (isSensitive && !confirmCopyWithCreds) {
+                            confirmCopyWithCreds = true
+                            updateStatus(Res.string.settings_backup_warn_copy_creds)
+                        } else {
+                            confirmCopyWithCreds = false
+                            val copied = platformUi.copyToClipboard(clipLabel, jsonText, sensitive = isSensitive)
+                            updateStatus(
+                                when {
+                                    !copied -> Res.string.settings_backup_action_failed
+                                    isSensitive -> Res.string.settings_backup_copied_sensitive
+                                    else -> Res.string.settings_backup_copied_sanitized
+                                },
+                            )
+                        }
+                    }
+                }
+                if (PlatformSystemInfo.sdkInt > 0) {
+                    DialbirdActionPill(
+                        label = stringResource(if (confirmShareWithCreds) Res.string.settings_backup_confirm_share_creds else Res.string.settings_backup_share),
+                        accentTint = if (confirmShareWithCreds) DialbirdRose else null,
+                        selected = confirmShareWithCreds,
+                        enabled = !busy && jsonText.isNotBlank(),
+                    ) {
+                        if (jsonText.isNotBlank()) {
+                            if (jsonHasPlaintextSecrets(jsonText)) {
+                                confirmShareWithCreds = false
+                                updateStatus(Res.string.settings_backup_refuse_plaintext_share)
+                                return@DialbirdActionPill
+                            }
+                            val isSensitive = jsonHasSensitiveSecrets(jsonText)
+                            if (isSensitive && !confirmShareWithCreds) {
+                                confirmShareWithCreds = true
+                                updateStatus(Res.string.settings_backup_warn_share_creds)
+                            } else {
+                                confirmShareWithCreds = false
+                                if (!platformUi.sharePlainText(shareChooserTitle, jsonText)) {
+                                    updateStatus(Res.string.settings_backup_action_failed)
+                                }
+                            }
+                        }
+                    }
+                }
+                DialbirdActionPill(
+                    stringResource(if (restoring) Res.string.settings_backup_restoring else Res.string.settings_backup_preview_restore),
+                    selected = true,
+                    accentTint = DialbirdGold,
+                    enabled = !busy && jsonText.isNotBlank(),
+                ) {
+                    if (busy) return@DialbirdActionPill
+                    val payload = jsonText.trim()
+                    if (payload.isEmpty()) {
+                        updateStatus(Res.string.settings_backup_paste_first)
+                    } else {
+                        val pass = backupPassphrase.trim().takeIf { it.isNotEmpty() }
+                        previewing = true
+                        scope.launch {
+                            try {
+                                runSuspendCatching {
+                                    withContext(Dispatchers.Default) {
+                                        ConfigBackupCodec.decodeJson(payload, pass, allowPlaintextCredentials = false)
+                                    }
+                                }
+                                    .onSuccess { decoded ->
+                                        val credentials = decoded.sources.count { it.secrets != null }
+                                        suspend fun count(label: PluralStringResource, n: Int) = getPluralString(label, n, n)
+                                        val baseSummary = getString(
+                                            Res.string.settings_backup_preview_summary,
+                                            count(Res.plurals.sources, decoded.sources.size),
+                                            count(Res.plurals.favorites, decoded.favoriteChannelIds.size),
+                                            count(Res.plurals.team_records, decoded.myTeams.size),
+                                            count(Res.plurals.sources, credentials),
+                                        )
+                                        val smbHost = decoded.settings.smbHost.trim()
+                                        val smbShare = decoded.settings.smbShare.trim()
+                                        val smbTarget = "$smbHost/${smbShare.ifEmpty { "*" }}"
+                                        val smbHasCreds = decoded.settings.smbUsername.isNotBlank() || decoded.settings.smbPassword.isNotBlank()
+                                        val smbNote = when {
+                                            smbHasCreds && smbHost.isNotEmpty() -> "\n" + getString(Res.string.settings_backup_smb_note_target_creds, smbTarget)
+                                            smbHasCreds -> "\n" + getString(Res.string.settings_backup_smb_note_creds_only)
+                                            decoded.settings.smbEnabled && smbHost.isNotEmpty() -> "\n" + getString(Res.string.settings_backup_smb_note_target_only, smbTarget)
+                                            else -> ""
+                                        }
+                                        preview = payload to (baseSummary + smbNote)
+                                    }
+                                    .onFailure { err ->
+                                        statusText = when (err) {
+                                            is EncryptedBackupPassphraseRequiredException ->
+                                                getString(Res.string.settings_backup_passphrase_required, ConfigBackupCodec.MIN_PASSPHRASE_LENGTH)
+                                            is InvalidBackupPassphraseException ->
+                                                getString(Res.string.settings_backup_passphrase_invalid)
+                                            is BackupValidationException -> when (err.code) {
+                                                BackupValidationError.TOO_LARGE -> getString(Res.string.err_backup_too_large)
+                                                BackupValidationError.PLAINTEXT_CREDENTIALS_REJECTED -> getString(Res.string.err_backup_plaintext_creds_blocked)
+                                                BackupValidationError.COLLIDING_SOURCE_AND_EPG_ID -> getString(Res.string.err_backup_id_collision)
+                                                else -> getString(Res.string.settings_backup_unsupported)
+                                            }
+                                            else -> getString(Res.string.settings_backup_unsupported)
+                                        }
+                                    }
+                            } finally {
+                                previewing = false
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    ) {
+        PlatformDialogWindowEffect(secure = true)
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            val isWarningConfirm = confirmSaveWithCreds || confirmCopyWithCreds || confirmShareWithCreds
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(SettingsInsetShape)
+                    .background(if (isWarningConfirm) DialbirdRose.copy(alpha = 0.12f) else DialbirdObsidian)
+                    .border(
+                        1.dp,
+                        if (isWarningConfirm) DialbirdRose.copy(alpha = 0.55f) else DialbirdCardDivider,
+                        SettingsInsetShape,
+                    )
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    statusText,
+                    color = if (isWarningConfirm) DialbirdRose else DialbirdTextMuted,
+                    fontSize = 12.sp,
+                    fontWeight = if (isWarningConfirm) FontWeight.SemiBold else FontWeight.Normal,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                DialbirdActionPill(
+                    stringResource(Res.string.settings_backup_export_settings),
+                    selected = !includesCreds,
+                    accentTint = DialbirdGold,
+                    enabled = !busy,
+                    focusRequester = firstFocus,
+                ) {
+                    if (busy) return@DialbirdActionPill
+                    exporting = true
+                    scope.launch {
+                        try {
+                            runSuspendCatching { onExportBackup(false, null) }
+                                .onSuccess {
+                                    includesCreds = false
+                                    preview = null
+                                    confirmShareWithCreds = false
+                                    confirmCopyWithCreds = false
+                                    confirmSaveWithCreds = false
+                                    jsonText = it
+                                    statusText = getString(Res.string.settings_backup_exported_sanitized)
+                                }
+                                .onFailure { err ->
+                                    statusText = if (err is BackupValidationException &&
+                                        err.code == BackupValidationError.TOO_LARGE
+                                    ) {
+                                        getString(Res.string.err_backup_too_large)
+                                    } else {
+                                        getString(Res.string.settings_backup_export_failed)
+                                    }
+                                }
+                        } finally {
+                            exporting = false
+                        }
+                    }
+                }
+                DialbirdActionPill(
+                    stringResource(Res.string.settings_backup_export_creds),
+                    selected = includesCreds && jsonText.isNotBlank(),
+                    enabled = !busy,
+                ) {
+                    if (busy) return@DialbirdActionPill
+                    val pass = backupPassphrase.trim()
+                    if (pass.length < ConfigBackupCodec.MIN_PASSPHRASE_LENGTH) {
+                        updateStatus(Res.string.settings_backup_passphrase_required, ConfigBackupCodec.MIN_PASSPHRASE_LENGTH)
+                        return@DialbirdActionPill
+                    }
+                    exporting = true
+                    scope.launch {
+                        try {
+                            runSuspendCatching { onExportBackup(true, pass) }
+                                .onSuccess {
+                                    includesCreds = true
+                                    preview = null
+                                    confirmShareWithCreds = false
+                                    confirmCopyWithCreds = false
+                                    confirmSaveWithCreds = false
+                                    jsonText = it
+                                    statusText = getString(Res.string.settings_backup_exported_full)
+                                }
+                                .onFailure { err ->
+                                    statusText = if (err is BackupValidationException &&
+                                        err.code == BackupValidationError.TOO_LARGE
+                                    ) {
+                                        getString(Res.string.err_backup_too_large)
+                                    } else {
+                                        getString(Res.string.settings_backup_export_failed)
+                                    }
+                                }
+                        } finally {
+                            exporting = false
+                        }
+                    }
+                }
+                DialbirdActionPill(stringResource(Res.string.settings_backup_open_file), enabled = !busy) {
+                    runCatching { openFileLauncher(arrayOf("application/json", "text/plain", "*/*")) }
+                        .onFailure { updateStatus(Res.string.settings_backup_no_doc_picker) }
+                }
+            }
+            ClubhouseTextField(
+                value = backupPassphrase,
+                onValueChange = { backupPassphrase = it },
+                enabled = !busy,
+                label = { Text(stringResource(Res.string.settings_backup_passphrase_label)) },
+                singleLine = true,
+                forceLtr = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    autoCorrectEnabled = false,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            ClubhouseTextField(
+                value = jsonText,
+                onValueChange = { next ->
+                    if (next.length > MAX_BACKUP_FILE_BYTES ||
+                        (next.length * 3L > MAX_BACKUP_FILE_BYTES.toLong() && next.toByteArray(Charsets.UTF_8).size > MAX_BACKUP_FILE_BYTES)
+                    ) {
+                        updateStatus(Res.string.err_backup_too_large)
+                    } else {
+                        jsonText = next
+                        includesCreds = false
+                        preview = null
+                        confirmShareWithCreds = false
+                        confirmCopyWithCreds = false
+                        confirmSaveWithCreds = false
+                    }
+                },
+                enabled = !busy,
+                label = { Text(stringResource(Res.string.settings_backup_json_label)) },
+                singleLine = false,
+                forceLtr = true,
+                minLines = 3,
+                maxLines = 7,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 104.dp, max = 210.dp),
+            )
+        }
+    }
+
+    preview?.let { (raw, summary) ->
+        DialbirdConfirmDialog(
+            title = stringResource(Res.string.settings_backup_restore_dialog_title),
+            body = summary,
+            confirmLabel = stringResource(Res.string.settings_backup_restore_action),
+            cancelLabel = stringResource(Res.string.common_cancel),
+            destructive = false,
+            onConfirm = {
+                preview = null
+                restoring = true
+                val pass = backupPassphrase.trim().takeIf { it.isNotEmpty() }
+                scope.launch {
+                    try {
+                        statusText = onImportBackup(raw, pass)
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (failure: LocalizedBackupRestoreException) {
+                        statusText = getString(Res.string.settings_backup_restore_failed, failure.message.orEmpty().take(160))
+                    } catch (_: Exception) {
+                        statusText = getString(Res.string.settings_backup_restore_failed, getString(Res.string.err_backup_restore_generic))
+                    } finally {
+                        restoring = false
+                    }
+                }
+            },
+            onDismiss = { preview = null },
+        )
+    }
+}

@@ -22,10 +22,24 @@ class Wave5APremiumFormatFormatterTest {
         assertEquals("Dolby Vision P7", PremiumFormatFormatter.formatVideoHdrLabel("Dolby Vision", dolbyVisionProfile = 7, doviConversionMode = "PASS_RAW"))
         assertEquals("Dolby Vision P7\u21928.1", PremiumFormatFormatter.formatVideoHdrLabel("Dolby Vision", dolbyVisionProfile = 7, doviConversionMode = "CONVERT_TO_8_1"))
         assertEquals("HDR10", PremiumFormatFormatter.formatVideoHdrLabel("Dolby Vision", dolbyVisionProfile = 7, doviConversionMode = "FORCE_HDR10"))
-        assertEquals("Dolby Vision P8.1", PremiumFormatFormatter.formatVideoHdrLabel("Dolby Vision", dolbyVisionProfile = 8))
+        assertEquals("Dolby Vision P8", PremiumFormatFormatter.formatVideoHdrLabel("Dolby Vision", dolbyVisionProfile = 8))
+        assertEquals("Dolby Vision P8.1", PremiumFormatFormatter.formatVideoHdrLabel("Dolby Vision P8.1", dolbyVisionProfile = 8))
+        assertEquals("Dolby Vision P8.4", PremiumFormatFormatter.formatVideoHdrLabel("Dolby Vision P8.4", dolbyVisionProfile = 8))
+        assertEquals("Dolby Vision P8.4", PremiumFormatFormatter.formatVideoHdrLabel("Dolby Vision HLG", dolbyVisionProfile = 8))
+        assertEquals("Dolby Vision P8.2", PremiumFormatFormatter.formatVideoHdrLabel("Dolby Vision SDR", dolbyVisionProfile = 8))
+        assertEquals("Dolby Vision P8", PremiumFormatFormatter.formatVideoHdrLabel("dvhe.08.06"))
         assertEquals("Dolby Vision P10", PremiumFormatFormatter.formatVideoHdrLabel("Dolby Vision", dolbyVisionProfile = 10))
         assertEquals("Dolby Vision P10", PremiumFormatFormatter.formatVideoHdrLabel("dav1.10.06"))
         assertEquals("Dolby Vision P7\u21928.1", PremiumFormatFormatter.formatVideoHdrLabel("dvhe.07.06", doviConversionMode = "CONVERT_TO_8_1"))
+
+        // VerifiedStreamStatsFormatter unified HDR normalization (P2-30)
+        assertEquals("DV", VerifiedStreamStatsFormatter.normalizeHdrLabel("dvhe.08.06"))
+        assertEquals("DV", VerifiedStreamStatsFormatter.normalizeHdrLabel("dvh1.05.06"))
+        assertEquals("DV", VerifiedStreamStatsFormatter.normalizeHdrLabel("dav1.10.06"))
+        assertEquals("HDR", VerifiedStreamStatsFormatter.normalizeHdrLabel("PQ"))
+        assertEquals("HDR", VerifiedStreamStatsFormatter.normalizeHdrLabel("SMPTE2084"))
+        assertEquals("HDR10+", VerifiedStreamStatsFormatter.normalizeHdrLabel("SMPTE2094"))
+        assertEquals("HLG", VerifiedStreamStatsFormatter.normalizeHdrLabel("ARIB-STD-B67"))
     }
 
     @Test
@@ -49,14 +63,25 @@ class Wave5APremiumFormatFormatterTest {
         assertEquals("DTS:X P2", PremiumFormatFormatter.formatAudioLabel("audio/vnd.dts.uhd"))
         assertEquals("DTS:X P2", PremiumFormatFormatter.formatAudioLabel("", audioCodec = "dtsx-p2"))
         assertEquals("DTS:X", PremiumFormatFormatter.formatAudioLabel("audio/vnd.dts.hd", audioObjectFormat = "DTS:X"))
-        assertEquals("DTS-HD MA", PremiumFormatFormatter.formatAudioLabel("audio/vnd.dts.hd"))
+        assertEquals("DTS-HD", PremiumFormatFormatter.formatAudioLabel("audio/vnd.dts.hd"))
+        assertEquals("DTS-HD MA", PremiumFormatFormatter.formatAudioLabel("audio/vnd.dts.hd", audioCodec = "dts-hd ma"))
+        assertEquals("DTS-HD MA", PremiumFormatFormatter.formatAudioLabel("audio/vnd.dts.hd", audioCodec = "dtsl"))
+        assertEquals("DTS-HD HRA", PremiumFormatFormatter.formatAudioLabel("audio/vnd.dts.hd", audioCodec = "dts-hd hra"))
         assertEquals("DTS", PremiumFormatFormatter.formatAudioLabel("audio/vnd.dts"))
 
         assertEquals("AC-4", PremiumFormatFormatter.formatAudioLabel("audio/ac4"))
         assertEquals("AC-4", PremiumFormatFormatter.formatAudioLabel("", audioCodec = "ac-4"))
+        assertEquals(
+            "Dolby Atmos (AC-4)",
+            PremiumFormatFormatter.formatAudioLabel("audio/ac4", audioObjectFormat = "Dolby Atmos"),
+        )
         assertEquals("Eclipsa Audio (IAMF)", PremiumFormatFormatter.formatAudioLabel("audio/iamf"))
+        assertEquals("MPEG-H 3D Audio", PremiumFormatFormatter.formatAudioLabel("audio/mpegh"))
         assertEquals("xHE-AAC", PremiumFormatFormatter.formatAudioLabel("audio/x-hx-aac"))
         assertEquals("xHE-AAC", PremiumFormatFormatter.formatAudioLabel("", audioCodec = "usac"))
+        assertEquals("AAC", PremiumFormatFormatter.formatAudioLabel("audio/x-he-aac"))
+        assertEquals("AAC", PremiumFormatFormatter.formatAudioLabel("audio/mpeg4-generic"))
+        assertEquals("MP3", PremiumFormatFormatter.formatAudioLabel("audio/mpeg"))
 
         assertEquals("FLAC", PremiumFormatFormatter.formatAudioLabel("audio/flac"))
         assertEquals("ALAC", PremiumFormatFormatter.formatAudioLabel("audio/alac"))

@@ -13,16 +13,29 @@ object LanHostAddressPolicy {
     private val BLOCKED_HOSTNAMES = setOf(
         "localhost",
         "localhost.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
         "metadata",
+        "metadata.goog",
         "metadata.google.internal",
         "169.254.169.254",
+        "169.254.170.2",
+        "169.254.170.23",
+        "169.254.169.253",
+        "169.254.169.123",
         "100.100.100.200",
     )
 
+    private fun isBlockedHostname(normalizedHost: String): Boolean =
+        normalizedHost in BLOCKED_HOSTNAMES ||
+            normalizedHost.endsWith(".localhost") ||
+            normalizedHost.endsWith(".localhost.localdomain")
+
     fun parseHostAndPort(rawHost: String, defaultPort: Int = DEFAULT_SMB_PORT): Pair<String, Int>? {
+        if (rawHost.any { it.code < 0x20 || it.code >= 0x7F }) return null
         var trimmed = rawHost.trim()
         if (trimmed.isEmpty()) return null
-        if (trimmed.any { it.isWhitespace() || it.code < 0x20 } ||
+        if (trimmed.any { it.isWhitespace() || it.code < 0x20 || it.code >= 0x7F } ||
             '/' in trimmed || '\\' in trimmed || '@' in trimmed || '?' in trimmed || '#' in trimmed
         ) {
             return null
@@ -68,7 +81,7 @@ object LanHostAddressPolicy {
      */
     fun isAllowedLanHostString(host: String): Boolean {
         val (normalized, _) = parseHostAndPort(host) ?: return false
-        if (normalized in BLOCKED_HOSTNAMES) return false
+        if (isBlockedHostname(normalized)) return false
 
         DialbirdIpUtils.parseFlexibleIpv4Literal(normalized)?.let { bytes ->
             return DialbirdIpUtils.isAllowedLanAddressBytes(bytes)
@@ -84,7 +97,13 @@ object LanHostAddressPolicy {
     }
 
     fun isSafeHostString(rawHost: String): Boolean {
+        if (rawHost.any { it.code < 0x20 || it.code >= 0x7F }) return false
         var host = rawHost.trim().lowercase()
+        if (host.isEmpty() ||
+            host.any { it.isWhitespace() || it == '/' || it == '\\' || it == '@' || it == '?' || it == '#' }
+        ) {
+            return false
+        }
         while (host.endsWith('.')) host = host.dropLast(1)
         if (host.startsWith("[") && host.endsWith("]") && host.length > 2) {
             host = host.substring(1, host.length - 1)
@@ -92,7 +111,7 @@ object LanHostAddressPolicy {
         val zoneIdx = host.indexOf('%')
         if (zoneIdx >= 0 && ':' !in host.substring(0, zoneIdx)) return false
         if (zoneIdx >= 0) host = host.substring(0, zoneIdx)
-        if (host.isEmpty() || host in BLOCKED_HOSTNAMES) return false
+        if (host.isEmpty() || isBlockedHostname(host)) return false
         DialbirdIpUtils.parseFlexibleIpv4Literal(host)?.let { bytes ->
             return !DialbirdIpUtils.isBlockedSpecialAddressBytes(bytes)
         }
@@ -104,11 +123,12 @@ object LanHostAddressPolicy {
     }
 
     fun hdhomerunParseAuthority(raw: String): Pair<String, Int?>? {
+        if (raw.any { it.code < 0x20 || it.code >= 0x7F }) return null
         var cleaned = raw.trim()
         if (cleaned.isEmpty()) return null
         cleaned = cleaned.replaceFirst(SCHEME_PREFIX_RE, "")
         cleaned = cleaned.substringBefore('/').substringBefore('?').substringBefore('#').trim()
-        if (cleaned.isEmpty() || '@' in cleaned || '\\' in cleaned || cleaned.any(Char::isWhitespace)) return null
+        if (cleaned.isEmpty() || '@' in cleaned || '\\' in cleaned || cleaned.any { it.isWhitespace() || it.code < 0x20 || it.code >= 0x7F }) return null
 
         val host: String
         var port: Int? = null

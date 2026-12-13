@@ -12,6 +12,7 @@ import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
  */
 object PlexOfflineOutboxSyncer {
     private const val SCROBBLE_THRESHOLD_RATIO = 0.90
+    const val MAX_RETRY_ATTEMPTS = 10
 
     private data class OutboxTargetKey(
         val plexUserUuid: String,
@@ -61,6 +62,22 @@ object PlexOfflineOutboxSyncer {
         var flushedCount = 0
         for ((groupMembers, entry) in deduplicatedGroups) {
             if (!shouldContinue()) break
+            if (groupMembers.all { it.retryCount >= MAX_RETRY_ATTEMPTS }) {
+                val evictedAt = nowEpochMs()
+                for (member in groupMembers) {
+                    runSuspendCatching {
+                        dao.markSyncedIfRevisionMatches(
+                            profileId = member.profileId,
+                            plexUserUuid = member.plexUserUuid,
+                            serverMachineId = member.serverMachineId,
+                            ratingKey = member.ratingKey,
+                            expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
+                            syncedAtEpochMs = evictedAt,
+                        )
+                    }
+                }
+                continue
+            }
             val entryUserUuid = entry.plexUserUuid.trim()
             val token = when {
                 entryUserUuid.isNotEmpty() -> {
@@ -97,10 +114,24 @@ object PlexOfflineOutboxSyncer {
                     // Never flatten transient network/5xx errors into null and overwrite potentially newer server state.
                     throw err
                 }
-                val serverWatched = existingServer?.isWatched == true
+                if (existingServer == null) {
+                    // Server returned 200 OK with empty metadata (item deleted on PMS): evict cleanly.
+                    val syncedAt = nowEpochMs()
+                    for (member in groupMembers) {
+                        dao.markSyncedIfRevisionMatches(
+                            profileId = member.profileId,
+                            plexUserUuid = member.plexUserUuid,
+                            serverMachineId = member.serverMachineId,
+                            ratingKey = member.ratingKey,
+                            expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
+                            syncedAtEpochMs = syncedAt,
+                        )
+                    }
+                    return@runSuspendCatching true
+                }
+                val serverWatched = existingServer.isWatched
                 val serverHasNewerPartialProgress = !entry.markedWatched &&
                     !serverWatched &&
-                    existingServer != null &&
                     existingServer.viewOffsetMs > entry.positionMs
                 // Conflict-safe: never clear an existing watched state or overwrite newer server progress.
                 if ((!entry.markedWatched && serverWatched) || serverHasNewerPartialProgress) {
@@ -155,21 +186,65 @@ object PlexOfflineOutboxSyncer {
             syncRes.onSuccess { didFlush ->
                 if (didFlush) flushedCount++
             }.onFailure { err ->
-                val errMsg = (err.message ?: err::class.simpleName ?: "Sync failed").take(240)
-                for (member in groupMembers) {
-                    runSuspendCatching {
-                        dao.recordAttemptFailureIfRevisionMatches(
-                            profileId = member.profileId,
-                            plexUserUuid = member.plexUserUuid,
-                            serverMachineId = member.serverMachineId,
-                            ratingKey = member.ratingKey,
-                            expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
-                            lastError = errMsg,
-                        )
+                if (isPermanentNotFoundError(err)) {
+                    // Item permanently deleted on server (HTTP 404): evict instead of infinite poison-pill retry loop.
+                    val evictedAt = nowEpochMs()
+                    for (member in groupMembers) {
+                        runSuspendCatching {
+                            dao.markSyncedIfRevisionMatches(
+                                profileId = member.profileId,
+                                plexUserUuid = member.plexUserUuid,
+                                serverMachineId = member.serverMachineId,
+                                ratingKey = member.ratingKey,
+                                expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
+                                syncedAtEpochMs = evictedAt,
+                            )
+                        }
+                    }
+                } else {
+                    val errMsg = (err.message ?: err::class.simpleName ?: "Sync failed").take(240)
+                    val now = nowEpochMs()
+                    for (member in groupMembers) {
+                        runSuspendCatching {
+                            dao.recordAttemptFailureIfRevisionMatches(
+                                profileId = member.profileId,
+                                plexUserUuid = member.plexUserUuid,
+                                serverMachineId = member.serverMachineId,
+                                ratingKey = member.ratingKey,
+                                expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
+                                lastError = errMsg,
+                            )
+                            if (member.retryCount + 1 >= MAX_RETRY_ATTEMPTS) {
+                                dao.markSyncedIfRevisionMatches(
+                                    profileId = member.profileId,
+                                    plexUserUuid = member.plexUserUuid,
+                                    serverMachineId = member.serverMachineId,
+                                    ratingKey = member.ratingKey,
+                                    expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
+                                    syncedAtEpochMs = now,
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
         return flushedCount
+    }
+
+    private fun isPermanentNotFoundError(err: Throwable): Boolean {
+        var cur: Throwable? = err
+        var depth = 0
+        while (cur != null && depth++ < 8) {
+            if (cur is PlexHttpException && (cur.statusCode == 404 || cur.statusCode == 410)) {
+                return true
+            }
+            val msg = cur.message.orEmpty()
+            if ("(404)" in msg || "HTTP 404" in msg || "(410)" in msg || "HTTP 410" in msg) {
+                return true
+            }
+            cur = cur.cause
+        }
+        return false
     }
 }

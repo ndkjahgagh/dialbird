@@ -235,8 +235,11 @@ class V330CoreDataFeaturesCommonTest {
             nowEpochSec = nowSec,
         )
         assertNotNull(req)
-        assertTrue(req.url.startsWith("https://tv.example.com/timeshift/demoUser/demoPassword/90/"))
-        assertTrue(req.url.endsWith("/42.ts"))
+        // Expected clamped start = nowSec - 3 * 86400 = 1_700_240_800L (2023-11-17T17:06:40Z -> 2023-11-17:17-06)
+        assertEquals(
+            "https://tv.example.com/timeshift/demoUser/demoPassword/90/2023-11-17:17-06/42.ts",
+            req.url,
+        )
 
         // Channel without catchup returns null
         assertNull(
@@ -311,6 +314,7 @@ class V330CoreDataFeaturesCommonTest {
                         code = 206,
                         finalUrl = "https://cdn.example.com/movie.mp4",
                         contentLength = slice.size.toLong(),
+                        contentRangeHeader = "bytes $start-${fullData.size - 1}/${fullData.size}",
                     )
                 } else {
                     HttpBufferedResponse(

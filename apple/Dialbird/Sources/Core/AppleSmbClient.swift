@@ -7,7 +7,7 @@ import AMSMB2
 
 /// Native iOS/iPadOS/tvOS SMBv2/3 recording, index storage, and streaming HTTP loopback proxy backed by AMSMB2.
 /// Registered into `:core-data` via `AppleSmbBridge.shared.register(delegate:)`.
-final class AppleSmbClient: NSObject, AppleSmbDelegate {
+final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
     static let shared = AppleSmbClient()
     static let maxAtomicTextBytes = 2 * 1024 * 1024
     private static let smbReadWindowBytes: UInt64 = 1024 * 1024
@@ -26,6 +26,7 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
 
     func testConnection(config: SmbDvrConfig) -> SmbTestResult {
         #if canImport(AMSMB2)
+        let configBox = UncheckedSendable(value: config)
         let requireEncryption = !config.allowUnencryptedSmb2Fallback
         return runSyncBounded(
             timeoutSeconds: 12.0,
@@ -37,9 +38,10 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
             )
         ) {
             do {
-                let (client, share) = try self.makeClient(config: config, timeoutSeconds: 8.0)
+                let cfg = configBox.value
+                let (client, share) = try self.makeClient(config: cfg, timeoutSeconds: 8.0)
                 try await client.connectShare(name: share, encrypted: requireEncryption)
-                let cleanSubdir = Self.cleanSubdir(config.subdir)
+                let cleanSubdir = Self.cleanSubdir(cfg.subdir)
                 if !cleanSubdir.isEmpty {
                     try await self.ensureDirectory(client: client, path: cleanSubdir)
                 }
@@ -76,13 +78,15 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
 
     func deleteRecordingResult(config: SmbDvrConfig, relativePath: String) -> SmbDeleteResult {
         #if canImport(AMSMB2)
+        let configBox = UncheckedSendable(value: config)
         return runSyncBounded(
             timeoutSeconds: 18.0,
             fallback: AppleResultFactories.shared.smbDeleteFailed(reason: "SMB delete timed out")
         ) {
             do {
-                let (client, share) = try self.makeClient(config: config)
-                try await client.connectShare(name: share, encrypted: !config.allowUnencryptedSmb2Fallback)
+                let cfg = configBox.value
+                let (client, share) = try self.makeClient(config: cfg)
+                try await client.connectShare(name: share, encrypted: !cfg.allowUnencryptedSmb2Fallback)
                 let clean = Self.cleanRelativePath(relativePath)
                 guard !clean.isEmpty else {
                     return AppleResultFactories.shared.smbDeleteFailed(reason: "INVALID_PATH")
@@ -111,6 +115,7 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
         guard !clean.isEmpty else {
             return AppleResultFactories.shared.smbSizeNotFound()
         }
+        let configBox = UncheckedSendable(value: config)
         return runSyncBounded(
             timeoutSeconds: 3.5,
             fallback: AppleResultFactories.shared.smbSizeUnreachable()
@@ -118,8 +123,9 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
             let client: SMB2Manager
             let share: String
             do {
-                (client, share) = try self.makeClient(config: config, timeoutSeconds: 2.5)
-                try await client.connectShare(name: share, encrypted: !config.allowUnencryptedSmb2Fallback)
+                let cfg = configBox.value
+                (client, share) = try self.makeClient(config: cfg, timeoutSeconds: 2.5)
+                try await client.connectShare(name: share, encrypted: !cfg.allowUnencryptedSmb2Fallback)
             } catch {
                 return AppleResultFactories.shared.smbSizeUnreachable()
             }
@@ -141,13 +147,15 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
 
     func readTextFileResult(config: SmbDvrConfig, relativePath: String, maxBytes: Int32) -> SmbTextReadResult {
         #if canImport(AMSMB2)
+        let configBox = UncheckedSendable(value: config)
         return runSyncBounded(
             timeoutSeconds: 18.0,
             fallback: AppleResultFactories.shared.smbTextReadError()
         ) {
             do {
-                let (client, share) = try self.makeClient(config: config)
-                try await client.connectShare(name: share, encrypted: !config.allowUnencryptedSmb2Fallback)
+                let cfg = configBox.value
+                let (client, share) = try self.makeClient(config: cfg)
+                try await client.connectShare(name: share, encrypted: !cfg.allowUnencryptedSmb2Fallback)
                 return await self.readTextFileInternal(client: client, cleanPath: Self.cleanRelativePath(relativePath), maxBytes: Int(maxBytes))
             } catch {
                 return AppleResultFactories.shared.smbTextReadError()
@@ -160,10 +168,12 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
 
     func writeTextFileAtomic(config: SmbDvrConfig, relativePath: String, content: String) -> Bool {
         #if canImport(AMSMB2)
+        let configBox = UncheckedSendable(value: config)
         return runSyncBounded(timeoutSeconds: 20.0, fallback: false) {
             do {
-                let (client, share) = try self.makeClient(config: config)
-                try await client.connectShare(name: share, encrypted: !config.allowUnencryptedSmb2Fallback)
+                let cfg = configBox.value
+                let (client, share) = try self.makeClient(config: cfg)
+                try await client.connectShare(name: share, encrypted: !cfg.allowUnencryptedSmb2Fallback)
                 return await self.writeTextAtomicInternal(client: client, cleanPath: Self.cleanRelativePath(relativePath), content: content)
             } catch {
                 return false
@@ -198,10 +208,37 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
             password: config.password,
             domain: config.domain
         )
+        final class ExclusiveOpenClaimState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var callerTimedOut = false
+            private var openedConnection: AppleSmbExclusiveIndexConnection?
+
+            func deliver(_ conn: AppleSmbExclusiveIndexConnection?) {
+                lock.lock()
+                if callerTimedOut {
+                    lock.unlock()
+                    conn?.close()
+                } else {
+                    openedConnection = conn
+                    lock.unlock()
+                }
+            }
+
+            func claim(timedOut: Bool) -> AppleSmbExclusiveIndexConnection? {
+                lock.lock()
+                defer { lock.unlock() }
+                if timedOut {
+                    callerTimedOut = true
+                }
+                let conn = openedConnection
+                openedConnection = nil
+                return conn
+            }
+        }
+
         let openTimeoutSec = TimeInterval(max(18, min(60, 16 + Int(max(1, maxAttempts)))))
-        let claimLock = NSLock()
-        var callerTimedOut = false
-        var openedConnection: AppleSmbExclusiveIndexConnection?
+        let claimState = ExclusiveOpenClaimState()
+        let requireEncryption = !config.allowUnencryptedSmb2Fallback
         let semaphore = DispatchSemaphore(value: 0)
         syncWorkQueue.async {
             Task.detached(priority: .userInitiated) {
@@ -211,33 +248,16 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
                     user: credentials.user,
                     password: credentials.password,
                     domain: credentials.domain,
-                    requireEncryption: !config.allowUnencryptedSmb2Fallback,
+                    requireEncryption: requireEncryption,
                     path: cleanLock,
                     maxAttempts: Int(maxAttempts)
                 )
-                claimLock.lock()
-                if callerTimedOut {
-                    claimLock.unlock()
-                    conn?.close()
-                } else {
-                    openedConnection = conn
-                    claimLock.unlock()
-                }
+                claimState.deliver(conn)
                 semaphore.signal()
             }
         }
         let waitRes = semaphore.wait(timeout: .now() + openTimeoutSec)
-        claimLock.lock()
-        let acquired: AppleSmbExclusiveIndexConnection?
-        if waitRes == .timedOut {
-            callerTimedOut = true
-            acquired = openedConnection
-            openedConnection = nil
-        } else {
-            acquired = openedConnection
-            openedConnection = nil
-        }
-        claimLock.unlock()
+        let acquired = claimState.claim(timedOut: waitRes == .timedOut)
         if waitRes == .timedOut {
             acquired?.close()
             return false
@@ -305,16 +325,19 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
         }
         #if canImport(AMSMB2)
         let boundedTimeout = max(0.5, min(10.0, timeoutSeconds))
+        let smbConfigBox = UncheckedSendable(value: smbConfig)
+        let relPath = parsed.relativePath
         let reachable = await Self.withBoundedTimeout(seconds: boundedTimeout, fallback: false) {
             await Task.detached(priority: .userInitiated) {
                 do {
-                    let (client, share) = try self.makeClient(config: smbConfig, timeoutSeconds: boundedTimeout)
-                    try await client.connectShare(name: share, encrypted: !smbConfig.allowUnencryptedSmb2Fallback)
-                    let attrs = try await client.attributesOfItem(atPath: parsed.relativePath)
+                    let cfg = smbConfigBox.value
+                    let (client, share) = try self.makeClient(config: cfg, timeoutSeconds: boundedTimeout)
+                    try await client.connectShare(name: share, encrypted: !cfg.allowUnencryptedSmb2Fallback)
+                    let attrs = try await client.attributesOfItem(atPath: relPath)
                     let fileSize = (attrs[.fileSizeKey] as? NSNumber)?.int64Value ?? 0
                     guard fileSize > 0 else { return false }
                     var readOk = false
-                    for try await chunk in client.contents(atPath: parsed.relativePath, range: UInt64(0)..<UInt64(1)) {
+                    for try await chunk in client.contents(atPath: relPath, range: UInt64(0)..<UInt64(1)) {
                         if !chunk.isEmpty {
                             readOk = true
                             break
@@ -342,10 +365,11 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
         activeBaseUrl: String
     ) -> String? {
         #if canImport(AMSMB2)
+        let plexConfigBox = UncheckedSendable(value: plexConfig)
         return runSyncBounded(timeoutSeconds: 3.5, fallback: nil) {
             await self.plexStreamingLoopbackUrlAsync(
                 plexSmbUri: plexSmbUri,
-                plexConfig: plexConfig,
+                plexConfig: plexConfigBox.value,
                 activeBaseUrl: activeBaseUrl,
                 timeoutSeconds: 2.5
             )
@@ -375,6 +399,7 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
             )
         }
         #if canImport(AMSMB2)
+        let smbConfigBox = UncheckedSendable(value: smbConfig)
         let requireEncryption = !smbConfig.allowUnencryptedSmb2Fallback
         return runSyncBounded(
             timeoutSeconds: 8.0,
@@ -386,13 +411,14 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
             )
         ) {
             do {
-                let (client, share) = try self.makeClient(config: smbConfig, timeoutSeconds: 5.0)
+                let cfg = smbConfigBox.value
+                let (client, share) = try self.makeClient(config: cfg, timeoutSeconds: 5.0)
                 try await client.connectShare(name: share, encrypted: requireEncryption)
                 _ = try? await client.contentsOfDirectory(atPath: "")
                 return AppleResultFactories.shared.smbTestResult(
                     ok: true,
                     encrypted: requireEncryption,
-                    detail: "SMB share /\(share) reachable on \(smbConfig.host)",
+                    detail: "SMB share /\(share) reachable on \(cfg.host)",
                     errorCode: nil
                 )
             } catch {
@@ -555,7 +581,7 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
     fileprivate func runSyncBounded<T>(
         timeoutSeconds: TimeInterval,
         fallback: T,
-        _ work: @escaping () async -> T
+        _ work: @escaping @Sendable () async -> T
     ) -> T {
         let semaphore = DispatchSemaphore(value: 0)
         let box = LockedBox<T>()
@@ -574,7 +600,7 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
     }
     #endif
 
-    struct SmbCredentialsSpec: Equatable {
+    struct SmbCredentialsSpec: Equatable, Sendable {
         let user: String
         let domain: String
         let password: String
@@ -602,10 +628,10 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
         return SmbCredentialsSpec(user: trimmedUser, domain: trimmedDomain, password: password)
     }
 
-    static func withBoundedTimeout<T>(
+    static func withBoundedTimeout<T: Sendable>(
         seconds: TimeInterval,
         fallback: T,
-        operation: @escaping () async -> T
+        operation: @escaping @Sendable () async -> T
     ) async -> T {
         let clampedNs = UInt64(max(0.05, seconds) * 1_000_000_000)
         return await withTaskGroup(of: T?.self) { group in
@@ -774,7 +800,7 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
 }
 
 #if canImport(AMSMB2)
-private final class AppleSmbIndexSession: NSObject, SmbIndexSession {
+private final class AppleSmbIndexSession: NSObject, SmbIndexSession, @unchecked Sendable {
     private let owner: AppleSmbClient
     private let ops: AppleSmbClient.SmbAtomicFileOps
     private let operations = NSLock()
@@ -857,7 +883,7 @@ struct SmbProxyChunkBuffer {
 #if canImport(AMSMB2)
 /// Loopback-only HTTP/1.1 Range-streaming proxy serving SMB files chunk-by-chunk via AMSMB2
 /// with bounded route table, concurrent stream cap, and bounded staging backpressure.
-private final class SmbLoopbackStreamProxy {
+private final class SmbLoopbackStreamProxy: @unchecked Sendable {
     static let maxRegisteredRoutes = 16
     static let maxConcurrentStreams = 6
     private static let maxHeaderBytes = 16 * 1024
@@ -1087,13 +1113,15 @@ private final class SmbLoopbackStreamProxy {
             .split(separator: ":", maxSplits: 1)
             .last?
             .trimmingCharacters(in: .whitespaces)
+        let configBox = UncheckedSendable(value: entry.config)
+        let cleanPath = entry.cleanPath
         let streamTask = Task.detached(priority: .userInitiated) {
             defer { self.releaseStreamSlot() }
             await self.streamFromSmb(
                 conn: conn,
                 method: method,
-                config: entry.config,
-                cleanPath: entry.cleanPath,
+                config: configBox.value,
+                cleanPath: cleanPath,
                 rangeHeader: rangeHeader
             )
         }

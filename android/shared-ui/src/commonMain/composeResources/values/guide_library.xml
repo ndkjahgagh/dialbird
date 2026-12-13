@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="vod_library_heading">Library</string>
+    <string name="guide_compact_layout">Compact guide</string>
+    <string name="guide_show_spotlight">Show preview</string>
+    <string name="library_minutes_left">%1$d min left</string>
+</resources>

@@ -31,32 +31,11 @@ private fun decodeStoredMaterial(material: StoredTlsKeyMaterial): PlatformTlsIde
     )
 }.getOrNull()
 
-internal actual fun loadOrCreateTlsIdentity(
-    alias: String,
-    rotateKey: Boolean,
-): PlatformTlsIdentity = synchronized(JvmTlsIdentityCache.lock) {
-    val persistentStore = PlatformTlsKeyStoreRegistry.currentOrNull()
-    if (rotateKey) {
-        JvmTlsIdentityCache.entries.remove(alias)
-        if (persistentStore != null) {
-            runCatching { persistentStore.delete(alias) }
-        }
-    } else {
-        JvmTlsIdentityCache.entries[alias]?.let { existing ->
-            val valid = runCatching { existing.certificateChain.firstOrNull()?.checkValidity() }.isSuccess
-            if (valid) return@synchronized existing
-        }
-        persistentStore?.load(alias)?.let { stored ->
-            decodeStoredMaterial(stored)?.let { decoded ->
-                JvmTlsIdentityCache.entries[alias] = decoded
-                return@synchronized decoded
-            }
-        }
-    }
+private fun generateSelfSignedIdentity(rotateKey: Boolean): PlatformTlsIdentity {
     val kp = KeyPairGenerator.getInstance("EC").apply {
         initialize(ECGenParameterSpec("secp256r1"))
     }.generateKeyPair()
-    val notBefore = Date(0L)
+    val notBefore = Date(System.currentTimeMillis() - 86_400_000L)
     val notAfter = Calendar.getInstance().apply {
         if (rotateKey) add(Calendar.YEAR, 1) else add(Calendar.YEAR, 10)
     }.time
@@ -68,19 +47,52 @@ internal actual fun loadOrCreateTlsIdentity(
         bindAddress = null,
         deterministicSerial = !rotateKey,
     )
-    PlatformTlsIdentity(
+    return PlatformTlsIdentity(
         privateKey = kp.private,
         certificateChain = arrayOf(cert),
-    ).also { created ->
-        JvmTlsIdentityCache.entries[alias] = created
-        if (persistentStore != null && !rotateKey) {
-            persistentStore.save(
-                alias = alias,
-                material = StoredTlsKeyMaterial(
-                    pkcs8PrivateKey = kp.private.encoded,
-                    certDerChain = created.certificateChain.map { it.encoded },
-                ),
-            )
+    )
+}
+
+internal actual fun loadOrCreateTlsIdentity(
+    alias: String,
+    rotateKey: Boolean,
+): PlatformTlsIdentity = synchronized(JvmTlsIdentityCache.lock) {
+    val persistentStore = PlatformTlsKeyStoreRegistry.currentOrNull()
+    if (rotateKey) {
+        JvmTlsIdentityCache.entries.remove(alias)
+    } else {
+        JvmTlsIdentityCache.entries[alias]?.let { existing ->
+            val valid = runCatching {
+                existing.certificateChain.firstOrNull()?.checkValidity() != null
+            }.getOrDefault(false)
+            if (valid) return@synchronized existing
         }
+    }
+    if (persistentStore != null) {
+        var freshlyCreated: PlatformTlsIdentity? = null
+        val material = persistentStore.loadOrCreate(
+            alias = alias,
+            rotateKey = rotateKey,
+            isValid = { candidate -> decodeStoredMaterial(candidate) != null },
+            create = {
+                val created = generateSelfSignedIdentity(rotateKey)
+                freshlyCreated = created
+                StoredTlsKeyMaterial(
+                    pkcs8PrivateKey = created.privateKey.encoded,
+                    certDerChain = created.certificateChain.map { it.encoded },
+                )
+            },
+        )
+        return@synchronized try {
+            val identity = freshlyCreated ?: decodeStoredMaterial(material)
+                ?: generateSelfSignedIdentity(rotateKey)
+            JvmTlsIdentityCache.entries[alias] = identity
+            identity
+        } finally {
+            material.pkcs8PrivateKey.fill(0)
+        }
+    }
+    return@synchronized generateSelfSignedIdentity(rotateKey).also { created ->
+        JvmTlsIdentityCache.entries[alias] = created
     }
 }

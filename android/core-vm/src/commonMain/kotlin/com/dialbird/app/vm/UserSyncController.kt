@@ -6,6 +6,7 @@ import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.UserSyncStatus
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecretProvider
+import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.UserSyncBackend
 import com.dialbird.app.data.config.UserSyncConfig
 import com.dialbird.app.data.config.UserSyncRepository
@@ -23,8 +24,6 @@ import com.dialbird.app.vm.core.SmbDvrSecretStore
 import com.dialbird.app.vm.core.UiStateAccess
 import com.dialbird.app.vm.core.VmAtomicLong
 import com.dialbird.app.vm.core.vmIoDispatcher
-import kotlinx.atomicfu.locks.SynchronizedObject
-import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -64,8 +63,9 @@ class UserSyncController(
     private val deleteDownloadFile: (String) -> Boolean = { false },
 ) : DomainController(parent) {
     private val syncMutex = Mutex()
-    private val configLock = SynchronizedObject()
+    private val configMutex = Mutex()
     private val configGen = VmAtomicLong(0L)
+    private val testGen = VmAtomicLong(0L)
     private var activeSyncJob: Job? = null
     private var activeTestJob: Job? = null
 
@@ -84,118 +84,194 @@ class UserSyncController(
     val userSyncStatus: UserSyncStatus get() = ui.value.userSyncStatus
 
     suspend fun initialize() {
-        val stored = withContext(ioDispatcher) { userSyncSecretStore.getUserSyncConfig() }
-        publishConfigAndStatus(stored)
+        val stored = withContext(ioDispatcher) {
+            configMutex.withLock {
+                runCatching { userSyncSecretStore.getUserSyncConfig() }.getOrDefault(UserSyncConfig())
+            }.also { refreshActiveConfiguredSecrets(it) }
+        }
+        withContext(mainImmediate) {
+            publishConfigAndStatus(stored)
+        }
     }
 
-    fun saveUserSyncConfig(
+    suspend fun saveUserSyncConfig(
         config: UserSyncConfig,
         passwordOrToken: String? = null,
         passphrase: String? = null,
     ): Boolean {
-        if (ui.value.isMutationRestricted) {
-            toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+        if (ControllerAccessPolicy.isMutationBlocked(ui.value)) {
+            withContext(mainImmediate) {
+                toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+            }
             return false
         }
-        val existing = synchronized(configLock) {
-            runCatching { userSyncSecretStore.getUserSyncConfig() }.getOrDefault(UserSyncConfig())
-        }
-        val cleanUrl = sanitizeWebDavUrl(config.webDavBaseUrl)
-        val cleanUser = config.webDavUsername.trim()
-        val incomingPassword = passwordOrToken?.takeIf { it.isNotEmpty() }
-            ?: config.webDavPassword.takeIf { it.isNotEmpty() }
-        val resolvedPassword = when {
-            incomingPassword != null -> incomingPassword
-            cleanUrl.equals(sanitizeWebDavUrl(existing.webDavBaseUrl), ignoreCase = true) &&
-                cleanUser == existing.webDavUsername -> existing.webDavPassword
-            else -> ""
-        }
-        val resolvedPassphrase = passphrase?.takeIf { it.isNotEmpty() }
-            ?: config.syncPassphrase.takeIf { it.isNotEmpty() }
-            ?: existing.syncPassphrase
-
-        val cleanSmbRelPath = config.smbRelativePath.trim()
-            .ifBlank { "DialbirdSync/dialbird-sync.json" }
-
-        val candidate = config.copy(
-            webDavBaseUrl = cleanUrl,
-            webDavUsername = cleanUser,
-            webDavPassword = resolvedPassword,
-            smbRelativePath = cleanSmbRelPath,
-            syncPassphrase = resolvedPassphrase,
-            lastSyncEpochMs = maxOf(config.lastSyncEpochMs, existing.lastSyncEpochMs),
-        )
-
-        if (candidate.enabled && candidate.backend != UserSyncBackend.NONE) {
-            if (candidate.syncPassphrase.length < 8) {
-                val msg = strings.str(VmStringKey.USER_SYNC_PASSPHRASE_SHORT)
-                ui.update { cur ->
-                    cur.copy(userSyncStatus = cur.userSyncStatus.copy(lastSyncError = msg, testOk = false, testMessage = msg))
-                }
-                toasts.showToast(msg)
-                return false
-            }
-            try {
-                when (candidate.backend) {
-                    UserSyncBackend.WEBDAV -> {
-                        webDavTransport.validateEndpoint(candidate)
+        return withContext(ioDispatcher) {
+            configMutex.withLock {
+                if (ControllerAccessPolicy.isMutationBlocked(ui.value)) {
+                    withContext(mainImmediate) {
+                        toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
                     }
-                    UserSyncBackend.SMB_NAS -> {
-                        val segments = webDavTransport.sanitizeRelativePath(candidate.smbRelativePath)
-                        require(segments.isNotEmpty()) { "SMB sync path is required" }
-                    }
-                    UserSyncBackend.NONE -> Unit
+                    return@withLock false
                 }
-            } catch (t: Throwable) {
-                val safeErr = redactSyncError(t.message, candidate)
-                ui.update { cur ->
-                    cur.copy(userSyncStatus = cur.userSyncStatus.copy(lastSyncError = safeErr, testOk = false, testMessage = safeErr))
+                val existing = runCatching { userSyncSecretStore.getUserSyncConfig() }
+                    .getOrDefault(UserSyncConfig())
+                val cleanUrl = sanitizeWebDavUrl(config.webDavBaseUrl)
+                val cleanUser = config.webDavUsername.trim()
+                val incomingPassword = passwordOrToken?.takeIf { it.isNotEmpty() }
+                    ?: config.webDavPassword.takeIf { it.isNotEmpty() }
+                val resolvedPassword = when {
+                    incomingPassword != null -> incomingPassword
+                    cleanUrl.equals(sanitizeWebDavUrl(existing.webDavBaseUrl), ignoreCase = true) &&
+                        cleanUser == existing.webDavUsername -> existing.webDavPassword
+                    else -> ""
                 }
-                toasts.showToast(safeErr)
-                return false
-            }
-        }
+                val resolvedPassphrase = passphrase?.takeIf { it.isNotEmpty() }
+                    ?: config.syncPassphrase.takeIf { it.isNotEmpty() }
+                    ?: existing.syncPassphrase
 
-        val savedCandidate = try {
-            synchronized(configLock) {
-                if (ui.value.isMutationRestricted) return false
-                val latest = runCatching { userSyncSecretStore.getUserSyncConfig() }.getOrDefault(existing)
-                val next = candidate.copy(lastSyncEpochMs = maxOf(candidate.lastSyncEpochMs, latest.lastSyncEpochMs))
-                configGen.incrementAndGet()
-                userSyncSecretStore.setUserSyncConfig(next)
-                next
+                val cleanSmbRelPath = config.smbRelativePath.trim()
+                    .ifBlank { "DialbirdSync/dialbird-sync.json" }
+
+                val sameRemoteAsExisting = config.backend == existing.backend &&
+                    cleanUrl.equals(sanitizeWebDavUrl(existing.webDavBaseUrl), ignoreCase = true) &&
+                    cleanSmbRelPath == existing.smbRelativePath
+                val resolvedLastSyncEpochMs = if (sameRemoteAsExisting) {
+                    maxOf(config.lastSyncEpochMs, existing.lastSyncEpochMs)
+                } else {
+                    config.lastSyncEpochMs
+                }
+
+                val candidate = config.copy(
+                    webDavBaseUrl = cleanUrl,
+                    webDavUsername = cleanUser,
+                    webDavPassword = resolvedPassword,
+                    smbRelativePath = cleanSmbRelPath,
+                    syncPassphrase = resolvedPassphrase,
+                    lastSyncEpochMs = resolvedLastSyncEpochMs,
+                )
+
+                if (candidate.enabled && candidate.backend != UserSyncBackend.NONE) {
+                    if (candidate.syncPassphrase.length < 8) {
+                        val msg = strings.str(VmStringKey.USER_SYNC_PASSPHRASE_SHORT)
+                        withContext(mainImmediate) {
+                            ui.update { cur ->
+                                cur.copy(userSyncStatus = cur.userSyncStatus.copy(lastSyncError = msg, testOk = false, testMessage = msg))
+                            }
+                            toasts.showToast(msg)
+                        }
+                        return@withLock false
+                    }
+                    try {
+                        when (candidate.backend) {
+                            UserSyncBackend.WEBDAV -> {
+                                webDavTransport.validateEndpoint(candidate)
+                            }
+                            UserSyncBackend.SMB_NAS -> {
+                                val segments = webDavTransport.sanitizeRelativePath(candidate.smbRelativePath)
+                                require(segments.isNotEmpty()) { "SMB sync path is required" }
+                            }
+                            UserSyncBackend.NONE -> Unit
+                        }
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        val safeErr = redactSyncError(t.message, candidate)
+                        withContext(mainImmediate) {
+                            ui.update { cur ->
+                                cur.copy(userSyncStatus = cur.userSyncStatus.copy(lastSyncError = safeErr, testOk = false, testMessage = safeErr))
+                            }
+                            toasts.showToast(safeErr)
+                        }
+                        return@withLock false
+                    }
+                }
+
+                val savedPair = try {
+                    val myGen = configGen.incrementAndGet()
+                    userSyncSecretStore.setUserSyncConfig(candidate)
+                    refreshActiveConfiguredSecrets(candidate)
+                    myGen to candidate
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    val safeErr = redactSyncError(t.message, candidate)
+                    withContext(mainImmediate) {
+                        ui.update { cur ->
+                            cur.copy(userSyncStatus = cur.userSyncStatus.copy(lastSyncError = safeErr, testOk = false, testMessage = safeErr))
+                        }
+                        toasts.showToast(safeErr)
+                    }
+                    return@withLock false
+                }
+                val (myGen, savedCandidate) = savedPair
+                withContext(mainImmediate) {
+                    if (configGen.get() == myGen) {
+                        publishConfigAndStatus(savedCandidate, clearError = true)
+                    }
+                    toasts.showToast(
+                        if (savedCandidate.isConfigured) strings.str(VmStringKey.USER_SYNC_SAVED)
+                        else strings.str(VmStringKey.USER_SYNC_UPDATED),
+                    )
+                }
+                true
             }
-        } catch (t: Throwable) {
-            val safeErr = redactSyncError(t.message, candidate)
-            ui.update { cur ->
-                cur.copy(userSyncStatus = cur.userSyncStatus.copy(lastSyncError = safeErr, testOk = false, testMessage = safeErr))
-            }
-            toasts.showToast(safeErr)
-            return false
         }
-        publishConfigAndStatus(savedCandidate, clearError = true)
-        toasts.showToast(if (savedCandidate.isConfigured) strings.str(VmStringKey.USER_SYNC_SAVED) else strings.str(VmStringKey.USER_SYNC_UPDATED))
-        return true
     }
 
     fun clearUserSyncConfig() {
-        if (ui.value.isMutationRestricted) {
+        if (ControllerAccessPolicy.isMutationBlocked(ui.value)) {
             toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
             return
         }
         activeSyncJob?.cancel()
         activeTestJob?.cancel()
-        try {
-            synchronized(configLock) {
-                configGen.incrementAndGet()
-                userSyncSecretStore.clearUserSyncConfig()
+        testGen.incrementAndGet()
+        val myGen = configGen.incrementAndGet()
+        scope.launch(ioDispatcher) {
+            clearUserSyncConfigLocked(myGen)
+        }
+    }
+
+    suspend fun clearUserSyncConfigAsync() {
+        if (ControllerAccessPolicy.isMutationBlocked(ui.value)) {
+            withContext(mainImmediate) {
+                toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
             }
-        } catch (t: Throwable) {
-            val safeErr = redactSyncError(t.message, ui.value.userSyncConfig)
-            toasts.showToast(safeErr)
             return
         }
-        publishConfigAndStatus(UserSyncConfig(), clearError = true)
+        activeSyncJob?.cancel()
+        activeTestJob?.cancel()
+        testGen.incrementAndGet()
+        val myGen = configGen.incrementAndGet()
+        withContext(ioDispatcher) {
+            clearUserSyncConfigLocked(myGen)
+        }
+    }
+
+    private suspend fun clearUserSyncConfigLocked(myGen: Long) {
+        try {
+            configMutex.withLock {
+                if (ControllerAccessPolicy.isMutationBlocked(ui.value)) {
+                    withContext(mainImmediate) {
+                        toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+                    }
+                    return@withLock
+                }
+                if (configGen.get() != myGen) return@withLock
+                userSyncSecretStore.clearUserSyncConfig()
+                refreshActiveConfiguredSecrets(UserSyncConfig())
+                withContext(mainImmediate) {
+                    if (configGen.get() == myGen) {
+                        publishConfigAndStatus(UserSyncConfig(), clearError = true)
+                    }
+                }
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            val safeErr = redactSyncError(t.message, ui.value.userSyncConfig)
+            withContext(mainImmediate) {
+                toasts.showToast(safeErr)
+            }
+        }
     }
 
     fun testUserSyncConnection() {
@@ -206,33 +282,43 @@ class UserSyncController(
     }
 
     suspend fun testUserSyncConnectionNow(): Boolean {
-        val cfg = withContext(ioDispatcher) { userSyncSecretStore.getUserSyncConfig() }
+        val myGen = testGen.incrementAndGet()
+        val cfg = withContext(ioDispatcher) {
+            configMutex.withLock {
+                runCatching { userSyncSecretStore.getUserSyncConfig() }.getOrDefault(UserSyncConfig())
+            }
+        }
+        if (testGen.get() != myGen) return false
         if (!cfg.isConfigured) {
             val msg = strings.str(VmStringKey.USER_SYNC_UNCONFIGURED)
             withContext(mainImmediate) {
-                ui.update { cur ->
-                    cur.copy(
-                        userSyncStatus = cur.userSyncStatus.copy(
-                            isTesting = false,
-                            testOk = false,
-                            testMessage = msg,
-                        ),
-                    )
+                if (testGen.get() == myGen) {
+                    ui.update { cur ->
+                        cur.copy(
+                            userSyncStatus = cur.userSyncStatus.copy(
+                                isTesting = false,
+                                testOk = false,
+                                testMessage = msg,
+                            ),
+                        )
+                    }
                 }
             }
             return false
         }
 
         withContext(mainImmediate) {
-            ui.update { cur ->
-                cur.copy(
-                    userSyncStatus = cur.userSyncStatus.copy(
-                        isTesting = true,
-                        testOk = null,
-                        testMessage = null,
-                        lastSyncError = null,
-                    ),
-                )
+            if (testGen.get() == myGen) {
+                ui.update { cur ->
+                    cur.copy(
+                        userSyncStatus = cur.userSyncStatus.copy(
+                            isTesting = true,
+                            testOk = null,
+                            testMessage = null,
+                            lastSyncError = null,
+                        ),
+                    )
+                }
             }
         }
 
@@ -258,44 +344,50 @@ class UserSyncController(
 
             result.fold(
                 onSuccess = { ok ->
+                    if (testGen.get() != myGen) return@fold false
                     val msg = if (ok) strings.str(VmStringKey.USER_SYNC_REACHABLE) else strings.str(VmStringKey.USER_SYNC_UNREACHABLE)
                     withContext(mainImmediate) {
-                        ui.update { cur ->
-                            cur.copy(
-                                userSyncStatus = cur.userSyncStatus.copy(
-                                    isTesting = false,
-                                    testOk = ok,
-                                    testMessage = msg,
-                                    lastSyncError = if (ok) null else msg,
-                                ),
-                            )
+                        if (testGen.get() == myGen) {
+                            ui.update { cur ->
+                                cur.copy(
+                                    userSyncStatus = cur.userSyncStatus.copy(
+                                        isTesting = false,
+                                        testOk = ok,
+                                        testMessage = msg,
+                                        lastSyncError = if (ok) null else msg,
+                                    ),
+                                )
+                            }
+                            toasts.showToast(msg)
                         }
                     }
-                    toasts.showToast(msg)
                     ok
                 },
                 onFailure = { err ->
                     if (err is CancellationException) throw err
+                    if (testGen.get() != myGen) return@fold false
                     val msg = redactSyncError(err.message ?: err::class.simpleName, cfg, smbCfg)
                     withContext(mainImmediate) {
-                        ui.update { cur ->
-                            cur.copy(
-                                userSyncStatus = cur.userSyncStatus.copy(
-                                    isTesting = false,
-                                    testOk = false,
-                                    testMessage = msg,
-                                    lastSyncError = msg,
-                                ),
-                            )
+                        if (testGen.get() == myGen) {
+                            ui.update { cur ->
+                                cur.copy(
+                                    userSyncStatus = cur.userSyncStatus.copy(
+                                        isTesting = false,
+                                        testOk = false,
+                                        testMessage = msg,
+                                        lastSyncError = msg,
+                                    ),
+                                )
+                            }
+                            toasts.showToast(msg)
                         }
                     }
-                    toasts.showToast(msg)
                     false
                 },
             )
         } finally {
-            withContext(kotlinx.coroutines.NonCancellable + mainImmediate) {
-                if (ui.value.userSyncStatus.isTesting) {
+            withContext(NonCancellable + mainImmediate) {
+                if (testGen.get() == myGen && ui.value.userSyncStatus.isTesting) {
                     ui.update { cur -> cur.copy(userSyncStatus = cur.userSyncStatus.copy(isTesting = false)) }
                 }
             }
@@ -312,11 +404,13 @@ class UserSyncController(
     suspend fun syncNowWithUserRemoteAsync(): UserSyncResult = withContext(ioDispatcher) { performUserSync() }
 
     private suspend fun performUserSync(): UserSyncResult = syncMutex.withLock {
-        val (startConfigGen, cfg) = synchronized(configLock) {
+        val (startConfigGen, cfg) = configMutex.withLock {
             configGen.get() to runCatching { userSyncSecretStore.getUserSyncConfig() }.getOrDefault(UserSyncConfig())
         }
         if (!cfg.isConfigured) {
-            publishConfigAndStatus(cfg, clearError = true)
+            withContext(mainImmediate) {
+                publishConfigAndStatus(cfg, clearError = true)
+            }
             return@withLock UserSyncResult.NotConfigured
         }
 
@@ -367,7 +461,7 @@ class UserSyncController(
                     }
                 }
                 is UserSyncResult.Success -> {
-                    val updatedCfg = synchronized(configLock) {
+                    val updatedCfg = configMutex.withLock {
                         val latest = runCatching { userSyncSecretStore.getUserSyncConfig() }.getOrNull()
                         if (latest == null) {
                             null
@@ -404,23 +498,44 @@ class UserSyncController(
                         throw c
                     } catch (_: Throwable) {
                     }
+                    val sameRemote = updatedCfg != null && updatedCfg.isConfigured &&
+                        updatedCfg.backend == cfg.backend &&
+                        updatedCfg.webDavBaseUrl == cfg.webDavBaseUrl &&
+                        updatedCfg.smbRelativePath == cfg.smbRelativePath
                     withContext(mainImmediate) {
                         ui.update { cur ->
-                            if (updatedCfg != null) {
-                                cur.copy(
+                            when {
+                                updatedCfg != null && !updatedCfg.isConfigured -> cur.copy(
                                     userSyncConfig = maskSecrets(updatedCfg),
                                     userSyncStatus = cur.userSyncStatus.copy(
                                         isSyncing = false,
-                                        isConfigured = updatedCfg.isConfigured,
+                                        isConfigured = false,
                                         hasPassword = updatedCfg.webDavPassword.isNotEmpty(),
                                         hasPassphrase = updatedCfg.syncPassphrase.isNotEmpty(),
-                                        lastSyncEpochMs = maxOf(updatedCfg.lastSyncEpochMs, result.syncedAtEpochMs),
-                                        lastSyncSummary = summary,
+                                        lastSyncEpochMs = 0L,
+                                        lastSyncSummary = "",
+                                        lastSyncError = null,
+                                        testOk = null,
+                                        testMessage = null,
+                                    ),
+                                )
+                                updatedCfg != null -> cur.copy(
+                                    userSyncConfig = maskSecrets(updatedCfg),
+                                    userSyncStatus = cur.userSyncStatus.copy(
+                                        isSyncing = false,
+                                        isConfigured = true,
+                                        hasPassword = updatedCfg.webDavPassword.isNotEmpty(),
+                                        hasPassphrase = updatedCfg.syncPassphrase.isNotEmpty(),
+                                        lastSyncEpochMs = if (sameRemote) {
+                                            maxOf(updatedCfg.lastSyncEpochMs, result.syncedAtEpochMs)
+                                        } else {
+                                            updatedCfg.lastSyncEpochMs
+                                        },
+                                        lastSyncSummary = if (sameRemote) summary else cur.userSyncStatus.lastSyncSummary,
                                         lastSyncError = null,
                                     ),
                                 )
-                            } else {
-                                cur.copy(
+                                else -> cur.copy(
                                     userSyncStatus = cur.userSyncStatus.copy(
                                         isSyncing = false,
                                         lastSyncEpochMs = result.syncedAtEpochMs,
@@ -436,12 +551,16 @@ class UserSyncController(
                     val safeErr = redactSyncError(result.reason, cfg, smbCfg)
                     withContext(mainImmediate) {
                         ui.update { cur ->
-                            cur.copy(
-                                userSyncStatus = cur.userSyncStatus.copy(
-                                    isSyncing = false,
-                                    lastSyncError = safeErr,
-                                ),
-                            )
+                            if (configGen.get() != startConfigGen && !cur.userSyncStatus.isConfigured) {
+                                cur.copy(userSyncStatus = cur.userSyncStatus.copy(isSyncing = false))
+                            } else {
+                                cur.copy(
+                                    userSyncStatus = cur.userSyncStatus.copy(
+                                        isSyncing = false,
+                                        lastSyncError = safeErr,
+                                    ),
+                                )
+                            }
                         }
                     }
                 }
@@ -486,25 +605,56 @@ class UserSyncController(
         runCatching { repository.recordGroupPrefUpdated(groupKey) }
     }
 
+    private fun refreshActiveConfiguredSecrets(userSyncConfig: UserSyncConfig) {
+        runCatching {
+            StreamUrlResolver.updateActiveConfiguredSecrets(
+                allSecrets = secretProvider.allSecrets().values,
+                extraEpgUrls = secretProvider.allExtraEpgUrls().values,
+                smbDvrConfig = secretProvider.getSmbDvrConfig(),
+                jellyfinConfig = secretProvider.getJellyfinConfig(),
+                plexConfig = secretProvider.getPlexConfig(),
+                userSyncConfig = userSyncConfig,
+                tmdbConfig = secretProvider.getTmdbConfig(),
+            )
+        }
+    }
+
     private fun publishConfigAndStatus(config: UserSyncConfig, clearError: Boolean = false) {
         ui.update { cur ->
+            val configured = config.isConfigured
             cur.copy(
                 userSyncConfig = maskSecrets(config),
-                userSyncStatus = cur.userSyncStatus.copy(
-                    isConfigured = config.isConfigured,
-                    hasPassword = config.webDavPassword.isNotEmpty(),
-                    hasPassphrase = config.syncPassphrase.isNotEmpty(),
-                    lastSyncEpochMs = maxOf(cur.userSyncStatus.lastSyncEpochMs, config.lastSyncEpochMs),
-                    lastSyncError = if (clearError) null else cur.userSyncStatus.lastSyncError,
-                    testOk = if (clearError) null else cur.userSyncStatus.testOk,
-                    testMessage = if (clearError) null else cur.userSyncStatus.testMessage,
-                ),
+                userSyncStatus = if (!configured) {
+                    cur.userSyncStatus.copy(
+                        isSyncing = false,
+                        isTesting = false,
+                        isConfigured = false,
+                        hasPassword = config.webDavPassword.isNotEmpty(),
+                        hasPassphrase = config.syncPassphrase.isNotEmpty(),
+                        lastSyncEpochMs = 0L,
+                        lastSyncSummary = "",
+                        lastSyncError = null,
+                        testOk = null,
+                        testMessage = null,
+                    )
+                } else {
+                    cur.userSyncStatus.copy(
+                        isConfigured = true,
+                        hasPassword = config.webDavPassword.isNotEmpty(),
+                        hasPassphrase = config.syncPassphrase.isNotEmpty(),
+                        lastSyncEpochMs = maxOf(cur.userSyncStatus.lastSyncEpochMs, config.lastSyncEpochMs),
+                        lastSyncError = if (clearError) null else cur.userSyncStatus.lastSyncError,
+                        testOk = if (clearError) null else cur.userSyncStatus.testOk,
+                        testMessage = if (clearError) null else cur.userSyncStatus.testMessage,
+                    )
+                },
             )
         }
     }
 
     override fun onCleared() {
         super.onCleared()
+        testGen.incrementAndGet()
         activeSyncJob?.cancel()
         activeTestJob?.cancel()
     }

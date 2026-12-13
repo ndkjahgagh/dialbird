@@ -37,14 +37,23 @@ import okio.IOException
 class PlexClient(
     internal val httpClient: IptvHttpClient = IptvHttpClient(),
 ) {
+    private data class CachedDetailItem(
+        val item: PlexMediaItem,
+        val cachedAtMs: Long,
+    )
+
+    private val startMark = TimeSource.Monotonic.markNow()
+    internal var monotonicNowMs: () -> Long = { startMark.elapsedNow().inWholeMilliseconds }
     private val cacheLock = SynchronizedObject()
-    private val metadataCache = BoundedLruCache<String, PlexMediaItem>(64, MAX_CACHED_ITEMS)
+    private val summaryCache = BoundedLruCache<String, PlexMediaItem>(64, MAX_CACHED_ITEMS)
+    private val detailCache = BoundedLruCache<String, CachedDetailItem>(64, MAX_CACHED_ITEMS)
     private val hubsCache = BoundedLruCache<String, List<PlexHub>>(16, 32)
     private val sectionsCache = BoundedLruCache<String, List<PlexLibrarySection>>(16, 32)
 
     fun clearCache() {
         synchronized(cacheLock) {
-            metadataCache.clear()
+            summaryCache.clear()
+            detailCache.clear()
             hubsCache.clear()
             sectionsCache.clear()
         }
@@ -211,7 +220,7 @@ class PlexClient(
     ): PlexEndpointProbeResult {
         val cleanBase = normalizeServerBaseUrl(baseUrl)
         val parsed = cleanBase.toParsedHttpUrlOrNull() ?: throw IllegalArgumentException("Invalid Plex server URL")
-        val isPrivate = allowPrivateLanOverride ?: StreamUrlResolver.isPrivateLanHostString(parsed.host)
+        val isPrivate = allowPrivateLanOverride ?: isPrivateOrTailscaleHost(parsed.host)
         val startMark = TimeSource.Monotonic.markNow()
         val raw = executeServerJson(
             method = "GET",
@@ -235,7 +244,8 @@ class PlexClient(
         forceRefresh: Boolean = false,
     ): List<PlexHub> {
         val cleanBase = normalizeServerBaseUrl(baseUrl)
-        val cacheKey = "${cleanBase}|${token.hashCode()}|$count"
+        val tokFp = tokenFingerprint(token)
+        val cacheKey = "${cleanBase}|$tokFp|$count"
         if (!forceRefresh) {
             synchronized(cacheLock) { hubsCache.get(cacheKey) }?.let { return it }
         }
@@ -252,7 +262,7 @@ class PlexClient(
             hubsCache[cacheKey] = hubs
             for (hub in hubs) {
                 for (item in hub.items) {
-                    metadataCache["${cleanBase}|${token.hashCode()}|${item.ratingKey}"] = item
+                    summaryCache["${cleanBase}|$tokFp|${item.ratingKey}"] = item
                 }
             }
         }
@@ -266,7 +276,7 @@ class PlexClient(
         forceRefresh: Boolean = false,
     ): List<PlexLibrarySection> {
         val cleanBase = normalizeServerBaseUrl(baseUrl)
-        val cacheKey = "${cleanBase}|${token.hashCode()}"
+        val cacheKey = "${cleanBase}|${tokenFingerprint(token)}"
         if (!forceRefresh) {
             synchronized(cacheLock) { sectionsCache[cacheKey] }?.let { return it }
         }
@@ -402,11 +412,12 @@ class PlexClient(
     ): PlexMediaItem? {
         val cleanBase = normalizeServerBaseUrl(baseUrl)
         val cleanKey = ratingKey.trim()
-        val cacheKey = "${cleanBase}|${token.hashCode()}|$cleanKey"
+        val cacheKey = "${cleanBase}|${tokenFingerprint(token)}|$cleanKey"
+        val now = monotonicNowMs()
         if (!forceRefresh) {
-            synchronized(cacheLock) { metadataCache[cacheKey] }?.takeIf {
-                it.media.isNotEmpty() || it.markers.isNotEmpty() || it.chapters.isNotEmpty()
-            }?.let { return it }
+            synchronized(cacheLock) { detailCache[cacheKey] }
+                ?.takeIf { (now - it.cachedAtMs) in 0L until DETAIL_CACHE_TTL_MS }
+                ?.let { return it.item }
         }
         val encKey = urlEncodeFormUtf8(cleanKey)
         val raw = executeServerJson(
@@ -418,7 +429,10 @@ class PlexClient(
         )
         val item = parseMetadataListResponse(raw).firstOrNull()
         if (item != null) {
-            synchronized(cacheLock) { metadataCache[cacheKey] = item }
+            val cachedNow = monotonicNowMs()
+            synchronized(cacheLock) {
+                detailCache[cacheKey] = CachedDetailItem(item = item, cachedAtMs = cachedNow)
+            }
         }
         return item
     }
@@ -428,12 +442,13 @@ class PlexClient(
         baseUrl: String, token: String, clientIdentifier: String, ratingKey: String,
         language: String, forced: Boolean, hearingImpaired: Boolean,
     ): List<PlexSubtitleMatch> {
-        require(ratingKey.toLongOrNull()?.let { it > 0 } == true && language.matches(Regex("[a-z]{2,3}")))
+        val normalizedLang = language.trim().lowercase()
+        require(ratingKey.toLongOrNull()?.let { it > 0 } == true && SUBTITLE_LANG_RE.matches(normalizedLang))
         val base = normalizeServerBaseUrl(baseUrl)
-        val query = "language=$language&forced=${if (forced) 1 else 0}&hearingImpaired=${if (hearingImpaired) 1 else 0}"
+        val query = "language=${urlEncodeFormUtf8(normalizedLang)}&forced=${if (forced) 1 else 0}&hearingImpaired=${if (hearingImpaired) 1 else 0}"
         val raw = executeServerJson("GET", "$base/library/metadata/$ratingKey/subtitles?$query",
             base, token, clientIdentifier, timeoutMs = 8_000L)
-        return parseSubtitleMatches(raw, ratingKey, language)
+        return parseSubtitleMatches(raw, ratingKey, normalizedLang)
             .filter { (!forced || it.forced) && (!hearingImpaired || it.hearingImpaired) }
     }
 
@@ -513,6 +528,7 @@ class PlexClient(
             deviceName = deviceName,
             playbackId = playbackId,
         )
+        invalidateDetailItem(cleanBase, token, ratingKey.trim())
         return parseTimelineResponse(raw)
     }
 
@@ -604,6 +620,7 @@ class PlexClient(
             token = token,
             clientIdentifier = clientIdentifier,
         )
+        invalidateDetailItem(cleanBase, token, ratingKey.trim())
     }
 
     suspend fun unscrobble(
@@ -621,6 +638,7 @@ class PlexClient(
             token = token,
             clientIdentifier = clientIdentifier,
         )
+        invalidateDetailItem(cleanBase, token, ratingKey.trim())
     }
 
     suspend fun requestTranscodeDecision(
@@ -650,7 +668,7 @@ class PlexClient(
         val cleanBase = normalizeServerBaseUrl(baseUrl)
         val url = buildTranscodeDecisionUrl(
             baseUrl = cleanBase,
-            token = token,
+            token = "",
             clientIdentifier = clientIdentifier,
             sessionIdentifier = sessionIdentifier,
             ratingKey = ratingKey,
@@ -750,12 +768,18 @@ class PlexClient(
 
     private fun cacheItems(baseUrl: String, token: String, items: List<PlexMediaItem>) {
         if (items.isEmpty()) return
-        val prefix = "${baseUrl}|${token.hashCode()}|"
+        val prefix = "${baseUrl}|${tokenFingerprint(token)}|"
         synchronized(cacheLock) {
             for (item in items) {
-                metadataCache["$prefix${item.ratingKey}"] = item
+                summaryCache["$prefix${item.ratingKey}"] = item
             }
         }
+    }
+
+    private fun invalidateDetailItem(cleanBase: String, token: String, ratingKey: String) {
+        if (ratingKey.isEmpty()) return
+        val cacheKey = "${cleanBase}|${tokenFingerprint(token)}|$ratingKey"
+        synchronized(cacheLock) { detailCache.remove(cacheKey) }
     }
 
     private suspend fun executePlexTv(
@@ -787,7 +811,7 @@ class PlexClient(
                 headers = headers,
                 userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
                 rawBody = if (method == "POST" || method == "PUT") ByteArray(0) else null,
-                contentType = if (method == "POST" || method == "PUT") JSON_MEDIA_TYPE else null,
+                contentType = null,
                 zonePolicy = IptvHttpClient.OriginZonePolicy(
                     allowPrivateLan = false,
                     rootOriginHost = "plex.tv",
@@ -800,7 +824,7 @@ class PlexClient(
             ),
         )
         if (resp.code !in 200..299) {
-            throw IOException(httpErrorMessage(resp.code))
+            throw PlexHttpException(resp.code, httpErrorMessage(resp.code))
         }
         return resp.bodyText
     }
@@ -824,7 +848,7 @@ class PlexClient(
     ): String {
         val parsedBase = serverBase.toParsedHttpUrlOrNull()
             ?: throw IllegalArgumentException("Invalid Plex server URL")
-        val allowLan = allowPrivateLan ?: StreamUrlResolver.isPrivateLanHostString(parsedBase.host)
+        val allowLan = allowPrivateLan ?: isPrivateOrTailscaleHost(parsedBase.host)
         val headers = buildPlexHeaders(
             token = token,
             clientIdentifier = clientIdentifier,
@@ -847,7 +871,7 @@ class PlexClient(
                         headers = headers,
                         userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
                         rawBody = if (method == "POST" || method == "PUT") ByteArray(0) else null,
-                        contentType = if (method == "POST" || method == "PUT") JSON_MEDIA_TYPE else null,
+                        contentType = null,
                         zonePolicy = IptvHttpClient.OriginZonePolicy(
                             allowPrivateLan = allowLan,
                             lanOnly = lanOnly,
@@ -862,7 +886,7 @@ class PlexClient(
                     ),
                 )
                 if (resp.code !in 200..299) {
-                    throw IOException(httpErrorMessage(resp.code))
+                    throw PlexHttpException(resp.code, httpErrorMessage(resp.code))
                 }
                 return resp.bodyText
             } catch (c: CancellationException) {
@@ -897,13 +921,6 @@ class PlexClient(
             "add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=hevc,h264&audioCodec=aac,ac3,eac3&replace=true)" +
                 "+add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.bitDepth&value=10)"
 
-        private val PLEX_ALWAYS_SUPPORTED_AUDIO_CODECS = listOf(
-            "aac", "flac", "alac", "opus", "vorbis", "mp3", "mp2", "pcm", "xhe-aac",
-        )
-        private val PLEX_LGPL_AUDIO_CODECS = listOf(
-            "ac3", "eac3", "truehd", "dca", "ac4", "mlp", "wavpack", "wmapro", "wmalossless", "wmav2", "ape",
-        )
-
         fun buildDirectPlayProfileExtra(
             deviceCapabilities: DeviceCapabilitySnapshot? = null,
             ffmpegAudioAvailable: Boolean = true,
@@ -911,45 +928,8 @@ class PlexClient(
             if (deviceCapabilities == null && ffmpegAudioAvailable) {
                 return DIRECT_PLAY_PROFILE_EXTRA
             }
-            val videoCodecs = if (deviceCapabilities == null) {
-                listOf("hevc", "h264", "vp9", "av1", "vc1", "vvc")
-            } else {
-                val ordered = listOf("hevc", "h264", "vp9", "av1", "mpeg2video", "vc1", "vvc")
-                val filtered = ordered.filter { codec ->
-                    codec in deviceCapabilities.videoCodecs ||
-                        (codec == "vc1" && deviceCapabilities.supportsVc1Hardware) ||
-                        (codec == "vvc" && deviceCapabilities.supportsVvcHardware)
-                }
-                if (filtered.isNotEmpty()) filtered else listOf("hevc", "h264", "vp9")
-            }
-            val effectivePassthrough = if (deviceCapabilities?.bluetoothAudioActive == true) {
-                emptySet()
-            } else {
-                deviceCapabilities?.passthroughAudioCodecs.orEmpty()
-            }
-            val audioCodecs = LinkedHashSet<String>().apply {
-                addAll(PLEX_ALWAYS_SUPPORTED_AUDIO_CODECS)
-                if (ffmpegAudioAvailable) {
-                    addAll(PLEX_LGPL_AUDIO_CODECS)
-                } else {
-                    for (codec in PLEX_LGPL_AUDIO_CODECS) {
-                        if (codec in effectivePassthrough || (codec == "dca" && "dts" in effectivePassthrough)) {
-                            add(codec)
-                        }
-                    }
-                }
-                if ("dts-uhd" in effectivePassthrough || "dtsx" in effectivePassthrough) {
-                    add("dts-uhd")
-                    add("dtsx")
-                }
-                if ("mha1" in effectivePassthrough || "mhm1" in effectivePassthrough) {
-                    add("mha1")
-                    add("mhm1")
-                }
-                if (deviceCapabilities?.supportsSpatializer == true || "iamf" in deviceCapabilities?.passthroughAudioCodecs.orEmpty()) {
-                    add("iamf")
-                }
-            }
+            val videoCodecs = MediaCodecProfilePolicy.plexDirectPlayVideoCodecs(deviceCapabilities)
+            val audioCodecs = MediaCodecProfilePolicy.plexDirectPlayAudioCodecs(deviceCapabilities, ffmpegAudioAvailable)
             val sb = StringBuilder()
             sb.append(
                 "add-direct-play-profile(type=videoProfile&protocol=http&container=mkv,mp4,mpegts,mov,avi" +
@@ -981,38 +961,59 @@ class PlexClient(
             if (deviceCapabilities == null && ffmpegAudioAvailable) {
                 return DIRECT_STREAM_PROFILE_EXTRA
             }
-            val streamVideo = if (deviceCapabilities == null) {
-                "hevc,h264,vp9,av1"
-            } else {
-                listOf("hevc", "h264", "vp9", "av1")
-                    .filter { it in deviceCapabilities.videoCodecs }
-                    .ifEmpty { listOf("hevc", "h264") }
-                    .joinToString(",")
-            }
-            val effectivePassthrough = if (deviceCapabilities?.bluetoothAudioActive == true) {
-                emptySet()
-            } else {
-                deviceCapabilities?.passthroughAudioCodecs.orEmpty()
-            }
-            val streamAudio = buildList {
-                add("aac")
-                if (ffmpegAudioAvailable || "ac3" in effectivePassthrough) add("ac3")
-                if (ffmpegAudioAvailable || "eac3" in effectivePassthrough) add("eac3")
-                if (ffmpegAudioAvailable || "dts" in effectivePassthrough) add("dca")
-                if (ffmpegAudioAvailable || "truehd" in effectivePassthrough) add("truehd")
-                add("flac")
-                add("opus")
-                if (ffmpegAudioAvailable || "ac4" in effectivePassthrough) add("ac4")
-            }.joinToString(",")
+            val streamVideo = MediaCodecProfilePolicy.plexDirectStreamVideoCodecs(deviceCapabilities).joinToString(",")
+            val streamAudio = MediaCodecProfilePolicy.plexDirectStreamAudioCodecs(deviceCapabilities, ffmpegAudioAvailable).joinToString(",")
             return buildDirectPlayProfileExtra(deviceCapabilities, ffmpegAudioAvailable) +
                 "+add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=$streamVideo&audioCodec=$streamAudio&replace=true)"
         }
+
+        fun buildControlledTranscodeProfileExtra(
+            deviceCapabilities: DeviceCapabilitySnapshot? = null,
+            ffmpegAudioAvailable: Boolean = true,
+        ): String {
+            if (deviceCapabilities == null && ffmpegAudioAvailable) {
+                return CONTROLLED_TRANSCODE_PROFILE_EXTRA
+            }
+            val transcodeVideo = MediaCodecProfilePolicy.plexControlledTranscodeVideoCodecs(deviceCapabilities)
+            val transcodeAudio = MediaCodecProfilePolicy.plexControlledTranscodeAudioCodecs(deviceCapabilities, ffmpegAudioAvailable)
+            val sb = StringBuilder()
+            sb.append(
+                "add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts" +
+                    "&videoCodec=${transcodeVideo.joinToString(",")}" +
+                    "&audioCodec=${transcodeAudio.joinToString(",")}" +
+                    "&replace=true)",
+            )
+            if ("hevc" in transcodeVideo) {
+                sb.append("+add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.bitDepth&value=10)")
+            }
+            return sb.toString()
+        }
+
         private const val MAX_CACHED_ITEMS = 200
+        private const val DETAIL_CACHE_TTL_MS = 60_000L
         private const val MAX_JSON_BYTES = 16L * 1024L * 1024L
-        private const val JSON_MEDIA_TYPE = "application/json; charset=utf-8"
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
+        private val SUBTITLE_LANG_RE = Regex("^[a-z]{2,3}(?:-[a-z0-9]{2,8}){0,2}$")
+        private val SUBTITLE_CODEC_RE = Regex("^[a-z0-9_]{2,24}$")
 
         private val xmlTerminationCodeRe = Regex("""terminationCode\s*=\s*"(\d+)"""", RegexOption.IGNORE_CASE)
         private val xmlTerminationTextRe = Regex("""terminationText\s*=\s*"([^"]*)"""", RegexOption.IGNORE_CASE)
+
+        internal fun tokenFingerprint(token: String): String {
+            val digest = PlatformCrypto.sha256(token.encodeToByteArray())
+            return buildString(digest.size * 2) {
+                for (b in digest) {
+                    val v = b.toInt() and 0xFF
+                    append(HEX_CHARS[v ushr 4])
+                    append(HEX_CHARS[v and 0x0F])
+                }
+            }
+        }
+
+        private fun isPrivateOrTailscaleHost(host: String): Boolean {
+            val clean = host.trim().trimEnd('.').lowercase()
+            return StreamUrlResolver.isPrivateLanHostString(clean) || clean.endsWith(".ts.net")
+        }
 
         fun transcodeLocationForTier(tier: PlexRouteTier): String =
             if (tier == PlexRouteTier.LAN_SMB || tier == PlexRouteTier.LAN_HTTP) "lan" else "wan"
@@ -1032,8 +1033,17 @@ class PlexClient(
         ): String {
             var trimmed = raw.trim()
             if (trimmed.isEmpty()) throw IllegalArgumentException("Enter a Plex server URL")
-            if ('\\' in trimmed || '@' in trimmed.substringBefore('/', trimmed)) {
+            val withoutScheme = when {
+                trimmed.startsWith("https://", ignoreCase = true) -> trimmed.substring(8)
+                trimmed.startsWith("http://", ignoreCase = true) -> trimmed.substring(7)
+                else -> trimmed
+            }
+            val rawAuthority = withoutScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+            if ('\\' in trimmed) {
                 throw IllegalArgumentException("Invalid Plex server URL")
+            }
+            if ('@' in rawAuthority) {
+                throw IllegalArgumentException("Do not include credentials in the Plex server URL")
             }
             if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
                 trimmed = "http://$trimmed"
@@ -1153,10 +1163,14 @@ class PlexClient(
         ): String {
             val resolved = resolveServerRelativeUrl(baseUrl, partKey)
             if (resolved.isEmpty()) return ""
+            val params = buildList {
+                if (download) add("download=1")
+                val encTok = urlEncodeFormUtf8(token.trim())
+                if (encTok.isNotEmpty()) add("X-Plex-Token=$encTok")
+            }
+            if (params.isEmpty()) return resolved
             val sep = if ('?' in resolved) "&" else "?"
-            val dl = if (download) "download=1&" else ""
-            val encTok = urlEncodeFormUtf8(token.trim())
-            return if (encTok.isNotEmpty()) "${resolved}${sep}${dl}X-Plex-Token=$encTok" else resolved
+            return "$resolved$sep${params.joinToString("&")}"
         }
 
         fun buildSubtitleStreamUrl(
@@ -1192,12 +1206,12 @@ class PlexClient(
             if (cleanPath.startsWith("http://", ignoreCase = true) || cleanPath.startsWith("https://", ignoreCase = true)) {
                 val parsedImage = cleanPath.toParsedHttpUrlOrNull() ?: return ""
                 if (!StreamUrlResolver.isSafeHttpUrl(parsedImage.toString())) return ""
-                val baseHost = cleanBase.toParsedHttpUrlOrNull()?.host.orEmpty()
-                if (baseHost.isNotEmpty() &&
-                    !StreamUrlResolver.isPrivateLanHostString(baseHost) &&
-                    StreamUrlResolver.isPrivateLanHostString(parsedImage.host)
-                ) {
-                    return ""
+                val parsedBase = cleanBase.toParsedHttpUrlOrNull() ?: return ""
+                if (StreamUrlResolver.isPrivateLanHostString(parsedImage.host)) {
+                    val sameOrigin = parsedImage.scheme.equals(parsedBase.scheme, ignoreCase = true) &&
+                        parsedImage.host.equals(parsedBase.host, ignoreCase = true) &&
+                        parsedImage.port == parsedBase.port
+                    if (!sameOrigin) return ""
                 }
                 return parsedImage.newBuilder().fragment(null).build().toString()
             }
@@ -1399,7 +1413,12 @@ class PlexClient(
                 }
                 if (controlledTranscode) {
                     add("videoQuality" to "100")
-                    add("X-Plex-Client-Profile-Extra" to CONTROLLED_TRANSCODE_PROFILE_EXTRA)
+                    add(
+                        "X-Plex-Client-Profile-Extra" to buildControlledTranscodeProfileExtra(
+                            deviceCapabilities = deviceCapabilities,
+                            ffmpegAudioAvailable = ffmpegAudioAvailable,
+                        ),
+                    )
                 } else if (directStream) {
                     add(
                         "X-Plex-Client-Profile-Extra" to buildDirectStreamProfileExtra(
@@ -1432,18 +1451,21 @@ class PlexClient(
             val host = uri.toParsedHttpUrlOrNull()?.host?.ifBlank { address } ?: address
             val cleanHost = host.trim().trimEnd('.').lowercase()
             val cleanAddr = address.trim().trimEnd('.').lowercase()
+            if (cleanHost.endsWith(".ts.net") || cleanAddr.endsWith(".ts.net")) {
+                return PlexRouteTier.TAILSCALE
+            }
             val directIp = DialbirdIpUtils.parseFlexibleIpv4Literal(cleanAddr)
                 ?: DialbirdIpUtils.parseFlexibleIpv4Literal(cleanHost)
                 ?: LanHostAddressPolicy.parsePlexDirectIpBytes(cleanHost)
             if (directIp != null && directIp.size == 4) {
                 val a = directIp[0].toInt() and 0xFF
                 val b = directIp[1].toInt() and 0xFF
-                if (a == 100 && b in 64..127) return PlexRouteTier.TAILSCALE
+                if (a == 100 && b in 64..127) {
+                    // RFC 6598 CGNAT is shared by Tailscale local NICs (local=true) and ISP WAN CGNAT (local=false).
+                    return if (local) PlexRouteTier.TAILSCALE else PlexRouteTier.WAN
+                }
                 if (DialbirdIpUtils.isPrivateLanAddressBytes(directIp)) return PlexRouteTier.LAN_HTTP
                 return PlexRouteTier.WAN
-            }
-            if (cleanHost.endsWith(".ts.net") || cleanAddr.endsWith(".ts.net")) {
-                return PlexRouteTier.TAILSCALE
             }
             if (local || StreamUrlResolver.isPrivateLanHostString(cleanHost)) {
                 return PlexRouteTier.LAN_HTTP
@@ -1646,7 +1668,8 @@ class PlexClient(
         }
 
         internal fun parseSubtitleMatches(raw: String, ratingKey: String, language: String): List<PlexSubtitleMatch> {
-            val root = json.parseToJsonElement(raw) as? JsonObject ?: throw IOException("Invalid subtitle search")
+            val root = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+                ?: throw IOException("Invalid subtitle search")
             val container = root["MediaContainer"] as? JsonObject ?: throw IOException("Unsupported subtitle search")
             val streams = container["Stream"] as? JsonArray
                 ?: if (container.intOrNull("size") == 0) return emptyList() else throw IOException("Unsupported subtitle search")
@@ -1655,10 +1678,10 @@ class PlexClient(
                 val key = s.str("key")
                 val provider = s.str("providerTitle")
                 val codec = s.str("codec").lowercase()
-                val code = s.str("languageCode").lowercase().ifBlank { language }
+                val code = s.str("languageCode").lowercase().ifBlank { language.trim().lowercase() }
                 if (s.bool("downloaded") == true || key.isBlank() || key.length > 2048 ||
                     key.any { it.isISOControl() } || key.contains("X-Plex-Token", true) ||
-                    !code.matches(Regex("[a-z]{2,3}")) || !codec.matches(Regex("[a-z0-9]{2,12}")) ||
+                    !SUBTITLE_LANG_RE.matches(code) || !SUBTITLE_CODEC_RE.matches(codec) ||
                     provider.isBlank() || provider.length > 80 ||
                     provider.any { !it.isLetterOrDigit() && it !in " ._()-" }) return@mapNotNull null
                 PlexSubtitleMatch(ratingKey, key, provider, codec, code,
@@ -1729,9 +1752,17 @@ class PlexClient(
                 ?: (mc["Media"] as? JsonArray)?.firstOrNull() as? JsonObject
             val part = (media?.get("Part") as? JsonArray)?.firstOrNull() as? JsonObject
             val streams = (part?.get("Stream") as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
-            val videoStream = streams.firstOrNull { it.int("streamType") == 1 }
-            val audioStream = streams.firstOrNull { it.int("streamType") == 2 }
-            val subStream = streams.firstOrNull { it.int("streamType") == 3 }
+            fun pickActiveStream(type: Int): JsonObject? {
+                val matching = streams.filter { it.int("streamType") == type }
+                if (matching.isEmpty()) return null
+                return matching.firstOrNull { it.str("decision").isNotBlank() && it.bool("selected") == true }
+                    ?: matching.firstOrNull { it.str("decision").isNotBlank() }
+                    ?: matching.firstOrNull { it.bool("selected") == true }
+                    ?: matching.first()
+            }
+            val videoStream = pickActiveStream(1)
+            val audioStream = pickActiveStream(2)
+            val subStream = pickActiveStream(3)
             val partDecision = part?.str("decision").orEmpty()
             val topVideoDecision = mc.str("videoDecision").ifBlank { part?.str("videoDecision").orEmpty() }
             val videoDecision = when {

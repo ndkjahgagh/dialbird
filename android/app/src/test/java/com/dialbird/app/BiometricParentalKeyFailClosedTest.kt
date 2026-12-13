@@ -98,9 +98,37 @@ class BiometricParentalKeyFailClosedTest {
     fun onlyExplicitEnrolmentCreatesTheKey() {
         val backend = FakeBackend(exists = false)
         assertTrue(ParentalBiometricKey.enrollOrResetKey(backend))
-        assertEquals(listOf("delete", "create"), backend.calls)
+        assertEquals(listOf("delete", "exists", "create", "exists", "init"), backend.calls)
         assertEquals(1, backend.created)
         assertNotNull(ParentalBiometricKey.preparePromptCipher(backend))
         assertEquals(1, backend.created)
+    }
+
+    @Test
+    fun verifyAuthenticatedCipherAcceptsInitializedAesGcmAndRejectsNullOrUninitialized() {
+        assertFalse(ParentalBiometricKey.verifyAuthenticatedCipher(null))
+
+        val uninitialized = Cipher.getInstance("AES/GCM/NoPadding")
+        assertFalse(ParentalBiometricKey.verifyAuthenticatedCipher(uninitialized))
+
+        val backend = FakeBackend(exists = true)
+        val validCipher = ParentalBiometricKey.preparePromptCipher(backend)
+        assertNotNull(validCipher)
+        assertTrue(ParentalBiometricKey.verifyAuthenticatedCipher(validCipher))
+    }
+
+    @Test
+    fun enrollOrResetKeyFailsClosedWhenDeleteOrCipherInitFails() {
+        val initFailsBackend = FakeBackend(exists = false, initError = IllegalStateException("keystore init failed"))
+        assertFalse(ParentalBiometricKey.enrollOrResetKey(initFailsBackend))
+        assertEquals(1, initFailsBackend.created)
+
+        val deleteFailsBackend = object : BiometricKeyBackend {
+            override fun keyExists(): Boolean = true
+            override fun ensureKeyCreated() {}
+            override fun deleteKey() {}
+            override fun initEncryptCipher(): Cipher = error("should not init when stale key could not be deleted")
+        }
+        assertFalse(ParentalBiometricKey.enrollOrResetKey(deleteFailsBackend))
     }
 }

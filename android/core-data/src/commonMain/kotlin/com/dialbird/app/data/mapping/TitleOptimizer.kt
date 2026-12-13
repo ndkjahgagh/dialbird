@@ -51,14 +51,14 @@ object TitleOptimizer {
                 original
             }
             if (rules.isNotEmpty() && working.isNotEmpty()) {
-                var upper = working.uppercase()
+                var asciiUpper = toAsciiUpper(working)
                 var changed = false
                 for (rule in rules) {
-                    if (!upper.contains(rule.anchorUpper)) continue
+                    if (rule.anchorUpper.isNotEmpty() && !asciiUpper.contains(rule.anchorUpper)) continue
                     val next = rule.regex.replace(working, " ")
                     if (next != working) {
                         working = next
-                        upper = working.uppercase()
+                        asciiUpper = toAsciiUpper(working)
                         changed = true
                     }
                 }
@@ -97,6 +97,32 @@ object TitleOptimizer {
         return out
     }
 
+    private fun toAsciiUpper(s: String): String {
+        val n = s.length
+        var changed = false
+        for (i in 0 until n) {
+            val c = s[i]
+            if (c in 'a'..'z') {
+                changed = true
+                break
+            }
+        }
+        if (!changed) return s
+        val out = CharArray(n)
+        for (i in 0 until n) {
+            val c = s[i]
+            out[i] = if (c in 'a'..'z') (c.code - 32).toChar() else c
+        }
+        return out.concatToString()
+    }
+
+    private fun isPureAscii(s: String): Boolean {
+        for (i in s.indices) {
+            if (s[i].code >= 0x80) return false
+        }
+        return true
+    }
+
     fun compile(config: TitleOptimizerConfig): Compiled {
         if (!config.enabled) {
             return Compiled(enabled = false, stripCountryPrefixes = false, rules = emptyList())
@@ -104,13 +130,23 @@ object TitleOptimizer {
         val normalized = normalizeWords(config.words)
         val compiledRules = ArrayList<CompiledRule>(normalized.size)
         for (token in normalized) {
-            val anchor = token.uppercase()
+            // Only use the fast ASCII pre-filter anchor for pure-ASCII tokens so locale/Unicode
+            // case folding (e.g., ß/SS, İ/i, accented chars) is never skipped by pre-filtering.
+            val anchor = if (isPureAscii(token)) toAsciiUpper(token) else ""
             val escaped = Regex.escape(token)
-            val isWordLike = token.all { it.isLetterOrDigit() || it == '.' || it == '-' || it == '+' }
-            val pattern = if (isWordLike) {
-                """(?:\(\s*$escaped\s*\)|\[\s*$escaped\s*\]|\{\s*$escaped\s*\}|(?<![\p{L}\p{N}])$escaped(?![\p{L}\p{N}]))"""
-            } else {
-                escaped
+            val hasWordStart = token.first().isLetterOrDigit()
+            val hasWordEnd = token.last().isLetterOrDigit()
+            val isWordOrPhrase = hasWordStart && hasWordEnd &&
+                token.all { it.isLetterOrDigit() || it == ' ' || it == '.' || it == '-' || it == '+' }
+            val pattern = when {
+                isWordOrPhrase ->
+                    """(?:\(\s*$escaped\s*\)|\[\s*$escaped\s*\]|\{\s*$escaped\s*\}|(?<![\p{L}\p{N}])$escaped(?![\p{L}\p{N}]))"""
+                hasWordStart || hasWordEnd -> {
+                    val startBoundary = if (hasWordStart) """(?<![\p{L}\p{N}])""" else ""
+                    val endBoundary = if (hasWordEnd) """(?![\p{L}\p{N}])""" else ""
+                    "$startBoundary$escaped$endBoundary"
+                }
+                else -> escaped
             }
             compiledRules.add(CompiledRule(anchor, unicodeIgnoreCaseRegex(pattern)))
         }

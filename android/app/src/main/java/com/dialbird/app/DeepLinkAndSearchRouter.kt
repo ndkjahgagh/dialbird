@@ -1,0 +1,612 @@
+package com.dialbird.app
+
+import android.app.Activity
+import android.app.SearchManager
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.os.Bundle
+import android.provider.MediaStore
+import android.speech.RecognizerIntent
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.viewModelScope
+import com.dialbird.app.data.config.ParentalGate
+import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.i18n.DialbirdLocales
+import com.dialbird.app.i18n.activeLocale
+import com.dialbird.app.player.ExternalPlayerLauncher
+import com.dialbird.app.player.MediaPlaybackService
+import com.dialbird.app.recording.RecordingService
+import com.dialbird.app.recording.RecordingStorage
+import com.dialbird.app.reminder.ReminderAlarmReceiver
+import com.dialbird.app.tvhome.TvHomeChannelPublisher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Locale
+
+/**
+ * Owns incoming deep links, Assistant `MEDIA_PLAY_FROM_SEARCH` routing, voice search & SAF DVR
+ * folder activity-result launchers (surviving process death), and lifecycle-safe external player
+ * launch/result handling (APP-P1-2, APP-P1-9, APP-P1-13, APP-P2-3, APP-P2-7, APP-P3-1).
+ */
+internal class DeepLinkAndSearchRouter(
+    private val activity: AppCompatActivity,
+    private val viewModelProvider: () -> MainViewModel,
+    private val isTvDeviceProvider: () -> Boolean,
+) {
+    private sealed interface ExternalPlayerTargetSnapshot {
+        data class ActiveTarget(
+            val target: ActivePlaybackTarget,
+            val profileId: String,
+            val plexServerMachineId: String = "",
+            val plexUserUuid: String = "",
+            val jellyfinUserId: String = "",
+            val jellyfinServerUrl: String = "",
+        ) : ExternalPlayerTargetSnapshot
+
+        data class ChannelTarget(
+            val channel: ChannelEntity,
+            val profileId: String,
+        ) : ExternalPlayerTargetSnapshot
+    }
+
+    private var mediaSearchJob: Job? = null
+    private var pendingExternalPlayerTarget: ExternalPlayerTargetSnapshot? = null
+    private var pendingVoiceSearchCallback: ((String) -> Unit)? = null
+    private var pendingDvrFolderCallback: ((String?) -> Unit)? = null
+    private var voiceSearchPendingAcrossRestart: Boolean = false
+    private var dvrPickerPendingAcrossRestart: Boolean = false
+
+    private val externalPlayerActivityLauncher: ActivityResultLauncher<Intent> =
+        activity.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            handleExternalPlayerActivityResult(result.resultCode, result.data)
+        }
+
+    private val voiceSearchLauncher: ActivityResultLauncher<Intent> =
+        activity.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val callback = pendingVoiceSearchCallback
+            pendingVoiceSearchCallback = null
+            val wasPending = voiceSearchPendingAcrossRestart
+            voiceSearchPendingAcrossRestart = false
+            if (result.resultCode == Activity.RESULT_OK) {
+                val spoken = result.data
+                    ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                    ?.firstOrNull()
+                    ?.trim()
+                if (!spoken.isNullOrEmpty()) {
+                    if (callback != null) {
+                        callback.invoke(spoken)
+                    } else if (wasPending) {
+                        // Process was reclaimed while Speech Recognizer was foregrounded (APP-P2-7).
+                        val vm = viewModelProvider()
+                        if (isTvDeviceProvider()) {
+                            vm.store.openChannelSearch(spoken)
+                        } else {
+                            vm.selectSection(NavSection.ALL_CHANNELS)
+                            vm.setDirectorySearchQuery(spoken)
+                        }
+                    }
+                }
+            }
+        }
+
+    private val dvrFolderPickerLauncher: ActivityResultLauncher<Intent> =
+        activity.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val callback = pendingDvrFolderCallback
+            pendingDvrFolderCallback = null
+            dvrPickerPendingAcrossRestart = false
+            val vm = viewModelProvider()
+            val treeUri = if (result.resultCode == Activity.RESULT_OK) result.data?.data else null
+            if (treeUri != null) {
+                // Always persist SAF grant and update DialbirdStore unconditionally even when
+                // callback was lost across process death (APP-P2-7).
+                val persisted = RecordingStorage.persistSafTreeUri(activity, treeUri)
+                if (persisted) {
+                    vm.setDvrSafTreeUri(treeUri.toString())
+                    callback?.invoke(treeUri.toString())
+                } else {
+                    vm.showToast(activity.getString(R.string.err_dvr_persist_folder))
+                    callback?.invoke(null)
+                }
+            } else {
+                callback?.invoke(null)
+            }
+        }
+
+    fun restoreInstanceState(savedInstanceState: Bundle?) {
+        if (savedInstanceState == null) return
+        voiceSearchPendingAcrossRestart = savedInstanceState.getBoolean(KEY_PENDING_VOICE_SEARCH, false)
+        dvrPickerPendingAcrossRestart = savedInstanceState.getBoolean(KEY_PENDING_DVR_PICKER, false)
+    }
+
+    fun saveInstanceState(outState: Bundle) {
+        outState.putBoolean(KEY_PENDING_VOICE_SEARCH, voiceSearchPendingAcrossRestart)
+        outState.putBoolean(KEY_PENDING_DVR_PICKER, dvrPickerPendingAcrossRestart)
+    }
+
+    fun observeExternalPlayerLaunchEvents() {
+        activity.lifecycleScope.launch {
+            activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                val vm = viewModelProvider()
+                vm.externalPlayerLaunchEvents.collect { event ->
+                    when (event) {
+                        MainViewModel.ExternalPlayerLaunchEvent.Aborted -> {
+                            clearPendingExternalPlayerTarget()
+                        }
+                        is MainViewModel.ExternalPlayerLaunchEvent.Launch -> {
+                            if (activity.isDestroyed || activity.isFinishing) {
+                                clearPendingExternalPlayerTarget()
+                                return@collect
+                            }
+                            val result = ExternalPlayerLauncher.launchExternalPlayer(
+                                context = activity,
+                                request = event.request,
+                                title = event.title,
+                                dnsPreValidated = true,
+                            )
+                            if (result != ExternalPlayerLauncher.Result.LAUNCHED) {
+                                clearPendingExternalPlayerTarget()
+                            }
+                            vm.onExternalPlayerLaunchOutcome(result, event.isCurrentStream)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun launchExternalPlayerForResult(intent: Intent): Boolean = runCatching {
+        externalPlayerActivityLauncher.launch(intent)
+        true
+    }.getOrDefault(false)
+
+    fun captureExternalPlayerLaunchTarget(store: DialbirdStore, channel: ChannelEntity? = null) {
+        val st = store.uiState.value
+        val profileId = st.activeProfile.id
+        val target = store.activeTarget
+        pendingExternalPlayerTarget = when {
+            channel != null -> ExternalPlayerTargetSnapshot.ChannelTarget(channel, profileId)
+            target != null -> ExternalPlayerTargetSnapshot.ActiveTarget(
+                target = target,
+                profileId = profileId,
+                plexServerMachineId = st.plex.serverMachineId,
+                plexUserUuid = st.plex.activeHomeUserUuid,
+                jellyfinUserId = st.jellyfin.userId,
+                jellyfinServerUrl = st.jellyfin.serverUrl,
+            )
+            else -> null
+        }
+    }
+
+    fun clearPendingExternalPlayerTarget() {
+        pendingExternalPlayerTarget = null
+    }
+
+    fun cancelPendingSearch() {
+        mediaSearchJob?.cancel()
+        mediaSearchJob = null
+    }
+
+    fun launchVoiceSearch(prompt: String? = null, onResult: (String) -> Unit) {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            if (!prompt.isNullOrBlank()) {
+                putExtra(RecognizerIntent.EXTRA_PROMPT, prompt)
+            }
+            val langTag = DialbirdLocales.activeLocale(activity).toLanguageTag()
+            if (langTag.isNotBlank()) {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag)
+            }
+        }
+        pendingVoiceSearchCallback = onResult
+        voiceSearchPendingAcrossRestart = true
+        try {
+            voiceSearchLauncher.launch(intent)
+        } catch (_: ActivityNotFoundException) {
+            pendingVoiceSearchCallback = null
+            voiceSearchPendingAcrossRestart = false
+            viewModelProvider().showToast(activity.getString(R.string.err_voice_search_unavailable))
+        }
+    }
+
+    fun launchDvrFolderPicker(onResult: (String?) -> Unit = {}) {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PREFIX_URI_PERMISSION,
+            )
+        }
+        pendingDvrFolderCallback = onResult
+        dvrPickerPendingAcrossRestart = true
+        try {
+            dvrFolderPickerLauncher.launch(intent)
+        } catch (_: ActivityNotFoundException) {
+            pendingDvrFolderCallback = null
+            dvrPickerPendingAcrossRestart = false
+            viewModelProvider().showToast(activity.getString(R.string.err_folder_picker_unavailable))
+            onResult(null)
+        }
+    }
+
+    fun handleIncomingIntent(intent: Intent?, isNewIntent: Boolean) {
+        if (intent == null) return
+        val vm = viewModelProvider()
+        val isTvDevice = isTvDeviceProvider()
+        val shouldClear = intent.data != null || intent.action != Intent.ACTION_MAIN
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+            if (shouldClear) {
+                activity.setIntent(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER))
+            }
+            return
+        }
+        try {
+            when (intent.action) {
+                RecordingService.OPEN_LIBRARY -> {
+                    val tok = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_INTERNAL_TOKEN)
+                    if (!ReminderAlarmReceiver.verifyInternalIntentToken(activity, tok)) return
+                    if (isNewIntent) vm.closeSinglePlayer()
+                    vm.selectSection(NavSection.RECORDINGS)
+                    return
+                }
+                ReminderAlarmReceiver.ACTION_WATCH_REMINDER -> {
+                    val tok = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_INTERNAL_TOKEN)
+                    if (!ReminderAlarmReceiver.verifyInternalIntentToken(activity, tok)) return
+                    val reminderId = ReminderAlarmReceiver.extractReminderIdFromIntent(intent).orEmpty()
+                    val channelId = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_REMINDER_CHANNEL_ID).orEmpty()
+                    val gameId = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_REMINDER_GAME_ID).orEmpty()
+                    vm.handleReminderDeepLink(
+                        reminderId = reminderId,
+                        channelId = channelId,
+                        gameId = gameId,
+                    )
+                    return
+                }
+                MediaPlaybackService.ACTION_OPEN_PLAYER -> {
+                    return
+                }
+                MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH -> {
+                    handleMediaPlayFromSearchIntent(intent)
+                    return
+                }
+            }
+            when (val target = TvHomeChannelPublisher.parseDeepLink(intent.data)) {
+                is TvHomeChannelPublisher.DeepLinkTarget.Channel -> {
+                    vm.handleDeepLinkChannel(target.channelId)
+                }
+                is TvHomeChannelPublisher.DeepLinkTarget.Replay -> {
+                    vm.handleDeepLinkReplay(target.replayId)
+                }
+                is TvHomeChannelPublisher.DeepLinkTarget.Recording -> {
+                    vm.handleDeepLinkRecording(target.recordingId)
+                }
+                is TvHomeChannelPublisher.DeepLinkTarget.Catchup -> {
+                    vm.handleDeepLinkCatchup(target.channelId, target.startEpochSec)
+                }
+                is TvHomeChannelPublisher.DeepLinkTarget.Plex -> {
+                    vm.openPlexDeepLink(target.serverMachineId, target.ratingKey)
+                }
+                is TvHomeChannelPublisher.DeepLinkTarget.OfflineVod -> {
+                    vm.handleDeepLinkOfflineVod(target.downloadId)
+                }
+                TvHomeChannelPublisher.DeepLinkTarget.Home -> {
+                    if (isNewIntent && !vm.uiState.value.singlePlayer.isSinglePlayerOpen) {
+                        vm.selectSection(NavSection.TV_GUIDE)
+                    }
+                }
+                null -> {
+                    if (
+                        !isTvDevice &&
+                        isNewIntent &&
+                        intent.data == null &&
+                        !intent.hasCategory(Intent.CATEGORY_LAUNCHER) &&
+                        vm.uiState.value.cast.isConnected
+                    ) {
+                        vm.openCastRemotePlayer()
+                    }
+                }
+            }
+        } finally {
+            // Clear consumed launch/new-intent data & action so recreation (e.g. locale switch) won't replay it.
+            if (shouldClear) {
+                activity.setIntent(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER))
+            }
+        }
+    }
+
+    private fun handleMediaPlayFromSearchIntent(intent: Intent) {
+        val vm = viewModelProvider()
+        val isTvDevice = isTvDeviceProvider()
+        TvHomeChannelPublisher.parseDeepLink(intent.data)?.let { deepLink ->
+            when (deepLink) {
+                is TvHomeChannelPublisher.DeepLinkTarget.Channel -> vm.handleDeepLinkChannel(deepLink.channelId)
+                is TvHomeChannelPublisher.DeepLinkTarget.Replay -> vm.handleDeepLinkReplay(deepLink.replayId)
+                is TvHomeChannelPublisher.DeepLinkTarget.Recording -> vm.handleDeepLinkRecording(deepLink.recordingId)
+                is TvHomeChannelPublisher.DeepLinkTarget.Catchup -> vm.handleDeepLinkCatchup(deepLink.channelId, deepLink.startEpochSec)
+                is TvHomeChannelPublisher.DeepLinkTarget.Plex -> vm.openPlexDeepLink(deepLink.serverMachineId, deepLink.ratingKey)
+                is TvHomeChannelPublisher.DeepLinkTarget.OfflineVod -> vm.handleDeepLinkOfflineVod(deepLink.downloadId)
+                TvHomeChannelPublisher.DeepLinkTarget.Home -> vm.selectSection(NavSection.TV_GUIDE)
+            }
+            return
+        }
+        val request = parseMediaPlayFromSearchExtras(
+            action = intent.action,
+            mediaFocus = intent.getStringExtra(MediaStore.EXTRA_MEDIA_FOCUS),
+            queryExtra = intent.getStringExtra(SearchManager.QUERY),
+            titleExtra = intent.getStringExtra(MediaStore.EXTRA_MEDIA_TITLE),
+            textExtra = intent.getStringExtra(Intent.EXTRA_TEXT),
+            dataUriString = intent.data?.toString(),
+        ) ?: return
+
+        mediaSearchJob?.cancel()
+        mediaSearchJob = activity.lifecycleScope.launch {
+            val readyState = withTimeoutOrNull(8_000L) {
+                vm.uiState.first(::isCatalogReadyForVoiceSearch)
+            } ?: vm.uiState.value
+
+            val q = request.query
+            if (q.isBlank()) {
+                vm.selectSection(
+                    when {
+                        request.preferVod && readyState.showOnDemandTab -> NavSection.VOD_LIBRARY
+                        isTvDevice -> NavSection.TV_GUIDE
+                        else -> NavSection.ALL_CHANNELS
+                    },
+                )
+                return@launch
+            }
+
+            if (!request.preferVod) {
+                val matchedChannel = findBestSearchChannelMatch(readyState.visibleChannels, q)
+                if (matchedChannel != null) {
+                    vm.handleDeepLinkChannel(matchedChannel.channelId)
+                    return@launch
+                }
+                val epgHits = runSuspendCatching { vm.searchGuidePrograms(q, includeCatchupDays = 0, limit = 10) }
+                    .getOrDefault(emptyList())
+                val nowSec = System.currentTimeMillis() / 1000L
+                val liveHit = epgHits.firstOrNull { nowSec in it.program.startEpochSec..it.program.endEpochSec }
+                    ?: epgHits.firstOrNull()
+                if (liveHit != null) {
+                    vm.handleDeepLinkChannel(liveHit.channel.channelId)
+                    return@launch
+                }
+            }
+
+            val rules = ParentalGate.forExternalLauncher(readyState.parent)
+            if (!(rules.restricted && rules.lockReplays)) {
+                val replayMatch = readyState.sportsReplays.firstOrNull {
+                    it.title.contains(q, ignoreCase = true)
+                }
+                if (replayMatch != null) {
+                    vm.handleDeepLinkReplay(replayMatch.replayId)
+                    return@launch
+                }
+            }
+
+            if (readyState.showOnDemandTab) {
+                if (readyState.enabledModules.plex && readyState.plex.isConfigured) {
+                    vm.selectSection(NavSection.VOD_LIBRARY)
+                    vm.searchPlex(q)
+                    return@launch
+                }
+                if (readyState.enabledModules.jellyfin && readyState.jellyfin.isConfigured) {
+                    vm.selectSection(NavSection.VOD_LIBRARY)
+                    vm.updateJellyfinSearchQuery(q)
+                    return@launch
+                }
+                if (readyState.enabledModules.iptvVod && readyState.iptvVodEnabled) {
+                    vm.selectSection(NavSection.VOD_LIBRARY)
+                    vm.updateIptvVodSearchQuery(q)
+                    return@launch
+                }
+            }
+
+            if (isTvDevice) {
+                vm.store.openChannelSearch(q)
+            } else {
+                vm.selectSection(NavSection.ALL_CHANNELS)
+                vm.setDirectorySearchQuery(q)
+            }
+        }
+    }
+
+    private fun handleExternalPlayerActivityResult(resultCode: Int, data: Intent?) {
+        val snapshot = pendingExternalPlayerTarget
+        pendingExternalPlayerTarget = null
+        if (snapshot !is ExternalPlayerTargetSnapshot.ActiveTarget) return
+        val parsed = ExternalPlayerLauncher.parseActivityResult(resultCode, data) ?: return
+        val vm = viewModelProvider()
+        val target = snapshot.target
+        val profileId = snapshot.profileId
+        val effectivePosMs = parsed.positionMs.coerceAtLeast(0L)
+        val effectiveDurMs = parsed.durationMs.coerceAtLeast(0L)
+
+        when (target) {
+            is ActivePlaybackTarget.LiveChannel -> Unit
+            is ActivePlaybackTarget.ReplayVod -> {
+                vm.recordExternalWatchProgress(
+                    profileId = profileId,
+                    itemType = "replay",
+                    itemId = target.replay.replayId,
+                    title = target.replay.title,
+                    channelId = null,
+                    positionMs = effectivePosMs,
+                    durationMs = effectiveDurMs,
+                    completed = parsed.completed,
+                )
+            }
+            is ActivePlaybackTarget.CatchupProgram -> {
+                val itemId = "${target.channel.channelId}:${target.program.providerStartEpochSec()}"
+                val estDur = effectiveDurMs.takeIf { it > 0L }
+                    ?: ((target.program.endEpochSec - target.program.startEpochSec).coerceAtLeast(0L) * 1000L)
+                vm.recordExternalWatchProgress(
+                    profileId = profileId,
+                    itemType = "catchup",
+                    itemId = itemId,
+                    title = target.program.title,
+                    channelId = target.channel.channelId,
+                    positionMs = effectivePosMs,
+                    durationMs = estDur,
+                    completed = parsed.completed,
+                )
+            }
+            is ActivePlaybackTarget.IptvVodItem -> {
+                val itemId = target.episode?.id ?: target.item.id
+                val legacyKey = PlaybackProgressEntity.buildKey("vod", itemId)
+                val title = target.episode?.let { "${target.item.title} · S${it.seasonNumber}E${it.episodeNumber}" }
+                    ?: target.item.title
+                vm.recordExternalWatchProgress(
+                    profileId = profileId,
+                    itemType = "iptv_vod",
+                    itemId = itemId,
+                    title = title,
+                    channelId = target.item.categoryName.takeIf { it.isNotBlank() },
+                    positionMs = effectivePosMs,
+                    durationMs = effectiveDurMs,
+                    completed = parsed.completed,
+                    legacyKey = legacyKey,
+                )
+            }
+            is ActivePlaybackTarget.JellyfinItemTarget -> {
+                val curJf = vm.uiState.value.jellyfin
+                val sameSession = curJf.isConfigured &&
+                    vm.uiState.value.activeProfile.id == profileId &&
+                    curJf.userId == snapshot.jellyfinUserId &&
+                    curJf.serverUrl == snapshot.jellyfinServerUrl
+                if (sameSession) {
+                    vm.store.jellyfin.reportJellyfinProgressAsync(
+                        plan = target.plan,
+                        positionMs = effectivePosMs,
+                        isPaused = true,
+                        isTranscoding = target.usingTranscode,
+                        stopped = parsed.completed,
+                    )
+                }
+            }
+            is ActivePlaybackTarget.PlexItemTarget -> {
+                vm.viewModelScope.launch(Dispatchers.IO) {
+                    runSuspendCatching {
+                        vm.store.plexController.queueOfflineProgress(
+                            ratingKey = target.item.ratingKey,
+                            positionMs = effectivePosMs,
+                            durationMs = effectiveDurMs,
+                            markedWatched = parsed.completed,
+                            expectedProfileId = profileId,
+                            serverMachineIdOverride = snapshot.plexServerMachineId,
+                            userUuidOverride = snapshot.plexUserUuid,
+                        )
+                        if (vm.uiState.value.enabledModules.plex &&
+                            vm.store.plexController.flushOfflineProgressOutbox() > 0
+                        ) {
+                            withContext(Dispatchers.Main) {
+                                vm.store.loadPlexHomeHubs(forceRefresh = true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!parsed.completed && effectivePosMs > 0L && vm.uiState.value.activeProfile.id == profileId &&
+            vm.store.activeTarget == target && vm.uiState.value.singlePlayer.isSinglePlayerOpen
+        ) {
+            vm.seekToSinglePlayer(effectivePosMs)
+        }
+    }
+
+    companion object {
+        private const val KEY_PENDING_VOICE_SEARCH = "dialbird_pending_voice_search"
+        private const val KEY_PENDING_DVR_PICKER = "dialbird_pending_dvr_picker"
+
+        /**
+         * Cold-start readiness predicate for Assistant `MEDIA_PLAY_FROM_SEARCH` (APP-P1-2).
+         * Intentionally omits `|| !state.isSyncing` because `isSyncing` starts `false` before
+         * Room loads the catalog, which previously short-circuited cold-start voice queries.
+         */
+        internal fun isCatalogReadyForVoiceSearch(state: MainUiState): Boolean =
+            state.hasLoadedCatalog ||
+                state.visibleChannels.isNotEmpty() ||
+                state.showOnDemandTab
+
+        internal fun parseMediaPlayFromSearchExtras(
+            action: String?,
+            mediaFocus: String?,
+            queryExtra: String?,
+            titleExtra: String?,
+            textExtra: String?,
+            dataUriString: String?,
+        ): MainActivity.MediaPlaySearchRequest? {
+            if (action != MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH) return null
+            val uriFallback = dataUriString?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                runCatching {
+                    val uri = java.net.URI(raw)
+                    val queryParams = uri.rawQuery?.split('&')
+                        ?.mapNotNull { pair ->
+                            val idx = pair.indexOf('=')
+                            if (idx <= 0) {
+                                null
+                            } else {
+                                val k = java.net.URLDecoder.decode(pair.substring(0, idx), "UTF-8")
+                                val v = java.net.URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
+                                k to v
+                            }
+                        }?.toMap().orEmpty()
+                    queryParams["q"]
+                        ?: queryParams["query"]
+                        ?: uri.path?.trimEnd('/')?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                }.getOrNull()
+            }
+            val query = listOf(queryExtra, titleExtra, textExtra, uriFallback)
+                .firstOrNull { !it.isNullOrBlank() }
+                ?.trim()
+                .orEmpty()
+            val focus = mediaFocus?.trim().orEmpty()
+            val focusLower = focus.lowercase(Locale.ROOT)
+            val preferVod = "movie" in focusLower ||
+                "episode" in focusLower ||
+                "series" in focusLower ||
+                "tv-episode" in focusLower ||
+                focusLower == "vnd.android.cursor.item/video"
+            return MainActivity.MediaPlaySearchRequest(
+                query = query,
+                mediaFocus = focus,
+                preferVod = preferVod,
+            )
+        }
+
+        internal fun findBestSearchChannelMatch(
+            channels: List<ChannelEntity>,
+            query: String,
+        ): ChannelEntity? {
+            val clean = query.trim()
+            if (clean.isEmpty() || channels.isEmpty()) return null
+            val cleanLower = clean.lowercase(Locale.ROOT)
+            val queryNumber = cleanLower.removePrefix("channel").trim().toIntOrNull()
+            return channels.firstOrNull {
+                it.title.equals(clean, ignoreCase = true) ||
+                    it.callSign.equals(clean, ignoreCase = true) ||
+                    it.tvgName.equals(clean, ignoreCase = true)
+            } ?: queryNumber?.let { num ->
+                channels.firstOrNull { it.channelNumber == num }
+            } ?: channels.firstOrNull {
+                it.title.lowercase(Locale.ROOT).startsWith(cleanLower) ||
+                    it.callSign.lowercase(Locale.ROOT).startsWith(cleanLower)
+            } ?: channels.filter {
+                it.title.contains(clean, ignoreCase = true) ||
+                    it.network.contains(clean, ignoreCase = true)
+            }.singleOrNull()
+        }
+    }
+}

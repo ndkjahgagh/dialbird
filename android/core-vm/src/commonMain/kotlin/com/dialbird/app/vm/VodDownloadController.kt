@@ -39,6 +39,8 @@ import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodDownloadManager
 import com.dialbird.app.vod.VodEpisodeItem
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -51,7 +53,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import okio.Path.Companion.toPath
 
 /**
@@ -85,44 +86,48 @@ class VodDownloadController(
     private val activeSmartEvalTokens = SynchronizedVmMap<Long, Boolean>()
     private val nextSmartEvalToken = VmAtomicLong(0L)
     @Volatile private var smartSyncJob: Job? = null
+    private val managerCacheLock = SynchronizedObject()
     private var cachedManagerPair: Pair<String, VodDownloadManager>? = null
     private var cachedTranscoderPair: Pair<String, PlexTranscodeDownloader>? = null
-    private val plexJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     val vodDownloads: List<VodDownloadEntity> get() = ui.value.vodDownloads
 
     fun getOrCreateManager(): VodDownloadManager? {
         if (managerOverride != null) return managerOverride
         val dirPath = platform.downloadsDirPath()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val existing = cachedManagerPair
-        if (existing != null && existing.first == dirPath) return existing.second
-        val created = VodDownloadManager(
-            dao = db.vodDownloadDao(),
-            downloadsDir = dirPath.toPath(),
-            httpClient = httpClient,
-            secretProvider = secretStore,
-            ioDispatcher = ioDispatcher,
-            isWifiConnected = platform::isWifiConnected,
-            defaultMaxStorageBytes = platform.maxOfflineStorageBytes(),
-        )
-        cachedManagerPair = dirPath to created
-        return created
+        return synchronized(managerCacheLock) {
+            val existing = cachedManagerPair
+            if (existing != null && existing.first == dirPath) return@synchronized existing.second
+            val created = VodDownloadManager(
+                dao = db.vodDownloadDao(),
+                downloadsDir = dirPath.toPath(),
+                httpClient = httpClient,
+                secretProvider = secretStore,
+                ioDispatcher = ioDispatcher,
+                isWifiConnected = platform::isWifiConnected,
+                defaultMaxStorageBytes = platform.maxOfflineStorageBytes(),
+            )
+            cachedManagerPair = dirPath to created
+            created
+        }
     }
 
     fun getOrCreateTranscodeDownloader(): PlexTranscodeDownloader? {
         val dirPath = platform.downloadsDirPath()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val existing = cachedTranscoderPair
-        if (existing != null && existing.first == dirPath) return existing.second
-        val created = PlexTranscodeDownloader(
-            dao = db.vodDownloadDao(),
-            downloadsDir = dirPath.toPath(),
-            plexClient = plexClientFactory(),
-            ioDispatcher = ioDispatcher,
-            isWifiConnected = platform::isWifiConnected,
-            defaultMaxStorageBytes = platform.maxOfflineStorageBytes(),
-        )
-        cachedTranscoderPair = dirPath to created
-        return created
+        return synchronized(managerCacheLock) {
+            val existing = cachedTranscoderPair
+            if (existing != null && existing.first == dirPath) return@synchronized existing.second
+            val created = PlexTranscodeDownloader(
+                dao = db.vodDownloadDao(),
+                downloadsDir = dirPath.toPath(),
+                plexClient = plexClientFactory(),
+                ioDispatcher = ioDispatcher,
+                isWifiConnected = platform::isWifiConnected,
+                defaultMaxStorageBytes = platform.maxOfflineStorageBytes(),
+            )
+            cachedTranscoderPair = dirPath to created
+            created
+        }
     }
 
     private fun createSmartDownloadManager(): PlexSmartDownloadManager? {
@@ -617,6 +622,8 @@ class VodDownloadController(
                         markersJson = resolvedMarkersJson,
                         plexServerMachineId = resolvedMachineId,
                         plexUserUuid = resolvedUserUuid,
+                        effectiveSection = effectiveSection,
+                        effectiveRating = effectiveRating,
                     )
                 }
                 refreshDownloadsSnapshotForProfile(profileId)
@@ -653,7 +660,7 @@ class VodDownloadController(
                         seasonNumber = item.parentIndex ?: 0,
                         episodeNumber = item.index ?: 0,
                         title = title,
-                        subtitle = item.librarySectionTitle,
+                        subtitle = effectiveSection,
                         posterUrl = item.thumb,
                         streamRef = streamRef,
                         containerExt = containerExt,
@@ -783,7 +790,7 @@ class VodDownloadController(
 
     suspend fun upsertPlexSmartRule(rule: PlexDownloadRuleEntity) {
         val profileId = rule.profileId.ifBlank { ui.value.activeProfile.id }
-        if (ui.value.isMutationRestricted || profileId != ui.value.activeProfile.id) return
+        if (ControllerAccessPolicy.isMutationBlocked(ui.value) || profileId != ui.value.activeProfile.id) return
         val normalized = rule.copy(
             profileId = profileId,
             keepNextUnwatchedCount = rule.keepNextUnwatchedCount.coerceIn(1, 50),
@@ -803,7 +810,7 @@ class VodDownloadController(
         serverMachineId: String,
         seriesRatingKey: String,
     ) {
-        if (ui.value.isMutationRestricted || profileId != ui.value.activeProfile.id) return
+        if (ControllerAccessPolicy.isMutationBlocked(ui.value) || profileId != ui.value.activeProfile.id) return
         withContext(ioDispatcher) {
             db.plexDownloadRuleDao().deleteByKey(profileId, serverMachineId, seriesRatingKey)
         }
@@ -863,6 +870,16 @@ class VodDownloadController(
         return true
     }
 
+    private suspend fun cancelAndJoinSmartSyncJob() {
+        val sj = smartSyncJob ?: return
+        smartSyncJob = null
+        if (sj !== currentCoroutineContext()[Job]) {
+            sj.cancelAndJoin()
+        } else {
+            sj.cancel()
+        }
+    }
+
     fun pauseVodDownload(downloadId: String) {
         val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(downloadId) }.getOrNull() ?: return
         val initiatingProfile = ui.value.activeProfile.id
@@ -883,6 +900,9 @@ class VodDownloadController(
                 val wasSmartActive = activeSmartTransferIds.remove(cleanId) != null ||
                     (!wasManualActive && smartSyncJob?.isActive == true && existing.sourceId == "plex" &&
                         (existing.status == VodDownloadEntity.STATUS_DOWNLOADING || existing.status == VodDownloadEntity.STATUS_QUEUED))
+                if (wasSmartActive) {
+                    cancelAndJoinSmartSyncJob()
+                }
                 if (existing.sourceId == "plex" &&
                     existing.downloadMode != PlexDownloadMode.ORIGINAL.name &&
                     transcoder != null
@@ -890,15 +910,6 @@ class VodDownloadController(
                     transcoder.pause(cleanId)
                 } else {
                     manager?.pause(cleanId)
-                }
-                if (wasSmartActive) {
-                    smartSyncJob?.let { sj ->
-                        if (sj !== currentCoroutineContext()[Job]) {
-                            sj.cancelAndJoin()
-                        } else {
-                            sj.cancel()
-                        }
-                    }
                 }
                 true
             }
@@ -1053,7 +1064,7 @@ class VodDownloadController(
     }
 
     fun deleteVodDownload(downloadId: String) {
-        if (ui.value.isMutationRestricted) {
+        if (ControllerAccessPolicy.isMutationBlocked(ui.value)) {
             toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
             return
         }
@@ -1072,10 +1083,21 @@ class VodDownloadController(
                 if (entry.profileId != profileId || !OfflineDownloadPolicy.canDeleteOrPause(entry, ui.value)) {
                     return@withContext false
                 }
+                withContext(mainImmediate) {
+                    val sp = ui.value.singlePlayer
+                    if (playback.isSinglePlayerOpen() && sp.isOfflinePlayback &&
+                        (sp.title == entry.title || sp.activeChannelId == entry.downloadId)
+                    ) {
+                        playback.closeSinglePlayer()
+                    }
+                }
                 val wasManualActive = cancelAndJoinActiveJob(cleanId)
                 val wasSmartActive = activeSmartTransferIds.remove(cleanId) != null ||
                     (!wasManualActive && smartSyncJob?.isActive == true && entry.sourceId == "plex" &&
                         (entry.status == VodDownloadEntity.STATUS_DOWNLOADING || entry.status == VodDownloadEntity.STATUS_QUEUED))
+                if (wasSmartActive) {
+                    cancelAndJoinSmartSyncJob()
+                }
                 cancelEntryOrFallback(
                     cleanId = cleanId,
                     entry = entry,
@@ -1083,15 +1105,6 @@ class VodDownloadController(
                     transcoder = transcoder,
                     deleteRecordOnFallbackFailure = false,
                 )
-                if (wasSmartActive) {
-                    smartSyncJob?.let { sj ->
-                        if (sj !== currentCoroutineContext()[Job]) {
-                            sj.cancelAndJoin()
-                        } else {
-                            sj.cancel()
-                        }
-                    }
-                }
                 true
             }
             if (!mutated) {
@@ -1112,11 +1125,21 @@ class VodDownloadController(
         if (cleanProfileId.isEmpty()) return
         val manager = getOrCreateManager()
         val transcoder = getOrCreateTranscodeDownloader()
+        withContext(mainImmediate) {
+            if (ui.value.activeProfile.id == cleanProfileId &&
+                playback.isSinglePlayerOpen() &&
+                ui.value.singlePlayer.isOfflinePlayback
+            ) {
+                playback.closeSinglePlayer()
+            }
+        }
         withContext(ioDispatcher) {
+            cancelAndJoinSmartSyncJob()
             val entries = db.vodDownloadDao().getForProfile(cleanProfileId)
             for (entry in entries) {
                 val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(entry.downloadId) }.getOrNull()
                 if (cleanId != null) {
+                    activeSmartTransferIds.remove(cleanId)
                     cancelAndJoinActiveJob(cleanId)
                     cancelEntryOrFallback(
                         cleanId = cleanId,

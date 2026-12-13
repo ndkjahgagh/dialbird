@@ -13,6 +13,12 @@ internal expect fun platformActiveLocaleTag(): String
 
 internal expect val runtimePlatformName: String
 
+/** Monotonic OS uptime in milliseconds matching [platformOsBootCount]'s epoch. */
+internal expect fun platformOsElapsedRealtimeMs(): Long
+
+/** Non-negative OS boot token/count matching [platformOsElapsedRealtimeMs], or -1 when unavailable. */
+internal expect fun platformOsBootCount(): Int
+
 private val vmProcessStartMark = TimeSource.Monotonic.markNow()
 
 internal fun vmCurrentTimeMs(): Long = Clock.System.now().toEpochMilliseconds()

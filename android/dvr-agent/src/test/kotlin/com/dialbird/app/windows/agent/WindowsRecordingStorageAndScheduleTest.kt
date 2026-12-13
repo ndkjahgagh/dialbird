@@ -1,6 +1,7 @@
 package com.dialbird.app.windows.agent
 
 import com.dialbird.app.data.config.PairingTls
+import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
@@ -35,24 +36,6 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
 
 class WindowsRecordingStorageAndScheduleTest {
-
-    private fun createPinnedClient(expectedFp: String): OkHttpClient {
-        val tm = object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-                val cert = chain?.firstOrNull() ?: throw SecurityException("Missing cert")
-                if (!PairingTls.certificateFingerprint(cert).equals(expectedFp, ignoreCase = true)) {
-                    throw SecurityException("Fingerprint mismatch")
-                }
-            }
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-        }
-        val ctx = SSLContext.getInstance("TLS").apply { init(null, arrayOf(tm), null) }
-        return OkHttpClient.Builder()
-            .sslSocketFactory(ctx.socketFactory, tm)
-            .hostnameVerifier(HostnameVerifier { _, _ -> true })
-            .build()
-    }
 
     @Test
     fun recordingStorageSkipsLinkedSessionMediaAndPreservesItsTarget() {
@@ -269,6 +252,7 @@ class WindowsRecordingStorageAndScheduleTest {
             }
 
             seedCompanionOwner(paths)
+            seedSourceSecrets(paths, "win-src-1", SourceSecrets(playlistUrl = "http://203.0.113.55/list.m3u"))
             val port = server.start()
             val client = createPinnedClient(server.fingerprint)
             val base = "https://127.0.0.1:$port"

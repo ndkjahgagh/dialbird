@@ -1,0 +1,804 @@
+package com.dialbird.app.tvhome
+
+import android.annotation.SuppressLint
+import android.content.ContentResolver
+import android.content.ContentValues
+import android.content.Context
+import android.net.Uri
+import androidx.tvprovider.media.tv.TvContractCompat
+import androidx.tvprovider.media.tv.WatchNextProgram
+import com.dialbird.app.data.config.CredentialStore
+import com.dialbird.app.data.config.EnabledAppModules
+import com.dialbird.app.data.config.ModulePreferenceKeys
+import com.dialbird.app.data.config.ParentRules
+import com.dialbird.app.data.config.ParentalGate
+import com.dialbird.app.data.config.PlexConfig
+import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ChannelPrefEntity
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.ingest.LanArtworkOriginPolicy
+import com.dialbird.app.data.ingest.PeriodicSyncWorker
+import com.dialbird.app.plex.PlexClient
+import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.recording.Recording
+import com.dialbird.app.vm.ProfileController
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.util.Locale
+
+/**
+ * Publishes Dialbird's Android TV Watch Next shelf (IPTV/DVR/offline VOD and Plex Continue
+ * Watching), enforcing fail-closed parental/profile filtering, module gating, and off-mutex
+ * poster resolution with deterministic content-hash deduplication.
+ */
+@SuppressLint("RestrictedApi")
+internal object TvWatchNextPublisher {
+    private const val MAX_WATCH_NEXT = 12
+    private const val WATCH_NEXT_COMPLETE_PERCENT = 95L
+    private const val WATCH_NEXT_MIN_POSITION_MS = 15_000L
+
+    @Volatile private var lastWatchNextHash: String = ""
+    @Volatile private var lastPlexWatchNextHash: String = ""
+
+    fun invalidateWatchNextHashes() {
+        lastWatchNextHash = ""
+        lastPlexWatchNextHash = ""
+    }
+
+    fun isWatchNextItemModuleEnabled(
+        itemType: String,
+        iptvLiveEnabled: Boolean,
+        sportsEnabled: Boolean,
+        dvrEnabled: Boolean,
+        iptvVodEnabled: Boolean = true,
+        plexEnabled: Boolean = true,
+        offlineSourceType: String? = null,
+    ): Boolean = when (itemType.trim().lowercase(Locale.ROOT)) {
+        "recording", "dvr" -> iptvLiveEnabled && dvrEnabled
+        "replay", "vod" -> iptvLiveEnabled && sportsEnabled
+        "catchup", "channel", "live" -> iptvLiveEnabled
+        "iptv_vod" -> iptvVodEnabled
+        "offline_vod" -> when (offlineSourceType?.trim()?.lowercase(Locale.ROOT)) {
+            "plex" -> plexEnabled
+            "jellyfin" -> true
+            "iptv", "iptv_vod", "xtream", "m3u", "stalker", "dispatcharr" -> iptvVodEnabled
+            null, "" -> iptvVodEnabled || plexEnabled
+            else -> iptvVodEnabled || plexEnabled
+        }
+        else -> iptvLiveEnabled
+    }
+
+    /**
+     * Fail-closed profile filter for Watch Next candidates (`P0-15`).
+     * On Kids or group-restricted profiles, items with missing or unresolved `channelId` are
+     * rejected rather than passing open onto the shared Android TV launcher.
+     */
+    internal fun filterWatchNextForProfile(
+        items: List<PlaybackProgressEntity>,
+        activeProfile: UserProfileEntity?,
+        rules: ParentRules,
+        byIdForProfile: Map<String, ChannelEntity>,
+        channelPrefs: Map<String, ChannelPrefEntity>,
+        sourceTypes: Map<String, String>,
+        vodDownloadsById: Map<String, VodDownloadEntity> = emptyMap(),
+    ): List<PlaybackProgressEntity> {
+        if (activeProfile == null) return emptyList()
+        val isRestricted = rules.restricted ||
+            activeProfile.isKidsProfile ||
+            !activeProfile.allowedGroupsJson.isNullOrBlank()
+        return items.filter { item ->
+            if (item.itemType.equals("offline_vod", ignoreCase = true)) {
+                val dl = vodDownloadsById[item.itemId]
+                if (dl == null) {
+                    return@filter !isRestricted
+                }
+                if (dl.profileId != activeProfile.id) return@filter false
+                val category = dl.subtitle
+                val allowedByParent = ParentalGate.allowsVodCategory(category, rules)
+                val allowedByProfile = ProfileController.allowsVodCategory(category, activeProfile)
+                return@filter allowedByParent && allowedByProfile
+            }
+            val chId = item.channelId?.takeIf { it.isNotBlank() }
+            if (chId == null) {
+                return@filter !isRestricted
+            }
+            val ch = byIdForProfile[chId]
+            if (ch == null) {
+                return@filter !isRestricted
+            }
+            ProfileController.allowsChannel(
+                channel = ch,
+                profile = activeProfile,
+                customGroup = channelPrefs[ch.channelId]?.customGroup,
+                sourceType = sourceTypes[ch.sourceId],
+            )
+        }
+    }
+
+    fun selectEligibleWatchNextItems(
+        items: List<PlaybackProgressEntity>,
+        iptvLiveEnabled: Boolean = true,
+        sportsEnabled: Boolean = true,
+        dvrEnabled: Boolean = true,
+        maxItems: Int = MAX_WATCH_NEXT,
+        dismissedAtByKey: Map<String, Long> = emptyMap(),
+        iptvVodEnabled: Boolean = true,
+        plexEnabled: Boolean = true,
+        offlineSourceTypeByDownloadId: Map<String, String> = emptyMap(),
+    ): List<PlaybackProgressEntity> {
+        if (maxItems <= 0) return emptyList()
+        val seenKeys = HashSet<String>()
+        val seenTargets = HashSet<String>()
+        val selected = ArrayList<PlaybackProgressEntity>(minOf(items.size, maxItems))
+        for (item in items.sortedByDescending { it.updatedAtEpochMs }) {
+            val normKey = item.itemKey.trim()
+            if (normKey.isEmpty() || item.itemId.isBlank() || item.title.isBlank()) continue
+            val offlineOrigin = if (item.itemType.equals("offline_vod", ignoreCase = true)) {
+                offlineSourceTypeByDownloadId[item.itemId]
+            } else {
+                null
+            }
+            if (!isWatchNextItemModuleEnabled(
+                    itemType = item.itemType,
+                    iptvLiveEnabled = iptvLiveEnabled,
+                    sportsEnabled = sportsEnabled,
+                    dvrEnabled = dvrEnabled,
+                    iptvVodEnabled = iptvVodEnabled,
+                    plexEnabled = plexEnabled,
+                    offlineSourceType = offlineOrigin,
+                )
+            ) {
+                continue
+            }
+            if (item.positionMs <= 0L) continue
+            if (item.durationMs > 0L) {
+                val clampedPos = item.positionMs.coerceIn(0L, item.durationMs)
+                val pct = (clampedPos * 100L) / item.durationMs
+                if (pct >= WATCH_NEXT_COMPLETE_PERCENT) continue
+                if (item.durationMs > 60_000L && clampedPos < WATCH_NEXT_MIN_POSITION_MS) continue
+            } else if (item.positionMs < WATCH_NEXT_MIN_POSITION_MS) {
+                continue
+            }
+            val lowerKey = normKey.lowercase(Locale.ROOT)
+            val targetIdentity = resolveWatchNextTargetKey(item)
+            if (TvHomeDismissalStore.isWatchNextItemDismissed(item, targetIdentity, dismissedAtByKey)) continue
+            if (!seenKeys.add(lowerKey) || !seenTargets.add(targetIdentity)) continue
+            selected.add(item)
+            if (selected.size >= maxItems) break
+        }
+        return selected
+    }
+
+    fun isPlexEpisodeItem(item: PlexMediaItem): Boolean =
+        item.type.equals("episode", ignoreCase = true) || item.grandparentTitle.isNotBlank()
+
+    fun selectEligiblePlexWatchNextItems(
+        items: List<PlexMediaItem>,
+        rules: ParentRules,
+        maxItems: Int = MAX_WATCH_NEXT,
+        dismissedAtByKey: Map<String, Long> = emptyMap(),
+        serverMachineId: String = "",
+        activeProfile: UserProfileEntity? = null,
+    ): List<PlexMediaItem> {
+        if (maxItems <= 0) return emptyList()
+        val seenRatingKeys = HashSet<String>()
+        val selected = ArrayList<PlexMediaItem>(minOf(items.size, maxItems))
+        for (item in items) {
+            if (!ParentalGate.allowsVodCategory(item.librarySectionTitle, rules, contentRating = item.contentRating)) continue
+            if (activeProfile != null && !ProfileController.allowsVodCategory(item.librarySectionTitle, activeProfile)) continue
+            if (item.isWatched) continue
+            val cleanKey = item.ratingKey.trim()
+            if (cleanKey.isEmpty() || item.title.isBlank()) continue
+            val isEpisode = isPlexEpisodeItem(item)
+            if (item.viewOffsetMs <= 0L && !isEpisode) continue
+            if (item.durationMs > 0L && item.viewOffsetMs > 0L) {
+                val clampedOffset = item.viewOffsetMs.coerceIn(0L, item.durationMs)
+                val pct = (clampedOffset * 100L) / item.durationMs
+                if (pct >= WATCH_NEXT_COMPLETE_PERCENT) continue
+            }
+            if (TvHomeDismissalStore.isPlexItemDismissed(cleanKey, serverMachineId, dismissedAtByKey)) continue
+            if (!seenRatingKeys.add(cleanKey)) continue
+            selected.add(item)
+            if (selected.size >= maxItems) break
+        }
+        return selected
+    }
+
+    internal fun readIptvVodModuleEnabled(prefs: android.content.SharedPreferences): Boolean {
+        val raw = prefs.getString(ModulePreferenceKeys.KEY_ENABLED_APP_MODULES_JSON, null)
+            ?.takeIf { it.isNotBlank() }
+        if (raw != null) {
+            val decoded = runCatching {
+                TvHomeChannelPublisher.tvHomeJson.decodeFromString<EnabledAppModules>(raw)
+            }.getOrNull()
+            if (decoded != null) return decoded.iptvVod
+        }
+        return true
+    }
+
+    suspend fun publishWatchNext(
+        context: Context,
+        progressItems: List<PlaybackProgressEntity>,
+        recordings: List<Recording> = emptyList(),
+        allEnabledChannels: List<ChannelEntity> = emptyList(),
+        liveReplayIds: Set<String>? = null,
+        channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
+        channelsByIdOverride: Map<String, ChannelEntity>? = null,
+        channelsByFeedKey: Map<String, List<ChannelEntity>>? = null,
+        channelsByNormTitle: Map<String, List<ChannelEntity>>? = null,
+    ) = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        if (!TvHomeChannelPublisher.isTvHomeSupported(appContext)) return@withContext
+        TvHomeChannelPublisher.syncMutex.withLock {
+            runSuspendCatching {
+                ensureActive()
+                val prefs = appContext.getSharedPreferences(TvHomeChannelPublisher.PREFS_NAME, Context.MODE_PRIVATE)
+                val flags = PeriodicSyncWorker.readModuleFlags(prefs)
+                val iptvLiveEnabled = flags.iptvLive
+                val sportsEnabled = flags.sportsEnabled
+                val dvrEnabled = flags.dvrEnabled
+                val plexEnabled = flags.plexEnabled
+                val iptvVodEnabled = readIptvVodModuleEnabled(prefs)
+
+                val activeProfile = TvHomeChannelPublisher.resolveActiveProfile(appContext)
+                val db = DialbirdDatabase.getInstance(appContext)
+                val sourceTypes = db.playlistSourceDao().getEnabled().associate { it.id to it.sourceType }
+                val rules = TvHomeChannelPublisher.resolveExternalRules(appContext, activeProfile)
+                val resolver = appContext.contentResolver
+                val fallbackPoster = TvPosterCache.defaultBannerUri(appContext)
+                val profileProgressItems = progressItems.filter { activeProfile != null && it.profileId == activeProfile.id }
+                val byIdForProfile = channelsByIdOverride ?: allEnabledChannels.associateBy { it.channelId }
+                val hasOfflineItems = profileProgressItems.any { it.itemType.equals("offline_vod", ignoreCase = true) }
+                val vodDownloadsById = if (hasOfflineItems && activeProfile != null) {
+                    runSuspendCatching {
+                        db.vodDownloadDao().getForProfile(activeProfile.id).associateBy { it.downloadId }
+                    }.getOrDefault(emptyMap())
+                } else {
+                    emptyMap()
+                }
+                val offlineSourceTypes = vodDownloadsById.mapValues { (_, dl) ->
+                    when {
+                        dl.sourceId.equals("plex", ignoreCase = true) -> "plex"
+                        dl.sourceId.equals("jellyfin", ignoreCase = true) -> "jellyfin"
+                        else -> "iptv"
+                    }
+                }
+
+                val parentSafe = filterWatchNextForProfile(
+                    items = ParentalGate.filterContinueWatching(
+                        items = profileProgressItems,
+                        rules = rules,
+                        recordings = recordings,
+                        allEnabledChannels = allEnabledChannels,
+                        liveReplayIds = liveReplayIds,
+                        pruneMissingTargets = allEnabledChannels.isNotEmpty() || recordings.isNotEmpty() || liveReplayIds != null,
+                        excludeIptvVod = true,
+                        channelPrefs = channelPrefs,
+                        channelsByIdOverride = channelsByIdOverride,
+                        channelsByFeedKey = channelsByFeedKey,
+                        channelsByNormTitle = channelsByNormTitle,
+                    ),
+                    activeProfile = activeProfile,
+                    rules = rules,
+                    byIdForProfile = byIdForProfile,
+                    channelPrefs = channelPrefs,
+                    sourceTypes = sourceTypes,
+                    vodDownloadsById = vodDownloadsById,
+                ).filter { item ->
+                    if (!item.itemType.equals("offline_vod", ignoreCase = true)) return@filter true
+                    // Match excludeIptvVod=true semantics: never publish IPTV-origin offline_vod here.
+                    offlineSourceTypes[item.itemId] != "iptv"
+                }
+                val dismissedMap = TvHomeDismissalStore.readDismissedMap(
+                    appContext,
+                    TvHomeDismissalStore.PREF_WATCH_NEXT_DISMISSED_MAP,
+                )
+                val eligible = selectEligibleWatchNextItems(
+                    items = parentSafe,
+                    iptvLiveEnabled = iptvLiveEnabled,
+                    sportsEnabled = sportsEnabled,
+                    dvrEnabled = dvrEnabled,
+                    maxItems = MAX_WATCH_NEXT,
+                    dismissedAtByKey = dismissedMap,
+                    iptvVodEnabled = iptvVodEnabled,
+                    plexEnabled = plexEnabled,
+                    offlineSourceTypeByDownloadId = offlineSourceTypes,
+                )
+                if (dismissedMap.isNotEmpty() && eligible.isNotEmpty()) {
+                    val replayedKeys = eligible.flatMap { item ->
+                        listOf(
+                            TvHomeDismissalStore.normalizeDismissalKey(item.itemKey),
+                            TvHomeDismissalStore.normalizeDismissalKey(resolveWatchNextTargetKey(item)),
+                        )
+                    }.filter { it in dismissedMap }
+                    if (replayedKeys.isNotEmpty()) {
+                        TvHomeDismissalStore.writeDismissedMap(
+                            appContext,
+                            TvHomeDismissalStore.PREF_WATCH_NEXT_DISMISSED_MAP,
+                            TvHomeDismissalStore.pruneAndMergeDismissedMap(dismissedMap, keysToRemove = replayedKeys),
+                        )
+                    }
+                }
+
+                val desired = LinkedHashMap<String, ContentValues>()
+                for (item in eligible) {
+                    val (programType, deepLink) = resolveWatchNextTarget(item)
+                    val builder = WatchNextProgram.Builder()
+                        .setType(programType)
+                        .setWatchNextType(TvContractCompat.WatchNextPrograms.WATCH_NEXT_TYPE_CONTINUE)
+                        .setLastEngagementTimeUtcMillis(item.updatedAtEpochMs.coerceAtLeast(1L))
+                        .setTitle(item.title)
+                        .setPosterArtUri(fallbackPoster)
+                        .setPosterArtAspectRatio(TvContractCompat.PreviewPrograms.ASPECT_RATIO_16_9)
+                        .setIntentUri(deepLink)
+                        .setInternalProviderId(item.itemKey)
+
+                    if (item.durationMs > 0L) {
+                        val durMs = item.durationMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                        val posMs = item.positionMs.coerceIn(0L, item.durationMs).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                        builder.setDurationMillis(durMs)
+                        builder.setLastPlaybackPositionMillis(posMs)
+                    } else if (item.positionMs > 0L) {
+                        val posMs = item.positionMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                        builder.setLastPlaybackPositionMillis(posMs)
+                    }
+                    desired[item.itemKey] = builder.build().toContentValues()
+                }
+
+                val contentHash = TvHomeChannelPublisher.hashDesiredContent(desired)
+                if (contentHash == lastWatchNextHash) return@runSuspendCatching
+
+                ensureActive()
+                val existing = queryWatchNextPrograms(resolver)
+                val watchNextIdUpdates = LinkedHashMap<String, String>()
+                existing.forEach { (providerId, rowIds) ->
+                    rowIds.firstOrNull()?.let { rowId -> watchNextIdUpdates[rowId.toString()] = providerId }
+                }
+                var allSucceeded = true
+                for ((providerId, rowIds) in existing) {
+                    ensureActive()
+                    if (providerId !in desired && !(plexEnabled && providerId.startsWith(TvHomeChannelPublisher.PLEX_WATCH_NEXT_PREFIX))) {
+                        for (rowId in rowIds) {
+                            if (!TvHomeChannelPublisher.safeProviderDelete(resolver, TvContractCompat.buildWatchNextProgramUri(rowId))) {
+                                allSucceeded = false
+                            }
+                        }
+                    } else if (rowIds.size > 1 && !(plexEnabled && providerId.startsWith(TvHomeChannelPublisher.PLEX_WATCH_NEXT_PREFIX))) {
+                        for (dupId in rowIds.drop(1)) {
+                            if (!TvHomeChannelPublisher.safeProviderDelete(resolver, TvContractCompat.buildWatchNextProgramUri(dupId))) {
+                                allSucceeded = false
+                            }
+                        }
+                    }
+                }
+                for ((providerId, values) in desired) {
+                    ensureActive()
+                    val existingRowId = existing[providerId]?.firstOrNull()
+                    if (existingRowId != null) {
+                        if (!TvHomeChannelPublisher.safeProviderUpdate(resolver, TvContractCompat.buildWatchNextProgramUri(existingRowId), values)) {
+                            allSucceeded = false
+                        }
+                    } else {
+                        val insertedId = TvHomeChannelPublisher.safeProviderInsertAndParseId(
+                            resolver,
+                            TvContractCompat.WatchNextPrograms.CONTENT_URI,
+                            values,
+                        )
+                        if (insertedId == null) {
+                            allSucceeded = false
+                        } else if (insertedId > 0L) {
+                            watchNextIdUpdates[insertedId.toString()] = providerId
+                        }
+                    }
+                }
+                if (watchNextIdUpdates.isNotEmpty()) {
+                    TvHomeDismissalStore.recordProgramIdMappings(
+                        appContext,
+                        TvHomeDismissalStore.PREF_WATCH_NEXT_ID_MAP,
+                        watchNextIdUpdates,
+                    )
+                }
+                lastWatchNextHash = if (allSucceeded) contentHash else ""
+            }
+        }
+    }
+
+    private fun clearPlexWatchNextLocked(resolver: ContentResolver) {
+        val existing = queryWatchNextPrograms(resolver)
+        for ((providerId, rowIds) in existing) {
+            if (providerId.startsWith(TvHomeChannelPublisher.PLEX_WATCH_NEXT_PREFIX)) {
+                for (rowId in rowIds) {
+                    TvHomeChannelPublisher.safeProviderDelete(resolver, TvContractCompat.buildWatchNextProgramUri(rowId))
+                }
+            }
+        }
+        lastPlexWatchNextHash = ""
+    }
+
+    suspend fun clearPlexWatchNext(context: Context) = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        if (!TvHomeChannelPublisher.isTvHomeSupported(appContext)) return@withContext
+        TvHomeChannelPublisher.syncMutex.withLock {
+            runSuspendCatching {
+                clearPlexWatchNextLocked(appContext.contentResolver)
+            }
+        }
+    }
+
+    fun isPlexWatchNextSessionAuthorized(
+        plexConfig: PlexConfig,
+        latestCfg: PlexConfig?,
+        hasActiveProfile: Boolean,
+        plexModuleEnabled: Boolean,
+        rulesRestrictedLockedReplays: Boolean,
+    ): Boolean {
+        val effectiveToken = plexConfig.effectiveTokenForUser(strict = plexConfig.hasTrackedHomeUsers)
+        val latestToken = latestCfg?.effectiveTokenForUser(strict = latestCfg.hasTrackedHomeUsers).orEmpty()
+        return hasActiveProfile &&
+            plexModuleEnabled &&
+            plexConfig.isConfigured &&
+            !plexConfig.homeSessionLocked &&
+            effectiveToken.isNotBlank() &&
+            !rulesRestrictedLockedReplays &&
+            latestCfg?.isConfigured == true &&
+            !latestCfg.homeSessionLocked &&
+            latestCfg.serverMachineId == plexConfig.serverMachineId &&
+            latestCfg.activeHomeUserUuid.trim().equals(plexConfig.activeHomeUserUuid.trim(), ignoreCase = true) &&
+            latestToken.isNotBlank()
+    }
+
+    /**
+     * Pure deterministic deduplication hash for Plex Watch Next (`APP-P1-3`): excludes wall-clock
+     * `System.currentTimeMillis()` engagement timestamps so unchanged Plex shelves skip redundant
+     * TvProvider writes.
+     */
+    internal fun computePlexWatchNextDedupHash(
+        items: List<PlexMediaItem>,
+        serverId: String,
+        posterUriStrings: List<String>,
+        activeHomeUserUuid: String,
+        activeProfileId: String,
+    ): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        fun feed(s: String) {
+            md.update(s.toByteArray(Charsets.UTF_8))
+            md.update(0)
+        }
+        feed(serverId)
+        feed(activeHomeUserUuid.trim())
+        feed(activeProfileId)
+        items.forEachIndexed { idx, item ->
+            feed(idx.toString())
+            feed(item.ratingKey)
+            feed(item.type)
+            feed(item.title)
+            feed(item.grandparentTitle)
+            feed(item.parentIndex?.toString().orEmpty())
+            feed(item.index?.toString().orEmpty())
+            feed(item.summary.ifBlank { item.librarySectionTitle })
+            feed(item.viewOffsetMs.toString())
+            feed(item.durationMs.toString())
+            feed(item.lastViewedAt.toString())
+            feed(posterUriStrings.getOrNull(idx).orEmpty())
+        }
+        return md.digest().joinToString("") { String.format(Locale.US, "%02x", it) }
+    }
+
+    suspend fun publishPlexWatchNext(
+        context: Context,
+        items: List<PlexMediaItem>,
+        plexConfig: PlexConfig,
+    ) = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        if (!TvHomeChannelPublisher.isTvHomeSupported(appContext)) return@withContext
+
+        // Hoist network poster resolution OUTSIDE syncMutex (APP-P1-3) so up to 15s HTTP artwork
+        // downloads never stall concurrent TV Home broadcasts/syncs on syncMutex.
+        val prefs = appContext.getSharedPreferences(TvHomeChannelPublisher.PREFS_NAME, Context.MODE_PRIVATE)
+        val prePlexModuleEnabled = PeriodicSyncWorker.readModuleFlags(prefs).plexEnabled
+        val preActiveProfile = TvHomeChannelPublisher.resolveActiveProfile(appContext)
+        val preRules = TvHomeChannelPublisher.resolveExternalRules(appContext, preActiveProfile)
+        val effectiveToken = plexConfig.effectiveTokenForUser(strict = plexConfig.hasTrackedHomeUsers)
+        val preLatestCfg = runCatching { CredentialStore.getInstance(appContext).getPlexConfig() }.getOrNull()
+        val preAuthorized = isPlexWatchNextSessionAuthorized(
+            plexConfig = plexConfig,
+            latestCfg = preLatestCfg,
+            hasActiveProfile = preActiveProfile != null,
+            plexModuleEnabled = prePlexModuleEnabled,
+            rulesRestrictedLockedReplays = preRules.restricted && preRules.lockReplays,
+        )
+        val plexBase = plexConfig.lanBaseUrls.firstOrNull()
+            ?: plexConfig.tailscaleBaseUrls.firstOrNull()
+            ?: plexConfig.wanBaseUrls.firstOrNull()
+            ?: ""
+        val serverId = plexConfig.serverMachineId.ifBlank { "default" }
+        val fallbackPoster = TvPosterCache.defaultBannerUri(appContext)
+        val preResolvedPosters: Map<String, Uri> = if (preAuthorized) {
+            LanArtworkOriginPolicy.updateFromPlexConfig(plexConfig)
+            if (plexBase.isNotBlank() && effectiveToken.isNotBlank()) {
+                IptvHttpClient.setPlexArtworkAuth(plexBase, effectiveToken)
+            }
+            val dismissedPre = TvHomeDismissalStore.readDismissedMap(
+                appContext,
+                TvHomeDismissalStore.PREF_WATCH_NEXT_DISMISSED_MAP,
+            )
+            val eligiblePre = selectEligiblePlexWatchNextItems(
+                items = items,
+                rules = preRules,
+                maxItems = MAX_WATCH_NEXT,
+                dismissedAtByKey = dismissedPre,
+                serverMachineId = serverId,
+                activeProfile = preActiveProfile,
+            )
+            val artworkUrls = if (plexBase.isNotBlank()) {
+                eligiblePre.mapNotNull { item ->
+                    val rawThumb = item.thumb.ifBlank { item.grandparentThumb }.ifBlank { item.art }
+                    if (rawThumb.isBlank()) null else PlexClient.buildImageUrl(plexBase, rawThumb, token = "")
+                }
+            } else {
+                emptyList()
+            }
+            if (artworkUrls.isNotEmpty()) {
+                TvPosterCache.preResolvePosterUris(appContext, artworkUrls, fallbackPoster)
+            } else {
+                emptyMap()
+            }
+        } else {
+            emptyMap()
+        }
+
+        TvHomeChannelPublisher.syncMutex.withLock {
+            runSuspendCatching {
+                ensureActive()
+                val resolver = appContext.contentResolver
+                val plexModuleEnabled = PeriodicSyncWorker.readModuleFlags(prefs).plexEnabled
+                val activeProfile = TvHomeChannelPublisher.resolveActiveProfile(appContext)
+                val rules = TvHomeChannelPublisher.resolveExternalRules(appContext, activeProfile)
+                val latestCfg = runCatching { CredentialStore.getInstance(appContext).getPlexConfig() }.getOrNull()
+                val samePlexSession = isPlexWatchNextSessionAuthorized(
+                    plexConfig = plexConfig,
+                    latestCfg = latestCfg,
+                    hasActiveProfile = activeProfile != null,
+                    plexModuleEnabled = plexModuleEnabled,
+                    rulesRestrictedLockedReplays = rules.restricted && rules.lockReplays,
+                )
+                if (!samePlexSession) {
+                    clearPlexWatchNextLocked(resolver)
+                    return@runSuspendCatching
+                }
+
+                val dismissedWatchNext = TvHomeDismissalStore.readDismissedMap(
+                    appContext,
+                    TvHomeDismissalStore.PREF_WATCH_NEXT_DISMISSED_MAP,
+                )
+                val stillEligible = selectEligiblePlexWatchNextItems(
+                    items = items,
+                    rules = rules,
+                    maxItems = MAX_WATCH_NEXT,
+                    dismissedAtByKey = dismissedWatchNext,
+                    serverMachineId = serverId,
+                    activeProfile = activeProfile,
+                )
+
+                val baseTimeMs = System.currentTimeMillis()
+                val desired = LinkedHashMap<String, ContentValues>()
+                val posterUriStrings = ArrayList<String>(stillEligible.size)
+                stillEligible.forEachIndexed { idx, item ->
+                    val providerId = "${TvHomeChannelPublisher.PLEX_WATCH_NEXT_PREFIX}$serverId:${item.ratingKey}"
+                    val isEpisode = isPlexEpisodeItem(item)
+                    val programType = if (isEpisode) {
+                        TvContractCompat.PreviewPrograms.TYPE_TV_EPISODE
+                    } else {
+                        TvContractCompat.PreviewPrograms.TYPE_MOVIE
+                    }
+                    val title = if (isEpisode && item.grandparentTitle.isNotBlank()) {
+                        val epCode = if (item.parentIndex != null && item.index != null) {
+                            "S${item.parentIndex}E${item.index} · "
+                        } else {
+                            ""
+                        }
+                        "${item.grandparentTitle}: $epCode${item.title}"
+                    } else {
+                        item.title
+                    }
+                    val rawThumb = item.thumb.ifBlank { item.grandparentThumb }.ifBlank { item.art }
+                    val redactedPosterUrl = if (plexBase.isNotBlank() && rawThumb.isNotBlank()) {
+                        PlexClient.buildImageUrl(plexBase, rawThumb, token = "")
+                    } else {
+                        null
+                    }
+                    val posterUri = TvPosterCache.resolveCachedPosterUri(
+                        context = appContext,
+                        rawUrl = redactedPosterUrl,
+                        fallback = fallbackPoster,
+                        preResolved = preResolvedPosters,
+                        cacheOnly = true,
+                    )
+                    posterUriStrings.add(posterUri.toString())
+                    val watchNextType = if (item.viewOffsetMs > 0L) {
+                        TvContractCompat.WatchNextPrograms.WATCH_NEXT_TYPE_CONTINUE
+                    } else {
+                        TvContractCompat.WatchNextPrograms.WATCH_NEXT_TYPE_NEXT
+                    }
+                    val engagementMs = if (item.lastViewedAt > 0L) {
+                        item.lastViewedAt * 1_000L
+                    } else {
+                        (baseTimeMs - idx * 1_000L).coerceAtLeast(1L)
+                    }
+                    val builder = WatchNextProgram.Builder()
+                        .setType(programType)
+                        .setWatchNextType(watchNextType)
+                        .setLastEngagementTimeUtcMillis(engagementMs)
+                        .setTitle(title)
+                        .setDescription(item.summary.ifBlank { item.librarySectionTitle })
+                        .setPosterArtUri(posterUri)
+                        .setPosterArtAspectRatio(TvContractCompat.PreviewPrograms.ASPECT_RATIO_16_9)
+                        .setIntentUri(TvDeepLinkParser.plexDeepLink(serverId, item.ratingKey))
+                        .setInternalProviderId(providerId)
+
+                    if (item.durationMs > 0L) {
+                        val durMs = item.durationMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                        builder.setDurationMillis(durMs)
+                        if (item.viewOffsetMs > 0L) {
+                            val posMs = item.viewOffsetMs.coerceIn(0L, item.durationMs).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                            builder.setLastPlaybackPositionMillis(posMs)
+                        }
+                    } else if (item.viewOffsetMs > 0L) {
+                        val posMs = item.viewOffsetMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                        builder.setLastPlaybackPositionMillis(posMs)
+                    }
+                    desired[providerId] = builder.build().toContentValues()
+                }
+
+                val scopedHash = computePlexWatchNextDedupHash(
+                    items = stillEligible,
+                    serverId = serverId,
+                    posterUriStrings = posterUriStrings,
+                    activeHomeUserUuid = plexConfig.activeHomeUserUuid,
+                    activeProfileId = activeProfile?.id.orEmpty(),
+                )
+                if (scopedHash == lastPlexWatchNextHash) return@runSuspendCatching
+
+                ensureActive()
+                val existing = queryWatchNextPrograms(resolver)
+                val watchNextIdUpdates = LinkedHashMap<String, String>()
+                existing.forEach { (providerId, rowIds) ->
+                    rowIds.firstOrNull()?.let { rowId -> watchNextIdUpdates[rowId.toString()] = providerId }
+                }
+                var allSucceeded = true
+                for ((providerId, rowIds) in existing) {
+                    ensureActive()
+                    if (!providerId.startsWith(TvHomeChannelPublisher.PLEX_WATCH_NEXT_PREFIX)) continue
+                    if (providerId !in desired) {
+                        for (rowId in rowIds) {
+                            if (!TvHomeChannelPublisher.safeProviderDelete(resolver, TvContractCompat.buildWatchNextProgramUri(rowId))) {
+                                allSucceeded = false
+                            }
+                        }
+                    } else if (rowIds.size > 1) {
+                        for (dupId in rowIds.drop(1)) {
+                            if (!TvHomeChannelPublisher.safeProviderDelete(resolver, TvContractCompat.buildWatchNextProgramUri(dupId))) {
+                                allSucceeded = false
+                            }
+                        }
+                    }
+                }
+                for ((providerId, values) in desired) {
+                    ensureActive()
+                    val existingRowId = existing[providerId]?.firstOrNull()
+                    if (existingRowId != null) {
+                        if (!TvHomeChannelPublisher.safeProviderUpdate(resolver, TvContractCompat.buildWatchNextProgramUri(existingRowId), values)) {
+                            allSucceeded = false
+                        }
+                    } else {
+                        val insertedId = TvHomeChannelPublisher.safeProviderInsertAndParseId(
+                            resolver,
+                            TvContractCompat.WatchNextPrograms.CONTENT_URI,
+                            values,
+                        )
+                        if (insertedId == null) {
+                            allSucceeded = false
+                        } else if (insertedId > 0L) {
+                            watchNextIdUpdates[insertedId.toString()] = providerId
+                        }
+                    }
+                }
+                if (watchNextIdUpdates.isNotEmpty()) {
+                    TvHomeDismissalStore.recordProgramIdMappings(
+                        appContext,
+                        TvHomeDismissalStore.PREF_WATCH_NEXT_ID_MAP,
+                        watchNextIdUpdates,
+                    )
+                }
+                lastPlexWatchNextHash = if (allSucceeded) scopedHash else ""
+            }
+        }
+    }
+
+    internal fun resolveWatchNextTargetKey(item: PlaybackProgressEntity): String {
+        val type = item.itemType.lowercase(Locale.ROOT)
+        return when (type) {
+            "recording", "dvr" -> "recording:${item.itemId}"
+            "replay", "vod" -> "replay:${item.itemId}"
+            "offline_vod" -> "offline_vod:${item.itemId}"
+            "catchup" -> {
+                val chId = item.channelId?.takeIf { it.isNotBlank() }
+                val startSec = item.itemId.substringAfterLast(':').toLongOrNull()
+                if (chId != null && startSec != null && startSec > 0L) {
+                    "catchup:$chId:$startSec"
+                } else if (chId != null) {
+                    "channel:$chId"
+                } else {
+                    "replay:${item.itemId}"
+                }
+            }
+            "channel", "live" -> {
+                val targetId = item.channelId?.takeIf { it.isNotBlank() } ?: item.itemId
+                "channel:$targetId"
+            }
+            else -> {
+                val chId = item.channelId?.takeIf { it.isNotBlank() }
+                if (chId != null) "channel:$chId" else "replay:${item.itemId}"
+            }
+        }
+    }
+
+    internal fun resolveWatchNextTarget(item: PlaybackProgressEntity): Pair<Int, Uri> {
+        return when (item.itemType.lowercase(Locale.ROOT)) {
+            "recording", "dvr" -> TvContractCompat.PreviewPrograms.TYPE_TV_EPISODE to TvDeepLinkParser.recordingDeepLink(item.itemId)
+            "replay", "vod" -> TvContractCompat.PreviewPrograms.TYPE_EVENT to TvDeepLinkParser.replayDeepLink(item.itemId)
+            "offline_vod" -> TvContractCompat.PreviewPrograms.TYPE_MOVIE to TvDeepLinkParser.offlineVodDeepLink(item.itemId)
+            "catchup" -> {
+                val chId = item.channelId?.takeIf { it.isNotBlank() }
+                val startSec = item.itemId.substringAfterLast(':').toLongOrNull()
+                if (chId != null && startSec != null && startSec > 0L) {
+                    TvContractCompat.PreviewPrograms.TYPE_TV_EPISODE to TvDeepLinkParser.catchupDeepLink(chId, startSec)
+                } else if (chId != null) {
+                    TvContractCompat.PreviewPrograms.TYPE_CHANNEL to TvDeepLinkParser.channelDeepLink(chId)
+                } else {
+                    TvContractCompat.PreviewPrograms.TYPE_EVENT to TvDeepLinkParser.replayDeepLink(item.itemId)
+                }
+            }
+            "channel", "live" -> {
+                val targetId = item.channelId?.takeIf { it.isNotBlank() } ?: item.itemId
+                TvContractCompat.PreviewPrograms.TYPE_CHANNEL to TvDeepLinkParser.channelDeepLink(targetId)
+            }
+            else -> {
+                val chId = item.channelId?.takeIf { it.isNotBlank() }
+                if (chId != null) {
+                    TvContractCompat.PreviewPrograms.TYPE_CHANNEL to TvDeepLinkParser.channelDeepLink(chId)
+                } else {
+                    TvContractCompat.PreviewPrograms.TYPE_EVENT to TvDeepLinkParser.replayDeepLink(item.itemId)
+                }
+            }
+        }
+    }
+
+    private fun queryWatchNextPrograms(resolver: ContentResolver): Map<String, List<Long>> {
+        val result = LinkedHashMap<String, MutableList<Long>>()
+        val projection = arrayOf(
+            TvContractCompat.WatchNextPrograms._ID,
+            TvContractCompat.WatchNextPrograms.COLUMN_INTERNAL_PROVIDER_ID,
+        )
+        runCatching {
+            resolver.query(TvContractCompat.WatchNextPrograms.CONTENT_URI, projection, null, null, null)?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (cursor.isNull(0)) continue
+                    val rowId = cursor.getLong(0)
+                    val providerId = if (cursor.isNull(1)) "" else cursor.getString(1).orEmpty()
+                    if (providerId.isNotBlank()) {
+                        result.getOrPut(providerId) { ArrayList(1) }.add(rowId)
+                    }
+                }
+            }
+        }
+        return result
+    }
+}

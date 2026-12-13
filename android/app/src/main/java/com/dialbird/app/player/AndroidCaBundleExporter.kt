@@ -9,12 +9,14 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Exports Android system/user CA certificates into a pure PEM bundle (`tls-ca-file`) once off
@@ -23,6 +25,10 @@ import java.util.Locale
  * Checks `/apex/com.android.conscrypt/cacerts` first, falls back to `/system/etc/security/cacerts`,
  * and merges `KeyStore.getInstance("AndroidCAStore")` when available, deduplicating certificates
  * and stripping any OpenSSL human-readable headers so mbedtls receives strictly pure PEM blocks.
+ *
+ * Hardens temp PEM permissions to owner-only (`0600`) prior to atomic rename and caches validated
+ * bundle paths in memory per process boot (invalidating only if the cached file disappears) so
+ * repeated fallback opens never re-scan system CA directories.
  */
 internal class AndroidCaBundleExporter(
     private val outputFile: File,
@@ -47,7 +53,20 @@ internal class AndroidCaBundleExporter(
         ) : CaBundleResult
     }
 
+    private data class ProcessCacheKey(
+        val outputPath: String,
+        val apexPath: String,
+        val systemPath: String,
+        val includeUserCAs: Boolean,
+    )
+
     private val mutex = Mutex()
+    private val cacheKey: ProcessCacheKey = ProcessCacheKey(
+        outputPath = canonicalOrAbsolutePath(outputFile),
+        apexPath = canonicalOrAbsolutePath(apexConscryptDir),
+        systemPath = canonicalOrAbsolutePath(systemCacertsDir),
+        includeUserCAs = includeUserCAs,
+    )
 
     @Volatile
     private var cachedSuccess: CaBundleResult.Success? = null
@@ -58,18 +77,28 @@ internal class AndroidCaBundleExporter(
     internal val exportAttempts: Int
         get() = exportAttemptsCount
 
-    suspend fun ensureCaBundlePem(): CaBundleResult {
+    private fun lookupValidCachedSuccess(): CaBundleResult.Success? {
         cachedSuccess?.let { existing ->
             if (existing.pemFile.isFile && existing.pemFile.length() > 0L) {
                 return existing
             }
+            cachedSuccess = null
+            processCache.remove(cacheKey, existing)
         }
-        return mutex.withLock {
-            cachedSuccess?.let { existing ->
-                if (existing.pemFile.isFile && existing.pemFile.length() > 0L) {
-                    return@withLock existing
-                }
+        processCache[cacheKey]?.let { processExisting ->
+            if (processExisting.pemFile.isFile && processExisting.pemFile.length() > 0L) {
+                cachedSuccess = processExisting
+                return processExisting
             }
+            processCache.remove(cacheKey, processExisting)
+        }
+        return null
+    }
+
+    suspend fun ensureCaBundlePem(): CaBundleResult {
+        lookupValidCachedSuccess()?.let { return it }
+        return mutex.withLock {
+            lookupValidCachedSuccess()?.let { return@withLock it }
             withContext(ioDispatcher) {
                 exportAttemptsCount++
                 val result = runCatching { exportBlocking() }.getOrElse { err ->
@@ -77,8 +106,10 @@ internal class AndroidCaBundleExporter(
                 }
                 if (result is CaBundleResult.Success) {
                     cachedSuccess = result
+                    processCache[cacheKey] = result
                 } else {
                     cachedSuccess = null
+                    processCache.remove(cacheKey)
                 }
                 result
             }
@@ -144,6 +175,7 @@ internal class AndroidCaBundleExporter(
         val tmpFile = Files.createTempFile(targetParent.toPath(), "${outputFile.name}.", ".tmp").toFile()
         val encoder = Base64.getMimeEncoder(PEM_LINE_LENGTH, PEM_LINE_SEPARATOR)
         try {
+            hardenOwnerOnlyPermissions(tmpFile)
             tmpFile.outputStream().bufferedWriter(Charsets.US_ASCII).use { writer ->
                 for (cert in uniqueCerts.values) {
                     writer.write(PEM_BEGIN)
@@ -159,6 +191,8 @@ internal class AndroidCaBundleExporter(
                 runCatching { tmpFile.delete() }
                 return CaBundleResult.Failure("Exported CA bundle file was empty")
             }
+            // Enforce owner-only 0600 permissions before atomic rename into final bundle path.
+            hardenOwnerOnlyPermissions(tmpFile)
             moveReplacing(tmpFile, outputFile)
         } catch (t: Throwable) {
             runCatching { tmpFile.delete() }
@@ -240,6 +274,32 @@ internal class AndroidCaBundleExporter(
         private val PEM_BLOCK_REGEX = Regex(
             """-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END CERTIFICATE-----""",
         )
+        private val OWNER_ONLY_POSIX_PERMS = PosixFilePermissions.fromString("rw-------")
+        private val processCache = ConcurrentHashMap<ProcessCacheKey, CaBundleResult.Success>()
+
+        private fun canonicalOrAbsolutePath(file: File): String =
+            runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+
+        internal fun clearProcessCacheForTest() {
+            processCache.clear()
+        }
+
+        /**
+         * Restricts [file] to owner-only read/write (`0600`) using `java.io.File` permission
+         * toggles plus POSIX permissions where supported.
+         */
+        internal fun hardenOwnerOnlyPermissions(file: File): Boolean {
+            val clearRead = runCatching { file.setReadable(false, false) }.getOrDefault(false)
+            val clearWrite = runCatching { file.setWritable(false, false) }.getOrDefault(false)
+            runCatching { file.setExecutable(false, false) }
+            val ownerRead = runCatching { file.setReadable(true, true) }.getOrDefault(false)
+            val ownerWrite = runCatching { file.setWritable(true, true) }.getOrDefault(false)
+            val posixOk = runCatching {
+                Files.setPosixFilePermissions(file.toPath(), OWNER_ONLY_POSIX_PERMS)
+                true
+            }.getOrDefault(false)
+            return posixOk || (clearRead && clearWrite && ownerRead && ownerWrite)
+        }
 
         private fun loadDefaultAndroidCaStore(): KeyStore? = runCatching {
             KeyStore.getInstance("AndroidCAStore").apply { load(null) }

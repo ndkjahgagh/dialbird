@@ -27,6 +27,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDefaults
+import androidx.compose.material3.DisplayMode
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.material3.TimePicker
@@ -185,10 +186,15 @@ fun AdaptiveDialogScaffold(
         var initialFocusApplied by remember(targetInitialFocus) { mutableStateOf(false) }
         LaunchedEffect(targetInitialFocus, isTv, isKeyboardMode, windowInfo.isWindowFocused) {
             if ((isTv || isKeyboardMode) && targetInitialFocus != null && !initialFocusApplied) {
-                withFrameNanos { }
-                val ok = runCatching { targetInitialFocus.requestFocus() }.getOrDefault(false)
-                if (ok && windowInfo.isWindowFocused) {
-                    initialFocusApplied = true
+                val maxAttempts = if (windowInfo.isWindowFocused) 5 else 1
+                repeat(maxAttempts) {
+                    if (initialFocusApplied) return@repeat
+                    withFrameNanos { }
+                    val ok = runCatching { targetInitialFocus.requestFocus() }.getOrDefault(false)
+                    if (ok && windowInfo.isWindowFocused) {
+                        initialFocusApplied = true
+                        return@repeat
+                    }
                 }
             }
         }
@@ -506,10 +512,15 @@ fun DialbirdDatePickerDialog(
     onDateSelected: (LocalDate) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val isTv = LocalIsTvDevice.current
+    val isKeyboardMode = LocalInputModeManager.current.inputMode == InputMode.Keyboard
     val initialUtcMs = remember(initialDate) {
         initialDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
     }
-    val pickerState = rememberDatePickerState(initialSelectedDateMillis = initialUtcMs)
+    val pickerState = rememberDatePickerState(
+        initialSelectedDateMillis = initialUtcMs,
+        initialDisplayMode = if (isTv || isKeyboardMode) DisplayMode.Input else DisplayMode.Picker,
+    )
     val palette = LocalDialbirdColors.current
     val cancelFocus = remember { FocusRequester() }
     AdaptiveDialogScaffold(
@@ -585,18 +596,25 @@ fun DialbirdTimePickerDialog(
     onTimeSelected: (hour: Int, minute: Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val isTv = LocalIsTvDevice.current
+    val isKeyboardMode = LocalInputModeManager.current.inputMode == InputMode.Keyboard
+    val useStepperPicker = isTv || isKeyboardMode
+    var stepHour by remember(initialHour) { mutableStateOf(initialHour.coerceIn(0, 23)) }
+    var stepMinute by remember(initialMinute) { mutableStateOf(initialMinute.coerceIn(0, 59)) }
     val pickerState = rememberTimePickerState(
         initialHour = initialHour.coerceIn(0, 23),
         initialMinute = initialMinute.coerceIn(0, 59),
         is24Hour = is24Hour,
     )
     val palette = LocalDialbirdColors.current
-    val cancelFocus = remember { FocusRequester() }
+    val initialFocus = remember { FocusRequester() }
+    val hourLabel = stringResource(Res.string.settings_picker_hour_label)
+    val minuteLabel = stringResource(Res.string.settings_picker_minute_label)
     AdaptiveDialogScaffold(
         title = title,
         onDismissRequest = onDismiss,
         maxWidth = 380.dp,
-        initialFocusRequester = cancelFocus,
+        initialFocusRequester = initialFocus,
         footer = {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
@@ -605,41 +623,139 @@ fun DialbirdTimePickerDialog(
             ) {
                 DialbirdActionPill(
                     label = stringResource(Res.string.common_cancel),
-                    focusRequester = cancelFocus,
+                    focusRequester = if (useStepperPicker) null else initialFocus,
                     onClick = onDismiss,
                 )
                 DialbirdActionPill(
                     label = stringResource(Res.string.common_confirm),
                     selected = true,
                     accentTint = DialbirdGold,
-                    onClick = { onTimeSelected(pickerState.hour, pickerState.minute) },
+                    onClick = {
+                        if (useStepperPicker) {
+                            onTimeSelected(stepHour, stepMinute)
+                        } else {
+                            onTimeSelected(pickerState.hour, pickerState.minute)
+                        }
+                    },
                 )
             }
         },
     ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            TimePicker(
-                state = pickerState,
-                colors = TimePickerDefaults.colors(
-                    clockDialColor = DialbirdCardSurfaceFocused,
-                    clockDialSelectedContentColor = if (palette.isDark) Color(0xFF0A110E) else palette.onAccent,
-                    clockDialUnselectedContentColor = palette.textPrimary,
-                    selectorColor = palette.accent,
-                    containerColor = palette.card,
-                    periodSelectorBorderColor = palette.borderSubtle,
-                    periodSelectorSelectedContainerColor = palette.accent,
-                    periodSelectorUnselectedContainerColor = palette.pillIdle,
-                    periodSelectorSelectedContentColor = if (palette.isDark) Color(0xFF0A110E) else palette.onAccent,
-                    periodSelectorUnselectedContentColor = palette.textMuted,
-                    timeSelectorSelectedContainerColor = palette.cardFocused,
-                    timeSelectorUnselectedContainerColor = palette.pillIdle,
-                    timeSelectorSelectedContentColor = palette.accentText,
-                    timeSelectorUnselectedContentColor = palette.textPrimary,
-                ),
-            )
+        if (useStepperPicker) {
+            val isPm = stepHour >= 12
+            val displayHour = if (is24Hour) {
+                stepHour.toString().padStart(2, '0')
+            } else {
+                val h12 = stepHour % 12
+                (if (h12 == 0) 12 else h12).toString().padStart(2, '0')
+            }
+            val displayMinute = stepMinute.toString().padStart(2, '0')
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = if (is24Hour) "$displayHour:$displayMinute" else "$displayHour:$displayMinute ${if (isPm) "PM" else "AM"}",
+                    color = DialbirdWhite,
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.Bold,
+                    style = com.dialbird.app.ui.theme.TabularTextStyle,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(hourLabel, color = DialbirdTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        DialbirdActionPill(
+                            label = "+",
+                            contentDescription = stringResource(Res.string.settings_picker_increase_a11y, hourLabel),
+                            focusRequester = initialFocus,
+                        ) {
+                            stepHour = (stepHour + 1) % 24
+                        }
+                        Text(
+                            text = displayHour,
+                            color = DialbirdWhite,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            style = com.dialbird.app.ui.theme.TabularTextStyle,
+                        )
+                        DialbirdActionPill(
+                            label = "−",
+                            contentDescription = stringResource(Res.string.settings_picker_decrease_a11y, hourLabel),
+                        ) {
+                            stepHour = (stepHour + 23) % 24
+                        }
+                    }
+                    Text(":", color = DialbirdTextMuted, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(minuteLabel, color = DialbirdTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        DialbirdActionPill(
+                            label = "+",
+                            contentDescription = stringResource(Res.string.settings_picker_increase_a11y, minuteLabel),
+                        ) {
+                            stepMinute = (stepMinute + 1) % 60
+                        }
+                        Text(
+                            text = displayMinute,
+                            color = DialbirdWhite,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            style = com.dialbird.app.ui.theme.TabularTextStyle,
+                        )
+                        DialbirdActionPill(
+                            label = "−",
+                            contentDescription = stringResource(Res.string.settings_picker_decrease_a11y, minuteLabel),
+                        ) {
+                            stepMinute = (stepMinute + 59) % 60
+                        }
+                    }
+                    if (!is24Hour) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            DialbirdActionPill(
+                                label = "AM",
+                                selected = !isPm,
+                            ) {
+                                if (isPm) stepHour -= 12
+                            }
+                            DialbirdActionPill(
+                                label = "PM",
+                                selected = isPm,
+                            ) {
+                                if (!isPm) stepHour += 12
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                TimePicker(
+                    state = pickerState,
+                    colors = TimePickerDefaults.colors(
+                        clockDialColor = DialbirdCardSurfaceFocused,
+                        clockDialSelectedContentColor = if (palette.isDark) Color(0xFF0A110E) else palette.onAccent,
+                        clockDialUnselectedContentColor = palette.textPrimary,
+                        selectorColor = palette.accent,
+                        containerColor = palette.card,
+                        periodSelectorBorderColor = palette.borderSubtle,
+                        periodSelectorSelectedContainerColor = palette.accent,
+                        periodSelectorUnselectedContainerColor = palette.pillIdle,
+                        periodSelectorSelectedContentColor = if (palette.isDark) Color(0xFF0A110E) else palette.onAccent,
+                        periodSelectorUnselectedContentColor = palette.textMuted,
+                        timeSelectorSelectedContainerColor = palette.cardFocused,
+                        timeSelectorUnselectedContainerColor = palette.pillIdle,
+                        timeSelectorSelectedContentColor = palette.accentText,
+                        timeSelectorUnselectedContentColor = palette.textPrimary,
+                    ),
+                )
+            }
         }
     }
 }

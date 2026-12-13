@@ -1,6 +1,7 @@
 package com.dialbird.app.player
 
 import com.dialbird.app.data.config.DoviProfile7Mode
+import com.dialbird.app.data.config.LiveTimeshiftPolicy
 import com.dialbird.app.data.config.PlexAudioPassthroughCodec
 import com.dialbird.app.data.config.PlexSubtitlePolicy
 import kotlinx.serialization.Serializable
@@ -275,11 +276,18 @@ data class PlayerEngineConfig(
         get() = pgsHdrBrightnessPercent.coerceIn(MIN_PGS_HDR_BRIGHTNESS_PERCENT, MAX_PGS_HDR_BRIGHTNESS_PERCENT)
 
     fun normalized(): PlayerEngineConfig = copy(
+        audioSyncOffsetMs = audioSyncOffsetMs.coerceIn(MIN_AUDIO_SYNC_OFFSET_MS, MAX_AUDIO_SYNC_OFFSET_MS),
+        multiViewTileCount = multiViewTileCount.coerceIn(1, MAX_MULTI_VIEW_TILE_COUNT),
+        liveBackBufferMs = liveBackBufferMs.coerceIn(0, PlaybackConstants.MAX_LIVE_BACK_BUFFER_MS),
+        liveTimeshiftSec = liveTimeshiftSec.coerceIn(0, LiveTimeshiftPolicy.RAM_MAX_SEC),
         audioGainPercent = clampedAudioGainPercent,
         pgsHdrBrightnessPercent = clampedPgsHdrBrightnessPercent,
     )
 
     companion object {
+        const val MIN_AUDIO_SYNC_OFFSET_MS: Int = -1_000
+        const val MAX_AUDIO_SYNC_OFFSET_MS: Int = 1_000
+        const val MAX_MULTI_VIEW_TILE_COUNT: Int = 4
         const val MIN_PGS_HDR_BRIGHTNESS_PERCENT: Int = 30
         const val MAX_PGS_HDR_BRIGHTNESS_PERCENT: Int = 100
         val DEFAULT_PLEX_PASSTHROUGH_CODECS: Set<PlexAudioPassthroughCodec> = setOf(
@@ -312,8 +320,9 @@ data class DeviceCapabilitySnapshot(
 ) {
     fun directPlayVideoCodecs(): List<String> {
         val ordered = listOf("h264", "hevc", "vp9", "vp8", "av1", "mpeg2video", "vvc", "vc1")
+        val normalizedVideo = videoCodecs.mapTo(HashSet(videoCodecs.size)) { it.trim().lowercase() }
         val filtered = ordered.filter { codec ->
-            codec in videoCodecs ||
+            codec in normalizedVideo ||
                 (codec == "vvc" && supportsVvcHardware) ||
                 (codec == "vc1" && supportsVc1Hardware)
         }
@@ -323,10 +332,13 @@ data class DeviceCapabilitySnapshot(
     fun directPlayAudioCodecs(ffmpegAudioAvailable: Boolean): List<String> {
         val out = LinkedHashSet<String>()
         out.addAll(listOf("aac", "mp3", "flac", "opus", "vorbis", "pcm", "xhe-aac"))
+        val normalizedPassthrough = passthroughAudioCodecs
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
         if (!bluetoothAudioActive) {
-            out.addAll(passthroughAudioCodecs)
+            out.addAll(normalizedPassthrough)
         }
-        if (supportsSpatializer || "iamf" in passthroughAudioCodecs) {
+        if (supportsSpatializer || (!bluetoothAudioActive && "iamf" in normalizedPassthrough)) {
             out.add("iamf")
         }
         if (ffmpegAudioAvailable) {

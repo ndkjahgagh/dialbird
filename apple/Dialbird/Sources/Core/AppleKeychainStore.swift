@@ -5,9 +5,10 @@ import DialbirdCore
 
 /// Keychain-backed secret storage conforming to KMP [AppleKeychainStringStore].
 /// Stores IPTV credentials, SMB NAS passwords, Jellyfin tokens, and paired LAN Companion keys.
-enum AppleKeychainError: Error, LocalizedError, Equatable {
+enum AppleKeychainError: Error, LocalizedError, Equatable, Sendable {
     case unexpectedStatus(operation: String, status: OSStatus)
     case stringEncodingFailed
+    case utf8DecodingFailed
 
     var errorDescription: String? {
         switch self {
@@ -15,11 +16,21 @@ enum AppleKeychainError: Error, LocalizedError, Equatable {
             return "Keychain \(operation) failed with status \(status)."
         case .stringEncodingFailed:
             return "Unable to encode string value for Keychain storage."
+        case .utf8DecodingFailed:
+            return "Stored Keychain item is not valid UTF-8."
         }
     }
 }
 
-final class AppleKeychainStore: NSObject, AppleKeychainStringStore {
+/// Distinguishes "item genuinely absent" (`errSecItemNotFound`) from transient OS errors or
+/// unreadable/corrupt stored payloads so callers never silently treat read errors as unconfigured.
+enum AppleKeychainReadResult: Equatable, Sendable {
+    case found(String)
+    case notFound
+    case failure(AppleKeychainError)
+}
+
+final class AppleKeychainStore: NSObject, AppleKeychainStringStore, @unchecked Sendable {
     private static let logger = Logger(subsystem: "com.dialbird.app", category: "Keychain")
     private let service: String
     private let lock = NSLock()
@@ -42,9 +53,8 @@ final class AppleKeychainStore: NSObject, AppleKeychainStringStore {
         return query
     }
 
-    func getString(key: String) -> String? {
+    func readStringResult(forKey key: String) -> AppleKeychainReadResult {
         lock.lock()
-        defer { lock.unlock() }
         var query = baseQuery(forKey: key)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -52,19 +62,40 @@ final class AppleKeychainStore: NSObject, AppleKeychainStringStore {
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecItemNotFound {
-            return nil
+            lock.unlock()
+            return .notFound
         }
         guard status == errSecSuccess else {
             if Self.isCorruptionStatus(status) {
                 corruptionDetected = true
             }
-            return nil
+            let err = AppleKeychainError.unexpectedStatus(operation: "read", status: status)
+            let desc = err.localizedDescription
+            lastErrorMessage = desc
+            lock.unlock()
+            Self.logger.error("Keychain read failed for key=\(key, privacy: .public): \(desc, privacy: .public)")
+            return .failure(err)
         }
         guard let data = item as? Data, let text = String(data: data, encoding: .utf8) else {
             corruptionDetected = true
+            let err = AppleKeychainError.utf8DecodingFailed
+            let desc = err.localizedDescription
+            lastErrorMessage = desc
+            lock.unlock()
+            Self.logger.error("Keychain UTF-8 decode failed for key=\(key, privacy: .public): \(desc, privacy: .public)")
+            return .failure(err)
+        }
+        lock.unlock()
+        return .found(text)
+    }
+
+    func getString(key: String) -> String? {
+        switch readStringResult(forKey: key) {
+        case let .found(text):
+            return text
+        case .notFound, .failure:
             return nil
         }
-        return text
     }
 
     func writeString(_ value: String, forKey key: String) throws {
@@ -161,7 +192,14 @@ final class AppleKeychainStore: NSObject, AppleKeychainStringStore {
 
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound {
+            return []
+        }
         guard status == errSecSuccess, let rows = result as? [[String: Any]] else {
+            let err = AppleKeychainError.unexpectedStatus(operation: "list", status: status)
+            let desc = err.localizedDescription
+            lastErrorMessage = desc
+            Self.logger.error("Keychain list failed: \(desc, privacy: .public)")
             return []
         }
         return rows.compactMap { $0[kSecAttrAccount as String] as? String }
@@ -183,7 +221,7 @@ final class AppleKeychainStore: NSObject, AppleKeychainStringStore {
 /// Keychain-backed Plex secret persistence (`accountToken`, `homeUserTokens`, and LAN SMB credentials).
 /// Uses `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` via [AppleKeychainStore] and redacts all
 /// tokens/passwords in string descriptions so secrets are never written to logs.
-final class ApplePlexSecretStore: NSObject, PlexSecretStore {
+final class ApplePlexSecretStore: NSObject, PlexSecretStore, @unchecked Sendable {
     static let storageKey = "plex_config"
     static let accessibilityAttribute = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 
@@ -229,10 +267,24 @@ final class ApplePlexSecretStore: NSObject, PlexSecretStore {
     private var cachedConfig: PlexConfig?
     private var hasLoadedCache = false
     private var decodeFailureDetected = false
+    private var readFailureDetected = false
+    private var lastErrorMessage: String?
 
     init(keychain: AppleKeychainStringStore) {
         self.keychain = keychain
         super.init()
+    }
+
+    var hasPreservedReadOrDecodeFailure: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return decodeFailureDetected || readFailureDetected
+    }
+
+    func lastPlexKeychainError() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastErrorMessage
     }
 
     /// Lock-free description that never queries Keychain or acquires `lock` (prevents re-entrant deadlocks)
@@ -251,48 +303,121 @@ final class ApplePlexSecretStore: NSObject, PlexSecretStore {
         if hasLoadedCache, let cached = cachedConfig {
             return cached
         }
-        guard let raw = keychain.getString(key: Self.storageKey), !raw.isEmpty else {
+        let readResult: AppleKeychainReadResult
+        if let concreteStore = keychain as? AppleKeychainStore {
+            readResult = concreteStore.readStringResult(forKey: Self.storageKey)
+        } else if let raw = keychain.getString(key: Self.storageKey) {
+            readResult = .found(raw)
+        } else {
+            readResult = .notFound
+        }
+
+        switch readResult {
+        case .notFound:
             let empty = Self.emptyConfig()
             cachedConfig = empty
             hasLoadedCache = true
             decodeFailureDetected = false
+            readFailureDetected = false
+            lastErrorMessage = nil
             return empty
+        case let .failure(err):
+            // Distinguish Keychain OS/read errors from errSecItemNotFound: do NOT cache empty or
+            // permit an unconfigured default write to wipe existing persisted credentials.
+            readFailureDetected = true
+            lastErrorMessage = err.localizedDescription
+            Self.logger.error("Failed to read persisted Plex config from Keychain (\(err.localizedDescription, privacy: .public)); preserving existing item.")
+            return Self.emptyConfig()
+        case let .found(raw):
+            if raw.isEmpty {
+                let empty = Self.emptyConfig()
+                cachedConfig = empty
+                hasLoadedCache = true
+                decodeFailureDetected = false
+                readFailureDetected = false
+                lastErrorMessage = nil
+                return empty
+            }
+            switch Self.decodePlexConfigResult(raw) {
+            case let .success(decoded):
+                cachedConfig = decoded
+                hasLoadedCache = true
+                decodeFailureDetected = false
+                readFailureDetected = false
+                lastErrorMessage = nil
+                return decoded
+            case let .failure(error):
+                // Distinguish corrupt JSON from errSecItemNotFound: do NOT cache empty over an
+                // unreadable persisted blob so subsequent partial updates cannot silently wipe saved tokens.
+                decodeFailureDetected = true
+                let summary = Self.redactedCodableErrorSummary(error)
+                lastErrorMessage = "Corrupt Plex config JSON (\(summary))"
+                Self.logger.error("Failed to decode persisted Plex config from Keychain (\(summary, privacy: .public)); preserving existing item.")
+                return Self.emptyConfig()
+            }
         }
-        if let decoded = Self.decodePlexConfig(raw) {
-            cachedConfig = decoded
-            hasLoadedCache = true
-            decodeFailureDetected = false
-            return decoded
-        }
-        // Distinguish corrupt JSON from "not configured": do NOT cache empty over an unreadable
-        // persisted blob so subsequent partial updates cannot silently wipe saved tokens.
-        decodeFailureDetected = true
-        Self.logger.error("Failed to decode persisted Plex config from Keychain; preserving existing item.")
-        return Self.emptyConfig()
     }
 
     func setPlexConfig(config: PlexConfig) {
         lock.lock()
         defer { lock.unlock() }
-        if decodeFailureDetected && !config.isConfigured {
-            // Avoid overwriting a previously unreadable Keychain blob with an unconfigured default.
-            Self.logger.warning("Refusing to overwrite undecodable Plex Keychain entry with unconfigured config; call clearPlexConfig() explicitly to reset.")
+        if (decodeFailureDetected || readFailureDetected) && !config.isConfigured {
+            // Avoid overwriting a previously unreadable/corrupt Keychain blob with an unconfigured default.
+            Self.logger.warning("Refusing to overwrite unreadable Plex Keychain entry with unconfigured config; call clearPlexConfig() explicitly to reset.")
             return
         }
-        guard let encoded = Self.encodePlexConfig(config) else { return }
+        guard let encoded = Self.encodePlexConfig(config) else {
+            lastErrorMessage = "Unable to encode Plex config JSON."
+            Self.logger.error("Failed to encode Plex config JSON; skipping Keychain write.")
+            return
+        }
+        if let concreteStore = keychain as? AppleKeychainStore {
+            do {
+                try concreteStore.writeString(encoded, forKey: Self.storageKey)
+                cachedConfig = config
+                hasLoadedCache = true
+                decodeFailureDetected = false
+                readFailureDetected = false
+                lastErrorMessage = nil
+            } catch {
+                let desc = error.localizedDescription
+                lastErrorMessage = desc
+                Self.logger.error("Failed to write Plex config to Keychain: \(desc, privacy: .public)")
+            }
+            return
+        }
         keychain.setString(key: Self.storageKey, value: encoded)
         cachedConfig = config
         hasLoadedCache = true
         decodeFailureDetected = false
+        readFailureDetected = false
+        lastErrorMessage = nil
     }
 
     func clearPlexConfig() {
         lock.lock()
         defer { lock.unlock() }
+        if let concreteStore = keychain as? AppleKeychainStore {
+            do {
+                try concreteStore.deleteValue(forKey: Self.storageKey)
+                cachedConfig = Self.emptyConfig()
+                hasLoadedCache = true
+                decodeFailureDetected = false
+                readFailureDetected = false
+                lastErrorMessage = nil
+            } catch {
+                let desc = error.localizedDescription
+                lastErrorMessage = desc
+                Self.logger.error("Failed to delete Plex config from Keychain: \(desc, privacy: .public)")
+            }
+            return
+        }
         keychain.setString(key: Self.storageKey, value: nil)
         cachedConfig = Self.emptyConfig()
         hasLoadedCache = true
         decodeFailureDetected = false
+        readFailureDetected = false
+        lastErrorMessage = nil
     }
 
     func invalidateCache() {
@@ -371,49 +496,88 @@ final class ApplePlexSecretStore: NSObject, PlexSecretStore {
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(dto) else { return nil }
-        return String(data: data, encoding: .utf8)
+        do {
+            let data = try encoder.encode(dto)
+            return String(data: data, encoding: .utf8)
+        } catch {
+            let summary = redactedCodableErrorSummary(error)
+            logger.error("Plex config JSON encoding failed (\(summary, privacy: .public)).")
+            return nil
+        }
+    }
+
+    static func decodePlexConfigResult(_ raw: String) -> Result<PlexConfig, Error> {
+        guard let data = raw.data(using: .utf8) else {
+            return .failure(AppleKeychainError.utf8DecodingFailed)
+        }
+        do {
+            let dto = try JSONDecoder().decode(SerializedConfig.self, from: data)
+            let config = PlexConfig(
+                enabled: dto.enabled,
+                accountToken: dto.accountToken,
+                clientIdentifier: dto.clientIdentifier,
+                username: dto.username,
+                email: dto.email,
+                serverName: dto.serverName,
+                serverMachineId: dto.serverMachineId,
+                serverAccessToken: dto.serverAccessToken,
+                ownerUserUuid: dto.ownerUserUuid ?? "",
+                activeHomeUserUuid: dto.activeHomeUserUuid,
+                activeHomeUserTitle: dto.activeHomeUserTitle,
+                homeUserTokens: dto.homeUserTokens,
+                lanBaseUrls: dto.lanBaseUrls,
+                tailscaleBaseUrls: dto.tailscaleBaseUrls,
+                wanBaseUrls: dto.wanBaseUrls,
+                preferredPlaybackMode: PlexPlaybackMode.companion.fromString(raw: dto.preferredPlaybackMode),
+                remoteMaxBitrateKbps: dto.remoteMaxBitrateKbps,
+                transcodeMaxBitrateKbps: dto.transcodeMaxBitrateKbps,
+                allowSmbDirectPath: dto.allowSmbDirectPath,
+                smbHostOverride: dto.smbHostOverride,
+                smbUsername: dto.smbUsername,
+                smbPassword: dto.smbPassword,
+                smbDomain: dto.smbDomain,
+                smbAllowUnencryptedSmb2Fallback: dto.smbAllowUnencryptedSmb2Fallback,
+                smbPathMappings: dto.smbPathMappings.map {
+                    PlexSmbPathMapping(
+                        serverPathPrefix: $0.serverPathPrefix,
+                        smbShare: $0.smbShare,
+                        smbSubdir: $0.smbSubdir,
+                        id: $0.id
+                    )
+                },
+                homeSessionLocked: dto.homeSessionLocked ?? false
+            )
+            return .success(config)
+        } catch {
+            return .failure(error)
+        }
     }
 
     static func decodePlexConfig(_ raw: String) -> PlexConfig? {
-        guard let data = raw.data(using: .utf8),
-              let dto = try? JSONDecoder().decode(SerializedConfig.self, from: data) else {
+        switch decodePlexConfigResult(raw) {
+        case let .success(config):
+            return config
+        case .failure:
             return nil
         }
-        return PlexConfig(
-            enabled: dto.enabled,
-            accountToken: dto.accountToken,
-            clientIdentifier: dto.clientIdentifier,
-            username: dto.username,
-            email: dto.email,
-            serverName: dto.serverName,
-            serverMachineId: dto.serverMachineId,
-            serverAccessToken: dto.serverAccessToken,
-            ownerUserUuid: dto.ownerUserUuid ?? "",
-            activeHomeUserUuid: dto.activeHomeUserUuid,
-            activeHomeUserTitle: dto.activeHomeUserTitle,
-            homeUserTokens: dto.homeUserTokens,
-            lanBaseUrls: dto.lanBaseUrls,
-            tailscaleBaseUrls: dto.tailscaleBaseUrls,
-            wanBaseUrls: dto.wanBaseUrls,
-            preferredPlaybackMode: PlexPlaybackMode.companion.fromString(raw: dto.preferredPlaybackMode),
-            remoteMaxBitrateKbps: dto.remoteMaxBitrateKbps,
-            transcodeMaxBitrateKbps: dto.transcodeMaxBitrateKbps,
-            allowSmbDirectPath: dto.allowSmbDirectPath,
-            smbHostOverride: dto.smbHostOverride,
-            smbUsername: dto.smbUsername,
-            smbPassword: dto.smbPassword,
-            smbDomain: dto.smbDomain,
-            smbAllowUnencryptedSmb2Fallback: dto.smbAllowUnencryptedSmb2Fallback,
-            smbPathMappings: dto.smbPathMappings.map {
-                PlexSmbPathMapping(
-                    serverPathPrefix: $0.serverPathPrefix,
-                    smbShare: $0.smbShare,
-                    smbSubdir: $0.smbSubdir,
-                    id: $0.id
-                )
-            },
-            homeSessionLocked: dto.homeSessionLocked ?? false
-        )
+    }
+
+    private static func redactedCodableErrorSummary(_ error: Error) -> String {
+        if let decodingError = error as? DecodingError {
+            switch decodingError {
+            case .dataCorrupted: return "dataCorrupted"
+            case let .keyNotFound(key, _): return "keyNotFound:\(key.stringValue)"
+            case let .typeMismatch(type, _): return "typeMismatch:\(type)"
+            case let .valueNotFound(type, _): return "valueNotFound:\(type)"
+            @unknown default: return "decodingError"
+            }
+        }
+        if let encodingError = error as? EncodingError {
+            switch encodingError {
+            case .invalidValue: return "invalidValue"
+            @unknown default: return "encodingError"
+            }
+        }
+        return String(describing: type(of: error))
     }
 }

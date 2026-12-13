@@ -3,12 +3,16 @@ package com.dialbird.app.player
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.os.Looper
 import androidx.annotation.StringRes
 import androidx.core.net.toUri
 import com.dialbird.app.R
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.i18n.AppLocaleContext
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.InetAddress
 import java.util.Locale
@@ -66,7 +70,7 @@ object ExternalPlayerLauncher {
 
     /**
      * Sender-side transport & DNS destination verification before delegating a materialized stream
-     * URL to an external player app. Call on [kotlinx.coroutines.Dispatchers.IO].
+     * URL to an external player app. Call on [Dispatchers.IO] or prefer [validateDestinationAsync].
      */
     fun validateDestination(
         request: ResolvedPlaybackRequest,
@@ -95,7 +99,11 @@ object ExternalPlayerLauncher {
             null
         }
         if (addrs == null || addrs.isEmpty()) return Result.BLOCKED_DESTINATION
-        if (addrs.any { StreamUrlResolver.isBlockedSpecialAddress(it) || StreamUrlResolver.isEmbeddedIpv4Address(it) }) {
+        if (addrs.any {
+                StreamUrlResolver.isBlockedSpecialAddress(it) ||
+                    StreamUrlResolver.isNonNat64EmbeddedIpv4Address(it)
+            }
+        ) {
             return Result.BLOCKED_DESTINATION
         }
         if (!request.allowPrivateLan && addrs.any { StreamUrlResolver.isPrivateLanAddress(it) }) {
@@ -104,6 +112,27 @@ object ExternalPlayerLauncher {
         return null
     }
 
+    /**
+     * Coroutine-safe sender-side transport & DNS destination verification executed off the Main
+     * thread on [dispatcher] (defaulting to [Dispatchers.IO]). Pass `dnsPreValidated = true` into
+     * [launchExternalPlayer] once this returns `null`.
+     */
+    suspend fun validateDestinationAsync(
+        request: ResolvedPlaybackRequest,
+        dnsLookup: (String) -> Array<InetAddress> = InetAddress::getAllByName,
+        dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ): Result? = withContext(dispatcher) {
+        validateDestination(request = request, dnsLookup = dnsLookup)
+    }
+
+    /**
+     * Launches an external video player for [request].
+     *
+     * Callers on the Main thread MUST pre-validate DNS off-main via [validateDestinationAsync] and
+     * pass `dnsPreValidated = true`; invoking this on the Main looper with `dnsPreValidated = false`
+     * fails closed with [Result.BLOCKED_DESTINATION] rather than executing blocking DNS or throwing
+     * `NetworkOnMainThreadException`.
+     */
     fun launchExternalPlayer(
         context: Context,
         request: ResolvedPlaybackRequest,
@@ -128,6 +157,9 @@ object ExternalPlayerLauncher {
             return Result.INSECURE_CREDENTIALS
         }
         if (!dnsPreValidated) {
+            if (isMainThread()) {
+                return Result.BLOCKED_DESTINATION
+            }
             validateDestination(request.copy(url = canonicalUrl))?.let { return it }
         }
 
@@ -211,18 +243,36 @@ object ExternalPlayerLauncher {
         positionRaw: Any?,
         durationRaw: Any?,
     ): ExternalPlayerPlaybackResult? {
-        val cleanEndBy = endBy?.trim().orEmpty()
-        val parsedPos = parseMillisValue(positionRaw)
-        val parsedDur = parseMillisValue(durationRaw) ?: 0L
-        if (cleanEndBy.equals("error", ignoreCase = true) && parsedPos == null) {
+        if (resultCode != Activity.RESULT_OK && resultCode != Activity.RESULT_CANCELED) {
             return null
         }
+        val cleanEndBy = endBy?.trim().orEmpty()
+        if (cleanEndBy.equals("error", ignoreCase = true) ||
+            cleanEndBy.equals("failed", ignoreCase = true) ||
+            cleanEndBy.equals("abort", ignoreCase = true)
+        ) {
+            return null
+        }
+        val parsedPos = parseMillisValue(positionRaw)
+        val parsedDur = parseMillisValue(durationRaw) ?: 0L
         val completedByFlag = cleanEndBy.equals("playback_completion", ignoreCase = true) ||
             cleanEndBy.equals("completed", ignoreCase = true) ||
             cleanEndBy.equals("complete", ignoreCase = true)
-        if (parsedPos == null && !completedByFlag && cleanEndBy.isEmpty()) {
-            return null
+
+        if (resultCode == Activity.RESULT_CANCELED) {
+            // VLC returns RESULT_CANCELED with genuine playback extras when exiting mid-playback
+            // or near completion; reject canceled intents that lack a real positive position (e.g.
+            // bogus position = 0 or missing position) unless explicit completion was signaled.
+            if (!completedByFlag && (parsedPos == null || parsedPos <= 0L)) {
+                return null
+            }
+        } else {
+            // Activity.RESULT_OK: require either an explicit position extra or completion flag.
+            if (parsedPos == null && !completedByFlag) {
+                return null
+            }
         }
+
         val effectivePos = (parsedPos ?: if (completedByFlag) parsedDur else 0L).coerceAtLeast(0L)
         val safeDur = parsedDur.coerceAtLeast(0L)
         val completed = completedByFlag ||
@@ -240,4 +290,9 @@ object ExternalPlayerLauncher {
         is String -> raw.trim().toLongOrNull()?.takeIf { it >= 0L }
         else -> null
     }
+
+    private fun isMainThread(): Boolean = runCatching {
+        val mainLooper = Looper.getMainLooper()
+        mainLooper != null && Looper.myLooper() === mainLooper
+    }.getOrDefault(false)
 }

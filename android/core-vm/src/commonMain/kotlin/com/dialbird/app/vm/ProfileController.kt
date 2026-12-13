@@ -1,5 +1,7 @@
 package com.dialbird.app.vm
 
+import com.dialbird.app.CatchupDiagnosticsState
+import com.dialbird.app.IptvVodUiState
 import com.dialbird.app.MainUiState
 import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
@@ -15,10 +17,12 @@ import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.PreferencesEditor
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.StartupCatalogCache
+import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.runInWriteTransaction
+import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.data.mapping.CountryChannelFilter
 import com.dialbird.app.data.mapping.CountryFilterConfig
 import com.dialbird.app.data.mapping.CountryFilterMode
@@ -74,13 +78,14 @@ class ProfileController(
     private val nowMs: () -> Long = { vmCurrentTimeMs() },
     private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val elapsedMs: () -> Long = { vmElapsedRealtimeMs() },
-    private val bootCount: () -> Int = { DEFAULT_BOOT_SESSION_TOKEN },
+    private val bootCount: () -> Int = { -1 },
     private val strings: Strings = KeyTokenStrings,
     /** PBKDF2 hash of a new PIN; injectable so tests can observe when the 210k-iteration hash runs. */
     private val pinHasher: (String) -> String = { pin -> hashPin(pin) },
 ) : DomainController(parent) {
     private val db: DialbirdDatabase get() = dbProvider()
     private val mutex = Mutex()
+    private val pinVerifyMutex = Mutex()
     private val pinLockoutLock = SynchronizedObject()
     private var startupPickerEvaluated = false
 
@@ -231,14 +236,52 @@ class ProfileController(
         if (activeProfile == next) return this
         return copy(
             activeProfile = next,
+            // Publish no outgoing guide rows while the new profile's filters are being applied.
+            allEnabledChannels = emptyList(),
+            visibleChannels = emptyList(),
+            buckets = emptyList(),
+            selectedBucket = null,
+            availableCustomGroups = emptyList(),
+            channelGrouping = ChannelGrouping.EMPTY,
+            channelGroupingProfileId = null,
+            directorySearchQuery = "",
+            guideSearchQuery = "",
+            replayWindowProgramsByChannelId = emptyMap(),
             plex = plex.copy(
+                homeSessionLocked = plex.homeSessionLocked || plex.isConfigured,
                 sections = emptyList(), selectedSectionKey = null, hubs = emptyList(), sectionItems = emptyList(),
                 detailItem = null, detailChildren = emptyList(), searchQuery = "", searchResults = emptyList(),
                 smartRules = emptyList(), sectionHasMore = false, sectionNextOffset = 0,
                 sessionRevision = plex.sessionRevision + 1,
             ),
+            jellyfin = jellyfin.copy(
+                views = emptyList(),
+                selectedViewId = null,
+                resumeItems = emptyList(),
+                nextUpItems = emptyList(),
+                latestItems = emptyList(),
+                browseItems = emptyList(),
+                browseTotalCount = 0,
+                browseNextStartIndex = 0,
+                browseHasMore = false,
+                searchQuery = "",
+                selectedDetailItem = null,
+                detailSeasons = emptyList(),
+                selectedSeasonId = null,
+                detailEpisodes = emptyList(),
+                isLoadingHome = false,
+                isLoadingItems = false,
+                isLoadingDetail = false,
+                homeError = null,
+                sessionRevision = jellyfin.sessionRevision + 1,
+            ),
+            iptvVod = IptvVodUiState(),
             dispatcharrRecordings = emptyList(), recordings = emptyList(), sportsReplays = emptyList(),
             vodDownloads = emptyList(), vodWatchlist = emptyList(), followedProgrammes = emptyList(),
+            upcomingFollowedMatches = emptyList(),
+            activeReminderBanner = null,
+            activeScoreAlert = null,
+            catchupDiagnostics = CatchupDiagnosticsState(),
             unifiedContinueWatching = emptyList(), continueWatching = emptyList(), progressByKey = emptyMap(),
             favoriteChannelIds = emptySet(), favoriteOrderIds = emptyList(), recentChannelIds = emptyList(),
             epgSearchResults = emptyList(), epgByChannelId = emptyMap(), ftsSearchChannelIds = null,
@@ -290,9 +333,18 @@ class ProfileController(
      * target profile's PIN. [targetPinInput] is the second step of a two-step switch (D-19): the target
      * profile's own PIN while leaving Kids Mode; when null, [pinInput] is used for both gates (legacy callers).
      */
-    suspend fun switchProfile(profileId: String, pinInput: String? = null, targetPinInput: String? = null): Boolean {
+    suspend fun switchProfile(profileId: String, pinInput: String? = null, targetPinInput: String? = null): Boolean =
+        switchProfileIfActive(profileId, pinInput, targetPinInput) {}
+
+    internal suspend fun switchProfileIfActive(
+        profileId: String,
+        pinInput: String?,
+        targetPinInput: String?,
+        checkCallerActive: () -> Unit,
+    ): Boolean {
         val cleanId = profileId.trim()
         if (cleanId.isEmpty()) return false
+        checkCallerActive()
 
         data class SwitchSnapshot(
             val current: UserProfileEntity,
@@ -308,6 +360,7 @@ class ProfileController(
             }
             val target = loaded.firstOrNull { it.id == cleanId } ?: return@withLock null
             val current = ui.value.activeProfile
+            checkCallerActive()
             if (current.id == target.id) {
                 withContext(mainImmediate) {
                     ui.update { it.copy(profiles = loaded, activeProfile = target, showProfilePicker = false) }
@@ -336,52 +389,58 @@ class ProfileController(
             return ui.value.activeProfile.id == cleanId
         }
 
-        // Offload 210,000-iteration PBKDF2 PIN verification to defaultDispatcher outside mutex.
+        // Offload 210,000-iteration PBKDF2 PIN verification to defaultDispatcher outside mutex, serialized under
+        // pinVerifyMutex so concurrent submissions cannot bypass the 5-attempt lockout cap.
         // D-19: each gate checks only its own PIN, and the shared profile-PIN lockout counter is cleared only
         // after every gate passed, so retrying step 2 cannot reset the lockout via a correct step-1 PIN.
-        var resetProfileLockout = false
-        if (snap.leavingKids) {
-            val gateOutcome = withContext(defaultDispatcher) {
-                verifyKidsExitGate(
-                    pinInput = pinInput,
-                    adminPinHash = snap.adminPinHash,
-                    resetOnSuccess = false,
-                )
+        val pinAuthFailure: String? = pinVerifyMutex.withLock {
+            var resetProfileLockout = false
+            if (snap.leavingKids) {
+                val gateOutcome = withContext(defaultDispatcher) {
+                    verifyKidsExitGate(
+                        pinInput = pinInput,
+                        adminPinHash = snap.adminPinHash,
+                        resetOnSuccess = false,
+                    )
+                }
+                if (!gateOutcome.ok) {
+                    return@withLock gateOutcome.lockoutMessage ?: strings.str(VmStringKey.PROFILE_ERR_KIDS_EXIT_PIN)
+                }
+                resetProfileLockout = gateOutcome.resetsProfileLockout
             }
-            if (!gateOutcome.ok) {
-                toasts.showToast(gateOutcome.lockoutMessage ?: strings.str(VmStringKey.PROFILE_ERR_KIDS_EXIT_PIN))
-                return false
-            }
-            resetProfileLockout = gateOutcome.resetsProfileLockout
-        }
-        if (snap.targetPinHash.isNotBlank()) {
-            // The Kids-exit gate (parent or admin PIN) already authorizes the admin (Default) profile itself.
-            val coveredByKidsExitGate = snap.leavingKids &&
-                snap.target.id == UserProfileEntity.DEFAULT_ID &&
-                !snap.target.isKidsProfile
-            if (!coveredByKidsExitGate) {
-                val targetInput = targetPinInput ?: pinInput
-                val pinOutcome = withContext(defaultDispatcher) {
-                    if (snap.current.id == LOCKED_PROFILE_ID) {
-                        // The target's own PIN, the admin (Default) PIN or the enabled parent PIN.
-                        verifyManageGate(
-                            pinInput = targetInput,
-                            targetPinHash = snap.targetPinHash,
-                            adminPinHash = snap.adminPinHash,
-                            allowTargetPin = true,
-                        )
-                    } else {
-                        verifyTargetProfilePin(targetInput, snap.targetPinHash, resetOnSuccess = false)
+            if (snap.targetPinHash.isNotBlank()) {
+                // The Kids-exit gate (parent or admin PIN) already authorizes the admin (Default) profile itself.
+                val coveredByKidsExitGate = snap.leavingKids &&
+                    snap.target.id == UserProfileEntity.DEFAULT_ID &&
+                    !snap.target.isKidsProfile
+                if (!coveredByKidsExitGate) {
+                    val targetInput = targetPinInput ?: pinInput
+                    val pinOutcome = withContext(defaultDispatcher) {
+                        if (snap.current.id == LOCKED_PROFILE_ID) {
+                            // The target's own PIN, the admin (Default) PIN or the enabled parent PIN.
+                            verifyManageGate(
+                                pinInput = targetInput,
+                                targetPinHash = snap.targetPinHash,
+                                adminPinHash = snap.adminPinHash,
+                                allowTargetPin = true,
+                            )
+                        } else {
+                            verifyTargetProfilePin(targetInput, snap.targetPinHash, resetOnSuccess = false)
+                        }
                     }
+                    if (!pinOutcome.ok) {
+                        return@withLock pinOutcome.lockoutMessage ?: strings.str(VmStringKey.PROFILE_ERR_INCORRECT_PIN)
+                    }
+                    resetProfileLockout = true
                 }
-                if (!pinOutcome.ok) {
-                    toasts.showToast(pinOutcome.lockoutMessage ?: strings.str(VmStringKey.PROFILE_ERR_INCORRECT_PIN))
-                    return false
-                }
-                resetProfileLockout = true
             }
+            if (resetProfileLockout) resetProfilePinLockout()
+            null
         }
-        if (resetProfileLockout) resetProfilePinLockout()
+        if (pinAuthFailure != null) {
+            toasts.showToast(pinAuthFailure)
+            return false
+        }
 
         val transition: Pair<UserProfileEntity, UserProfileEntity>? = mutex.withLock {
             val loaded = withContext(ioDispatcher) {
@@ -389,6 +448,8 @@ class ProfileController(
             }
             val reloadedTarget = loaded.firstOrNull { it.id == cleanId } ?: return@withLock null
             val reloadedCurrent = ui.value.activeProfile
+            // Honour cancellation during PIN verification. Once teardown starts the store owns the handover.
+            checkCallerActive()
             if (reloadedCurrent.id == reloadedTarget.id) {
                 withContext(mainImmediate) {
                     ui.update { it.copy(profiles = loaded, activeProfile = reloadedTarget, showProfilePicker = false) }
@@ -574,12 +635,21 @@ class ProfileController(
             }
             val wasActive = ui.value.activeProfile.id == next.id
             val prevActive = ui.value.activeProfile
+            val policyOrIdentityChanged = wasActive && hasPolicyOrIdentityChange(prevActive, next)
+            if (policyOrIdentityChanged) {
+                host.onBeforeProfileSwitchCommitted(prevActive, next)
+            }
             if (wasActive) {
                 runCatching { prefs.edit(commit = true) { putActiveProfileCacheMeta(next) } }
             }
             withContext(mainImmediate) {
                 ui.update { cur ->
-                    cur.forProfile(if (wasActive) next else cur.activeProfile).copy(
+                    val base = when {
+                        policyOrIdentityChanged -> cur.forProfile(next)
+                        wasActive -> cur.copy(activeProfile = next)
+                        else -> cur
+                    }
+                    base.copy(
                         profiles = loaded,
                         kidsSettingsUnlocked = when {
                             !wasActive -> cur.kidsSettingsUnlocked
@@ -590,12 +660,12 @@ class ProfileController(
                     )
                 }
             }
-            Triple(next, wasActive, prevActive)
+            Triple(next, policyOrIdentityChanged, prevActive)
         } ?: return null
 
-        val (next, wasActive, prevActive) = updatedResult
+        val (next, policyOrIdentityChanged, prevActive) = updatedResult
         host.onProfileMutated(next.id, deleted = false)
-        if (wasActive && prevActive != next) {
+        if (policyOrIdentityChanged && prevActive != next) {
             host.onProfileSwitched(prevActive, next)
         }
         return next
@@ -640,7 +710,30 @@ class ProfileController(
                 ensureDefaultAndLoadProfiles()
             }
         } ?: return false
-        runCatching { prefs.edit { remove(lastChannelPrefKey(cleanId)) } }
+        withContext(ioDispatcher) {
+            runCatching {
+                prefs.edit(commit = true) {
+                    remove(lastChannelPrefKey(cleanId))
+                    remove(DvrController.localTrashPrefKey(cleanId))
+                    remove("vod_watchlist_$cleanId")
+                    remove("followed_programmes_$cleanId")
+                }
+            }
+            runCatching {
+                val allWatchlist = UxPreferencesStore.readVodWatchlist(prefs, profileId = null, includeDeleted = true)
+                val keptWatchlist = allWatchlist.filterNot { it.profileId == cleanId }
+                if (keptWatchlist.size != allWatchlist.size) {
+                    UxPreferencesStore.replaceVodWatchlistAll(prefs, keptWatchlist)
+                }
+            }
+            runCatching {
+                val allFollowed = UxPreferencesStore.readFollowedProgrammes(prefs, profileId = null, includeDeleted = true)
+                val keptFollowed = allFollowed.filterNot { it.profileId == cleanId }
+                if (keptFollowed.size != allFollowed.size) {
+                    UxPreferencesStore.replaceFollowedProgrammesAll(prefs, keptFollowed)
+                }
+            }
+        }
         withContext(mainImmediate) {
             ui.update { cur ->
                 cur.copy(
@@ -671,12 +764,14 @@ class ProfileController(
         val cur = ui.value
         // The locked cold-start placeholder is not a real Kids profile: there is no Kids-exit gate to pass.
         if (cur.activeProfile.id == LOCKED_PROFILE_ID || !cur.activeProfile.isKidsProfile) return false
-        val outcome = withContext(defaultDispatcher) {
-            verifyKidsExitGate(
-                pinInput = pinInput,
-                adminPinHash = adminPinHashOf(cur.profiles),
-                resetOnSuccess = false,
-            )
+        val outcome = pinVerifyMutex.withLock {
+            withContext(defaultDispatcher) {
+                verifyKidsExitGate(
+                    pinInput = pinInput,
+                    adminPinHash = adminPinHashOf(cur.profiles),
+                    resetOnSuccess = false,
+                )
+            }
         }
         if (!outcome.ok) {
             toasts.showToast(outcome.lockoutMessage ?: strings.str(VmStringKey.PROFILE_ERR_KIDS_EXIT_PIN))
@@ -723,11 +818,13 @@ class ProfileController(
             .firstOrNull { it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile }
             ?.pinHash
             .orEmpty()
-        val outcome = withContext(defaultDispatcher) {
-            verifyKidsExitGate(
-                pinInput = pinInput,
-                adminPinHash = adminPinHash,
-            )
+        val outcome = pinVerifyMutex.withLock {
+            withContext(defaultDispatcher) {
+                verifyKidsExitGate(
+                    pinInput = pinInput,
+                    adminPinHash = adminPinHash,
+                )
+            }
         }
         if (outcome.ok) {
             withContext(mainImmediate) {
@@ -976,13 +1073,15 @@ class ProfileController(
                 allowsWidening = allowsWidening,
             )
         }
-        val outcome = withContext(defaultDispatcher) {
-            verifyManageGate(
-                pinInput = authPin,
-                targetPinHash = existing.pinHash,
-                adminPinHash = adminPinHash,
-                allowTargetPin = requirement == ProfileManageAuth.TARGET_OR_ADMIN,
-            )
+        val outcome = pinVerifyMutex.withLock {
+            withContext(defaultDispatcher) {
+                verifyManageGate(
+                    pinInput = authPin,
+                    targetPinHash = existing.pinHash,
+                    adminPinHash = adminPinHash,
+                    allowTargetPin = requirement == ProfileManageAuth.TARGET_OR_ADMIN,
+                )
+            }
         }
         return ManageAuthOutcome(
             ok = outcome.ok,
@@ -1248,16 +1347,12 @@ class ProfileController(
         private const val MAX_FAILED_PIN_ATTEMPTS = 5
         private val LOCKOUT_DURATIONS_MS = longArrayOf(60_000L, 5 * 60_000L, 30 * 60_000L)
         private val MAX_LOCKOUT_MS = LOCKOUT_DURATIONS_MS.last()
-        private val DEFAULT_BOOT_SESSION_TOKEN: Int = generateBootSessionToken()
 
-        private fun generateBootSessionToken(): Int {
-            val bytes = PlatformCrypto.randomBytes(4)
-            val raw = ((bytes[0].toInt() and 0xFF) shl 24) or
-                ((bytes[1].toInt() and 0xFF) shl 16) or
-                ((bytes[2].toInt() and 0xFF) shl 8) or
-                (bytes[3].toInt() and 0xFF)
-            return raw and 0x7FFF_FFFF
-        }
+        private fun hasPolicyOrIdentityChange(previous: UserProfileEntity, next: UserProfileEntity): Boolean =
+            previous.isKidsProfile != next.isKidsProfile ||
+                previous.allowedGroupsJson != next.allowedGroupsJson ||
+                previous.countryFilterJson != next.countryFilterJson ||
+                previous.plexHomeUserUuid != next.plexHomeUserUuid
 
         private const val PBKDF2_ITERATIONS = 210_000
         private const val HASH_PREFIX = "pbkdf2_sha256"
@@ -1436,16 +1531,18 @@ class ProfileController(
 
         fun allowsVodCategory(categoryName: String, profile: UserProfileEntity): Boolean {
             val allowed = parseAllowedGroups(profile.allowedGroupsJson)
-            if (allowed.isEmpty()) {
-                if (!profile.isKidsProfile) return true
+            if (allowed.isNotEmpty()) {
+                val clean = categoryName.trim()
+                if (clean.isEmpty()) return false
+                if (allowed.none { it.equals(clean, ignoreCase = true) }) return false
+            }
+            if (profile.isKidsProfile) {
                 return ParentalGate.allowsVodCategory(
                     categoryName = categoryName,
                     rules = ParentalGate.effectiveRules(ParentRules(), profile),
                 )
             }
-            val clean = categoryName.trim()
-            if (clean.isEmpty()) return false
-            return allowed.any { it.equals(clean, ignoreCase = true) }
+            return true
         }
 
         fun allowsChannel(
@@ -1456,14 +1553,16 @@ class ProfileController(
         ): Boolean {
             val allowed = parseAllowedGroups(profile.allowedGroupsJson)
             if (allowed.isNotEmpty()) {
-                val effectiveBucket = customGroup?.trim()?.takeIf { it.isNotEmpty() } ?: channel.bucket.trim()
-                val rawGroup = channel.rawGroup.trim()
+                val cleanCustomGroup = customGroup?.trim()?.takeIf { it.isNotEmpty() }
+                val effectiveBucket = cleanCustomGroup ?: channel.bucket.trim()
+                val rawGroup = if (cleanCustomGroup != null) "" else channel.rawGroup.trim()
                 val groupMatched = allowed.any { g ->
                     (effectiveBucket.isNotEmpty() && g.equals(effectiveBucket, ignoreCase = true)) ||
                         (rawGroup.isNotEmpty() && g.equals(rawGroup, ignoreCase = true))
                 }
                 if (!groupMatched) return false
-            } else if (profile.isKidsProfile) {
+            }
+            if (profile.isKidsProfile) {
                 val kidsRules = ParentalGate.effectiveRules(ParentRules(), profile)
                 if (!ParentalGate.allowsChannel(channel, kidsRules, customGroup)) return false
             }

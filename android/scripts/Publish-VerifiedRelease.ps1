@@ -144,7 +144,7 @@ function Publish-VerifiedRelease {
     $paths = @($Artifacts | Group-Object -Property { $_.Sha256 + [IO.Path]::GetExtension($_.StagePath) } |
         ForEach-Object { $_.Group[0].StagePath })
     Test-ReleaseArchiveMedia -Packages $paths
-    $verifierResult = Invoke-ReleaseNativeCommand -FilePath $PythonExe -ArgumentList (@($script:ReleaseMediaVerifier) + $paths)
+    $verifierResult = Invoke-ReleaseNativeCommand -FilePath $PythonExe -ArgumentList (@("-B", $script:ReleaseMediaVerifier) + $paths)
     if ($verifierResult.ExitCode -ne 0) {
         $detail = if ($verifierResult.Output) { ": $($verifierResult.Output)" } else { "." }
         throw "verify-release-media.py rejected the staged release (exit $($verifierResult.ExitCode))$detail"

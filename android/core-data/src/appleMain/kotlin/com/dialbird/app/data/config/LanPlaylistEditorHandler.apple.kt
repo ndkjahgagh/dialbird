@@ -15,12 +15,15 @@ private class AppleEditorProbeRunner(
         suspend fun executeAttempt(method: String, rangeHeader: String?): Pair<Int, Boolean> {
             val headers = LinkedHashMap<String, String>()
             for ((k, v) in target.headers) {
-                if (k.isNotBlank() && !k.equals("Host", ignoreCase = true)) {
+                if (k.isNotBlank() &&
+                    !k.equals("Host", ignoreCase = true) &&
+                    !(rangeHeader != null && k.equals("Range", ignoreCase = true))
+                ) {
                     headers[k] = v
                 }
             }
             if (rangeHeader != null) headers["Range"] = rangeHeader
-            val resp = httpClient.executeRawAsync(
+            val code = httpClient.probeStatusAsync(
                 HttpRequestSpec(
                     url = target.url,
                     method = method,
@@ -29,10 +32,10 @@ private class AppleEditorProbeRunner(
                     connectTimeoutMs = timeoutMs,
                     readTimeoutMs = timeoutMs,
                     callTimeoutMs = timeoutMs,
-                    maxResponseBytes = 4096L,
+                    maxResponseBytes = 0L,
                 ),
             )
-            return resp.code to (resp.code in 200..299 || resp.code == 206)
+            return code to (code in 200..299 || code == 206)
         }
         return try {
             var (code, ok) = executeAttempt("HEAD", null)

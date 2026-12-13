@@ -24,11 +24,14 @@ import kotlinx.coroutines.launch
 import okhttp3.HttpUrl
 import okio.Path.Companion.toOkioPath
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 /** Android Coil 3 [ImageLoader] factories and memory/disk cache management backed by [IptvHttpClient] OkHttp policies. */
 object AndroidArtworkLoaders {
     private const val JELLYFIN_DISK_CACHE_DIR = "jellyfin_image_cache_v2"
+    private const val JELLYFIN_DISK_CACHE_GEN_PREFIX = "jellyfin_image_cache_v3_g"
     private const val LEGACY_JELLYFIN_DISK_CACHE_DIR = "jellyfin_image_cache"
+    private val jellyfinCacheGenCounter = AtomicLong(0L)
     internal const val MIN_MAIN_COIL_RAM_BYTES = 4L * 1024L * 1024L
     internal const val MIN_JELLYFIN_COIL_RAM_BYTES = 2L * 1024L * 1024L
     internal const val MAX_DECODED_ARTWORK_WIDTH_PX = 1920
@@ -53,6 +56,7 @@ object AndroidArtworkLoaders {
     private class JellyfinLoaderEntry(
         val loader: ImageLoader,
         val pinnedOrigin: HttpUrl,
+        val cacheDir: File,
     )
 
     @Volatile
@@ -83,47 +87,68 @@ object AndroidArtworkLoaders {
         IptvHttpClient.clearPlexArtworkAuth()
     }
 
-    private fun rotateJellyfinCacheDirsForAsyncPurge(appCtx: Context): List<File> {
-        val trashDirs = ArrayList<File>(2)
+    internal fun nextJellyfinCacheDir(cacheRoot: File): File {
+        val gen = jellyfinCacheGenCounter.incrementAndGet()
         val stamp = System.nanoTime()
-        listOf(
-            File(appCtx.cacheDir, JELLYFIN_DISK_CACHE_DIR),
-            File(appCtx.cacheDir, LEGACY_JELLYFIN_DISK_CACHE_DIR),
-        ).forEachIndexed { idx, dir ->
-            if (dir.exists()) {
-                val trash = File(appCtx.cacheDir, "jellyfin_image_cache_trash_${stamp}_$idx")
-                if (dir.renameTo(trash)) {
-                    trashDirs.add(trash)
-                } else {
-                    trashDirs.add(dir)
-                }
+        return File(cacheRoot, "${JELLYFIN_DISK_CACHE_GEN_PREFIX}${gen}_$stamp")
+    }
+
+    internal fun collectRetiredJellyfinCacheDirs(
+        cacheRoot: File,
+        retiredDir: File?,
+        activeDirName: String?,
+    ): List<File> {
+        val targets = LinkedHashMap<String, File>()
+        val stamp = System.nanoTime()
+        fun addOrRotate(dir: File, idx: Int) {
+            if (dir.name == activeDirName) return
+            if (!dir.exists()) return
+            val trash = File(cacheRoot, "jellyfin_image_cache_trash_${stamp}_$idx")
+            val target = if (dir.renameTo(trash)) trash else dir
+            targets[target.name] = target
+        }
+        var idx = 0
+        if (retiredDir != null && retiredDir.name != activeDirName) {
+            addOrRotate(retiredDir, idx++)
+        }
+        cacheRoot.listFiles { f ->
+            f.isDirectory &&
+                f.name != activeDirName &&
+                (f.name == JELLYFIN_DISK_CACHE_DIR ||
+                    f.name == LEGACY_JELLYFIN_DISK_CACHE_DIR ||
+                    f.name.startsWith(JELLYFIN_DISK_CACHE_GEN_PREFIX) ||
+                    f.name.startsWith("jellyfin_image_cache_trash_"))
+        }?.forEach { leftover ->
+            if (leftover.name.startsWith("jellyfin_image_cache_trash_")) {
+                targets[leftover.name] = leftover
+            } else {
+                addOrRotate(leftover, idx++)
             }
         }
-        return trashDirs
+        return targets.values.toList()
     }
 
     private fun scheduleJellyfinCachePurgeAsync(
         appCtx: Context,
-        preRotatedTargets: List<File> = emptyList(),
+        retiredTargets: List<File>,
     ): Job {
         val prev = pendingJellyfinCacheCleanup
         val job = diskCleanupScope.launch {
             prev?.join()
-            for (target in preRotatedTargets) {
+            for (target in retiredTargets) {
+                val activeName = jellyfinLoaderEntry?.cacheDir?.name
+                if (target.name == activeName) continue
                 if (target.exists()) {
                     runCatching { target.deleteRecursively() }
                 }
             }
-            val cacheDir = File(appCtx.cacheDir, JELLYFIN_DISK_CACHE_DIR)
-            if (preRotatedTargets.isEmpty() && cacheDir.exists()) {
-                runCatching { cacheDir.deleteRecursively() }
-            }
-            val legacyDir = File(appCtx.cacheDir, LEGACY_JELLYFIN_DISK_CACHE_DIR)
-            if (preRotatedTargets.isEmpty() && legacyDir.exists()) {
-                runCatching { legacyDir.deleteRecursively() }
-            }
+            val activeName = jellyfinLoaderEntry?.cacheDir?.name
             appCtx.cacheDir
-                .listFiles { f -> f.isDirectory && f.name.startsWith("jellyfin_image_cache_trash_") }
+                .listFiles { f ->
+                    f.isDirectory &&
+                        f.name != activeName &&
+                        f.name.startsWith("jellyfin_image_cache_trash_")
+                }
                 ?.forEach { leftover -> runCatching { leftover.deleteRecursively() } }
         }
         pendingJellyfinCacheCleanup = job
@@ -157,15 +182,21 @@ object AndroidArtworkLoaders {
         val appCtx = context?.applicationContext
         synchronized(jellyfinLoaderLock) {
             IptvHttpClient.clearJellyfinArtworkAuth()
-            val prev = jellyfinLoaderEntry?.loader
+            val prevEntry = jellyfinLoaderEntry
             jellyfinLoaderEntry = null
-            if (prev != null) {
-                runCatching { prev.memoryCache?.clear() }
-                runCatching { prev.shutdown() }
+            if (prevEntry != null) {
+                runCatching { prevEntry.loader.memoryCache?.clear() }
+                runCatching { prevEntry.loader.shutdown() }
             }
             if (appCtx != null) {
-                val rotated = rotateJellyfinCacheDirsForAsyncPurge(appCtx)
-                scheduleJellyfinCachePurgeAsync(appCtx, rotated)
+                val retired = collectRetiredJellyfinCacheDirs(
+                    cacheRoot = appCtx.cacheDir,
+                    retiredDir = prevEntry?.cacheDir,
+                    activeDirName = null,
+                )
+                if (retired.isNotEmpty()) {
+                    scheduleJellyfinCachePurgeAsync(appCtx, retired)
+                }
             }
         }
     }
@@ -185,12 +216,16 @@ object AndroidArtworkLoaders {
             if (curEntry != null && IptvHttpClient.sameOrigin(curEntry.pinnedOrigin, allowedOrigin)) {
                 return curEntry.loader
             }
+            val newCacheDir = nextJellyfinCacheDir(appCtx.cacheDir)
             if (curEntry != null) {
                 runCatching { curEntry.loader.memoryCache?.clear() }
                 runCatching { curEntry.loader.shutdown() }
-                val rotated = rotateJellyfinCacheDirsForAsyncPurge(appCtx)
-                scheduleJellyfinCachePurgeAsync(appCtx, rotated)
             }
+            val retired = collectRetiredJellyfinCacheDirs(
+                cacheRoot = appCtx.cacheDir,
+                retiredDir = curEntry?.cacheDir,
+                activeDirName = newCacheDir.name,
+            )
             created = ImageLoader.Builder(appCtx)
                 .components {
                     add(dialbirdOkHttpFetcherFactory { IptvHttpClient.createJellyfinArtworkHttpClient(allowedOrigin) })
@@ -214,7 +249,7 @@ object AndroidArtworkLoaders {
                     )
                     if (diskCapBytes > 0L) {
                         DiskCache.Builder()
-                            .directory(File(appCtx.cacheDir, JELLYFIN_DISK_CACHE_DIR).toOkioPath())
+                            .directory(newCacheDir.toOkioPath())
                             .maxSizeBytes(diskCapBytes)
                             .build()
                     } else {
@@ -223,7 +258,10 @@ object AndroidArtworkLoaders {
                 }
                 .crossfade(false)
                 .build()
-            jellyfinLoaderEntry = JellyfinLoaderEntry(created, allowedOrigin)
+            jellyfinLoaderEntry = JellyfinLoaderEntry(created, allowedOrigin, newCacheDir)
+            if (retired.isNotEmpty()) {
+                scheduleJellyfinCachePurgeAsync(appCtx, retired)
+            }
         }
         return created
     }

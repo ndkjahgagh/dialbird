@@ -8,6 +8,7 @@ import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.Recording
+import com.dialbird.app.recording.RecordingOrigin
 import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
 import com.dialbird.shared.ui.generated.resources.Res
@@ -79,7 +80,7 @@ class DesktopViewerCapacityLeases(
     private fun bumpGeneration(slotId: Int): Long =
         generationCounter.incrementAndGet().also { slotGenerations[slotId] = it }
 
-    private fun isCurrent(slotId: Int, generation: Long): Boolean = slotGenerations[slotId] == generation
+    internal fun isCurrent(slotId: Int, generation: Long): Boolean = slotGenerations[slotId] == generation
 
     /**
      * Takes a watch lease for [slotId] against [quota] for the open started by [beginOpen] ([generation]).
@@ -132,7 +133,7 @@ class DesktopViewerCapacityLeases(
 
     /**
      * The slot's current open needs no provider connection (local file, Plex/Jellyfin, recording playback) or the
-     * slot is being released: drop its lease and requirement.
+     * slot is being stopped/released: drop its lease and requirement.
      */
     fun forget(slotId: Int) {
         leaseRequired.remove(slotId)
@@ -213,8 +214,8 @@ internal class CapacityLeasedSlotHandle(
                 },
                 onPreempted = {
                     failureScope.launch {
-                        // A newer open (or stop) on this slot since the hand-off owns the slot now; leave it alone.
-                        if (leases.ownsLease(slotId)) return@launch
+                        // A newer open or stop() on this slot since the hand-off owns the slot now; leave it alone.
+                        if (!leases.isCurrent(slotId, generation) || leases.ownsLease(slotId)) return@launch
                         engine.failSlot(slotId, channelId, PlaybackErrorCode.RECORDING_HANDOFF, messages().recordingHandoff())
                     }
                 },
@@ -239,12 +240,12 @@ internal class CapacityLeasedSlotHandle(
     }
 
     override fun stop() {
-        leases.release(slotId)
+        leases.forget(slotId)
         inner.stop()
     }
 
     override fun stop(clearItems: Boolean) {
-        leases.release(slotId)
+        leases.forget(slotId)
         inner.stop(clearItems)
     }
 
@@ -272,13 +273,32 @@ class DesktopRecordingCapacityMirror(
     /**
      * Reconciles recorder leases with [recordings] at [nowMs]. Returns the epoch time of the next schedule boundary
      * that needs another [sync] (a capture becoming due or expiring), or null when nothing is pending.
+     * Returning null from [quotaFor] exempts a recording (e.g., server-managed Dispatcharr captures) from local
+     * device/provider lease tracking.
      */
-    fun sync(recordings: List<Recording>, nowMs: Long, quotaFor: (sourceId: String) -> ProviderQuota): Long? {
-        val due = recordings.filter { isDue(it, nowMs) }.associateBy { it.id }
-        held.keys.filter { it !in due }.forEach { id -> held.remove(id)?.let(capacity::release) }
-        for ((id, rec) in due) {
+    fun sync(recordings: List<Recording>, nowMs: Long, quotaFor: (sourceId: String) -> ProviderQuota?): Long? =
+        syncRecordings(recordings, nowMs) { rec -> quotaFor(rec.sourceId) }
+
+    /**
+     * Recording-aware overload allowing [quotaForRecording] to inspect full recording metadata (such as origin)
+     * and return null for server-managed captures that do not consume a local stream slot.
+     */
+    fun syncRecordings(
+        recordings: List<Recording>,
+        nowMs: Long,
+        quotaForRecording: (Recording) -> ProviderQuota?,
+    ): Long? {
+        val dueWithQuota = LinkedHashMap<String, Pair<Recording, ProviderQuota>>()
+        for (rec in recordings) {
+            if (!isDue(rec, nowMs)) continue
+            val quota = quotaForRecording(rec) ?: continue
+            dueWithQuota[rec.id] = rec to quota
+        }
+        held.keys.filter { it !in dueWithQuota }.forEach { id -> held.remove(id)?.let(capacity::release) }
+        for ((id, pair) in dueWithQuota) {
+            val (_, quota) = pair
             val owner = held[id] ?: RecorderLease(id)
-            if (capacity.record(owner, quotaFor(rec.sourceId))) {
+            if (capacity.record(owner, quota)) {
                 held[id] = owner
             } else if (!capacity.owns(owner)) {
                 // Every connection of this account is already used by other captures: nothing to pre-empt.
@@ -286,7 +306,7 @@ class DesktopRecordingCapacityMirror(
             }
         }
         return recordings.asSequence()
-            .filter { it.sourceId != Recording.NAS_SHARED_SOURCE_ID }
+            .filter { !isExemptRecording(it) && quotaForRecording(it) != null }
             .flatMap { rec ->
                 when (rec.status) {
                     Recording.SCHEDULED -> sequenceOf(
@@ -308,8 +328,13 @@ class DesktopRecordingCapacityMirror(
         held.clear()
     }
 
+    private fun isExemptRecording(rec: Recording): Boolean =
+        rec.sourceId == Recording.NAS_SHARED_SOURCE_ID ||
+            rec.origin == RecordingOrigin.DISPATCHARR_SERVER ||
+            rec.originDevice?.contains("dispatcharr", ignoreCase = true) == true
+
     private fun isDue(rec: Recording, nowMs: Long): Boolean {
-        if (rec.sourceId == Recording.NAS_SHARED_SOURCE_ID) return false
+        if (isExemptRecording(rec)) return false
         return when (rec.status) {
             Recording.ACTIVE -> nowMs < rec.endMs + activeGraceMs
             // A SCHEDULED row that never turned ACTIVE shortly after its start means the agent did not run;

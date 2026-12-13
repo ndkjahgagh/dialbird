@@ -1,3 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="guide_library_scope">仅搜索点播中已加载的片名。</string>
     <string name="guide_tab_empty">此选项卡中没有匹配项。</string>

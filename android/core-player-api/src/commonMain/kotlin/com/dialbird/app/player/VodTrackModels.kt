@@ -48,13 +48,21 @@ object VodTrackScope {
         replayId.trim().takeIf { it.isNotEmpty() }?.let { "replay:$it" }
 
     fun catchupKey(channelId: String, programTitle: String): String? {
-        val ch = channelId.trim()
-        val normTitle = programTitle.trim().lowercase().replace(MULTI_SPACE_RE, " ")
+        val ch = channelId.trim().replace(CONTROL_CHAR_RE, "")
+        val normTitle = programTitle
+            .replace(CONTROL_CHAR_RE, " ")
+            .trim()
+            .lowercase()
+            .replace(MULTI_SPACE_RE, " ")
+            .take(MAX_CATCHUP_TITLE_CHARS)
+            .trimEnd()
         if (ch.isEmpty() || normTitle.isEmpty()) return null
         return "catchup:$ch:$normTitle"
     }
 
+    private const val MAX_CATCHUP_TITLE_CHARS = 128
     private val MULTI_SPACE_RE = Regex("""\s+""")
+    private val CONTROL_CHAR_RE = Regex("""[\u0000-\u001F\u007F]""")
 }
 
 sealed interface SubtitleApplyDecision {
@@ -101,6 +109,18 @@ object VodTrackMatcher {
         "rus" to "ru", "ru" to "ru",
         "pol" to "pl", "pl" to "pl",
         "dut" to "nl", "nld" to "nl", "nl" to "nl",
+        "swe" to "sv", "sv" to "sv",
+        "nor" to "no", "nob" to "no", "nno" to "no", "no" to "no",
+        "dan" to "da", "da" to "da",
+        "fin" to "fi", "fi" to "fi",
+        "ukr" to "uk", "uk" to "uk",
+        "heb" to "he", "he" to "he",
+        "tha" to "th", "th" to "th",
+        "vie" to "vi", "vi" to "vi",
+        "ces" to "cs", "cze" to "cs", "cs" to "cs",
+        "gre" to "el", "ell" to "el", "el" to "el",
+        "hun" to "hu", "hu" to "hu",
+        "ron" to "ro", "rum" to "ro", "ro" to "ro",
     )
 
     fun normalizeLanguageCode(raw: String?): String {
@@ -118,7 +138,7 @@ object VodTrackMatcher {
     ): MediaTrackOption? {
         if (options.isEmpty()) return null
         if (saved != null) {
-            return bestDescriptorMatch(options, saved)
+            bestDescriptorMatch(options, saved)?.let { return it }
         }
         val normGlobal = normalizeLanguageCode(globalPreferredLang)
         if (normGlobal.isEmpty()) return null
@@ -135,8 +155,21 @@ object VodTrackMatcher {
             return if (options.any { it.isSelected }) SubtitleApplyDecision.TurnOff else SubtitleApplyDecision.NoAction
         }
         if (mode == SavedSubtitleMode.SELECTED && savedPref?.subtitle != null) {
-            val match = bestDescriptorMatch(options, savedPref.subtitle) ?: return SubtitleApplyDecision.NoAction
-            return if (match.isSelected) SubtitleApplyDecision.NoAction else SubtitleApplyDecision.Select(match)
+            val match = bestDescriptorMatch(options, savedPref.subtitle)
+            if (match != null) {
+                return if (match.isSelected) SubtitleApplyDecision.NoAction else SubtitleApplyDecision.Select(match)
+            }
+            // Fall back to global preferred subtitle language when the saved descriptor is absent in this item.
+            val fallbackLang = normalizeLanguageCode(globalPreferredSubtitleLang)
+            if (fallbackLang.isNotEmpty() && fallbackLang != PREF_LANG_OFF && options.isNotEmpty()) {
+                if (options.any { it.isSelected && normalizeLanguageCode(it.language) == fallbackLang }) {
+                    return SubtitleApplyDecision.NoAction
+                }
+                val fallback = options.firstOrNull { normalizeLanguageCode(it.language) == fallbackLang }
+                    ?: return SubtitleApplyDecision.NoAction
+                return if (fallback.isSelected) SubtitleApplyDecision.NoAction else SubtitleApplyDecision.Select(fallback)
+            }
+            return SubtitleApplyDecision.NoAction
         }
         val pref = normalizeLanguageCode(globalPreferredSubtitleLang)
         if (pref == PREF_LANG_OFF) {
@@ -160,7 +193,13 @@ object VodTrackMatcher {
         val mode = savedPref?.subtitleMode ?: SavedSubtitleMode.UNSET
         if (mode == SavedSubtitleMode.OFF) return options.none { it.isSelected }
         if (mode == SavedSubtitleMode.SELECTED && savedPref?.subtitle != null) {
-            return bestDescriptorMatch(options, savedPref.subtitle)?.isSelected == true
+            val match = bestDescriptorMatch(options, savedPref.subtitle)
+            if (match != null) return match.isSelected
+            val fallbackLang = normalizeLanguageCode(globalPreferredSubtitleLang)
+            if (fallbackLang.isNotEmpty() && fallbackLang != PREF_LANG_OFF) {
+                return options.any { it.isSelected && normalizeLanguageCode(it.language) == fallbackLang }
+            }
+            return false
         }
         val pref = normalizeLanguageCode(globalPreferredSubtitleLang)
         if (pref == PREF_LANG_OFF) return options.none { it.isSelected }
@@ -202,7 +241,7 @@ object VodTrackMatcher {
             // Distinguish otherwise identical subtitles. Old saved preferences have no role flags.
             if (score > 0 && saved.isForced == opt.isForced) score += 40
             if (score > 0 && saved.isHearingImpaired == opt.isHearingImpaired) score += 40
-            if (opt.isDefault) score += 2
+            if (score > 0 && opt.isDefault) score += 2
 
             if (score > bestScore) {
                 bestScore = score

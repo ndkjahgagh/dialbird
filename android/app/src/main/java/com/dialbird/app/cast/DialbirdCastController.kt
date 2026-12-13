@@ -56,7 +56,9 @@ class DialbirdCastController(
     var onMediaCanceled: ((lastPositionMs: Long, lastDurationMs: Long) -> Unit)? = null
     var onRemoteMediaHydrated: ((CastTargetRef?) -> Unit)? = null
 
-    private val initAttempted = AtomicBoolean(false)
+    private val initInFlight = AtomicBoolean(false)
+    @Volatile private var initialized = false
+    @Volatile private var lastInitFailureElapsedMs: Long = Long.MIN_VALUE
     @Volatile private var released = false
     private var castContext: CastContext? = null
     private var mediaRouter: MediaRouter? = null
@@ -115,6 +117,16 @@ class DialbirdCastController(
         }
     }
 
+    internal fun matchesCurrentLoadForTest(info: MediaInfo?): Boolean = matchesCurrentLoad(info)
+
+    internal fun dispatchProgressUpdatedForTest(progressMs: Long, durationMs: Long) {
+        progressListener.onProgressUpdated(progressMs, durationMs)
+    }
+
+    internal fun dispatchMediaErrorForTest(detailedErrorCode: Int) {
+        remoteMediaCallback.onMediaError(MediaError.Builder().setDetailedErrorCode(detailedErrorCode).build())
+    }
+
     private fun classifyMediaError(detailedErrorCode: Int?): CastErrorReason {
         val code = detailedErrorCode ?: 0
         return when {
@@ -147,6 +159,9 @@ class DialbirdCastController(
     fun currentSessionId(): String? =
         runCatching { activeSession?.sessionId }.getOrNull()?.takeIf { it.isNotBlank() }
 
+    fun currentDeviceId(): String? =
+        runCatching { activeSession?.castDevice?.deviceId }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+
     private fun matchesCurrentLoad(info: MediaInfo?): Boolean {
         if (stoppedUntilNextLoad) return false
         val expected = expectedLoadRef ?: return true
@@ -170,6 +185,10 @@ class DialbirdCastController(
             val posMs = runCatching { client.approximateStreamPosition }.getOrDefault(0L)
                 .coerceIn(0L, durationMs)
             CastPlaybackProgress(positionMs = posMs, durationMs = durationMs)
+        } else if (streamIsLive) {
+            val posMs = runCatching { client.approximateStreamPosition }.getOrDefault(0L)
+                .coerceAtLeast(0L)
+            CastPlaybackProgress(positionMs = posMs, durationMs = 0L)
         } else {
             CastPlaybackProgress()
         }
@@ -301,6 +320,7 @@ class DialbirdCastController(
                 it.copy(
                     connectionState = CastConnectionState.CONNECTING,
                     deviceName = session.castDevice?.friendlyName.orEmpty(),
+                    deviceId = session.castDevice?.deviceId?.trim().orEmpty(),
                     errorReason = CastErrorReason.NONE,
                 )
             }
@@ -316,6 +336,7 @@ class DialbirdCastController(
                 it.copy(
                     connectionState = CastConnectionState.DISCONNECTED,
                     deviceName = "",
+                    deviceId = "",
                     isBuffering = false,
                     errorReason = CastErrorReason.SESSION_START_FAILED,
                 )
@@ -334,6 +355,7 @@ class DialbirdCastController(
                 it.copy(
                     connectionState = CastConnectionState.CONNECTING,
                     deviceName = session.castDevice?.friendlyName.orEmpty(),
+                    deviceId = session.castDevice?.deviceId?.trim().orEmpty(),
                 )
             }
         }
@@ -362,13 +384,18 @@ class DialbirdCastController(
      * with working Google Play Services. On TV devices, exits immediately without loading GMS.
      */
     fun initializeIfAllowed(isTvDevice: Boolean) {
-        if (released || isTvDevice) return
-        if (!initAttempted.compareAndSet(false, true)) return
+        if (released || isTvDevice || initialized) return
+        val nowMs = monotonicElapsedMs()
+        val prevFail = lastInitFailureElapsedMs
+        if (prevFail != Long.MIN_VALUE && nowMs - prevFail < INIT_RETRY_COOLDOWN_MS) return
+        if (!initInFlight.compareAndSet(false, true)) return
 
         val hasGms = runCatching {
             GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(appContext) == ConnectionResult.SUCCESS
         }.getOrDefault(false)
         if (!PlayQualityPolicies.isCastAllowedForDevice(isTvDevice = isTvDevice, hasGooglePlayServices = hasGms)) {
+            lastInitFailureElapsedMs = monotonicElapsedMs()
+            initInFlight.set(false)
             return
         }
 
@@ -376,8 +403,11 @@ class DialbirdCastController(
             val mainExecutor = ContextCompat.getMainExecutor(appContext)
             CastContext.getSharedInstance(appContext, mainExecutor)
                 .addOnSuccessListener(mainExecutor) { ctx ->
+                    initInFlight.set(false)
                     if (released) return@addOnSuccessListener
                     castContext = ctx
+                    initialized = true
+                    lastInitFailureElapsedMs = Long.MIN_VALUE
                     val selector = ctx.mergedSelector ?: MediaRouteSelector.Builder()
                         .addControlCategory(
                             CastMediaControlIntent.categoryForCast(
@@ -397,11 +427,21 @@ class DialbirdCastController(
                     }
                 }
                 .addOnFailureListener(mainExecutor) {
+                    lastInitFailureElapsedMs = monotonicElapsedMs()
+                    initInFlight.set(false)
                     _state.update { it.copy(isSupported = false, hasRoutes = false) }
                 }
         }.onFailure {
+            lastInitFailureElapsedMs = monotonicElapsedMs()
+            initInFlight.set(false)
             _state.update { it.copy(isSupported = false, hasRoutes = false) }
         }
+    }
+
+    private fun monotonicElapsedMs(): Long = runCatching {
+        android.os.SystemClock.elapsedRealtime()
+    }.getOrElse {
+        System.nanoTime() / 1_000_000L
     }
 
     fun hasActiveRemoteMedia(): Boolean {
@@ -445,10 +485,12 @@ class DialbirdCastController(
         }
 
         val deviceName = session.castDevice?.friendlyName.orEmpty()
+        val deviceId = session.castDevice?.deviceId?.trim().orEmpty()
         _state.update { cur ->
             cur.copy(
                 connectionState = CastConnectionState.CONNECTED,
                 deviceName = deviceName,
+                deviceId = deviceId,
                 errorReason = CastErrorReason.NONE,
             )
         }
@@ -487,6 +529,7 @@ class DialbirdCastController(
             cur.copy(
                 connectionState = CastConnectionState.DISCONNECTED,
                 deviceName = "",
+                deviceId = "",
                 activeTitle = "",
                 activeSubtitle = "",
                 activeArtworkUrl = "",
@@ -776,6 +819,7 @@ class DialbirdCastController(
     companion object {
         private const val TAG_CHOOSER_DIALOG = "dialbird_cast_chooser"
         private const val TAG_CONTROLLER_DIALOG = "dialbird_cast_controller"
+        internal const val INIT_RETRY_COOLDOWN_MS = 15_000L
 
         internal fun selectStatusProgress(
             previous: CastPlaybackProgress,

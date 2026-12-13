@@ -31,6 +31,12 @@ final class LockedBox<T>: @unchecked Sendable {
     }
 }
 
+/// Explicit Sendable transport wrapper for immutable KMP/Objective-C values crossing `@Sendable`
+/// Swift concurrency boundaries under `SWIFT_STRICT_CONCURRENCY = targeted`.
+struct UncheckedSendable<Value>: @unchecked Sendable {
+    let value: Value
+}
+
 /// Unified host/IP validation, embedded-IPv4 extraction (`::ffff:`, NAT64, 6to4, Teredo, ISATAP),
 /// IPv6 zone stripping, ambiguous numeric IPv4 rejection, DNS resolution, and constant-time
 /// secret comparison shared across `AppleLocalTransportProxy`, `LanDvrCompanionClient`,
@@ -464,7 +470,7 @@ enum AppleNetworkAddressPolicy {
 /// - Multi-hop LAN zone isolation (`public -> LAN` and `LAN -> public -> LAN` blocked)
 /// - Multi-hop origin-scoped credential stripping (`Authorization`, `X-Plex-Token`, `X-Emby-Token`,
 ///   `Cookie`, and custom headers are stripped once a redirect leaves the initial origin and never re-attached).
-final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate {
+final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     static let shared = OriginScopedRedirectDelegate()
 
     struct RedirectEvaluation {

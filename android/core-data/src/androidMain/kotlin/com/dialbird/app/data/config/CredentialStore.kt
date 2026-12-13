@@ -141,19 +141,38 @@ class CredentialStore(context: Context) :
         plexConfigCache = null
         tmdbConfigCache = null
         userSyncConfigCache = null
-        runCatching { appCtx.deleteSharedPreferences(PREFS_FILE) }
+        val deletedPrefs = runCatching { appCtx.deleteSharedPreferences(PREFS_FILE) }.getOrDefault(false)
+        if (!deletedPrefs) {
+            throw IOException("Refusing to delete AndroidKeyStore master key because $PREFS_FILE could not be deleted")
+        }
+        // Only delete Dialbird's dedicated MasterKey alias — never delete MasterKey.DEFAULT_MASTER_KEY_ALIAS
+        // which may be shared by other EncryptedSharedPreferences stores in the process.
         runCatching {
             val store = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            if (store.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)) {
-                store.deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+            if (store.containsAlias(DIALBIRD_MASTER_KEY_ALIAS)) {
+                store.deleteEntry(DIALBIRD_MASTER_KEY_ALIAS)
             }
         }
         keystoreRecoveredFlag.set(true)
-        return createEncryptedPrefs()
+        return createEncryptedPrefs(forceDedicatedAlias = true)
     }
 
-    private fun createEncryptedPrefs(): SharedPreferences {
-        val masterKey = MasterKey.Builder(appCtx)
+    private fun resolveMasterKeyAlias(forceDedicatedAlias: Boolean): String {
+        if (forceDedicatedAlias) return DIALBIRD_MASTER_KEY_ALIAS
+        val store = runCatching {
+            java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        }.getOrNull() ?: return DIALBIRD_MASTER_KEY_ALIAS
+        if (store.containsAlias(DIALBIRD_MASTER_KEY_ALIAS)) return DIALBIRD_MASTER_KEY_ALIAS
+        val prefsXml = java.io.File(java.io.File(appCtx.applicationInfo.dataDir, "shared_prefs"), "$PREFS_FILE.xml")
+        if (prefsXml.exists() && store.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)) {
+            return MasterKey.DEFAULT_MASTER_KEY_ALIAS
+        }
+        return DIALBIRD_MASTER_KEY_ALIAS
+    }
+
+    private fun createEncryptedPrefs(forceDedicatedAlias: Boolean = false): SharedPreferences {
+        val alias = resolveMasterKeyAlias(forceDedicatedAlias)
+        val masterKey = MasterKey.Builder(appCtx, alias)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
             .build()
         return EncryptedSharedPreferences.create(
@@ -171,23 +190,33 @@ class CredentialStore(context: Context) :
         }
     }
 
-    override fun getSecrets(sourceId: String): SourceSecrets = synchronized(sharedPrefsLock) {
+    override fun getSecrets(sourceId: String): SourceSecrets {
         ensureSeedRecoveryComplete()
         sharedCache[sourceId]?.let { return it }
         if (allSecretsHydrated) return SourceSecrets()
-        val raw = prefs().getString(keyFor(sourceId), null) ?: return SourceSecrets()
-        runCatching {
-            json.decodeFromString<SourceSecrets>(raw).also { sharedCache[sourceId] = it }
-        }.getOrNull() ?: SourceSecrets()
+        val storage = prefs()
+        return synchronized(sharedPrefsLock) {
+            ensureSeedRecoveryComplete()
+            sharedCache[sourceId]?.let { return it }
+            if (allSecretsHydrated) return SourceSecrets()
+            val raw = storage.getString(keyFor(sourceId), null) ?: return SourceSecrets()
+            runCatching {
+                json.decodeFromString<SourceSecrets>(raw).also { sharedCache[sourceId] = it }
+            }.getOrNull() ?: SourceSecrets()
+        }
     }
 
-    override fun readSeedRecovery(): String? = synchronized(sharedPrefsLock) {
-        prefs().getString(SEED_RECOVERY_KEY, null)
+    override fun readSeedRecovery(): String? {
+        val storage = prefs()
+        return synchronized(sharedPrefsLock) {
+            storage.getString(SEED_RECOVERY_KEY, null)
+        }
     }
 
     override fun writeSeedRecovery(value: String?) {
+        val storage = prefs()
         synchronized(sharedPrefsLock) {
-            val editor = prefs().edit()
+            val editor = storage.edit()
             if (value == null) editor.remove(SEED_RECOVERY_KEY) else editor.putString(SEED_RECOVERY_KEY, value)
             if (!editor.commit()) throw IOException("Could not persist custom seed recovery")
         }
@@ -199,8 +228,8 @@ class CredentialStore(context: Context) :
 
     override fun setSecretsBatch(updates: Map<String, SourceSecrets>) {
         if (updates.isEmpty()) return
+        val storage = prefs()
         synchronized(sharedPrefsLock) {
-            val storage = prefs()
             val merged = updates.mapValues { (id, update) ->
                 val existing = sharedCache[id] ?: storage.getString(keyFor(id), null)?.let { raw ->
                     runCatching { json.decodeFromString<SourceSecrets>(raw) }.getOrNull()
@@ -216,30 +245,40 @@ class CredentialStore(context: Context) :
         }
     }
 
-    override fun markPendingDeletion(id: String) = synchronized(sharedPrefsLock) {
-        if (!prefs().edit().putBoolean(DELETE_PREFIX + id, true).commit()) throw IOException("Could not stage source removal")
+    override fun markPendingDeletion(id: String) {
+        val storage = prefs()
+        synchronized(sharedPrefsLock) {
+            if (!storage.edit().putBoolean(DELETE_PREFIX + id, true).commit()) throw IOException("Could not stage source removal")
+        }
     }
 
-    override fun pendingDeletions(): Set<String> = synchronized(sharedPrefsLock) {
-        prefs().all.keys.filter { it.startsWith(DELETE_PREFIX) }.map { it.removePrefix(DELETE_PREFIX) }.toSet()
+    override fun pendingDeletions(): Set<String> {
+        val storage = prefs()
+        return synchronized(sharedPrefsLock) {
+            storage.all.keys.filter { it.startsWith(DELETE_PREFIX) }.map { it.removePrefix(DELETE_PREFIX) }.toSet()
+        }
     }
 
-    override fun clearPendingDeletion(id: String) = synchronized(sharedPrefsLock) {
-        if (!prefs().edit().remove(DELETE_PREFIX + id).commit()) throw IOException("Could not finish source removal")
+    override fun clearPendingDeletion(id: String) {
+        val storage = prefs()
+        synchronized(sharedPrefsLock) {
+            if (!storage.edit().remove(DELETE_PREFIX + id).commit()) throw IOException("Could not finish source removal")
+        }
     }
 
     override fun deleteSecrets(sourceId: String) {
+        val storage = prefs()
         synchronized(sharedPrefsLock) {
-            if (!prefs().edit().remove(keyFor(sourceId)).remove(DELETE_PREFIX + sourceId).commit()) {
+            if (!storage.edit().remove(keyFor(sourceId)).remove(DELETE_PREFIX + sourceId).commit()) {
                 throw IOException("Could not remove source credentials")
             }
             sharedCache.remove(sourceId)
         }
     }
 
-    private fun ensureAllHydratedLocked() {
+    private fun ensureAllHydratedLocked(storage: SharedPreferences) {
         if (allSecretsHydrated) return
-        val rawAll = prefs().all
+        val rawAll = storage.all
         val tempSecrets = LinkedHashMap<String, SourceSecrets>()
         val tempExtras = LinkedHashMap<String, String>()
         for ((k, v) in rawAll) {
@@ -263,20 +302,22 @@ class CredentialStore(context: Context) :
         allSecretsHydrated = true
     }
 
-    override fun rawSecretSnapshot(sourceIds: Collection<String>): Map<String, String?> = synchronized(sharedPrefsLock) {
+    override fun rawSecretSnapshot(sourceIds: Collection<String>): Map<String, String?> {
         val storage = prefs()
-        val out = LinkedHashMap<String, String?>(sourceIds.size)
-        for (id in sourceIds) {
-            val k = keyFor(id)
-            out[id] = if (storage.contains(k)) storage.getString(k, null) else null
+        return synchronized(sharedPrefsLock) {
+            val out = LinkedHashMap<String, String?>(sourceIds.size)
+            for (id in sourceIds) {
+                val k = keyFor(id)
+                out[id] = if (storage.contains(k)) storage.getString(k, null) else null
+            }
+            out
         }
-        out
     }
 
     override fun restoreRawSecretSnapshot(snapshot: Map<String, String?>) {
         if (snapshot.isEmpty()) return
+        val storage = prefs()
         synchronized(sharedPrefsLock) {
-            val storage = prefs()
             val editor = storage.edit()
             for ((id, raw) in snapshot) {
                 val k = keyFor(id)
@@ -298,19 +339,26 @@ class CredentialStore(context: Context) :
         }
     }
 
-    override fun allSecrets(): Map<String, SourceSecrets> = synchronized(sharedPrefsLock) {
+    override fun allSecrets(): Map<String, SourceSecrets> {
         ensureSeedRecoveryComplete()
-        ensureAllHydratedLocked()
-        LinkedHashMap(sharedCache)
+        val storage = prefs()
+        return synchronized(sharedPrefsLock) {
+            ensureSeedRecoveryComplete()
+            ensureAllHydratedLocked(storage)
+            LinkedHashMap(sharedCache)
+        }
     }
 
     override fun getExtraEpgUrl(id: String): String {
+        ensureSeedRecoveryComplete()
         extraEpgCache[id]?.let { return it }
         if (allSecretsHydrated) return ""
+        val storage = prefs()
         return synchronized(sharedPrefsLock) {
+            ensureSeedRecoveryComplete()
             extraEpgCache[id]?.let { return it }
             if (allSecretsHydrated) return ""
-            val raw = prefs().getString(extraEpgKeyFor(id), null)?.trim().orEmpty()
+            val raw = storage.getString(extraEpgKeyFor(id), null)?.trim().orEmpty()
             if (raw.isNotEmpty()) extraEpgCache[id] = raw
             raw
         }
@@ -322,8 +370,9 @@ class CredentialStore(context: Context) :
 
     override fun setExtraEpgUrlsBatch(updates: Map<String, String>) {
         if (updates.isEmpty()) return
+        val storage = prefs()
         synchronized(sharedPrefsLock) {
-            val editor = prefs().edit()
+            val editor = storage.edit()
             val cleaned = LinkedHashMap<String, String>(updates.size)
             for ((id, rawUrl) in updates) {
                 val clean = rawUrl.trim()
@@ -338,186 +387,185 @@ class CredentialStore(context: Context) :
     }
 
     override fun deleteExtraEpgUrl(id: String) {
+        val storage = prefs()
         synchronized(sharedPrefsLock) {
-            if (!prefs().edit().remove(extraEpgKeyFor(id)).commit()) {
+            if (!storage.edit().remove(extraEpgKeyFor(id)).commit()) {
                 throw IOException("Could not remove extra EPG credentials")
             }
             extraEpgCache.remove(id)
         }
     }
 
-    override fun allExtraEpgUrls(): Map<String, String> = synchronized(sharedPrefsLock) {
-        ensureAllHydratedLocked()
-        LinkedHashMap(extraEpgCache)
-    }
-
-    override fun getSmbDvrConfig(): SmbDvrConfig {
-        if (smbConfigLoaded) return smbConfigCache ?: SmbDvrConfig()
+    override fun allExtraEpgUrls(): Map<String, String> {
+        ensureSeedRecoveryComplete()
+        val storage = prefs()
         return synchronized(sharedPrefsLock) {
-            if (smbConfigLoaded) return smbConfigCache ?: SmbDvrConfig()
-            val parsed = prefs().getString(SMB_DVR_CONFIG_KEY, null)?.let { raw ->
-                runCatching { json.decodeFromString<SmbDvrConfig>(raw) }.getOrNull()
-            }
-            smbConfigCache = parsed
-            smbConfigLoaded = true
-            parsed ?: SmbDvrConfig()
+            ensureSeedRecoveryComplete()
+            ensureAllHydratedLocked(storage)
+            LinkedHashMap(extraEpgCache)
         }
     }
 
-    override fun setSmbDvrConfig(config: SmbDvrConfig) {
-        synchronized(sharedPrefsLock) {
-            if (!prefs().edit().putString(SMB_DVR_CONFIG_KEY, json.encodeToString(config)).commit()) {
-                throw IOException("Could not save SMB DVR configuration")
-            }
-            smbConfigCache = config
-            smbConfigLoaded = true
-        }
-    }
-
-    override fun clearSmbDvrConfig() {
-        synchronized(sharedPrefsLock) {
-            if (!prefs().edit().remove(SMB_DVR_CONFIG_KEY).commit()) {
-                throw IOException("Could not clear SMB DVR configuration")
-            }
-            smbConfigCache = null
-            smbConfigLoaded = true
-        }
-    }
-
-    override fun getJellyfinConfig(): JellyfinConfig {
-        if (jellyfinConfigLoaded) return jellyfinConfigCache ?: JellyfinConfig()
+    private inline fun <reified T> readJsonConfig(
+        prefKey: String,
+        isLoaded: () -> Boolean,
+        getCached: () -> T?,
+        setCached: (T?) -> Unit,
+        defaultValue: () -> T,
+    ): T {
+        ensureSeedRecoveryComplete()
+        if (isLoaded()) return getCached() ?: defaultValue()
+        val storage = prefs()
         return synchronized(sharedPrefsLock) {
-            if (jellyfinConfigLoaded) return jellyfinConfigCache ?: JellyfinConfig()
-            val parsed = prefs().getString(JELLYFIN_CONFIG_KEY, null)?.let { raw ->
-                runCatching { json.decodeFromString<JellyfinConfig>(raw) }.getOrNull()
+            ensureSeedRecoveryComplete()
+            if (isLoaded()) return getCached() ?: defaultValue()
+            val parsed = storage.getString(prefKey, null)?.let { raw ->
+                runCatching { json.decodeFromString<T>(raw) }.getOrNull()
             }
-            jellyfinConfigCache = parsed
-            jellyfinConfigLoaded = true
-            parsed ?: JellyfinConfig()
+            setCached(parsed)
+            parsed ?: defaultValue()
         }
     }
 
-    override fun setJellyfinConfig(config: JellyfinConfig) {
+    private inline fun <reified T> writeJsonConfig(
+        prefKey: String,
+        label: String,
+        config: T,
+        setCached: (T) -> Unit,
+    ) {
+        val storage = prefs()
         synchronized(sharedPrefsLock) {
-            if (!prefs().edit().putString(JELLYFIN_CONFIG_KEY, json.encodeToString(config)).commit()) {
-                throw IOException("Could not save Jellyfin configuration")
+            if (!storage.edit().putString(prefKey, json.encodeToString(config)).commit()) {
+                throw IOException("Could not save $label")
             }
-            jellyfinConfigCache = config
-            jellyfinConfigLoaded = true
+            setCached(config)
         }
     }
 
-    override fun clearJellyfinConfig() {
+    private inline fun clearJsonConfig(
+        prefKey: String,
+        label: String,
+        clearCached: () -> Unit,
+    ) {
+        val storage = prefs()
         synchronized(sharedPrefsLock) {
-            if (!prefs().edit().remove(JELLYFIN_CONFIG_KEY).commit()) {
-                throw IOException("Could not clear Jellyfin configuration")
+            if (!storage.edit().remove(prefKey).commit()) {
+                throw IOException("Could not clear $label")
             }
-            jellyfinConfigCache = null
-            jellyfinConfigLoaded = true
+            clearCached()
         }
     }
 
-    override fun getPlexConfig(): PlexConfig {
-        if (plexConfigLoaded) return plexConfigCache ?: PlexConfig()
-        return synchronized(sharedPrefsLock) {
-            if (plexConfigLoaded) return plexConfigCache ?: PlexConfig()
-            val parsed = prefs().getString(PLEX_CONFIG_KEY, null)?.let { raw ->
-                runCatching { json.decodeFromString<PlexConfig>(raw) }.getOrNull()
-            }
-            plexConfigCache = parsed
-            plexConfigLoaded = true
-            parsed ?: PlexConfig()
-        }
-    }
+    override fun getSmbDvrConfig(): SmbDvrConfig = readJsonConfig(
+        prefKey = SMB_DVR_CONFIG_KEY,
+        isLoaded = { smbConfigLoaded },
+        getCached = { smbConfigCache },
+        setCached = { smbConfigCache = it; smbConfigLoaded = true },
+        defaultValue = { SmbDvrConfig() },
+    )
 
-    override fun setPlexConfig(config: PlexConfig) {
-        synchronized(sharedPrefsLock) {
-            if (!prefs().edit().putString(PLEX_CONFIG_KEY, json.encodeToString(config)).commit()) {
-                throw IOException("Could not save Plex configuration")
-            }
-            plexConfigCache = config
-            plexConfigLoaded = true
-        }
-    }
+    override fun setSmbDvrConfig(config: SmbDvrConfig) = writeJsonConfig(
+        prefKey = SMB_DVR_CONFIG_KEY,
+        label = "SMB DVR configuration",
+        config = config,
+        setCached = { smbConfigCache = it; smbConfigLoaded = true },
+    )
 
-    override fun clearPlexConfig() {
-        synchronized(sharedPrefsLock) {
-            if (!prefs().edit().remove(PLEX_CONFIG_KEY).commit()) {
-                throw IOException("Could not clear Plex configuration")
-            }
-            plexConfigCache = null
-            plexConfigLoaded = true
-        }
-    }
+    override fun clearSmbDvrConfig() = clearJsonConfig(
+        prefKey = SMB_DVR_CONFIG_KEY,
+        label = "SMB DVR configuration",
+        clearCached = { smbConfigCache = null; smbConfigLoaded = true },
+    )
 
-    override fun getTmdbConfig(): TmdbConfig {
-        if (tmdbConfigLoaded) return tmdbConfigCache ?: TmdbConfig()
-        return synchronized(sharedPrefsLock) {
-            if (tmdbConfigLoaded) return tmdbConfigCache ?: TmdbConfig()
-            val parsed = prefs().getString(TMDB_CONFIG_KEY, null)?.let { raw ->
-                runCatching { json.decodeFromString<TmdbConfig>(raw) }.getOrNull()
-            }
-            tmdbConfigCache = parsed
-            tmdbConfigLoaded = true
-            parsed ?: TmdbConfig()
-        }
-    }
+    override fun getJellyfinConfig(): JellyfinConfig = readJsonConfig(
+        prefKey = JELLYFIN_CONFIG_KEY,
+        isLoaded = { jellyfinConfigLoaded },
+        getCached = { jellyfinConfigCache },
+        setCached = { jellyfinConfigCache = it; jellyfinConfigLoaded = true },
+        defaultValue = { JellyfinConfig() },
+    )
 
-    override fun setTmdbConfig(config: TmdbConfig) {
-        synchronized(sharedPrefsLock) {
-            if (!prefs().edit().putString(TMDB_CONFIG_KEY, json.encodeToString(config)).commit()) {
-                throw IOException("Could not save TMDB configuration")
-            }
-            tmdbConfigCache = config
-            tmdbConfigLoaded = true
-        }
-    }
+    override fun setJellyfinConfig(config: JellyfinConfig) = writeJsonConfig(
+        prefKey = JELLYFIN_CONFIG_KEY,
+        label = "Jellyfin configuration",
+        config = config,
+        setCached = { jellyfinConfigCache = it; jellyfinConfigLoaded = true },
+    )
 
-    override fun clearTmdbConfig() {
-        synchronized(sharedPrefsLock) {
-            if (!prefs().edit().remove(TMDB_CONFIG_KEY).commit()) {
-                throw IOException("Could not clear TMDB configuration")
-            }
-            tmdbConfigCache = null
-            tmdbConfigLoaded = true
-        }
-    }
+    override fun clearJellyfinConfig() = clearJsonConfig(
+        prefKey = JELLYFIN_CONFIG_KEY,
+        label = "Jellyfin configuration",
+        clearCached = { jellyfinConfigCache = null; jellyfinConfigLoaded = true },
+    )
 
-    override fun getUserSyncConfig(): UserSyncConfig {
-        if (userSyncConfigLoaded) return userSyncConfigCache ?: UserSyncConfig()
-        return synchronized(sharedPrefsLock) {
-            if (userSyncConfigLoaded) return userSyncConfigCache ?: UserSyncConfig()
-            val parsed = prefs().getString(USER_SYNC_CONFIG_KEY, null)?.let { raw ->
-                runCatching { json.decodeFromString<UserSyncConfig>(raw) }.getOrNull()
-            }
-            userSyncConfigCache = parsed
-            userSyncConfigLoaded = true
-            parsed ?: UserSyncConfig()
-        }
-    }
+    override fun getPlexConfig(): PlexConfig = readJsonConfig(
+        prefKey = PLEX_CONFIG_KEY,
+        isLoaded = { plexConfigLoaded },
+        getCached = { plexConfigCache },
+        setCached = { plexConfigCache = it; plexConfigLoaded = true },
+        defaultValue = { PlexConfig() },
+    )
 
-    override fun setUserSyncConfig(config: UserSyncConfig) {
-        synchronized(sharedPrefsLock) {
-            if (!prefs().edit().putString(USER_SYNC_CONFIG_KEY, json.encodeToString(config)).commit()) {
-                throw IOException("Could not save user sync configuration")
-            }
-            userSyncConfigCache = config
-            userSyncConfigLoaded = true
-        }
-    }
+    override fun setPlexConfig(config: PlexConfig) = writeJsonConfig(
+        prefKey = PLEX_CONFIG_KEY,
+        label = "Plex configuration",
+        config = config,
+        setCached = { plexConfigCache = it; plexConfigLoaded = true },
+    )
 
-    override fun clearUserSyncConfig() {
-        synchronized(sharedPrefsLock) {
-            if (!prefs().edit().remove(USER_SYNC_CONFIG_KEY).commit()) {
-                throw IOException("Could not clear user sync configuration")
-            }
-            userSyncConfigCache = null
-            userSyncConfigLoaded = true
-        }
-    }
+    override fun clearPlexConfig() = clearJsonConfig(
+        prefKey = PLEX_CONFIG_KEY,
+        label = "Plex configuration",
+        clearCached = { plexConfigCache = null; plexConfigLoaded = true },
+    )
+
+    override fun getTmdbConfig(): TmdbConfig = readJsonConfig(
+        prefKey = TMDB_CONFIG_KEY,
+        isLoaded = { tmdbConfigLoaded },
+        getCached = { tmdbConfigCache },
+        setCached = { tmdbConfigCache = it; tmdbConfigLoaded = true },
+        defaultValue = { TmdbConfig() },
+    )
+
+    override fun setTmdbConfig(config: TmdbConfig) = writeJsonConfig(
+        prefKey = TMDB_CONFIG_KEY,
+        label = "TMDB configuration",
+        config = config,
+        setCached = { tmdbConfigCache = it; tmdbConfigLoaded = true },
+    )
+
+    override fun clearTmdbConfig() = clearJsonConfig(
+        prefKey = TMDB_CONFIG_KEY,
+        label = "TMDB configuration",
+        clearCached = { tmdbConfigCache = null; tmdbConfigLoaded = true },
+    )
+
+    override fun getUserSyncConfig(): UserSyncConfig = readJsonConfig(
+        prefKey = USER_SYNC_CONFIG_KEY,
+        isLoaded = { userSyncConfigLoaded },
+        getCached = { userSyncConfigCache },
+        setCached = { userSyncConfigCache = it; userSyncConfigLoaded = true },
+        defaultValue = { UserSyncConfig() },
+    )
+
+    override fun setUserSyncConfig(config: UserSyncConfig) = writeJsonConfig(
+        prefKey = USER_SYNC_CONFIG_KEY,
+        label = "user sync configuration",
+        config = config,
+        setCached = { userSyncConfigCache = it; userSyncConfigLoaded = true },
+    )
+
+    override fun clearUserSyncConfig() = clearJsonConfig(
+        prefKey = USER_SYNC_CONFIG_KEY,
+        label = "user sync configuration",
+        clearCached = { userSyncConfigCache = null; userSyncConfigLoaded = true },
+    )
 
     companion object {
         private const val PREFS_FILE = "dialbird_secrets"
+        private const val DIALBIRD_MASTER_KEY_ALIAS = "dialbird_secrets_master_key_v1"
+        /** AOSP `android.security.KeyStoreException` code 17 (`ERROR_KEY_PERMANENTLY_INVALIDATED` / key invalidated). */
+        private const val ANDROID_KEYSTORE_ERROR_KEY_PERMANENTLY_INVALIDATED = 17
         private const val SEED_RECOVERY_KEY = "custom_seed_recovery_v1"
         private const val PREFIX = "src_"
         private const val EXTRA_EPG_PREFIX = "xepg_url_"
@@ -551,7 +599,8 @@ class CredentialStore(context: Context) :
                 return t.isTransientFailure ||
                     t.requiresUserAuthentication() ||
                     t.isSystemError ||
-                    (t.numericErrorCode != android.security.KeyStoreException.ERROR_KEY_CORRUPTED && t.numericErrorCode != 17)
+                    (t.numericErrorCode != android.security.KeyStoreException.ERROR_KEY_CORRUPTED &&
+                        t.numericErrorCode != ANDROID_KEYSTORE_ERROR_KEY_PERMANENTLY_INVALIDATED)
             }
             if (t.javaClass.name == "android.security.KeyStoreException") {
                 val transient = runCatching {

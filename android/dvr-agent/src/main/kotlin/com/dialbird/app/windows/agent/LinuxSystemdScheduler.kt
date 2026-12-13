@@ -327,14 +327,16 @@ class LinuxSystemdScheduler(
         if (isRecordingActiveOrLocked(recordingId)) return false
         val taskName = recordingTaskName(recordingId)
         val timerFile = timerUnitFile(taskName)
-        val hadTimer = timerFile.exists()
+        val serviceFile = serviceUnitFile(taskName)
+        val hadFiles = timerFile.exists() || serviceFile.exists()
         val disableRes = runSystemctl("systemctl", "--user", "disable", "--now", "--no-block", "$taskName.timer")
-        runSystemctl("systemctl", "--user", "reset-failed", "$taskName.timer")
+        runSystemctl("systemctl", "--user", "reset-failed", "$taskName.timer", "$taskName.service")
         val deletedTimer = !timerFile.exists() || timerFile.delete()
-        if (hadTimer) {
+        val deletedService = !serviceFile.exists() || serviceFile.delete()
+        if (hadFiles) {
             runSystemctl("systemctl", "--user", "daemon-reload")
         }
-        return (disableRes.isSuccess || hadTimer) && deletedTimer
+        return (disableRes.isSuccess || hadFiles) && deletedTimer && deletedService
     }
 
     override fun listScheduledRecordingIds(): Set<String> {
@@ -360,8 +362,8 @@ class LinuxSystemdScheduler(
         val dir = unitDir
         if (dir.isDirectory) {
             for (file in dir.listFiles().orEmpty()) {
-                if (!file.isFile || !file.name.endsWith(".timer")) continue
-                extractRecordingIdFromTimerName(file.name)?.let(ids::add)
+                if (!file.isFile) continue
+                extractRecordingIdFromUnitName(file.name)?.let(ids::add)
             }
         }
         return ids

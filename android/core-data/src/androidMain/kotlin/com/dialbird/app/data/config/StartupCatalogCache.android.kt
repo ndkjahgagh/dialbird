@@ -1,8 +1,10 @@
 package com.dialbird.app.data.config
 
-import com.dialbird.app.data.db.UserProfileEntity
-import com.dialbird.app.data.db.DialbirdDatabase
 import android.content.Context
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.platformIoDispatcher
+import kotlinx.coroutines.withContext
 import java.io.File
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
@@ -16,36 +18,33 @@ actual open class StartupCatalogCacheBase {
     fun cacheFile(context: Context): File =
         File(File(context.applicationContext.noBackupFilesDir, "cache"), StartupCatalogCache.FILE_NAME)
 
-    private suspend fun eligibleProfileId(context: Context): String? {
-        val sharedPrefs = context.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
+    private suspend fun eligibleProfileId(context: Context): String? = withContext(platformIoDispatcher) {
+        val appCtx = context.applicationContext
+        val sharedPrefs = appCtx.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
         val prefs = AndroidSharedPreferencesStore(sharedPrefs)
         val id = sharedPrefs.getString("active_profile_id", null)?.trim()?.ifEmpty { null }
             ?: UserProfileEntity.DEFAULT_ID
-        val parentalPrefs = AndroidSharedPreferencesStore(context.getSharedPreferences("dialbird_parental", Context.MODE_PRIVATE))
+        val parentalPrefs = AndroidSharedPreferencesStore(appCtx.getSharedPreferences("dialbird_parental", Context.MODE_PRIVATE))
         val rawRules = ParentalControls(parentalPrefs).rules()
-        if (rawRules.enabled) return null
+        if (rawRules.enabled) return@withContext null
 
-        val cachedOwner = prefs.getString(StartupCatalogCache.PREF_ACTIVE_PROFILE_RESTRICTION_ID, null)
-            ?.trim()?.ifEmpty { null }
-        if (prefs.contains(StartupCatalogCache.PREF_ACTIVE_PROFILE_RESTRICTED) && cachedOwner == id) {
-            return if (prefs.getBoolean(StartupCatalogCache.PREF_ACTIVE_PROFILE_RESTRICTED, true)) null else id
-        }
-
-        val dbProfile = DialbirdDatabase.getInstance(context).userProfileDao().getById(id)
+        // Always validate the authoritative Room profile row on IO instead of trusting a potentially stale
+        // PREF_ACTIVE_PROFILE_RESTRICTED == false flag after direct profile updates.
+        val dbProfile = DialbirdDatabase.getInstance(appCtx).userProfileDao().getById(id)
         val profile = when {
             dbProfile != null -> dbProfile
             id == UserProfileEntity.DEFAULT_ID -> UserProfileEntity(id = UserProfileEntity.DEFAULT_ID, name = "Default")
-            else -> return null
+            else -> return@withContext null
         }
         val restricted = profile.isKidsProfile ||
             !profile.allowedGroupsJson.isNullOrBlank() ||
             !profile.countryFilterJson.isNullOrBlank()
-        prefs.edit(commit = true) {
+        prefs.edit(commit = false) {
             putBoolean(StartupCatalogCache.PREF_ACTIVE_PROFILE_RESTRICTED, restricted)
             putString(StartupCatalogCache.PREF_ACTIVE_PROFILE_RESTRICTION_ID, profile.id)
         }
         val rules = ParentalGate.effectiveRules(rawRules, profile)
-        return profile.takeUnless { rules.enabled || restricted }?.id
+        profile.takeUnless { rules.enabled || restricted }?.id
     }
 
     suspend fun save(context: Context, snapshot: StartupCatalogSnapshot): Boolean =

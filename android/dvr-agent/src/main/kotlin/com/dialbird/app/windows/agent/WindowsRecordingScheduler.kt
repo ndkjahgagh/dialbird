@@ -1,6 +1,5 @@
 package com.dialbird.app.windows.agent
 
-import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.config.CommercialSkipMode
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.ModuleGatingPolicy
@@ -9,14 +8,13 @@ import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SmbDvrSecretStore
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.player.MultiViewBudgetPolicy
 import com.dialbird.app.recording.ProviderQuota
-import com.dialbird.app.recording.forSource
 import com.dialbird.app.recording.Recording
-import com.dialbird.app.recording.RecordingDao
 import com.dialbird.app.recording.RecordingDetailCodes
 import com.dialbird.app.recording.RecordingRemoveResult
 import com.dialbird.app.recording.ScheduledWindowTrim
@@ -24,6 +22,7 @@ import com.dialbird.app.recording.SmbDeleteResult
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.recording.SmbSharedDvrIndex
 import com.dialbird.app.recording.SmbTestResult
+import com.dialbird.app.recording.forSource
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.DvrScheduleErrorReason
 import com.dialbird.app.vm.core.DvrScheduleRejectedException
@@ -35,7 +34,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.Closeable
@@ -58,7 +56,7 @@ class WindowsRecordingScheduler(
     /** Starts `--record <id>` directly when the OS scheduler refuses `/Run` (D-46); defaults to the native agent. */
     private val outOfProcessRecordingLauncher: ((String) -> Boolean)? = null,
     /** How long a refused immediate start waits for the task's own trigger to launch the agent (D-46). */
-    private val dueStartGraceMs: Long = 2_000L,
+    private val dueStartGraceMs: Long = DvrSchedulePlanner.DEFAULT_DUE_START_GRACE_MS,
     /** NAS recording size probe (overridable in tests); null when the size cannot be read. */
     private val smbByteSizeProbe: (SmbDvrConfig, String) -> Long? = { cfg, rel -> SmbRecordingStorage.recordingByteSize(cfg, rel) },
 ) : DvrPlatform, Closeable {
@@ -143,28 +141,23 @@ class WindowsRecordingScheduler(
             "Invalid recording id: ${item.id}"
         }
         val now = System.currentTimeMillis()
-        val pre = DvrPaddingPolicy.clampPre(prePaddingMinutes)
-        val post = DvrPaddingPolicy.clampPost(postPaddingMinutes)
-        val effectiveStart = if (pre > 0 && item.startMs > now) {
-            maxOf(now, item.startMs - pre * 60_000L)
-        } else {
-            item.startMs.coerceAtLeast(now)
-        }
-        val actualPre = if (item.startMs > effectiveStart) {
-            ((item.startMs - effectiveStart) / 60_000L).toInt().coerceIn(0, pre)
-        } else {
-            0
-        }
-        val rawPaddedEnd = item.endMs + post * 60_000L
-        rejectUnless(rawPaddedEnd > maxOf(now, effectiveStart), DvrScheduleErrorReason.WINDOW_ENDED) {
-            "This recording window has already ended."
-        }
-        val effectiveEnd = maxOf(rawPaddedEnd, effectiveStart + 60_000L)
+        val window = DvrSchedulePlanner.computePaddedWindow(
+            startMs = item.startMs,
+            endMs = item.endMs,
+            prePaddingMinutes = prePaddingMinutes,
+            postPaddingMinutes = postPaddingMinutes,
+            nowMs = now,
+        ) ?: throw DvrScheduleRejectedException(
+            DvrScheduleErrorReason.WINDOW_ENDED,
+            "This recording window has already ended.",
+        )
+        val effectiveStart = window.startMs
+        val effectiveEnd = window.endMs
         val updated = item.copy(
             startMs = effectiveStart,
             endMs = effectiveEnd,
-            prePaddingMinutes = actualPre,
-            postPaddingMinutes = post,
+            prePaddingMinutes = window.prePaddingMinutes,
+            postPaddingMinutes = window.postPaddingMinutes,
             status = Recording.SCHEDULED,
             // Blank by default: the Recordings UI shows the localized status label (D-45).
             detail = item.detail,
@@ -190,162 +183,158 @@ class WindowsRecordingScheduler(
             }
             val (account, accountLimit) = ProviderQuota.forSource(updated.sourceId, sources, groups)
 
-            db.runInWriteTransaction {
-                previousOwnRow = dao.find(updated.id)
-                for (trim in trims) {
-                    val cur = dao.find(trim.recordingId) ?: continue
-                    if (cur.status != Recording.SCHEDULED) continue
-                    val effStart = if (trim.trimStart) maxOf(cur.startMs, trim.startMs) else cur.startMs
-                    val effEnd = if (trim.trimEnd) minOf(cur.endMs, trim.endMs) else cur.endMs
-                    val effPre = if (trim.trimStart) DvrPaddingPolicy.clampPre(minOf(cur.prePaddingMinutes, trim.prePaddingMinutes)) else cur.prePaddingMinutes
-                    val effPost = if (trim.trimEnd) DvrPaddingPolicy.clampPost(minOf(cur.postPaddingMinutes, trim.postPaddingMinutes)) else cur.postPaddingMinutes
-                    if (effEnd <= effStart) {
-                        if (dao.deleteIdle(cur.id) == 1) {
-                            tasksToDelete.add(cur.id)
-                            deletedTrimRows.add(cur)
-                        }
-                    } else if (effStart != cur.startMs || effEnd != cur.endMs || effPre != cur.prePaddingMinutes || effPost != cur.postPaddingMinutes) {
-                        if (dao.updateScheduledWindow(cur.id, effStart, effEnd, effPre, effPost) == 1) {
-                            if (modifiedOriginalRows.none { it.id == cur.id }) {
-                                modifiedOriginalRows.add(cur)
+            var rearmedSucceeded: List<Recording> = emptyList()
+            DvrSchedulePlanner.beginScheduleInProgress(updated.id)
+            var inProgressReleased = false
+            try {
+                db.runInWriteTransaction {
+                    previousOwnRow = dao.find(updated.id)
+                    for (trim in trims) {
+                        val cur = dao.find(trim.recordingId) ?: continue
+                        if (cur.status != Recording.SCHEDULED) continue
+                        val effStart = if (trim.trimStart) maxOf(cur.startMs, trim.startMs) else cur.startMs
+                        val effEnd = if (trim.trimEnd) minOf(cur.endMs, trim.endMs) else cur.endMs
+                        val effPre = if (trim.trimStart) DvrPaddingPolicy.clampPre(minOf(cur.prePaddingMinutes, trim.prePaddingMinutes)) else cur.prePaddingMinutes
+                        val effPost = if (trim.trimEnd) DvrPaddingPolicy.clampPost(minOf(cur.postPaddingMinutes, trim.postPaddingMinutes)) else cur.postPaddingMinutes
+                        if (effEnd <= effStart) {
+                            if (dao.deleteIdle(cur.id) == 1) {
+                                tasksToDelete.add(cur.id)
+                                deletedTrimRows.add(cur)
                             }
-                            if (effStart != cur.startMs) {
-                                tasksToRearm.removeAll { it.id == cur.id }
-                                tasksToRearm.add(
-                                    cur.copy(
-                                        startMs = effStart,
-                                        endMs = effEnd,
-                                        prePaddingMinutes = effPre,
-                                        postPaddingMinutes = effPost,
-                                    ),
-                                )
+                        } else if (effStart != cur.startMs || effEnd != cur.endMs || effPre != cur.prePaddingMinutes || effPost != cur.postPaddingMinutes) {
+                            if (dao.updateScheduledWindow(cur.id, effStart, effEnd, effPre, effPost) == 1) {
+                                if (modifiedOriginalRows.none { it.id == cur.id }) {
+                                    modifiedOriginalRows.add(cur)
+                                }
+                                if (effStart != cur.startMs) {
+                                    tasksToRearm.removeAll { it.id == cur.id }
+                                    tasksToRearm.add(
+                                        cur.copy(
+                                            startMs = effStart,
+                                            endMs = effEnd,
+                                            prePaddingMinutes = effPre,
+                                            postPaddingMinutes = effPost,
+                                        ),
+                                    )
+                                }
                             }
                         }
                     }
-                }
 
-                val allPending = dao.pending()
-                val overlappingAny = allPending.filter {
-                    it.id != updated.id && it.startMs < updated.endMs && updated.startMs < it.endMs
-                }
-                rejectUnless(overlappingAny.none { it.channelId == updated.channelId }, DvrScheduleErrorReason.CHANNEL_SLOT_TAKEN) {
-                    "Another recording is already scheduled on this channel at that time."
-                }
-                val accountIntervals = overlappingAny
-                    .filter { (groups[it.sourceId] ?: it.sourceId) == account }
-                    .map { it.startMs to it.endMs }
-                rejectUnless(
-                    peakConcurrentInWindow(accountIntervals, updated.startMs, updated.endMs) < accountLimit,
-                    DvrScheduleErrorReason.CONNECTION_OVERLAP,
-                ) {
-                    "This recording overlaps another recording using all available connections for this provider."
-                }
-                val deviceIntervals = overlappingAny.map { it.startMs to it.endMs }
-                rejectUnless(
-                    peakConcurrentInWindow(deviceIntervals, updated.startMs, updated.endMs) < ProviderQuota.DEVICE_LIMIT,
-                    DvrScheduleErrorReason.DEVICE_LIMIT,
-                    limit = ProviderQuota.DEVICE_LIMIT,
-                ) {
-                    "At most ${ProviderQuota.DEVICE_LIMIT} concurrent recordings are supported."
-                }
+                    val allPending = dao.pending()
+                    val overlappingAny = allPending.filter {
+                        it.id != updated.id && it.startMs < updated.endMs && updated.startMs < it.endMs
+                    }
+                    rejectUnless(overlappingAny.none { it.channelId == updated.channelId }, DvrScheduleErrorReason.CHANNEL_SLOT_TAKEN) {
+                        "Another recording is already scheduled on this channel at that time."
+                    }
+                    val accountIntervals = overlappingAny
+                        .filter { (groups[it.sourceId] ?: it.sourceId) == account }
+                        .map { it.startMs to it.endMs }
+                    rejectUnless(
+                        DvrSchedulePlanner.peakConcurrentInWindow(accountIntervals, updated.startMs, updated.endMs) < accountLimit,
+                        DvrScheduleErrorReason.CONNECTION_OVERLAP,
+                    ) {
+                        "This recording overlaps another recording using all available connections for this provider."
+                    }
+                    val deviceIntervals = overlappingAny.map { it.startMs to it.endMs }
+                    rejectUnless(
+                        DvrSchedulePlanner.peakConcurrentInWindow(deviceIntervals, updated.startMs, updated.endMs) < ProviderQuota.DEVICE_LIMIT,
+                        DvrScheduleErrorReason.DEVICE_LIMIT,
+                        limit = ProviderQuota.DEVICE_LIMIT,
+                    ) {
+                        "At most ${ProviderQuota.DEVICE_LIMIT} concurrent recordings are supported."
+                    }
 
-                val occupant = dao.findBySlot(updated.channelId, updated.startMs)
-                if (occupant != null && occupant.id != updated.id) {
-                    if (occupant.status in setOf(Recording.FAILED, Recording.SKIPPED)) {
-                        rejectUnless(dao.deleteIdle(occupant.id) == 1, DvrScheduleErrorReason.CHANNEL_SLOT_TAKEN) {
-                            "Another recording already occupies this slot."
+                    val occupant = dao.findBySlot(updated.channelId, updated.startMs)
+                    if (occupant != null && occupant.id != updated.id) {
+                        if (occupant.status in setOf(Recording.FAILED, Recording.SKIPPED)) {
+                            rejectUnless(dao.deleteIdle(occupant.id) == 1, DvrScheduleErrorReason.CHANNEL_SLOT_TAKEN) {
+                                "Another recording already occupies this slot."
+                            }
+                            replacedOccupant = occupant
+                        } else {
+                            throw DvrScheduleRejectedException(
+                                DvrScheduleErrorReason.CHANNEL_SLOT_TAKEN,
+                                "Another recording is already scheduled on this channel at that time.",
+                            )
                         }
-                        replacedOccupant = occupant
-                    } else {
-                        throw DvrScheduleRejectedException(
-                            DvrScheduleErrorReason.CHANNEL_SLOT_TAKEN,
-                            "Another recording is already scheduled on this channel at that time.",
+                    }
+                    dao.upsert(updated)
+                }
+
+                if (registerWindowsTasks && isDvrModuleEnabled()) {
+                    val toSchedule = tasksToRearm + updated
+                    val schedResult = DvrSchedulePlanner.scheduleWindowTasks(
+                        scheduler = scheduler,
+                        recordings = toSchedule,
+                        allowLoopback = false,
+                        wakeToRun = true,
+                        deleteBeforeSchedule = false,
+                    )
+                    rearmedSucceeded = schedResult.succeeded.filter { it.id != updated.id }
+                    val osScheduleError = schedResult.error
+
+                    if (osScheduleError != null) {
+                        withContext(NonCancellable) {
+                            db.runInWriteTransaction {
+                                // VP1-OPS-06: never overwrite a concurrently claimed (ACTIVE) row on rollback.
+                                val currentOwn = dao.find(updated.id)
+                                if (currentOwn != null && currentOwn.status == Recording.SCHEDULED) {
+                                    val prior = previousOwnRow
+                                    if (prior == null) {
+                                        dao.deleteIdle(updated.id)
+                                    } else {
+                                        dao.upsert(prior)
+                                    }
+                                    replacedOccupant?.let { dao.upsert(it) }
+                                }
+                                DvrSchedulePlanner.rollbackModifiedAndDeletedTrims(
+                                    dao = dao,
+                                    modifiedOriginalRows = modifiedOriginalRows,
+                                    deletedTrimRows = deletedTrimRows,
+                                )
+                            }
+                        }
+                        val originalsToRearm = modifiedOriginalRows.filter { orig ->
+                            rearmedSucceeded.any { it.id == orig.id }
+                        }
+                        DvrSchedulePlanner.rearmOriginalWindowTasks(
+                            scheduler = scheduler,
+                            originals = originalsToRearm,
+                            allowLoopback = false,
+                            wakeToRun = true,
+                        )
+                        if (osScheduleError is CancellationException) {
+                            throw osScheduleError
+                        }
+                        throw DvrScheduleUnavailableException(
+                            DvrScheduleErrorReason.OS_SCHEDULER_FAILED,
+                            "Failed to schedule OS DVR task for recording ${updated.id}: ${osScheduleError.message}",
+                            osScheduleError,
                         )
                     }
                 }
-                dao.upsert(updated)
+            } finally {
+                if (!inProgressReleased) {
+                    DvrSchedulePlanner.endScheduleInProgress(updated.id)
+                    inProgressReleased = true
+                }
             }
 
             if (registerWindowsTasks && isDvrModuleEnabled()) {
-                val rearmedSucceeded = ArrayList<Recording>()
-                val osScheduleError = runCatching {
-                    for (rearmRec in tasksToRearm) {
-                        scheduler.scheduleRecordingWindowTask(
-                            recordingId = rearmRec.id,
-                            startEpochMs = rearmRec.startMs,
-                            endEpochMs = rearmRec.endMs,
-                            wakeToRun = true,
-                        ).getOrThrow()
-                        rearmedSucceeded.add(rearmRec)
-                    }
-                    scheduler.scheduleRecordingWindowTask(
-                        recordingId = updated.id,
-                        startEpochMs = effectiveStart,
-                        endEpochMs = effectiveEnd,
-                        wakeToRun = true,
-                    ).getOrThrow()
-                }.exceptionOrNull()
-
-                if (osScheduleError != null) {
-                    withContext(kotlinx.coroutines.NonCancellable) {
-                        db.runInWriteTransaction {
-                            val prior = previousOwnRow
-                            if (prior == null) {
-                                dao.deleteIdle(updated.id)
-                            } else {
-                                dao.upsert(prior)
-                            }
-                            replacedOccupant?.let { dao.upsert(it) }
-                            for (orig in modifiedOriginalRows) {
-                                dao.updateScheduledWindow(
-                                    orig.id,
-                                    orig.startMs,
-                                    orig.endMs,
-                                    orig.prePaddingMinutes,
-                                    orig.postPaddingMinutes,
-                                )
-                            }
-                            for (delRow in deletedTrimRows) {
-                                dao.upsert(delRow)
-                            }
-                        }
-                    }
-                    for (orig in modifiedOriginalRows) {
-                        if (rearmedSucceeded.any { it.id == orig.id }) {
-                            runCatching {
-                                scheduler.scheduleRecordingWindowTask(
-                                    recordingId = orig.id,
-                                    startEpochMs = orig.startMs,
-                                    endEpochMs = orig.endMs,
-                                    wakeToRun = true,
-                                )
-                            }
-                        }
-                    }
-                    if (osScheduleError is CancellationException) {
-                        throw osScheduleError
-                    }
-                    throw DvrScheduleUnavailableException(
-                        DvrScheduleErrorReason.OS_SCHEDULER_FAILED,
-                        "Failed to schedule OS DVR task for recording ${updated.id}: ${osScheduleError.message}",
-                        osScheduleError,
-                    )
-                }
-
-                for (delId in tasksToDelete) {
-                    scheduler.deleteRecordingTask(delId)
-                }
                 val postCommitNow = System.currentTimeMillis()
-                for (rearmRec in tasksToRearm) {
-                    if (rearmRec.startMs <= postCommitNow + 5_000L && rearmRec.endMs > postCommitNow) {
-                        startDueRecordingNow(rearmRec.id)
-                    }
-                }
                 // If the recording starts immediately (manual Record button on live TV), launch right now.
                 // D-46: a refused /Run must not leave a "Recording started" toast over a row nobody captures.
-                if (effectiveStart <= postCommitNow + 5_000L &&
-                    !startDueRecordingNow(updated.id) &&
-                    !awaitTriggerLaunchedCapture(dao, updated.id)
+                if (effectiveStart <= postCommitNow + DvrSchedulePlanner.IMMEDIATE_START_HORIZON_MS &&
+                    !DvrSchedulePlanner.ensureImmediateCaptureStarted(
+                        paths = paths,
+                        scheduler = scheduler,
+                        dao = dao,
+                        recordingId = updated.id,
+                        outOfProcessRecordingLauncher = outOfProcessRecordingLauncher,
+                        dueStartGraceMs = dueStartGraceMs,
+                    )
                 ) {
                     // The task was registered with its own near-immediate trigger: only declare failure when the
                     // row is still unclaimed at the moment it is failed (a trigger-launched agent may have won).
@@ -360,48 +349,62 @@ class WindowsRecordingScheduler(
                     }
                     if (failed == 1) {
                         runCatching { scheduler.deleteRecordingTask(updated.id) }
+                        // VP1-OPS-06: roll back neighboring trims, deleted trim rows, replaced occupant, and
+                        // prior rescheduled row so a failed immediate start never damages neighboring recordings.
+                        withContext(NonCancellable) {
+                            db.runInWriteTransaction {
+                                val prior = previousOwnRow
+                                val occupant = replacedOccupant
+                                if (prior != null) {
+                                    dao.upsert(prior)
+                                    occupant?.let { dao.upsert(it) }
+                                } else if (occupant != null) {
+                                    dao.deleteIdle(updated.id)
+                                    dao.upsert(occupant)
+                                }
+                                DvrSchedulePlanner.rollbackModifiedAndDeletedTrims(
+                                    dao = dao,
+                                    modifiedOriginalRows = modifiedOriginalRows,
+                                    deletedTrimRows = deletedTrimRows,
+                                )
+                            }
+                        }
+                        val originalsToRearm = modifiedOriginalRows.filter { orig ->
+                            rearmedSucceeded.any { it.id == orig.id }
+                        }
+                        DvrSchedulePlanner.rearmOriginalWindowTasks(
+                            scheduler = scheduler,
+                            originals = originalsToRearm,
+                            allowLoopback = false,
+                            wakeToRun = true,
+                        )
                         throw DvrScheduleUnavailableException(
                             DvrScheduleErrorReason.OS_SCHEDULER_FAILED,
                             "Recording ${updated.id} could not be started by the OS scheduler or the DVR agent.",
                         )
                     }
                 }
+
+                // Only delete trimmed-out neighbor tasks AFTER immediate start succeeded (or for future schedules).
+                for (delId in tasksToDelete) {
+                    scheduler.deleteRecordingTask(delId)
+                }
+                val afterStartNow = System.currentTimeMillis()
+                for (rearmRec in tasksToRearm) {
+                    if (rearmRec.startMs <= afterStartNow + DvrSchedulePlanner.IMMEDIATE_START_HORIZON_MS &&
+                        rearmRec.endMs > afterStartNow
+                    ) {
+                        DvrSchedulePlanner.startDueRecordingNow(
+                            paths = paths,
+                            scheduler = scheduler,
+                            recordingId = rearmRec.id,
+                            outOfProcessRecordingLauncher = outOfProcessRecordingLauncher,
+                        )
+                    }
+                }
             }
         }
         return updated
-    }
-
-    /**
-     * D-46: when neither `/Run` nor the direct agent launch started the capture, the task's own trigger (now + 1 s,
-     * StartWhenAvailable) may still start the agent. Waits up to [dueStartGraceMs] for that agent to claim the row
-     * or hold its capture lock; true when a capture owns the recording.
-     */
-    private suspend fun awaitTriggerLaunchedCapture(dao: RecordingDao, recordingId: String): Boolean {
-        val deadline = System.currentTimeMillis() + dueStartGraceMs
-        while (true) {
-            val current = runSuspendCatching { dao.find(recordingId) }.getOrNull()
-            if (current != null && current.status != Recording.SCHEDULED) return true
-            if (WindowsRecordingStorage.isRecordingLockHeld(paths, recordingId)) return true
-            if (System.currentTimeMillis() >= deadline) return false
-            delay(minOf(250L, (deadline - System.currentTimeMillis()).coerceAtLeast(1L)))
-        }
-    }
-
-    /**
-     * Runs the recording's task now; when the OS scheduler refuses (`/Run` failure, locked-down machine) launch
-     * the agent directly, mirroring the reconcile path. Returns false only when nothing could start the capture.
-     */
-    private fun startDueRecordingNow(recordingId: String): Boolean {
-        val runRes = runCatching { scheduler.runTaskNow(scheduler.recordingTaskName(recordingId)) }
-            .getOrElse { Result.failure(it) }
-        if (runRes.isSuccess) return true
-        System.err.println(
-            "DVR scheduler could not run task for recording $recordingId " +
-                "(${runRes.exceptionOrNull()?.javaClass?.simpleName}); launching the DVR agent directly.",
-        )
-        val launcher = outOfProcessRecordingLauncher
-            ?: { id: String -> DesktopDvrAgentLauncher.launchRecording(paths, scheduler, id) }
-        return runCatching { launcher(recordingId) }.getOrDefault(false)
     }
 
     override fun stopRecordingService(recordingId: String) {
@@ -661,24 +664,6 @@ class WindowsRecordingScheduler(
             intervals: List<Pair<Long, Long>>,
             windowStartMs: Long,
             windowEndMs: Long,
-        ): Int {
-            if (windowEndMs <= windowStartMs || intervals.isEmpty()) return 0
-            val events = ArrayList<Pair<Long, Int>>(intervals.size * 2)
-            for ((s, e) in intervals) {
-                if (s < windowEndMs && windowStartMs < e) {
-                    events.add(maxOf(s, windowStartMs) to 1)
-                    events.add(minOf(e, windowEndMs) to -1)
-                }
-            }
-            if (events.isEmpty()) return 0
-            events.sortWith(compareBy<Pair<Long, Int>> { it.first }.thenBy { it.second })
-            var active = 0
-            var peak = 0
-            for ((_, delta) in events) {
-                active += delta
-                if (active > peak) peak = active
-            }
-            return peak
-        }
+        ): Int = DvrSchedulePlanner.peakConcurrentInWindow(intervals, windowStartMs, windowEndMs)
     }
 }

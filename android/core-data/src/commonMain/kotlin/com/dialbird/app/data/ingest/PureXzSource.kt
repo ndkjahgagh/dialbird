@@ -100,6 +100,7 @@ internal class PureXzSource(
             // XZ spec allows multiples of 4 zero bytes of Stream Padding between concatenated streams.
             var padZeroCount = 0
             while (!upstream.exhausted()) {
+                if ((padZeroCount and 0xFFF) == 0) SyncRequests.checkActive()
                 val b = upstream.readByte().toInt() and 0xFF
                 if (b == 0) {
                     padZeroCount++
@@ -547,6 +548,7 @@ internal class PureXzSource(
         var outCount = 0L
 
         while (outCount < uncompSize.toLong()) {
+            if ((outCount and 0xFFFFL) == 0L) SyncRequests.checkActive()
             val posState = (totalPos.toInt()) and posMask
             if (decodeBit(isMatchProbs, (lzState shl 4) + posState) == 0) {
                 val prevByte = if (hasAnyOutput) getDictByte(0).toInt() and 0xFF else 0
@@ -797,14 +799,6 @@ internal class PureXzSource(
             0x748f82ee, 0x78a5636f, -0x7b3787ec, -0x7338fdf8, -0x6f410006, -0x5baf9315, -0x41065c09, -0x398e870e,
         )
 
-        private val CRC32_TABLE = IntArray(256) { idx ->
-            var c = idx
-            repeat(8) {
-                c = if ((c and 1) != 0) (c ushr 1) xor 0xEDB88320.toInt() else (c ushr 1)
-            }
-            c
-        }
-
         private val CRC64_TABLE = Array(256) { idx ->
             var c = idx.toULong()
             repeat(8) {
@@ -813,16 +807,9 @@ internal class PureXzSource(
             c
         }
 
-        private fun crc32Step(acc: Int, b: Int): Int {
-            val inv = acc.inv()
-            return ((inv ushr 8) xor CRC32_TABLE[(inv xor b) and 0xFF]).inv()
-        }
+        private fun crc32Step(acc: Int, b: Int): Int = Crc32Util.step(acc, b)
 
-        private fun crc32(data: ByteArray, off: Int, len: Int): Int {
-            var acc = 0
-            for (i in 0 until len) acc = crc32Step(acc, data[off + i].toInt() and 0xFF)
-            return acc
-        }
+        private fun crc32(data: ByteArray, off: Int, len: Int): Int = Crc32Util.computeInt(data, off, len)
 
         private fun crc64Step(acc: ULong, b: Int): ULong {
             val inv = acc.inv()

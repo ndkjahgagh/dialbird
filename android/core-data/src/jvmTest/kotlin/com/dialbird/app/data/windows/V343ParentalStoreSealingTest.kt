@@ -1,6 +1,8 @@
 package com.dialbird.app.data.windows
 
 import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.data.config.PlatformCrypto
+import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.sun.jna.Platform
 import java.io.File
 import java.nio.file.Files
@@ -140,6 +142,58 @@ class V343ParentalStoreSealingTest {
 
         assertTrue(paths.parentalPrefsFile.delete())
         assertTrue(ParentalControls(open(paths, protector = null)).rules().enabled)
+    }
+
+    @Test
+    fun aesGcmProtectorSealsNonWindowsStoreAndRejectsTampering() = withPaths { paths ->
+        val key = PlatformCrypto.randomBytes(32)
+        val provider = object : DesktopCredentialStore.AesVaultKeyProvider {
+            override fun getOrCreateKey(): ByteArray = key.copyOf()
+        }
+        val protector = AesGcmParentalPayloadProtector(paths.parentalPrefsFile, provider)
+        ParentalControls(open(paths, protector)).setPin("8642")
+
+        val raw = paths.parentalPrefsFile.readText()
+        assertTrue(WindowsPreferencesStore.PROTECTION_AES_GCM in raw, "expected aes-gcm-v1 envelope: $raw")
+        assertFalse("verifier" in raw || "salt" in raw, "parental store must not be plaintext on non-Windows: $raw")
+        assertTrue(sealedMarker(paths))
+
+        val reopened = ParentalControls(open(paths, protector))
+        assertTrue(reopened.rules().enabled)
+        assertFalse(reopened.integrityFailed())
+        assertTrue(reopened.verify("8642"))
+
+        // Tampering ciphertext or replacing with plaintext must fail closed.
+        paths.parentalPrefsFile.writeText(raw.replace("\"payload\": \"", "\"payload\": \"AAAA"))
+        val tampered = ParentalControls(open(paths, protector))
+        assertTrue(tampered.rules().enabled)
+        assertTrue(tampered.integrityFailed())
+        assertFalse(tampered.verify("8642"))
+    }
+
+    @Test
+    fun tamperedSealedStoreRefusesEditOverwriteAndKeepsSealedMarker() = withPaths { paths ->
+        ParentalControls(open(paths)).setPin("2468")
+        // Corrupt the sealed file so it enters Tampered state.
+        paths.parentalPrefsFile.writeText("""{"version":1,"entries":{"groups":{"type":"set","setVal":[]}}}""")
+        val store = open(paths)
+        val before = paths.parentalPrefsFile.readText()
+        // Attempting an edit (e.g., disable() or clearing keys) while tampered must NOT clear the sealed marker or overwrite disk.
+        store.edit { clear() }
+        assertTrue(sealedMarker(paths), "edit() on a tampered sealed store must never clear KEY_PARENTAL_STORE_SEALED")
+        assertEquals(before, paths.parentalPrefsFile.readText(), "edit() on a tampered sealed store must not overwrite disk")
+        assertTrue(ParentalControls(open(paths)).integrityFailed())
+    }
+
+    @Test
+    fun corruptUnsealedPrefsJsonIsQuarantinedAndRecoversCleanly() = withPaths { paths ->
+        paths.prefsFile.writeText("{not valid json")
+        val store = WindowsPreferencesStore(paths)
+        assertEquals("fallback", store.getString("theme", "fallback"))
+        val quarantined = paths.prefsFile.parentFile?.listFiles { f -> f.name.startsWith("${paths.prefsFile.name}.corrupt.") }.orEmpty()
+        assertTrue(quarantined.isNotEmpty(), "corrupt unsealed prefs.json must be quarantined rather than crash-looping")
+        store.edit { putString("theme", "dark") }
+        assertEquals("dark", WindowsPreferencesStore(paths).getString("theme", "fallback"))
     }
 
     @Test

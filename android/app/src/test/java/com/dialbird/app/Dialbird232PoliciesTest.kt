@@ -15,14 +15,19 @@ import com.dialbird.app.ui.theme.ClubhouseLightPalette
 import com.dialbird.app.ui.theme.formatMinuteOfDay
 import com.dialbird.app.ui.theme.resolveDialbirdPalette
 import com.dialbird.app.ui.theme.resolveIsDarkTheme
+import com.dialbird.app.testing.DialbirdGlobalStateRule
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import java.util.Calendar
 import java.util.TimeZone
 
 class Dialbird232PoliciesTest {
+
+    @get:Rule
+    val globalState = DialbirdGlobalStateRule()
 
     private fun epochAt(hour: Int, minute: Int, tz: TimeZone = TimeZone.getTimeZone("UTC")): Long {
         return Calendar.getInstance(tz).apply {
@@ -199,7 +204,15 @@ class Dialbird232PoliciesTest {
             val l2 = minOf(a.luminance(), b.luminance())
             return (l1 + 0.05f) / (l2 + 0.05f)
         }
-        for (palette in listOf(ClubhouseLightPalette, BroadcastOledDarkPalette, CharcoalDarkPalette)) {
+        val allPalettes = listOf(
+            ClubhouseLightPalette,
+            BroadcastOledDarkPalette,
+            CharcoalDarkPalette,
+            resolveDialbirdPalette(AppThemeMode.LIGHT, false, epochAt(12, 0, TimeZone.getTimeZone("UTC")), TimeZone.getTimeZone("UTC"), isTv = true),
+            resolveDialbirdPalette(AppThemeMode.DARK_OLED, true, epochAt(12, 0, TimeZone.getTimeZone("UTC")), TimeZone.getTimeZone("UTC"), isTv = true),
+            resolveDialbirdPalette(AppThemeMode.DARK_CHARCOAL, true, epochAt(12, 0, TimeZone.getTimeZone("UTC")), TimeZone.getTimeZone("UTC"), isTv = true),
+        )
+        for (palette in allPalettes) {
             assertTrue("Primary text contrast", contrastRatio(palette.textPrimary, palette.card) >= 7.0f)
             assertTrue("Muted text contrast", contrastRatio(palette.textMuted, palette.card) >= 4.5f)
             assertTrue("Error text contrast", contrastRatio(palette.error, palette.card) >= 4.5f)

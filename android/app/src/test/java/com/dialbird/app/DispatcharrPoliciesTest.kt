@@ -115,13 +115,16 @@ class DispatcharrPoliciesTest {
         val otherDsp = ch("b", "dsp2", "Example NBC 2", "dsp:b")
         val m3uPeer = ch("c", "m3u", "Example NBC 2", "lin:EXAMPLE NBC 2")
 
+        // P1-47: Same-server Dispatcharr hop is redundant, while failover to a second distinct
+        // Dispatcharr server (dsp2) or non-Dispatcharr peer (m3u) is permitted.
         assertTrue(DispatcharrFailoverPolicy.isRedundantHop(target, sameSrc, types))
-        assertTrue(DispatcharrFailoverPolicy.isRedundantHop(target, otherDsp, types))
+        assertFalse(DispatcharrFailoverPolicy.isRedundantHop(target, otherDsp, types))
         assertFalse(DispatcharrFailoverPolicy.isRedundantHop(target, m3uPeer, types))
         assertFalse(DispatcharrFailoverPolicy.isRedundantHop(m3uPeer, target, types))
 
         val peers = SmartChannelMapper.selectFailoverPeers(target, listOf(sameSrc, otherDsp, m3uPeer), sources)
-        assertEquals(listOf("c"), peers.map { it.channelId })
+        assertTrue("Same-server Dispatcharr channel must be excluded", "a" !in peers.map { it.channelId })
+        assertEquals(setOf("b", "c"), peers.map { it.channelId }.toSet())
 
         // A non-Dispatcharr target may still fail over onto a Dispatcharr channel.
         val m3uTarget = ch("m", "m3u", "Example NBC 2", "lin:EXAMPLE NBC 2")

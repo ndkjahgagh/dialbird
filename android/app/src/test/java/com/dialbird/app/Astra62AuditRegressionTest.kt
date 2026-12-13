@@ -71,6 +71,7 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import com.dialbird.app.testing.DialbirdGlobalStateRule
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -79,6 +80,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Rule
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -96,6 +98,9 @@ import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.AEADBadTagException
 
 class Astra62AuditRegressionTest {
+
+    @get:Rule
+    val globalState = DialbirdGlobalStateRule()
 
     @After
     fun tearDown() {
@@ -308,13 +313,19 @@ class Astra62AuditRegressionTest {
         assertTrue(CastStreamPlanner.verifyResolvedDestinations(imdsPayload, allowPrivateLan = true, dnsLookup = resolver) is CastPlanResult.Rejected)
     }
 
-    // #12: Local content:// M3U playlist is private-LAN-capable
+    // #12 / P0-08: Local content:// M3U playlists fail closed by default and require explicit LAN opt-in
     @Test
     fun localContentUriPlaylist_isTreatedAsPrivateLanCapable() {
+        val localUri = "content://com.android.externalstorage.documents/document/primary:tv.m3u"
+        assertFalse(
+            StreamUrlResolver.isSourceConfiguredOnPrivateLan(
+                SourceSecrets(playlistUrl = localUri),
+            ),
+        )
         assertTrue(
             StreamUrlResolver.isSourceConfiguredOnPrivateLan(
-                SourceSecrets(playlistUrl = "content://com.android.externalstorage.documents/document/primary:tv.m3u")
-            )
+                SourceSecrets(playlistUrl = localUri, allowPrivateLanForLocalPlaylist = true),
+            ),
         )
     }
 
@@ -984,16 +995,36 @@ class Astra62AuditRegressionTest {
         assertTrue(StreamUrlResolver.isPrivateLanAddress(InetAddress.getByName("2001:db8::5efe:192.168.1.50")))
         assertTrue(StreamUrlResolver.isEmbeddedIpv4Address(InetAddress.getByName("2001:db8::5efe:192.168.1.50")))
 
-        // ExternalPlayerLauncher blocks IPv4-embedded IPv6 (NAT64 / ISATAP) destinations
+        // ExternalPlayerLauncher allows public RFC 6052 Well-Known NAT64 (64:ff9b::/96 -> public IPv4)
+        // for IPv6-only mobile carriers (matching CastStreamPlanner, APP-P1-9), while still blocking
+        // private-LAN NAT64 (when allowPrivateLan=false), IMDS NAT64, and non-NAT64 embedded IPv4 (ISATAP/6to4).
         val publicReq = com.dialbird.app.data.config.ResolvedPlaybackRequest(
             url = "https://public.example.com/live.m3u8",
             userAgent = "Dialbird",
-            allowPrivateLan = true,
+            allowPrivateLan = false,
+        )
+        assertNull(
+            "Public RFC 6052 Well-Known NAT64 must be allowed",
+            ExternalPlayerLauncher.validateDestination(publicReq) {
+                arrayOf(InetAddress.getByName("64:ff9b::8.8.8.8"))
+            },
         )
         assertEquals(
             ExternalPlayerLauncher.Result.BLOCKED_DESTINATION,
             ExternalPlayerLauncher.validateDestination(publicReq) {
-                arrayOf(InetAddress.getByName("64:ff9b::8.8.8.8"))
+                arrayOf(InetAddress.getByName("64:ff9b::10.0.0.1"))
+            },
+        )
+        assertEquals(
+            ExternalPlayerLauncher.Result.BLOCKED_DESTINATION,
+            ExternalPlayerLauncher.validateDestination(publicReq.copy(allowPrivateLan = true)) {
+                arrayOf(InetAddress.getByName("64:ff9b::169.254.169.254"))
+            },
+        )
+        assertEquals(
+            ExternalPlayerLauncher.Result.BLOCKED_DESTINATION,
+            ExternalPlayerLauncher.validateDestination(publicReq.copy(allowPrivateLan = true)) {
+                arrayOf(InetAddress.getByName("2001:db8::5efe:8.8.8.8"))
             },
         )
 

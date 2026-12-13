@@ -1,6 +1,7 @@
 package com.dialbird.app.windows.desktop
 
 import com.dialbird.app.DialbirdStore
+import com.sun.jna.CallbackReference
 import com.sun.jna.Function
 import com.sun.jna.Memory
 import com.sun.jna.Native
@@ -13,7 +14,13 @@ import com.sun.jna.ptr.LongByReference
 import com.sun.jna.ptr.PointerByReference
 import com.sun.jna.win32.StdCallLibrary
 import java.awt.Window
+import java.io.BufferedReader
 import java.io.Closeable
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -21,20 +28,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * D-38: Windows System Media Transport Controls (the OS media session behind the volume / media flyout and the
- * lock screen) for the main window, through the documented Win32 interop
- * `ISystemMediaTransportControlsInterop::GetForWindow`.
+ * D-38: OS media session integration (Windows System Media Transport Controls behind the volume/media flyout and
+ * lock screen via `ISystemMediaTransportControlsInterop::GetForWindow`, plus Linux MPRIS2 D-Bus session export).
  *
- * Shows the current channel / title, reflects play / pause, and routes the flyout's (and Bluetooth headset /
- * keyboard) Play, Pause, Stop, Next and Previous buttons back into the player. All WinRT calls run on one
- * dedicated MTA thread; any native failure disables the bridge for the session instead of affecting playback.
- * Set `-Ddialbird.smtc=false` to turn it off.
+ * Shows the current channel / title, reflects play / pause, and routes the OS media session's (and Bluetooth
+ * headset / keyboard) Play, Pause, Stop, Next and Previous buttons back into the player. All native WinRT calls
+ * run on one dedicated MTA thread; any native failure disables the bridge for the session instead of affecting
+ * playback. Set `-Ddialbird.smtc=false` to turn it off.
  */
 class WindowsSystemMediaControls(
     private val onButton: (Button) -> Unit,
-    private val backendFactory: () -> Backend? = {
-        if (Platform.isWindows() && System.getProperty(PROP_ENABLED, "true") != "false") WinRtSmtcBackend() else null
-    },
+    private val backendFactory: () -> Backend? = { defaultBackendForCurrentOs() },
 ) : Closeable {
 
     enum class Button { PLAY, PAUSE, STOP, NEXT, PREVIOUS, OTHER }
@@ -62,12 +66,25 @@ class WindowsSystemMediaControls(
     private var disabled = false
     private var lastApplied: MediaState? = null
 
-    /** Publishes [state] for [window] (no-op off Windows, before the window is displayable, or after a failure). */
+    @Volatile
+    private var backendAttached = false
+
+    /** True while an OS media-session backend (Windows SMTC or Linux MPRIS2) is currently attached. */
+    val isBackendAttached: Boolean
+        get() = backendAttached && !closed.get()
+
+    /** Publishes [state] for [window] (no-op when unsupported, before the window is displayable, or after a failure). */
     fun update(window: Window?, state: MediaState) {
         if (closed.get()) return
-        val hwnd = window?.takeIf { it.isDisplayable && Platform.isWindows() }
-            ?.let { runCatching { Pointer.nativeValue(Native.getWindowPointer(it)) }.getOrNull() }
-            ?: 0L
+        val hwnd = when {
+            window == null || !window.isDisplayable -> 0L
+            Platform.isWindows() -> runCatching { Pointer.nativeValue(Native.getWindowPointer(window)) }.getOrNull() ?: 0L
+            Platform.isLinux() -> runCatching { Pointer.nativeValue(Native.getWindowPointer(window)) }
+                .getOrNull()
+                ?.takeIf { it != 0L }
+                ?: System.identityHashCode(window).toLong().let { if (it == 0L) 1L else it }
+            else -> 0L
+        }
         updateHandle(hwnd, state)
     }
 
@@ -84,6 +101,16 @@ class WindowsSystemMediaControls(
     private fun applyOnWorker(hwnd: Long, state: MediaState) {
         if (closed.get() || disabled) return
         try {
+            val currentBackend = backend
+            if (currentBackend != null && hwnd != 0L && hwnd != attachedHwnd) {
+                // Window HWND changed (recreated native window): cleanly tear down and rebind SMTC.
+                runCatching { currentBackend.apply(MediaState(active = false)) }
+                runCatching { currentBackend.close() }
+                backend = null
+                backendAttached = false
+                attachedHwnd = 0L
+                lastApplied = null
+            }
             if (backend == null) {
                 if (!state.active || hwnd == 0L) return
                 val created = backendFactory() ?: run {
@@ -97,6 +124,7 @@ class WindowsSystemMediaControls(
                 }
                 backend = created
                 attachedHwnd = hwnd
+                backendAttached = true
             }
             if (lastApplied == state) return
             backend?.apply(state)
@@ -104,17 +132,22 @@ class WindowsSystemMediaControls(
         } catch (_: Throwable) {
             runCatching { backend?.close() }
             backend = null
+            backendAttached = false
+            attachedHwnd = 0L
             disabled = true
         }
     }
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        backendAttached = false
         try {
             executor.submit {
                 runCatching { backend?.apply(MediaState(active = false)) }
                 runCatching { backend?.close() }
                 backend = null
+                attachedHwnd = 0L
+                backendAttached = false
             }.get(500L, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
@@ -125,6 +158,15 @@ class WindowsSystemMediaControls(
 
     companion object {
         const val PROP_ENABLED = "dialbird.smtc"
+
+        internal fun defaultBackendForCurrentOs(): Backend? {
+            if (System.getProperty(PROP_ENABLED, "true") == "false") return null
+            return when {
+                Platform.isWindows() -> WinRtSmtcBackend()
+                Platform.isLinux() -> MprisDbusBackend()
+                else -> null
+            }
+        }
 
         /** `SystemMediaTransportControlsButton`: Play=0, Pause=1, Stop=2, Record=3, FF=4, Rewind=5, Next=6, Previous=7. */
         fun buttonFor(raw: Int): Button = when (raw) {
@@ -164,10 +206,14 @@ class WindowsSystemMediaControls(
 }
 
 /** WinRT SMTC via raw COM vtables (JNA). Every call happens on the [WindowsSystemMediaControls] worker thread. */
-internal class WinRtSmtcBackend : WindowsSystemMediaControls.Backend {
+internal class WinRtSmtcBackend(
+    private val roInitFn: () -> Int = { Combase.INSTANCE.RoInitialize(RO_INIT_MULTITHREADED) },
+    private val roUninitFn: () -> Unit = { Combase.INSTANCE.RoUninitialize() },
+) : WindowsSystemMediaControls.Backend {
 
     private interface Combase : StdCallLibrary {
         fun RoInitialize(initType: Int): Int
+        fun RoUninitialize()
         fun WindowsCreateString(source: WString?, length: Int, string: PointerByReference): Int
         fun WindowsDeleteString(string: Pointer?): Int
         fun RoGetActivationFactory(activatableClassId: Pointer?, iid: Guid.GUID, factory: PointerByReference): Int
@@ -181,6 +227,7 @@ internal class WinRtSmtcBackend : WindowsSystemMediaControls.Backend {
     private var handler: ButtonPressedHandler? = null
     private var token: Long = 0L
     private var hasToken = false
+    private var roInitialized = false
 
     private fun vcall(obj: Pointer, index: Int, vararg args: Any?): Int {
         val vtbl = obj.getPointer(0)
@@ -206,10 +253,22 @@ internal class WinRtSmtcBackend : WindowsSystemMediaControls.Backend {
         }
     }
 
+    /** Testable WinRT MTA initialization helper; pairs every S_OK/S_FALSE with RoUninitialize on close(). */
+    internal fun initWinRtApartment(): Boolean {
+        val init = roInitFn()
+        return when {
+            init == S_OK || init == S_FALSE -> {
+                roInitialized = true
+                true
+            }
+            init == RPC_E_CHANGED_MODE -> true
+            else -> false
+        }
+    }
+
     override fun attach(hwnd: Long, onButton: (Int) -> Unit): Boolean {
+        if (!initWinRtApartment()) return false
         val combase = Combase.INSTANCE
-        val init = combase.RoInitialize(RO_INIT_MULTITHREADED)
-        if (init < 0 && init != RPC_E_CHANGED_MODE) return false
         val factoryRef = PointerByReference()
         withHString(CLASS_SMTC) { cls ->
             check(combase.RoGetActivationFactory(cls, Guid.GUID.fromString(IID_SMTC_INTEROP), factoryRef), "RoGetActivationFactory")
@@ -225,7 +284,12 @@ internal class WinRtSmtcBackend : WindowsSystemMediaControls.Backend {
         val controls = smtc ?: return false
         val h = ButtonPressedHandler(onButton)
         val tokenRef = LongByReference()
-        check(vcall(controls, VT_SMTC_ADD_BUTTON_PRESSED, h.comObject, tokenRef), "add_ButtonPressed")
+        try {
+            check(vcall(controls, VT_SMTC_ADD_BUTTON_PRESSED, h.comObject, tokenRef), "add_ButtonPressed")
+        } catch (t: Throwable) {
+            h.closeAndReleaseSelf()
+            throw t
+        }
         handler = h
         token = tokenRef.value
         hasToken = true
@@ -272,17 +336,38 @@ internal class WinRtSmtcBackend : WindowsSystemMediaControls.Backend {
     override fun close() {
         val controls = smtc
         smtc = null
-        if (controls != null) {
-            runCatching { vcall(controls, VT_SMTC_PUT_IS_ENABLED, 0) }
-            if (hasToken) runCatching { vcall(controls, VT_SMTC_REMOVE_BUTTON_PRESSED, token) }
-            release(controls)
-        }
-        hasToken = false
+        val currentHandler = handler
         handler = null
+        val hadToken = hasToken
+        val currentToken = token
+        hasToken = false
+        token = 0L
+        try {
+            if (controls != null) {
+                runCatching { vcall(controls, VT_SMTC_PUT_IS_ENABLED, 0) }
+                if (hadToken) runCatching { vcall(controls, VT_SMTC_REMOVE_BUTTON_PRESSED, currentToken) }
+                release(controls)
+            }
+        } finally {
+            currentHandler?.closeAndReleaseSelf()
+            if (roInitialized) {
+                roInitialized = false
+                runCatching { roUninitFn() }
+            }
+        }
     }
 
-    /** Minimal agile COM object implementing `TypedEventHandler<SystemMediaTransportControls, ...ButtonPressedEventArgs>`. */
-    private class ButtonPressedHandler(private val onButton: (Int) -> Unit) {
+    /**
+     * Minimal agile COM object implementing `TypedEventHandler<SystemMediaTransportControls, ...ButtonPressedEventArgs>`.
+     *
+     * Instances are strongly pinned in [liveHandlers] upon creation and unpinned ONLY when COM `Release()` drops
+     * [refs] to `0`, preventing native use-after-free of the JNA [vtable]/[comObject] or callback trampolines while
+     * WinRT's async dispatcher threadpool holds an outstanding reference.
+     */
+    internal class ButtonPressedHandler(
+        private val onButton: (Int) -> Unit,
+        private val buttonExtractor: (Pointer) -> Int? = ::extractButtonFromEventArgs,
+    ) {
         interface QueryInterfaceFn : StdCallLibrary.StdCallCallback {
             fun invoke(self: Pointer?, riid: Pointer?, ppv: Pointer?): Int
         }
@@ -294,17 +379,19 @@ internal class WinRtSmtcBackend : WindowsSystemMediaControls.Backend {
         }
 
         private val refs = AtomicInteger(1)
+        private val closed = AtomicBoolean(false)
+        private val selfReleased = AtomicBoolean(false)
         private val accepted = listOf(IID_IUNKNOWN, IID_IAGILE_OBJECT, IID_BUTTON_PRESSED_HANDLER).map { Guid.GUID.fromString(it) }
 
-        // Strong references: the native side calls these for as long as the handler is registered.
+        // Strong references: pinned via [liveHandlers] until COM refcount reaches 0.
         private val qi = object : QueryInterfaceFn {
             override fun invoke(self: Pointer?, riid: Pointer?, ppv: Pointer?): Int {
                 if (ppv == null) return E_POINTER
                 val requested = riid?.let { runCatching { Guid.GUID(it) }.getOrNull() }
                 return if (requested != null && accepted.any { it == requested }) {
                     ppv.setPointer(0, comObject)
-                    refs.incrementAndGet()
-                    0
+                    addRefFromCom()
+                    S_OK
                 } else {
                     ppv.setPointer(0, Pointer.NULL)
                     E_NOINTERFACE
@@ -312,32 +399,79 @@ internal class WinRtSmtcBackend : WindowsSystemMediaControls.Backend {
             }
         }
         private val addRef = object : RefCountFn {
-            override fun invoke(self: Pointer?): Int = refs.incrementAndGet()
+            override fun invoke(self: Pointer?): Int = addRefFromCom()
         }
         private val releaseFn = object : RefCountFn {
-            override fun invoke(self: Pointer?): Int = refs.decrementAndGet().coerceAtLeast(0)
+            override fun invoke(self: Pointer?): Int = releaseFromCom()
         }
         private val invokeFn = object : InvokeFn {
             override fun invoke(self: Pointer?, sender: Pointer?, args: Pointer?): Int {
-                if (args == null) return 0
-                val button = IntByReference(-1)
-                val vtbl = args.getPointer(0)
-                val getButton = Function.getFunction(vtbl.getPointer(VT_ARGS_GET_BUTTON.toLong() * Native.POINTER_SIZE), Function.ALT_CONVENTION)
-                if (getButton.invokeInt(arrayOf<Any?>(args, button)) >= 0) runCatching { onButton(button.value) }
-                return 0
+                if (closed.get() || args == null) return S_OK
+                val buttonValue = runCatching { buttonExtractor(args) }.getOrNull()
+                if (buttonValue != null && !closed.get()) {
+                    runCatching { onButton(buttonValue) }
+                }
+                return S_OK
             }
         }
 
         private val vtable = Memory(4L * Native.POINTER_SIZE).apply {
-            setPointer(0L * Native.POINTER_SIZE, com.sun.jna.CallbackReference.getFunctionPointer(qi))
-            setPointer(1L * Native.POINTER_SIZE, com.sun.jna.CallbackReference.getFunctionPointer(addRef))
-            setPointer(2L * Native.POINTER_SIZE, com.sun.jna.CallbackReference.getFunctionPointer(releaseFn))
-            setPointer(3L * Native.POINTER_SIZE, com.sun.jna.CallbackReference.getFunctionPointer(invokeFn))
+            setPointer(0L * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(qi))
+            setPointer(1L * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(addRef))
+            setPointer(2L * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(releaseFn))
+            setPointer(3L * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(invokeFn))
         }
         val comObject: Memory = Memory(Native.POINTER_SIZE.toLong()).apply { setPointer(0, vtable) }
+
+        init {
+            liveHandlers.add(this)
+        }
+
+        internal fun addRefFromCom(): Int {
+            val next = refs.incrementAndGet()
+            liveHandlers.add(this)
+            return next
+        }
+
+        internal fun releaseFromCom(): Int {
+            val remaining = refs.updateAndGet { cur -> if (cur > 0) cur - 1 else 0 }
+            if (remaining == 0) {
+                liveHandlers.remove(this)
+            }
+            return remaining
+        }
+
+        /** Marks the handler closed (making further Invoke callbacks no-op) and releases the backend's own COM ref. */
+        internal fun closeAndReleaseSelf(): Int {
+            closed.set(true)
+            return if (selfReleased.compareAndSet(false, true)) {
+                releaseFromCom()
+            } else {
+                refs.get()
+            }
+        }
+
+        internal fun invokeForTest(args: Pointer?): Int = invokeFn.invoke(comObject, null, args)
+        internal fun refCountForTest(): Int = refs.get()
+        internal fun isPinnedForTest(): Boolean = this in liveHandlers
+        internal val isClosedForTest: Boolean get() = closed.get()
     }
 
-    private companion object {
+    internal companion object {
+        internal val liveHandlers: MutableSet<ButtonPressedHandler> = ConcurrentHashMap.newKeySet()
+
+        internal fun liveHandlerCountForTest(): Int = liveHandlers.size
+
+        private fun extractButtonFromEventArgs(args: Pointer): Int? {
+            val button = IntByReference(-1)
+            val vtbl = args.getPointer(0) ?: return null
+            val getButton = Function.getFunction(
+                vtbl.getPointer(VT_ARGS_GET_BUTTON.toLong() * Native.POINTER_SIZE),
+                Function.ALT_CONVENTION,
+            )
+            return if (getButton.invokeInt(arrayOf<Any?>(args, button)) >= 0) button.value else null
+        }
+
         const val CLASS_SMTC = "Windows.Media.SystemMediaTransportControls"
         const val IID_SMTC_INTEROP = "{ddb0472d-c911-4a1f-86d9-dc3d71a95f5a}"
         const val IID_SMTC = "{99fa3ff4-1742-42a6-902e-087d41f965ec}"
@@ -345,6 +479,8 @@ internal class WinRtSmtcBackend : WindowsSystemMediaControls.Backend {
         const val IID_IUNKNOWN = "{00000000-0000-0000-c000-000000000046}"
         const val IID_IAGILE_OBJECT = "{94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90}"
 
+        const val S_OK = 0
+        const val S_FALSE = 1
         const val RO_INIT_MULTITHREADED = 1
         const val RPC_E_CHANGED_MODE = 0x80010106.toInt()
         const val E_NOINTERFACE = 0x80004002.toInt()
@@ -381,5 +517,312 @@ internal class WinRtSmtcBackend : WindowsSystemMediaControls.Backend {
 
         // ISystemMediaTransportControlsButtonPressedEventArgs
         const val VT_ARGS_GET_BUTTON = 6
+    }
+}
+
+/**
+ * Linux MPRIS2 D-Bus media controls backend (`org.mpris.MediaPlayer2.dialbird`).
+ *
+ * Uses a persistent `python3` PyGObject (`Gio`) session-bus helper with an explicit stdout `READY` handshake,
+ * `stderr` redirected to `DISCARD`, JSON state updates over stdin, and clean stdin-EOF teardown. Fails gracefully
+ * (`attach` returns `false`) when `python3`, PyGObject (`gi.repository.Gio`), or a D-Bus session bus is unavailable.
+ */
+internal class MprisDbusBackend(
+    private val processStarter: (List<String>) -> Process = { cmd ->
+        ProcessBuilder(cmd)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+    },
+    private val readyTimeoutMs: Long = 2_000L,
+    private val graceExitTimeoutMs: Long = 300L,
+) : WindowsSystemMediaControls.Backend {
+
+    private val closed = AtomicBoolean(false)
+    private var process: Process? = null
+    private var writer: OutputStreamWriter? = null
+    private var readerThread: Thread? = null
+
+    @Volatile
+    private var lastIsPlaying = false
+
+    override fun attach(hwnd: Long, onButton: (Int) -> Unit): Boolean {
+        if (closed.get()) return false
+        val proc = runCatching {
+            processStarter(listOf("python3", "-u", "-c", MPRIS_PYTHON_SCRIPT))
+        }.getOrNull() ?: return false
+        val readyLatch = CountDownLatch(1)
+        val readySucceeded = AtomicBoolean(false)
+        val reader = Thread({
+            try {
+                BufferedReader(InputStreamReader(proc.inputStream, StandardCharsets.UTF_8)).use { br ->
+                    while (!closed.get()) {
+                        val line = br.readLine() ?: break
+                        val trimmed = line.trim()
+                        if (trimmed == "READY") {
+                            readySucceeded.set(true)
+                            readyLatch.countDown()
+                            continue
+                        }
+                        if (!readySucceeded.get()) continue
+                        val buttonCode = parseMprisEventLine(trimmed, currentlyPlaying = lastIsPlaying)
+                        if (buttonCode != null && !closed.get()) {
+                            runCatching { onButton(buttonCode) }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                readyLatch.countDown()
+            }
+        }, "dialbird-mpris-events").apply {
+            isDaemon = true
+            start()
+        }
+
+        val reached = try {
+            readyLatch.await(readyTimeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!reached || !readySucceeded.get() || !proc.isAlive) {
+            terminateProcess(proc)
+            return false
+        }
+        process = proc
+        writer = OutputStreamWriter(proc.outputStream, StandardCharsets.UTF_8)
+        readerThread = reader
+        return true
+    }
+
+    override fun apply(state: WindowsSystemMediaControls.MediaState) {
+        if (closed.get()) return
+        val proc = process ?: return
+        if (!proc.isAlive) throw IllegalStateException("MPRIS helper exited")
+        lastIsPlaying = state.active && state.isPlaying
+        val w = writer ?: return
+        w.write(encodeStateUpdateJson(state))
+        w.write("\n")
+        w.flush()
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        val w = writer
+        writer = null
+        val proc = process
+        process = null
+        val thread = readerThread
+        readerThread = null
+        runCatching { w?.close() }
+        if (proc != null) {
+            terminateProcess(proc)
+        }
+        thread?.interrupt()
+    }
+
+    private fun terminateProcess(proc: Process) {
+        runCatching { proc.outputStream.close() }
+        val exitedGracefully = runCatching {
+            proc.waitFor(graceExitTimeoutMs.coerceAtLeast(50L), TimeUnit.MILLISECONDS)
+        }.getOrDefault(false)
+        if (!exitedGracefully && proc.isAlive) {
+            runCatching { proc.destroy() }
+            val exitedOnTerm = runCatching { proc.waitFor(250L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            if (!exitedOnTerm && proc.isAlive) {
+                runCatching { proc.destroyForcibly() }
+            }
+        }
+        runCatching { proc.inputStream.close() }
+        runCatching { proc.errorStream.close() }
+    }
+
+    internal companion object {
+        internal fun parseMprisEventLine(line: String, currentlyPlaying: Boolean): Int? {
+            if (!line.startsWith("BTN:")) return null
+            return when (line.substringAfter("BTN:").trim().uppercase()) {
+                "PLAY" -> 0
+                "PAUSE" -> 1
+                "PLAYPAUSE" -> if (currentlyPlaying) 1 else 0
+                "STOP" -> 2
+                "NEXT" -> 6
+                "PREVIOUS" -> 7
+                else -> null
+            }
+        }
+
+        internal fun encodeStateUpdateJson(state: WindowsSystemMediaControls.MediaState): String {
+            fun jsonEsc(raw: String): String {
+                val sb = StringBuilder(raw.length + 8)
+                for (ch in raw.take(256)) {
+                    when (ch) {
+                        '\\' -> sb.append("\\\\")
+                        '"' -> sb.append("\\\"")
+                        '\n', '\r', '\t' -> sb.append(' ')
+                        else -> if (ch.code >= 0x20) sb.append(ch)
+                    }
+                }
+                return sb.toString()
+            }
+            val status = when {
+                !state.active -> "Stopped"
+                state.isPlaying -> "Playing"
+                else -> "Paused"
+            }
+            return """{"active":${state.active},"status":"$status","title":"${jsonEsc(state.title)}","subtitle":"${jsonEsc(state.subtitle)}","canSkip":${state.canSkip}}"""
+        }
+
+        private val MPRIS_PYTHON_SCRIPT = """
+            import json, os, sys, threading
+            try:
+                import gi
+                gi.require_version('Gio', '2.0')
+                from gi.repository import Gio, GLib
+            except Exception:
+                sys.exit(1)
+
+            INTROSPECTION_XML = '''
+            <node>
+              <interface name='org.mpris.MediaPlayer2'>
+                <method name='Raise'/>
+                <method name='Quit'/>
+                <property name='CanQuit' type='b' access='read'/>
+                <property name='CanRaise' type='b' access='read'/>
+                <property name='HasTrackList' type='b' access='read'/>
+                <property name='Identity' type='s' access='read'/>
+                <property name='DesktopEntry' type='s' access='read'/>
+                <property name='SupportedUriSchemes' type='as' access='read'/>
+                <property name='SupportedMimeTypes' type='as' access='read'/>
+              </interface>
+              <interface name='org.mpris.MediaPlayer2.Player'>
+                <method name='Next'/>
+                <method name='Previous'/>
+                <method name='Pause'/>
+                <method name='PlayPause'/>
+                <method name='Stop'/>
+                <method name='Play'/>
+                <property name='PlaybackStatus' type='s' access='read'/>
+                <property name='Metadata' type='a{sv}' access='read'/>
+                <property name='CanGoNext' type='b' access='read'/>
+                <property name='CanGoPrevious' type='b' access='read'/>
+                <property name='CanPlay' type='b' access='read'/>
+                <property name='CanPause' type='b' access='read'/>
+                <property name='CanSeek' type='b' access='read'/>
+                <property name='CanControl' type='b' access='read'/>
+              </interface>
+            </node>
+            '''
+
+            state = {'active': False, 'status': 'Stopped', 'title': '', 'subtitle': '', 'canSkip': False}
+            lock = threading.Lock()
+            loop = GLib.MainLoop()
+            bus_holder = [None]
+            reg_ids = []
+
+            def build_metadata(st):
+                if not st['active']:
+                    return {}
+                meta = {
+                    'mpris:trackid': GLib.Variant('o', '/org/dialbird/track/0'),
+                    'xesam:title': GLib.Variant('s', st['title'] or 'Dialbird'),
+                }
+                if st['subtitle']:
+                    meta['xesam:artist'] = GLib.Variant('as', [st['subtitle']])
+                return meta
+
+            def on_method_call(conn, sender, obj_path, iface, method, params, invocation):
+                if iface == 'org.mpris.MediaPlayer2.Player' and method in ('Play', 'Pause', 'PlayPause', 'Stop', 'Next', 'Previous'):
+                    sys.stdout.write('BTN:' + method.upper() + '\n')
+                    sys.stdout.flush()
+                invocation.return_value(None)
+
+            def on_get_property(conn, sender, obj_path, iface, prop):
+                if iface == 'org.mpris.MediaPlayer2':
+                    if prop == 'Identity': return GLib.Variant('s', 'Dialbird')
+                    if prop == 'DesktopEntry': return GLib.Variant('s', 'dialbird')
+                    if prop in ('CanQuit', 'CanRaise', 'HasTrackList'): return GLib.Variant('b', False)
+                    if prop in ('SupportedUriSchemes', 'SupportedMimeTypes'): return GLib.Variant('as', [])
+                if iface == 'org.mpris.MediaPlayer2.Player':
+                    with lock:
+                        st = dict(state)
+                    if prop == 'PlaybackStatus': return GLib.Variant('s', st['status'])
+                    if prop == 'Metadata': return GLib.Variant('a{sv}', build_metadata(st))
+                    if prop in ('CanPlay', 'CanPause'): return GLib.Variant('b', bool(st['active']))
+                    if prop in ('CanGoNext', 'CanGoPrevious'): return GLib.Variant('b', bool(st['active'] and st['canSkip']))
+                    if prop == 'CanSeek': return GLib.Variant('b', False)
+                    if prop == 'CanControl': return GLib.Variant('b', True)
+                return None
+
+            def emit_changed(st):
+                conn = bus_holder[0]
+                if conn is None:
+                    return False
+                changed = {
+                    'PlaybackStatus': GLib.Variant('s', st['status']),
+                    'Metadata': GLib.Variant('a{sv}', build_metadata(st)),
+                    'CanPlay': GLib.Variant('b', bool(st['active'])),
+                    'CanPause': GLib.Variant('b', bool(st['active'])),
+                    'CanGoNext': GLib.Variant('b', bool(st['active'] and st['canSkip'])),
+                    'CanGoPrevious': GLib.Variant('b', bool(st['active'] and st['canSkip'])),
+                }
+                try:
+                    conn.emit_signal(
+                        None,
+                        '/org/mpris/MediaPlayer2',
+                        'org.freedesktop.DBus.Properties',
+                        'PropertiesChanged',
+                        GLib.Variant('(sa{sv}as)', ('org.mpris.MediaPlayer2.Player', changed, [])),
+                    )
+                except Exception:
+                    pass
+                return False
+
+            def stdin_worker():
+                try:
+                    for raw in sys.stdin:
+                        raw = raw.strip()
+                        if not raw:
+                            continue
+                        try:
+                            upd = json.loads(raw)
+                        except Exception:
+                            continue
+                        with lock:
+                            state['active'] = bool(upd.get('active', False))
+                            state['status'] = str(upd.get('status', 'Stopped'))
+                            state['title'] = str(upd.get('title', ''))
+                            state['subtitle'] = str(upd.get('subtitle', ''))
+                            state['canSkip'] = bool(upd.get('canSkip', False))
+                            snap = dict(state)
+                        GLib.idle_add(emit_changed, snap)
+                finally:
+                    GLib.idle_add(loop.quit)
+
+            try:
+                node_info = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
+                bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+                bus_holder[0] = bus
+                for iface_info in node_info.interfaces:
+                    rid = bus.register_object('/org/mpris/MediaPlayer2', iface_info, on_method_call, on_get_property, None)
+                    reg_ids.append(rid)
+                bus_name = f'org.mpris.MediaPlayer2.dialbird.instance{os.getpid()}'
+                owner_id = Gio.bus_own_name_on_connection(bus, bus_name, Gio.BusNameOwnerFlags.NONE, None, None)
+                t = threading.Thread(target=stdin_worker, daemon=True)
+                t.start()
+                sys.stdout.write('READY\n')
+                sys.stdout.flush()
+                loop.run()
+                try:
+                    Gio.bus_unown_name(owner_id)
+                except Exception:
+                    pass
+                for rid in reg_ids:
+                    try:
+                        bus.unregister_object(rid)
+                    except Exception:
+                        pass
+            except Exception:
+                sys.exit(1)
+        """.trimIndent()
     }
 }

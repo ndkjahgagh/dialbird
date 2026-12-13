@@ -183,6 +183,8 @@ data class UserSyncTombstoneState(
     val profileUpdatedAt: Map<String, Long> = emptyMap(),
     val lastKnownEnabledModules: EnabledAppModules? = null,
     val enabledModulesUpdatedAtMs: Long = 0L,
+    val channelPrefTombstones: Map<String, Long> = emptyMap(),
+    val groupPrefTombstones: Map<String, Long> = emptyMap(),
 )
 
 sealed class UserSyncResult {

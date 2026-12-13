@@ -145,9 +145,9 @@ internal fun StatsForNerdsOverlay(
                     dolbyVisionProfile = snap.dolbyVisionProfile,
                 )
                 val isHdr = !friendlyHdr.equals("SDR", ignoreCase = true)
-                val imaxSuffix = if (snap.isImaxEnhanced) " · IMAX Enhanced" else ""
+                val hdrSummary = if (snap.isImaxEnhanced) "$friendlyHdr · IMAX Enhanced" else friendlyHdr
                 Text(
-                    text = "${stringResource(Res.string.player_stats_hdr_line, friendlyHdr)}$imaxSuffix",
+                    text = stringResource(Res.string.player_stats_hdr_line, hdrSummary),
                     color = if (isHdr) PlayerAccent else PlayerTextMuted,
                     style = TabularTextStyle,
                     fontSize = 11.sp,

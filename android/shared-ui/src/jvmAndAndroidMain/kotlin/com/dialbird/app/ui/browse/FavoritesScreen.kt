@@ -1,0 +1,514 @@
+package com.dialbird.app.ui.browse
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.dialbird.app.DialbirdStore
+import com.dialbird.app.MainUiState
+import com.dialbird.app.NavSection
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.i18n.DialbirdStringMappers
+import com.dialbird.app.player.VerifiedStreamStatsFormatter
+import com.dialbird.app.sports.ChannelDirectoryPolicy
+import com.dialbird.app.sports.EpgSelectionPolicy
+import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.guide.ChannelGuideRow
+import com.dialbird.app.ui.guide.GuideAutoPreviewPolicy
+import com.dialbird.app.ui.guide.RestoreChannelFocusEffect
+import com.dialbird.app.ui.guide.restoreChannelOrFallbackFocus
+import com.dialbird.app.ui.rememberTvFocusRestoreScope
+import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
+import com.dialbird.app.ui.theme.DialbirdAccentText
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdBorderSubtle
+import com.dialbird.app.ui.theme.DialbirdCardSurface
+import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdInfoCard
+import com.dialbird.app.ui.theme.DialbirdShimmerBox
+import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.theme.LocalDialbirdColors
+import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.theme.TabularTextStyle
+import com.dialbird.app.ui.theme.rememberEpgNowBucketSecState
+import com.dialbird.app.ui.theme.rememberShimmerProgress
+import com.dialbird.shared.ui.generated.resources.*
+import org.jetbrains.compose.resources.stringResource
+import java.util.TimeZone
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class, ExperimentalMaterial3Api::class)
+@Composable
+fun FavoritesScreen(
+    state: MainUiState,
+    viewModel: DialbirdStore,
+    activeTimeZone: TimeZone = TimeZone.getDefault(),
+    isPhoneCompact: Boolean = false,
+) {
+    val haptic = LocalHapticFeedback.current
+    val allChannels = state.visibleChannels
+    val byId = remember(allChannels) { allChannels.associateBy { it.channelId } }
+    val recentChannels = remember(state.recentChannelIds, byId) {
+        state.recentChannelIds.mapNotNull { byId[it] }.take(12)
+    }
+    val allFavorites = remember(allChannels, state.favoriteOrderIds, state.favoriteChannelIds) {
+        val ordered = state.favoriteOrderIds.mapNotNull { byId[it] }
+        val seen = ordered.map { it.channelId }.toSet()
+        val extra = ChannelDirectoryPolicy.resolveFavoriteChannels(allChannels, state.favoriteChannelIds)
+            .filterNot { it.channelId in seen }
+        ordered + extra
+    }
+    val favoriteChannels = remember(allFavorites, state.unhealthyChannelIds, state.showUnhealthyFeeds) {
+        if (state.showUnhealthyFeeds || state.unhealthyChannelIds.isEmpty()) allFavorites
+        else allFavorites.filterNot { it.channelId in state.unhealthyChannelIds }
+    }
+    val orderedFavoriteIds = remember(favoriteChannels) { favoriteChannels.map { it.channelId } }
+
+    var reorderMode by remember { mutableStateOf(false) }
+    var reorderFocusTarget by remember { mutableStateOf<ReorderFocusTarget?>(null) }
+    val reorderFocusRequester = remember { FocusRequester() }
+    var contextChannel by remember(state.activeProfile.id) { mutableStateOf<ChannelEntity?>(null) }
+    val contextFocusRestore = rememberTvFocusRestoreScope()
+    val listState = rememberLazyListState()
+    LaunchedEffect(state.isMutationRestricted, state.visibleChannels) {
+        val cId = contextChannel?.channelId ?: return@LaunchedEffect
+        if (state.visibleChannels.none { it.channelId == cId }) contextChannel = null
+    }
+    BindReorderFocusEffect(
+        orderedKeys = orderedFavoriteIds,
+        target = reorderFocusTarget,
+        focusRequester = reorderFocusRequester,
+        enabled = reorderMode,
+        onConsumed = { reorderFocusTarget = null },
+    )
+    val nowSecState = rememberEpgNowBucketSecState(state.epgSummaryEpochSec)
+    val targetChannelId = remember(state.lastReturnedChannelId, favoriteChannels) {
+        state.lastReturnedChannelId?.takeIf { id -> favoriteChannels.any { it.channelId == id } }
+            ?: favoriteChannels.firstOrNull()?.channelId
+    }
+    val targetListIndex = remember(targetChannelId, favoriteChannels) {
+        if (targetChannelId != null) favoriteChannels.indexOfFirst { it.channelId == targetChannelId } else -1
+    }
+    val targetFocusRequester = remember { FocusRequester() }
+    val searchBtnFocusRequester = remember { FocusRequester() }
+    val favPreviewController = remember { ChannelListPreviewController() }
+    val previewableFavorites = remember(favoriteChannels, recentChannels) {
+        (favoriteChannels + recentChannels).distinctBy { it.channelId }
+    }
+    val isCompactKeyboardOpen = rememberIsCompactKeyboardOpen(isPhoneCompact)
+    val canShowFavPreview = GuideAutoPreviewPolicy.canShowInlinePreview(
+        previewInGuideEnabled = state.previewInGuide,
+        surfaceMode = GuideAutoPreviewPolicy.PreviewSurfaceMode.CHANNEL_LIST,
+        isPhoneCompact = isPhoneCompact,
+        isCompactKeyboardOpen = isCompactKeyboardOpen,
+        isReorderMode = reorderMode,
+        isCastActive = state.cast.isConnectingOrConnected,
+    )
+    val currentlyPlayingChannelId = when {
+        state.singlePlayer.isSinglePlayerOpen && state.singlePlayer.activeChannelId.isNotBlank() -> state.singlePlayer.activeChannelId
+        !state.guidePreviewChannelId.isNullOrBlank() -> state.guidePreviewChannelId
+        else -> null
+    }
+    BindLazyListScrollPreviewEffect(
+        listState = listState,
+        channels = favoriteChannels,
+        canShowPreview = canShowFavPreview,
+        autoPreviewEnabled = state.autoPreviewInGuide,
+        isTvDevice = state.isTvDevice,
+        controller = favPreviewController,
+    )
+
+    // UI-SH-P1-07: Restore TV focus to the specific row whose context menu opened, with visible fallback.
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = contextChannel != null,
+        restoreTargetProvider = {
+            contextFocusRestore.restoreTarget()
+                ?: if (targetChannelId != null) targetFocusRequester else searchBtnFocusRequester
+        },
+        fallbackTarget = searchBtnFocusRequester,
+        enabled = state.isTvDevice,
+    )
+
+    RestoreChannelFocusEffect(
+        pendingRestore = state.pendingDirectoryFocusRestore,
+        focusSeq = state.returnToDirectoryFocusSeq,
+        targetChannelId = targetChannelId,
+        listItemIndex = targetListIndex,
+        scrollToItem = { listState.scrollToItem(it) },
+        targetFocusRequester = targetFocusRequester,
+        fallbackFocusRequester = searchBtnFocusRequester,
+        onConsumed = viewModel::consumePendingDirectoryFocusRestore,
+    )
+
+    val favContent: @Composable () -> Unit = {
+        val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+        val palette = LocalDialbirdColors.current
+        Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (recentChannels.isNotEmpty()) {
+                Text(
+                    stringResource(Res.string.browse_recently_watched),
+                    color = DialbirdWhite,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() },
+                )
+                LazyRow(
+                    modifier = Modifier.focusRestorer(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(recentChannels, key = { "rec_${it.channelId}" }, contentType = { "recent_channel" }) { ch ->
+                        val recProgs = state.epgByChannelId[ch.channelId].orEmpty()
+                        val recNowProg by remember(recProgs, nowSecState) {
+                            derivedStateOf { EpgSelectionPolicy.selectCurrentAndNext(recProgs, nowSecState.value).first }
+                        }
+                        val recSub = recNowProg?.title?.takeIf { it.isNotBlank() } ?: DialbirdStringMappers.localizedBucketLabel(ch.bucket)
+                        val recPreviewing = state.guidePreviewChannelId == ch.channelId
+                        val isTvNow = LocalIsTvDevice.current
+                        val recFocus = contextFocusRestore.rememberRequester("rec_${ch.channelId}")
+                        DialbirdDoubleRingCard(
+                            modifier = Modifier
+                                .focusRequester(recFocus)
+                                .then(
+                                    if (!isTvNow && state.autoPreviewInGuide && !reorderMode) {
+                                        Modifier.pointerInput(ch.channelId, state.autoPreviewInGuide, reorderMode) {
+                                            awaitPointerEventScope {
+                                                while (true) {
+                                                    val ev = awaitPointerEvent()
+                                                    if (ev.type == PointerEventType.Enter) {
+                                                        favPreviewController.onChannelPointerEnter(
+                                                            channelId = ch.channelId,
+                                                            autoPreviewEnabled = state.autoPreviewInGuide,
+                                                            isTvDevice = isTvNow,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        Modifier
+                                    },
+                                ),
+                            onFocused = { favPreviewController.onChannelFocused(ch.channelId) },
+                            onLongClick = {
+                                contextFocusRestore.mark("rec_${ch.channelId}")
+                                contextChannel = ch
+                            },
+                            onClick = {
+                                favPreviewController.activateChannel(
+                                    channel = ch,
+                                    canShowPreview = canShowFavPreview,
+                                    autoPreviewEnabled = state.autoPreviewInGuide,
+                                    currentPreviewChannelId = state.guidePreviewChannelId,
+                                    viewModel = viewModel,
+                                )
+                            },
+                        ) {
+                            val previewRailColor = palette.liveGreen
+                            Row(
+                                modifier = Modifier
+                                    .widthIn(min = 176.dp, max = 248.dp)
+                                    .drawBehind {
+                                        if (recPreviewing) {
+                                            val rw = 3.dp.toPx()
+                                            val rx = if (isRtl) size.width - rw else 0f
+                                            drawRect(previewRailColor, Offset(rx, 0f), Size(rw, size.height))
+                                        }
+                                        val prog = recNowProg
+                                        if (prog != null && prog.endEpochSec > prog.startEpochSec) {
+                                            val dur = (prog.endEpochSec - prog.startEpochSec).coerceAtLeast(1L).toFloat()
+                                            val frac = ((nowSecState.value - prog.startEpochSec).toFloat() / dur).coerceIn(0f, 1f)
+                                            val barH = 2.dp.toPx()
+                                            val y = size.height - barH
+                                            drawRect(palette.cardDivider.copy(alpha = 0.65f), Offset(0f, y), Size(size.width, barH))
+                                            val fw = size.width * frac
+                                            val fx = if (isRtl) size.width - fw else 0f
+                                            drawRect(palette.accentText, Offset(fx, y), Size(fw, barH))
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                ChannelBadgeOrLogo(channel = ch, size = 32.dp)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = viewModel.resolveDisplayChannelTitle(ch, state),
+                                        color = if (recPreviewing) DialbirdAccentText else DialbirdWhite,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(recSub, color = DialbirdTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = stringResource(Res.string.browse_saved_channels_count, favoriteChannels.size),
+                    color = DialbirdAccentText,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.align(Alignment.CenterVertically).semantics { heading() },
+                )
+                Row(
+                    modifier = Modifier.align(Alignment.CenterVertically),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (favoriteChannels.size > 1) {
+                        DialbirdActionPill(
+                            label = stringResource(if (reorderMode) Res.string.common_done else Res.string.browse_reorder),
+                            selected = reorderMode,
+                            accentTint = DialbirdGold,
+                            onClick = { reorderMode = !reorderMode },
+                        )
+                    }
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.browse_channels_btn),
+                        accentTint = DialbirdGold,
+                        focusRequester = searchBtnFocusRequester,
+                        onClick = { viewModel.selectSection(NavSection.ALL_CHANNELS) },
+                    )
+                }
+            }
+
+            ChannelListPreviewSection(
+                state = state,
+                viewModel = viewModel,
+                previewableChannels = previewableFavorites,
+                defaultBannerChannels = favoriteChannels.ifEmpty { recentChannels },
+                targetChannelId = targetChannelId,
+                nowSecState = nowSecState,
+                activeTimeZone = activeTimeZone,
+                isPhoneCompact = isPhoneCompact,
+                controller = favPreviewController,
+                onToggleFavorite = { favCh ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.toggleFavorite(favCh.channelId, favCh.title)
+                },
+                isReorderMode = reorderMode,
+                onRestoreFocusAfterStop = {
+                    restoreChannelOrFallbackFocus(targetFocusRequester, searchBtnFocusRequester)
+                },
+            )
+
+            if (!state.hasLoadedCatalog && favoriteChannels.isEmpty()) {
+                val shimmer = rememberShimmerProgress()
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    repeat(5) {
+                        DialbirdShimmerBox(
+                            modifier = Modifier.fillMaxWidth().height(64.dp),
+                            cornerRadius = 10.dp,
+                            progress = shimmer,
+                        )
+                    }
+                }
+            } else if (favoriteChannels.isEmpty()) {
+                DialbirdInfoCard(
+                    title = stringResource(Res.string.guide_no_favorites_title),
+                    body = stringResource(Res.string.browse_no_favorites_body),
+                    actionLabel = stringResource(Res.string.common_browse_tv_guide),
+                    onAction = { viewModel.selectSection(NavSection.TV_GUIDE) },
+                )
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.focusRestorer(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 24.dp),
+                ) {
+                    itemsIndexed(favoriteChannels, key = { _, ch -> "fav_${ch.channelId}" }, contentType = { _, _ -> "channel_guide_row" }) { idx, ch ->
+                        val progs = state.epgByChannelId[ch.channelId].orEmpty()
+                        val verifiedBadge = state.verifiedStreamStats[ch.channelId]
+                            ?.let(VerifiedStreamStatsFormatter::formatBadge)
+                        val rowFocus = if (ch.channelId == targetChannelId) {
+                            targetFocusRequester
+                        } else {
+                            contextFocusRestore.rememberRequester("fav_${ch.channelId}")
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (reorderMode) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(28.dp)
+                                        .height(28.dp)
+                                        .clip(BrowseDialogRowShape)
+                                        .background(DialbirdCardSurface)
+                                        .border(1.dp, DialbirdBorderSubtle, BrowseDialogRowShape),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "${idx + 1}",
+                                        color = DialbirdAccentText,
+                                        style = TabularTextStyle,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            ChannelGuideRow(
+                                channel = ch,
+                                showOptions = !state.isTvDevice && !reorderMode,
+                                modifier = Modifier.weight(1f),
+                                programs = progs,
+                                nowSecState = nowSecState,
+                                activeTimeZone = activeTimeZone,
+                                use24Hour = state.use24HourTime,
+                                isPhoneCompact = isPhoneCompact,
+                                isFavorite = true,
+                                isUnhealthy = ch.channelId in state.unhealthyChannelIds,
+                                isPreviewing = state.guidePreviewChannelId == ch.channelId,
+                                isNowPlaying = ch.channelId == currentlyPlayingChannelId,
+                                verifiedBadge = verifiedBadge,
+                                cardFocusRequester = rowFocus,
+                                onFocused = { favPreviewController.onChannelFocused(ch.channelId) },
+                                onPointerEnter = if (reorderMode) null else ({
+                                    favPreviewController.onChannelPointerEnter(
+                                        channelId = ch.channelId,
+                                        autoPreviewEnabled = state.autoPreviewInGuide,
+                                        isTvDevice = state.isTvDevice,
+                                        isScrollInProgress = listState.isScrollInProgress,
+                                    )
+                                }),
+                                onToggleFavorite = if (reorderMode) null else ({
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    viewModel.toggleFavorite(ch.channelId, ch.title)
+                                }),
+                                onLongClick = if (reorderMode) null else ({
+                                    contextFocusRestore.record(rowFocus)
+                                    contextChannel = ch
+                                }),
+                                onClick = {
+                                    favPreviewController.activateChannel(
+                                        channel = ch,
+                                        canShowPreview = canShowFavPreview,
+                                        autoPreviewEnabled = state.autoPreviewInGuide,
+                                        currentPreviewChannelId = state.guidePreviewChannelId,
+                                        viewModel = viewModel,
+                                    )
+                                },
+                            )
+                            if (reorderMode) {
+                                val moveUpDesc = stringResource(Res.string.a11y_move_up, ch.title)
+                                val moveDownDesc = stringResource(Res.string.a11y_move_down, ch.title)
+                                val canUp = idx > 0
+                                val canDown = idx < favoriteChannels.lastIndex
+                                val focusDir = reorderFocusTarget?.takeIf { it.itemKey == ch.channelId }?.direction
+                                val upReq = if (focusDir != null && ((focusDir < 0 && canUp) || (focusDir > 0 && !canDown && canUp))) reorderFocusRequester else null
+                                val downReq = if (focusDir != null && ((focusDir > 0 && canDown) || (focusDir < 0 && !canUp && canDown))) reorderFocusRequester else null
+                                val moveButtons: @Composable () -> Unit = {
+                                    DialbirdActionPill(
+                                        label = "↑",
+                                        enabled = canUp,
+                                        focusRequester = upReq,
+                                        maxLines = 1,
+                                        contentDescription = moveUpDesc,
+                                    ) {
+                                        reorderFocusTarget = ReorderFocusTarget(ch.channelId, -1, idx)
+                                        viewModel.moveFavoriteOrder(ch.channelId, -1)
+                                    }
+                                    DialbirdActionPill(
+                                        label = "↓",
+                                        enabled = canDown,
+                                        focusRequester = downReq,
+                                        maxLines = 1,
+                                        contentDescription = moveDownDesc,
+                                    ) {
+                                        reorderFocusTarget = ReorderFocusTarget(ch.channelId, 1, idx)
+                                        viewModel.moveFavoriteOrder(ch.channelId, 1)
+                                    }
+                                }
+                                if (isPhoneCompact) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) { moveButtons() }
+                                } else {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) { moveButtons() }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!state.isTvDevice && state.sources.any { it.enabled }) {
+        PullToRefreshBox(
+            isRefreshing = state.isSyncing,
+            onRefresh = { viewModel.syncAllSources() },
+            modifier = Modifier.fillMaxSize(),
+        ) { favContent() }
+    } else {
+        favContent()
+    }
+
+    contextChannel?.let { ch ->
+        BrowseChannelContextMenuHost(
+            channel = ch,
+            state = state,
+            viewModel = viewModel,
+            onDismiss = { contextChannel = null },
+        )
+    }
+}

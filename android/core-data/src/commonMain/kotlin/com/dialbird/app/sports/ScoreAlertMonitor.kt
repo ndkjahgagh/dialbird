@@ -19,11 +19,13 @@ data class LiveScoreAlert(
 class ScoreAlertMonitor(
     private val cooldownMs: Long = 15_000L,
     private val staleAfterMs: Long = 5 * 60_000L,
+    private val disappearGraceMs: Long = DEFAULT_DISAPPEAR_GRACE_MS,
 ) {
     private val lock = SynchronizedObject()
     private var seeded = false
     private val lastScoresByGameId = HashMap<String, Pair<String, String>>()
     private val pendingSinceMsByGameId = HashMap<String, Long>()
+    private val lastSeenLiveAtMsByGameId = HashMap<String, Long>()
     private var lastAlertAtMs = 0L
     private var lastEvaluatedAtMs = 0L
 
@@ -38,6 +40,7 @@ class ScoreAlertMonitor(
         seeded = false
         lastScoresByGameId.clear()
         pendingSinceMsByGameId.clear()
+        lastSeenLiveAtMsByGameId.clear()
         lastEvaluatedAtMs = 0L
     }
 
@@ -60,38 +63,73 @@ class ScoreAlertMonitor(
                 clearBaselinesLocked()
                 return null
             }
-            val liveGames = games
-                .filter { g -> g.isLive && !g.isCompleted && g.myTeamKeys.any { it in myTeamKeys } }
+            val followedGames = games
+                .filter { g -> g.myTeamKeys.any { it in myTeamKeys } }
                 .distinctBy { it.gameId }
+            val liveGames = followedGames.filter { it.isLive && !it.isCompleted }
 
             if (seeded && lastEvaluatedAtMs > 0L && (nowMs - lastEvaluatedAtMs) > staleAfterMs) {
                 clearBaselinesLocked()
             }
             lastEvaluatedAtMs = nowMs
 
-            val activeIds = HashSet<String>(liveGames.size)
-            for (g in liveGames) activeIds.add(g.gameId)
-            lastScoresByGameId.keys.retainAll(activeIds)
-            pendingSinceMsByGameId.keys.retainAll(activeIds)
-
             if (!seeded) {
                 for (g in liveGames) {
                     lastScoresByGameId[g.gameId] = scorePair(g)
+                    lastSeenLiveAtMsByGameId[g.gameId] = nowMs
                 }
                 pendingSinceMsByGameId.clear()
                 seeded = true
                 return null
             }
 
+            val liveIds = HashSet<String>(liveGames.size)
+            for (g in liveGames) {
+                liveIds.add(g.gameId)
+                lastSeenLiveAtMsByGameId[g.gameId] = nowMs
+            }
+
+            val newlyCompletedTracked = followedGames.filter { g ->
+                g.isCompleted && g.gameId in lastScoresByGameId
+            }
+            val newlyCompletedIds = newlyCompletedTracked.mapTo(HashSet(newlyCompletedTracked.size)) { it.gameId }
+
+            // Evict disappeared baselines only after disappearGraceMs so transient poll blips don't drop alerts.
+            val expiredIds = ArrayList<String>()
+            for (gid in lastScoresByGameId.keys) {
+                if (gid in liveIds || gid in newlyCompletedIds) continue
+                val lastSeen = lastSeenLiveAtMsByGameId[gid] ?: 0L
+                val absentMs = if (nowMs >= lastSeen) nowMs - lastSeen else 0L
+                if (absentMs >= disappearGraceMs) {
+                    expiredIds.add(gid)
+                }
+            }
+            for (gid in expiredIds) {
+                lastScoresByGameId.remove(gid)
+                pendingSinceMsByGameId.remove(gid)
+                lastSeenLiveAtMsByGameId.remove(gid)
+            }
+
+            val evaluable = ArrayList<GameEventItem>(liveGames.size + newlyCompletedTracked.size)
+            evaluable.addAll(liveGames)
+            evaluable.addAll(newlyCompletedTracked)
+
             val pending = ArrayList<IndexedValue<GameEventItem>>()
-            for ((index, g) in liveGames.withIndex()) {
+            for ((index, g) in evaluable.withIndex()) {
                 val curPair = scorePair(g)
                 val prevPair = lastScoresByGameId[g.gameId]
                 if (prevPair == null) {
-                    lastScoresByGameId[g.gameId] = curPair
+                    if (!g.isCompleted) {
+                        lastScoresByGameId[g.gameId] = curPair
+                        lastSeenLiveAtMsByGameId[g.gameId] = nowMs
+                    }
                     pendingSinceMsByGameId.remove(g.gameId)
                 } else if (prevPair == curPair) {
                     pendingSinceMsByGameId.remove(g.gameId)
+                    if (g.isCompleted) {
+                        lastScoresByGameId.remove(g.gameId)
+                        lastSeenLiveAtMsByGameId.remove(g.gameId)
+                    }
                 } else {
                     if (g.gameId !in pendingSinceMsByGameId) pendingSinceMsByGameId[g.gameId] = nowMs
                     pending.add(IndexedValue(index, g))
@@ -106,7 +144,12 @@ class ScoreAlertMonitor(
                     { it.index },
                 ),
             )!!.value
-            lastScoresByGameId[winner.gameId] = scorePair(winner)
+            if (winner.isCompleted) {
+                lastScoresByGameId.remove(winner.gameId)
+                lastSeenLiveAtMsByGameId.remove(winner.gameId)
+            } else {
+                lastScoresByGameId[winner.gameId] = scorePair(winner)
+            }
             pendingSinceMsByGameId.remove(winner.gameId)
             lastAlertAtMs = nowMs
 
@@ -140,5 +183,9 @@ class ScoreAlertMonitor(
             isSpoilerSafe = spoilerSafe,
             timestampMs = nowMs,
         )
+    }
+
+    companion object {
+        const val DEFAULT_DISAPPEAR_GRACE_MS = 150_000L
     }
 }

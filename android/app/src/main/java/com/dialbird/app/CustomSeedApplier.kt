@@ -8,6 +8,7 @@ import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.CustomSeedImporter
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.StartupCatalogCache
+import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.DialbirdDatabase
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -24,12 +25,42 @@ import java.security.MessageDigest
  */
 internal object CustomSeedApplier {
     internal const val PREF_SEED_SHA256 = CustomSeedImporter.PREF_SEED_SHA256
+    @Volatile
     internal var seedAssetOpenerOverride: ((Context) -> java.io.InputStream?)? = null
     private val applierMutex = Mutex()
 
-    private fun openSeedAssetStream(context: Context): java.io.InputStream? {
+    private fun openSeedAssetStream(
+        context: Context,
+        assetOpener: ((Context) -> java.io.InputStream?)? = null,
+    ): java.io.InputStream? {
+        assetOpener?.let { return it(context) }
         seedAssetOpenerOverride?.let { return it(context) }
         return context.assets.open(CustomSeedImporter.ASSET_FILE_NAME)
+    }
+
+    internal fun validateSeedPayload(payload: CustomSeedImporter.CustomSeedPayload): Boolean {
+        if (payload.seedId.isBlank() || payload.entries.isEmpty()) return false
+        val seenIds = HashSet<String>(payload.entries.size)
+        for (entry in payload.entries) {
+            val id = entry.entity.id.trim()
+            if (id.isEmpty() || ConfigBackupCodec.isReservedSourceId(id) || !seenIds.add(id)) {
+                return false
+            }
+            val s = entry.secrets
+            val urlsToValidate = buildList {
+                if (s.playlistUrl.isNotBlank()) add(s.playlistUrl)
+                if (s.epgUrl.isNotBlank()) add(s.epgUrl)
+                if (s.xtreamBaseUrl.isNotBlank()) add(s.xtreamBaseUrl)
+                if (s.xtreamBackupBaseUrl.isNotBlank()) add(s.xtreamBackupBaseUrl)
+                s.xtreamFallbackBaseUrls.forEach { if (it.isNotBlank()) add(it) }
+                if (s.portalUrl.isNotBlank()) add(s.portalUrl)
+                if (s.dispatcharrUrl.isNotBlank()) add(s.dispatcharrUrl)
+            }
+            if (urlsToValidate.any { !StreamUrlResolver.isSafeHttpUrl(it) }) {
+                return false
+            }
+        }
+        return true
     }
 
     suspend fun recoverPendingIfNeeded(
@@ -60,13 +91,14 @@ internal object CustomSeedApplier {
         dbProvider: () -> DialbirdDatabase,
         secretStore: SourceSecretProvider,
         expectSeedAsset: Boolean = false,
+        assetOpener: ((Context) -> java.io.InputStream?)? = null,
     ): Boolean = withContext(Dispatchers.IO) {
         applierMutex.withLock {
             val prefsStore = AndroidSharedPreferencesStore(prefs)
             CustomSeedImporter.recoverPendingImport(prefsStore, dbProvider, secretStore) {
                 StartupCatalogCache.clear(context, requireSuccess = true)
             }
-            val rawBytes = readSeedAssetBytesOrNull(context)
+            val rawBytes = readSeedAssetBytesOrNull(context, assetOpener)
             if (rawBytes == null) {
                 if (expectSeedAsset) throw IOException("The custom seed asset is missing")
                 return@withLock false
@@ -81,6 +113,9 @@ internal object CustomSeedApplier {
             val payload = requireNotNull(CustomSeedImporter.parseSeedJson(rawJson)) {
                 "The custom seed asset is invalid"
             }
+            require(validateSeedPayload(payload)) {
+                "The custom seed asset contains unsafe or duplicate source definitions"
+            }
             CustomSeedImporter.applyPayloadSuspend(
                 payload = payload,
                 prefs = prefsStore,
@@ -92,9 +127,12 @@ internal object CustomSeedApplier {
         }
     }
 
-    private fun readSeedAssetBytesOrNull(context: Context): ByteArray? {
+    private fun readSeedAssetBytesOrNull(
+        context: Context,
+        assetOpener: ((Context) -> java.io.InputStream?)? = null,
+    ): ByteArray? {
         val stream = try {
-            openSeedAssetStream(context)
+            openSeedAssetStream(context, assetOpener)
         } catch (_: FileNotFoundException) {
             null
         } ?: return null

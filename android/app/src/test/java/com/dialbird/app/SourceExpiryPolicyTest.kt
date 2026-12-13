@@ -10,11 +10,13 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StartupCatalogCache
 import com.dialbird.app.data.config.WebSourceSubmission
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.testing.DialbirdGlobalStateRule
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import java.time.ZoneId
 import java.util.Locale
@@ -23,6 +25,9 @@ import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toKotlinTimeZone
 
 class SourceExpiryPolicyTest {
+
+    @get:Rule
+    val globalState = DialbirdGlobalStateRule()
 
     @Test
     fun parseIsoDateRejectsInvalidCalendarDatesAndOutOfRangeYears() {

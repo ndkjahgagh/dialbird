@@ -2,8 +2,10 @@ package com.dialbird.app.ui.settings
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class XtreamSetupParserTest {
     private val link = "https://tv.example.invalid/get.php?username=sample&password=fake"
@@ -100,5 +102,122 @@ class XtreamSetupParserTest {
             "$link\nBackup DNS: http://localhost", "$link\nBackup DNS: $link",
             "$link\nBackup DNS: https://one.example.invalid,https://two.example.invalid",
         )) assertNull(parseXtreamSetup(input))
+    }
+
+    @Test
+    fun acceptsPlayerApiPhpWithCredentialsAndPrefixWhileRejectingBackups() {
+        val playerApi = "https://tv.example.invalid:8443/iptv/player_api.php?username=sample&password=fake"
+        val setup = assertNotNull(parseXtreamSetup(playerApi))
+        assertEquals("https://tv.example.invalid:8443/iptv", setup.server)
+        assertEquals("sample", setup.username)
+        assertEquals("fake", setup.password)
+        assertEquals("", setup.backup)
+
+        val labeled = assertNotNull(
+            parseXtreamSetup(
+                """
+                URL: https://tv.example.invalid:8443/iptv
+                M3U URL: $playerApi
+                Backup Server: https://spare.example.invalid:8443/iptv/player_api.php
+                """.trimIndent(),
+            ),
+        )
+        assertEquals("https://tv.example.invalid:8443/iptv", labeled.server)
+        assertEquals("https://spare.example.invalid:8443/iptv", labeled.backup)
+
+        // Credential-bearing player_api.php in Backup DNS must still be rejected.
+        assertNull(parseXtreamSetup("$playerApi\nBackup DNS: $playerApi"))
+        // Unrelated PHP paths must still be rejected.
+        assertNull(parseXtreamSetup(playerApi.replace("player_api.php", "other.php")))
+    }
+
+    @Test
+    fun acceptsPublicIpv6EndpointsAndRejectsBlockedIpv6Addresses() {
+        val v6Link = "https://[2606:4700:4700::1111]:8443/iptv/player_api.php?username=REDACTED&password=REDACTED"
+        val setup = assertNotNull(
+            parseXtreamSetup("$v6Link\nBackup DNS: https://[2606:4700:4700::1001]:8443/iptv"),
+        )
+        assertEquals("https://[2606:4700:4700::1111]:8443/iptv", setup.server)
+        assertEquals("REDACTED", setup.username)
+        assertEquals("REDACTED", setup.password)
+        assertEquals("https://[2606:4700:4700::1001]:8443/iptv", setup.backup)
+
+        for (blockedHost in listOf(
+            "[::1]",
+            "[fe80::1]",
+            "[ff02::1]",
+            "[fd00:ec2::254]",
+            "[::ffff:127.0.0.1]",
+        )) {
+            assertNull(
+                parseXtreamSetup("https://$blockedHost:8443/get.php?username=REDACTED&password=REDACTED"),
+                "Expected blocked IPv6 endpoint $blockedHost to be rejected",
+            )
+            assertNull(
+                parseXtreamSetup("$link\nBackup DNS: https://$blockedHost:8443"),
+                "Expected blocked IPv6 backup $blockedHost to be rejected",
+            )
+        }
+    }
+
+    @Test
+    fun parsesFormatsAndDeduplicatesXtreamMirrorInputs() {
+        assertEquals(emptyList(), parseXtreamMirrorInputs("   , ; \n\t "))
+        assertEquals(
+            listOf(
+                "https://m1.example.invalid",
+                "https://m2.example.invalid:8443/iptv",
+                "https://[2606:4700:4700::1111]:8443",
+            ),
+            parseXtreamMirrorInputs(
+                "https://m1.example.invalid/player_api.php, " +
+                    "https://m2.example.invalid:8443/iptv/get.php;\n" +
+                    "https://m1.example.invalid/\t" +
+                    "https://[2606:4700:4700::1111]:8443/xmltv.php",
+            ),
+        )
+        // Commas inside a path segment are preserved when not followed by a URL scheme.
+        assertEquals(
+            listOf("https://m1.example.invalid/a,b", "https://m2.example.invalid"),
+            parseXtreamMirrorInputs("https://m1.example.invalid/a,b,https://m2.example.invalid"),
+        )
+        assertEquals(
+            "https://m1.example.invalid, https://m2.example.invalid",
+            formatXtreamMirrorInputs(
+                backupUrl = "https://m1.example.invalid/",
+                fallbackUrls = listOf("https://m1.example.invalid/get.php", "https://m2.example.invalid/player_api.php"),
+            ),
+        )
+        assertEquals(
+            listOf("https://m2.example.invalid"),
+            resolveCleanXtreamMirrorsForSave(
+                rawMirrors = "https://primary.example.invalid/player_api.php, https://m2.example.invalid/",
+                primaryBaseUrl = "https://primary.example.invalid/",
+            ),
+        )
+        assertTrue(
+            shouldAutoClearUneditedXtreamMirrors(
+                hasExistingSource = true,
+                xtreamMirrorsEditedByUser = false,
+                savedPrimaryUrl = "https://old.example.invalid/",
+                savedUsername = "u1",
+                savedPassword = "p1",
+                nextPrimaryUrl = "https://new.example.invalid",
+                nextUsername = "u1",
+                nextPassword = "p1",
+            ),
+        )
+        assertFalse(
+            shouldAutoClearUneditedXtreamMirrors(
+                hasExistingSource = true,
+                xtreamMirrorsEditedByUser = true,
+                savedPrimaryUrl = "https://old.example.invalid/",
+                savedUsername = "u1",
+                savedPassword = "p1",
+                nextPrimaryUrl = "https://new.example.invalid",
+                nextUsername = "u1",
+                nextPassword = "p1",
+            ),
+        )
     }
 }

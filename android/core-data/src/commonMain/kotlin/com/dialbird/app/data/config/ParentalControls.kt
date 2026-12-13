@@ -77,21 +77,17 @@ object ParentalLockoutPolicy {
         val sameBoot = when {
             retryEndElapsedMs <= 0L -> false
             bootReliable -> storedRetryBoot == boot
-            // When boot count/session token is unavailable (boot < 0), both monotonic range
-            // [0..activeLockoutMs] AND unexpired wall deadline (when recorded) are required so
-            // a reboot or fresh session whose monotonic elapsed grows past (retryEnd - lockout)
-            // never resurrects a stale lockout.
+            // When OS boot counter is unavailable (boot < 0, e.g. Apple App Sandbox or unconfigured desktop host),
+            // monotonic elapsed time stays authoritative within and past the active lockout window so advancing
+            // or rewinding the wall clock cannot wipe an active lockout. A reboot resets uptimeMs below
+            // (retryEndElapsedMs - activeLockoutMs), cleanly falling into the !sameBoot branch.
             else -> storedRetryBoot == boot &&
                 uptimeMs >= 0L &&
-                (retryEndElapsedMs - uptimeMs) in 0L..activeLockoutMs &&
-                (retryWallMs <= 0L || nowMs < retryWallMs)
+                (retryEndElapsedMs - uptimeMs) <= activeLockoutMs
         }
         val waitMs = when {
             retryEndElapsedMs <= 0L -> wallWait
-            sameBoot -> {
-                val monoWait = (retryEndElapsedMs - uptimeMs).coerceIn(0L, activeLockoutMs)
-                if (!bootReliable && retryWallMs > 0L) minOf(monoWait, wallWait) else monoWait
-            }
+            sameBoot -> (retryEndElapsedMs - uptimeMs).coerceIn(0L, activeLockoutMs)
             else -> {
                 val boundedUptime = uptimeMs.coerceAtLeast(0L)
                 minOf(wallWait, (activeLockoutMs - boundedUptime).coerceAtLeast(0L))
@@ -123,10 +119,11 @@ class ParentalControls(
     private val prefs: PreferencesStore,
     private val elapsed: () -> Long = ::platformElapsedRealtimeMs,
     private val wall: () -> Long = { Clock.System.now().toEpochMilliseconds() },
-    private val bootCount: () -> Int = { -1 },
+    private val bootCount: () -> Int = { defaultBootCountProvider?.invoke() ?: -1 },
     private val messageResolver: ParentalControlsMessageResolver = DefaultParentalMessageResolver,
 ) {
     private val lock = SynchronizedObject()
+    private val verifyLock = SynchronizedObject()
 
     fun rules(unlocked: Boolean = false): ParentRules = synchronized(lock) {
         ParentRules(
@@ -140,118 +137,145 @@ class ParentalControls(
         )
     }
 
-    fun setPin(pin: String) = synchronized(lock) {
-        if (prefs.contains("verifier")) {
-            throw ParentalLockoutException(messageResolver.alreadyEnabled())
-        }
+    fun setPin(pin: String) {
         if (!PIN_RE.matches(pin)) {
             throw ParentalPinFormatException(messageResolver.pinDigitRequirement())
         }
-        val salt = PlatformCrypto.randomBytes(16)
-        check(
-            prefs.edit(commit = true) {
-                putString("salt", encode(salt))
-                putString("verifier", encode(derive(pin, salt)))
-                remove("attempts")
-                remove("retry")
-                remove("retryElapsed")
-                remove("retryBoot")
-                remove("lockoutLevel")
-                remove("lockoutDurationMs")
-            },
-        )
+        synchronized(verifyLock) {
+            val alreadyEnabled = synchronized(lock) { prefs.contains("verifier") }
+            if (alreadyEnabled) {
+                throw ParentalLockoutException(messageResolver.alreadyEnabled())
+            }
+            val salt = PlatformCrypto.randomBytes(16)
+            val derived = derive(pin, salt)
+            synchronized(lock) {
+                if (prefs.contains("verifier")) {
+                    throw ParentalLockoutException(messageResolver.alreadyEnabled())
+                }
+                check(
+                    prefs.edit(commit = true) {
+                        putString("salt", encode(salt))
+                        putString("verifier", encode(derived))
+                        remove("attempts")
+                        remove("retry")
+                        remove("retryElapsed")
+                        remove("retryBoot")
+                        remove("lockoutLevel")
+                        remove("lockoutDurationMs")
+                    },
+                )
+            }
+        }
     }
 
     @OptIn(ExperimentalEncodingApi::class)
-    fun verify(pin: String): Boolean = synchronized(lock) {
-        val now = wall()
-        val uptime = elapsed()
-        val boot = bootCount()
-        val retryEnd = prefs.getLong("retryElapsed", 0L)
-        val storedRetryBoot = prefs.getInt("retryBoot", -2)
-        val activeLockoutMs = prefs.getLong("lockoutDurationMs", LOCKOUT_DURATIONS_MS[0])
-            .coerceIn(LOCKOUT_DURATIONS_MS[0], MAX_LOCKOUT_MS)
-        val retryWall = prefs.getLong("retry", 0L)
-        val eval = ParentalLockoutPolicy.evaluateLockout(
-            nowMs = now,
-            uptimeMs = uptime,
-            boot = boot,
-            retryEndElapsedMs = retryEnd,
-            storedRetryBoot = storedRetryBoot,
-            retryWallMs = retryWall,
-            activeLockoutMs = activeLockoutMs,
-        )
-        val wait = eval.waitMs
-        if (wait > 0L) {
-            if (eval.shouldUpdateElapsedAnchor) {
-                val boundedEnd = (uptime + wait).coerceAtLeast(1L)
+    fun verify(pin: String): Boolean = synchronized(verifyLock) {
+        val snapshot = synchronized(lock) {
+            val now = wall()
+            val uptime = elapsed()
+            val boot = bootCount()
+            val retryEnd = prefs.getLong("retryElapsed", 0L)
+            val storedRetryBoot = prefs.getInt("retryBoot", -2)
+            val activeLockoutMs = prefs.getLong("lockoutDurationMs", LOCKOUT_DURATIONS_MS[0])
+                .coerceIn(LOCKOUT_DURATIONS_MS[0], MAX_LOCKOUT_MS)
+            val retryWall = prefs.getLong("retry", 0L)
+            val eval = ParentalLockoutPolicy.evaluateLockout(
+                nowMs = now,
+                uptimeMs = uptime,
+                boot = boot,
+                retryEndElapsedMs = retryEnd,
+                storedRetryBoot = storedRetryBoot,
+                retryWallMs = retryWall,
+                activeLockoutMs = activeLockoutMs,
+            )
+            val wait = eval.waitMs
+            if (wait > 0L) {
+                if (eval.shouldUpdateElapsedAnchor) {
+                    val boundedEnd = (uptime + wait).coerceAtLeast(1L)
+                    check(
+                        prefs.edit(commit = true) {
+                            putLong("retryElapsed", boundedEnd)
+                            putInt("retryBoot", boot)
+                        },
+                    )
+                }
+                val secs = ((wait + 999L) / 1000L).toInt().coerceAtLeast(1)
+                throw ParentalLockoutException(messageResolver.tryAgainSeconds(secs))
+            } else if (eval.shouldClearExpired) {
                 check(
                     prefs.edit(commit = true) {
-                        putLong("retryElapsed", boundedEnd)
+                        putLong("retryElapsed", 0L)
+                        putLong("retry", 0L)
                         putInt("retryBoot", boot)
                     },
                 )
             }
-            val secs = ((wait + 999L) / 1000L).toInt().coerceAtLeast(1)
-            throw ParentalLockoutException(messageResolver.tryAgainSeconds(secs))
-        } else if (eval.shouldClearExpired) {
-            check(
-                prefs.edit(commit = true) {
-                    putLong("retryElapsed", 0L)
-                    putLong("retry", 0L)
-                    putInt("retryBoot", boot)
-                },
-            )
-        }
-        val salt = prefs.getString("salt", null) ?: return@synchronized false
-        val hash = prefs.getString("verifier", null) ?: return@synchronized false
-        val saltBytes = runCatching { Base64.Default.decode(salt) }.getOrNull()
-            ?.takeIf { it.isNotEmpty() } ?: return@synchronized false
-        val hashBytes = runCatching { Base64.Default.decode(hash) }.getOrNull()
-            ?.takeIf { it.isNotEmpty() } ?: return@synchronized false
+            val salt = prefs.getString("salt", null) ?: return@synchronized null
+            val hash = prefs.getString("verifier", null) ?: return@synchronized null
+            val saltBytes = runCatching { Base64.Default.decode(salt) }.getOrNull()
+                ?.takeIf { it.isNotEmpty() } ?: return@synchronized null
+            val hashBytes = runCatching { Base64.Default.decode(hash) }.getOrNull()
+                ?.takeIf { it.isNotEmpty() } ?: return@synchronized null
+            VerifySnapshot(saltBytes = saltBytes, hashBytes = hashBytes)
+        } ?: return@synchronized false
+
+        // Execute 210k PBKDF2 rounds outside `lock` so UI/background callers reading `rules()` or
+        // `lockoutRemainingSeconds()` never block on CPU-bound key derivation (P2-23), while `verifyLock`
+        // keeps attempt counting strictly serialized against concurrent brute-force races.
         val matches = PIN_RE.matches(pin) && PlatformCrypto.constantTimeEquals(
-            hashBytes,
-            derive(pin, saltBytes),
+            snapshot.hashBytes,
+            derive(pin, snapshot.saltBytes),
         )
-        if (matches) {
-            check(
-                prefs.edit(commit = true) {
-                    putInt("attempts", 0)
-                    putInt("lockoutLevel", 0)
-                    putLong("lockoutDurationMs", 0L)
-                    putLong("retry", 0L)
-                    putLong("retryElapsed", 0L)
-                    putInt("retryBoot", boot)
-                },
-            )
-            return@synchronized true
+
+        synchronized(lock) {
+            val now = wall()
+            val uptime = elapsed()
+            val boot = bootCount()
+            if (matches) {
+                check(
+                    prefs.edit(commit = true) {
+                        putInt("attempts", 0)
+                        putInt("lockoutLevel", 0)
+                        putLong("lockoutDurationMs", 0L)
+                        putLong("retry", 0L)
+                        putLong("retryElapsed", 0L)
+                        putInt("retryBoot", boot)
+                    },
+                )
+                return@synchronized true
+            }
+            val count = prefs.getInt("attempts", 0) + 1
+            if (count >= 5) {
+                val nextLevel = (prefs.getInt("lockoutLevel", 0).coerceAtLeast(0) + 1).coerceAtMost(LOCKOUT_DURATIONS_MS.size)
+                val durationMs = LOCKOUT_DURATIONS_MS[nextLevel - 1]
+                check(
+                    prefs.edit(commit = true) {
+                        putInt("attempts", 0)
+                        putInt("lockoutLevel", nextLevel)
+                        putLong("lockoutDurationMs", durationMs)
+                        putLong("retry", now + durationMs)
+                        putLong("retryElapsed", uptime + durationMs)
+                        putInt("retryBoot", boot)
+                    },
+                )
+            } else {
+                check(
+                    prefs.edit(commit = true) {
+                        putInt("attempts", count)
+                        putLong("retry", 0L)
+                        putLong("retryElapsed", 0L)
+                        putInt("retryBoot", boot)
+                    },
+                )
+            }
+            false
         }
-        val count = prefs.getInt("attempts", 0) + 1
-        if (count >= 5) {
-            val nextLevel = (prefs.getInt("lockoutLevel", 0).coerceAtLeast(0) + 1).coerceAtMost(LOCKOUT_DURATIONS_MS.size)
-            val durationMs = LOCKOUT_DURATIONS_MS[nextLevel - 1]
-            check(
-                prefs.edit(commit = true) {
-                    putInt("attempts", 0)
-                    putInt("lockoutLevel", nextLevel)
-                    putLong("lockoutDurationMs", durationMs)
-                    putLong("retry", now + durationMs)
-                    putLong("retryElapsed", uptime + durationMs)
-                    putInt("retryBoot", boot)
-                },
-            )
-        } else {
-            check(
-                prefs.edit(commit = true) {
-                    putInt("attempts", count)
-                    putLong("retry", 0L)
-                    putLong("retryElapsed", 0L)
-                    putInt("retryBoot", boot)
-                },
-            )
-        }
-        false
     }
+
+    private class VerifySnapshot(
+        val saltBytes: ByteArray,
+        val hashBytes: ByteArray,
+    )
 
     /**
      * Seconds until [verify] accepts another attempt, or null when it is not locked out. Read-only: never
@@ -299,10 +323,24 @@ class ParentalControls(
     @OptIn(ExperimentalEncodingApi::class)
     private fun encode(data: ByteArray): String = Base64.Default.encode(data)
 
-    private fun derive(pin: String, salt: ByteArray): ByteArray =
-        PlatformCrypto.pbkdf2HmacSha256(pin.toCharArray(), salt, 210_000, 256)
+    private fun derive(pin: String, salt: ByteArray): ByteArray {
+        val chars = pin.toCharArray()
+        return try {
+            PlatformCrypto.pbkdf2HmacSha256(chars, salt, 210_000, 256)
+        } finally {
+            chars.fill('\u0000')
+        }
+    }
 
     companion object {
+        /**
+         * Optional process-wide OS boot-counter hook registered by platform hosts (Android/Desktop/Apple)
+         * so [ParentalControls] instances constructed with the default `bootCount` argument also bind
+         * monotonic lockout anchors to the host OS boot count.
+         */
+        @kotlin.concurrent.Volatile
+        var defaultBootCountProvider: (() -> Int)? = null
+
         /** Sentinel verifier a fail-closed store reports; it never matches a PIN (there is no salt). */
         const val INTEGRITY_FAILED_VERIFIER = "!parental-store-integrity-failed"
         private val PIN_RE = Regex("[0-9]{4,8}")

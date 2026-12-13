@@ -996,6 +996,19 @@ class V340GoGreenCoreDataTest {
             )
 
             val nowSec = System.currentTimeMillis() / 1000L
+            fun formatXmltvUtc(epochSec: Long): String {
+                val zdt = java.time.Instant.ofEpochSecond(epochSec).atZone(java.time.ZoneOffset.UTC)
+                return "%04d%02d%02d%02d%02d%02d +0000".format(
+                    zdt.year,
+                    zdt.monthValue,
+                    zdt.dayOfMonth,
+                    zdt.hour,
+                    zdt.minute,
+                    zdt.second,
+                )
+            }
+            val epgStartStr = formatXmltvUtc(nowSec - 1800L)
+            val epgStopStr = formatXmltvUtc(nowSec + 3600L)
             val okClient = IptvHttpClient.createGuardedClient(
                 upstreamDns = object : Dns {
                     override fun lookup(hostname: String) = listOf(InetAddress.getByName("203.0.113.42"))
@@ -1014,7 +1027,7 @@ class V340GoGreenCoreDataTest {
                         urlStr.contains("/xmltv.php") -> """
                             <tv>
                               <channel id="espn.us"><display-name>ESPN</display-name></channel>
-                              <programme start="20261206120000 +0000" stop="20261206140000 +0000" channel="espn.us">
+                              <programme start="$epgStartStr" stop="$epgStopStr" channel="espn.us">
                                 <title>SportsCenter</title>
                               </programme>
                             </tv>
@@ -1058,11 +1071,14 @@ class V340GoGreenCoreDataTest {
             assertEquals(listOf("Action"), vodCats.map { it.name })
 
             // When all hosts fail, secrets (including fallback URL paths/credentials) remain redacted
+            assertEquals(1, db.epgProgramDao().countForSource(src.id))
+            val storedEpg = db.epgProgramDao().getAllProgramsInWindow(nowSec - 3600L, nowSec + 7200L)
+            assertEquals(listOf("SportsCenter"), storedEpg.map { it.title })
+
             failAllHosts = true
             val allFailErr = repo.syncSingleSource(src.id)!!
             assertFalse(allFailErr.contains("u_secret"), "Username leaked in: $allFailErr")
             assertFalse(allFailErr.contains("p_secret"), "Password leaked in: $allFailErr")
-            assertTrue(nowSec > 0L)
         } finally {
             db.close()
             dir.deleteRecursively()
@@ -1193,19 +1209,25 @@ class V340GoGreenCoreDataTest {
 }
 
 private class GoGreenFakeVodDownloadDao : VodDownloadDao {
+    private val lock = Any()
     private val rows = LinkedHashMap<String, VodDownloadEntity>()
 
-    override fun observeForProfile(profileId: String) = flowOf(rows.values.filter { it.profileId == profileId })
-    override fun observeAll() = flowOf(rows.values.toList())
+    override fun observeForProfile(profileId: String) =
+        flowOf(synchronized(lock) { rows.values.filter { it.profileId == profileId } })
+    override fun observeAll() = flowOf(synchronized(lock) { rows.values.toList() })
     override suspend fun getForProfile(profileId: String): List<VodDownloadEntity> =
-        rows.values.filter { it.profileId == profileId }
-    override suspend fun getAll(): List<VodDownloadEntity> = rows.values.toList()
-    override suspend fun getById(downloadId: String): VodDownloadEntity? = rows[downloadId]
+        synchronized(lock) { rows.values.filter { it.profileId == profileId } }
+    override suspend fun getAll(): List<VodDownloadEntity> =
+        synchronized(lock) { rows.values.toList() }
+    override suspend fun getById(downloadId: String): VodDownloadEntity? =
+        synchronized(lock) { rows[downloadId] }
     override suspend fun findByItem(itemKind: String, itemId: String, profileId: String): VodDownloadEntity? =
-        rows.values.firstOrNull { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId }
+        synchronized(lock) { rows.values.firstOrNull { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId } }
     override suspend fun findAllByItem(itemKind: String, itemId: String, profileId: String): List<VodDownloadEntity> =
-        rows.values.filter { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId }
-    override suspend fun upsert(entity: VodDownloadEntity) { rows[entity.downloadId] = entity }
+        synchronized(lock) { rows.values.filter { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId } }
+    override suspend fun upsert(entity: VodDownloadEntity) {
+        synchronized(lock) { rows[entity.downloadId] = entity }
+    }
     override suspend fun updateProgress(
         downloadId: String,
         bytesDownloaded: Long,
@@ -1214,17 +1236,21 @@ private class GoGreenFakeVodDownloadDao : VodDownloadDao {
         errorDetail: String,
         updatedAtEpochMs: Long,
     ) {
-        val cur = rows[downloadId] ?: return
-        rows[downloadId] = cur.copy(
-            bytesDownloaded = bytesDownloaded,
-            totalBytes = totalBytes,
-            status = status,
-            errorDetail = errorDetail,
-            updatedAtEpochMs = updatedAtEpochMs,
-        )
+        synchronized(lock) {
+            val cur = rows[downloadId] ?: return
+            rows[downloadId] = cur.copy(
+                bytesDownloaded = bytesDownloaded,
+                totalBytes = totalBytes,
+                status = status,
+                errorDetail = errorDetail,
+                updatedAtEpochMs = updatedAtEpochMs,
+            )
+        }
     }
-    override suspend fun deleteById(downloadId: String) { rows.remove(downloadId) }
+    override suspend fun deleteById(downloadId: String) {
+        synchronized(lock) { rows.remove(downloadId) }
+    }
     override suspend fun deleteForProfile(profileId: String) {
-        rows.entries.removeAll { it.value.profileId == profileId }
+        synchronized(lock) { rows.entries.removeAll { it.value.profileId == profileId } }
     }
 }

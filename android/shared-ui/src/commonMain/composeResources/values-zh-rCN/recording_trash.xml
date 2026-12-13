@@ -1,3 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="recordings_trash">回收站</string>
     <string name="recordings_move_to_trash">移至回收站</string>

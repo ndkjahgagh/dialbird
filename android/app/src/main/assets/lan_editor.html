@@ -239,8 +239,16 @@ function applyI18n(){
   document.getElementById('chCount').textContent=T.enterPinPrompt;
   document.getElementById('probeSummary').textContent=T.probeHint;
   var langSel=document.getElementById('langSel');if(langSel)langSel.value=LANG;
-  var setupLink=document.getElementById('setupLink');if(setupLink)setupLink.href='/?lang='+encodeURIComponent(LANG);
-  try{var savedPin=sessionStorage.getItem('dialbird_editor_pin');if(savedPin&&!document.getElementById('pin').value)document.getElementById('pin').value=savedPin;}catch(_){}
+  var setupLink=document.getElementById('setupLink');
+  if(setupLink){
+    setupLink.href='/?lang='+encodeURIComponent(LANG);
+    setupLink.onclick=function(){try{sessionStorage.removeItem('dialbird_editor_pin');}catch(_){}};
+  }
+  try{
+    var savedPin=sessionStorage.getItem('dialbird_editor_pin');
+    sessionStorage.removeItem('dialbird_editor_pin');
+    if(savedPin&&!document.getElementById('pin').value)document.getElementById('pin').value=savedPin;
+  }catch(_){}
 }
 function switchLanguage(next){
   try{var p=pinVal();if(p)sessionStorage.setItem('dialbird_editor_pin',p);else sessionStorage.removeItem('dialbird_editor_pin');}catch(_){}
@@ -257,6 +265,7 @@ async function api(path,method,body){
   var r=await fetch(path+sep+'lang='+encodeURIComponent(LANG),{method:method||'GET',headers:hdrs,body:body!==undefined?JSON.stringify(body):undefined});
   var t=await r.text(),d={};
   if(t){try{d=JSON.parse(t);}catch(_){if(!r.ok)throw new Error('HTTP '+r.status);throw new Error(T.invalidResponse);}}
+  if(r.status===401||r.status===403){try{sessionStorage.removeItem('dialbird_editor_pin');}catch(_){}}
   if(!r.ok||d.ok===false)throw new Error(d.error||('HTTP '+r.status));
   return d;
 }
@@ -440,19 +449,22 @@ async function moveGrp(btn,delta){
   var idx=CAT.groups.findIndex(function(x){return x.groupKey===gk;});
   if(idx<0)return;
   var ni=idx+delta;if(ni<0||ni>=CAT.groups.length)return;
-  var prev=CAT.groups.map(function(g,i){return{groupKey:g.groupKey,sortOrder:g.sortOrder!=null?g.sortOrder:i};});
+  var prevByKey=Object.create(null);
+  CAT.groups.forEach(function(g,i){prevByKey[g.groupKey]={groupKey:g.groupKey,sortOrder:g.sortOrder!=null?g.sortOrder:i};});
   var next=CAT.groups.slice();next.splice(ni,0,next.splice(idx,1)[0]);
   var patches=next.map(function(g,i){return{groupKey:g.groupKey,sortOrder:i};});
   busy=true;btn.disabled=true;
   var undoEntry=null;
   try{
     await postChunks('/api/editor/groups',patches,function(s,e){
+      var chunkPrev=[];
       for(var k=s;k<e;k++){
         var gkItem=patches[k].groupKey;
         var grpObj=CAT.groups.find(function(x){return x.groupKey===gkItem;});
         if(grpObj)grpObj.sortOrder=patches[k].sortOrder;
+        if(prevByKey[gkItem])chunkPrev.push(prevByKey[gkItem]);
       }
-      undoEntry=upsertPendingUndoTop(undoEntry,T.reorderLabel,[],prev.slice(s,e));
+      undoEntry=upsertPendingUndoTop(undoEntry,T.reorderLabel,[],chunkPrev);
     });
     CAT.groups=next;renderGroups();
   }

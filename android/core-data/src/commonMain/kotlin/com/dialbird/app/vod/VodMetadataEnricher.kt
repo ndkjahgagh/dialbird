@@ -59,7 +59,8 @@ class VodMetadataEnricher(
         val cached = cachedRaw?.takeUnless(::isNegativeCacheEntry)
 
         val config = tmdbConfigOverride ?: tmdbConfigProvider()
-        val token = config?.takeIf { it.isConfigured }?.apiReadAccessToken?.trim().orEmpty()
+        val rawToken = config?.takeIf { it.isConfigured }?.apiReadAccessToken.orEmpty()
+        val token = StreamUrlResolver.sanitizeHeaderValue(rawToken)
         if (token.isEmpty()) {
             return cached
         }
@@ -82,30 +83,49 @@ class VodMetadataEnricher(
             if (searchResp.code !in 200..299) {
                 return cached
             }
-            var searchObj = json.parseToJsonElement(searchResp.bodyText) as? JsonObject
+            var searchObj = runCatching { json.parseToJsonElement(searchResp.bodyText) as? JsonObject }.getOrNull()
             if (searchObj == null) {
-                recordNegativeCache(cacheKey, cleanTitle, cleanYear, nowSec)
-                return null
+                // Non-JSON / truncated proxy error page is transient — never poison the 24h negative cache.
+                return cached
             }
             var results = searchObj["results"] as? JsonArray
+            var fallbackTransientFailure = false
             // Clean fallback: if year-constrained search yields no results, retry without year constraint once.
             if (results.isNullOrEmpty() && yearParam.isNotEmpty()) {
                 val fallbackUrl = "$TMDB_BASE_URL/search/$mediaType?query=${urlEncodeFormUtf8(cleanTitle)}&include_adult=false$langParam"
                 val fbResp = runCatching { executeTmdbGet(fallbackUrl, token) }
                     .onFailure { if (it is CancellationException) throw it }
                     .getOrNull()
-                if (fbResp != null && fbResp.code in 200..299) {
-                    val fbObj = runCatching { json.parseToJsonElement(fbResp.bodyText) as? JsonObject }.getOrNull()
-                    val fbResults = fbObj?.get("results") as? JsonArray
-                    if (!fbResults.isNullOrEmpty()) {
-                        searchObj = fbObj
-                        results = fbResults
+                when {
+                    fbResp == null -> {
+                        fallbackTransientFailure = true
+                    }
+                    fbResp.code == 404 -> {
+                        // Authoritative miss on fallback
+                    }
+                    fbResp.code !in 200..299 -> {
+                        fallbackTransientFailure = true
+                    }
+                    else -> {
+                        val fbObj = runCatching { json.parseToJsonElement(fbResp.bodyText) as? JsonObject }.getOrNull()
+                        if (fbObj == null) {
+                            fallbackTransientFailure = true
+                        } else {
+                            val fbResults = fbObj["results"] as? JsonArray
+                            if (!fbResults.isNullOrEmpty()) {
+                                searchObj = fbObj
+                                results = fbResults
+                            }
+                        }
                     }
                 }
             }
             val top = results?.firstOrNull() as? JsonObject
             val tmdbId = (top?.get("id") as? JsonPrimitive)?.intOrNull
             if (top == null || tmdbId == null) {
+                if (fallbackTransientFailure) {
+                    return cached
+                }
                 recordNegativeCache(cacheKey, cleanTitle, cleanYear, nowSec)
                 return null
             }
@@ -115,10 +135,22 @@ class VodMetadataEnricher(
                 .onFailure { if (it is CancellationException) throw it }
                 .getOrNull()
 
-            val (castList, directorsList) = if (creditsResp != null && creditsResp.code in 200..299) {
-                parseCredits(creditsResp.bodyText)
-            } else {
-                emptyList<String>() to emptyList()
+            var creditsComplete = false
+            val (castList, directorsList) = when {
+                creditsResp != null && creditsResp.code in 200..299 -> {
+                    val parsedCredits = parseCreditsOrNull(creditsResp.bodyText)
+                    if (parsedCredits != null) {
+                        creditsComplete = true
+                        parsedCredits
+                    } else {
+                        emptyList<String>() to emptyList()
+                    }
+                }
+                creditsResp != null && creditsResp.code == 404 -> {
+                    creditsComplete = true
+                    emptyList<String>() to emptyList()
+                }
+                else -> emptyList<String>() to emptyList()
             }
 
             val resolvedTitle = (top["title"] as? JsonPrimitive)?.contentOrNull
@@ -133,8 +165,23 @@ class VodMetadataEnricher(
             val backdropPath = (top["backdrop_path"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
             val posterUrl = if (posterPath.startsWith("/")) "$TMDB_IMAGE_BASE/w500$posterPath" else ""
             val backdropUrl = if (backdropPath.startsWith("/")) "$TMDB_IMAGE_BASE/w780$backdropPath" else ""
-            val voteAvg = (top["vote_average"] as? JsonPrimitive)?.doubleOrNull ?: 0.0
+            val voteAvg = (top["vote_average"] as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() } ?: 0.0
             val genreNames = parseGenreIds(top["genre_ids"] as? JsonArray)
+
+            val effectiveCastJson = if (creditsComplete) {
+                json.encodeToString(castList)
+            } else if (cached != null && cached.tmdbId == tmdbId) {
+                cached.castJson
+            } else {
+                "[]"
+            }
+            val effectiveDirectorsJson = if (creditsComplete) {
+                json.encodeToString(directorsList)
+            } else if (cached != null && cached.tmdbId == tmdbId) {
+                cached.directorsJson
+            } else {
+                "[]"
+            }
 
             val entry = VodMetadataCacheEntity(
                 cacheKey = cacheKey,
@@ -146,12 +193,15 @@ class VodMetadataEnricher(
                 posterUrl = posterUrl,
                 backdropUrl = backdropUrl,
                 ratingVoteAvg = voteAvg,
-                castJson = json.encodeToString(castList),
-                directorsJson = json.encodeToString(directorsList),
+                castJson = effectiveCastJson,
+                directorsJson = effectiveDirectorsJson,
                 genresJson = json.encodeToString(genreNames),
                 fetchedAtEpochSec = nowSec,
             )
-            cacheDao.upsert(entry)
+            // Do not lock transient credits network/5xx failures into the 30-day cache.
+            if (creditsComplete) {
+                cacheDao.upsert(entry)
+            }
             entry
         } catch (c: CancellationException) {
             throw c
@@ -179,11 +229,12 @@ class VodMetadataEnricher(
     }
 
     private suspend fun executeTmdbGet(url: String, bearerToken: String): HttpRawResponse {
+        val cleanToken = StreamUrlResolver.sanitizeHeaderValue(bearerToken)
         val spec = HttpRequestSpec(
             url = url,
             method = "GET",
             headers = mapOf(
-                "Authorization" to "Bearer $bearerToken",
+                "Authorization" to "Bearer $cleanToken",
                 "Accept" to "application/json",
             ),
             userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
@@ -203,6 +254,9 @@ class VodMetadataEnricher(
         private const val NEGATIVE_CACHE_SENTINEL = "__tmdb_miss__"
         private const val TMDB_BASE_URL = "https://api.themoviedb.org/3"
         private const val TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p"
+        private const val MIN_RELEASE_YEAR = 1900
+        private const val MAX_RELEASE_YEAR = 2035
+        private const val MAX_CLEAN_PASSES = 10
 
         private fun isNegativeCacheEntry(entry: VodMetadataCacheEntity): Boolean =
             entry.tmdbId == null && entry.imdbId == NEGATIVE_CACHE_SENTINEL
@@ -245,19 +299,26 @@ class VodMetadataEnricher(
             10767 to "Talk", 10768 to "War & Politics",
         )
 
-        fun cleanSearchTitle(rawTitle: String): String {
+        private data class ParsedTitleParts(
+            val cleanTitle: String,
+            val extractedReleaseYear: String,
+        )
+
+        private fun parseTitleParts(rawTitle: String): ParsedTitleParts {
             var s = rawTitle.trim()
-            if (s.isEmpty()) return ""
+            if (s.isEmpty()) return ParsedTitleParts("", "")
             val isSceneDot = ' ' !in s && SCENE_DOT_DETECTOR_RE.containsMatchIn(s)
             if (isSceneDot) {
                 s = s.replace('.', ' ')
             }
-            s = LEADING_PREFIX_RE.replace(s, "")
             var hadBracketedYear = false
+            var extractedYear = ""
             var hadReleaseTags = isSceneDot
-            // Iteratively strip bracketed release tags and bracketed years at end or trailing metadata
-            repeat(3) {
+            // Run to a fixpoint so cleanSearchTitle is strictly idempotent even with chained prefixes/tags.
+            var cleanPasses = 0
+            while (cleanPasses++ < MAX_CLEAN_PASSES) {
                 val before = s
+                s = LEADING_PREFIX_RE.replace(s, "")
                 val afterBracketTags = BRACKETED_RELEASE_BLOCK_RE.replace(s, " ")
                 if (afterBracketTags != s) hadReleaseTags = true
                 s = afterBracketTags
@@ -269,26 +330,46 @@ class VodMetadataEnricher(
                     val rest = s.removeRange(mr.range).trim()
                     if (rest.isNotEmpty()) {
                         hadBracketedYear = true
+                        extractedYear = mr.groupValues[1]
                         " "
                     } else {
                         mr.value
                     }
                 }
                 s = MULTI_SPACE_RE.replace(s, " ").trim().trimEnd('-', '|', ':', '·')
-                if (s == before) return@repeat
+                if (s == before) break
             }
-            // Strip trailing bare release year only when scene/release tags were present and no bracketed year was already stripped
-            // (so titles like "Blade Runner 2049 (2017)" or "Blade Runner 2049" never lose "2049").
+            // Strip trailing bare release year only when scene/release tags were present, no bracketed
+            // year was already stripped, and the year is a plausible release year (so bare-year titles
+            // like "1917" and futuristic titles like "Blade Runner 2049" never lose their title year).
             if (!hadBracketedYear && hadReleaseTags) {
                 TRAILING_BARE_RELEASE_YEAR_RE.find(s)?.let { m ->
+                    val candidateYear = m.groupValues[1]
+                    val yearNum = candidateYear.toIntOrNull()
                     val prefix = s.substring(0, m.range.first).trim()
-                    if (prefix.isNotEmpty() && !prefix.all(Char::isDigit)) {
+                    if (prefix.isNotEmpty() &&
+                        !prefix.all(Char::isDigit) &&
+                        yearNum != null &&
+                        yearNum in MIN_RELEASE_YEAR..MAX_RELEASE_YEAR
+                    ) {
                         s = prefix
+                        extractedYear = candidateYear
                     }
                 }
             }
-            return MULTI_SPACE_RE.replace(s, " ").trim().ifBlank { rawTitle.trim() }
+            // Re-run trailing punctuation & leading prefix cleanup once more in case bare-year strip exposed one.
+            var finalizePasses = 0
+            while (finalizePasses++ < MAX_CLEAN_PASSES) {
+                val before = s
+                s = LEADING_PREFIX_RE.replace(s, "")
+                s = MULTI_SPACE_RE.replace(s, " ").trim().trimEnd('-', '|', ':', '·')
+                if (s == before) break
+            }
+            val finalTitle = s.ifBlank { rawTitle.trim() }
+            return ParsedTitleParts(cleanTitle = finalTitle, extractedReleaseYear = extractedYear)
         }
+
+        fun cleanSearchTitle(rawTitle: String): String = parseTitleParts(rawTitle).cleanTitle
 
         fun extractFourDigitYear(raw: String): String {
             val trimmed = raw.trim()
@@ -301,9 +382,9 @@ class VodMetadataEnricher(
         }
 
         fun extractTitleAndYear(rawTitle: String, explicitYear: String = ""): Pair<String, String> {
-            val cleanTitle = cleanSearchTitle(rawTitle)
-            val cleanYear = extractFourDigitYear(explicitYear).ifBlank { extractFourDigitYear(rawTitle) }
-            return cleanTitle to cleanYear
+            val parsed = parseTitleParts(rawTitle)
+            val cleanYear = extractFourDigitYear(explicitYear).ifBlank { parsed.extractedReleaseYear }
+            return parsed.cleanTitle to cleanYear
         }
 
         fun buildCacheKey(kind: VodKind, title: String, year: String = "", language: String = ""): String {
@@ -322,9 +403,9 @@ class VodMetadataEnricher(
             return if (LANG_TAG_RE.matches(trimmed)) trimmed else ""
         }
 
-        fun parseCredits(rawJson: String): Pair<List<String>, List<String>> {
+        private fun parseCreditsOrNull(rawJson: String): Pair<List<String>, List<String>>? {
             val obj = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
-                ?: return emptyList<String>() to emptyList()
+                ?: return null
             val cast = (obj["cast"] as? JsonArray)
                 ?.mapNotNull { el ->
                     val c = el as? JsonObject ?: return@mapNotNull null
@@ -351,6 +432,9 @@ class VodMetadataEnricher(
                 .orEmpty()
             return cast to directors
         }
+
+        fun parseCredits(rawJson: String): Pair<List<String>, List<String>> =
+            parseCreditsOrNull(rawJson) ?: (emptyList<String>() to emptyList())
 
         private fun parseGenreIds(array: JsonArray?): List<String> =
             array?.mapNotNull { (it as? JsonPrimitive)?.intOrNull?.let(TMDB_GENRE_NAMES::get) }

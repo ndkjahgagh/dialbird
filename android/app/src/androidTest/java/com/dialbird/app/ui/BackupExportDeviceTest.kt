@@ -115,4 +115,94 @@ class BackupExportDeviceTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test fun launcherWritesStagedContentOnResultOkAndCleansUpTempFile() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val dir = Files.createTempDirectory(app.cacheDir.toPath(), "backup-launcher-ok-").toFile()
+        val destFile = File(dir, "exported-output.json")
+        val context = object : ContextWrapper(app) {
+            override fun getCacheDir(): File = dir
+        }
+        val picker = AtomicReference<Pair<Int, Intent>>()
+        val registry = object : ActivityResultRegistry() {
+            override fun <I, O> onLaunch(
+                requestCode: Int,
+                contract: ActivityResultContract<I, O>,
+                input: I,
+                options: ActivityOptionsCompat?,
+            ) {
+                picker.set(requestCode to contract.createIntent(context, input))
+            }
+        }
+        val owner = object : ActivityResultRegistryOwner {
+            override val activityResultRegistry: ActivityResultRegistry = registry
+        }
+        val result = AtomicReference<DocumentSaveOutcome?>()
+        val content = """{"schemaVersion":7,"ok":true,"secret":"preserved"}"""
+        lateinit var save: (String, String) -> Unit
+        try {
+            compose.setContent {
+                CompositionLocalProvider(LocalContext provides context, LocalActivityResultRegistryOwner provides owner) {
+                    save = rememberPlatformSaveTextDocumentLauncher { result.set(it) }
+                }
+            }
+            compose.runOnIdle { save("ok-fixture.json", content) }
+            compose.waitUntil(timeoutMillis = 5_000) { picker.get() != null || result.get() != null }
+            val (requestCode, _) = requireNotNull(picker.get()) { "Export failed to open document picker" }
+            val staged = requireNotNull(dir.listFiles { f -> f.name.endsWith(".tmp") }).single()
+
+            val okIntent = Intent().setData(android.net.Uri.fromFile(destFile))
+            compose.runOnIdle { assertTrue(registry.dispatchResult(requestCode, Activity.RESULT_OK, okIntent)) }
+            compose.waitUntil(timeoutMillis = 5_000) { result.get() != null }
+            assertEquals(DocumentSaveOutcome.SAVED, result.get())
+            assertEquals(content, destFile.readText())
+            assertFalse("Staged temp export file must be removed after RESULT_OK write", staged.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun launcherReportsFailedAndCleansUpTempFileWhenDestinationStreamCannotOpen() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val dir = Files.createTempDirectory(app.cacheDir.toPath(), "backup-launcher-fail-").toFile()
+        val context = object : ContextWrapper(app) {
+            override fun getCacheDir(): File = dir
+        }
+        val picker = AtomicReference<Pair<Int, Intent>>()
+        val registry = object : ActivityResultRegistry() {
+            override fun <I, O> onLaunch(
+                requestCode: Int,
+                contract: ActivityResultContract<I, O>,
+                input: I,
+                options: ActivityOptionsCompat?,
+            ) {
+                picker.set(requestCode to contract.createIntent(context, input))
+            }
+        }
+        val owner = object : ActivityResultRegistryOwner {
+            override val activityResultRegistry: ActivityResultRegistry = registry
+        }
+        val result = AtomicReference<DocumentSaveOutcome?>()
+        lateinit var save: (String, String) -> Unit
+        try {
+            compose.setContent {
+                CompositionLocalProvider(LocalContext provides context, LocalActivityResultRegistryOwner provides owner) {
+                    save = rememberPlatformSaveTextDocumentLauncher { result.set(it) }
+                }
+            }
+            compose.runOnIdle { save("fail-fixture.json", """{"test":"fail"}""") }
+            compose.waitUntil(timeoutMillis = 5_000) { picker.get() != null || result.get() != null }
+            val (requestCode, _) = requireNotNull(picker.get()) { "Export failed to open document picker" }
+            val staged = requireNotNull(dir.listFiles { f -> f.name.endsWith(".tmp") }).single()
+
+            // Unresolvable content authority causes ContentResolver.openOutputStream to throw/return null.
+            val badIntent = Intent().setData(android.net.Uri.parse("content://com.dialbird.invalid.authority/doc/1"))
+            compose.runOnIdle { assertTrue(registry.dispatchResult(requestCode, Activity.RESULT_OK, badIntent)) }
+            compose.waitUntil(timeoutMillis = 5_000) { result.get() != null }
+            assertEquals(DocumentSaveOutcome.FAILED, result.get())
+            assertFalse("Staged temp export file must be cleaned up on write failure", staged.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

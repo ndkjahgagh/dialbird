@@ -1,8 +1,8 @@
 package com.dialbird.app.player
 
+import com.dialbird.app.data.ingest.platformUptimeMs
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
-import kotlinx.datetime.Clock
 import kotlin.math.roundToInt
 
 /**
@@ -13,17 +13,17 @@ import kotlin.math.roundToInt
  * bursts), falling back to an active playback throughput window from DataSource read transfers.
  */
 class StreamBitrateEstimator(
-    private val clockMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
+    private val clockMs: () -> Long = ::platformUptimeMs,
 ) {
     private val lock = SynchronizedObject()
     private var segmentEmaBps = 0.0
-    private var lastSegmentSampleMs = 0L
+    private var lastSegmentSampleActiveMs = UNSET_TIME
 
-    private val bucketSecs = LongArray(BUCKET_COUNT)
+    private val bucketSecs = LongArray(BUCKET_COUNT) { UNSET_TIME }
     private val bucketBytes = LongArray(BUCKET_COUNT)
-    private var firstTransferMs = 0L
+    private var firstTransferMs = UNSET_TIME
     private var paused = false
-    private var pausedAtMs = 0L
+    private var pausedAtMs = UNSET_TIME
     private var pausedShiftMs = 0L
 
     fun onMediaSegmentLoaded(
@@ -35,12 +35,18 @@ class StreamBitrateEstimator(
         val instantBps = (bytesLoaded.toDouble() * 8_000.0) / mediaDurationMs.toDouble()
         if (!instantBps.isFinite() || instantBps <= 0.0) return
         synchronized(lock) {
-            segmentEmaBps = if (segmentEmaBps <= 0.0 || nowMs - lastSegmentSampleMs > SEGMENT_FRESH_WINDOW_MS) {
+            val activeNow = activeTimeMsLocked(nowMs)
+            segmentEmaBps = if (
+                segmentEmaBps <= 0.0 ||
+                lastSegmentSampleActiveMs == UNSET_TIME ||
+                activeNow - lastSegmentSampleActiveMs > SEGMENT_FRESH_WINDOW_MS ||
+                activeNow < lastSegmentSampleActiveMs
+            ) {
                 instantBps
             } else {
                 0.45 * instantBps + 0.55 * segmentEmaBps
             }
-            lastSegmentSampleMs = nowMs
+            lastSegmentSampleActiveMs = activeNow
         }
     }
 
@@ -50,11 +56,13 @@ class StreamBitrateEstimator(
     ) {
         if (bytes <= 0L) return
         synchronized(lock) {
+            // Ignore pause-time pre-buffering so buffered bytes do not collapse into a single 1s resume spike.
+            if (paused) return
             val activeNow = activeTimeMsLocked(nowMs)
-            if (firstTransferMs == 0L) {
+            if (firstTransferMs == UNSET_TIME) {
                 firstTransferMs = activeNow
             }
-            val sec = activeNow / 1_000L
+            val sec = floorDiv1000(activeNow)
             val slot = ((sec % BUCKET_COUNT).toInt() + BUCKET_COUNT) % BUCKET_COUNT
             if (bucketSecs[slot] != sec) {
                 bucketSecs[slot] = sec
@@ -75,24 +83,29 @@ class StreamBitrateEstimator(
                 paused = true
                 pausedAtMs = nowMs
             } else {
-                pausedShiftMs += (nowMs - pausedAtMs).coerceAtLeast(0L)
+                if (pausedAtMs != UNSET_TIME) {
+                    pausedShiftMs += (nowMs - pausedAtMs).coerceAtLeast(0L)
+                }
                 paused = false
-                pausedAtMs = 0L
+                pausedAtMs = UNSET_TIME
             }
         }
     }
 
     fun estimateKbps(nowMs: Long = clockMs()): Int {
         synchronized(lock) {
-            if (lastSegmentSampleMs > 0L && nowMs - lastSegmentSampleMs <= SEGMENT_FRESH_WINDOW_MS && segmentEmaBps > 0.0) {
+            val activeNow = activeTimeMsLocked(nowMs)
+            if (lastSegmentSampleActiveMs != UNSET_TIME &&
+                (activeNow - lastSegmentSampleActiveMs) in 0L..SEGMENT_FRESH_WINDOW_MS &&
+                segmentEmaBps > 0.0
+            ) {
                 return (segmentEmaBps / 1_000.0).roundToInt().coerceAtLeast(1)
             }
-            val activeNow = activeTimeMsLocked(nowMs)
-            if (firstTransferMs == 0L) return 0
+            if (firstTransferMs == UNSET_TIME) return 0
             val activeElapsedMs = (activeNow - firstTransferMs).coerceAtLeast(0L)
             if (activeElapsedMs < MIN_ACTIVE_SPAN_MS) return 0
 
-            val curSec = activeNow / 1_000L
+            val curSec = floorDiv1000(activeNow)
             val minKeepSec = curSec - WINDOW_SEC
             var sumBytes = 0L
             var minSecSeen = Long.MAX_VALUE
@@ -100,7 +113,7 @@ class StreamBitrateEstimator(
             for (i in 0 until BUCKET_COUNT) {
                 val bSec = bucketSecs[i]
                 val bBytes = bucketBytes[i]
-                if (bSec in minKeepSec..curSec && bBytes > 0L) {
+                if (bSec != UNSET_TIME && bSec in minKeepSec..curSec && bBytes > 0L) {
                     sumBytes += bBytes
                     if (bSec < minSecSeen) minSecSeen = bSec
                     if (bSec > maxSecSeen) maxSecSeen = bSec
@@ -118,22 +131,30 @@ class StreamBitrateEstimator(
     fun reset() {
         synchronized(lock) {
             segmentEmaBps = 0.0
-            lastSegmentSampleMs = 0L
-            bucketSecs.fill(0L)
+            lastSegmentSampleActiveMs = UNSET_TIME
+            bucketSecs.fill(UNSET_TIME)
             bucketBytes.fill(0L)
-            firstTransferMs = 0L
+            firstTransferMs = UNSET_TIME
             paused = false
-            pausedAtMs = 0L
+            pausedAtMs = UNSET_TIME
             pausedShiftMs = 0L
         }
     }
 
     private fun activeTimeMsLocked(nowMs: Long): Long {
-        val currentPauseMs = if (paused) (nowMs - pausedAtMs).coerceAtLeast(0L) else 0L
+        val currentPauseMs = if (paused && pausedAtMs != UNSET_TIME) {
+            (nowMs - pausedAtMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
         return (nowMs - pausedShiftMs - currentPauseMs).coerceAtLeast(0L)
     }
 
+    private fun floorDiv1000(ms: Long): Long =
+        if (ms >= 0L) ms / 1_000L else ((ms + 1L) / 1_000L) - 1L
+
     companion object {
+        private const val UNSET_TIME = Long.MIN_VALUE
         private const val WINDOW_SEC = 10L
         private const val BUCKET_COUNT = 12
         private const val MIN_ACTIVE_SPAN_MS = 1_500L

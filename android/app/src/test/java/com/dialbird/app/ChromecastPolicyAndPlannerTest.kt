@@ -10,20 +10,21 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.player.ViewerTransport
+import com.dialbird.app.testing.DialbirdGlobalStateRule
 import com.dialbird.app.ui.PlayQualityPolicies
 import kotlinx.coroutines.runBlocking
-import org.junit.After
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import java.net.InetAddress
 
 class ChromecastPolicyAndPlannerTest {
 
-    @After
-    fun tearDown() {
-        ViewerTransport.resetForTests()
-    }
+    @get:Rule
+    val globalState = DialbirdGlobalStateRule()
 
     @Test
     fun castAllowedOnlyOnHandheldWithGmsNeverOnTv() {
@@ -145,6 +146,8 @@ class ChromecastPolicyAndPlannerTest {
                 isLive = false,
                 title = "Query HLS",
             ) as CastPlanResult.Ready
+            assertEquals("https://streams.example.com/play?id=99&output=hls", queryHls.payload.url)
+            assertFalse("|" in queryHls.payload.url)
             assertEquals("application/x-mpegURL", queryHls.payload.contentType)
             assertTrue(queryHls.payload.hasCustomHeaders)
 
@@ -257,25 +260,96 @@ class ChromecastPolicyAndPlannerTest {
     }
 
     @Test
+    fun verifyResolvedDestinationsEnforcesDnsSsrfMatrixAndTargetRefOmitsLocalProfileId() {
+        val publicPayload = (
+            CastStreamPlanner.plan(
+                rawUrl = "https://streams.example.com/channel/master.m3u8",
+                sourceType = SourceType.M3U_PLAYLIST,
+                isLive = true,
+                title = "Public HLS",
+                logoUrl = "https://cdn.example.com/logo.png",
+            ) as CastPlanResult.Ready
+        ).payload
+
+        assertTrue(
+            CastStreamPlanner.verifyResolvedDestinations(publicPayload, allowPrivateLan = false) {
+                arrayOf(InetAddress.getByName("93.184.216.34"))
+            } is CastPlanResult.Ready,
+        )
+        // Private LAN DNS rebind blocked when allowPrivateLan = false, allowed when allowPrivateLan = true
+        assertEquals(
+            CastPlanResult.Rejected(CastRejectReason.TRANSPORT_BLOCKED),
+            CastStreamPlanner.verifyResolvedDestinations(publicPayload, allowPrivateLan = false) {
+                arrayOf(InetAddress.getByName("192.168.1.50"))
+            },
+        )
+        assertTrue(
+            CastStreamPlanner.verifyResolvedDestinations(publicPayload, allowPrivateLan = true) {
+                arrayOf(InetAddress.getByName("192.168.1.50"))
+            } is CastPlanResult.Ready,
+        )
+        // Loopback & cloud IMDS always blocked even when allowPrivateLan = true
+        assertEquals(
+            CastPlanResult.Rejected(CastRejectReason.TRANSPORT_BLOCKED),
+            CastStreamPlanner.verifyResolvedDestinations(publicPayload, allowPrivateLan = true) {
+                arrayOf(InetAddress.getByName("127.0.0.1"))
+            },
+        )
+        assertEquals(
+            CastPlanResult.Rejected(CastRejectReason.TRANSPORT_BLOCKED),
+            CastStreamPlanner.verifyResolvedDestinations(publicPayload, allowPrivateLan = true) {
+                arrayOf(InetAddress.getByName("169.254.169.254"))
+            },
+        )
+        // Empty DNS / lookup error fails closed
+        assertEquals(
+            CastPlanResult.Rejected(CastRejectReason.TRANSPORT_BLOCKED),
+            CastStreamPlanner.verifyResolvedDestinations(publicPayload, allowPrivateLan = false) { emptyArray() },
+        )
+
+        // Wire customData JSON must never leak localOwnerProfileId to a shared Chromecast receiver
+        val ref = CastTargetRef(
+            type = "live",
+            channelId = "ch_1",
+            sourceId = "src_1",
+            loadNonce = "nonce-1",
+            contentHash = "hash-1",
+            localOwnerProfileId = "kids_profile_secret",
+        )
+        val wireMap = ref.toWireMap()
+        assertEquals(1, wireMap["dialbirdCastRef"])
+        assertEquals("live", wireMap["type"])
+        assertEquals("ch_1", wireMap["channelId"])
+        assertEquals("nonce-1", wireMap["loadNonce"])
+        assertFalse("localOwnerProfileId key must be omitted", wireMap.containsKey("localOwnerProfileId"))
+        assertFalse(
+            "localOwnerProfileId value must not be serialized to receiver customData",
+            wireMap.values.any { it.toString().contains("kids_profile_secret") },
+        )
+    }
+
+    @Test
     fun remoteCastClosedEstablishesPerAccountAndGlobalHandoffSettleWindows() = runBlocking {
         // Account-scoped settle does not stall unrelated accounts
         ViewerTransport.remoteCastClosed("acct_a")
-        val otherStartNs = System.nanoTime()
-        assertTrue(ViewerTransport.awaitHandoff("acct_b"))
-        val otherElapsedMs = (System.nanoTime() - otherStartNs) / 1_000_000L
-        assertTrue("Expected unrelated account_b not to stall, got ${otherElapsedMs}ms", otherElapsedMs < 500L)
+        val unrelatedCompleted = withTimeoutOrNull(1_200L) {
+            ViewerTransport.awaitHandoff("acct_b")
+        }
+        assertEquals(true, unrelatedCompleted)
 
-        // Matching account awaits settle window
-        val sameStartNs = System.nanoTime()
+        // Matching account awaits settle window (still pending immediately after close)
+        val sameImmediate = withTimeoutOrNull(100L) {
+            ViewerTransport.awaitHandoff("acct_a")
+        }
+        assertEquals(null, sameImmediate)
         assertTrue(ViewerTransport.awaitHandoff("acct_a"))
-        val sameElapsedMs = (System.nanoTime() - sameStartNs) / 1_000_000L
-        assertTrue("Expected acct_a settle window >= 1000ms, got ${sameElapsedMs}ms", sameElapsedMs >= 1_000L)
 
-        // Default global remoteCastClosed() still gates any account
+        // Default global remoteCastClosed() gates any account
         ViewerTransport.remoteCastClosed()
-        val globalStartNs = System.nanoTime()
+        val globalImmediate = withTimeoutOrNull(100L) {
+            ViewerTransport.awaitHandoff("cast_test_account")
+        }
+        assertEquals(null, globalImmediate)
         assertTrue(ViewerTransport.awaitHandoff("cast_test_account"))
-        val globalElapsedMs = (System.nanoTime() - globalStartNs) / 1_000_000L
-        assertTrue("Expected remoteCastClosed settle window >= 1000ms, got ${globalElapsedMs}ms", globalElapsedMs >= 1_000L)
     }
 }

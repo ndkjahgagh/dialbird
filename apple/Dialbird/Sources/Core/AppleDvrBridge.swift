@@ -4,7 +4,7 @@ import DialbirdCore
 /// Unified Apple DVR delegate routing recording requests to:
 /// 1) Paired Windows Desktop LAN DVR Companion (`:dvr-agent`) for closed-app PC + NAS recording, and/or
 /// 2) Direct AMSMB2 NAS deletion, size probes, and streaming loopback playback.
-final class AppleDvrBridge: NSObject, AppleDvrDelegate {
+final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
     private let companion: LanDvrCompanionClient
     private let smb: AppleSmbClient
     private let smbSecretProvider: () -> SmbDvrConfig?
@@ -71,16 +71,17 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate {
         let semaphore = DispatchSemaphore(value: 0)
         let companion = self.companion
         let originLabel = self.originLabel
+        let itemBox = UncheckedSendable(value: item)
         Task.detached {
             defer { semaphore.signal() }
             do {
                 let remote = try await companion.scheduleRecording(
-                    item: item,
+                    item: itemBox.value,
                     applyPadding: false,
                     trims: trims,
                     originDevice: originLabel
                 )
-                let main = Self.makeRecordingFromCompanion(remote, originDevice: originLabel, localItem: item)
+                let main = Self.makeRecordingFromCompanion(remote, originDevice: originLabel, localItem: itemBox.value)
                 let appliedTrims = (remote.appliedTrims ?? []).map {
                     Self.makeRecordingFromCompanion($0, originDevice: originLabel)
                 }

@@ -59,7 +59,21 @@ class Dialbird250FeaturesTest {
         assertEquals(20, packet.size)
         assertEquals(0x00, packet[0].toInt() and 0xFF)
         assertEquals(0x02, packet[1].toInt() and 0xFF)
-        assertTrue(HdHomeRunClient.isDiscoveryReplyPacket(byteArrayOf(0x00, 0x03, 0, 0, 0, 0, 0, 0), 8))
+        val replyHeader = byteArrayOf(0x00, 0x03, 0x00, 0x00)
+        val crc = java.util.zip.CRC32().apply { update(replyHeader) }.value
+        val validReply = byteArrayOf(
+            replyHeader[0],
+            replyHeader[1],
+            replyHeader[2],
+            replyHeader[3],
+            (crc and 0xFFL).toByte(),
+            ((crc ushr 8) and 0xFFL).toByte(),
+            ((crc ushr 16) and 0xFFL).toByte(),
+            ((crc ushr 24) and 0xFFL).toByte(),
+        )
+        assertTrue(HdHomeRunClient.isDiscoveryReplyPacket(validReply, validReply.size))
+        // P1-46: zero-CRC stub and wrong packet type are both rejected
+        assertFalse(HdHomeRunClient.isDiscoveryReplyPacket(byteArrayOf(0x00, 0x03, 0, 0, 0, 0, 0, 0), 8))
         assertFalse(HdHomeRunClient.isDiscoveryReplyPacket(byteArrayOf(0x00, 0x02, 0, 0, 0, 0, 0, 0), 8))
 
         val info = HdHomeRunDiscoverInfo(friendlyName = "HDHomeRun FLEX 4K", tunerCount = 4)
@@ -209,7 +223,9 @@ class Dialbird250FeaturesTest {
 
         assertEquals(CommercialSkipMode.AUTO_SKIP, CommercialSkipMode.fromString("AUTO_SKIP"))
         assertEquals(CommercialSkipMode.PROMPT, CommercialSkipMode.fromString("unknown"))
-        assertEquals(120, CommercialSkipPolicy.clampJumpSec(999))
+        // P2-14: clampJumpSec snaps out-of-range values to the nearest valid bound (30..180).
+        assertEquals(180, CommercialSkipPolicy.clampJumpSec(999))
+        assertEquals(30, CommercialSkipPolicy.clampJumpSec(10))
         assertEquals(180, CommercialSkipPolicy.clampJumpSec(180))
     }
 

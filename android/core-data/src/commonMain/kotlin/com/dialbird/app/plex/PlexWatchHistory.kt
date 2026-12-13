@@ -1,12 +1,12 @@
 package com.dialbird.app.plex
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
-import okio.IOException
 
 private const val HISTORY_LIMIT = 24
 private const val MAX_PARALLEL_SECTIONS = 3
@@ -29,8 +29,8 @@ suspend fun PlexClient.fetchWatchHistory(
         .distinctBy { it.key }
         .map { section ->
             async {
-                withTimeoutOrNull(HISTORY_TIMEOUT_MS) {
-                    permits.withPermit {
+                permits.withPermit {
+                    withTimeoutOrNull(HISTORY_TIMEOUT_MS) {
                         val movies = section.type == "movie"
                         val items = try {
                             fetchSectionPage(
@@ -38,8 +38,10 @@ suspend fun PlexClient.fetchWatchHistory(
                                 start = 0, size = HISTORY_LIMIT, sort = "lastViewedAt:desc",
                                 typeFilter = if (movies) 1 else 4,
                             )
-                        } catch (_: IOException) {
-                            return@withPermit emptyList()
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (_: Throwable) {
+                            return@withTimeoutOrNull emptyList()
                         }
                         val expected = if (movies) "movie" else "episode"
                         items.mapNotNull { item ->
@@ -47,8 +49,8 @@ suspend fun PlexClient.fetchWatchHistory(
                             if (item.librarySectionId.isNotBlank() && item.librarySectionId != section.key) return@mapNotNull null
                             item.copy(librarySectionId = section.key, librarySectionTitle = section.title)
                         }
-                    }
-                }.orEmpty()
+                    }.orEmpty()
+                }
             }
         }.awaitAll().flatten()
         .sortedByDescending { it.lastViewedAt }

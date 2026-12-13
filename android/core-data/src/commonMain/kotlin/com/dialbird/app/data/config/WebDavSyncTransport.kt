@@ -28,6 +28,8 @@ class WebDavSyncTransport(
     data class WebDavReadResult(
         val text: String?,
         val etag: String?,
+        val lastModified: String? = null,
+        val hadWeakEtag: Boolean = false,
     )
 
     class WebDavPreconditionFailedException(
@@ -149,15 +151,25 @@ class WebDavSyncTransport(
         if (resp.code !in 200..299) {
             throw IOException("WebDAV GET failed with HTTP ${resp.code}")
         }
-        val etag = resp.headers.entries
+        val rawEtag = resp.headers.entries
             .firstOrNull { it.key.equals("ETag", ignoreCase = true) }
             ?.value
             ?.firstOrNull()
             ?.trim()
-            ?.takeIf { it.isNotEmpty() && !it.startsWith("W/", ignoreCase = true) }
+            ?.takeIf { it.isNotEmpty() }
+        val hadWeakEtag = rawEtag?.startsWith("W/", ignoreCase = true) == true
+        val etag = rawEtag?.takeUnless { hadWeakEtag }
+        val lastModified = resp.headers.entries
+            .firstOrNull { it.key.equals("Last-Modified", ignoreCase = true) }
+            ?.value
+            ?.firstOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
         return WebDavReadResult(
             text = resp.bodyText,
             etag = etag,
+            lastModified = lastModified,
+            hadWeakEtag = hadWeakEtag,
         )
     }
 
@@ -172,12 +184,14 @@ class WebDavSyncTransport(
         content: String,
         expectedEtag: String? = null,
         createOnly: Boolean = false,
+        expectedLastModified: String? = null,
     ) {
         val endpoint = validateEndpoint(config)
         val segments = sanitizeRelativePath(relativePath)
         val strongExpectedEtag = expectedEtag?.trim()
             ?.takeIf { it.isNotEmpty() && !it.startsWith("W/", ignoreCase = true) }
-        if (segments.size > 1 && strongExpectedEtag == null) {
+        val cleanExpectedLastModified = expectedLastModified?.trim()?.takeIf { it.isNotEmpty() }
+        if (segments.size > 1 && strongExpectedEtag == null && cleanExpectedLastModified == null) {
             ensureCollection(config, segments.dropLast(1))
         }
         val targetUrl = "${endpoint.baseUrl}/${segments.joinToString("/") { it.encodeURLPathPart() }}"
@@ -189,6 +203,7 @@ class WebDavSyncTransport(
         val headers = when {
             createOnly -> baseHeaders + ("If-None-Match" to "*")
             strongExpectedEtag != null -> baseHeaders + ("If-Match" to strongExpectedEtag)
+            cleanExpectedLastModified != null -> baseHeaders + ("If-Unmodified-Since" to cleanExpectedLastModified)
             else -> baseHeaders
         }
         val resp = execute(

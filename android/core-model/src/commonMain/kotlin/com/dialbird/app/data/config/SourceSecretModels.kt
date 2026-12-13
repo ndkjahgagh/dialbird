@@ -33,6 +33,8 @@ data class SourceSecrets(
     val dispatcharrApiPassword: String = "",
     /** DISPATCHARR: cached JWT access token or static API token (encrypted in CredentialStore). */
     val dispatcharrApiToken: String = "",
+    /** Explicit user opt-in allowing private-LAN stream/EPG/DRM access from a local `.m3u` file (P0-08). */
+    val allowPrivateLanForLocalPlaylist: Boolean = false,
 ) {
     override fun toString(): String = "SourceSecrets([redacted])"
 }
@@ -75,6 +77,13 @@ data class JellyfinConfig(
 interface SourceSecretProvider {
     fun getSecrets(sourceId: String): SourceSecrets
     fun setSecrets(sourceId: String, secrets: SourceSecrets)
+    /**
+     * Persists multiple source secret records.
+     *
+     * Note: the default implementation iterates [setSecrets] non-atomically (a crash or error mid-loop
+     * can leave partial writes). Vault-backed implementations should override this method to perform
+     * a single atomic write/commit.
+     */
     fun setSecretsBatch(updates: Map<String, SourceSecrets>) {
         for ((sourceId, secrets) in updates) setSecrets(sourceId, secrets)
     }
@@ -84,6 +93,12 @@ interface SourceSecretProvider {
     fun allSecrets(): Map<String, SourceSecrets>
     fun getExtraEpgUrl(id: String): String = ""
     fun setExtraEpgUrl(id: String, url: String) {}
+    /**
+     * Persists multiple extra-EPG URLs.
+     *
+     * Note: the default implementation iterates [setExtraEpgUrl] non-atomically. Vault-backed
+     * implementations should override this method to commit all updates atomically.
+     */
     fun setExtraEpgUrlsBatch(updates: Map<String, String>) {
         for ((id, url) in updates) setExtraEpgUrl(id, url)
     }
@@ -138,7 +153,7 @@ data class UserSyncConfig(
     override fun toString(): String = "UserSyncConfig([redacted])"
 
     val isConfigured: Boolean
-        get() = enabled && syncPassphrase.length >= 8 && when (backend) {
+        get() = enabled && syncPassphrase.trim().length >= 8 && when (backend) {
             UserSyncBackend.NONE -> false
             UserSyncBackend.SMB_NAS -> smbRelativePath.isNotBlank()
             UserSyncBackend.WEBDAV -> webDavBaseUrl.isNotBlank()
@@ -221,23 +236,20 @@ data class PlexConfig(
             activeHomeUserUuid.isNotBlank() ||
             homeUserTokens.isNotEmpty()
 
-    fun effectiveTokenForUser(userUuid: String? = null, strict: Boolean = false): String {
+    fun effectiveTokenForUser(userUuid: String? = null, strict: Boolean = hasTrackedHomeUsers): String {
         if (homeSessionLocked) return ""
         val explicitUuid = userUuid?.trim()?.takeIf { it.isNotEmpty() }
         val targetUuid = explicitUuid ?: activeHomeUserUuid.trim()
-        val effectiveStrict = strict || homeSessionLocked
-        if (effectiveStrict && targetUuid.isEmpty()) return ""
+        if (strict && targetUuid.isEmpty()) return ""
         if (targetUuid.isNotEmpty()) {
             val tokenMatch = homeUserTokens[targetUuid]
                 ?: homeUserTokens.entries.firstOrNull { it.key.trim().equals(targetUuid, ignoreCase = true) }?.value
             tokenMatch?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
-            if (effectiveStrict) {
-                val cleanOwner = ownerUserUuid.trim()
-                return if (cleanOwner.isNotEmpty() && targetUuid.equals(cleanOwner, ignoreCase = true)) {
-                    serverAccessToken.trim().ifBlank { accountToken.trim() }
-                } else {
-                    ""
-                }
+            val cleanOwner = ownerUserUuid.trim()
+            return if (cleanOwner.isNotEmpty() && targetUuid.equals(cleanOwner, ignoreCase = true)) {
+                serverAccessToken.trim().ifBlank { accountToken.trim() }
+            } else {
+                ""
             }
         }
         return serverAccessToken.trim().ifBlank { accountToken.trim() }

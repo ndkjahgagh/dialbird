@@ -29,6 +29,7 @@ data class CastSessionUiState(
     val volume: Double = 1.0,
     val isMuted: Boolean = false,
     val errorReason: CastErrorReason = CastErrorReason.NONE,
+    val deviceId: String = "",
 ) {
     val isConnected: Boolean
         get() = connectionState == CastConnectionState.CONNECTED

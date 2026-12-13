@@ -7,39 +7,48 @@ import com.sun.jna.Platform
 import com.sun.jna.platform.win32.User32
 import com.sun.jna.platform.win32.WinDef
 import com.sun.jna.platform.win32.WinUser
-import java.awt.BasicStroke
 import java.awt.CheckboxMenuItem
 import java.awt.Cursor
 import java.awt.Frame
 import java.awt.GraphicsEnvironment
+import java.awt.Image
 import java.awt.MenuItem
 import java.awt.Point
 import java.awt.PopupMenu
-import java.awt.RenderingHints
 import java.awt.SystemTray
 import java.awt.Toolkit
 import java.awt.TrayIcon
 import java.awt.Window
-import java.awt.datatransfer.StringSelection
 import java.awt.image.BufferedImage
 import java.io.Closeable
 import java.io.File
+import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.channels.OverlappingFileLockException
 import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.AclEntry
+import java.nio.file.attribute.AclEntryPermission
+import java.nio.file.attribute.AclEntryType
+import java.nio.file.attribute.AclFileAttributeView
+import java.nio.file.attribute.PosixFileAttributeView
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.EnumSet
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import javax.imageio.ImageIO
 import javax.swing.SwingUtilities
 
 /**
@@ -56,18 +65,44 @@ class DesktopSingleInstanceCoordinator private constructor(
     private val serverSocket: ServerSocket,
     private val nonce: String,
     private val onRaiseRequested: () -> Unit,
+    private val dispatchOnEdt: Boolean = true,
 ) : Closeable {
 
     private val closed = AtomicBoolean(false)
+    private val activeClients: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
     private val acceptThread: Thread
 
     val wakeupPort: Int get() = serverSocket.localPort
+    internal val lockDirectory: File get() = wakeupFile.parentFile ?: File(".")
+    internal val activeClientCountForTest: Int get() = activeClients.size
 
     init {
         acceptThread = Thread({
+            var consecutiveErrors = 0
             while (!closed.get() && !serverSocket.isClosed) {
-                val client = runCatching { serverSocket.accept() }.getOrNull() ?: break
-                runCatching {
+                val client = try {
+                    serverSocket.accept().also { consecutiveErrors = 0 }
+                } catch (_: IOException) {
+                    if (closed.get() || serverSocket.isClosed) break
+                    consecutiveErrors++
+                    val backoffMs = (ACCEPT_RETRY_BASE_MS * consecutiveErrors).coerceAtMost(ACCEPT_RETRY_MAX_MS)
+                    try {
+                        Thread.sleep(backoffMs)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                    continue
+                } catch (_: Throwable) {
+                    if (closed.get() || serverSocket.isClosed) break
+                    continue
+                }
+                if (closed.get()) {
+                    runCatching { client.close() }
+                    break
+                }
+                activeClients.add(client)
+                try {
                     client.use { sock ->
                         sock.soTimeout = 1_000
                         val reader = sock.getInputStream().bufferedReader(StandardCharsets.UTF_8)
@@ -80,9 +115,12 @@ class DesktopSingleInstanceCoordinator private constructor(
                         if (matched) {
                             sock.getOutputStream().write("OK\n".toByteArray(StandardCharsets.UTF_8))
                             sock.getOutputStream().flush()
-                            onRaiseRequested()
+                            dispatchRaiseRequested()
                         }
                     }
+                } catch (_: Throwable) {
+                } finally {
+                    activeClients.remove(client)
                 }
             }
         }, "dialbird-single-instance-wakeup").apply {
@@ -91,9 +129,22 @@ class DesktopSingleInstanceCoordinator private constructor(
         }
     }
 
+    private fun dispatchRaiseRequested() {
+        if (dispatchOnEdt && !GraphicsEnvironment.isHeadless() && !SwingUtilities.isEventDispatchThread()) {
+            SwingUtilities.invokeLater { runCatching { onRaiseRequested() } }
+        } else {
+            runCatching { onRaiseRequested() }
+        }
+    }
+
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         runCatching { serverSocket.close() }
+        val openClients = activeClients.toList()
+        activeClients.clear()
+        for (sock in openClients) {
+            runCatching { sock.close() }
+        }
         runCatching { wakeupFile.delete() }
         runCatching { lock.release() }
         runCatching { channel.close() }
@@ -111,6 +162,8 @@ class DesktopSingleInstanceCoordinator private constructor(
         private const val WAKEUP_FILE_NAME = "desktop-ui.wakeup"
         private const val STARTUP_SIGNAL_RETRY_BUDGET_MS = 1_500L
         private const val STARTUP_SIGNAL_RETRY_INTERVAL_MS = 60L
+        private const val ACCEPT_RETRY_BASE_MS = 50L
+        private const val ACCEPT_RETRY_MAX_MS = 200L
         private val secureRandom = SecureRandom()
 
         fun acquireOrSignalExisting(
@@ -124,6 +177,19 @@ class DesktopSingleInstanceCoordinator private constructor(
             rootDir: File,
             onRaiseRequested: () -> Unit,
             wakeupTimeoutMs: Int = 800,
+        ): AcquireResult = acquireOrSignalExistingResultInternal(
+            rootDir = rootDir,
+            onRaiseRequested = onRaiseRequested,
+            wakeupTimeoutMs = wakeupTimeoutMs,
+        )
+
+        internal fun acquireOrSignalExistingResultInternal(
+            rootDir: File,
+            onRaiseRequested: () -> Unit,
+            wakeupTimeoutMs: Int = 800,
+            isFallbackAttempt: Boolean = false,
+            lockAttemptFn: (FileChannel) -> Pair<FileLock?, Throwable?> = ::tryLockWithError,
+            fallbackDirProvider: (File) -> File = ::resolveFallbackLockDir,
         ): AcquireResult {
             if (!rootDir.exists() && !rootDir.mkdirs() && !rootDir.isDirectory) {
                 return AcquireResult.Failed("Failed to create single-instance directory ${rootDir.absolutePath}.")
@@ -137,10 +203,39 @@ class DesktopSingleInstanceCoordinator private constructor(
                     StandardOpenOption.WRITE,
                 )
             } catch (t: Throwable) {
+                if (!isFallbackAttempt && t is IOException) {
+                    val fallbackDir = fallbackDirProvider(rootDir)
+                    if (!sameCanonicalDir(rootDir, fallbackDir)) {
+                        return acquireOrSignalExistingResultInternal(
+                            rootDir = fallbackDir,
+                            onRaiseRequested = onRaiseRequested,
+                            wakeupTimeoutMs = wakeupTimeoutMs,
+                            isFallbackAttempt = true,
+                            lockAttemptFn = ::tryLockWithError,
+                            fallbackDirProvider = fallbackDirProvider,
+                        )
+                    }
+                }
                 return AcquireResult.Failed("Failed to open single-instance lock file ${lockFile.absolutePath}.", t)
             }
 
-            var (lock, lastLockError) = tryLockWithError(ch)
+            var (lock, lastLockError) = lockAttemptFn(ch)
+            if (lock == null && lastLockError is IOException && !isFallbackAttempt) {
+                // NFS / FUSE / overlayfs home directories may reject flock/fcntl with IOException (ENOLCK/EOPNOTSUPP):
+                // fall back to a deterministic local lock directory under $XDG_RUNTIME_DIR or java.io.tmpdir.
+                runCatching { ch.close() }
+                val fallbackDir = fallbackDirProvider(rootDir)
+                if (!sameCanonicalDir(rootDir, fallbackDir)) {
+                    return acquireOrSignalExistingResultInternal(
+                        rootDir = fallbackDir,
+                        onRaiseRequested = onRaiseRequested,
+                        wakeupTimeoutMs = wakeupTimeoutMs,
+                        isFallbackAttempt = true,
+                        lockAttemptFn = ::tryLockWithError,
+                        fallbackDirProvider = fallbackDirProvider,
+                    )
+                }
+            }
             if (lock == null) {
                 val deadlineMs = System.currentTimeMillis() + STARTUP_SIGNAL_RETRY_BUDGET_MS
                 var signaled = false
@@ -149,7 +244,7 @@ class DesktopSingleInstanceCoordinator private constructor(
                         signaled = true
                         break
                     }
-                    val attempt = tryLockWithError(ch)
+                    val attempt = lockAttemptFn(ch)
                     lock = attempt.first
                     if (attempt.second != null) {
                         lastLockError = attempt.second
@@ -208,6 +303,50 @@ class DesktopSingleInstanceCoordinator private constructor(
             )
         }
 
+        internal fun createForTest(
+            channel: FileChannel,
+            lock: FileLock,
+            wakeupFile: File,
+            serverSocket: ServerSocket,
+            nonce: String,
+            onRaiseRequested: () -> Unit,
+            dispatchOnEdt: Boolean = true,
+        ): DesktopSingleInstanceCoordinator = DesktopSingleInstanceCoordinator(
+            channel = channel,
+            lock = lock,
+            wakeupFile = wakeupFile,
+            serverSocket = serverSocket,
+            nonce = nonce,
+            onRaiseRequested = onRaiseRequested,
+            dispatchOnEdt = dispatchOnEdt,
+        )
+
+        internal fun resolveFallbackLockDir(
+            rootDir: File,
+            env: Map<String, String> = System.getenv(),
+            tmpDir: String = System.getProperty("java.io.tmpdir", "/tmp"),
+            userName: String = System.getProperty("user.name", "user"),
+        ): File {
+            val canonicalRoot = runCatching { rootDir.canonicalPath }.getOrElse { rootDir.absolutePath }
+            val hashBytes = MessageDigest.getInstance("SHA-256")
+                .digest(canonicalRoot.toByteArray(StandardCharsets.UTF_8))
+            val rootHash = hashBytes.take(8).joinToString("") { "%02x".format(it) }
+            val xdgRuntime = env["XDG_RUNTIME_DIR"]?.trim()?.takeIf { it.isNotEmpty() }
+            val baseDir = if (xdgRuntime != null) {
+                File(File(xdgRuntime), "dialbird")
+            } else {
+                val safeUser = userName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "user" }
+                File(File(tmpDir), "dialbird-$safeUser")
+            }
+            return File(baseDir, "lock-$rootHash")
+        }
+
+        private fun sameCanonicalDir(a: File, b: File): Boolean {
+            val ca = runCatching { a.canonicalFile }.getOrElse { a.absoluteFile }
+            val cb = runCatching { b.canonicalFile }.getOrElse { b.absoluteFile }
+            return ca == cb
+        }
+
         private fun tryLockWithError(ch: FileChannel): Pair<FileLock?, Throwable?> = try {
             ch.tryLock() to null
         } catch (_: OverlappingFileLockException) {
@@ -236,21 +375,87 @@ class DesktopSingleInstanceCoordinator private constructor(
             return null to lastError
         }
 
-        private fun writeWakeupFileAtomically(wakeupFile: File, payload: String) {
-            val tmpFile = File(wakeupFile.parentFile, "$WAKEUP_FILE_NAME.tmp")
+        internal fun writeWakeupFileAtomically(wakeupFile: File, payload: String) {
+            val parent = wakeupFile.parentFile ?: File(".")
+            if (!parent.exists()) parent.mkdirs()
+            val tmpPath = parent.toPath().resolve("$WAKEUP_FILE_NAME.${ProcessHandle.current().pid()}.tmp")
+            val targetPath = wakeupFile.toPath()
+            val payloadBytes = payload.toByteArray(StandardCharsets.UTF_8)
+            val supportsPosix = runCatching {
+                Files.getFileStore(parent.toPath()).supportsFileAttributeView(PosixFileAttributeView::class.java)
+            }.getOrDefault(false)
             val moved = runCatching {
-                tmpFile.writeText(payload, StandardCharsets.UTF_8)
-                Files.move(
-                    tmpFile.toPath(),
-                    wakeupFile.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
-                )
+                Files.deleteIfExists(tmpPath)
+                writeOwnerOnlyFile(tmpPath, payloadBytes, supportsPosix)
+                try {
+                    Files.move(
+                        tmpPath,
+                        targetPath,
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE,
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(tmpPath, targetPath, StandardCopyOption.REPLACE_EXISTING)
+                }
+                enforceOwnerOnlyPermissions(targetPath, supportsPosix)
                 true
             }.getOrDefault(false)
             if (!moved) {
-                runCatching { tmpFile.delete() }
-                runCatching { wakeupFile.writeText(payload, StandardCharsets.UTF_8) }
+                runCatching { Files.deleteIfExists(tmpPath) }
+                runCatching {
+                    Files.deleteIfExists(targetPath)
+                    writeOwnerOnlyFile(targetPath, payloadBytes, supportsPosix)
+                }
+            }
+        }
+
+        private fun writeOwnerOnlyFile(path: Path, bytes: ByteArray, supportsPosix: Boolean) {
+            if (supportsPosix) {
+                val attrs = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+                Files.newByteChannel(
+                    path,
+                    setOf(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE),
+                    attrs,
+                ).use { ch ->
+                    val buf = ByteBuffer.wrap(bytes)
+                    while (buf.hasRemaining()) ch.write(buf)
+                }
+                runCatching {
+                    Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"))
+                }
+            } else {
+                Files.newByteChannel(
+                    path,
+                    setOf(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE),
+                ).use { ch ->
+                    val buf = ByteBuffer.wrap(bytes)
+                    while (buf.hasRemaining()) ch.write(buf)
+                }
+                restrictOwnerOnlyAclBestEffort(path)
+            }
+        }
+
+        private fun enforceOwnerOnlyPermissions(path: Path, supportsPosix: Boolean) {
+            if (supportsPosix) {
+                runCatching {
+                    Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"))
+                }
+            } else {
+                restrictOwnerOnlyAclBestEffort(path)
+            }
+        }
+
+        private fun restrictOwnerOnlyAclBestEffort(path: Path) {
+            if (!Platform.isWindows()) return
+            runCatching {
+                val aclView = Files.getFileAttributeView(path, AclFileAttributeView::class.java) ?: return
+                val owner = aclView.owner ?: return
+                val ownerEntry = AclEntry.newBuilder()
+                    .setType(AclEntryType.ALLOW)
+                    .setPrincipal(owner)
+                    .setPermissions(EnumSet.allOf(AclEntryPermission::class.java))
+                    .build()
+                aclView.acl = listOf(ownerEntry)
             }
         }
 
@@ -361,8 +566,10 @@ class DesktopTrayManager(
     @Volatile private var copySecretItemRef: MenuItem? = null
     @Volatile private var popupRef: PopupMenu? = null
 
-    /** LAN DVR pairing is only served while the DVR module (and with it the agent daemon) is enabled. */
+    /** LAN DVR pairing is only served while the DVR module is enabled AND parental/Kids restrictions allow it. */
     @Volatile private var copySecretVisible: Boolean = true
+    @Volatile private var canCopyPairingSecretProvider: () -> Boolean = { true }
+    @Volatile private var copyPairingSecretActionRef: (() -> Unit)? = null
     @Volatile private var closeToTrayCheckbox: CheckboxMenuItem? = null
     @Volatile private var minimizeToTrayCheckbox: CheckboxMenuItem? = null
     @Volatile private var nativeHdrCheckbox: CheckboxMenuItem? = null
@@ -434,8 +641,11 @@ class DesktopTrayManager(
         onCopyPairingSecret: (() -> Unit)? = null,
         initialLanguageTag: String = Locale.getDefault().toLanguageTag(),
         copyPairingSecretVisible: Boolean = true,
+        canCopyPairingSecret: () -> Boolean = { true },
     ): Boolean {
         copySecretVisible = copyPairingSecretVisible
+        canCopyPairingSecretProvider = canCopyPairingSecret
+        copyPairingSecretActionRef = onCopyPairingSecret
         if (!isTraySupportedProvider()) {
             trayInstalled.set(false)
             return false
@@ -461,7 +671,11 @@ class DesktopTrayManager(
             val dvrStatus = MenuItem(strings.dvrInitialStatus).apply { isEnabled = false }
             val copySecretItem = onCopyPairingSecret?.let { copyAction ->
                 MenuItem(strings.copyPairingSecret).apply {
-                    addActionListener { copyAction() }
+                    addActionListener {
+                        if (canExecuteCopyPairingSecret()) {
+                            copyAction()
+                        }
+                    }
                 }
             }
             val closeTrayItem = CheckboxMenuItem(strings.closeToTray, isCloseToTrayEnabled()).apply {
@@ -488,7 +702,7 @@ class DesktopTrayManager(
             popup.add(popMvItem)
             popup.addSeparator()
             popup.add(dvrStatus)
-            if (copySecretItem != null && copySecretVisible) {
+            if (copySecretItem != null && canExecuteCopyPairingSecret()) {
                 popup.add(copySecretItem)
             }
             popup.add(closeTrayItem)
@@ -542,10 +756,22 @@ class DesktopTrayManager(
         return true
     }
 
+    fun clearPendingNotificationAction() {
+        pendingNotificationAction = null
+        pendingNotificationAtMs = 0L
+    }
+
+    internal fun setPendingNotificationActionForTest(action: (() -> Unit)?, timestampMs: Long = System.currentTimeMillis()) {
+        pendingNotificationAction = action
+        pendingNotificationAtMs = timestampMs
+    }
+
     internal fun takePendingNotificationAction(nowMs: Long = System.currentTimeMillis()): (() -> Unit)? {
         val action = pendingNotificationAction ?: return null
+        val postedAtMs = pendingNotificationAtMs
         pendingNotificationAction = null
-        return action.takeIf { nowMs - pendingNotificationAtMs in 0L..NOTIFICATION_CLICK_WINDOW_MS }
+        pendingNotificationAtMs = 0L
+        return action.takeIf { nowMs - postedAtMs in 0L..NOTIFICATION_CLICK_WINDOW_MS }
     }
 
     fun updateLocale(languageTag: String) {
@@ -600,12 +826,27 @@ class DesktopTrayManager(
         }
     }
 
-    /** Whether "Copy LAN DVR Pairing Secret" is offered; follows the DVR module toggle while the tray is installed. */
+    internal fun canExecuteCopyPairingSecret(): Boolean =
+        copySecretVisible && runCatching { canCopyPairingSecretProvider() }.getOrDefault(false)
+
+    internal fun triggerCopyPairingSecretForTest(): Boolean {
+        if (!canExecuteCopyPairingSecret()) return false
+        val action = copyPairingSecretActionRef ?: return false
+        action()
+        return true
+    }
+
+    /** Whether "Copy LAN DVR Pairing Secret" is offered; follows DVR module AND parental/Kids lock state. */
     val isCopyPairingSecretVisible: Boolean
-        get() = copySecretVisible
+        get() = canExecuteCopyPairingSecret()
 
     fun setCopyPairingSecretVisible(visible: Boolean) {
         copySecretVisible = visible
+        if (!isInstalled) return
+        SwingUtilities.invokeLater { syncCopySecretItemOnEdt() }
+    }
+
+    fun refreshCopyPairingSecretVisibility() {
         if (!isInstalled) return
         SwingUtilities.invokeLater { syncCopySecretItemOnEdt() }
     }
@@ -614,10 +855,11 @@ class DesktopTrayManager(
         val popup = popupRef ?: return
         val item = copySecretItemRef ?: return
         val present = (0 until popup.itemCount).any { popup.getItem(it) === item }
-        if (copySecretVisible && !present) {
+        val shouldShow = canExecuteCopyPairingSecret()
+        if (shouldShow && !present) {
             val anchor = (0 until popup.itemCount).firstOrNull { popup.getItem(it) === dvrStatusItem }
             if (anchor != null) popup.insert(item, anchor + 1) else popup.add(item)
-        } else if (!copySecretVisible && present) {
+        } else if (!shouldShow && present) {
             popup.remove(item)
         }
     }
@@ -644,6 +886,8 @@ class DesktopTrayManager(
         }
         trayIcon = null
         pendingNotificationAction = null
+        pendingNotificationAtMs = 0L
+        copyPairingSecretActionRef = null
         openItemRef = null
         playPauseItem = null
         popOutMvItem = null
@@ -667,7 +911,7 @@ class DesktopTrayManager(
         const val PREF_MINIMIZE_TO_TRAY = "desktop_minimize_to_tray"
         const val PREF_NATIVE_HDR_SURFACE = "desktop_native_hdr_surface"
         /** How long after a notification a tray click is treated as a click on that notification. */
-        const val NOTIFICATION_CLICK_WINDOW_MS = 5L * 60_000L
+        const val NOTIFICATION_CLICK_WINDOW_MS = 15_000L
 
         internal fun resolvePlayPauseLabel(
             strings: DesktopTrayAndDialogStrings,
@@ -690,19 +934,36 @@ class DesktopTrayManager(
             else -> strings.dvrScheduledFmt(scheduledCount)
         }
 
-        internal fun copyTextToClipboard(
+        fun copyTextToClipboard(
             text: String,
+            sensitive: Boolean = false,
             isHeadless: () -> Boolean = { GraphicsEnvironment.isHeadless() },
-            clipboardWriter: (String) -> Unit = { value ->
-                Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(value), null)
-            },
+            clipboardWriter: ((String) -> Unit)? = null,
         ): Boolean {
             if (text.isEmpty() || isHeadless()) return false
-            return runCatching {
-                clipboardWriter(text)
-                true
-            }.getOrDefault(false)
+            if (clipboardWriter != null) {
+                return runCatching {
+                    clipboardWriter(text)
+                    true
+                }.getOrDefault(false)
+            }
+            return DesktopSensitiveClipboard.copy(
+                text = text,
+                sensitive = sensitive,
+                isHeadless = isHeadless,
+            )
         }
+
+        fun copySensitiveTextToClipboard(
+            text: String,
+            ttlMs: Long = DesktopSensitiveClipboard.DEFAULT_SENSITIVE_TTL_MS,
+            isHeadless: () -> Boolean = { GraphicsEnvironment.isHeadless() },
+        ): Boolean = DesktopSensitiveClipboard.copy(
+            text = text,
+            sensitive = true,
+            ttlMs = ttlMs,
+            isHeadless = isHeadless,
+        )
 
         fun resolveWindowCloseBehavior(
             trayInstalled: Boolean,
@@ -713,26 +974,9 @@ class DesktopTrayManager(
             CloseBehavior.EXIT_APP
         }
 
-        fun loadTrayAwtImage(): BufferedImage = runCatching {
-            WindowsPlatformUiBridge::class.java.classLoader
-                .getResourceAsStream("dialbird_tray.png")
-                ?.use { ImageIO.read(it) }
-        }.getOrNull() ?: createFallbackTrayIcon()
+        fun loadTrayAwtImage(): Image = DesktopPlayIcon.image
 
-        fun createFallbackTrayIcon(): BufferedImage {
-            val size = 64
-            val img = BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB)
-            val g = img.createGraphics()
-            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-            g.color = java.awt.Color(0x0A, 0x11, 0x0E)
-            g.fillRoundRect(2, 2, size - 4, size - 4, 16, 16)
-            g.color = java.awt.Color(0xDC, 0xAF, 0x4A)
-            g.stroke = BasicStroke(4f)
-            g.drawOval(14, 14, 36, 36)
-            g.fillPolygon(intArrayOf(27, 27, 43), intArrayOf(23, 41, 32), 3)
-            g.dispose()
-            return img
-        }
+        fun createFallbackTrayIcon(): BufferedImage = DesktopPlayIcon.render(64)
     }
 }
 

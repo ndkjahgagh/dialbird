@@ -14,10 +14,10 @@ data class DispatcharrConfig(
     /** Optional Dispatcharr XC password. */
     val password: String = "",
 ) {
-    val usesXcAuth: Boolean get() = username.isNotEmpty() && password.isNotEmpty()
+    val usesXcAuth: Boolean get() = username.isNotBlank() && password.isNotBlank()
 
     override fun toString(): String =
-        "DispatcharrConfig(profileSet=${profile.isNotEmpty()}, xc=$usesXcAuth)"
+        "DispatcharrConfig(profileSet=${profile.isNotBlank()}, xc=$usesXcAuth)"
 
     companion object
 }
@@ -84,7 +84,10 @@ data class DispatcharrServerRecording(
     val fileUrl: String = "",
     val sourceId: String = "",
     val sourceName: String = "",
-)
+) {
+    override fun toString(): String =
+        "DispatcharrServerRecording(id=$id, channelId=$channelId, status=$status, sourceId=$sourceId, hasFileUrl=${fileUrl.isNotBlank()})"
+}
 
 data class DispatcharrProbeResult(
     val ok: Boolean,

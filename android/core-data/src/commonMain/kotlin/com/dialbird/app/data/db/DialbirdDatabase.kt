@@ -296,7 +296,7 @@ abstract class DialbirdDatabase : RoomDatabase() {
                 connection.execSQL("ALTER TABLE `channels` ADD COLUMN `streamHeadersRef` TEXT NOT NULL DEFAULT ''")
                 connection.execSQL(
                     "UPDATE `playlist_sources` SET `playlistEtag` = '', `playlistLastModified` = '' " +
-                        "WHERE `sourceType` = 'M3U_PLAYLIST'",
+                        "WHERE `sourceType` IN ('M3U_PLAYLIST', 'DISPATCHARR')",
                 )
             }
         }
@@ -427,7 +427,9 @@ abstract class DialbirdDatabase : RoomDatabase() {
             runCatching { runPragma("PRAGMA temp_store = MEMORY") }
             runCatching { runPragma("PRAGMA busy_timeout = 5000") }
             if (cacheSizeKb != 0) {
-                runCatching { runPragma("PRAGMA cache_size = $cacheSizeKb") }
+                // SQLite treats negative cache_size as KiB and positive as 4 KiB pages; always enforce KiB semantics (P1-47).
+                val kibValue = -kotlin.math.abs(cacheSizeKb.toLong()).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                runCatching { runPragma("PRAGMA cache_size = $kibValue") }
             }
             // Scope Room's FTS4 UPDATE triggers to indexed text columns only so visibility/sortOrder/sourceId
             // updates never thrash the inverted index (Room FtsTableInfo validates only table/columns/options).

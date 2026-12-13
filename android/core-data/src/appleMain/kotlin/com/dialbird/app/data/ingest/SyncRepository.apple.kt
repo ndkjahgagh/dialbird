@@ -7,6 +7,12 @@ import io.ktor.client.plugins.HttpRequestTimeoutException
 internal actual fun platformClassifySyncNetworkError(e: Throwable): SyncStringKey? {
     var t: Throwable? = e
     while (t != null) {
+        if (t is DarwinNetworkIOException && t.nsDomain == "NSURLErrorDomain") {
+            when (t.nsCode) {
+                -1001L -> return SyncStringKey.ERR_PROVIDER_TIMEOUT
+                in -1206L..-1200L -> return SyncStringKey.ERR_PROVIDER_SSL
+            }
+        }
         if (t is HttpRequestTimeoutException ||
             t is ConnectTimeoutException ||
             t is SocketTimeoutException ||
@@ -31,6 +37,13 @@ internal actual fun platformClassifySyncNetworkError(e: Throwable): SyncStringKe
 internal actual fun platformIsTransientSyncStreamAbort(e: Throwable): Boolean {
     var t: Throwable? = e
     while (t != null) {
+        if (t is DarwinNetworkIOException && (
+                (t.nsDomain == "NSURLErrorDomain" && t.nsCode == -1005L) ||
+                    (t.nsDomain == "NSPOSIXErrorDomain" && (t.nsCode == 54L || t.nsCode == 32L))
+                )
+        ) {
+            return true
+        }
         val msg = t.message.orEmpty()
         if (msg.contains("connection abort", ignoreCase = true) ||
             msg.contains("Connection reset", ignoreCase = true) ||

@@ -212,8 +212,33 @@ private func formatFloat(_ value: Double, modifier: String) -> String {
 }
 
 enum DialbirdTimeFormatter {
-    private static let cacheLock = NSLock()
-    private static var formatterCache: [String: DateFormatter] = [:]
+    private final class FormatterCacheStore: @unchecked Sendable {
+        let lock = NSLock()
+        private var cache: [String: DateFormatter] = [:]
+
+        func format(
+            forKey key: String,
+            date: Date,
+            build: () -> DateFormatter
+        ) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            let formatter: DateFormatter
+            if let existing = cache[key] {
+                formatter = existing
+            } else {
+                let created = build()
+                if cache.count > 32 {
+                    cache.removeAll(keepingCapacity: true)
+                }
+                cache[key] = created
+                formatter = created
+            }
+            return formatter.string(from: date)
+        }
+    }
+
+    private static let cacheStore = FormatterCacheStore()
 
     static func resolvedTimeZone(useDeviceLocal: Bool, manualId: String) -> TimeZone {
         if !useDeviceLocal, !manualId.isEmpty, let tz = TimeZone(identifier: manualId) {
@@ -228,16 +253,13 @@ enum DialbirdTimeFormatter {
         timeZone: TimeZone = .current
     ) -> String {
         let key = "clock|\(use24Hour)|\(timeZone.identifier)"
-        let formatter = cachedFormatter(forKey: key) {
+        return cacheStore.format(forKey: key, date: Date(timeIntervalSince1970: TimeInterval(epochSec))) {
             let f = DateFormatter()
             f.timeZone = timeZone
             f.locale = Locale(identifier: use24Hour ? "en_GB" : "en_US_POSIX")
             f.dateFormat = use24Hour ? "HH:mm" : "h:mm a"
             return f
         }
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(epochSec)))
     }
 
     static func formatDateAndTime(
@@ -247,7 +269,7 @@ enum DialbirdTimeFormatter {
     ) -> String {
         let localeId = use24Hour ? "en_GB" : Locale.current.identifier
         let key = "datetime|\(use24Hour)|\(timeZone.identifier)|\(localeId)"
-        let formatter = cachedFormatter(forKey: key) {
+        return cacheStore.format(forKey: key, date: Date(timeIntervalSince1970: TimeInterval(epochMs) / 1000.0)) {
             let f = DateFormatter()
             f.timeZone = timeZone
             f.locale = Locale(identifier: localeId)
@@ -255,9 +277,6 @@ enum DialbirdTimeFormatter {
             f.timeStyle = .short
             return f
         }
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(epochMs) / 1000.0))
     }
 
     static func formatDuration(ms: Int64) -> String {
@@ -269,19 +288,5 @@ enum DialbirdTimeFormatter {
             return String(format: "%lld:%02lld:%02lld", hours, mins, secs)
         }
         return String(format: "%lld:%02lld", mins, secs)
-    }
-
-    private static func cachedFormatter(forKey key: String, build: () -> DateFormatter) -> DateFormatter {
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        if let existing = formatterCache[key] {
-            return existing
-        }
-        let created = build()
-        if formatterCache.count > 32 {
-            formatterCache.removeAll(keepingCapacity: true)
-        }
-        formatterCache[key] = created
-        return created
     }
 }

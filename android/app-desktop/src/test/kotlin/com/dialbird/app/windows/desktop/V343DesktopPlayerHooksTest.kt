@@ -300,6 +300,9 @@ class V343DesktopPlayerHooksTest {
         )
         assertEquals(request.url, mpv.last())
         assertEquals("--", mpv[mpv.size - 2])
+        assertTrue(mpv.contains("--no-ytdl"))
+        assertTrue(mpv.contains("--load-scripts=no"))
+        assertTrue(mpv.contains("--load-unsafe-playlists=no"))
         assertTrue(mpv.contains("--user-agent=DialbirdTest/1.0"))
         assertTrue(mpv.contains("--referrer=https://portal.example.invalid/"))
         assertTrue("commas inside a value must not split the header", mpv.contains("--http-header-fields-append=X-Token: abc,def"))
@@ -334,7 +337,7 @@ class V343DesktopPlayerHooksTest {
     @Test
     fun d13ExternalHandOffValidatesDestinationLikeAndroid() {
         fun dns(vararg ips: String): (String) -> Array<InetAddress> = { _ -> ips.map { InetAddress.getByName(it) }.toTypedArray() }
-        val lan = ResolvedPlaybackRequest(url = "http://192.168.1.50:5004/auto/v2.1", userAgent = "")
+        val lan = ResolvedPlaybackRequest(url = "http://192.168.1.50:5004/auto/v2.1", userAgent = "", allowPrivateLan = true)
         assertNull(DesktopExternalPlayer.validateDestination(lan, dns("192.168.1.50")))
         assertEquals(
             DesktopExternalPlayer.Block.BLOCKED_DESTINATION,
@@ -450,6 +453,7 @@ class V343DesktopPlayerHooksTest {
         var attachedTo = 0L
         var buttonSink: ((Int) -> Unit)? = null
         var created = 0
+        var closedCount = 0
         val controls = WindowsSystemMediaControls(
             onButton = { pressed += it },
             backendFactory = {
@@ -463,7 +467,9 @@ class V343DesktopPlayerHooksTest {
                     override fun apply(state: WindowsSystemMediaControls.MediaState) {
                         applied += state
                     }
-                    override fun close() = Unit
+                    override fun close() {
+                        closedCount++
+                    }
                 }
             },
         )
@@ -473,6 +479,7 @@ class V343DesktopPlayerHooksTest {
             controls.updateHandle(42L, WindowsSystemMediaControls.MediaState(active = false))
             controls.awaitIdle()
             assertEquals(0, created)
+            assertFalse(controls.isBackendAttached)
 
             val playing = WindowsSystemMediaControls.MediaState(active = true, title = "News One", subtitle = "Evening News", isPlaying = true, canSkip = true)
             controls.updateHandle(42L, playing)
@@ -480,7 +487,16 @@ class V343DesktopPlayerHooksTest {
             controls.awaitIdle()
             assertEquals(1, created)
             assertEquals(42L, attachedTo)
+            assertTrue(controls.isBackendAttached)
             assertEquals("duplicate states are not re-published", listOf(playing), applied)
+
+            // HWND change re-binds SMTC cleanly (closes old backend, attaches new HWND, re-publishes state)
+            controls.updateHandle(99L, playing)
+            controls.awaitIdle()
+            assertEquals(2, created)
+            assertEquals(1, closedCount)
+            assertEquals(99L, attachedTo)
+            assertTrue(controls.isBackendAttached)
 
             buttonSink!!(1)
             buttonSink!!(6)
@@ -488,6 +504,7 @@ class V343DesktopPlayerHooksTest {
         } finally {
             controls.close()
         }
+        assertFalse(controls.isBackendAttached)
         assertEquals("closing clears the OS media session", WindowsSystemMediaControls.MediaState(active = false), applied.last())
 
         // A native failure disables the bridge for the session instead of throwing into the UI.

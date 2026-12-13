@@ -2,6 +2,7 @@ package com.dialbird.app.data.windows
 
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.DesktopPlatformPaths
+import com.dialbird.app.data.desktop.detectDesktopOs
 import com.sun.jna.Platform
 import java.io.File
 
@@ -23,9 +24,9 @@ class WindowsPlatformPaths private constructor(
     val databaseFile: File get() = delegate.databaseFile
     val parentalPrefsFile: File get() = delegate.parentalPrefsFile
     val prefsFile: File get() = delegate.prefsFile
-    val secretsFile: File get() = File(rootDir, "secrets.dpapi.json")
-    val tlsKeysFile: File get() = File(rootDir, "tls-keys.dpapi.json")
-    val pairedClientsFile: File get() = File(rootDir, "companion-clients.dpapi.json")
+    val secretsFile: File get() = delegate.secretsFile
+    val tlsKeysFile: File get() = delegate.tlsKeysFile
+    val pairedClientsFile: File get() = delegate.pairedClientsFile
     val recordingsDir: File get() = delegate.recordingsDir
     val downloadsDir: File get() = delegate.downloadsDir
     val cacheDir: File get() = delegate.cacheDir
@@ -58,12 +59,15 @@ class WindowsPlatformPaths private constructor(
         const val ENV_DATA_DIR = DesktopPlatformPaths.ENV_DATA_DIR
         const val PROP_PACKAGE_FAMILY = DesktopPlatformPaths.PROP_PACKAGE_FAMILY
 
+        fun fromDesktopPaths(paths: DesktopPlatformPaths): WindowsPlatformPaths =
+            WindowsPlatformPaths(paths)
+
         fun detect(overrideRootDir: File? = null): WindowsPlatformPaths {
             val hasFamilyProp = !System.getProperty(PROP_PACKAGE_FAMILY).isNullOrBlank()
             val effectiveOs = if (Platform.isWindows() || hasFamilyProp) {
                 DesktopOs.WINDOWS
             } else {
-                DesktopOs.LINUX
+                detectDesktopOs()
             }
             return WindowsPlatformPaths(
                 DesktopPlatformPaths.detect(

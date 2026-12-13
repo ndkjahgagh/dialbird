@@ -334,14 +334,14 @@ struct LiveGuideView: View {
             providerHealthSheet(st)
         }
         .task(id: filterKey) {
-            let snapshot = st
+            let snapshotBox = UncheckedSendable(value: st)
             let q = filterKey.query
-            let ftsIds = (query == snapshot.directorySearchQuery) ? snapshot.ftsSearchChannelIds : nil
-            let computed = await Task.detached(priority: .userInitiated) {
-                Self.computeFilteredChannels(snapshot, query: q, ftsIds: ftsIds)
+            let ftsIds = (query == st.directorySearchQuery) ? st.ftsSearchChannelIds : nil
+            let computedBox = await Task.detached(priority: .userInitiated) {
+                UncheckedSendable(value: Self.computeFilteredChannels(snapshotBox.value, query: q, ftsIds: ftsIds))
             }.value
             if !Task.isCancelled {
-                cachedChannels = computed
+                cachedChannels = computedBox.value
                 lastFilterKey = filterKey
                 hasComputedChannels = true
             }
@@ -1449,7 +1449,7 @@ struct LiveGuideView: View {
         )
     }
 
-    private static func computeFilteredChannels(_ st: MainUiState, query: String, ftsIds: Set<String>?) -> [ChannelEntity] {
+    nonisolated private static func computeFilteredChannels(_ st: MainUiState, query: String, ftsIds: Set<String>?) -> [ChannelEntity] {
         var base = st.visibleChannels
         if st.activeSection == .favorites || st.tvGuideFavoritesOnly {
             base = base.filter { st.favoriteChannelIds.contains($0.channelId) }

@@ -17,9 +17,13 @@ import com.dialbird.app.MainActivity
 import com.dialbird.app.R
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.ModulePreferenceKeys
+import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.ParentalGate
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.i18n.AppLocaleContext
@@ -28,10 +32,18 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import java.net.URLDecoder
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
+
+internal enum class ReminderDeliveryDecision {
+    DELIVER,
+    SUPPRESS_KEEP_PENDING,
+    MARK_FIRED_SKIP,
+}
 
 class ReminderAlarmReceiver : BroadcastReceiver() {
 
@@ -41,38 +53,42 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (!isIptvLiveModuleEnabled(prefs)) {
             if (action == ReminderScheduler.ACTION_FIRE_REMINDER) {
-                val reminderId = intent.getStringExtra(EXTRA_REMINDER_ID)
-                    ?: intent.data?.schemeSpecificPart?.let(Uri::decode)
+                val reminderId = extractReminderIdFromIntent(intent)
                 if (!reminderId.isNullOrBlank()) {
                     ReminderScheduler.cancelReminder(appContext, reminderId)
                 }
             }
             return
         }
-        val pending = goAsync()
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            try {
-                when (action) {
-                    ReminderScheduler.ACTION_FIRE_REMINDER -> handleReminderFired(appContext, intent)
-                    Intent.ACTION_BOOT_COMPLETED,
-                    Intent.ACTION_MY_PACKAGE_REPLACED,
-                    Intent.ACTION_TIME_CHANGED,
-                    AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED -> {
-                        ReminderScheduler.rescheduleAll(appContext)
+        when (action) {
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_MY_PACKAGE_REPLACED,
+            Intent.ACTION_TIME_CHANGED,
+            AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED -> {
+                // Offload reschedule work to expedited WorkManager so BOOT_COMPLETED never hits
+                // the 10s BroadcastReceiver ANR window under Room/sync contention.
+                ReminderScheduler.enqueueReschedule(appContext)
+                return
+            }
+            ReminderScheduler.ACTION_FIRE_REMINDER -> {
+                val pending = goAsync()
+                receiverScope.launch {
+                    try {
+                        withTimeoutOrNull(FIRE_HANDLER_TIMEOUT_MS) {
+                            handleReminderFired(appContext, intent)
+                        }
+                    } catch (e: Exception) {
+                        runCatching { android.util.Log.w("ReminderAlarmReceiver", "Reminder alarm handling failed", e) }
+                    } finally {
+                        pending.finish()
                     }
                 }
-            } catch (e: Exception) {
-                runCatching { android.util.Log.w("ReminderAlarmReceiver", "Reminder alarm handling failed", e) }
-            } finally {
-                pending.finish()
             }
         }
     }
 
     private suspend fun handleReminderFired(context: Context, intent: Intent) {
-        val reminderId = intent.getStringExtra(EXTRA_REMINDER_ID)
-            ?: intent.data?.schemeSpecificPart?.let(Uri::decode)
-            ?: return
+        val reminderId = extractReminderIdFromIntent(intent) ?: return
         if (reminderId.isBlank()) return
 
         val db = DialbirdDatabase.getInstance(context)
@@ -83,34 +99,52 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: UserProfileEntity.DEFAULT_ID
+        val ownerProfileId = ReminderScheduler.readReminderOwnerProfile(context, reminderId)
         val activeProfile = runSuspendCatching {
             db.userProfileDao().getById(savedProfileId)
-        }.getOrNull() ?: run {
-            db.reminderDao().markFired(reminderId)
-            return
+        }.getOrNull()
+        val ownerProfile = if (ownerProfileId == savedProfileId) {
+            activeProfile
+        } else {
+            runSuspendCatching {
+                db.userProfileDao().getById(ownerProfileId)
+            }.getOrNull() ?: runSuspendCatching {
+                db.userProfileDao().getById(UserProfileEntity.DEFAULT_ID)
+            }.getOrNull()
         }
         val rawRules = ParentalControls(context).rules()
-        val rules = ParentalGate.forExternalLauncher(ParentalGate.effectiveRules(rawRules, activeProfile))
-        if (rules.restricted && reminder.channelId.isBlank()) {
-            db.reminderDao().markFired(reminderId)
-            return
+        val channel = if (reminder.channelId.isNotBlank()) {
+            runSuspendCatching { db.channelDao().getById(reminder.channelId) }.getOrNull()
+        } else null
+        val pref = if (reminder.channelId.isNotBlank()) {
+            runSuspendCatching { db.channelPrefDao().getById(reminder.channelId) }.getOrNull()
+        } else null
+        val source = channel?.let {
+            runSuspendCatching { db.playlistSourceDao().getById(it.sourceId) }.getOrNull()
         }
-        if (reminder.channelId.isNotBlank()) {
-            val channel = db.channelDao().getById(reminder.channelId)
-            val pref = db.channelPrefDao().getById(reminder.channelId)
-            val customGroup = pref?.customGroup
-            val sourceType = channel?.let { runSuspendCatching { db.playlistSourceDao().getById(it.sourceId)?.sourceType }.getOrNull() }
-            val blocked = if (channel != null) {
-                channel.visibility == "hidden" || pref?.hidden == true ||
-                    !ParentalGate.allowsChannel(channel, rules, customGroup) ||
-                    !ProfileController.allowsChannel(channel, activeProfile, customGroup, sourceType)
-            } else {
-                true
-            }
-            if (blocked) {
+
+        when (
+            evaluateReminderDelivery(
+                reminder = reminder,
+                activeProfile = activeProfile,
+                ownerProfile = ownerProfile,
+                rawRules = rawRules,
+                channel = channel,
+                pref = pref,
+                source = source,
+            )
+        ) {
+            ReminderDeliveryDecision.MARK_FIRED_SKIP -> {
                 db.reminderDao().markFired(reminderId)
+                ReminderScheduler.clearReminderOwnerProfile(context, reminderId)
                 return
             }
+            ReminderDeliveryDecision.SUPPRESS_KEEP_PENDING -> {
+                // Keep fired=0 so adult reminders firing while Kids profile is temporarily active
+                // (or during a transient Room lookup failure) are never permanently burned.
+                return
+            }
+            ReminderDeliveryDecision.DELIVER -> Unit
         }
 
         if (ForegroundReminderCoordinator.tryHandleInForeground(reminder)) {
@@ -120,11 +154,97 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
         }
 
         db.reminderDao().markFired(reminderId)
+        ReminderScheduler.clearReminderOwnerProfile(context, reminderId)
         postReminderNotificationNow(context, reminder)
     }
 
     companion object {
+        private const val FIRE_HANDLER_TIMEOUT_MS = 8_000L
+        private val receiverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val moduleJson = Json { ignoreUnknownKeys = true }
+
+        /**
+         * Extracts the reminder ID without double-decoding `Uri.schemeSpecificPart` (which Android
+         * already percent-decodes once). Uses `encodedSchemeSpecificPart` + single `Uri.decode`.
+         */
+        internal fun extractReminderIdFromIntent(intent: Intent?): String? {
+            if (intent == null) return null
+            val extraId = intent.getStringExtra(EXTRA_REMINDER_ID)?.takeIf { it.isNotBlank() }
+            if (extraId != null) return extraId
+            val encodedSsp = intent.data?.encodedSchemeSpecificPart
+            return extractReminderIdFromRawData(extraId = null, encodedSchemeSpecificPart = encodedSsp)
+        }
+
+        internal fun extractReminderIdFromRawData(
+            extraId: String?,
+            encodedSchemeSpecificPart: String?,
+        ): String? {
+            val fromExtra = extraId?.takeIf { it.isNotBlank() }
+            if (fromExtra != null) return fromExtra
+            if (encodedSchemeSpecificPart.isNullOrBlank()) return null
+            val decoded = runCatching { Uri.decode(encodedSchemeSpecificPart) }.getOrElse {
+                runCatching {
+                    URLDecoder.decode(encodedSchemeSpecificPart.replace("+", "%2B"), "UTF-8")
+                }.getOrNull()
+            }
+            return decoded?.takeIf { it.isNotBlank() }
+        }
+
+        /**
+         * Pure delivery policy for a due reminder:
+         * - Skips and marks fired when the target channel is deleted/hidden or its source is disabled.
+         * - Evaluates against the owning profile first; if invalid/blocked for its owner, marks fired.
+         * - If valid for its owner (e.g., an adult profile) but blocked for the currently active
+         *   profile (e.g., Kids profile) or if profile lookup failed transiently, suppresses display
+         *   WITHOUT burning the reminder (`SUPPRESS_KEEP_PENDING`).
+         */
+        internal fun evaluateReminderDelivery(
+            reminder: ReminderEntity,
+            activeProfile: UserProfileEntity?,
+            ownerProfile: UserProfileEntity?,
+            rawRules: ParentRules,
+            channel: ChannelEntity?,
+            pref: ChannelPrefEntity?,
+            source: PlaylistSourceEntity?,
+        ): ReminderDeliveryDecision {
+            if (reminder.channelId.isNotBlank()) {
+                if (channel == null) return ReminderDeliveryDecision.MARK_FIRED_SKIP
+                if (source == null || !source.enabled) return ReminderDeliveryDecision.MARK_FIRED_SKIP
+                if (channel.visibility == "hidden" || pref?.hidden == true) {
+                    return ReminderDeliveryDecision.MARK_FIRED_SKIP
+                }
+            }
+            // Transient DB lookup failure: suppress without permanently burning the reminder.
+            if (ownerProfile == null || activeProfile == null) {
+                return ReminderDeliveryDecision.SUPPRESS_KEEP_PENDING
+            }
+            val customGroup = pref?.customGroup
+            val sourceType = source?.sourceType
+            val ownerRules = ParentalGate.forExternalLauncher(ParentalGate.effectiveRules(rawRules, ownerProfile))
+            val blockedForOwner = if (reminder.channelId.isBlank()) {
+                ownerRules.restricted
+            } else {
+                val ch = channel!!
+                !ParentalGate.allowsChannel(ch, ownerRules, customGroup) ||
+                    !ProfileController.allowsChannel(ch, ownerProfile, customGroup, sourceType)
+            }
+            if (blockedForOwner) {
+                return ReminderDeliveryDecision.MARK_FIRED_SKIP
+            }
+
+            val activeRules = ParentalGate.forExternalLauncher(ParentalGate.effectiveRules(rawRules, activeProfile))
+            val blockedForActive = if (reminder.channelId.isBlank()) {
+                activeRules.restricted
+            } else {
+                val ch = channel!!
+                !ParentalGate.allowsChannel(ch, activeRules, customGroup) ||
+                    !ProfileController.allowsChannel(ch, activeProfile, customGroup, sourceType)
+            }
+            if (blockedForActive) {
+                return ReminderDeliveryDecision.SUPPRESS_KEEP_PENDING
+            }
+            return ReminderDeliveryDecision.DELIVER
+        }
 
         internal fun isIptvLiveModuleEnabled(prefs: android.content.SharedPreferences): Boolean {
             if (prefs.contains(ModulePreferenceKeys.PREF_MODULE_IPTV_LIVE)) {
@@ -213,7 +333,9 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                 }
                 val fresh = ByteArray(16).also(SecureRandom()::nextBytes)
                 val encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(fresh)
-                prefs.edit().putString(PREF_INTENT_SECRET, encoded).apply()
+                // Synchronous commit prevents an immediate process kill from losing the freshly
+                // generated secret after posting a PendingIntent notification carrying it.
+                prefs.edit().putString(PREF_INTENT_SECRET, encoded).commit()
                 cachedToken = encoded
                 encoded
             }

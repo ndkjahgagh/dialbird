@@ -4,7 +4,7 @@ import Network
 
 /// The URL loading system retains the origin URL and performs system TLS validation.
 /// This proxy is limited to a single validated origin and connects only to numeric endpoints.
-final class ApplePinnedHttpProvider: NSObject, ApplePinnedHttpRouteProvider {
+final class ApplePinnedHttpProvider: NSObject, ApplePinnedHttpRouteProvider, @unchecked Sendable {
     static let shared = ApplePinnedHttpProvider()
 
     func createRoute(host: String, port: Int32, approvedAddressLiterals: [String]) -> ApplePinnedHttpRoute? {
@@ -71,7 +71,7 @@ struct ApplePinnedHttpPolicy {
     }
 }
 
-private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute {
+private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute, @unchecked Sendable {
     private let listener: NWListener
     private let listenerPort: NWEndpoint.Port
     private let queue: DispatchQueue
@@ -179,7 +179,7 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute {
 }
 
 // All state transitions and I/O completions run on the route's serial queue.
-private final class ApplePinnedHttpSocketFlow {
+private final class ApplePinnedHttpSocketFlow: @unchecked Sendable {
     private let queue: DispatchQueue
     private let local: NWConnection
     private let policy: ApplePinnedHttpPolicy

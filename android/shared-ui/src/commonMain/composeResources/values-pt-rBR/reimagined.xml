@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="re_ui_layout">Interface</string>
+    <string name="re_ui_classic">Clássica</string>
+    <string name="re_ui_display">Tipo de tela</string>
+    <string name="re_ui_light">Claro</string>
+    <string name="re_ui_dark">Escuro</string>
+    <string name="re_ui_live_tv">TV ao vivo</string>
+</resources>

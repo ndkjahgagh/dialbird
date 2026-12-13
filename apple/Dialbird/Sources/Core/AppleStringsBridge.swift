@@ -4,7 +4,7 @@ import DialbirdCore
 /// Localized runtime string resolver backed by compiled `Localizable.xcstrings` (`Localizable.loctable`)
 /// across 18 languages, supporting instant in-app locale switching and CLDR plural resolution across all
 /// 27 plural keys without relying on legacy `.lproj` or `.stringsdict` bundles.
-final class AppleStringsBridge: NSObject, AppleStringsDelegate {
+final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Sendable {
     private static let missingSentinel = "\u{0000}__DIALBIRD_MISSING_LOC_KEY__"
     private static let pluralVarRegex = try? NSRegularExpression(pattern: #"%#@([^@]+)@"#)
     private static let positionalIndexRegex = try? NSRegularExpression(pattern: #"%(\d+)\$"#)

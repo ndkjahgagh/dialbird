@@ -36,6 +36,8 @@ import androidx.media3.exoplayer.audio.AudioSink;
 import androidx.media3.exoplayer.audio.AudioSink.SinkFormatSupport;
 import androidx.media3.exoplayer.audio.DecoderAudioRenderer;
 import androidx.media3.exoplayer.audio.DefaultAudioSink;
+import androidx.media3.exoplayer.audio.ForwardingAudioSink;
+import java.nio.ByteBuffer;
 
 /** Decodes and renders audio using FFmpeg. */
 @UnstableApi
@@ -48,6 +50,8 @@ public class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioDecoder
 
   /** The default input buffer size. */
   private static final int DEFAULT_INPUT_BUFFER_SIZE = 960 * 6;
+
+  private final FormatTrackingAudioSink formatTrackingSink;
 
   /**
    * @deprecated Use {@link #FfmpegAudioRenderer(Context)} instead.
@@ -121,7 +125,15 @@ public class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioDecoder
       @Nullable Handler eventHandler,
       @Nullable AudioRendererEventListener eventListener,
       AudioSink audioSink) {
-    super(eventHandler, eventListener, audioSink);
+    this(eventHandler, eventListener, new FormatTrackingAudioSink(checkNotNull(audioSink)));
+  }
+
+  private FfmpegAudioRenderer(
+      @Nullable Handler eventHandler,
+      @Nullable AudioRendererEventListener eventListener,
+      FormatTrackingAudioSink formatTrackingSink) {
+    super(eventHandler, eventListener, formatTrackingSink);
+    this.formatTrackingSink = formatTrackingSink;
   }
 
   @Override
@@ -165,8 +177,11 @@ public class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioDecoder
     try {
       int initialInputBufferSize =
           format.maxInputSize != Format.NO_VALUE ? format.maxInputSize : DEFAULT_INPUT_BUFFER_SIZE;
-      return new FfmpegAudioDecoder(
-          format, NUM_BUFFERS, NUM_BUFFERS, initialInputBufferSize, shouldOutputFloat(format));
+      FfmpegAudioDecoder decoder =
+          new FfmpegAudioDecoder(
+              format, NUM_BUFFERS, NUM_BUFFERS, initialInputBufferSize, shouldOutputFloat(format));
+      formatTrackingSink.setActiveDecoder(decoder);
+      return decoder;
     } finally {
       TraceUtil.endSection();
     }
@@ -175,12 +190,35 @@ public class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioDecoder
   @Override
   protected Format getOutputFormat(FfmpegAudioDecoder decoder) {
     checkNotNull(decoder);
+    formatTrackingSink.setActiveDecoder(decoder);
     return new Format.Builder()
         .setSampleMimeType(MimeTypes.AUDIO_RAW)
         .setChannelCount(decoder.getChannelCount())
         .setSampleRate(decoder.getSampleRate())
         .setPcmEncoding(decoder.getEncoding())
         .build();
+  }
+
+  @Override
+  protected void onDisabled() {
+    formatTrackingSink.setActiveDecoder(null);
+    super.onDisabled();
+  }
+
+  /**
+   * Returns the internal format-tracking {@link AudioSink} wrapper so tests can verify mid-stream
+   * PCM channel-count and sample-rate reconfiguration cleanly.
+   */
+  protected AudioSink getFormatTrackingAudioSink() {
+    return formatTrackingSink;
+  }
+
+  /**
+   * Binds an active {@link FfmpegAudioDecoder} to the format-tracking sink (primarily for tests
+   * exercising mid-stream reconfiguration without starting a full ExoPlayer render loop).
+   */
+  protected void bindDecoderForFormatTracking(@Nullable FfmpegAudioDecoder decoder) {
+    formatTrackingSink.setActiveDecoder(decoder);
   }
 
   /**
@@ -213,6 +251,94 @@ public class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioDecoder
       default:
         // Always prefer 16-bit PCM if the sink does not provide direct support for floating point.
         return false;
+    }
+  }
+
+  /**
+   * Detects mid-stream decoded PCM channel-count or sample-rate changes (e.g., live AC-3 2.0 <->
+   * 5.1 commercial breaks) per decoded output buffer and seamlessly reconfigures the underlying
+   * {@link AudioSink} before writing the switched PCM frame.
+   */
+  private static final class FormatTrackingAudioSink extends ForwardingAudioSink {
+    @Nullable private volatile FfmpegAudioDecoder activeDecoder;
+    @Nullable private Format lastConfiguredFormat;
+    @Nullable private AudioSink.AudioSinkConfig lastAudioSinkConfig;
+
+    FormatTrackingAudioSink(AudioSink delegate) {
+      super(delegate);
+    }
+
+    void setActiveDecoder(@Nullable FfmpegAudioDecoder decoder) {
+      this.activeDecoder = decoder;
+    }
+
+    @Override
+    public void configure(AudioSink.AudioSinkConfig config) throws ConfigurationException {
+      super.configure(config);
+      lastConfiguredFormat = config.format;
+      lastAudioSinkConfig = config;
+    }
+
+    @Override
+    public boolean handleBuffer(
+        ByteBuffer buffer, long presentationTimeUs, int encodedAccessUnitCount)
+        throws InitializationException, WriteException {
+      FfmpegAudioDecoder decoder = activeDecoder;
+      Format configured = lastConfiguredFormat;
+      if (decoder != null && configured != null) {
+        FfmpegAudioDecoder.OutputPcmFormat frameFormat = decoder.getOutputFormatForBuffer(buffer);
+        if (frameFormat != null && needsReconfigure(configured, frameFormat)) {
+          Format updatedFormat =
+              configured
+                  .buildUpon()
+                  .setChannelCount(frameFormat.channelCount)
+                  .setSampleRate(frameFormat.sampleRate)
+                  .setPcmEncoding(frameFormat.encoding)
+                  .build();
+          try {
+            AudioSink.AudioSinkConfig priorConfig = lastAudioSinkConfig;
+            AudioSink.AudioSinkConfig.Builder configBuilder =
+                new AudioSink.AudioSinkConfig.Builder(updatedFormat);
+            if (priorConfig != null) {
+              if (priorConfig.timeline != null) {
+                configBuilder.setTimeline(priorConfig.timeline);
+              }
+              if (priorConfig.mediaPeriodId != null) {
+                configBuilder.setMediaPeriodId(priorConfig.mediaPeriodId);
+              }
+            }
+            AudioSink.AudioSinkConfig updatedConfig = configBuilder.build();
+            super.configure(updatedConfig);
+            lastAudioSinkConfig = updatedConfig;
+            lastConfiguredFormat = updatedFormat;
+          } catch (ConfigurationException e) {
+            throw new InitializationException(
+                "Failed to reconfigure AudioSink for mid-stream PCM format change",
+                /* audioTrackState= */ 0,
+                updatedFormat,
+                /* isRecoverable= */ false,
+                e);
+          }
+        }
+      }
+      return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount);
+    }
+
+    @Override
+    public void reset() {
+      lastConfiguredFormat = null;
+      lastAudioSinkConfig = null;
+      super.reset();
+    }
+
+    private static boolean needsReconfigure(
+        Format configured, FfmpegAudioDecoder.OutputPcmFormat frameFormat) {
+      if (frameFormat.channelCount <= 0 || frameFormat.sampleRate <= 0) {
+        return false;
+      }
+      return configured.channelCount != frameFormat.channelCount
+          || configured.sampleRate != frameFormat.sampleRate
+          || configured.pcmEncoding != frameFormat.encoding;
     }
   }
 }

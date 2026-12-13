@@ -134,6 +134,7 @@ class AndroidMedia3PlaybackEngine(
 
     private val observer = object : IptvPlayerPool.SlotEventObserver {
         override fun onSlotUpdated(slotIndex: Int) {
+            syncDirectPoolSlotIfNeeded(slotIndex)
             refreshSlotState(slotIndex)
         }
 
@@ -373,7 +374,62 @@ class AndroidMedia3PlaybackEngine(
     internal fun hasMediaTekVc1Quirk(): Boolean =
         runCatching { DeviceMediaCapabilities.hasMediaTekVc1Quirk(pool.appContext) }.getOrDefault(false)
 
+    /** Returns the active MediaCodec video decoder name for [slotId], or blank if not initialized. */
+    fun activeVideoDecoderName(slotId: Int): String =
+        pool.getSlot(slotId)?.activeVideoDecoderName.orEmpty()
+
+    /**
+     * Synchronizes direct-pool Multi-View slots (opened via `AndroidMedia3TilePlayback` directly on
+     * [IptvPlayerPool]) into [slotConfigs] and [lastRequests] so [setVideoDecoderOverride] and
+     * [applyLiveSettings] work uniformly across every slot (`PL-P1-00b` / `PL-P3-2`).
+     */
+    private fun syncDirectPoolSlotIfNeeded(slotId: Int) {
+        val managed = pool.getSlot(slotId) ?: return
+        if (managed.released) return
+        val req = managed.lastPlaybackRequest
+        synchronized(stateLock) {
+            val existingCfg = slotConfigs[slotId]
+            if (existingCfg == null || (managed.isMultiViewMode && existingCfg.channelId != managed.currentChannelId)) {
+                slotConfigs[slotId] = SlotPlaybackConfig(
+                    channelId = managed.currentChannelId,
+                    isLive = managed.isLiveStream,
+                    isMultiView = managed.isMultiViewMode,
+                    forcedFormat = managed.lastForcedFormat,
+                    playWhenReady = existingCfg?.playWhenReady ?: true,
+                    startPositionMs = managed.lastStartPositionMs.takeIf { it != C.TIME_UNSET },
+                    isVodReplay = managed.lastIsVodReplay,
+                    preferExtensionAudio = managed.preferExtensionAudio,
+                    enableMediaSession = managed.lastEnableMediaSession,
+                    aspectMode = managed.lastAspectMode,
+                    loudnessMode = managed.lastEngineConfig.broadcastLoudnessMode,
+                    videoDecoderOverride = decoderOverrides[slotId],
+                    engineConfig = managed.lastEngineConfig,
+                    bypassVodDiskCache = managed.lastBypassVodDiskCache,
+                    subtitlesDisabled = managed.subtitlesDisabled,
+                    backupDnsAttempted = managed.backupDnsAttempted,
+                )
+            }
+            if (req != null && lastRequests[slotId] !== req) {
+                lastRequests[slotId] = req
+            }
+        }
+    }
+
     override fun applyLiveSettings(slotId: Int, config: PlayerEngineConfig, aspectMode: VideoAspectMode) {
+        synchronized(stateLock) {
+            slotConfigs[slotId]?.let { cfg ->
+                val decoderChanged = cfg.engineConfig.videoDecoderMode != config.videoDecoderMode
+                if (decoderChanged) {
+                    decoderOverrides.remove(slotId)
+                }
+                slotConfigs[slotId] = cfg.copy(
+                    aspectMode = aspectMode,
+                    loudnessMode = config.broadcastLoudnessMode,
+                    videoDecoderOverride = if (decoderChanged) null else cfg.videoDecoderOverride,
+                    engineConfig = config,
+                )
+            }
+        }
         runOnMain {
             pool.applyLiveSettings(slotId, config, aspectMode)
         }
@@ -728,55 +784,81 @@ class AndroidMedia3PlaybackEngine(
         }
 
         override fun setVideoDecoderOverride(mode: VideoDecoderMode?) {
+            syncDirectPoolSlotIfNeeded(slotId)
             val (cfg, req) = synchronized(stateLock) {
                 decoderOverrides[slotId] = mode
                 val updatedCfg = slotConfigs[slotId]?.copy(videoDecoderOverride = mode)
                 if (updatedCfg != null) slotConfigs[slotId] = updatedCfg
                 updatedCfg to lastRequests[slotId]
             }
-            if (cfg != null) {
-                runOnMain {
-                    val existingSlot = pool.getSlot(slotId)
-                    val resumePositionMs = if (!cfg.isLive) {
-                        existingSlot?.player?.currentPosition?.takeIf { it > 0L }
-                            ?: existingSlot?.lastPositionMs?.takeIf { it != C.TIME_UNSET && it > 0L }
-                            ?: cfg.startPositionMs
-                            ?: C.TIME_UNSET
-                    } else {
-                        C.TIME_UNSET
-                    }
-                    val effectivePlayWhenReady = existingSlot?.player?.playWhenReady ?: cfg.playWhenReady
-                    val effective = cfg.engineConfig.copy(
-                        videoDecoderMode = mode ?: cfg.engineConfig.videoDecoderMode,
-                        broadcastLoudnessMode = cfg.loudnessMode,
+            runOnMain {
+                val existingSlot = pool.getSlot(slotId)
+                val effectiveCfg = cfg ?: existingSlot?.takeUnless { it.released }?.let { managed ->
+                    SlotPlaybackConfig(
+                        channelId = managed.currentChannelId,
+                        isLive = managed.isLiveStream,
+                        isMultiView = managed.isMultiViewMode,
+                        forcedFormat = managed.lastForcedFormat,
+                        playWhenReady = managed.player.playWhenReady,
+                        startPositionMs = managed.lastStartPositionMs.takeIf { it != C.TIME_UNSET },
+                        isVodReplay = managed.lastIsVodReplay,
+                        preferExtensionAudio = managed.preferExtensionAudio,
+                        enableMediaSession = managed.lastEnableMediaSession,
+                        aspectMode = managed.lastAspectMode,
+                        loudnessMode = managed.lastEngineConfig.broadcastLoudnessMode,
+                        videoDecoderOverride = mode,
+                        engineConfig = managed.lastEngineConfig,
+                        bypassVodDiskCache = managed.lastBypassVodDiskCache,
+                        subtitlesDisabled = managed.subtitlesDisabled,
+                        backupDnsAttempted = managed.backupDnsAttempted,
                     )
-                    val managed = pool.getOrCreateSlot(
-                        slotIndex = slotId,
-                        isMultiView = cfg.isMultiView,
-                        preferExtensionAudio = cfg.preferExtensionAudio,
-                        enableMediaSession = cfg.enableMediaSession,
-                        config = effective,
-                        isLiveContent = cfg.isLive,
-                    )
-                    if (req != null) {
-                        pool.playStream(
-                            slot = managed,
-                            channelId = cfg.channelId.ifBlank { "slot-$slotId" },
-                            request = req,
-                            isLive = cfg.isLive,
-                            forcedFormat = cfg.forcedFormat,
-                            playWhenReady = effectivePlayWhenReady,
-                            startPositionMs = resumePositionMs,
-                            isVodReplay = cfg.isVodReplay,
-                            subtitleConfigurations = buildSubtitleConfigs(cfg),
-                            subtitlesDisabled = cfg.subtitlesDisabled,
-                            bypassVodDiskCache = cfg.bypassVodDiskCache,
-                            preserveTrackOverrides = cfg.preserveTrackOverrides,
-                        )
-                        managed.backupDnsAttempted = cfg.backupDnsAttempted
-                    }
-                    refreshSlotState(slotId)
+                } ?: return@runOnMain
+                val effectiveReq = req ?: existingSlot?.lastPlaybackRequest
+                synchronized(stateLock) {
+                    slotConfigs[slotId] = effectiveCfg
+                    if (effectiveReq != null) lastRequests[slotId] = effectiveReq
                 }
+                val resumePositionMs = if (!effectiveCfg.isLive) {
+                    existingSlot?.player?.currentPosition?.takeIf { it > 0L }
+                        ?: existingSlot?.lastPositionMs?.takeIf { it != C.TIME_UNSET && it > 0L }
+                        ?: effectiveCfg.startPositionMs
+                        ?: C.TIME_UNSET
+                } else {
+                    C.TIME_UNSET
+                }
+                val effectivePlayWhenReady = existingSlot?.player?.playWhenReady ?: effectiveCfg.playWhenReady
+                val effective = effectiveCfg.engineConfig.copy(
+                    videoDecoderMode = mode ?: effectiveCfg.engineConfig.videoDecoderMode,
+                    broadcastLoudnessMode = effectiveCfg.loudnessMode,
+                )
+                val managed = pool.getOrCreateSlot(
+                    slotIndex = slotId,
+                    isMultiView = effectiveCfg.isMultiView,
+                    preferExtensionAudio = effectiveCfg.preferExtensionAudio,
+                    enableMediaSession = effectiveCfg.enableMediaSession,
+                    config = effective,
+                    isLiveContent = effectiveCfg.isLive,
+                )
+                pool.applyLiveSettings(slotId, effective, effectiveCfg.aspectMode)
+                if (effectiveReq != null) {
+                    pool.playStream(
+                        slot = managed,
+                        channelId = effectiveCfg.channelId.ifBlank { "slot-$slotId" },
+                        request = effectiveReq,
+                        isLive = effectiveCfg.isLive,
+                        forcedFormat = effectiveCfg.forcedFormat,
+                        playWhenReady = effectivePlayWhenReady,
+                        startPositionMs = resumePositionMs,
+                        isVodReplay = effectiveCfg.isVodReplay,
+                        subtitleConfigurations = buildSubtitleConfigs(effectiveCfg),
+                        subtitlesDisabled = effectiveCfg.subtitlesDisabled,
+                        bypassVodDiskCache = effectiveCfg.bypassVodDiskCache,
+                        preserveTrackOverrides = effectiveCfg.preserveTrackOverrides,
+                    )
+                    managed.backupDnsAttempted = effectiveCfg.backupDnsAttempted
+                    pool.applyLiveSettings(slotId, effective, effectiveCfg.aspectMode)
+                }
+                refreshSlotState(slotId)
             }
         }
 

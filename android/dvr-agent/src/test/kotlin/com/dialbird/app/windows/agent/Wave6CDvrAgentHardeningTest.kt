@@ -26,7 +26,7 @@ class Wave6CDvrAgentHardeningTest {
     }
 
     @Test
-    fun dvrAgentProbeAndVersionReport340() {
+    fun dvrAgentProbeAndVersionReportCurrentVersion() {
         assertEquals(DialbirdBuildConstants.VERSION_NAME, DvrAgentRunner.AGENT_VERSION)
 
         val tempDir = Files.createTempDirectory("dialbird-wave6c-probe-").toFile()
@@ -102,7 +102,7 @@ class Wave6CDvrAgentHardeningTest {
                 commandRunner = { cmd ->
                     macCommands.add(cmd)
                     when {
-                        cmd.size >= 2 && cmd[1] == "load" -> {
+                        cmd.size >= 4 && cmd[1] == "bootstrap" -> {
                             val label = File(cmd.last()).name.removeSuffix(".plist")
                             loadedLabels.add(label)
                             Result.success("OK")
@@ -112,35 +112,31 @@ class Wave6CDvrAgentHardeningTest {
                             if (label in loadedLabels) Result.success("OK")
                             else Result.failure(IllegalStateException("Could not find service \"$label\""))
                         }
-                        cmd.size >= 2 && cmd[1] == "unload" -> {
-                            val label = File(cmd.last()).name.removeSuffix(".plist")
-                            loadedLabels.remove(label)
-                            Result.success("OK")
-                        }
-                        cmd.size >= 2 && cmd[1] == "remove" -> {
-                            val label = cmd[2]
+                        cmd.size >= 3 && cmd[1] == "bootout" -> {
+                            val label = cmd[2].substringAfterLast('/')
                             if (loadedLabels.remove(label)) Result.success("OK")
-                            else Result.failure(IllegalStateException("No such process"))
+                            else Result.failure(IllegalStateException("Boot-out failed: 3: No such process"))
                         }
                         else -> Result.success("OK")
                     }
                 },
+                domainTargetProvider = { "gui/501" },
             )
 
             val start0 = System.currentTimeMillis() + 600_000L
             assertTrue(macScheduler.scheduleRecordingTask("rec_mac_1", start0).isSuccess)
-            val loadsAfterFirst = macCommands.count { it.getOrNull(1) == "load" }
-            assertEquals(1, loadsAfterFirst)
+            val bootstrapsAfterFirst = macCommands.count { it.getOrNull(1) == "bootstrap" }
+            assertEquals(1, bootstrapsAfterFirst)
 
             // Re-scheduling same recording + same start time must be an idempotent zero-churn no-op.
             assertTrue(macScheduler.scheduleRecordingTask("rec_mac_1", start0).isSuccess)
-            assertEquals(1, macCommands.count { it.getOrNull(1) == "load" })
+            assertEquals(1, macCommands.count { it.getOrNull(1) == "bootstrap" })
 
             // Padding-window update with unchanged start must be a no-op; shifted start must reload plist.
             assertTrue(macScheduler.updateRecordingWindow("rec_mac_1", start0, previousStartEpochMs = start0).isSuccess)
-            assertEquals(1, macCommands.count { it.getOrNull(1) == "load" })
+            assertEquals(1, macCommands.count { it.getOrNull(1) == "bootstrap" })
             assertTrue(macScheduler.updateRecordingWindow("rec_mac_1", start0 + 180_000L, previousStartEpochMs = start0).isSuccess)
-            assertEquals(2, macCommands.count { it.getOrNull(1) == "load" })
+            assertEquals(2, macCommands.count { it.getOrNull(1) == "bootstrap" })
 
             // Register recovery + create orphan plist, then reconcile.
             assertTrue(macScheduler.registerLogonRecoveryTask().isSuccess)
@@ -164,17 +160,18 @@ class Wave6CDvrAgentHardeningTest {
                 launchAgentsDirOverride = macAgentsDir,
                 agentExeOverride = fakeAgent,
                 commandRunner = { cmd ->
-                    if (cmd.size >= 2 && cmd[1] == "load") {
+                    if (cmd.size >= 2 && cmd[1] == "bootstrap") {
                         Result.failure(IllegalStateException("launchctl bootstrap failed"))
                     } else {
                         Result.success("OK")
                     }
                 },
+                domainTargetProvider = { "gui/501" },
             )
             val failLoadRes = macFailedLoadScheduler.scheduleRecordingTask("rec_mac_fail", start0)
             assertTrue(failLoadRes.isFailure)
             assertFalse(
-                "Failed launchctl load must not leave orphaned plist",
+                "Failed launchctl bootstrap must not leave orphaned plist",
                 macFailedLoadScheduler.plistFile(macFailedLoadScheduler.recordingTaskName("rec_mac_fail")).exists(),
             )
 

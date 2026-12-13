@@ -168,6 +168,29 @@ class V343DaemonLeaseAndPidTest {
     }
 
     @Test
+    fun linuxDesktopFallbackNeedsBothDaemonModeAndTheRecordedStart() {
+        val started = Instant.ofEpochMilli(1_700_000_000_000L)
+        for (launcher in LinuxSystemdScheduler.DESKTOP_LAUNCHER_NAMES) {
+            val executable = "/opt/dialbird/bin/$launcher"
+            val token = started.toEpochMilli()
+            val args = arrayOf("--dvr-agent", "--data-dir", "/var/test/dialbird", "--daemon")
+            val daemon = FakeInfo(executable, args, started)
+            assertTrue(DesktopDvrAgentLauncher.isDaemonProcess(daemon, token))
+            assertFalse(DesktopDvrAgentLauncher.isDaemonProcess(daemon, token + 60_000L))
+            assertFalse(DesktopDvrAgentLauncher.isDaemonProcess(daemon, null))
+            assertFalse(DesktopDvrAgentLauncher.isDaemonProcess(FakeInfo(executable, start = started), token))
+            for (other in listOf(
+                arrayOf("--daemon"),
+                arrayOf("--dvr-agent", "--probe"),
+                arrayOf("--dvr-agent", "--record", "test-1"),
+                arrayOf("--dvr-agent", "--daemon", "--probe"),
+            )) {
+                assertFalse(DesktopDvrAgentLauncher.isDaemonProcess(FakeInfo(executable, other, started), token))
+            }
+        }
+    }
+
+    @Test
     fun pidReuseByAnUnrelatedOrGuiProcessIsNotTreatedAsTheDaemon() {
         val started = Instant.ofEpochMilli(1_700_000_000_000L)
         val token = started.toEpochMilli()

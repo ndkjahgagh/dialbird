@@ -3,13 +3,18 @@ package com.dialbird.app.data.windows
 import com.sun.jna.Platform
 import com.sun.jna.platform.win32.Crypt32Util
 import java.io.File
+import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.file.AccessDeniedException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileSystemException
 import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermissions
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -18,7 +23,8 @@ import java.util.concurrent.ConcurrentHashMap
  * material under `LocalState\Dialbird\` without races or partial writes.
  */
 internal object WindowsDpapi {
-    private val localProcessLocks = ConcurrentHashMap<Path, Any>()
+    private val localProcessLocks = ConcurrentHashMap<String, Any>()
+    private val caseInsensitiveFs: Boolean by lazy { Platform.isWindows() || Platform.isMac() }
     private val supportsPosix: Boolean by lazy {
         FileSystems.getDefault().supportedFileAttributeViews().contains("posix")
     }
@@ -59,9 +65,11 @@ internal object WindowsDpapi {
         if (parent != null && !parent.exists()) {
             parent.mkdirs()
         }
-        val lockPath = File(targetFile.parentFile ?: File("."), ".${targetFile.name}.lock")
-            .toPath().toAbsolutePath().normalize()
-        val processLock = localProcessLocks.computeIfAbsent(lockPath) { Any() }
+        val lockFile = File(targetFile.parentFile ?: File("."), ".${targetFile.name}.lock")
+        val lockPath = lockFile.toPath().toAbsolutePath().normalize()
+        val canonicalKey = runCatching { lockFile.canonicalPath }.getOrElse { lockPath.toString() }
+        val lockKey = if (caseInsensitiveFs) canonicalKey.lowercase(Locale.ROOT) else canonicalKey
+        val processLock = localProcessLocks.computeIfAbsent(lockKey) { Any() }
         synchronized(processLock) {
             FileChannel.open(
                 lockPath,
@@ -87,24 +95,72 @@ internal object WindowsDpapi {
             Files.createTempFile(parent.toPath(), safePrefix, ".tmp")
         }
         try {
-            Files.write(tmpPath, content.toByteArray(Charsets.UTF_8))
-            try {
-                Files.move(
-                    tmpPath,
-                    targetFile.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
-                )
-            } catch (_: Throwable) {
-                Files.move(
-                    tmpPath,
-                    targetFile.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                )
+            val bytes = content.toByteArray(Charsets.UTF_8)
+            FileChannel.open(
+                tmpPath,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+            ).use { ch ->
+                val buf = ByteBuffer.wrap(bytes)
+                while (buf.hasRemaining()) {
+                    ch.write(buf)
+                }
+                ch.force(true)
+            }
+            moveWithTransientRetry(tmpPath, targetFile.toPath())
+            if (supportsPosix) {
+                // Best-effort directory fsync so the atomic rename entry is durable on POSIX filesystems.
+                runCatching {
+                    FileChannel.open(parent.toPath(), StandardOpenOption.READ).use { dirCh ->
+                        dirCh.force(true)
+                    }
+                }
             }
         } catch (t: Throwable) {
             runCatching { Files.deleteIfExists(tmpPath) }
             throw t
         }
+    }
+
+    private fun moveWithTransientRetry(source: Path, target: Path) {
+        var useAtomic = true
+        val maxAttempts = 5
+        var lastError: Throwable? = null
+        for (attempt in 0 until maxAttempts) {
+            try {
+                if (useAtomic) {
+                    Files.move(
+                        source,
+                        target,
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE,
+                    )
+                } else {
+                    Files.move(
+                        source,
+                        target,
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                }
+                return
+            } catch (_: AtomicMoveNotSupportedException) {
+                useAtomic = false
+                // Retry immediately without ATOMIC_MOVE on filesystems that don't support it.
+                continue
+            } catch (e: AccessDeniedException) {
+                lastError = e
+            } catch (e: FileSystemException) {
+                lastError = e
+            }
+            if (attempt + 1 < maxAttempts) {
+                try {
+                    Thread.sleep(25L * (attempt + 1))
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("Failed to move temp file $source into $target")
     }
 }

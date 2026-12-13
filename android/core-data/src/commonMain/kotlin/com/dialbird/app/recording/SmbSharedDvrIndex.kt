@@ -86,7 +86,10 @@ object SmbSharedDvrIndex {
         )
     }
     private val SAFE_FILENAME_RE = Regex("""^[A-Za-z0-9._\- ()]{1,140}\.ts$""", RegexOption.IGNORE_CASE)
-    private val CANONICAL_UUID_RE = Regex("""^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$""")
+    private val CANONICAL_UUID_RE = Regex(
+        """^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$""",
+        RegexOption.IGNORE_CASE,
+    )
     private val SYNCABLE_STATUSES = setOf(Recording.ACTIVE, Recording.COMPLETE, Recording.PARTIAL)
     private val TERMINAL_STATUSES = setOf(Recording.COMPLETE, Recording.PARTIAL, Recording.FAILED, Recording.SKIPPED)
     private val json = Json {
@@ -151,7 +154,13 @@ object SmbSharedDvrIndex {
         readResult: SmbTextReadResult,
         entry: SharedNasRecordingEntry,
         nowMs: Long,
-    ): SharedNasDvrIndex? {
+    ): SharedNasDvrIndex? = mergeEntrySafelyWithEvicted(readResult, entry, nowMs)?.first
+
+    internal fun mergeEntrySafelyWithEvicted(
+        readResult: SmbTextReadResult,
+        entry: SharedNasRecordingEntry,
+        nowMs: Long,
+    ): Pair<SharedNasDvrIndex, List<SharedNasRecordingEntry>>? {
         val existing = when (readResult) {
             is SmbTextReadResult.ReadError -> return null
             is SmbTextReadResult.NotFound -> SharedNasDvrIndex(updatedAtMs = nowMs)
@@ -163,17 +172,34 @@ object SmbSharedDvrIndex {
                 }
             }
         }
-        val combined = (existing.entries.filterNot { it.id == entry.id } + entry)
-            .sortedByDescending { it.startMs }
-        val merged = if (combined.size <= MAX_INDEX_ENTRIES) {
-            combined
+        val normalizedEntry = if (CANONICAL_UUID_RE.matches(entry.id)) {
+            entry.copy(id = entry.id.lowercase())
         } else {
-            val activeEntries = combined.filter { it.status == Recording.ACTIVE }
-            val nonActiveBudget = (MAX_INDEX_ENTRIES - activeEntries.size).coerceAtLeast(0)
-            val nonActiveKept = combined.filter { it.status != Recording.ACTIVE }.take(nonActiveBudget)
-            (activeEntries + nonActiveKept).sortedByDescending { it.startMs }
+            entry
         }
-        return SharedNasDvrIndex(version = 1, updatedAtMs = nowMs, entries = merged)
+        val combined = (existing.entries.filterNot { it.id.equals(normalizedEntry.id, ignoreCase = true) } + normalizedEntry)
+            .sortedWith(
+                compareByDescending<SharedNasRecordingEntry> { maxOf(it.updatedAtMs, it.startMs) }
+                    .thenByDescending { it.startMs },
+            )
+        val merged: List<SharedNasRecordingEntry>
+        val evicted: List<SharedNasRecordingEntry>
+        if (combined.size <= MAX_INDEX_ENTRIES) {
+            merged = combined.sortedByDescending { it.startMs }
+            evicted = emptyList()
+        } else {
+            val activeEntries = combined.filter {
+                it.status == Recording.ACTIVE &&
+                    !(it.endMs > 0L && it.endMs + STALE_ACTIVE_GRACE_MS < nowMs)
+            }
+            val activeIds = activeEntries.mapTo(HashSet(activeEntries.size)) { it.id.lowercase() }
+            val nonActive = combined.filter { it.id.lowercase() !in activeIds }
+            val nonActiveBudget = (MAX_INDEX_ENTRIES - activeEntries.size).coerceAtLeast(0)
+            val nonActiveKept = nonActive.take(nonActiveBudget)
+            evicted = nonActive.drop(nonActiveBudget)
+            merged = (activeEntries + nonActiveKept).sortedByDescending { it.startMs }
+        }
+        return SharedNasDvrIndex(version = 1, updatedAtMs = nowMs, entries = merged) to evicted
     }
 
     fun publishRecording(
@@ -238,7 +264,7 @@ object SmbSharedDvrIndex {
                         decodeIndex(readRes.text) ?: return@withExclusiveIndexLockSession false
                     }
                 }
-                val filtered = existing.entries.filterNot { it.id == recordingId }
+                val filtered = existing.entries.filterNot { it.id.equals(recordingId, ignoreCase = true) }
                 if (filtered.size == existing.entries.size) return@withExclusiveIndexLockSession true
                 session.writeTextFileAtomic(
                     cleanPath = path,
@@ -276,7 +302,7 @@ object SmbSharedDvrIndex {
         isActivelyRecordingFn: (String) -> Boolean = isActivelyRecordingHook,
     ): List<Recording> {
         val cleanSubdir = SmbRecordingStorage.sanitizeSubdir(subdir) ?: return emptyList()
-        val localById = localRecordings.associateBy { it.id }
+        val localById = localRecordings.associateBy { it.id.lowercase() }
         val localSmbPaths = localRecordings
             .filter { smbTargetId == null || it.smbTargetId == smbTargetId }
             .mapNotNull { it.smbRelativePath?.lowercase() }
@@ -286,6 +312,7 @@ object SmbSharedDvrIndex {
             if (!CANONICAL_UUID_RE.matches(entry.id)) continue
             if (!isSafeRecordingFileName(entry.fileName)) continue
             if (entry.status !in SYNCABLE_STATUSES) continue
+            val normalizedId = entry.id.lowercase()
             val effectiveStatus = if (entry.status == Recording.ACTIVE &&
                 entry.endMs > 0L &&
                 entry.endMs + STALE_ACTIVE_GRACE_MS < nowMs
@@ -296,39 +323,47 @@ object SmbSharedDvrIndex {
             }
             val relPath = if (cleanSubdir.isEmpty()) entry.fileName else "$cleanSubdir\\${entry.fileName}"
             val nextDetailCode = detailCodeForRemoteStatus(effectiveStatus)
-            val existing = localById[entry.id]
+            val existing = localById[normalizedId]
+            val deleting = isDeletingFn(normalizedId) || (normalizedId != entry.id && isDeletingFn(entry.id))
             if (existing != null) {
                 if (existing.sourceId != Recording.NAS_SHARED_SOURCE_ID) continue
-                if (existing.status == Recording.DELETING || isDeletingFn(existing.id)) continue
-                if (isActivelyRecordingFn(existing.id)) continue
+                if (existing.status == Recording.DELETING || deleting || isDeletingFn(existing.id)) continue
+                if (isActivelyRecordingFn(existing.id) || isActivelyRecordingFn(normalizedId)) continue
                 if (existing.status in TERMINAL_STATUSES && entry.status == Recording.ACTIVE) continue
                 val effectiveTargetId = smbTargetId ?: existing.smbTargetId
-                val changed = existing.status != effectiveStatus ||
+                val nextTitle = entry.title.ifBlank { existing.title }
+                val nextAdMarkers = entry.adMarkersJson ?: existing.adMarkersJson
+                val nextFailoverCount = maxOf(existing.failoverCount, entry.failoverCount)
+                val nextOriginDevice = entry.originDevice.takeIf { it.isNotBlank() } ?: existing.originDevice
+                val changed = existing.title != nextTitle ||
+                    existing.status != effectiveStatus ||
                     existing.endMs != entry.endMs ||
-                    existing.adMarkersJson != entry.adMarkersJson ||
+                    existing.adMarkersJson != nextAdMarkers ||
                     existing.smbRelativePath != relPath ||
                     existing.smbTargetId != effectiveTargetId ||
-                    existing.detailCode != nextDetailCode
+                    existing.detailCode != nextDetailCode ||
+                    existing.failoverCount != nextFailoverCount ||
+                    existing.originDevice != nextOriginDevice
                 if (changed) {
                     out.add(
                         existing.copy(
-                            title = entry.title.ifBlank { existing.title },
+                            title = nextTitle,
                             endMs = entry.endMs,
                             status = effectiveStatus,
                             detailCode = nextDetailCode,
                             smbRelativePath = relPath,
                             smbTargetId = effectiveTargetId,
-                            adMarkersJson = entry.adMarkersJson ?: existing.adMarkersJson,
-                            failoverCount = maxOf(existing.failoverCount, entry.failoverCount),
-                            originDevice = entry.originDevice.takeIf { it.isNotBlank() } ?: existing.originDevice,
+                            adMarkersJson = nextAdMarkers,
+                            failoverCount = nextFailoverCount,
+                            originDevice = nextOriginDevice,
                         ),
                     )
                 }
-            } else if (relPath.lowercase() !in localSmbPaths && !isDeletingFn(entry.id)) {
+            } else if (relPath.lowercase() !in localSmbPaths && !deleting) {
                 out.add(
                     Recording(
-                        id = entry.id,
-                        channelId = "${Recording.NAS_SHARED_SOURCE_ID}:${entry.id}",
+                        id = normalizedId,
+                        channelId = "${Recording.NAS_SHARED_SOURCE_ID}:$normalizedId",
                         sourceId = Recording.NAS_SHARED_SOURCE_ID,
                         channelTitle = entry.channelTitle.ifBlank { "Shared NAS DVR" },
                         groupKey = entry.groupKey,

@@ -121,4 +121,16 @@ class WindowsTaskSchedulerTest {
             rootParent.deleteRecursively()
         }
     }
+
+    @Test
+    fun quoteIfNeededRejectsControlAndNewlineCharacters() {
+        for (bad in listOf("arg\nline2", "arg\rline2", "arg\u0000nul")) {
+            try {
+                WindowsTaskScheduler.quoteIfNeeded(bad)
+                fail("Expected quoteIfNeeded to reject control char in '$bad'")
+            } catch (_: IllegalArgumentException) {
+                // expected (`VP2-OPS-10`)
+            }
+        }
+    }
 }

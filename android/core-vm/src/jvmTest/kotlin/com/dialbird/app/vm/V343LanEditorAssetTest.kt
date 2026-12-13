@@ -46,7 +46,7 @@ class V343LanEditorAssetTest {
     private class AssetPlatform(private val editorAsset: String) : LanPlatform {
         var captured: LanOnboardingCallbacks? = null
         val requested = mutableListOf<String>()
-        override fun resolveLocalLanIp() = ""
+        override fun resolveLocalLanIp() = "192.168.1.10"
         override fun generateQrMatrix(url: String, sizePx: Int): QrMatrix? = null
         override fun readAssetText(assetName: String): String {
             requested += assetName
@@ -79,6 +79,8 @@ class V343LanEditorAssetTest {
                 ioDispatcher = dispatcher, mainImmediate = dispatcher,
             )
             c.setDefaultLanguage("en")
+            c.startLanOnboarding()
+            dispatcher.scheduler.runCurrent()
             val callbacks = checkNotNull(platform.captured) { "controller must build the onboarding callbacks" }
             val html = callbacks.editorHtmlProvider()
             assertEquals(listOf("lan_editor.html"), platform.requested)

@@ -44,8 +44,11 @@ class DispatcharrClient(internal val http: IptvHttpClient = IptvHttpClient()) : 
         val body = getAsync(DispatcharrUrls.versionUrl(cfg), userAgent, MAX_JSON_BYTES, timeoutMs, json = true).decodeToString()
         val obj = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
             ?: throw NotDispatcharrException()
-        val v = obj["version"] as? JsonPrimitive ?: return ""
-        return if (v.isString) v.content.trim().take(64) else ""
+        val v = obj["version"] as? JsonPrimitive ?: throw NotDispatcharrException()
+        if (!v.isString) throw NotDispatcharrException()
+        val clean = v.content.trim().take(64)
+        if (clean.isEmpty()) throw NotDispatcharrException()
+        return clean
     }
 
     suspend fun fetchDiscoverAsync(cfg: DispatcharrConfig, userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT): HdHomeRunDiscoverInfo =

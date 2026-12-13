@@ -35,7 +35,22 @@ class V340CoreModelRemediationTest {
 
         val legacy = cipher.seal("https://origin.example/live.m3u8")
         assertEquals("https://origin.example/live.m3u8", cipher.open(legacy))
-        assertEquals("https://origin.example/live.m3u8", cipher.open(legacy, aad))
+        // Legacy v1 envelope must fail closed when non-empty AAD is required unless explicitly opted in (P1-07).
+        assertFailsWith<IOException> {
+            cipher.open(legacy, aad)
+        }
+        assertEquals(
+            "https://origin.example/live.m3u8",
+            cipher.open(legacy, aad, allowLegacyV1WithoutAad = true),
+        )
+        // Unsealed plaintext is rejected by default on StreamFieldCipher instances.
+        assertFailsWith<IOException> {
+            cipher.open("https://origin.example/live.m3u8")
+        }
+        assertEquals(
+            "https://origin.example/live.m3u8",
+            cipher.open("https://origin.example/live.m3u8", allowLegacyPlaintext = true),
+        )
 
         val bound = cipher.seal("https://origin.example/live.m3u8", aad)
         assertEquals("https://origin.example/live.m3u8", cipher.open(bound, aad))

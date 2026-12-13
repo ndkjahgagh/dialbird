@@ -12,6 +12,7 @@ import com.dialbird.app.vod.VodKind
  */
 object OfflineDownloadPolicy {
     fun canAccess(entry: VodDownloadEntity, state: MainUiState): Boolean {
+        if (state.isProfileSelectionRequired) return false
         if (entry.profileId != state.activeProfile.id) return false
         if (entry.itemKind == com.dialbird.app.vod.VodDownloadManager.CATCHUP) {
             val ref = CatchupRef.decode(entry.itemId) ?: return false
@@ -83,24 +84,20 @@ object OfflineDownloadPolicy {
         canAccess(entry, state)
 
     fun canDeleteOrPause(entry: VodDownloadEntity, state: MainUiState): Boolean =
-        entry.profileId == state.activeProfile.id && !state.isMutationRestricted
+        entry.profileId == state.activeProfile.id && !ControllerAccessPolicy.isMutationBlocked(state)
 
     fun allowsEnqueue(
         categoryName: String,
         contentRating: String,
         state: MainUiState,
     ): Boolean {
-        val effRules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
-        if (effRules.restricted && effRules.lockReplays) return false
-        if (effRules.restricted && !effRules.maxRating.isNullOrBlank() && contentRating.isBlank()) return false
-        if (!ParentalGate.allowsVodCategory(categoryName, effRules, contentRating)) return false
-        if (!ProfileController.allowsVodCategory(categoryName, state.activeProfile)) return false
-        if (effRules.restricted && effRules.blockAdult && contentRating.isNotBlank() &&
-            ParentalGate.isAdultCategory(contentRating)
-        ) {
-            return false
-        }
-        return true
+        if (ControllerAccessPolicy.isMutationBlocked(state)) return false
+        return ControllerAccessPolicy.allowsVodCategoryAndRating(
+            categoryName = categoryName,
+            contentRating = contentRating,
+            state = state,
+            requireKnownRatingWhenCeilingSet = true,
+        )
     }
 
     private fun resolveRating(

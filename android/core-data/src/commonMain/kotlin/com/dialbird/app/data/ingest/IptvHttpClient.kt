@@ -9,6 +9,8 @@ import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.net.urlEncodeFormUtf8
 import kotlinx.atomicfu.atomic
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -311,6 +313,11 @@ object IptvHttpSecurity {
         if (sameOrigin(candidate, allowedOrigin)) return true
         if (strictHttps && allowedOrigin.isHttps && !candidate.isHttps) return false
         if (candidate.host.equals(allowedOrigin.host, ignoreCase = true)) {
+            // Pin LAN Jellyfin artwork strictly to the configured origin's port key (P1-05),
+            // matching LanArtworkOriginPolicy.Pin so a LAN server cannot pivot across local ports.
+            if (StreamUrlResolver.isPrivateLanHostString(allowedOrigin.host)) {
+                return LanArtworkOriginPolicy.portKey(candidate.port) == LanArtworkOriginPolicy.portKey(allowedOrigin.port)
+            }
             return true
         }
         return StreamUrlResolver.isPublicNonLanHttpUrl(candidate.toString())
@@ -345,7 +352,9 @@ object IptvHttpSecurity {
         rawBody: ByteArray?,
         activeSecrets: Collection<String>,
     ): Boolean {
-        if (rawBody == null || rawBody.isEmpty() || rawBody.size > 65_536) return false
+        if (rawBody == null || rawBody.isEmpty()) return false
+        // Fail closed for payloads exceeding 64 KiB (P1-05) so padded/large JSON bodies cannot bypass strict HTTPS.
+        if (rawBody.size > 65_536) return true
         val text = rawBody.decodeToString()
         if (activeSecrets.any { s -> s.length >= 3 && text.contains(s, ignoreCase = false) }) return true
         val low = text.lowercase()
@@ -440,10 +449,12 @@ object IptvHttpSecurity {
         }
         out["Accept"] = "*/*"
         if (etag.isNotBlank()) {
-            out["If-None-Match"] = StreamUrlResolver.sanitizeHeaderValue(etag)
+            val safeEtag = StreamUrlResolver.sanitizeHeaderValue(etag)
+            if (safeEtag.isNotEmpty()) out["If-None-Match"] = safeEtag
         }
         if (lastModified.isNotBlank()) {
-            out["If-Modified-Since"] = StreamUrlResolver.sanitizeHeaderValue(lastModified)
+            val safeLastModified = StreamUrlResolver.sanitizeHeaderValue(lastModified)
+            if (safeLastModified.isNotEmpty()) out["If-Modified-Since"] = safeLastModified
         }
         for ((k, v) in headers) {
             if (StreamUrlResolver.isValidCustomHeaderName(k)) {
@@ -582,8 +593,24 @@ object PublicDohPolicy {
     }
 
     fun encodeDnsWireQuery(hostname: String, recordType: Int = 1): ByteArray {
-        val labels = hostname.trim().trimEnd('.').split('.').filter { it.isNotEmpty() }
-        val out = ArrayList<Byte>(32 + hostname.length)
+        val clean = hostname.trim().trimEnd('.')
+        require(clean.isNotEmpty()) { "DNS hostname must not be empty" }
+        val labels = clean.split('.')
+        val encodedLabels = ArrayList<ByteArray>(labels.size)
+        var wireNameLen = 1 // trailing root label 0x00
+        for (label in labels) {
+            require(label.isNotEmpty()) { "DNS hostname contains empty label: $hostname" }
+            val bytes = label.encodeToByteArray()
+            require(bytes.size in 1..63) { "DNS label exceeds 63 bytes: $label" }
+            for (b in bytes) {
+                val u = b.toInt() and 0xFF
+                require(u in 0x21..0x7E) { "DNS label contains non-ASCII or control character" }
+            }
+            wireNameLen += 1 + bytes.size
+            require(wireNameLen <= 255) { "DNS wire name exceeds 255 bytes" }
+            encodedLabels.add(bytes)
+        }
+        val out = ArrayList<Byte>(12 + wireNameLen + 4)
         // Header: ID=0 (RFC 8484 §4.1), Flags=0x0100 (RD=1), QDCOUNT=1, AN/NS/AR=0
         out.add(0); out.add(0)
         out.add(0x01); out.add(0x00)
@@ -591,11 +618,9 @@ object PublicDohPolicy {
         out.add(0); out.add(0)
         out.add(0); out.add(0)
         out.add(0); out.add(0)
-        for (label in labels) {
-            val bytes = label.encodeToByteArray()
-            val len = bytes.size.coerceAtMost(63)
-            out.add(len.toByte())
-            for (i in 0 until len) out.add(bytes[i])
+        for (bytes in encodedLabels) {
+            out.add(bytes.size.toByte())
+            for (b in bytes) out.add(b)
         }
         out.add(0) // Root label
         out.add(((recordType ushr 8) and 0xFF).toByte())
@@ -611,11 +636,13 @@ object PublicDohPolicy {
         fun u16(idx: Int): Int = (u8(idx) shl 8) or u8(idx + 1)
 
         val flags = u16(2)
+        // Require QR=1 (response) and TC=0 (not truncated) per RFC 1035 / P2-25.
+        if ((flags and 0x8200) != 0x8000) return emptyList()
         val rcode = flags and 0x0F
         if (rcode != 0) return emptyList()
         val qdCount = u16(4)
         val anCount = u16(6)
-        if (anCount <= 0) return emptyList()
+        if (qdCount > 32 || anCount <= 0) return emptyList()
 
         fun skipName(startIdx: Int): Int {
             var pos = startIdx
@@ -640,8 +667,9 @@ object PublicDohPolicy {
             cursor += 4 // QTYPE + QCLASS
         }
 
-        val out = ArrayList<ByteArray>(anCount)
-        for (a in 0 until anCount) {
+        val boundedAnCount = minOf(anCount, 256)
+        val out = ArrayList<ByteArray>(minOf(boundedAnCount, 32))
+        for (a in 0 until boundedAnCount) {
             cursor = skipName(cursor)
             if (cursor < 0 || cursor + 10 > packet.size) break
             val rrType = u16(cursor)
@@ -696,13 +724,20 @@ object PublicDohResolver {
         if (!isEnabled() || PublicDohPolicy.shouldBypassDoh(hostname)) return emptyList()
         val provider = currentProvider()
         val accept = PublicDohPolicy.acceptHeaderFor(provider)
-        val out = ArrayList<ByteArray>(4)
-        for (recordType in listOf("A", "AAAA")) {
-            val url = PublicDohPolicy.buildDohQueryUrl(provider, hostname, recordType)
-            val body = runSuspendCatching { fetcher(url, accept) }.getOrNull() ?: continue
-            out.addAll(PublicDohPolicy.parseDohResponse(provider, body))
+        // Issue A and AAAA DoH queries concurrently to halve cold DNS latency (P2-25).
+        return coroutineScope {
+            val aDeferred = async {
+                val url = PublicDohPolicy.buildDohQueryUrl(provider, hostname, "A")
+                val body = runSuspendCatching { fetcher(url, accept) }.getOrNull() ?: return@async emptyList()
+                PublicDohPolicy.parseDohResponse(provider, body)
+            }
+            val aaaaDeferred = async {
+                val url = PublicDohPolicy.buildDohQueryUrl(provider, hostname, "AAAA")
+                val body = runSuspendCatching { fetcher(url, accept) }.getOrNull() ?: return@async emptyList()
+                PublicDohPolicy.parseDohResponse(provider, body)
+            }
+            (aDeferred.await() + aaaaDeferred.await()).sortedBy { if (it.size == 4) 0 else 1 }
         }
-        return out.sortedBy { if (it.size == 4) 0 else 1 }
     }
 }
 
@@ -724,6 +759,7 @@ expect class IptvHttpClient() {
         lastModified: String = "",
         longGuideImport: Boolean = false,
         allowPrivateLan: Boolean = false,
+        zonePolicy: OriginZonePolicy? = null,
     ): ConditionalBufferedResult
 
     suspend fun fetchTextAsync(

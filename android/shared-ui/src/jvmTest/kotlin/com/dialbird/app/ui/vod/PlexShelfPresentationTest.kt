@@ -28,6 +28,27 @@ class PlexShelfPresentationTest {
     private val history = PlexHub(PLEX_WATCH_HISTORY_HUB_ID, "Recently watched", items = listOf(episode))
 
     @Test
+    fun landscapePrefersEpisodeStillsAndMovieBackdropsWithoutChangingPosters() {
+        val scene = episode.copy(thumb = "/scene", art = "/backdrop", parentThumb = "/season")
+        assertEquals("/scene", scene.shelfArtworkPath(true))
+        assertEquals("/backdrop", scene.copy(thumb = "").shelfArtworkPath(true))
+        assertEquals("/season", scene.copy(thumb = "", art = "").shelfArtworkPath(true))
+        val movie = scene.copy(type = "movie", thumb = "/poster")
+        assertEquals("/backdrop", movie.shelfArtworkPath(true))
+        assertEquals("/poster", movie.shelfArtworkPath(false))
+        assertEquals("/poster", movie.copy(art = "").shelfArtworkPath(true))
+    }
+
+    @Test
+    fun onlyValidInProgressOffsetsShowTimeRemaining() {
+        assertNull(remainingPlaybackMs(100L, 0L))
+        assertNull(remainingPlaybackMs(0L, 10L))
+        assertNull(remainingPlaybackMs(100L, 100L))
+        assertNull(remainingPlaybackMs(100L, 110L))
+        assertEquals(70_000L, remainingPlaybackMs(episode.durationMs, episode.viewOffsetMs))
+    }
+
+    @Test
     fun historyAloneCannotProduceAResumeOrRecentlyAddedRow() {
         val rows = plexHomeShelves(listOf(history)) { true }
         assertEquals(listOf(PlexShelfKind.HISTORY), rows.map { it.kind })

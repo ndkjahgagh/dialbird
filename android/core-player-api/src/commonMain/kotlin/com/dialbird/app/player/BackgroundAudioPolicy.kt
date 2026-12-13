@@ -68,7 +68,7 @@ object BackgroundAudioPolicy {
 
     fun serviceStopDelayMs(hasSession: Boolean, status: SlotPlaybackStatus, hasPlayerError: Boolean): Long? = when {
         !hasSession -> MISSING_SESSION_STOP_GRACE_MS
-        status == SlotPlaybackStatus.IDLE && hasPlayerError -> ERROR_STOP_GRACE_MS
+        status == SlotPlaybackStatus.ERROR || (status == SlotPlaybackStatus.IDLE && hasPlayerError) -> ERROR_STOP_GRACE_MS
         status == SlotPlaybackStatus.IDLE || status == SlotPlaybackStatus.ENDED -> IDLE_STOP_GRACE_MS
         else -> null
     }

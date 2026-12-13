@@ -1,0 +1,317 @@
+package com.dialbird.app.vm.ux
+
+import com.dialbird.app.FollowedProgrammeMatch
+import com.dialbird.app.data.config.FollowedProgrammeRule
+import com.dialbird.app.data.config.ParentalGate
+import com.dialbird.app.data.config.PlatformCrypto
+import com.dialbird.app.data.config.UxPreferencesStore
+import com.dialbird.app.data.config.VodWatchlistItem
+import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.recording.Recording
+import com.dialbird.app.vm.ControllerAccessPolicy
+import com.dialbird.app.vm.core.VmStringKey
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
+
+/** VOD watchlist management, Follow-a-Programme CRUD, and off-main EPG/auto-DVR evaluation. */
+internal class FollowAndWatchlistDelegate(
+    private val ctx: UxSharedContext,
+) {
+    private var followedEvalJob: Job? = null
+    private val followedDedupLock = SynchronizedObject()
+    private val notifiedFollowedKeys = LinkedHashSet<String>()
+    private val scheduledFollowedDvrKeys = LinkedHashSet<String>()
+    private val inFlightFollowedDvrKeys = HashSet<String>()
+
+    // ==================== VOD WATCHLIST ====================
+
+    fun buildVodWatchlistKey(itemId: String, kind: String, sourceId: String = ""): String {
+        val cleanKind = kind.trim().lowercase().ifEmpty { "vod" }
+        val cleanSource = sourceId.trim()
+        val cleanId = itemId.trim()
+        return if (cleanSource.isNotEmpty()) "$cleanKind:$cleanSource:$cleanId" else "$cleanKind:$cleanId"
+    }
+
+    fun isInVodWatchlist(itemId: String, kind: String, sourceId: String = ""): Boolean {
+        val cleanId = itemId.trim()
+        val cleanKind = kind.trim()
+        val cleanSrc = sourceId.trim()
+        if (cleanId.isEmpty()) return false
+        val canonicalKey = buildVodWatchlistKey(cleanId, cleanKind, cleanSrc)
+        val legacyKey = "${cleanKind.lowercase()}:$cleanId"
+        return ctx.ui.value.vodWatchlist.any { item ->
+            !item.deleted && (
+                item.itemKey == canonicalKey ||
+                    item.itemKey == legacyKey ||
+                    (item.itemId == cleanId &&
+                        item.itemKind.equals(cleanKind, ignoreCase = true) &&
+                        (cleanSrc.isEmpty() || item.sourceId.isEmpty() || item.sourceId == cleanSrc))
+                )
+        }
+    }
+
+    fun isInVodWatchlist(itemKey: String): Boolean {
+        val cleanKey = itemKey.trim()
+        if (cleanKey.isEmpty()) return false
+        return ctx.ui.value.vodWatchlist.any { !it.deleted && it.itemKey == cleanKey }
+    }
+
+    fun toggleVodWatchlist(item: VodWatchlistItem): Boolean {
+        val st = ctx.ui.value
+        if (st.isProfileSelectionRequired || (st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays)) {
+            ctx.showToast(ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+            return false
+        }
+        val profileId = st.activeProfile.id.ifBlank { UserProfileEntity.DEFAULT_ID }
+        val now = ctx.nowMs()
+        val effectiveKey = item.itemKey.trim().ifEmpty {
+            buildVodWatchlistKey(item.itemId, item.itemKind, item.sourceId)
+        }
+        val currentList = UxPreferencesStore.readVodWatchlist(ctx.prefs, profileId = profileId)
+        val existing = currentList.firstOrNull { cur ->
+            cur.itemKey == effectiveKey ||
+                (cur.itemId == item.itemId &&
+                    cur.itemKind.equals(item.itemKind, ignoreCase = true) &&
+                    (item.sourceId.isBlank() || cur.sourceId.isBlank() || cur.sourceId == item.sourceId))
+        }
+        return if (existing != null) {
+            val updated = UxPreferencesStore.removeVodWatchlistItem(ctx.prefs, profileId, existing.itemKey, nowMs = now)
+            ctx.ui.update { it.copy(vodWatchlist = updated) }
+            false
+        } else {
+            val normalized = item.copy(
+                profileId = profileId,
+                itemKey = effectiveKey,
+            )
+            val updated = UxPreferencesStore.upsertVodWatchlistItem(ctx.prefs, normalized, nowMs = now)
+            ctx.ui.update { it.copy(vodWatchlist = updated) }
+            true
+        }
+    }
+
+    // ==================== FOLLOW-A-PROGRAMME & AUTO-DVR HOOK ====================
+
+    fun toggleFollowProgramme(
+        title: String,
+        channelId: String? = null,
+        channelName: String? = null,
+        notifyBeforeMinutes: Int = 10,
+        notifyEnabled: Boolean = true,
+        autoRecord: Boolean = false,
+    ): FollowedProgrammeRule? {
+        val st = ctx.ui.value
+        if (ControllerAccessPolicy.isMutationBlocked(st)) {
+            ctx.showToast(ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+            return null
+        }
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) return null
+        val cleanChannelId = channelId?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanChannelId != null) {
+            val targetCh = st.allEnabledChannels.firstOrNull { it.channelId == cleanChannelId }
+            val hasRestrictions = st.effectiveParentRules.restricted ||
+                !st.activeProfile.allowedGroupsJson.isNullOrBlank() ||
+                !st.activeProfile.countryFilterJson.isNullOrBlank()
+            if (targetCh != null) {
+                if (!ctx.host.allowsChannelWithPrefs(targetCh, st.effectiveParentRules, st.channelPrefs)) {
+                    ctx.showToast(ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED_CHANNEL))
+                    return null
+                }
+            } else if (hasRestrictions) {
+                ctx.showToast(ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED_CHANNEL))
+                return null
+            }
+        }
+        val effectiveAutoRecord = autoRecord && ControllerAccessPolicy.allowsDvrMutation(st)
+        val profileId = st.activeProfile.id.ifBlank { UserProfileEntity.DEFAULT_ID }
+        val now = ctx.nowMs()
+        val currentRules = UxPreferencesStore.readFollowedProgrammes(ctx.prefs, profileId = profileId)
+        val existing = currentRules.firstOrNull { rule ->
+            rule.titleQuery.equals(cleanTitle, ignoreCase = true) &&
+                (rule.channelId?.trim().orEmpty() == (cleanChannelId ?: ""))
+        }
+        return if (existing != null) {
+            val updated = UxPreferencesStore.removeFollowedProgramme(ctx.prefs, profileId, existing.id, nowMs = now)
+            ctx.ui.update { it.copy(followedProgrammes = updated) }
+            evaluateFollowedProgrammesAsync()
+            null
+        } else {
+            val rule = FollowedProgrammeRule(
+                id = "fp_${PlatformCrypto.generateUuid().take(12)}",
+                profileId = profileId,
+                titleQuery = cleanTitle,
+                channelId = cleanChannelId,
+                channelName = channelName?.trim()?.takeIf { it.isNotEmpty() },
+                notifyBeforeMinutes = notifyBeforeMinutes.coerceIn(0, 120),
+                notifyEnabled = notifyEnabled,
+                autoRecord = effectiveAutoRecord,
+                createdAtEpochMs = now,
+                updatedAtEpochMs = now,
+            )
+            val updated = UxPreferencesStore.upsertFollowedProgramme(ctx.prefs, rule, nowMs = now)
+            ctx.ui.update { it.copy(followedProgrammes = updated) }
+            evaluateFollowedProgrammesAsync()
+            rule
+        }
+    }
+
+    fun removeFollowedProgramme(id: String) {
+        val st = ctx.ui.value
+        if (ControllerAccessPolicy.isMutationBlocked(st)) {
+            ctx.showToast(ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+            return
+        }
+        val cleanId = id.trim()
+        if (cleanId.isEmpty()) return
+        val profileId = st.activeProfile.id.ifBlank { UserProfileEntity.DEFAULT_ID }
+        val updated = UxPreferencesStore.removeFollowedProgramme(ctx.prefs, profileId, cleanId, nowMs = ctx.nowMs())
+        ctx.ui.update { it.copy(followedProgrammes = updated) }
+        evaluateFollowedProgrammesAsync()
+    }
+
+    fun evaluateFollowedProgrammesAsync() {
+        if (ctx.ui.value.followedProgrammes.isEmpty()) {
+            followedEvalJob?.cancel()
+            ctx.ui.update {
+                if (it.upcomingFollowedMatches.isEmpty()) it else it.copy(upcomingFollowedMatches = emptyList())
+            }
+            return
+        }
+        followedEvalJob?.cancel()
+        followedEvalJob = ctx.scope.launch(ctx.defaultDispatcher) {
+            evaluateFollowedProgrammesInternal()
+        }
+    }
+
+    private suspend fun evaluateFollowedProgrammesInternal(
+        programsByChannel: Map<String, List<EpgProgramEntity>> = ctx.ui.value.epgByChannelId,
+        nowEpochSec: Long = ctx.nowMs() / 1000L,
+    ): List<FollowedProgrammeMatch> {
+        val st = ctx.ui.value
+        val effectiveRules = ParentalGate.effectiveRules(st.effectiveParentRules, st.activeProfile)
+        val rules = st.followedProgrammes.filterNot { it.deleted }
+        if (rules.isEmpty() || !st.enabledModules.iptvLive) {
+            withContext(ctx.mainImmediate) {
+                ctx.ui.update {
+                    if (it.upcomingFollowedMatches.isEmpty()) it else it.copy(upcomingFollowedMatches = emptyList())
+                }
+            }
+            return emptyList()
+        }
+        val channelsById = st.allEnabledChannels.associateBy { it.channelId }
+        val matches = ArrayList<FollowedProgrammeMatch>()
+        val seenMatches = HashSet<String>()
+        for ((chId, progs) in programsByChannel) {
+            val ch = channelsById[chId] ?: continue
+            if (!ctx.host.allowsChannelWithPrefs(ch, effectiveRules, st.channelPrefs)) continue
+            val chTitle = ctx.host.resolveDisplayChannelTitle(ch, st)
+            for (prog in progs) {
+                if (prog.endEpochSec <= nowEpochSec) continue
+                for (rule in rules) {
+                    if (!UxPreferencesStore.matchesFollowedProgramme(rule, prog.title, chId)) continue
+                    val dedupKey = "${rule.id}|$chId|${prog.providerStartEpochSec()}"
+                    if (!seenMatches.add(dedupKey)) continue
+                    val leadSec = rule.notifyBeforeMinutes.coerceIn(0, 120) * 60L
+                    val inNotifyWindow = prog.startEpochSec <= nowEpochSec + leadSec
+                    val shouldNotify = rule.notifyEnabled && inNotifyWindow && synchronized(followedDedupLock) {
+                        addBoundedDedupKey(notifiedFollowedKeys, dedupKey)
+                    }
+                    if (shouldNotify) {
+                        ctx.showToast("Followed programme: ${prog.title} on $chTitle")
+                    }
+                    var scheduledDvr = false
+                    val canAttemptDvr = rule.autoRecord &&
+                        ControllerAccessPolicy.allowsDvrMutation(st) &&
+                        !effectiveRules.restricted &&
+                        prog.endEpochSec > nowEpochSec + 60L &&
+                        synchronized(followedDedupLock) {
+                            dedupKey !in scheduledFollowedDvrKeys && inFlightFollowedDvrKeys.add(dedupKey)
+                        }
+                    if (canAttemptDvr) {
+                        scheduledDvr = try {
+                            ctx.host.scheduleFollowedProgrammeRecording(
+                                channel = ch,
+                                title = prog.title,
+                                startEpochSec = prog.startEpochSec,
+                                endEpochSec = prog.endEpochSec,
+                            )
+                        } finally {
+                            synchronized(followedDedupLock) {
+                                inFlightFollowedDvrKeys.remove(dedupKey)
+                            }
+                        }
+                        val confirmedDuplicate = if (scheduledDvr) {
+                            false
+                        } else {
+                            val targetStartMs = prog.startEpochSec * 1000L
+                            val matchesExisting: (Recording) -> Boolean = { rec ->
+                                rec.channelId == chId &&
+                                    (rec.status == Recording.SCHEDULED ||
+                                        rec.status == Recording.ACTIVE ||
+                                        rec.status == Recording.COMPLETE ||
+                                        rec.status == Recording.PARTIAL) &&
+                                    abs(rec.startMs - targetStartMs) <= 15L * 60_000L
+                            }
+                            st.recordings.any(matchesExisting) ||
+                                withContext(ctx.ioDispatcher) {
+                                    runSuspendCatching { ctx.db.recordingDao().getAll() }
+                                        .getOrDefault(emptyList())
+                                        .any(matchesExisting)
+                                }
+                        }
+                        if (scheduledDvr || confirmedDuplicate) {
+                            synchronized(followedDedupLock) {
+                                addBoundedDedupKey(scheduledFollowedDvrKeys, dedupKey)
+                            }
+                        }
+                    }
+                    matches.add(
+                        FollowedProgrammeMatch(
+                            ruleId = rule.id,
+                            ruleTitleQuery = rule.titleQuery,
+                            channelId = chId,
+                            channelTitle = chTitle,
+                            programTitle = prog.title,
+                            startEpochSec = prog.startEpochSec,
+                            endEpochSec = prog.endEpochSec,
+                            autoRecordScheduled = scheduledDvr,
+                        ),
+                    )
+                }
+            }
+        }
+        val sortedMatches = matches.sortedBy { it.startEpochSec }
+        withContext(ctx.mainImmediate) {
+            ctx.ui.update { it.copy(upcomingFollowedMatches = sortedMatches) }
+        }
+        return sortedMatches
+    }
+
+    fun onCleared() {
+        followedEvalJob?.cancel()
+        followedEvalJob = null
+    }
+
+    private fun addBoundedDedupKey(
+        set: LinkedHashSet<String>,
+        key: String,
+        maxEntries: Int = MAX_FOLLOWED_DEDUP_KEYS,
+    ): Boolean {
+        if (!set.add(key)) return false
+        while (set.size > maxEntries) {
+            val oldest = set.iterator().let { if (it.hasNext()) it.next() else null } ?: break
+            set.remove(oldest)
+        }
+        return true
+    }
+
+    companion object {
+        private const val MAX_FOLLOWED_DEDUP_KEYS = 500
+    }
+}

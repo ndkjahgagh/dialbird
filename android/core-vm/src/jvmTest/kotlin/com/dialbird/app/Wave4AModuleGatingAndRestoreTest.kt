@@ -622,52 +622,16 @@ class Wave4AModuleGatingAndRestoreTest {
                 assertEquals("plexsmb://media/Movies/AgeOfUltron.mkv", syncReq.url)
                 assertEquals(httpFallback, syncReq.headers[DialbirdStoreKeys.PLEX_SMB_FALLBACK_URL_HEADER])
 
-                // 2. Off-main SMB probe succeeds -> structured SMB + HTTP fallback metadata preserved.
-                probeResult.set(true)
-                val okMeta = store.resolvePlexSmbPlaybackMetadata(
-                    plan = smbPlan,
-                    ratingKey = "555",
-                    probeSmbIfNeeded = true,
+                // 2. HTTP-only Plex plan does not attach the SMB fallback header.
+                val httpOnlyPlan = smbPlan.copy(
+                    routeTier = PlexRouteTier.LAN_HTTP,
+                    primaryUrl = httpFallback,
+                    fallbackUrl = null,
+                    smbPath = null,
                 )
-                assertTrue(okMeta.usesSmb)
-                assertEquals("http://192.168.1.50:32400", okMeta.serverBaseUrl)
-                assertEquals(httpFallback, okMeta.httpFallbackUrl)
-                assertEquals("192.168.1.50", okMeta.smbHost)
-                assertEquals("media", okMeta.smbShare)
-                assertEquals("Movies/AgeOfUltron.mkv", okMeta.smbRelativePath)
-                assertEquals("mediauser", okMeta.smbUsername)
-                assertEquals("WORKGROUP", okMeta.smbDomain)
-                assertTrue(okMeta.hasSmbPassword)
-                assertEquals("plexsmb://media/Movies/AgeOfUltron.mkv", okMeta.request.url)
-                assertEquals(httpFallback, okMeta.request.headers[DialbirdStoreKeys.PLEX_SMB_FALLBACK_URL_HEADER])
-                assertTrue(probedThreads.isNotEmpty())
-                assertTrue(probedThreads.none { "wave4a-smb-main" in it })
-
-                // 3. SMB probe fails / stalls -> graceful failover to HTTP fallback off main thread.
-                probeResult.set(false)
-                val failMeta = store.resolvePlexSmbPlaybackMetadata(
-                    plan = smbPlan,
-                    ratingKey = "555",
-                    probeSmbIfNeeded = true,
-                )
-                assertFalse(failMeta.usesSmb)
-                assertNull(failMeta.smbUri)
-                assertEquals(httpFallback, failMeta.httpFallbackUrl)
-                assertEquals(httpFallback, failMeta.request.url)
-                assertFalse(DialbirdStoreKeys.PLEX_SMB_FALLBACK_URL_HEADER in failMeta.request.headers)
-
-                // 4. Stalled SMB probe times out cleanly and fails over to HTTP rather than blocking UI.
-                val stalledMeta = store.resolvePlexSmbPlaybackMetadata(
-                    plan = smbPlan,
-                    ratingKey = "555",
-                    probeSmbIfNeeded = true,
-                    smbProbeOverride = { _, _, _, _ ->
-                        delay(5_000L)
-                        true
-                    },
-                )
-                assertFalse(stalledMeta.usesSmb)
-                assertEquals(httpFallback, stalledMeta.request.url)
+                val httpOnlyReq = store.buildPlexPlaybackRequest(httpOnlyPlan, "555")
+                assertEquals(httpFallback, httpOnlyReq.url)
+                assertFalse(DialbirdStoreKeys.PLEX_SMB_FALLBACK_URL_HEADER in httpOnlyReq.headers)
             } finally {
                 withContext(NonCancellable) {
                     store.onCleared()

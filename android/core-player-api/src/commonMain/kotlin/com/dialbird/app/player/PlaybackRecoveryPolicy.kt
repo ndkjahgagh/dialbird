@@ -67,9 +67,8 @@ object PlaybackRecoveryPolicy {
         PlaybackFailureCategory.SERVER -> PlaybackRecoveryHint.SERVER
         PlaybackFailureCategory.NETWORK -> PlaybackRecoveryHint.NETWORK
         PlaybackFailureCategory.TRANSPORT_BLOCKED -> PlaybackRecoveryHint.TRANSPORT_BLOCKED
-        PlaybackFailureCategory.RECORDING_HANDOFF,
-        PlaybackFailureCategory.UNKNOWN,
-        -> when (httpStatusCode) {
+        PlaybackFailureCategory.RECORDING_HANDOFF -> PlaybackRecoveryHint.NONE
+        PlaybackFailureCategory.UNKNOWN -> when (httpStatusCode) {
             403 -> PlaybackRecoveryHint.AUTH_HTTP_403
             456 -> PlaybackRecoveryHint.PROVIDER_HTTP_456
             else -> PlaybackRecoveryHint.NONE
@@ -116,7 +115,7 @@ object PlaybackDiagnosticsClipboardFormatter {
             """\bwww\.[^\s]+|""" +
             """(?:[^\s/@]+@)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]+)+(?::\d{1,5})?(?:/\S*)?|""" +
             """\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::\d{1,5}|/\S+)|""" +
-            """(?<![A-Za-z0-9.-])(?!(?:c2|omx|vnd)\.)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\b|""" +
+            """(?<![A-Za-z0-9.-])(?!(?:c2|omx|vnd|java|javax|kotlin|kotlinx|android|androidx|okio|dalvik|ffmpeg|libmpv)\.|google\.[a-z0-9-]+\.decoder\b|com\.(?:dialbird|google\.android)\.)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\b|""" +
             """\b(?:resolve\s+host|connect\s+to|hostname)\s*[:=]?\s*["']?[\w.-]+["']?|""" +
             """/(?:live|movie|series|timeshift)/[^/\s]+/[^/\s]+(?:/[^\s]*)?|""" +
             """(?:[a-z]:[\\/]Users[\\/]|/(?:home|Users)/)[^/\\\r\n]+(?:[/\\][^\r\n]*)?""",
@@ -141,6 +140,8 @@ object PlaybackDiagnosticsClipboardFormatter {
         val scaled = (frameRate * 100f).roundToInt().coerceAtLeast(0)
         return " @ ${scaled / 100}.${pad2(scaled % 100)}fps"
     }
+
+    private val lineBreakRe = Regex("""[\r\n]+""")
 
     fun formatRedactedSummary(
         appVersion: String,
@@ -167,7 +168,11 @@ object PlaybackDiagnosticsClipboardFormatter {
             diag.bitrateEstimated -> "~${diag.videoBitrateKbps} kbps (est.)"
             else -> "${diag.videoBitrateKbps} kbps"
         }
-        val safeSummary = errorSummary?.trim()?.takeIf { it.isNotEmpty() }?.let { scrubEndpointsAndCredentials(it) } ?: "none"
+        val safeSummary = errorSummary
+            ?.replace(lineBreakRe, " ")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: "none"
         val raw = buildString {
             appendLine("Dialbird $appVersion Playback Details")
             appendLine("Timestamp: $stamp")

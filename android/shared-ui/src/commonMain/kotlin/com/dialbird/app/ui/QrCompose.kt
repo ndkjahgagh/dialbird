@@ -27,15 +27,13 @@ fun QrMatrixCanvas(
         },
     ) {
         drawRect(color = Color.White)
-        val totalBits = matrix.width.toLong() * matrix.height.toLong()
-        if (matrix.width <= 0 || matrix.height <= 0 || matrix.bits.size.toLong() < totalBits) return@Canvas
+        if (matrix.width <= 0 || matrix.height <= 0) return@Canvas
         val cellW = size.width / matrix.width.toFloat()
         val cellH = size.height / matrix.height.toFloat()
         val cellSize = Size(ceil(cellW), ceil(cellH))
         for (y in 0 until matrix.height) {
-            val rowOffset = y * matrix.width
             for (x in 0 until matrix.width) {
-                if (matrix.bits[rowOffset + x]) {
+                if (matrix[x, y]) {
                     drawRect(
                         color = Color.Black,
                         topLeft = Offset(x * cellW, y * cellH),

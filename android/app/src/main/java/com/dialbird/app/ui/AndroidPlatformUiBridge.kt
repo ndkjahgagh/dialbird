@@ -98,12 +98,12 @@ class AndroidPlatformUiBridge(
         }
     }
 
-    override fun readClipboardText(): String {
-        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
-        val clip = cm.primaryClip ?: return ""
-        if (clip.itemCount <= 0) return ""
-        return clip.getItemAt(0)?.coerceToText(appContext)?.toString().orEmpty()
-    }
+    override fun readClipboardText(): String = runCatching {
+        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@runCatching ""
+        val clip = cm.primaryClip ?: return@runCatching ""
+        if (clip.itemCount <= 0) return@runCatching ""
+        clip.getItemAt(0)?.coerceToText(appContext)?.toString().orEmpty()
+    }.getOrDefault("")
 
     // Only SAF `content://` documents with a persisted read grant qualify. Android sync reads local playlists
     // exclusively through the ContentResolver (AndroidSyncRepository), so a typed `file:` URI or filesystem path
@@ -188,17 +188,15 @@ class AndroidPlatformUiBridge(
     override fun openCurrentStreamInExternalPlayer(store: DialbirdStore) {
         val activity = hostActivity as? MainActivity
         activity?.captureExternalPlayerLaunchTarget(store, channel = null)
-        viewModel.openCurrentStreamInExternalPlayer(hostActivity ?: appContext) {
-            activity?.clearPendingExternalPlayerTarget()
-        }
+        // Do not pass hostActivity into ViewModel coroutines (APP-P1-9): MainViewModel resolves
+        // off-main and emits an ExternalPlayerLaunchEvent collected by the active started Activity.
+        viewModel.requestOpenCurrentStreamInExternalPlayer()
     }
 
     override fun openChannelInExternalPlayer(store: DialbirdStore, channel: ChannelEntity) {
         val activity = hostActivity as? MainActivity
         activity?.captureExternalPlayerLaunchTarget(store, channel = channel)
-        viewModel.openChannelInExternalPlayer(hostActivity ?: appContext, channel) {
-            activity?.clearPendingExternalPlayerTarget()
-        }
+        viewModel.requestOpenChannelInExternalPlayer(channel)
     }
 
     override fun hasExactAlarmPermission(): Boolean = RecordingScheduler.hasExactAccess(appContext)

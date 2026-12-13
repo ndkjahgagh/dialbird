@@ -83,8 +83,8 @@ class V340CoreDataPlexTest {
         assertFalse(disabledIptv.effectiveDvr)
         assertFalse(disabledIptv.hasAnyVod)
         val repaired = disabledIptv.ensureValidSelection()
-        assertTrue(repaired.plex)
-        assertTrue(repaired.isPlexOnly)
+        assertTrue(repaired.iptvLive)
+        assertFalse(repaired.isPlexOnly)
 
         val plexOnly = EnabledAppModules(iptvLive = false, plex = true)
         assertTrue(plexOnly.isPlexOnly)
@@ -166,6 +166,7 @@ class V340CoreDataPlexTest {
             override fun lookup(hostname: String): List<InetAddress> = when (hostname) {
                 plexLanHost -> listOf(InetAddress.getByName("192.168.0.50"))
                 plexTailscaleHost -> listOf(InetAddress.getByName("100.64.12.9"))
+                "unraid.tail1234.ts.net" -> listOf(InetAddress.getByName("100.64.12.9"))
                 "evil-rebind.example.com" -> listOf(InetAddress.getByName("192.168.0.50"))
                 else -> listOf(InetAddress.getByName("203.0.113.55"))
             }
@@ -190,9 +191,14 @@ class V340CoreDataPlexTest {
         assertEquals("srv-1", lanProbe.machineIdentifier)
         assertEquals(PlexRouteTier.LAN_HTTP, lanProbe.tier)
 
-        val tsProbe = plexClient.probeIdentity("https://$plexTailscaleHost:32400", "tok-1")
-        assertEquals("srv-1", tsProbe.machineIdentifier)
-        assertEquals(PlexRouteTier.TAILSCALE, tsProbe.tier)
+        val tsDomainProbe = plexClient.probeIdentity("https://unraid.tail1234.ts.net:32400", "tok-1")
+        assertEquals("srv-1", tsDomainProbe.machineIdentifier)
+        assertEquals(PlexRouteTier.TAILSCALE, tsDomainProbe.tier)
+
+        // Non-local RFC 6598 CGNAT without local=true classifies as WAN (ISP CGNAT), not Tailscale.
+        val cgnatWanProbe = plexClient.probeIdentity("https://$plexTailscaleHost:32400", "tok-1")
+        assertEquals("srv-1", cgnatWanProbe.machineIdentifier)
+        assertEquals(PlexRouteTier.WAN, cgnatWanProbe.tier)
 
         // Public host resolving to private LAN IP MUST still be blocked (no global SSRF!)
         assertFailsWith<IOException> {
@@ -225,7 +231,8 @@ class V340CoreDataPlexTest {
                     "/api/v2/resources" in urlStr ->
                         """[{"name":"Unraid PMS","clientIdentifier":"mach-1","accessToken":"srv-tok-1","owned":true,"provides":"server","connections":[
                             {"uri":"https://192-168-0-50.abc.plex.direct:32400","protocol":"https","address":"192.168.0.50","port":32400,"local":true,"relay":false,"IPv6":false},
-                            {"uri":"https://100-64-0-10.abc.plex.direct:32400","protocol":"https","address":"100.64.0.10","port":32400,"local":false,"relay":false,"IPv6":false},
+                            {"uri":"https://100-64-0-10.abc.plex.direct:32400","protocol":"https","address":"100.64.0.10","port":32400,"local":true,"relay":false,"IPv6":false},
+                            {"uri":"https://100-64-99-9.abc.plex.direct:32400","protocol":"https","address":"100.64.99.9","port":32400,"local":false,"relay":false,"IPv6":false},
                             {"uri":"https://203-0-113-20.abc.plex.direct:32400","protocol":"https","address":"203.0.113.20","port":32400,"local":false,"relay":false,"IPv6":false}
                         ]}]"""
                     "/api/v2/home/users/u-kids/switch" in urlStr ->
@@ -280,7 +287,13 @@ class V340CoreDataPlexTest {
         val srv = resources.single()
         assertEquals(listOf("https://192-168-0-50.abc.plex.direct:32400"), srv.lanBaseUrls)
         assertEquals(listOf("https://100-64-0-10.abc.plex.direct:32400"), srv.tailscaleBaseUrls)
-        assertEquals(listOf("https://203-0-113-20.abc.plex.direct:32400"), srv.wanBaseUrls)
+        assertEquals(
+            listOf(
+                "https://100-64-99-9.abc.plex.direct:32400",
+                "https://203-0-113-20.abc.plex.direct:32400",
+            ),
+            srv.wanBaseUrls,
+        )
 
         val users = client.fetchHomeUsers(authed.authToken, "client-1")
         assertEquals(2, users.size)
@@ -464,46 +477,64 @@ class V340CoreDataPlexTest {
         }
 
         // 1. Offline completed file -> OFFLINE, zero network
+        lastDecisionUrl = ""
         val offlinePlan = planner.planPlayback(cfg, item, route = null, localOfflinePath = "/storage/emulated/0/Movies/ultron.mkv")
+        assertEquals("", lastDecisionUrl)
         assertEquals(PlexRouteTier.OFFLINE, offlinePlan.routeTier)
         assertTrue(offlinePlan.isOffline)
         assertEquals("/storage/emulated/0/Movies/ultron.mkv", offlinePlan.primaryUrl)
 
-        // 2. FORCE_DIRECT_PLAY over LAN_SMB -> plexsmb:// + HTTP fallback
+        // 2. FORCE_DIRECT_PLAY over LAN_SMB -> plexsmb:// + token-free HTTP fallback (auth sent via header)
+        lastDecisionUrl = ""
         val directPlaySmb = planner.planPlayback(cfg, item, route = smbRoute, modeOverride = PlexPlaybackMode.FORCE_DIRECT_PLAY)
+        assertEquals("", lastDecisionUrl)
         assertEquals(PlexRouteTier.LAN_SMB, directPlaySmb.routeTier)
         assertTrue(directPlaySmb.isDirectPlay)
         assertEquals("plexsmb://media/Movies/AgeOfUltron.mkv", directPlaySmb.primaryUrl)
-        assertEquals("http://192.168.0.50:32400/library/parts/900/170000/file.mkv?X-Plex-Token=srv-tok", directPlaySmb.fallbackUrl)
+        assertEquals("http://192.168.0.50:32400/library/parts/900/170000/file.mkv", directPlaySmb.fallbackUrl)
+        assertEquals("srv-tok", directPlaySmb.headers["X-Plex-Token"])
         assertEquals(1, directPlaySmb.externalSubtitles.size)
 
         // 3. FORCE_DIRECT_STREAM -> copy succeeds, subtitles=none enforced
+        lastDecisionUrl = ""
         val directStreamPlan = planner.planPlayback(cfg, item, route = wanRoute, modeOverride = PlexPlaybackMode.FORCE_DIRECT_STREAM)
         assertTrue(directStreamPlan.isDirectStream)
         assertTrue("subtitles=none" in lastDecisionUrl)
+        assertFalse("X-Plex-Token" in lastDecisionUrl)
         assertTrue("subtitles=none" in directStreamPlan.primaryUrl)
         assertTrue("directStream=1" in directStreamPlan.primaryUrl)
+        assertFalse("X-Plex-Token" in directStreamPlan.primaryUrl)
+        assertEquals("srv-tok", directStreamPlan.headers["X-Plex-Token"])
 
         // 3b. FORCE_DIRECT_STREAM -> fails closed if PMS tries to transcode video!
+        lastDecisionUrl = ""
         nextDecision = PlexTranscodeDecision(videoDecision = "transcode", generalDecisionText = "Video exceeds cap")
         assertFailsWith<PlexForceDirectStreamRejectedException> {
             planner.planPlayback(cfg, item, route = wanRoute, modeOverride = PlexPlaybackMode.FORCE_DIRECT_STREAM)
         }
+        assertTrue(lastDecisionUrl.isNotEmpty())
 
         // 4. AUTO over WAN when media bitrate (68 Mbps) > remoteMaxBitrateKbps (20 Mbps) -> CONTROLLED_TRANSCODE
+        lastDecisionUrl = ""
         val wanAutoPlan = planner.planPlayback(cfg, item, route = wanRoute, modeOverride = PlexPlaybackMode.AUTO)
+        assertTrue(lastDecisionUrl.isNotEmpty())
         assertTrue(wanAutoPlan.isTranscode)
         assertTrue("subtitles=none" in wanAutoPlan.primaryUrl)
         assertTrue("autoAdjustQuality=0" in wanAutoPlan.primaryUrl)
         assertTrue("maxVideoBitrate=10000" in wanAutoPlan.primaryUrl)
+        assertFalse("X-Plex-Token" in wanAutoPlan.primaryUrl)
+        assertEquals("srv-tok", wanAutoPlan.headers["X-Plex-Token"])
         assertEquals(1, wanAutoPlan.externalSubtitles.size)
-        assertTrue(wanAutoPlan.externalSubtitles[0].url.contains("/library/streams/3?X-Plex-Token=srv-tok"))
+        assertEquals("https://203-0-113-5.abc.plex.direct:32400/library/streams/3?encoding=utf-8", wanAutoPlan.externalSubtitles[0].url)
 
         // 5. CONTROLLED_TRANSCODE explicit
+        lastDecisionUrl = ""
         val controlled = planner.planPlayback(cfg, item, route = smbRoute, modeOverride = PlexPlaybackMode.CONTROLLED_TRANSCODE)
+        assertTrue(lastDecisionUrl.isNotEmpty())
         assertTrue(controlled.isTranscode)
         assertTrue("X-Plex-Client-Profile-Extra=" in controlled.primaryUrl)
         assertTrue("subtitles=none" in controlled.primaryUrl)
+        assertFalse("X-Plex-Token" in controlled.primaryUrl)
     }
 
     @Test
@@ -524,7 +555,7 @@ class V340CoreDataPlexTest {
         )
         assertEquals("tok-u2", plexCfg.effectiveTokenForUser(null))
         assertEquals("tok-u1", plexCfg.effectiveTokenForUser("u-1"))
-        assertEquals("srv-secret-1", plexCfg.effectiveTokenForUser("unknown"))
+        assertEquals("", plexCfg.effectiveTokenForUser("unknown"))
 
         memStore.setPlexConfig(plexCfg)
         assertEquals(plexCfg, memStore.getPlexConfig())

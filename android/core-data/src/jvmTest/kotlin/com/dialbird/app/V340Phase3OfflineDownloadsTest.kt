@@ -93,6 +93,8 @@ class V340Phase3OfflineDownloadsTest {
                                 .code(206)
                                 .message("Partial Content")
                                 .header("Content-Length", slice.size.toString())
+                                .header("Content-Range", "bytes $start-${fullVideo.size - 1}/${fullVideo.size}")
+                                .header("ETag", "\"plex-part-88\"")
                                 .body(slice.toResponseBody("video/x-matroska".toMediaType()))
                                 .build()
                         } else {
@@ -102,6 +104,7 @@ class V340Phase3OfflineDownloadsTest {
                                 .code(200)
                                 .message("OK")
                                 .header("Content-Length", fullVideo.size.toString())
+                                .header("ETag", "\"plex-part-88\"")
                                 .body(fullVideo.toResponseBody("video/x-matroska".toMediaType()))
                                 .build()
                         }
@@ -188,9 +191,18 @@ class V340Phase3OfflineDownloadsTest {
             assertEquals(PlexDownloadMode.ORIGINAL.name, enqueued.downloadMode)
             assertTrue("download=1" in enqueued.streamRef)
 
-            // Pre-seed .part file with first 10 bytes to verify HTTP 206 Range resume
-            val partFile = File(mgr.partPathFor(enqueued.localPath.toPath()).toString())
+            // Pre-seed .part file and matching .ckpt validator with first 10 bytes to verify strict HTTP 206 Range resume
+            val targetPath = enqueued.localPath.toPath()
+            val partFile = File(mgr.partPathFor(targetPath).toString())
             partFile.writeBytes(fullVideo.copyOfRange(0, 10))
+            VodDownloadManager.writeDownloadCheckpoint(
+                fileSystem = okio.FileSystem.SYSTEM,
+                ckptPath = mgr.checkpointPathFor(targetPath),
+                checkpoint = VodDownloadManager.Companion.VodDownloadCheckpoint(
+                    etag = "\"plex-part-88\"",
+                    totalBytes = fullVideo.size.toLong(),
+                ),
+            )
 
             val done = mgr.download(
                 downloadId = enqueued.downloadId,
@@ -207,8 +219,10 @@ class V340Phase3OfflineDownloadsTest {
             assertFalse(partFile.exists())
             assertEquals(fullVideo.decodeToString(), File(done.localPath).readBytes().decodeToString())
 
-            // Verify Range resume header was sent on video part
-            assertEquals("bytes=10-", recordedRequests.first { "/library/parts/88/file.mkv" in it.first }.second)
+            // Verify validated Range resume completed in a single 206 request without byte-0 restart
+            val partRequests = recordedRequests.filter { "/library/parts/88/file.mkv" in it.first }
+            assertEquals(1, partRequests.size)
+            assertEquals("bytes=10-", partRequests.single().second)
 
             // Verify .smi requested encoding=utf-8 & format=srt
             val smiReqUrl = recordedRequests.first { "/library/streams/101" in it.first }.first

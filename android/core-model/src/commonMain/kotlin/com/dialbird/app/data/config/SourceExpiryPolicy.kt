@@ -22,8 +22,14 @@ object SourceExpiryPolicy {
 
     private val ISO_DATE_REGEX = Regex("""^(\d{4})-(\d{2})-(\d{2})$""")
 
-    fun sanitizeEpochSec(epochSec: Long?): Long? =
-        epochSec?.takeIf { it in MIN_VALID_EPOCH_SEC..MAX_VALID_EPOCH_SEC }
+    fun sanitizeEpochSec(epochSec: Long?): Long? {
+        if (epochSec == null) return null
+        if (epochSec in MIN_VALID_EPOCH_SEC..MAX_VALID_EPOCH_SEC) return epochSec
+        // Normalize millisecond epoch timestamps emitted by some providers into epoch seconds.
+        val asSec = epochSec / 1_000L
+        if (asSec in MIN_VALID_EPOCH_SEC..MAX_VALID_EPOCH_SEC) return asSec
+        return null
+    }
 
     fun isManualOverride(manualExpiryEpochSec: Long?): Boolean =
         sanitizeEpochSec(manualExpiryEpochSec) != null
@@ -31,7 +37,7 @@ object SourceExpiryPolicy {
     fun effectiveExpiryEpochSec(
         manualExpiryEpochSec: Long?,
         providerExpiryEpochSec: Long?,
-    ): Long? = sanitizeEpochSec(manualExpiryEpochSec) ?: providerExpiryEpochSec?.takeIf { it > 0L }
+    ): Long? = sanitizeEpochSec(manualExpiryEpochSec) ?: sanitizeEpochSec(providerExpiryEpochSec)
 
     fun parseIsoDate(raw: String): LocalDate? {
         val match = ISO_DATE_REGEX.matchEntire(raw.trim()) ?: return null
@@ -91,7 +97,7 @@ object SourceExpiryPolicy {
         expiryEpochSec: Long?,
         nowEpochSec: Long = Clock.System.now().epochSeconds,
     ): SourceExpiryStatus {
-        val target = expiryEpochSec?.takeIf { it > 0L } ?: return SourceExpiryStatus.NONE
+        val target = sanitizeEpochSec(expiryEpochSec) ?: return SourceExpiryStatus.NONE
         val remainingSec = target - nowEpochSec
         return when {
             remainingSec <= 0L -> SourceExpiryStatus.EXPIRED

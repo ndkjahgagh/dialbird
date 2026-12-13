@@ -13,7 +13,7 @@ class StorageSinkException(
     cause: Throwable? = null,
 ) : IOException(message, cause)
 
-class SmbEncryptionRequiredException(
+open class SmbEncryptionRequiredException(
     message: String,
     cause: Throwable? = null,
 ) : IOException(message, cause)
@@ -93,12 +93,7 @@ object SmbRecordingStorage : SmbRecordingStorageBase() {
         "169.254.169.254",
         "100.100.100.200",
     )
-    private val AWS_IPV6_METADATA_BYTES = byteArrayOf(
-        0xFD.toByte(), 0x00, 0x0E, 0xC2.toByte(),
-        0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x02, 0x54,
-    )
+    private val WIN32_RESERVED_DEVICE_RE = Regex("""^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$""", RegexOption.IGNORE_CASE)
     private val HEX_CHARS = "0123456789abcdef".toCharArray()
     private val HEX_UPPER = "0123456789ABCDEF".toCharArray()
     private val DISALLOWED_FILENAME_CHAR_RE = Regex("""[^A-Za-z0-9._\- ()]+""")
@@ -200,6 +195,62 @@ object SmbRecordingStorage : SmbRecordingStorageBase() {
             return resolved.all { isAllowedLanAddressBytes(it) }
         }
         return LanHostAddressPolicy.isAllowedLanHostString(normalized)
+    }
+
+    internal sealed class PinnedLanHostResult {
+        data class Pinned(val hostAndPort: String) : PinnedLanHostResult()
+        data object NonLanHost : PinnedLanHostResult()
+        data object Unresolved : PinnedLanHostResult()
+    }
+
+    private fun formatPinnedIpHostAndPort(bytes: ByteArray, port: Int): String? {
+        val ipLiteral = when (bytes.size) {
+            4 -> "${bytes[0].toInt() and 0xFF}.${bytes[1].toInt() and 0xFF}.${bytes[2].toInt() and 0xFF}.${bytes[3].toInt() and 0xFF}"
+            16 -> formatJavaCanonicalIpv6(bytes).takeIf { it.isNotEmpty() } ?: return null
+            else -> return null
+        }
+        return if (port == DEFAULT_SMB_PORT) {
+            ipLiteral
+        } else if (':' in ipLiteral) {
+            "[$ipLiteral]:$port"
+        } else {
+            "$ipLiteral:$port"
+        }
+    }
+
+    internal fun resolveAndPinLanHostWithResolver(
+        rawHost: String,
+        resolver: (String) -> List<ByteArray>?,
+    ): PinnedLanHostResult {
+        val parsed = parseHostAndPort(rawHost) ?: return PinnedLanHostResult.NonLanHost
+        val normalized = parsed.host
+        if (normalized in BLOCKED_HOSTNAMES) return PinnedLanHostResult.NonLanHost
+
+        DialbirdIpUtils.parseFlexibleIpv4Literal(normalized)?.let { bytes ->
+            if (!isAllowedLanAddressBytes(bytes)) return PinnedLanHostResult.NonLanHost
+            val formatted = formatPinnedIpHostAndPort(bytes, parsed.port) ?: return PinnedLanHostResult.NonLanHost
+            return PinnedLanHostResult.Pinned(formatted)
+        }
+
+        if (':' in normalized) {
+            val bytes = DialbirdIpUtils.parseIpv6Literal(normalized) ?: return PinnedLanHostResult.NonLanHost
+            if (!isAllowedLanAddressBytes(bytes)) return PinnedLanHostResult.NonLanHost
+            val formatted = formatPinnedIpHostAndPort(bytes, parsed.port) ?: return PinnedLanHostResult.NonLanHost
+            return PinnedLanHostResult.Pinned(formatted)
+        }
+
+        if (!HOSTNAME_RE.matches(normalized)) return PinnedLanHostResult.NonLanHost
+
+        val resolved = resolver(normalized)?.takeIf { it.isNotEmpty() }
+            ?: return if (LanHostAddressPolicy.isAllowedLanHostString(normalized)) {
+                PinnedLanHostResult.Unresolved
+            } else {
+                PinnedLanHostResult.NonLanHost
+            }
+        if (!resolved.all { isAllowedLanAddressBytes(it) }) return PinnedLanHostResult.NonLanHost
+        val chosen = resolved.firstOrNull { it.size == 4 } ?: resolved.first()
+        val formatted = formatPinnedIpHostAndPort(chosen, parsed.port) ?: return PinnedLanHostResult.NonLanHost
+        return PinnedLanHostResult.Pinned(formatted)
     }
 
     fun isAllowedLanSmbHost(host: String): Boolean =
@@ -324,13 +375,23 @@ object SmbRecordingStorage : SmbRecordingStorageBase() {
                 if (ch.category != CharCategory.NON_SPACING_MARK) append(ch)
             }
         }
-        return strippedMarks
+        var cleaned = strippedMarks
             .replace(DISALLOWED_FILENAME_CHAR_RE, "_")
             .replace("..", "_")
             .replace(MULTI_UNDERSCORE_RE, "_")
             .trim('_', ' ', '.')
             .take(maxLen)
             .ifBlank { fallback }
+        val stem = cleaned.substringBefore('.').trimEnd(' ')
+        if (WIN32_RESERVED_DEVICE_RE.matches(stem)) {
+            val prefixed = "rec_$cleaned"
+            cleaned = if (prefixed.length <= maxLen) {
+                prefixed
+            } else {
+                prefixed.take(maxLen).trimEnd('_', ' ', '.').ifBlank { fallback }
+            }
+        }
+        return cleaned
     }
 
     internal fun sanitizeFileName(raw: String): String {

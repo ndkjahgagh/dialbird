@@ -15,6 +15,7 @@ import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.player.AfrMode
 import com.dialbird.app.player.AfrScope
 import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.sports.EspnFetchSnapshot
 import com.dialbird.app.vm.core.EspnFetcher
@@ -111,6 +112,13 @@ class Wave6BDesktopOsIntegrationTest {
         winInhibitor.setPlaybackActive(false)
         assertEquals(2, winCalls.size)
         assertEquals(DesktopPowerInhibitor.ES_CONTINUOUS, winCalls[1])
+        // System-only wake (hidden-to-tray background audio) omits ES_DISPLAY_REQUIRED
+        winInhibitor.setPlaybackActive(displayActive = false, systemActive = true)
+        assertEquals(3, winCalls.size)
+        assertEquals(
+            DesktopPowerInhibitor.ES_CONTINUOUS or DesktopPowerInhibitor.ES_SYSTEM_REQUIRED,
+            winCalls[2],
+        )
         winInhibitor.close()
 
         // macOS caffeinate child process lifecycle
@@ -134,53 +142,100 @@ class Wave6BDesktopOsIntegrationTest {
         assertTrue(macProc.destroyed)
         macInhibitor.close()
 
-        // Linux fallback to D-Bus ScreenSaver.Inhibit + UnInhibit when systemd-inhibit exits immediately
+        // Linux long-lived inhibitor: systemd-inhibit fails -> falls back to persistent python3 D-Bus helper with READY handshake
         val linuxCommands = ArrayList<List<String>>()
+        lateinit var pythonProc: FakeProcess
         val linuxInhibitor = DesktopPowerInhibitor(
             os = DesktopOs.LINUX,
             backend = DesktopPowerInhibitor.LinuxPowerInhibitorBackend(
                 processStarter = { cmd ->
                     linuxCommands.add(cmd)
-                    when {
-                        cmd.first() == "systemd-inhibit" -> FakeProcess(stayAlive = false, exitCode = 1)
-                        cmd.contains("org.freedesktop.ScreenSaver.Inhibit") ->
-                            FakeProcess(stayAlive = false, exitCode = 0, stdout = "(uint32 98765,)\n")
-                        else -> FakeProcess(stayAlive = false, exitCode = 0)
+                    when (cmd.first()) {
+                        "systemd-inhibit" -> FakeProcess(stayAlive = false, exitCode = 1)
+                        "python3" -> FakeProcess(
+                            stayAlive = true,
+                            exitCode = 0,
+                            stdout = "READY\n",
+                            exitOnStdinClose = true,
+                        ).also { pythonProc = it }
+                        else -> FakeProcess(stayAlive = false, exitCode = 1)
                     }
                 },
             ),
         )
         linuxInhibitor.acquire()
         assertTrue(linuxInhibitor.isInhibited)
+        assertTrue(linuxCommands.any { it.first() == "python3" })
+        assertFalse("Must never invoke broken short-lived gdbus ScreenSaver.Inhibit", linuxCommands.any { it.first() == "gdbus" })
         linuxInhibitor.release()
         assertFalse(linuxInhibitor.isInhibited)
-        assertTrue(linuxCommands.any { it.contains("org.freedesktop.ScreenSaver.Inhibit") })
-        assertTrue(linuxCommands.any { it.contains("org.freedesktop.ScreenSaver.UnInhibit") && it.contains("98765") })
+        assertTrue("stdin EOF must close Python helper cleanly before SIGTERM", pythonProc.stdinClosed)
+        assertFalse("Clean stdin-EOF exit must not require SIGTERM destroy()", pythonProc.destroyed)
         linuxInhibitor.close()
     }
 
     @Test
     fun shouldInhibitDesktopSleepTracksPlaybackPauseCastAndMultiView() {
         val ch = ChannelEntity(channelId = "ch1", sourceId = "src1", title = "ESPN", streamRef = "http://x")
+        val activeSlot0 = mapOf(
+            0 to PlayerSlotState(
+                slotId = 0,
+                status = SlotPlaybackStatus.READY,
+                playWhenReady = true,
+                isPlaying = true,
+                hasMediaItem = true,
+            ),
+        )
+        val bufferingSlot0 = mapOf(
+            0 to PlayerSlotState(
+                slotId = 0,
+                status = SlotPlaybackStatus.BUFFERING,
+                playWhenReady = true,
+                isPlaying = false,
+                hasMediaItem = true,
+            ),
+        )
+        val endedSlot0 = mapOf(
+            0 to PlayerSlotState(
+                slotId = 0,
+                status = SlotPlaybackStatus.ENDED,
+                playWhenReady = true,
+                isPlaying = false,
+                hasMediaItem = true,
+            ),
+        )
+        val errorSlot0 = mapOf(
+            0 to PlayerSlotState(
+                slotId = 0,
+                status = SlotPlaybackStatus.ERROR,
+                playWhenReady = true,
+                isPlaying = false,
+                hasMediaItem = true,
+            ),
+        )
         val playingSingle = MainUiState(singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true, isPaused = false))
-        assertTrue(DesktopPowerInhibitor.shouldInhibitDesktopSleep(playingSingle, emptyMap()))
+        assertTrue(DesktopPowerInhibitor.shouldInhibitDesktopSleep(playingSingle, activeSlot0))
+        assertTrue(DesktopPowerInhibitor.shouldInhibitDesktopSleep(playingSingle, bufferingSlot0))
+        assertFalse("ENDED VOD must not hold display awake", DesktopPowerInhibitor.shouldInhibitDesktopSleep(playingSingle, endedSlot0))
+        assertFalse("ERROR VOD must not hold display awake", DesktopPowerInhibitor.shouldInhibitDesktopSleep(playingSingle, errorSlot0))
+        assertFalse("Idle/missing slot must not hold display awake", DesktopPowerInhibitor.shouldInhibitDesktopSleep(playingSingle, emptyMap()))
+        // Hidden to tray with background live audio: display can sleep, system stays awake
+        assertFalse(DesktopPowerInhibitor.shouldInhibitDesktopSleep(playingSingle, activeSlot0, windowVisible = false))
+        assertTrue(DesktopPowerInhibitor.shouldInhibitDesktopSystemSleep(playingSingle, activeSlot0))
 
         val pausedSingle = MainUiState(singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true, isPaused = true))
-        assertFalse(DesktopPowerInhibitor.shouldInhibitDesktopSleep(pausedSingle, emptyMap()))
+        assertFalse(DesktopPowerInhibitor.shouldInhibitDesktopSleep(pausedSingle, activeSlot0))
+        assertFalse(DesktopPowerInhibitor.shouldInhibitDesktopSystemSleep(pausedSingle, activeSlot0))
 
         val castingSingle = playingSingle.copy(cast = CastSessionUiState(connectionState = CastConnectionState.CONNECTED))
-        assertFalse(DesktopPowerInhibitor.shouldInhibitDesktopSleep(castingSingle, emptyMap()))
+        assertFalse(DesktopPowerInhibitor.shouldInhibitDesktopSleep(castingSingle, activeSlot0))
+        assertFalse(DesktopPowerInhibitor.shouldInhibitDesktopSystemSleep(castingSingle, activeSlot0))
 
         val multiViewPlaying = MainUiState(
             activeSection = NavSection.MULTI_VIEW,
             multiView = MultiViewUiState(tileChannels = listOf(ch)),
         )
-        assertTrue(
-            DesktopPowerInhibitor.shouldInhibitDesktopSleep(
-                multiViewPlaying,
-                mapOf(0 to PlayerSlotState(slotId = 0, isPlaying = true, hasMediaItem = true)),
-            ),
-        )
+        assertTrue(DesktopPowerInhibitor.shouldInhibitDesktopSleep(multiViewPlaying, activeSlot0))
         assertFalse(DesktopPowerInhibitor.shouldInhibitDesktopSleep(multiViewPlaying, emptyMap()))
     }
 
@@ -572,11 +627,24 @@ class Wave6BDesktopOsIntegrationTest {
         private val stayAlive: Boolean,
         private val exitCode: Int,
         stdout: String = "",
+        private val exitOnStdinClose: Boolean = false,
     ) : Process() {
         private val alive = AtomicBoolean(stayAlive)
-        var destroyed = false
+        private val exitedLatch = CountDownLatch(if (stayAlive) 1 else 0)
+        @Volatile var destroyed = false
             private set
-        private val out = ByteArrayOutputStream()
+        @Volatile var stdinClosed = false
+            private set
+        private val out = object : ByteArrayOutputStream() {
+            override fun close() {
+                super.close()
+                stdinClosed = true
+                if (exitOnStdinClose) {
+                    alive.set(false)
+                    exitedLatch.countDown()
+                }
+            }
+        }
         private val inp = ByteArrayInputStream(stdout.toByteArray(Charsets.UTF_8))
 
         override fun getOutputStream(): OutputStream = out
@@ -584,17 +652,21 @@ class Wave6BDesktopOsIntegrationTest {
         override fun getErrorStream(): InputStream = ByteArrayInputStream(ByteArray(0))
         override fun waitFor(): Int {
             alive.set(false)
+            exitedLatch.countDown()
             return exitCode
         }
-        override fun waitFor(timeout: Long, unit: TimeUnit): Boolean = !alive.get()
+        override fun waitFor(timeout: Long, unit: TimeUnit): Boolean =
+            if (!alive.get()) true else exitedLatch.await(timeout, unit)
         override fun exitValue(): Int = exitCode
         override fun destroy() {
             destroyed = true
             alive.set(false)
+            exitedLatch.countDown()
         }
         override fun destroyForcibly(): Process {
             destroyed = true
             alive.set(false)
+            exitedLatch.countDown()
             return this
         }
         override fun isAlive(): Boolean = alive.get()

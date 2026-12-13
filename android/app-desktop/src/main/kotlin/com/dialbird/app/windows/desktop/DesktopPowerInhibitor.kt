@@ -5,6 +5,7 @@ import com.dialbird.app.NavSection
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.detectDesktopOs
 import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.sun.jna.Native
 import com.sun.jna.Platform
 import com.sun.jna.win32.StdCallLibrary
@@ -12,8 +13,12 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.BufferedReader
 import java.io.Closeable
+import java.io.InputStreamReader
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -22,48 +27,88 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Cross-OS desktop power/display sleep inhibitor for active media playback.
  *
- * - **Windows:** `kernel32.dll!SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)`
- *   executed on a dedicated single-threaded daemon executor so acquire & release run on the exact same Win32 thread.
- * - **macOS:** bounded `caffeinate -disu -w <pid>` child process destroyed cleanly on release & shutdown hook.
- * - **Linux:** `systemd-inhibit --what=idle:sleep` child process (or `gdbus` `org.freedesktop.ScreenSaver.Inhibit`/`UnInhibit`)
- *   with bounded timeout guards and shutdown hook cleanup.
+ * All acquire/release/close backend transitions execute on a single dedicated daemon owner thread so Win32
+ * thread-affine `SetThreadExecutionState` calls always run on the exact same OS thread without redundant
+ * nested executors.
+ *
+ * - **Windows:** `kernel32.dll!SetThreadExecutionState` with `ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED`
+ *   for visible playback, `ES_CONTINUOUS | ES_SYSTEM_REQUIRED` for hidden-to-tray background audio, and
+ *   `ES_CONTINUOUS` on release.
+ * - **macOS:** bounded `caffeinate` child process (`-disu` for display+system, `-is` for system-only) with
+ *   stdout/stderr discarded and clean shutdown hook teardown.
+ * - **Linux:** long-lived `systemd-inhibit` (`--what=idle:sleep` or `--what=sleep`) or persistent `python3`
+ *   session-bus `ScreenSaver.Inhibit` helper with an explicit stdout `READY` handshake, stderr discarded, and a
+ *   stdin-EOF grace period before `SIGTERM`.
  */
 class DesktopPowerInhibitor(
     val os: DesktopOs = detectDesktopOs(),
     private val backend: PowerInhibitorBackend = defaultBackendForOs(os),
 ) : Closeable {
 
+    enum class InhibitionLevel {
+        NONE,
+        SYSTEM_ONLY,
+        DISPLAY_AND_SYSTEM,
+    }
+
     interface PowerInhibitorBackend : Closeable {
         fun acquire(): Boolean
+        fun acquire(level: InhibitionLevel): Boolean = when (level) {
+            InhibitionLevel.NONE -> {
+                release()
+                false
+            }
+            InhibitionLevel.SYSTEM_ONLY, InhibitionLevel.DISPLAY_AND_SYSTEM -> acquire()
+        }
         fun release()
         override fun close() {
             release()
         }
     }
 
-    private val lock = Any()
     private val closed = AtomicBoolean(false)
-    private val asyncExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "dialbird-power-inhibitor-owner").apply { isDaemon = true }
+
+    @Volatile
+    private var ownerThread: Thread? = null
+
+    private val ownerExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "dialbird-power-inhibitor-owner").apply {
+            isDaemon = true
+            ownerThread = this
+        }
     }
-    private val asyncDispatcher = asyncExecutor.asCoroutineDispatcher()
+    private val ownerDispatcher = ownerExecutor.asCoroutineDispatcher()
     private val asyncMutex = Mutex()
+
+    @Volatile
+    var inhibitionLevel: InhibitionLevel = InhibitionLevel.NONE
+        private set
 
     @Volatile
     var isInhibited: Boolean = false
         private set
 
     /**
-     * Serializes power-inhibitor acquire/release off the AWT Event Dispatch Thread on a dedicated
+     * Serializes power-inhibitor acquire/release off the AWT Event Dispatch Thread on the dedicated
      * single-thread background owner.
      */
     suspend fun updatePlaybackActive(active: Boolean) {
-        if (closed.get() || asyncExecutor.isShutdown) return
+        updatePlaybackActive(displayActive = active, systemActive = active)
+    }
+
+    /**
+     * Updates display and system sleep inhibition independently so hidden-to-tray background audio can
+     * hold system-only wake (`ES_SYSTEM_REQUIRED` / `caffeinate -is` / `systemd-inhibit --what=sleep`)
+     * without holding display wake (`ES_DISPLAY_REQUIRED`).
+     */
+    suspend fun updatePlaybackActive(displayActive: Boolean, systemActive: Boolean = displayActive) {
+        if (closed.get() || ownerExecutor.isShutdown) return
+        val targetLevel = resolveLevel(displayActive = displayActive, systemActive = systemActive)
         try {
-            withContext(asyncDispatcher) {
+            withContext(ownerDispatcher) {
                 asyncMutex.withLock {
                     if (!closed.get()) {
-                        setPlaybackActive(active)
+                        applyLevelOnOwnerThread(targetLevel)
                     }
                 }
             }
@@ -73,16 +118,49 @@ class DesktopPowerInhibitor(
     }
 
     fun setPlaybackActive(active: Boolean) {
+        setPlaybackActive(displayActive = active, systemActive = active)
+    }
+
+    fun setPlaybackActive(displayActive: Boolean, systemActive: Boolean) {
         if (closed.get()) return
-        synchronized(lock) {
-            if (closed.get()) return
-            if (active == isInhibited) return
-            if (active) {
-                isInhibited = runCatching { backend.acquire() }.getOrDefault(false)
-            } else {
+        val targetLevel = resolveLevel(displayActive = displayActive, systemActive = systemActive)
+        if (Thread.currentThread() === ownerThread) {
+            applyLevelOnOwnerThread(targetLevel)
+            return
+        }
+        if (ownerExecutor.isShutdown) return
+        try {
+            val future = ownerExecutor.submit(Callable {
+                if (!closed.get()) {
+                    applyLevelOnOwnerThread(targetLevel)
+                }
+            })
+            future.get(OWNER_TASK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun applyLevelOnOwnerThread(targetLevel: InhibitionLevel) {
+        if (closed.get()) return
+        if (targetLevel == inhibitionLevel) return
+        if (targetLevel == InhibitionLevel.NONE) {
+            runCatching { backend.release() }
+            inhibitionLevel = InhibitionLevel.NONE
+            isInhibited = false
+            return
+        }
+        val ok = runCatching { backend.acquire(targetLevel) }.getOrDefault(false)
+        if (ok) {
+            inhibitionLevel = targetLevel
+            isInhibited = true
+        } else {
+            if (inhibitionLevel != InhibitionLevel.NONE) {
                 runCatching { backend.release() }
-                isInhibited = false
             }
+            inhibitionLevel = InhibitionLevel.NONE
+            isInhibited = false
         }
     }
 
@@ -92,15 +170,26 @@ class DesktopPowerInhibitor(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        synchronized(lock) {
-            if (isInhibited) {
+        val cleanup = Runnable {
+            if (inhibitionLevel != InhibitionLevel.NONE) {
                 runCatching { backend.release() }
+                inhibitionLevel = InhibitionLevel.NONE
                 isInhibited = false
             }
             runCatching { backend.close() }
         }
-        asyncExecutor.shutdownNow()
-        runCatching { asyncDispatcher.close() }
+        if (Thread.currentThread() === ownerThread) {
+            cleanup.run()
+        } else if (!ownerExecutor.isShutdown) {
+            try {
+                ownerExecutor.submit(cleanup).get(CLOSE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } catch (_: Throwable) {
+            }
+        }
+        ownerExecutor.shutdownNow()
+        runCatching { ownerDispatcher.close() }
     }
 
     internal interface Kernel32Power : StdCallLibrary {
@@ -114,12 +203,14 @@ class DesktopPowerInhibitor(
         }
     }
 
+    /**
+     * Win32 `SetThreadExecutionState` backend. Executed directly on [DesktopPowerInhibitor]'s single owner
+     * thread (avoiding a redundant second single-thread executor).
+     */
     internal class WindowsPowerInhibitorBackend(
         private val setExecutionStateFn: ((Int) -> Int)? = null,
     ) : PowerInhibitorBackend {
-        private val threadExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "dialbird-win32-power-inhibitor").apply { isDaemon = true }
-        }
+        private var active = false
 
         private fun invokeState(flags: Int): Int {
             val custom = setExecutionStateFn
@@ -128,25 +219,32 @@ class DesktopPowerInhibitor(
             return k32.SetThreadExecutionState(flags)
         }
 
-        override fun acquire(): Boolean = runCatching {
-            val future = threadExecutor.submit(Callable {
-                invokeState(ES_CONTINUOUS or ES_DISPLAY_REQUIRED or ES_SYSTEM_REQUIRED) != 0
-            })
-            future.get(1_500L, TimeUnit.MILLISECONDS)
-        }.getOrDefault(false)
+        override fun acquire(): Boolean = acquire(InhibitionLevel.DISPLAY_AND_SYSTEM)
+
+        override fun acquire(level: InhibitionLevel): Boolean {
+            if (level == InhibitionLevel.NONE) {
+                release()
+                return false
+            }
+            val flags = when (level) {
+                InhibitionLevel.DISPLAY_AND_SYSTEM -> ES_CONTINUOUS or ES_DISPLAY_REQUIRED or ES_SYSTEM_REQUIRED
+                InhibitionLevel.SYSTEM_ONLY -> ES_CONTINUOUS or ES_SYSTEM_REQUIRED
+                InhibitionLevel.NONE -> ES_CONTINUOUS
+            }
+            val ok = runCatching { invokeState(flags) != 0 }.getOrDefault(false)
+            active = ok
+            return ok
+        }
 
         override fun release() {
-            runCatching {
-                val future = threadExecutor.submit(Callable {
-                    invokeState(ES_CONTINUOUS)
-                })
-                future.get(1_000L, TimeUnit.MILLISECONDS)
-            }
+            active = false
+            runCatching { invokeState(ES_CONTINUOUS) }
         }
 
         override fun close() {
-            release()
-            threadExecutor.shutdownNow()
+            if (active) {
+                release()
+            }
         }
     }
 
@@ -154,23 +252,45 @@ class DesktopPowerInhibitor(
         private val pidProvider: () -> Long = { ProcessHandle.current().pid() },
         private val processStarter: (List<String>) -> Process = { cmd ->
             ProcessBuilder(cmd)
-                .redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
                 .start()
         },
         private val shutdownTimeoutMs: Long = 500L,
     ) : PowerInhibitorBackend {
         private val lock = Any()
         private var process: Process? = null
+        private var activeLevel: InhibitionLevel = InhibitionLevel.NONE
         private var shutdownHook: Thread? = null
 
-        override fun acquire(): Boolean = synchronized(lock) {
-            if (process?.isAlive == true) return@synchronized true
-            val pid = pidProvider().coerceAtLeast(1L)
-            val cmd = listOf("caffeinate", "-disu", "-w", pid.toString())
-            val proc = runCatching { processStarter(cmd) }.getOrNull() ?: return@synchronized false
-            process = proc
-            registerShutdownHookLocked()
-            true
+        override fun acquire(): Boolean = acquire(InhibitionLevel.DISPLAY_AND_SYSTEM)
+
+        override fun acquire(level: InhibitionLevel): Boolean {
+            if (level == InhibitionLevel.NONE) {
+                release()
+                return false
+            }
+            var procToReplace: Process? = null
+            synchronized(lock) {
+                if (process?.isAlive == true && activeLevel == level) return true
+                procToReplace = process
+                process = null
+                activeLevel = InhibitionLevel.NONE
+            }
+            if (procToReplace != null) {
+                destroyBoundedProcess(procToReplace, shutdownTimeoutMs)
+            }
+            synchronized(lock) {
+                val pid = pidProvider().coerceAtLeast(1L)
+                val flags = if (level == InhibitionLevel.DISPLAY_AND_SYSTEM) "-disu" else "-is"
+                val cmd = listOf("caffeinate", flags, "-w", pid.toString())
+                val proc = runCatching { processStarter(cmd) }.getOrNull() ?: return false
+                runCatching { proc.outputStream.close() }
+                process = proc
+                activeLevel = level
+                registerShutdownHookLocked()
+                return true
+            }
         }
 
         override fun release() {
@@ -179,6 +299,7 @@ class DesktopPowerInhibitor(
             synchronized(lock) {
                 procToStop = process
                 process = null
+                activeLevel = InhibitionLevel.NONE
                 hookToRemove = shutdownHook
                 shutdownHook = null
             }
@@ -194,6 +315,7 @@ class DesktopPowerInhibitor(
                 val proc = synchronized(lock) {
                     val p = process
                     process = null
+                    activeLevel = InhibitionLevel.NONE
                     shutdownHook = null
                     p
                 }
@@ -205,53 +327,183 @@ class DesktopPowerInhibitor(
         }
     }
 
+    /**
+     * Long-lived Linux sleep inhibitor.
+     *
+     * Uses `systemd-inhibit` wrapping `sh -c "printf 'READY\n'; exec cat"` (primary) and a persistent `python3`
+     * `org.freedesktop.ScreenSaver.Inhibit` helper (secondary for display+system). Both emit a `READY` line on
+     * stdout ONLY after the OS inhibitor lock is acquired, discard stderr to prevent pipe stalls, and release
+     * cleanly on stdin EOF before falling back to bounded `SIGTERM`/`SIGKILL`.
+     */
     internal class LinuxPowerInhibitorBackend(
         private val processStarter: (List<String>) -> Process = { cmd ->
             ProcessBuilder(cmd)
-                .redirectErrorStream(true)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
                 .start()
         },
         private val commandTimeoutMs: Long = 1_500L,
+        private val graceExitTimeoutMs: Long = 300L,
         private val shutdownTimeoutMs: Long = 500L,
     ) : PowerInhibitorBackend {
         private val lock = Any()
-        private var systemdProcess: Process? = null
-        private var screenSaverCookie: Long? = null
+        private var activeProcess: Process? = null
+        private var activeLevel: InhibitionLevel = InhibitionLevel.NONE
         private var shutdownHook: Thread? = null
 
-        override fun acquire(): Boolean = synchronized(lock) {
-            if (systemdProcess?.isAlive == true || screenSaverCookie != null) {
-                return@synchronized true
+        override fun acquire(): Boolean = acquire(InhibitionLevel.DISPLAY_AND_SYSTEM)
+
+        override fun acquire(level: InhibitionLevel): Boolean {
+            if (level == InhibitionLevel.NONE) {
+                release()
+                return false
             }
-            // Primary: systemd-inhibit holding an open long-lived child process so release/crash immediately drops the inhibitor.
-            val systemdCmd = listOf(
-                "systemd-inhibit",
-                "--what=idle:sleep",
-                "--who=Dialbird",
-                "--why=Media playback",
-                "--mode=block",
-                "sleep",
-                "infinity",
-            )
-            val proc = runCatching { processStarter(systemdCmd) }.getOrNull()
-            if (proc != null) {
-                // Brief check that systemd-inhibit didn't fail immediately (e.g. missing binary or polkit rejection).
-                val exitedEarly = try {
-                    proc.waitFor(120L, TimeUnit.MILLISECONDS)
+            var oldProc: Process? = null
+            synchronized(lock) {
+                if (activeProcess?.isAlive == true && activeLevel == level) {
+                    return true
+                }
+                oldProc = activeProcess
+                activeProcess = null
+                activeLevel = InhibitionLevel.NONE
+            }
+            if (oldProc != null) {
+                stopInhibitorProcess(oldProc)
+            }
+
+            synchronized(lock) {
+                // Primary: long-lived systemd-inhibit with explicit stdout READY handshake and stdin-EOF exit.
+                val what = if (level == InhibitionLevel.DISPLAY_AND_SYSTEM) "idle:sleep" else "sleep"
+                val systemdCmd = listOf(
+                    "systemd-inhibit",
+                    "--what=$what",
+                    "--who=Dialbird",
+                    "--why=Media playback",
+                    "--mode=block",
+                    "sh",
+                    "-c",
+                    "printf 'READY\\n'; exec cat",
+                )
+                startAndAwaitReady(systemdCmd)?.let { proc ->
+                    activeProcess = proc
+                    activeLevel = level
+                    registerShutdownHookLocked()
+                    return true
+                }
+
+                // Secondary (display+system only): persistent Python session-bus ScreenSaver.Inhibit keeping
+                // the D-Bus connection open until stdin EOF, then calling UnInhibit cleanly.
+                if (level == InhibitionLevel.DISPLAY_AND_SYSTEM) {
+                    val pythonCmd = listOf("python3", "-u", "-c", PYTHON_SCREENSAVER_INHIBIT_SCRIPT)
+                    startAndAwaitReady(pythonCmd)?.let { proc ->
+                        activeProcess = proc
+                        activeLevel = level
+                        registerShutdownHookLocked()
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+
+        private fun startAndAwaitReady(cmd: List<String>): Process? {
+            val proc = runCatching { processStarter(cmd) }.getOrNull() ?: return null
+            val readyLatch = CountDownLatch(1)
+            val readySeen = AtomicBoolean(false)
+            // Single daemon reader: signals READY handshake, then drains any residual stdout until EOF.
+            Thread({
+                try {
+                    BufferedReader(InputStreamReader(proc.inputStream, StandardCharsets.UTF_8)).use { br ->
+                        while (true) {
+                            val line = br.readLine() ?: break
+                            if (!readySeen.get() && line.trim() == READY_TOKEN) {
+                                readySeen.set(true)
+                                readyLatch.countDown()
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    readyLatch.countDown()
+                }
+            }, "dialbird-linux-inhibit-stdout").apply {
+                isDaemon = true
+                start()
+            }
+
+            val signaled = try {
+                readyLatch.await(commandTimeoutMs.coerceAtLeast(100L), TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
+            }
+            if (signaled && readySeen.get() && proc.isAlive) {
+                return proc
+            }
+            stopInhibitorProcess(proc)
+            return null
+        }
+
+        override fun release() {
+            val procToStop: Process?
+            val hookToRemove: Thread?
+            synchronized(lock) {
+                procToStop = activeProcess
+                activeProcess = null
+                activeLevel = InhibitionLevel.NONE
+                hookToRemove = shutdownHook
+                shutdownHook = null
+            }
+            if (hookToRemove != null) {
+                runCatching { Runtime.getRuntime().removeShutdownHook(hookToRemove) }
+            }
+            if (procToStop != null) {
+                stopInhibitorProcess(procToStop)
+            }
+        }
+
+        private fun stopInhibitorProcess(proc: Process) {
+            try {
+                // Close stdin first and give the helper a brief grace wait so UnInhibit() / clean exit completes.
+                runCatching { proc.outputStream.close() }
+                val exitedCleanly = try {
+                    proc.waitFor(graceExitTimeoutMs.coerceAtLeast(50L), TimeUnit.MILLISECONDS)
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                     false
                 }
-                if (!exitedEarly && proc.isAlive) {
-                    systemdProcess = proc
-                    registerShutdownHookLocked()
-                    return@synchronized true
+                if (!exitedCleanly && proc.isAlive) {
+                    destroyBoundedProcess(proc, shutdownTimeoutMs)
+                } else {
+                    closeProcessStreamsQuietly(proc)
                 }
+            } catch (_: Throwable) {
                 destroyBoundedProcess(proc, shutdownTimeoutMs)
             }
+        }
 
-            // Secondary: persistent Python session-bus ScreenSaver.Inhibit keeping the D-Bus connection open until EOF/SIGTERM.
-            val pythonDbusScript = """
+        private fun registerShutdownHookLocked() {
+            if (shutdownHook != null) return
+            val hook = Thread({
+                val proc = synchronized(lock) {
+                    val p = activeProcess
+                    activeProcess = null
+                    activeLevel = InhibitionLevel.NONE
+                    shutdownHook = null
+                    p
+                }
+                if (proc != null) {
+                    stopInhibitorProcess(proc)
+                }
+            }, "dialbird-linux-inhibit-cleanup").apply { isDaemon = true }
+            if (runCatching { Runtime.getRuntime().addShutdownHook(hook) }.isSuccess) {
+                shutdownHook = hook
+            }
+        }
+
+        internal companion object {
+            const val READY_TOKEN = "READY"
+
+            val PYTHON_SCREENSAVER_INHIBIT_SCRIPT = """
                 import sys
                 try:
                     import gi
@@ -270,6 +522,8 @@ class DesktopPowerInhibitor(
                         None,
                     )
                     cookie = res.unpack()[0]
+                    sys.stdout.write('READY\n')
+                    sys.stdout.flush()
                     try:
                         sys.stdin.read()
                     finally:
@@ -290,131 +544,6 @@ class DesktopPowerInhibitor(
                 except Exception:
                     sys.exit(1)
             """.trimIndent()
-            val pythonProc = runCatching {
-                processStarter(listOf("python3", "-c", pythonDbusScript))
-            }.getOrNull()
-            if (pythonProc != null) {
-                val exitedEarly = try {
-                    pythonProc.waitFor(150L, TimeUnit.MILLISECONDS)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    false
-                }
-                if (!exitedEarly && pythonProc.isAlive) {
-                    systemdProcess = pythonProc
-                    registerShutdownHookLocked()
-                    return@synchronized true
-                }
-                destroyBoundedProcess(pythonProc, shutdownTimeoutMs)
-            }
-
-            // Fallback: gdbus ScreenSaver.Inhibit/UnInhibit with bounded timeout guard.
-            val dbusProc = runCatching {
-                processStarter(
-                    listOf(
-                        "gdbus",
-                        "call",
-                        "--session",
-                        "--dest",
-                        "org.freedesktop.ScreenSaver",
-                        "--object-path",
-                        "/org/freedesktop/ScreenSaver",
-                        "--method",
-                        "org.freedesktop.ScreenSaver.Inhibit",
-                        "Dialbird",
-                        "Active media playback",
-                    ),
-                )
-            }.getOrNull() ?: return@synchronized false
-
-            val completed = try {
-                dbusProc.waitFor(commandTimeoutMs, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                false
-            }
-            if (!completed || dbusProc.exitValue() != 0) {
-                destroyBoundedProcess(dbusProc, shutdownTimeoutMs)
-                return@synchronized false
-            }
-            val output = runCatching {
-                dbusProc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            }.getOrDefault("")
-            closeProcessStreamsQuietly(dbusProc)
-            val cookie = parseDbusInhibitCookie(output) ?: return@synchronized false
-            screenSaverCookie = cookie
-            registerShutdownHookLocked()
-            true
-        }
-
-        override fun release() {
-            val procToStop: Process?
-            val cookieToRelease: Long?
-            val hookToRemove: Thread?
-            synchronized(lock) {
-                procToStop = systemdProcess
-                systemdProcess = null
-                cookieToRelease = screenSaverCookie
-                screenSaverCookie = null
-                hookToRemove = shutdownHook
-                shutdownHook = null
-            }
-            if (hookToRemove != null) {
-                runCatching { Runtime.getRuntime().removeShutdownHook(hookToRemove) }
-            }
-            releaseResources(procToStop, cookieToRelease)
-        }
-
-        private fun releaseResources(proc: Process?, cookie: Long?) {
-            if (proc != null) {
-                runCatching { proc.outputStream.close() }
-                destroyBoundedProcess(proc, shutdownTimeoutMs)
-            }
-            if (cookie != null) {
-                try {
-                    val uninhibitProc = processStarter(
-                        listOf(
-                            "gdbus",
-                            "call",
-                            "--session",
-                            "--dest",
-                            "org.freedesktop.ScreenSaver",
-                            "--object-path",
-                            "/org/freedesktop/ScreenSaver",
-                            "--method",
-                            "org.freedesktop.ScreenSaver.UnInhibit",
-                            cookie.toString(),
-                        ),
-                    )
-                    try {
-                        if (!uninhibitProc.waitFor(commandTimeoutMs, TimeUnit.MILLISECONDS)) {
-                            uninhibitProc.destroyForcibly()
-                        }
-                    } finally {
-                        closeProcessStreamsQuietly(uninhibitProc)
-                    }
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                } catch (_: Throwable) {
-                }
-            }
-        }
-
-        private fun registerShutdownHookLocked() {
-            if (shutdownHook != null) return
-            val hook = Thread({
-                val (proc, cookie) = synchronized(lock) {
-                    val pair = systemdProcess to screenSaverCookie
-                    systemdProcess = null
-                    screenSaverCookie = null
-                    shutdownHook = null
-                    pair
-                }
-                releaseResources(proc, cookie)
-            }, "dialbird-linux-inhibit-cleanup").apply { isDaemon = true }
-            if (runCatching { Runtime.getRuntime().addShutdownHook(hook) }.isSuccess) {
-                shutdownHook = hook
-            }
         }
     }
 
@@ -423,8 +552,14 @@ class DesktopPowerInhibitor(
         const val ES_DISPLAY_REQUIRED = 0x00000002
         const val ES_CONTINUOUS = 0x80000000.toInt()
 
-        internal fun parseDbusInhibitCookie(output: String): Long? =
-            Regex("""\(?\s*(?:uint32\s+)?(\d+)""").find(output)?.groupValues?.getOrNull(1)?.toLongOrNull()
+        private const val OWNER_TASK_TIMEOUT_MS = 2_500L
+        private const val CLOSE_TIMEOUT_MS = 1_000L
+
+        internal fun resolveLevel(displayActive: Boolean, systemActive: Boolean): InhibitionLevel = when {
+            displayActive -> InhibitionLevel.DISPLAY_AND_SYSTEM
+            systemActive -> InhibitionLevel.SYSTEM_ONLY
+            else -> InhibitionLevel.NONE
+        }
 
         private fun closeProcessStreamsQuietly(proc: Process) {
             runCatching { proc.outputStream.close() }
@@ -455,7 +590,42 @@ class DesktopPowerInhibitor(
             DesktopOs.LINUX -> LinuxPowerInhibitorBackend()
         }
 
+        private fun isSlotActivelyPlaying(slot: PlayerSlotState?): Boolean =
+            slot != null && slot.playWhenReady &&
+                (slot.status == SlotPlaybackStatus.READY || slot.status == SlotPlaybackStatus.BUFFERING)
+
+        /**
+         * Returns true when display sleep should be inhibited (keeps screen/OLED awake).
+         * Requires a visible window (or popped-out Multi-View) AND active playback (`playWhenReady` with
+         * `READY` or `BUFFERING` status) so `ENDED`/`ERROR` VODs and hidden-to-tray audio never keep
+         * displays awake indefinitely.
+         */
         fun shouldInhibitDesktopSleep(
+            state: MainUiState,
+            slots: Map<Int, PlayerSlotState>,
+            popOutMultiViewActive: Boolean = false,
+            windowVisible: Boolean = true,
+        ): Boolean {
+            if (state.cast.isConnected) return false
+            val sp = state.singlePlayer
+            if (sp.isSinglePlayerOpen) {
+                if (!windowVisible || sp.isPaused || sp.errorMessage != null) return false
+                return isSlotActivelyPlaying(slots[0])
+            }
+            val inMultiView = (state.activeSection == NavSection.MULTI_VIEW || popOutMultiViewActive) &&
+                state.multiView.tileChannels.isNotEmpty()
+            if (inMultiView) {
+                if (!windowVisible && !popOutMultiViewActive) return false
+                return slots.values.any { isSlotActivelyPlaying(it) }
+            }
+            return false
+        }
+
+        /**
+         * Returns true when system sleep should be inhibited (even when the window is hidden to the tray
+         * for background live audio, where display sleep is permitted).
+         */
+        fun shouldInhibitDesktopSystemSleep(
             state: MainUiState,
             slots: Map<Int, PlayerSlotState>,
             popOutMultiViewActive: Boolean = false,
@@ -463,12 +633,13 @@ class DesktopPowerInhibitor(
             if (state.cast.isConnected) return false
             val sp = state.singlePlayer
             if (sp.isSinglePlayerOpen) {
-                return !sp.isPaused && sp.errorMessage == null
+                if (sp.isPaused || sp.errorMessage != null) return false
+                return isSlotActivelyPlaying(slots[0])
             }
             val inMultiView = (state.activeSection == NavSection.MULTI_VIEW || popOutMultiViewActive) &&
                 state.multiView.tileChannels.isNotEmpty()
             if (inMultiView) {
-                return slots.values.any { it.isPlaying || (it.playWhenReady && it.hasMediaItem) }
+                return slots.values.any { isSlotActivelyPlaying(it) }
             }
             return false
         }

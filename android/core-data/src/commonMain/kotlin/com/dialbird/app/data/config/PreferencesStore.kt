@@ -185,7 +185,8 @@ object ModuleGatingPolicy {
     ) {
         val normalized = modules.ensureValidSelection()
         val encoded = json.encodeToString(normalized)
-        prefs.edit {
+        // P1-47: Commit synchronously so crash/restart never observes split-brain JSON vs legacy boolean keys.
+        prefs.edit(commit = true) {
             putString(ModulePreferenceKeys.KEY_ENABLED_APP_MODULES_JSON, encoded)
             putBoolean(ModulePreferenceKeys.KEY_MODULES_CONFIGURED, configured)
             putBoolean(ModulePreferenceKeys.KEY_IPTV_VOD_ENABLED, normalized.iptvVod)
@@ -203,6 +204,8 @@ object ModuleGatingPolicy {
     }
 
     fun isDvrModuleEnabledInPrefs(prefs: PreferencesStore): Boolean {
+        // P1-47: Align precedence with readPersistedModulesOrNull (JSON blob first, legacy flags fallback).
+        readPersistedModulesOrNull(prefs)?.let { return it.effectiveDvr }
         val explicitIptv = readExplicitFlagOrNull(
             prefs,
             ModulePreferenceKeys.PREF_MODULE_IPTV_LIVE,
@@ -216,7 +219,30 @@ object ModuleGatingPolicy {
         if (explicitIptv != null || explicitDvr != null) {
             return (explicitIptv ?: true) && (explicitDvr ?: true)
         }
-        return readPersistedModulesOrNull(prefs)?.effectiveDvr ?: true
+        return true
+    }
+
+    /**
+     * WP-01: Returns true ONLY when the user has explicitly persisted DVR enabled (either in the
+     * unified module JSON or legacy module flags). Clean/uninitialized and quarantined preference
+     * files return false so background logon tasks are not registered before user consent.
+     */
+    fun isDvrExplicitlyEnabledInPrefs(prefs: PreferencesStore): Boolean {
+        readPersistedModulesOrNull(prefs)?.let { return it.effectiveDvr }
+        val explicitIptv = readExplicitFlagOrNull(
+            prefs,
+            ModulePreferenceKeys.PREF_MODULE_IPTV_LIVE,
+            ModulePreferenceKeys.DESKTOP_MODULE_IPTV_LIVE,
+        )
+        val explicitDvr = readExplicitFlagOrNull(
+            prefs,
+            ModulePreferenceKeys.PREF_MODULE_DVR,
+            ModulePreferenceKeys.DESKTOP_MODULE_DVR,
+        )
+        if (explicitDvr != null) {
+            return (explicitIptv ?: true) && explicitDvr
+        }
+        return false
     }
 
     fun resolveModulesForUpgradeOrRestore(
@@ -354,6 +380,8 @@ object UxPreferenceKeys {
  * Follow-a-Programme rules, and Speed Test / Diagnostics history without any Room schema bump.
  */
 object UxPreferencesStore {
+    private const val MAX_ACTIVE_WATCHLIST_ITEMS = ConfigBackupCodec.MAX_VOD_WATCHLIST
+    private const val MAX_ACTIVE_FOLLOWED_RULES = ConfigBackupCodec.MAX_FOLLOWED_PROGRAMMES
     private const val MAX_WATCHLIST_TOMBSTONES = 500
     private const val MAX_FOLLOWED_TOMBSTONES = 500
     const val DEFAULT_MAX_SPEED_TEST_ENTRIES = 50
@@ -409,14 +437,19 @@ object UxPreferencesStore {
         norm
     }
 
+    /** Returns `null` when persisted JSON is non-blank and corrupt so callers never silently overwrite stored data (`P2-29`). */
+    private fun tryDecodeVodWatchlistLocked(prefs: PreferencesStore): List<VodWatchlistItem>? {
+        val raw = prefs.getString(UxPreferenceKeys.KEY_VOD_WATCHLIST_JSON, null)
+            ?.takeIf { it.isNotBlank() } ?: return emptyList()
+        return runCatching { json.decodeFromString<List<VodWatchlistItem>>(raw) }.getOrNull()
+    }
+
     private fun readVodWatchlistLocked(
         prefs: PreferencesStore,
         profileId: String?,
         includeDeleted: Boolean,
     ): List<VodWatchlistItem> {
-        val raw = prefs.getString(UxPreferenceKeys.KEY_VOD_WATCHLIST_JSON, null)
-            ?.takeIf { it.isNotBlank() } ?: return emptyList()
-        val all = runCatching { json.decodeFromString<List<VodWatchlistItem>>(raw) }.getOrDefault(emptyList())
+        val all = tryDecodeVodWatchlistLocked(prefs) ?: return emptyList()
         return all.filter { item ->
             (profileId == null || item.profileId == profileId) &&
                 (includeDeleted || !item.deleted)
@@ -424,7 +457,9 @@ object UxPreferencesStore {
     }
 
     private fun replaceVodWatchlistAllLocked(prefs: PreferencesStore, items: List<VodWatchlistItem>) {
-        val active = items.filterNot { it.deleted }.sortedByDescending { it.addedAtEpochMs }
+        val active = items.filterNot { it.deleted }
+            .sortedByDescending { it.addedAtEpochMs }
+            .take(MAX_ACTIVE_WATCHLIST_ITEMS)
         val tombstones = items.filter { it.deleted }
             .sortedByDescending { it.updatedAtEpochMs }
             .take(MAX_WATCHLIST_TOMBSTONES)
@@ -456,6 +491,7 @@ object UxPreferencesStore {
         item: VodWatchlistItem,
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
     ): List<VodWatchlistItem> = synchronized(lock) {
+        val decoded = tryDecodeVodWatchlistLocked(prefs) ?: return emptyList()
         val scopedProfile = item.profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
         val normalized = item.copy(
             profileId = scopedProfile,
@@ -463,11 +499,12 @@ object UxPreferencesStore {
             updatedAtEpochMs = maxOf(item.updatedAtEpochMs, nowMs),
             deleted = false,
         )
-        val cur = readVodWatchlistLocked(prefs, profileId = null, includeDeleted = true)
-            .filterNot { it.profileId == scopedProfile && it.itemKey == normalized.itemKey }
+        val cur = decoded.filterNot { it.profileId == scopedProfile && it.itemKey == normalized.itemKey }
         val updated = listOf(normalized) + cur
         replaceVodWatchlistAllLocked(prefs, updated)
         updated.filter { it.profileId == scopedProfile && !it.deleted }
+            .sortedByDescending { it.addedAtEpochMs }
+            .take(MAX_ACTIVE_WATCHLIST_ITEMS)
     }
 
     fun removeVodWatchlistItem(
@@ -476,23 +513,33 @@ object UxPreferencesStore {
         itemKey: String,
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
     ): List<VodWatchlistItem> = synchronized(lock) {
+        val decoded = tryDecodeVodWatchlistLocked(prefs) ?: return emptyList()
         val scopedProfile = profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
-        val cur = readVodWatchlistLocked(prefs, profileId = null, includeDeleted = true)
-        val existing = cur.firstOrNull { it.profileId == scopedProfile && it.itemKey == itemKey }
+        val existing = decoded.firstOrNull { it.profileId == scopedProfile && it.itemKey == itemKey }
+        // P1-41: Strictly advance updatedAtEpochMs past existing timestamp to prevent clock-skew deletion resurrection.
+        val deleteTs = maxOf((existing?.updatedAtEpochMs ?: 0L) + 1L, nowMs)
         val tombstone = (existing ?: VodWatchlistItem(
             profileId = scopedProfile,
             itemKey = itemKey,
             itemKind = "",
             itemId = itemKey,
             title = "",
-        )).copy(deleted = true, updatedAtEpochMs = nowMs)
-        val updated = listOf(tombstone) + cur.filterNot { it.profileId == scopedProfile && it.itemKey == itemKey }
+        )).copy(deleted = true, updatedAtEpochMs = deleteTs)
+        val updated = listOf(tombstone) + decoded.filterNot { it.profileId == scopedProfile && it.itemKey == itemKey }
         replaceVodWatchlistAllLocked(prefs, updated)
         updated.filter { it.profileId == scopedProfile && !it.deleted }
+            .sortedByDescending { it.addedAtEpochMs }
     }
 
     fun replaceVodWatchlistAll(prefs: PreferencesStore, items: List<VodWatchlistItem>) = synchronized(lock) {
         replaceVodWatchlistAllLocked(prefs, items)
+    }
+
+    /** Returns `null` when persisted JSON is non-blank and corrupt so callers never silently overwrite stored data (`P2-29`). */
+    private fun tryDecodeFollowedProgrammesLocked(prefs: PreferencesStore): List<FollowedProgrammeRule>? {
+        val raw = prefs.getString(UxPreferenceKeys.KEY_FOLLOWED_PROGRAMMES_JSON, null)
+            ?.takeIf { it.isNotBlank() } ?: return emptyList()
+        return runCatching { json.decodeFromString<List<FollowedProgrammeRule>>(raw) }.getOrNull()
     }
 
     private fun readFollowedProgrammesLocked(
@@ -500,9 +547,7 @@ object UxPreferencesStore {
         profileId: String?,
         includeDeleted: Boolean,
     ): List<FollowedProgrammeRule> {
-        val raw = prefs.getString(UxPreferenceKeys.KEY_FOLLOWED_PROGRAMMES_JSON, null)
-            ?.takeIf { it.isNotBlank() } ?: return emptyList()
-        val all = runCatching { json.decodeFromString<List<FollowedProgrammeRule>>(raw) }.getOrDefault(emptyList())
+        val all = tryDecodeFollowedProgrammesLocked(prefs) ?: return emptyList()
         return all.filter { rule ->
             (profileId == null || rule.profileId == profileId) &&
                 (includeDeleted || !rule.deleted)
@@ -510,7 +555,9 @@ object UxPreferencesStore {
     }
 
     private fun replaceFollowedProgrammesAllLocked(prefs: PreferencesStore, rules: List<FollowedProgrammeRule>) {
-        val active = rules.filterNot { it.deleted }.sortedByDescending { it.createdAtEpochMs }
+        val active = rules.filterNot { it.deleted }
+            .sortedByDescending { it.createdAtEpochMs }
+            .take(MAX_ACTIVE_FOLLOWED_RULES)
         val tombstones = rules.filter { it.deleted }
             .sortedByDescending { it.updatedAtEpochMs }
             .take(MAX_FOLLOWED_TOMBSTONES)
@@ -533,6 +580,7 @@ object UxPreferencesStore {
         rule: FollowedProgrammeRule,
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
     ): List<FollowedProgrammeRule> = synchronized(lock) {
+        val decoded = tryDecodeFollowedProgrammesLocked(prefs) ?: return emptyList()
         val scopedProfile = rule.profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
         val normalized = rule.copy(
             profileId = scopedProfile,
@@ -542,11 +590,12 @@ object UxPreferencesStore {
             updatedAtEpochMs = maxOf(rule.updatedAtEpochMs, nowMs),
             deleted = false,
         )
-        val cur = readFollowedProgrammesLocked(prefs, profileId = null, includeDeleted = true)
-            .filterNot { it.profileId == scopedProfile && it.id == normalized.id }
+        val cur = decoded.filterNot { it.profileId == scopedProfile && it.id == normalized.id }
         val updated = listOf(normalized) + cur
         replaceFollowedProgrammesAllLocked(prefs, updated)
         updated.filter { it.profileId == scopedProfile && !it.deleted }
+            .sortedByDescending { it.createdAtEpochMs }
+            .take(MAX_ACTIVE_FOLLOWED_RULES)
     }
 
     fun removeFollowedProgramme(
@@ -555,17 +604,20 @@ object UxPreferencesStore {
         ruleId: String,
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
     ): List<FollowedProgrammeRule> = synchronized(lock) {
+        val decoded = tryDecodeFollowedProgrammesLocked(prefs) ?: return emptyList()
         val scopedProfile = profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
-        val cur = readFollowedProgrammesLocked(prefs, profileId = null, includeDeleted = true)
-        val existing = cur.firstOrNull { it.profileId == scopedProfile && it.id == ruleId }
+        val existing = decoded.firstOrNull { it.profileId == scopedProfile && it.id == ruleId }
+        // P1-41: Strictly advance updatedAtEpochMs past existing timestamp to prevent clock-skew deletion resurrection.
+        val deleteTs = maxOf((existing?.updatedAtEpochMs ?: 0L) + 1L, nowMs)
         val tombstone = (existing ?: FollowedProgrammeRule(
             id = ruleId,
             profileId = scopedProfile,
             titleQuery = "",
-        )).copy(deleted = true, updatedAtEpochMs = nowMs)
-        val updated = listOf(tombstone) + cur.filterNot { it.profileId == scopedProfile && it.id == ruleId }
+        )).copy(deleted = true, updatedAtEpochMs = deleteTs)
+        val updated = listOf(tombstone) + decoded.filterNot { it.profileId == scopedProfile && it.id == ruleId }
         replaceFollowedProgrammesAllLocked(prefs, updated)
         updated.filter { it.profileId == scopedProfile && !it.deleted }
+            .sortedByDescending { it.createdAtEpochMs }
     }
 
     fun replaceFollowedProgrammesAll(prefs: PreferencesStore, rules: List<FollowedProgrammeRule>) = synchronized(lock) {

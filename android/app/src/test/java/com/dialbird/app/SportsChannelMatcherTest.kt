@@ -245,7 +245,7 @@ class SportsChannelMatcherTest {
         assertNotEquals("FOX", SportsChannelMatcher.normalizeBroadcastToken("Fox News"))
 
         // 1/2 game must NOT rank "11/24" replay as a date hit, and earlier EPG game outside [-10m..+40m] must NOT contradict
-        val jan2Cal = Calendar.getInstance(TimeZone.getDefault(), Locale.US).apply {
+        val jan2Cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"), Locale.US).apply {
             set(2025, Calendar.JANUARY, 2, 19, 0, 0)
             set(Calendar.MILLISECOND, 0)
         }

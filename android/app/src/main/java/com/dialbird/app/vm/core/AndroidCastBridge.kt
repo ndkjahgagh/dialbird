@@ -35,34 +35,77 @@ import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodEpisodeItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.UUID
 
-/** Only two increasing positions from the same verified remote load count as watching. */
-internal class CastLiveHistoryGate(private val expected: CastTargetRef) {
+/**
+ * Records live Cast watch history once the verified remote load either advances in position OR
+ * remains continuously playing with zero/unknown DMR position for at least [minLiveDwellMs].
+ */
+internal class CastLiveHistoryGate(
+    private val expected: CastTargetRef,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val minLiveDwellMs: Long = DEFAULT_LIVE_ZERO_POS_DWELL_MS,
+) {
     private var lastPosition: Long? = null
+    private var zeroPosPlayingSinceMs: Long? = null
 
     fun advanced(playing: Boolean, positionMs: Long, remote: CastTargetRef?, remoteHash: String?): Boolean {
         val previous = lastPosition
         lastPosition = null
-        if (!playing || positionMs < 0L || expected.type != "live") return false
+        if (!playing || positionMs < 0L || expected.type != "live") {
+            zeroPosPlayingSinceMs = null
+            return false
+        }
         if (remote != null && (remote.type != "live" ||
                 remote.channelId.isNotBlank() && remote.channelId != expected.channelId ||
                 remote.sourceId.isNotBlank() && remote.sourceId != expected.sourceId ||
                 remote.contentHash.isNotBlank() && remote.contentHash != expected.contentHash)
-        ) return false
-        if (!remoteHash.isNullOrBlank() && remoteHash != expected.contentHash) return false
+        ) {
+            zeroPosPlayingSinceMs = null
+            return false
+        }
+        if (!remoteHash.isNullOrBlank() && remoteHash != expected.contentHash) {
+            zeroPosPlayingSinceMs = null
+            return false
+        }
         // A conflicting nonce must win over a matching URL, e.g. two consecutive loads of one channel.
         if (!remote?.loadNonce.isNullOrBlank()) {
-            if (remote?.loadNonce != expected.loadNonce) return false
-        } else if (expected.contentHash.isBlank() || remoteHash != expected.contentHash) return false
+            if (remote?.loadNonce != expected.loadNonce) {
+                zeroPosPlayingSinceMs = null
+                return false
+            }
+        } else if (expected.contentHash.isBlank() || remoteHash != expected.contentHash) {
+            zeroPosPlayingSinceMs = null
+            return false
+        }
         lastPosition = positionMs
-        return previous != null && positionMs > previous
+        if (previous != null && positionMs > previous) {
+            zeroPosPlayingSinceMs = null
+            return true
+        }
+        if (positionMs == 0L) {
+            val now = clockMs()
+            val started = zeroPosPlayingSinceMs
+            if (started == null) {
+                zeroPosPlayingSinceMs = now
+                return false
+            }
+            return now - started >= minLiveDwellMs
+        }
+        zeroPosPlayingSinceMs = null
+        return false
+    }
+
+    companion object {
+        internal const val DEFAULT_LIVE_ZERO_POS_DWELL_MS = 5_000L
     }
 }
 
@@ -556,92 +599,107 @@ class AndroidCastBridge(
             PlaybackConstants.TIME_UNSET
         }
         controller.castToLocalHandoffJob = ops.scope.launch {
-            val sourceId = when (target) {
-                is ActivePlaybackTarget.LiveChannel -> target.channel.sourceId
-                is ActivePlaybackTarget.CatchupProgram -> target.channel.sourceId
-                is ActivePlaybackTarget.ReplayVod -> target.replay.sourceId
-                is ActivePlaybackTarget.IptvVodItem -> target.item.sourceId
-                is ActivePlaybackTarget.JellyfinItemTarget -> "jellyfin"
-                is ActivePlaybackTarget.PlexItemTarget -> "plex"
-            }
-            val quota = if (sourceId == "jellyfin" || sourceId == "plex") {
-                ProviderQuota(sourceId, ProviderQuota.DEVICE_LIMIT)
-            } else {
-                ops.ui.value.quotaFor(sourceId)
-            }
-            val handedOff = ViewerTransport.awaitHandoff(quota.account)
-            if (!handedOff) {
-                ops.toasts.showToast(ops.strings.str(VmStringKey.ERR_PREV_STREAM_CLOSING))
-                if (ops.ui.value.singlePlayer.isSinglePlayerOpen && !ops.hasActivePlayback()) {
-                    ops.playback.closeSinglePlayer()
+            var localPlaybackStarted = false
+            try {
+                val sourceId = when (target) {
+                    is ActivePlaybackTarget.LiveChannel -> target.channel.sourceId
+                    is ActivePlaybackTarget.CatchupProgram -> target.channel.sourceId
+                    is ActivePlaybackTarget.ReplayVod -> target.replay.sourceId
+                    is ActivePlaybackTarget.IptvVodItem -> target.item.sourceId
+                    is ActivePlaybackTarget.JellyfinItemTarget -> "jellyfin"
+                    is ActivePlaybackTarget.PlexItemTarget -> "plex"
                 }
-                return@launch
-            }
-            if (!ops.isHostForeground || !ops.ui.value.singlePlayer.isSinglePlayerOpen || castDevice.state.value.isConnected) {
-                return@launch
-            }
-            if (!isTargetAllowedByRules(target, ops.ui.value.parent)) {
-                ops.playback.closeSinglePlayer()
-                ops.selectSection(NavSection.SETTINGS)
-                return@launch
-            }
-            when (target) {
-                is ActivePlaybackTarget.LiveChannel -> ops.openChannelInSinglePlayer(
-                    channel = target.channel,
-                    feedOptions = target.feedOptions,
-                    activeFeedIdx = target.activeFeedIdx,
-                    gameId = target.gameId,
-                    originTeamKey = target.originTeamKey,
-                )
-                is ActivePlaybackTarget.CatchupProgram -> ops.openCatchupProgram(
-                    channel = target.channel,
-                    program = target.program,
-                    gameId = target.gameId,
-                    originTeamKey = target.originTeamKey,
-                    startOver = false,
-                    overrideStartPositionMs = safeOverrideStartMs,
-                )
-                is ActivePlaybackTarget.ReplayVod -> ops.openSportsReplay(
-                    replay = target.replay,
-                    gameId = target.gameId,
-                    originTeamKey = target.originTeamKey,
-                    startOver = false,
-                    overrideStartPositionMs = safeOverrideStartMs,
-                )
-                is ActivePlaybackTarget.IptvVodItem -> {
-                    val hasPlayableRef = (target.episode?.streamRef?.isNotBlank() == true) ||
-                        (target.episode?.stalkerCmd?.isNotBlank() == true) ||
-                        target.item.streamRef.isNotBlank() ||
-                        target.item.stalkerCmd.isNotBlank()
-                    if (hasPlayableRef) {
-                        ops.openIptvVodPlayback(
+                val quota = if (sourceId == "jellyfin" || sourceId == "plex") {
+                    ProviderQuota(sourceId, ProviderQuota.DEVICE_LIMIT)
+                } else {
+                    ops.ui.value.quotaFor(sourceId)
+                }
+                val handedOff = ViewerTransport.awaitHandoff(quota.account)
+                if (!handedOff) {
+                    ops.toasts.showToast(ops.strings.str(VmStringKey.ERR_PREV_STREAM_CLOSING))
+                    if (ops.ui.value.singlePlayer.isSinglePlayerOpen && !ops.hasActivePlayback()) {
+                        ops.playback.closeSinglePlayer()
+                    }
+                    return@launch
+                }
+                if (!ops.isHostForeground || !ops.ui.value.singlePlayer.isSinglePlayerOpen || castDevice.state.value.isConnected) {
+                    return@launch
+                }
+                if (!isTargetAllowedByRules(target, ops.ui.value.parent)) {
+                    ops.playback.closeSinglePlayer()
+                    ops.selectSection(NavSection.SETTINGS)
+                    return@launch
+                }
+                localPlaybackStarted = true
+                when (target) {
+                    is ActivePlaybackTarget.LiveChannel -> ops.openChannelInSinglePlayer(
+                        channel = target.channel,
+                        feedOptions = target.feedOptions,
+                        activeFeedIdx = target.activeFeedIdx,
+                        gameId = target.gameId,
+                        originTeamKey = target.originTeamKey,
+                    )
+                    is ActivePlaybackTarget.CatchupProgram -> ops.openCatchupProgram(
+                        channel = target.channel,
+                        program = target.program,
+                        gameId = target.gameId,
+                        originTeamKey = target.originTeamKey,
+                        startOver = false,
+                        overrideStartPositionMs = safeOverrideStartMs,
+                    )
+                    is ActivePlaybackTarget.ReplayVod -> ops.openSportsReplay(
+                        replay = target.replay,
+                        gameId = target.gameId,
+                        originTeamKey = target.originTeamKey,
+                        startOver = false,
+                        overrideStartPositionMs = safeOverrideStartMs,
+                    )
+                    is ActivePlaybackTarget.IptvVodItem -> {
+                        val hasPlayableRef = (target.episode?.streamRef?.isNotBlank() == true) ||
+                            (target.episode?.stalkerCmd?.isNotBlank() == true) ||
+                            target.item.streamRef.isNotBlank() ||
+                            target.item.stalkerCmd.isNotBlank()
+                        if (hasPlayableRef) {
+                            ops.openIptvVodPlayback(
+                                item = target.item,
+                                episode = target.episode,
+                                nextEpisode = target.nextEpisode,
+                                episodeQueue = target.episodeQueue,
+                                startOver = false,
+                                overrideStartPositionMs = safeOverrideStartMs,
+                            )
+                        } else {
+                            localPlaybackStarted = false
+                            ops.selectSection(NavSection.VOD_LIBRARY)
+                        }
+                    }
+                    is ActivePlaybackTarget.JellyfinItemTarget -> ops.openJellyfinPlayback(
+                        item = target.item,
+                        nextEpisode = target.nextEpisode,
+                        episodeQueue = target.episodeQueue,
+                        startOver = false,
+                        forceTranscode = false,
+                        overrideStartPositionMs = safeOverrideStartMs,
+                    )
+                    is ActivePlaybackTarget.PlexItemTarget -> {
+                        ops.openPlexPlayback(
                             item = target.item,
-                            episode = target.episode,
                             nextEpisode = target.nextEpisode,
                             episodeQueue = target.episodeQueue,
                             startOver = false,
                             overrideStartPositionMs = safeOverrideStartMs,
                         )
-                    } else {
-                        ops.selectSection(NavSection.VOD_LIBRARY)
                     }
                 }
-                is ActivePlaybackTarget.JellyfinItemTarget -> ops.openJellyfinPlayback(
-                    item = target.item,
-                    nextEpisode = target.nextEpisode,
-                    episodeQueue = target.episodeQueue,
-                    startOver = false,
-                    forceTranscode = false,
-                    overrideStartPositionMs = safeOverrideStartMs,
-                )
-                is ActivePlaybackTarget.PlexItemTarget -> {
-                    ops.openPlexPlayback(
-                        item = target.item,
-                        nextEpisode = target.nextEpisode,
-                        episodeQueue = target.episodeQueue,
-                        startOver = false,
-                        overrideStartPositionMs = safeOverrideStartMs,
-                    )
+            } finally {
+                if (!localPlaybackStarted && ops.ui.value.singlePlayer.isBuffering) {
+                    ops.ui.update { cur ->
+                        if (cur.singlePlayer.isBuffering) {
+                            cur.copy(singlePlayer = cur.singlePlayer.copy(isBuffering = false))
+                        } else {
+                            cur
+                        }
+                    }
                 }
             }
         }
@@ -682,7 +740,14 @@ class AndroidCastBridge(
     private suspend fun confirmLiveCast(target: ActivePlaybackTarget.LiveChannel, ref: CastTargetRef) {
         val sessionId = castDevice.currentSessionId()
         val gate = CastLiveHistoryGate(ref)
-        combine(castDevice.state, castDevice.progress) { _, _ -> Unit }.first {
+        val liveTickFlow = flow {
+            emit(Unit)
+            while (true) {
+                delay(1_000L)
+                emit(Unit)
+            }
+        }
+        combine(castDevice.state, castDevice.progress, liveTickFlow) { _, _, _ -> Unit }.first {
             val remote = castDevice.state.value
             val state = ops.ui.value
             if (!remote.isConnected || remote.errorReason != CastErrorReason.NONE ||
@@ -949,8 +1014,6 @@ class AndroidCastBridge(
                     ) {
                         ops.stopActiveJellyfinSessionIfNeeded(prevLocalJf, null, true)
                     }
-                    ops.cancelSlot0LocalTimersBeforeCast()
-                    ops.releaseSlot0()
 
                     if (prevCast != null) {
                         val prevAccount = castAccountForTarget(prevCast)
@@ -958,6 +1021,12 @@ class AndroidCastBridge(
                         castDevice.stopRemoteMedia()
                         controller.updateActiveCastTarget(null, null)
                         ViewerTransport.remoteCastClosed(prevAccount)
+                    }
+
+                    val hadLocalSlot0 = ops.hasSlot0()
+                    if (hadLocalSlot0) {
+                        ops.cancelSlot0LocalTimersBeforeCast()
+                        ops.releaseSlot0()
                     }
 
                     val handedOff = ViewerTransport.awaitHandoff(quota.account)
@@ -969,6 +1038,11 @@ class AndroidCastBridge(
                         return@launch
                     }
                     if (!canFinishLoad(resolvedTarget)) {
+                        if (hadLocalSlot0 && ops.ui.value.singlePlayer.isSinglePlayerOpen &&
+                            controller.activeCastTarget == null && !ops.hasSlot0()
+                        ) {
+                            ops.playback.closeSinglePlayer()
+                        }
                         return@launch
                     }
 

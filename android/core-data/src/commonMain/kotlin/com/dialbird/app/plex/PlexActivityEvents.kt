@@ -3,15 +3,79 @@ package com.dialbird.app.plex
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.SyncRequests
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.*
+import okio.BufferedSource
+import okio.IOException
 import okio.use
+
+internal sealed class BoundedSseLine {
+    data object Eof : BoundedSseLine()
+    data class Text(val line: String) : BoundedSseLine()
+    data object Oversized : BoundedSseLine()
+}
+
+/**
+ * Reads a single SSE line up to [maxLineBytes] without throwing [okio.EOFException].
+ * Any line longer than [maxLineBytes] is drained cleanly in bounded chunks up to the next newline
+ * (or EOF) and reported as [BoundedSseLine.Oversized].
+ */
+internal fun readBoundedSseLine(
+    source: BufferedSource,
+    maxLineBytes: Int = PlexActivityEvents.MAX_FRAME,
+    checkActive: () -> Unit = {},
+): BoundedSseLine {
+    checkActive()
+    if (source.exhausted()) return BoundedSseLine.Eof
+    val limit = maxLineBytes.toLong().coerceAtLeast(1L)
+    val newlineIndex = source.indexOf('\n'.code.toByte(), 0L, limit + 1L)
+    if (newlineIndex >= 0L) {
+        val line = if (newlineIndex > 0L && source.buffer[newlineIndex - 1L] == '\r'.code.toByte()) {
+            val text = source.readUtf8(newlineIndex - 1L)
+            source.skip(2L)
+            text
+        } else {
+            val text = source.readUtf8(newlineIndex)
+            source.skip(1L)
+            text
+        }
+        return BoundedSseLine.Text(line)
+    }
+    if (!source.request(limit + 1L)) {
+        val rem = source.buffer.size
+        if (rem == 0L) return BoundedSseLine.Eof
+        val raw = source.readUtf8(rem)
+        return BoundedSseLine.Text(if (raw.endsWith('\r')) raw.dropLast(1) else raw)
+    }
+    val drainChunk = 8_192L
+    while (true) {
+        checkActive()
+        val nl = source.indexOf('\n'.code.toByte(), 0L, drainChunk)
+        if (nl >= 0L) {
+            source.skip(nl + 1L)
+            break
+        }
+        if (!source.request(drainChunk)) {
+            val rem = source.buffer.size
+            if (rem > 0L) source.skip(rem)
+            break
+        }
+        source.skip(drainChunk)
+    }
+    return BoundedSseLine.Oversized
+}
 
 /** The only information passed from the notification feed is an invalidation signal. */
 internal class PlexActivityEvents(private val clientId: String) {
     private val data = StringBuilder()
     private var discarded = false
+
+    fun discardCurrentFrame() {
+        discarded = true
+        data.clear()
+    }
 
     fun accept(line: String): Boolean {
         if (line.isEmpty()) {
@@ -64,11 +128,33 @@ suspend fun PlexClient.observeRemoteStops(
             headers = headers,
             allowPrivateLan = StreamUrlResolver.isPrivateLanHostString(host),
         ).use { response ->
-            if (response.contentType?.substringBefore(';')?.trim()?.lowercase() != "text/event-stream") return@use
-            val events = PlexActivityEvents(clientId)
-            while (!response.source.exhausted()) {
-                currentCoroutineContext().ensureActive()
-                if (events.accept(response.source.readUtf8LineStrict(PlexActivityEvents.MAX_FRAME.toLong()))) onRemoteStop()
+            val ctx = currentCoroutineContext()
+            val cancelHandle = ctx[Job]?.invokeOnCompletion {
+                runCatching { response.close() }
+            }
+            try {
+                if (response.contentType?.substringBefore(';')?.trim()?.lowercase() != "text/event-stream") return@use
+                val events = PlexActivityEvents(clientId)
+                while (true) {
+                    ctx.ensureActive()
+                    val next = try {
+                        readBoundedSseLine(
+                            source = response.source,
+                            maxLineBytes = PlexActivityEvents.MAX_FRAME,
+                            checkActive = { ctx.ensureActive() },
+                        )
+                    } catch (e: IOException) {
+                        ctx.ensureActive()
+                        throw e
+                    }
+                    when (next) {
+                        BoundedSseLine.Eof -> break
+                        BoundedSseLine.Oversized -> events.discardCurrentFrame()
+                        is BoundedSseLine.Text -> if (events.accept(next.line)) onRemoteStop()
+                    }
+                }
+            } finally {
+                cancelHandle?.dispose()
             }
         }
     }

@@ -4,24 +4,34 @@ import com.dialbird.app.player.api.ExternalSubtitleConfig
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /** Read only on track change, never on the render loop. Some libmpv builds stringify nodes as text. */
 object MpvTrackList {
+    private const val MAX_TRACK_LIST_JSON_CHARS = 256 * 1024
     private val textFields = listOf("type", "lang", "title", "codec", "decoder-desc")
     private val numberFields = listOf("id", "ff-index", "demux-channel-count")
     private val flagFields = listOf("selected", "default", "forced", "hearing-impaired", "external", "albumart")
+
+    private fun JsonObject.flagTrue(key: String): Boolean {
+        val prim = this[key] as? JsonPrimitive ?: return false
+        prim.booleanOrNull?.let { return it }
+        val normalized = prim.content.trim().lowercase()
+        return normalized == "true" || normalized == "yes" || normalized == "1"
+    }
 
     /** Never hide a broken, disabled or unsupported video track behind a station screen. */
     fun audioOnly(tracks: JsonArray): Boolean {
         var audio = false
         for (element in tracks) {
             val item = element as? JsonObject ?: return false
-            when ((item["type"] as? kotlinx.serialization.json.JsonPrimitive)?.content) {
-                "video" -> if (item["albumart"]?.toString() != "true") return false
-                "audio" -> if (item["selected"]?.toString() == "true") audio = true
+            when ((item["type"] as? JsonPrimitive)?.content) {
+                "video" -> if (!item.flagTrue("albumart")) return false
+                "audio" -> if (item.flagTrue("selected")) audio = true
                 "sub" -> Unit
                 else -> return false
             }
@@ -31,7 +41,7 @@ object MpvTrackList {
 
     fun read(property: (String) -> String?): JsonArray? {
         val raw = property("track-list")
-        if (raw != null && raw.trimStart().startsWith('[')) {
+        if (raw != null && raw.length <= MAX_TRACK_LIST_JSON_CHARS && raw.trimStart().startsWith('[')) {
             val parsed = runCatching { Json.parseToJsonElement(raw) as? JsonArray }.getOrNull()
             if (parsed != null && parsed.all { it is JsonObject }) return parsed
         }

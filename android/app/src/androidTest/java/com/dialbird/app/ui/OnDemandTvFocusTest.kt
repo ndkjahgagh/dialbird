@@ -15,11 +15,14 @@ import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -30,8 +33,11 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.MainViewModel
 import com.dialbird.app.NavSection
 import com.dialbird.app.ActivePlaybackState
+import com.dialbird.app.ContinueWatchingSource
+import com.dialbird.app.UnifiedContinueWatchingItem
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.ingest.GuideHealthStatus
@@ -53,6 +59,7 @@ import com.dialbird.app.vod.VodDetailInfo
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -62,6 +69,7 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 class OnDemandTvFocusTest {
@@ -86,6 +94,20 @@ class OnDemandTvFocusTest {
 
     private fun onRailNode(label: String) =
         compose.onNode(hasText(label) or hasContentDescription(label))
+
+    // Episode titles and their action pills are siblings. Verify the action under the
+    // expected heading, even when other episodes have identically labelled controls.
+    private fun assertEpisodeAction(title: String, download: Boolean = false) {
+        val dialog = hasAnyAncestor(isDialog())
+        val action = if (download) hasText("Download") else hasText("Play") or hasText("Download")
+        val focused = compose.onNode(dialog and isFocused() and action).assertIsDisplayed().fetchSemanticsNode()
+        val heading = compose.onAllNodes(dialog and hasText("S2E", substring = true))
+            .fetchSemanticsNodes()
+            .filter { it.boundsInRoot.top < focused.boundsInRoot.center.y }
+            .maxByOrNull { it.boundsInRoot.top }
+        val actual = heading?.config?.getOrNull(SemanticsProperties.Text)?.firstOrNull()?.text
+        assertEquals("Wrong episode for focused action ${focusedText()}", title, actual)
+    }
 
     private fun pressKey(keyCode: Int, settleMs: Long = 160L): String {
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(keyCode)
@@ -546,7 +568,8 @@ class OnDemandTvFocusTest {
         val fPlayStart = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
         assertTrue("Expected Play From Start on RIGHT, got: $fPlayStart", fPlayStart.contains("Play From Start"))
         val fPlayStartRight = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
-        assertEquals("RIGHT on Play From Start must stay on Play From Start (never sling to Close)", fPlayStart, fPlayStartRight)
+        assertTrue("Expected Download after Play From Start, got: $fPlayStartRight", fPlayStartRight.contains("Download"))
+        assertEquals("LEFT must return to Play From Start", fPlayStart, pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
 
         // Now test async Jellyfin Series load -> Season 1 -> switch to Season 2 -> Episodes.
         val series = JellyfinItem(
@@ -598,11 +621,12 @@ class OnDemandTvFocusTest {
         }
         compose.waitUntil(timeoutMillis = 3_000L) { focusedText().contains("Season 2") }
         assertTrue("Expected Season 2 to retain focus after selection, got: ${focusedText()}", focusedText().contains("Season 2"))
-        val ep1 = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
-        assertTrue("Expected S2 Ep 1 on DOWN, got: $ep1", ep1.contains("S2 Ep 1"))
-        assertEquals("RIGHT on episode card must not sling to Close", ep1, pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
-        val ep2 = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
-        assertTrue("Expected S2 Ep 2 on DOWN#2, got: $ep2", ep2.contains("S2 Ep 2"))
+        pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        assertEpisodeAction("S2E1 · S2 Ep 1")
+        pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertEpisodeAction("S2E1 · S2 Ep 1", download = true)
+        pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        assertEpisodeAction("S2E2 · S2 Ep 2")
     }
 
     @Test
@@ -687,7 +711,7 @@ class OnDemandTvFocusTest {
         assertEquals("Xtream VOD", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
         assertEquals("Movies", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertEquals("Series", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
-        assertEquals("Series", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertTrue("Series->RIGHT must focus Search titles… on single-row TV header, got: ${focusedText()}", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT).contains("Search titles"))
         assertEquals("Xtream VOD", pressKey(KeyEvent.KEYCODE_DPAD_UP))
         assertEquals("Downloads", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
         assertEquals("Refresh", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
@@ -696,10 +720,9 @@ class OnDemandTvFocusTest {
         assertEquals("Xtream VOD", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
         assertEquals("Movies & Shows", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
 
-        // Movies -> DOWN must land on Search titles… (never skip Search straight to Action!).
+        // Movies -> DOWN lands directly on the category row (Action) since Search shares the TV header row (AND-04).
         assertEquals("Xtream VOD", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
         assertEquals("Movies", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
-        assertTrue("Movies->DOWN must focus Search titles…, got: ${focusedText()}", pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
         assertEquals("Action", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertEquals("Drama", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
         assertEquals("Drama right edge must not sling to Search", "Drama", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
@@ -721,7 +744,8 @@ class OnDemandTvFocusTest {
         assertTrue("Expected Season 1 focused, got: ${focusedText()}", focusedText().contains("Season 1"))
         assertTrue("Expected Season 2 hovered, got: ${focusedText()}", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT).contains("Season 2"))
         assertTrue("Expected Season 2 to keep focus on OK, got: ${focusedText()}", pressKey(KeyEvent.KEYCODE_DPAD_CENTER, settleMs = 300L).contains("Season 2"))
-        assertTrue("Expected S2 First episode on DOWN", pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("S2 First"))
+        pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        assertEpisodeAction("S2E1 · S2 First")
     }
 
     @Test
@@ -877,26 +901,28 @@ class OnDemandTvFocusTest {
 
     @Test
     fun tvGuideReplaysFilterRestoresExactProgramFocusOnBack() {
+        val sourceId = "replay-focus-${UUID.randomUUID()}"
+        val source = PlaylistSourceEntity(sourceId, "Main IPTV", "M3U_PLAYLIST", "STANDARD", enabled = true)
         val nowSec = System.currentTimeMillis() / 1000L
         val slotFloor = (nowSec / 1800L) * 1800L
         val pastStart = slotFloor - 3600L
         val pastEnd = pastStart + 1800L
         val catchupCh = ChannelEntity(
-            channelId = "ch_replay_focus",
-            sourceId = "src_1",
+            channelId = "${sourceId}_replay",
+            sourceId = sourceId,
             streamRef = "http://127.0.0.1/live/10.ts",
             title = "Replay Sports 1",
             bucket = "Sports",
-            tvgId = "rs1",
-            tvgIdLower = "rs1",
+            tvgId = sourceId,
+            tvgIdLower = sourceId,
             channelNumber = 10,
             hasCatchup = true,
             catchupType = "xc",
             catchupDays = 3,
         )
         val liveOnlyCh = ChannelEntity(
-            channelId = "ch_live_only",
-            sourceId = "src_1",
+            channelId = "${sourceId}_live",
+            sourceId = sourceId,
             streamRef = "http://127.0.0.1/live/11.ts",
             title = "Live Only News",
             bucket = "News",
@@ -904,39 +930,56 @@ class OnDemandTvFocusTest {
             channelNumber = 11,
         )
         val pastProgram = EpgProgramEntity(
-            id = 101L,
-            sourceId = "src_1",
-            tvgIdLower = "rs1",
+            sourceId = sourceId,
+            tvgIdLower = catchupCh.tvgIdLower,
             startEpochSec = pastStart,
             endEpochSec = pastEnd,
             title = "Championship Encore",
         )
-        val vm = mountTvRoot(initialSection = NavSection.TV_GUIDE)
-        compose.runOnUiThread {
-            setUiState(vm) { cur ->
-                cur.copy(
-                    hasLoadedCatalog = true,
-                    tvGuideGridMode = true,
-                    tvGuideReplaysOnly = true,
-                    sources = listOf(PlaylistSourceEntity("src_1", "Main IPTV", "M3U", "STANDARD", enabled = true)),
-                    visibleChannels = listOf(catchupCh, liveOnlyCh),
-                    allEnabledChannels = listOf(catchupCh, liveOnlyCh),
-                    buckets = listOf("Sports", "News"),
-                    replayWindowProgramsByChannelId = mapOf(catchupCh.channelId to listOf(pastProgram)),
-                    lastReturnedChannelId = catchupCh.channelId,
-                    lastReturnedProgramStartSec = pastStart,
-                    pendingDirectoryFocusRestore = true,
-                    returnToDirectoryFocusSeq = 1,
-                )
+        // Persist both channels as well as the guide row before the store starts. Otherwise
+        // its asynchronous startup projection can replace the test's channels with an empty list.
+        val db = DialbirdDatabase.getInstance(InstrumentationRegistry.getInstrumentation().targetContext)
+        try {
+            val storedProgram = runBlocking {
+                db.playlistSourceDao().upsert(source)
+                db.channelDao().insertBatch(listOf(catchupCh, liveOnlyCh))
+                db.epgProgramDao().insertBatch(listOf(pastProgram))
+                db.epgProgramDao().getProgramsForTvgInWindow(catchupCh.tvgIdLower, pastStart, pastEnd).single()
+            }
+            val vm = mountTvRoot(initialSection = NavSection.TV_GUIDE)
+            compose.waitUntil(timeoutMillis = 5_000L) { vm.uiState.value.hasLoadedCatalog }
+            compose.runOnUiThread {
+                setUiState(vm) { cur ->
+                    cur.copy(
+                        hasLoadedCatalog = true,
+                        tvGuideGridMode = true,
+                        tvGuideReplaysOnly = true,
+                        sources = listOf(source),
+                        visibleChannels = listOf(catchupCh, liveOnlyCh),
+                        allEnabledChannels = listOf(catchupCh, liveOnlyCh),
+                        buckets = listOf("Sports", "News"),
+                        replayWindowProgramsByChannelId = mapOf(catchupCh.channelId to listOf(storedProgram)),
+                        lastReturnedChannelId = catchupCh.channelId,
+                        lastReturnedProgramStartSec = pastStart,
+                        pendingDirectoryFocusRestore = true,
+                        returnToDirectoryFocusSeq = 1,
+                    )
+                }
+            }
+            compose.waitUntil(timeoutMillis = 3_000L) { focusedText().contains("Championship Encore") }
+            compose.onNode(hasText("Championship Encore", substring = true) and isFocused()).assertIsDisplayed()
+            compose.onNodeWithText("Live Only News", substring = true).assertDoesNotExist()
+            assertTrue(
+                "Expected focus restored on Championship Encore, got: ${focusedText()}",
+                focusedText().contains("Championship Encore"),
+            )
+        } finally {
+            runBlocking {
+                db.epgProgramDao().deleteBySource(sourceId)
+                db.channelDao().deleteBySource(sourceId)
+                db.playlistSourceDao().deleteById(sourceId)
             }
         }
-        compose.waitUntil(timeoutMillis = 3_000L) { focusedText().contains("Championship Encore") }
-        compose.onNodeWithText("Championship Encore", substring = true).assertExists()
-        compose.onNodeWithText("Live Only News", substring = true).assertDoesNotExist()
-        assertTrue(
-            "Expected focus restored on Championship Encore, got: ${focusedText()}",
-            focusedText().contains("Championship Encore"),
-        )
     }
 
     @Test
@@ -979,5 +1022,58 @@ class OnDemandTvFocusTest {
         } finally {
             cb.setPrimaryClip(android.content.ClipData.newPlainText("clear", ""))
         }
+    }
+
+    @Test
+    fun and04_focusedMovieTitleStaysVisibleInsideViewportWithContinueWatching() {
+        val vm = mountTvRoot(initialSection = NavSection.VOD_LIBRARY)
+        val movies = (1..4).map { idx ->
+            VodCatalogItem(
+                id = "m_$idx",
+                sourceId = "xtream_1",
+                kind = VodKind.MOVIE,
+                title = "Feature Film $idx",
+                categoryId = "c1",
+                categoryName = "Movies",
+                year = "2026",
+            )
+        }
+        val cwItem = UnifiedContinueWatchingItem(
+            key = "iptv_vod:m_1",
+            source = ContinueWatchingSource.OFFLINE_VOD,
+            title = "Feature Film 1",
+            subtitle = "Resume",
+            positionMs = 15_000L,
+            durationMs = 120_000L,
+            updatedAtEpochMs = System.currentTimeMillis(),
+            completionPercent = 12,
+        )
+        compose.runOnUiThread {
+            setUiState(vm) { cur ->
+                cur.copy(
+                    selectedOnDemandSourceKey = "xtream_1",
+                    unifiedContinueWatching = listOf(cwItem),
+                    iptvVod = IptvVodUiState(
+                        selectedSourceId = "xtream_1",
+                        selectedKind = VodKind.MOVIE,
+                        categories = listOf(VodCategory("c1", "Movies", VodKind.MOVIE)),
+                        selectedCategoryId = "c1",
+                        items = movies,
+                    ),
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onAllNodes(hasText("Feature Film 1"))[0].requestFocus()
+        compose.waitForIdle()
+        // Move Down from Continue Watching into the movie row below and verify title is NOT clipped.
+        pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        compose.waitForIdle()
+        val focusedMovieNode = compose.onNode(isFocused()).fetchSemanticsNode()
+        val rootHeight = compose.onRoot().fetchSemanticsNode().boundsInRoot.bottom
+        assertTrue(
+            "Focused movie card bottom (${focusedMovieNode.boundsInRoot.bottom}) must fit inside viewport ($rootHeight)",
+            focusedMovieNode.boundsInRoot.bottom <= rootHeight,
+        )
     }
 }

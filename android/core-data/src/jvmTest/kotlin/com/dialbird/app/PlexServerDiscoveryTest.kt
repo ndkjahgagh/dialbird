@@ -15,6 +15,7 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -53,7 +54,12 @@ class PlexServerDiscoveryTest {
     ): List<PlexResourceServer> {
         val requests = CopyOnWriteArrayList<Request>()
         val fakeDns = object : Dns {
-            override fun lookup(hostname: String) = listOf(InetAddress.getByName("203.0.113.10"))
+            override fun lookup(hostname: String) = when (hostname) {
+                "192-168-0-50.abc.plex.direct" -> listOf(InetAddress.getByName("192.168.0.50"))
+                "203-0-113-20.abc.plex.direct" -> listOf(InetAddress.getByName("203.0.113.20"))
+                "plex.tv" -> listOf(InetAddress.getByName("203.0.113.10"))
+                else -> listOf(InetAddress.getByName("203.0.113.10"))
+            }
         }
         val http = IptvHttpClient.createGuardedClient(upstreamDns = fakeDns, defaultAllowPrivateLan = false)
             .newBuilder()
@@ -176,5 +182,45 @@ class PlexServerDiscoveryTest {
             resource("relay", "controller", connections = """[{"uri":"$wan","relay":true}]"""),
         )
         assertTrue(result.isEmpty())
+    }
+
+    @Test
+    fun publicHostnameRebindingToLanIpIsBlockedDuringIdentityProbe() = runBlocking {
+        val probedHosts = CopyOnWriteArrayList<String>()
+        val fakeDns = object : Dns {
+            override fun lookup(hostname: String) = when (hostname) {
+                "plex.tv" -> listOf(InetAddress.getByName("203.0.113.10"))
+                "evil-rebind.example.com" -> listOf(InetAddress.getByName("192.168.0.50"))
+                "192-168-0-50.abc.plex.direct" -> listOf(InetAddress.getByName("192.168.0.50"))
+                else -> listOf(InetAddress.getByName("203.0.113.20"))
+            }
+        }
+        val rebindRoutes = """[{"uri":"https://evil-rebind.example.com:32400","address":"203.0.113.99","local":false}]"""
+        val resourcesJson = listOf(
+            resource("main", "server"),
+            resource("rebind", "controller", connections = rebindRoutes),
+        ).joinToString(",", "[", "]")
+        val http = IptvHttpClient.createGuardedClient(upstreamDns = fakeDns, defaultAllowPrivateLan = false)
+            .newBuilder()
+            .addInterceptor { chain ->
+                val request = chain.request()
+                val body = when (request.url.encodedPath) {
+                    "/pms/servers.xml" -> servers("main", "rebind")
+                    "/identity" -> {
+                        probedHosts.add(request.url.host)
+                        """{"MediaContainer":{"machineIdentifier":"rebind"}}"""
+                    }
+                    else -> resourcesJson
+                }
+                val type = if (request.url.encodedPath == "/pms/servers.xml") "application/xml" else "application/json"
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(200).message("OK")
+                    .body(body.toResponseBody(type.toMediaType())).build()
+            }
+            .build()
+
+        val result = PlexClient(IptvHttpClient(http)).fetchResources("account-token", "test-client")
+        assertEquals(listOf("main"), result.map { it.clientIdentifier })
+        assertFalse("evil-rebind.example.com" in probedHosts)
     }
 }

@@ -7,9 +7,12 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.ingest.IptvHttpSecurity
 import com.dialbird.app.data.platformElapsedRealtimeMs
 import okhttp3.*
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.internal.http2.ConnectionShutdownException
+import okhttp3.internal.http2.StreamResetException
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -58,6 +61,11 @@ class CaptureError(
 ) : IOException(message)
 private class TemporaryResponse(val code: Int) : IOException("Provider returned HTTP $code.")
 private class PartialExternalSegmentException(message: String, cause: Throwable? = null) : IOException(message, cause)
+private class CaptureStoppedException : IOException("Recording stopped")
+private class DirectByteArrayOutputStream(initialCapacity: Int) : ByteArrayOutputStream(initialCapacity) {
+    fun rawBuffer(): ByteArray = buf
+    fun rawCount(): Int = count
+}
 
 /** One writer per recording. Files referenced by the offline playlists have already been fully written. */
 class LiveCapture(
@@ -99,13 +107,16 @@ class LiveCapture(
     private var missedSegments = false
     private var failoverCount = 0
     private val buffer = ByteArray(STREAM_BUFFER_BYTES)
-    private val scte35Scanner = Scte35TsScanner(platformElapsedRealtimeMs())
+    private val scte35Scanner by lazy { Scte35TsScanner(elapsedRealtimeClock()) }
     private var lastReportedMarkerCount = 0
     private val triedFeedUrls = HashSet<String>().apply { add(request.url) }
     private var feedCandidatesExhausted = false
     private val hlsChildRefreshRetries = mutableMapOf<String, Int>()
+    private var consecutiveUnchangedEndlistReopens = 0
 
     internal var elapsedRealtimeClock: () -> Long = ::platformElapsedRealtimeMs
+    internal var wallClock: () -> Long = System::currentTimeMillis
+    internal var sleepFn: (Long) -> Unit = Thread::sleep
     private var safOutput: OutputStream? = null
     private var safAttempted = false
     private var safDisabled = false
@@ -124,12 +135,23 @@ class LiveCapture(
         REFRESH_MASTER_AFTER_CHILD_FAILURE,
     }
 
+    private data class SegmentKey(
+        val url: String,
+        val byteRangeOffset: Long,
+        val byteRangeLength: Long,
+    )
+
+    private data class RotationResume(
+        val lastKey: SegmentKey?,
+        val nextSeq: Long,
+    )
+
     private class PersistedTrackState {
         var count = 0
         var maxDuration = 1
         var lastDiscontinuity: Int? = null
         var lastMap: String? = null
-        var lastCapturedUri: String? = null
+        var lastCapturedKey: SegmentKey? = null
         val mapFiles = mutableMapOf<Triple<String, Long, Long>, String>()
         val lines = StringBuilder()
         /** Number of segments present in the last playlist written to disk. */
@@ -139,6 +161,7 @@ class LiveCapture(
         var structuralChangePending = false
     }
     private val persistedTrackStates = mutableMapOf<String, PersistedTrackState>()
+    private val pendingRotationResumes = mutableMapOf<String, RotationResume>()
 
     private class GuardedSinkOutputStream(private val delegate: OutputStream) : OutputStream() {
         override fun write(b: Int) {
@@ -171,7 +194,7 @@ class LiveCapture(
     }
 
     private fun writeTrackPlaylist(trackId: String, state: PersistedTrackState, finalize: Boolean) {
-        if (state.count <= 0) return
+        if (state.count <= 0 || state.lines.isEmpty()) return
         val playlistType = if (finalize) "VOD" else "EVENT"
         // Stream the header and the accumulated segment lines straight to disk instead of concatenating
         // them into a fresh (ever-growing) String on every write.
@@ -184,7 +207,7 @@ class LiveCapture(
             if (finalize) out.append("#EXT-X-ENDLIST\n")
         }
         state.writtenCount = state.count
-        state.lastWriteElapsedMs = platformElapsedRealtimeMs()
+        state.lastWriteElapsedMs = elapsedRealtimeClock()
         state.structuralChangePending = false
     }
 
@@ -192,7 +215,7 @@ class LiveCapture(
     private fun maybeWriteTrackPlaylist(trackId: String, state: PersistedTrackState, forced: Boolean = false) {
         // Segments streamed to external (SAF) storage bump the count but have no playlist lines.
         if (state.lines.isEmpty()) return
-        val now = platformElapsedRealtimeMs()
+        val now = elapsedRealtimeClock()
         if (PlaylistWriteThrottle.shouldWrite(
                 pendingSegments = state.count - state.writtenCount,
                 writtenSegments = state.writtenCount,
@@ -218,7 +241,7 @@ class LiveCapture(
     private fun finalizeActivePlaylists() {
         if (!activeDir.isDirectory) return
         for ((trackId, state) in persistedTrackStates) {
-            if (state.count > 0) {
+            if (state.count > 0 && state.lines.isNotEmpty()) {
                 runCatching { writeTrackPlaylist(trackId, state, finalize = true) }
             }
         }
@@ -262,8 +285,10 @@ class LiveCapture(
             activeRequest = nextReq
             origin = nextOrigin
             hlsChildRefreshRetries.clear()
+            pendingRotationResumes.clear()
+            consecutiveUnchangedEndlistReopens = 0
             rotatedOnFailover = true
-            scte35Scanner.onDiscontinuity(platformElapsedRealtimeMs())
+            scte35Scanner.onDiscontinuity(elapsedRealtimeClock())
             failoverCount++
             onBackupFailover?.invoke(failoverCount)
             return true
@@ -301,23 +326,43 @@ class LiveCapture(
                 try {
                     val entry = fetch(origin) { response ->
                         val body = response.body ?: throw CaptureError(msg(CaptureMessageKey.NO_MEDIA, "The channel sent no media."), RecordingDetailCodes.STREAM_ERROR)
-                        val head = body.source().peek().use { it.readByteArray(7) }
+                        val head = body.source().peek().use { peek ->
+                            peek.request(7L)
+                            val avail = minOf(7L, peek.buffer.size)
+                            if (avail > 0L) peek.readByteArray(avail) else ByteArray(0)
+                        }
                         if (head.toString(Charsets.US_ASCII) == "#EXTM3U" ||
                             response.header("Content-Type").orEmpty().contains("mpegurl", true) || origin.encodedPath.endsWith(".m3u8", true)) {
                             if (transport && !rotatedOnFailover) throw CaptureError(msg(CaptureMessageKey.FORMAT_CHANGED, "The provider changed the recording format."), RecordingDetailCodes.STREAM_ERROR)
                             transport = false
                             parsePlaylist(response)
                         } else {
-                            val probe = body.source().peek()
-                            if (!probe.request(377) || listOf(0L, 188L, 376L).any { probe.buffer[it].toInt() != 0x47 })
+                            val syncOffset = body.source().peek().use { probe ->
+                                probe.request(564L)
+                                val probeBuf = probe.buffer
+                                val maxOffset = minOf(187L, probeBuf.size - 377L)
+                                if (maxOffset >= 0L) {
+                                    (0L..maxOffset).firstOrNull { off ->
+                                        probeBuf[off].toInt() == 0x47 &&
+                                            probeBuf[off + 188L].toInt() == 0x47 &&
+                                            probeBuf[off + 376L].toInt() == 0x47
+                                    } ?: -1L
+                                } else {
+                                    -1L
+                                }
+                            }
+                            if (syncOffset < 0L)
                                 throw CaptureError(msg(CaptureMessageKey.UNSUPPORTED_STREAM, "This channel does not provide a recordable HLS or MPEG-TS stream."), RecordingDetailCodes.STREAM_ERROR)
+                            if (syncOffset > 0L) {
+                                body.source().skip(syncOffset)
+                            }
                             transport = true
                             val extOut = acquireSafOutput()
                             if (extOut != null) {
                                 activeSessionMode = "TS"
                                 rotatedOnFailover = false
                                 try {
-                                    copy(body.byteStream(), extOut, checkInternalSpace = false)
+                                    copy(body.byteStream(), extOut, checkInternalSpace = false, alignTs188 = true)
                                 } catch (sinkErr: StorageSinkException) {
                                     if (!running()) throw sinkErr
                                     closeSafOutput()
@@ -334,8 +379,20 @@ class LiveCapture(
                                 // A reconnect can restart timestamps or change tracks. Give each connection its own media item.
                                 val part = File(activeDir, if (partIndex == 0) "stream.ts" else "stream-$partIndex.ts")
                                 partIndex++
-                                BufferedOutputStream(part.outputStream(), STREAM_BUFFER_BYTES).use {
-                                    copy(body.byteStream(), it, checkInternalSpace = true)
+                                val writtenPartBytes = try {
+                                    BufferedOutputStream(part.outputStream(), STREAM_BUFFER_BYTES).use {
+                                        copy(body.byteStream(), it, checkInternalSpace = true)
+                                    }
+                                } catch (t: Throwable) {
+                                    if (part.exists() && part.length() == 0L) {
+                                        part.delete()
+                                        partIndex--
+                                    }
+                                    throw t
+                                }
+                                if (writtenPartBytes == 0L && part.exists() && part.length() == 0L) {
+                                    part.delete()
+                                    partIndex--
                                 }
                             }
                             null
@@ -374,6 +431,7 @@ class LiveCapture(
                         }
                     }
                 } catch (failure: IOException) {
+                    if (failure is CaptureStoppedException) break
                     if (!running()) {
                         if (!stopped && (failure is StorageSinkException || failure is CaptureError || !transient(failure))) {
                             throw failure
@@ -421,7 +479,7 @@ class LiveCapture(
             }
         } finally {
             finalizeActivePlaylists()
-            val finalMarkers = scte35Scanner.finish(platformElapsedRealtimeMs())
+            val finalMarkers = scte35Scanner.finish(elapsedRealtimeClock())
             if (finalMarkers.isNotEmpty()) {
                 runCatching { onAdMarkersUpdated?.invoke(finalMarkers) }
             }
@@ -468,17 +526,33 @@ class LiveCapture(
     }
 
     private fun transient(e: IOException): Boolean {
-        if (e is CaptureError || e is StorageSinkException) return false
+        if (e is CaptureError || e is StorageSinkException || e is CaptureStoppedException) return false
         return generateSequence<Throwable>(e) { it.cause }.take(6).any {
             it is TemporaryResponse || it is java.io.InterruptedIOException || it is java.io.EOFException ||
-                it is java.net.SocketException || it is java.net.ProtocolException || it is java.net.UnknownHostException
+                it is java.net.SocketException || it is java.net.ProtocolException || it is java.net.UnknownHostException ||
+                it is StreamResetException || it is ConnectionShutdownException
+        }
+    }
+
+    private fun sleepWhileRunning(durationMs: Long, stepMs: Long) {
+        val until = elapsedRealtimeClock() + durationMs
+        while (running()) {
+            val remaining = until - elapsedRealtimeClock()
+            if (remaining <= 0L) break
+            try {
+                sleepFn(minOf(stepMs, remaining))
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                stopped = true
+                active.get()?.cancel()
+                return
+            }
         }
     }
 
     private fun backoff(failures: Int) {
         val delayMs = minOf(500L shl failures.coerceIn(0, 4), MAX_RECONNECT_BACKOFF_MS)
-        val until = elapsedRealtimeClock() + delayMs
-        while (running() && elapsedRealtimeClock() < until) Thread.sleep(100)
+        sleepWhileRunning(delayMs, 100L)
     }
 
     /**
@@ -495,16 +569,38 @@ class LiveCapture(
         return running() && now - outageStartedAtMs < reconnectOutageBudgetMs
     }
 
+    private fun resolveInitialTrackNext(playlist: HlsMediaPlaylist, resume: RotationResume?): Long {
+        if (resume != null) {
+            val base = playlist.baseUri.toHttpUrlOrNull()
+            val lastKey = resume.lastKey
+            if (base != null && lastKey != null) {
+                val idx = playlist.segments.indexOfFirst { seg ->
+                    val resolved = base.resolve(seg.url)?.toString() ?: return@indexOfFirst false
+                    SegmentKey(resolved, seg.byteRangeOffset, seg.byteRangeLength) == lastKey
+                }
+                if (idx >= 0) {
+                    return playlist.mediaSequence + idx + 1
+                }
+            }
+            if (resume.nextSeq >= playlist.mediaSequence) {
+                return resume.nextSeq
+            }
+            missedSegments = true
+            return playlist.mediaSequence
+        }
+        return playlist.mediaSequence + if (playlist.hasEndTag) 0 else (playlist.segments.size - 1).coerceAtLeast(0)
+    }
+
     private inner class Track(
         val id: String,
         var playlist: HlsMediaPlaylist,
         val allowSafSingleTs: Boolean,
     ) {
         private val state = persistedTrackStates.getOrPut(id) { PersistedTrackState() }
-        var next = playlist.mediaSequence + if (playlist.hasEndTag) 0 else (playlist.segments.size - 1).coerceAtLeast(0)
+        var next = resolveInitialTrackNext(playlist, pendingRotationResumes.remove(id))
         // If resuming/failing over into an already-populated track, insert an HLS discontinuity before the next segment.
         var gap = state.count > 0
-        var lastProgressMs = platformElapsedRealtimeMs()
+        var lastProgressMs = elapsedRealtimeClock()
         var sequenceResetDetected = false
         var stalled = false
         var targetRotationNeeded = false
@@ -534,14 +630,18 @@ class LiveCapture(
                 next = playlist.mediaSequence + (playlist.segments.size - 1).coerceAtLeast(0)
             }
             if (next < playlist.mediaSequence) { missedSegments = true; gap = true; next = playlist.mediaSequence }
-            val lastUri = state.lastCapturedUri
-            val skipUntilIdx = if (lastUri != null) {
-                playlist.segments.indexOfFirst { seg -> base.resolve(seg.url)?.toString() == lastUri }
+            val lastKey = state.lastCapturedKey
+            val skipUntilIdx = if (gap && lastKey != null) {
+                playlist.segments.indexOfFirst { seg ->
+                    val resolved = base.resolve(seg.url)?.toString() ?: return@indexOfFirst false
+                    SegmentKey(resolved, seg.byteRangeOffset, seg.byteRangeLength) == lastKey
+                }
             } else {
                 -1
             }
             val upstreamTargetSec = HlsPlaylistDurationPolicy.initialTargetDurationSec(playlist.targetDurationUs)
             if (HlsPlaylistDurationPolicy.requiresPlaylistRotationForLargerTarget(state.maxDuration, state.writtenCount, upstreamTargetSec)) {
+                pendingRotationResumes[id] = RotationResume(state.lastCapturedKey, next)
                 rotatedOnFailover = true
                 targetRotationNeeded = true
                 return
@@ -567,7 +667,7 @@ class LiveCapture(
                                 saveSegmentToSaf(url, segment.byteRangeOffset, segment.byteRangeLength, extOut)
                                 true
                             } catch (_: PartialExternalSegmentException) {
-                                if (!running()) throw java.io.EOFException("Recording stopped")
+                                if (!running()) throw CaptureStoppedException()
                                 missedSegments = true
                                 gap = true
                                 next = seq + 1
@@ -580,10 +680,11 @@ class LiveCapture(
                                 false
                             }
                             if (wroteExternal) {
+                                gap = false
                                 state.count++
-                                state.lastCapturedUri = url.toString()
+                                state.lastCapturedKey = SegmentKey(url.toString(), segment.byteRangeOffset, segment.byteRangeLength)
                                 next = seq + 1
-                                lastProgressMs = platformElapsedRealtimeMs()
+                                lastProgressMs = elapsedRealtimeClock()
                                 continue
                             }
                         }
@@ -599,6 +700,7 @@ class LiveCapture(
                 val roundedSegSec = HlsPlaylistDurationPolicy.effectiveSegmentDurationSec(segment.durationUs)
                 if (HlsPlaylistDurationPolicy.requiresPlaylistRotationForLargerTarget(state.maxDuration, state.writtenCount, roundedSegSec)) {
                     // RFC 8216 §6.2.1: never increase #EXT-X-TARGETDURATION after a playlist is published; rotate first.
+                    pendingRotationResumes[id] = RotationResume(state.lastCapturedKey, seq)
                     rotatedOnFailover = true
                     targetRotationNeeded = true
                     return
@@ -635,15 +737,15 @@ class LiveCapture(
                 val seconds = segment.durationUs / 1_000_000.0
                 state.lines.append(String.format(Locale.US, "#EXTINF:%.6f,\n%s\n", seconds, name))
                 state.count++
-                state.lastCapturedUri = url.toString()
+                state.lastCapturedKey = SegmentKey(url.toString(), segment.byteRangeOffset, segment.byteRangeLength)
                 next = seq + 1
-                lastProgressMs = platformElapsedRealtimeMs()
+                lastProgressMs = elapsedRealtimeClock()
                 maybeWriteTrackPlaylist(id, state)
             }
             // Time-based flush even when this poll brought no new segment, so a throttled tail never
             // stays invisible to chase-play for longer than the staleness bound.
             maybeWriteTrackPlaylist(id, state)
-            if (!playlist.hasEndTag && platformElapsedRealtimeMs() - lastProgressMs >
+            if (!playlist.hasEndTag && elapsedRealtimeClock() - lastProgressMs >
                 maxOf(45_000L, playlist.targetDurationUs / 1000 * 4)
             ) {
                 missedSegments = true
@@ -679,6 +781,7 @@ class LiveCapture(
         var firstPass = true
         var pendingFailure = false
         val originStr = origin.toString()
+        val bytesAtCaptureStart = totalBytesWritten
         while (running()) {
             pendingFailure = false
             for (track in tracks) {
@@ -686,7 +789,10 @@ class LiveCapture(
                     if (!firstPass && !track.playlist.hasEndTag) track.playlist = media(track.playlist.baseUri)
                     val previousCount = track.count
                     track.capture()
-                    if (track.count > previousCount) hlsChildRefreshRetries.remove(track.id)
+                    if (track.count > previousCount) {
+                        hlsChildRefreshRetries.remove(track.id)
+                        consecutiveUnchangedEndlistReopens = 0
+                    }
                     if (track.targetRotationNeeded) return HlsCaptureOutcome.ROTATE_PLAYLIST
                     if (track.sequenceResetDetected || track.stalled) {
                         track.sequenceResetDetected = false
@@ -694,7 +800,7 @@ class LiveCapture(
                         return HlsCaptureOutcome.REOPEN_ORIGIN
                     }
                 } catch (e: IOException) {
-                    if (!running()) break
+                    if (e is CaptureStoppedException || !running()) break
                     val derivedTrackUrl = track.playlist.baseUri != originStr
                     val protectedOrNoSpace = e is CaptureError &&
                         (e.detailCode == RecordingDetailCodes.NO_SPACE || e.detailCode == RecordingDetailCodes.PROTECTED_STREAM)
@@ -741,18 +847,24 @@ class LiveCapture(
             }
             failures = 0
             if (tracks.all { it.playlist.hasEndTag }) {
-                if (System.currentTimeMillis() + 3000L < endMs) {
+                if (totalBytesWritten > bytesAtCaptureStart) {
+                    consecutiveUnchangedEndlistReopens = 0
+                } else {
+                    consecutiveUnchangedEndlistReopens++
+                    if (consecutiveUnchangedEndlistReopens >= MAX_UNCHANGED_ENDLIST_REOPENS) {
+                        return HlsCaptureOutcome.ENDED
+                    }
+                }
+                if (wallClock() + 3000L < endMs) {
                     missedSegments = true
                     val poll = (tracks.minOf { it.playlist.targetDurationUs } / 2000L).coerceIn(500L, 5000L)
-                    val until = platformElapsedRealtimeMs() + poll
-                    while (running() && platformElapsedRealtimeMs() < until) Thread.sleep(150)
+                    sleepWhileRunning(poll, 150L)
                     return if (running()) HlsCaptureOutcome.REOPEN_ORIGIN else HlsCaptureOutcome.ENDED
                 }
                 return HlsCaptureOutcome.ENDED
             }
             val poll = (tracks.minOf { it.playlist.targetDurationUs } / 2000L).coerceIn(500L, 5000L)
-            val until = platformElapsedRealtimeMs() + poll
-            while (running() && platformElapsedRealtimeMs() < until) Thread.sleep(150)
+            sleepWhileRunning(poll, 150L)
         }
         if (pendingFailure) missedSegments = true
         return HlsCaptureOutcome.ENDED
@@ -780,7 +892,7 @@ class LiveCapture(
         }
     }
 
-    private fun running() = !stopped && System.currentTimeMillis() < endMs
+    private fun running() = !stopped && wallClock() < endMs
     private fun checkSpace() {
         if (activeDir.usableSpace < 64L * 1024 * 1024) {
             throw CaptureError(msg(CaptureMessageKey.LOW_STORAGE, "Recording stopped because device storage is low."), RecordingDetailCodes.NO_SPACE)
@@ -788,22 +900,31 @@ class LiveCapture(
     }
 
     private inline fun <T> fetch(url: HttpUrl, range: String? = null, read: (Response) -> T): T {
-        if (!running()) throw IOException("Recording stopped")
-        val builder = Request.Builder().url(url).header("User-Agent", activeRequest.userAgent)
+        if (!running()) throw CaptureStoppedException()
+        val sameOrigin = url.scheme.equals(origin.scheme, ignoreCase = true) &&
+            url.host.equals(origin.host, ignoreCase = true) &&
+            url.port == origin.port
+        val sameHostAndPort = url.host.equals(origin.host, ignoreCase = true) && url.port == origin.port
+        val sanitizedHeaders = IptvHttpSecurity.sanitizeRequestHeaders(
+            userAgent = activeRequest.userAgent,
+            headers = if (sameOrigin) activeRequest.headers else emptyMap(),
+        )
+        val builder = Request.Builder().url(url)
             .tag(
                 IptvHttpClient.OriginZonePolicy::class.java,
                 IptvHttpClient.OriginZonePolicy(
-                    allowPrivateLan = activeRequest.allowPrivateLan,
+                    allowPrivateLan = activeRequest.allowPrivateLan && sameHostAndPort,
                     rootOriginHost = origin.host,
                 ),
             )
-        if (url.scheme == origin.scheme && url.host == origin.host && url.port == origin.port)
-            activeRequest.headers.forEach { (k, v) -> builder.header(k, v) }
+        for ((k, v) in sanitizedHeaders) {
+            builder.header(k, v)
+        }
         if (range != null) builder.header("Range", range)
         val call = client.newCall(builder.build())
         active.set(call)
         try {
-            if (!running()) throw IOException("Recording stopped")
+            if (!running()) throw CaptureStoppedException()
             return call.execute().use { response ->
                 if (response.code in RETRYABLE_HTTP_CODES ||
                     ((response.code == 404 || response.code == 410) && url != origin)) throw TemporaryResponse(response.code)
@@ -824,17 +945,44 @@ class LiveCapture(
     private fun copyDiskSpillToExternal(spillFile: File, extOut: OutputStream): Long {
         var committed = 0L
         var sinceFlush = 0
-        var lastFlushMs = platformElapsedRealtimeMs()
+        var lastFlushMs = elapsedRealtimeClock()
+        val tsCarry = ByteArray(188)
+        var tsCarryLen = 0
         spillFile.inputStream().use { fis ->
             while (running()) {
                 val n = fis.read(buffer)
                 if (n < 0) break
-                extOut.write(buffer, 0, n)
-                committed += n
-                sinceFlush += n
-                val nowElapsed = platformElapsedRealtimeMs()
-                scte35Scanner.feed(buffer, 0, n, nowElapsed)
-                if (sinceFlush >= CHASE_FLUSH_BYTES || nowElapsed - lastFlushMs >= CHASE_FLUSH_INTERVAL_MS) {
+                var pos = 0
+                var rem = n
+                val nowElapsed = elapsedRealtimeClock()
+                if (tsCarryLen > 0) {
+                    val take = minOf(188 - tsCarryLen, rem)
+                    System.arraycopy(buffer, pos, tsCarry, tsCarryLen, take)
+                    tsCarryLen += take
+                    pos += take
+                    rem -= take
+                    if (tsCarryLen == 188) {
+                        extOut.write(tsCarry, 0, 188)
+                        scte35Scanner.feed(tsCarry, 0, 188, nowElapsed)
+                        committed += 188L
+                        sinceFlush += 188
+                        tsCarryLen = 0
+                    }
+                }
+                val alignedLen = rem - (rem % 188)
+                if (alignedLen > 0) {
+                    extOut.write(buffer, pos, alignedLen)
+                    scte35Scanner.feed(buffer, pos, alignedLen, nowElapsed)
+                    committed += alignedLen.toLong()
+                    sinceFlush += alignedLen
+                    pos += alignedLen
+                    rem -= alignedLen
+                }
+                if (rem > 0) {
+                    System.arraycopy(buffer, pos, tsCarry, 0, rem)
+                    tsCarryLen = rem
+                }
+                if (sinceFlush >= CHASE_FLUSH_BYTES || (sinceFlush > 0 && nowElapsed - lastFlushMs >= CHASE_FLUSH_INTERVAL_MS)) {
                     extOut.flush()
                     totalBytesWritten += sinceFlush
                     onBytesWritten?.invoke(totalBytesWritten)
@@ -848,7 +996,7 @@ class LiveCapture(
             extOut.flush()
             totalBytesWritten += sinceFlush
             onBytesWritten?.invoke(totalBytesWritten)
-            maybePublishAdMarkers(platformElapsedRealtimeMs())
+            maybePublishAdMarkers(elapsedRealtimeClock())
         }
         return committed
     }
@@ -868,16 +1016,17 @@ class LiveCapture(
             var spilledToDisk = false
             var directTsMode = false
             var directCommitted = 0L
+            var directSinceFlush = 0L
             val tsCarry = ByteArray(188)
             var tsCarryLen = 0
             val initialCap = if (expected in 1..MAX_SAF_HLS_SEGMENT_BYTES) expected.toInt() else STREAM_BUFFER_BYTES
-            val staged = if (expected > MAX_SAF_HLS_SEGMENT_BYTES) null else ByteArrayOutputStream(initialCap)
+            val staged = if (expected > MAX_SAF_HLS_SEGMENT_BYTES) null else DirectByteArrayOutputStream(initialCap)
             var written = 0L
 
             fun emitTsAlignedDirect(src: ByteArray, off: Int, len: Int) {
                 var pos = off
                 var rem = len
-                val nowElapsed = platformElapsedRealtimeMs()
+                val nowElapsed = elapsedRealtimeClock()
                 if (tsCarryLen > 0) {
                     val need = 188 - tsCarryLen
                     val take = minOf(need, rem)
@@ -889,6 +1038,7 @@ class LiveCapture(
                         extOut.write(tsCarry, 0, 188)
                         scte35Scanner.feed(tsCarry, 0, 188, nowElapsed)
                         directCommitted += 188L
+                        directSinceFlush += 188L
                         tsCarryLen = 0
                     }
                 }
@@ -897,6 +1047,7 @@ class LiveCapture(
                     extOut.write(src, pos, alignedLen)
                     scte35Scanner.feed(src, pos, alignedLen, nowElapsed)
                     directCommitted += alignedLen.toLong()
+                    directSinceFlush += alignedLen.toLong()
                     pos += alignedLen
                     rem -= alignedLen
                 }
@@ -926,25 +1077,32 @@ class LiveCapture(
                             }
                             directTsMode -> {
                                 emitTsAlignedDirect(buffer, 0, n)
-                                if (directCommitted % CHASE_FLUSH_BYTES < n) {
+                                if (directSinceFlush >= CHASE_FLUSH_BYTES) {
                                     extOut.flush()
+                                    directSinceFlush = 0L
                                 }
                             }
                             staged != null && staged.size() + n <= MAX_SAF_HLS_SEGMENT_BYTES -> {
                                 staged.write(buffer, 0, n)
                             }
                             else -> {
-                                val bufferedBytes = staged?.toByteArray() ?: ByteArray(0)
-                                staged?.reset()
+                                val stagedCount = staged?.rawCount() ?: 0
+                                val stagedBuf = staged?.rawBuffer()
                                 if (canSpillExternalSegmentToDisk(maxOf(expected, written))) {
                                     spillOut = BufferedOutputStream(extTmp.outputStream(), STREAM_BUFFER_BYTES)
-                                    if (bufferedBytes.isNotEmpty()) spillOut!!.write(bufferedBytes)
+                                    if (staged != null && stagedCount > 0) staged.writeTo(spillOut)
+                                    staged?.reset()
                                     spillOut!!.write(buffer, 0, n)
                                     spilledToDisk = true
                                 } else {
                                     directTsMode = true
-                                    if (bufferedBytes.isNotEmpty()) emitTsAlignedDirect(bufferedBytes, 0, bufferedBytes.size)
+                                    if (stagedBuf != null && stagedCount > 0) emitTsAlignedDirect(stagedBuf, 0, stagedCount)
+                                    staged?.reset()
                                     emitTsAlignedDirect(buffer, 0, n)
+                                    if (directSinceFlush >= CHASE_FLUSH_BYTES) {
+                                        extOut.flush()
+                                        directSinceFlush = 0L
+                                    }
                                 }
                             }
                         }
@@ -972,15 +1130,18 @@ class LiveCapture(
                         runCatching { extOut.flush() }
                         totalBytesWritten += directCommitted
                         onBytesWritten?.invoke(totalBytesWritten)
+                        if (!running()) throw CaptureStoppedException()
                         throw PartialExternalSegmentException("External HLS segment truncated after $directCommitted bytes")
                     }
+                    if (!running()) throw CaptureStoppedException()
                     throw java.io.EOFException("Incomplete segment")
                 }
 
                 when {
                     spilledToDisk -> {
+                        val alignedExpected = written - (written % 188L)
                         val committed = copyDiskSpillToExternal(extTmp, extOut)
-                        if (committed != written) {
+                        if (committed != alignedExpected) {
                             throw PartialExternalSegmentException("Interrupted while committing staged HLS segment")
                         }
                     }
@@ -990,16 +1151,21 @@ class LiveCapture(
                         extOut.flush()
                         totalBytesWritten += directCommitted
                         onBytesWritten?.invoke(totalBytesWritten)
-                        maybePublishAdMarkers(platformElapsedRealtimeMs())
+                        maybePublishAdMarkers(elapsedRealtimeClock())
                     }
                     else -> {
-                        val payload = staged?.toByteArray() ?: ByteArray(0)
-                        if (payload.isNotEmpty()) {
-                            extOut.write(payload)
-                            val nowElapsed = platformElapsedRealtimeMs()
-                            scte35Scanner.feed(payload, 0, payload.size, nowElapsed)
+                        val stagedCount = staged?.rawCount() ?: 0
+                        val alignedLen = stagedCount - (stagedCount % 188)
+                        if (staged != null && alignedLen > 0) {
+                            if (alignedLen == stagedCount) {
+                                staged.writeTo(extOut)
+                            } else {
+                                extOut.write(staged.rawBuffer(), 0, alignedLen)
+                            }
+                            val nowElapsed = elapsedRealtimeClock()
+                            scte35Scanner.feed(staged.rawBuffer(), 0, alignedLen, nowElapsed)
                             extOut.flush()
-                            totalBytesWritten += payload.size.toLong()
+                            totalBytesWritten += alignedLen.toLong()
                             onBytesWritten?.invoke(totalBytesWritten)
                             maybePublishAdMarkers(nowElapsed)
                         }
@@ -1024,7 +1190,8 @@ class LiveCapture(
                 }
                 if (range != null) length else body.contentLength()
             }
-            if (tmp.length() == 0L || (expected >= 0 && tmp.length() != expected) || !running()) throw java.io.EOFException("Incomplete segment")
+            if (!running()) throw CaptureStoppedException()
+            if (tmp.length() == 0L || (expected >= 0 && tmp.length() != expected)) throw java.io.EOFException("Incomplete segment")
             val segLen = tmp.length()
             moveReplacing(tmp, File(activeDir, name))
             totalBytesWritten += segLen
@@ -1037,22 +1204,59 @@ class LiveCapture(
         output: OutputStream,
         checkInternalSpace: Boolean = true,
         reportProgress: Boolean = true,
+        alignTs188: Boolean = false,
     ): Long {
         var sinceCheck = 0
         var sinceFlush = 0
-        var lastFlushMs = platformElapsedRealtimeMs()
+        var lastFlushMs = elapsedRealtimeClock()
         var written = 0L
+        val tsCarry = if (alignTs188) ByteArray(188) else null
+        var tsCarryLen = 0
         if (checkInternalSpace) checkSpace()
         while (running()) {
             val n = input.read(buffer)
             if (n < 0) break
-            output.write(buffer, 0, n)
-            written += n
-            sinceCheck += n
-            sinceFlush += n
-            val nowElapsed = platformElapsedRealtimeMs()
-            scte35Scanner.feed(buffer, 0, n, nowElapsed)
-            if (sinceFlush >= CHASE_FLUSH_BYTES || nowElapsed - lastFlushMs >= CHASE_FLUSH_INTERVAL_MS) {
+            val nowElapsed = elapsedRealtimeClock()
+            val emitted: Int
+            if (tsCarry != null) {
+                var pos = 0
+                var rem = n
+                var chunkEmitted = 0
+                if (tsCarryLen > 0) {
+                    val take = minOf(188 - tsCarryLen, rem)
+                    System.arraycopy(buffer, pos, tsCarry, tsCarryLen, take)
+                    tsCarryLen += take
+                    pos += take
+                    rem -= take
+                    if (tsCarryLen == 188) {
+                        output.write(tsCarry, 0, 188)
+                        scte35Scanner.feed(tsCarry, 0, 188, nowElapsed)
+                        chunkEmitted += 188
+                        tsCarryLen = 0
+                    }
+                }
+                val alignedLen = rem - (rem % 188)
+                if (alignedLen > 0) {
+                    output.write(buffer, pos, alignedLen)
+                    scte35Scanner.feed(buffer, pos, alignedLen, nowElapsed)
+                    chunkEmitted += alignedLen
+                    pos += alignedLen
+                    rem -= alignedLen
+                }
+                if (rem > 0) {
+                    System.arraycopy(buffer, pos, tsCarry, 0, rem)
+                    tsCarryLen = rem
+                }
+                emitted = chunkEmitted
+            } else {
+                output.write(buffer, 0, n)
+                scte35Scanner.feed(buffer, 0, n, nowElapsed)
+                emitted = n
+            }
+            written += emitted
+            sinceCheck += emitted
+            sinceFlush += emitted
+            if (sinceFlush >= CHASE_FLUSH_BYTES || (sinceFlush > 0 && nowElapsed - lastFlushMs >= CHASE_FLUSH_INTERVAL_MS)) {
                 output.flush()
                 if (reportProgress) {
                     totalBytesWritten += sinceFlush
@@ -1211,6 +1415,7 @@ class LiveCapture(
         private const val CHASE_FLUSH_INTERVAL_MS = 1_000L
         private const val MAX_SAF_HLS_SEGMENT_BYTES = 16 * 1024 * 1024
         private const val MAX_RECONNECT_BACKOFF_MS = 5_000L
+        private const val MAX_UNCHANGED_ENDLIST_REOPENS = 3
         /**
          * Default outage (no new media) tolerated on the last available feed before a recording gives up.
          * Unbounded: reconnect attempts (capped backoff) continue until the scheduled end, because [running]

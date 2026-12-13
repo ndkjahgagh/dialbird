@@ -146,7 +146,9 @@ class V340RemediationCoreDataTest {
         assertEquals(foreignBasic, play(foreignBasic))
         val epgOnly = secrets.copy(playlistUrl = "https://playlist.example/list")
         val playlistRef = "https://playlist.example/live?token=$token"
-        assertEquals(playlistRef, StreamUrlResolver.resolveStreamRef(playlistRef, epgOnly, false))
+        assertEquals(playlistRef, StreamUrlResolver.resolveStreamRef(cipher.seal(playlistRef), epgOnly, false))
+        // P1-07: Unsealed plaintext streamRef with a non-blank streamStorageKey fails closed.
+        assertFailsWith<okio.IOException> { StreamUrlResolver.resolveStreamRef(playlistRef, epgOnly, false) }
         val signedCdnUrl = "https://cdn.example/live/sample-user/sample-pass/7.ts?token=playlist-grant"
         assertEquals(signedCdnUrl, play(signedCdnUrl))
     }
@@ -378,6 +380,19 @@ class V340RemediationCoreDataTest {
             assertTrue("PRAGMA cache_size = -6000" in executedPragmas)
             assertTrue(executedDdl.any { "room_fts_content_sync_channels_fts_BEFORE_UPDATE" in it && "UPDATE OF" in it })
             assertTrue(executedDdl.any { "room_fts_content_sync_epg_programs_fts_AFTER_UPDATE" in it && "UPDATE OF" in it })
+            // P3-16: Verify the real live SQLite database has scoped UPDATE OF FTS triggers in sqlite_master.
+            val liveTriggerSqls = ArrayList<String>()
+            db.useReaderConnection { conn ->
+                conn.usePrepared(
+                    "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'room_fts_content_sync_%UPDATE%'",
+                ) { stmt ->
+                    while (stmt.step()) {
+                        liveTriggerSqls.add(stmt.getText(0))
+                    }
+                }
+            }
+            assertTrue(liveTriggerSqls.any { "channels_fts" in it && "UPDATE OF" in it }, "Missing scoped channels_fts trigger: $liveTriggerSqls")
+            assertTrue(liveTriggerSqls.any { "epg_programs_fts" in it && "UPDATE OF" in it }, "Missing scoped epg_programs_fts trigger: $liveTriggerSqls")
         } finally {
             db.close()
             tempDir.deleteRecursively()
@@ -1977,7 +1992,9 @@ class V340RemediationCoreDataTest {
         assertTrue(ParentalGate.allowsRating("NZ/RP13", pg13))
         assertTrue(ParentalGate.allowsRating("BBFC 12A", pg13))
         assertTrue(ParentalGate.allowsRating("US: PG-13", pg13))
-        assertTrue(ParentalGate.allowsRating("UK: 15", pg13))
+        // P0-02: BBFC 15 / FSK 16 belong above PG-13 (rank 4 = R/TV-MA tier).
+        assertFalse(ParentalGate.allowsRating("UK: 15", pg13))
+        assertTrue(ParentalGate.allowsRating("UK: 15", ParentRules(enabled = true, maxRating = "R")))
         assertTrue(ParentalGate.allowsRating("AU: G", kids))
         assertTrue(ParentalGate.allowsRating("CA: 14A", pg13))
         assertTrue(ParentalGate.allowsRating("DE: 12", pg13))
@@ -2054,29 +2071,32 @@ class V340RemediationCoreDataTest {
 }
 
 private class V340FakeVodDownloadDao : VodDownloadDao {
+    private val lock = Any()
     private val map = LinkedHashMap<String, VodDownloadEntity>()
 
     override fun observeForProfile(profileId: String) =
-        kotlinx.coroutines.flow.flowOf(map.values.filter { it.profileId == profileId })
+        kotlinx.coroutines.flow.flowOf(synchronized(lock) { map.values.filter { it.profileId == profileId } })
 
     override fun observeAll() =
-        kotlinx.coroutines.flow.flowOf(map.values.toList())
+        kotlinx.coroutines.flow.flowOf(synchronized(lock) { map.values.toList() })
 
     override suspend fun getForProfile(profileId: String): List<VodDownloadEntity> =
-        map.values.filter { it.profileId == profileId }
+        synchronized(lock) { map.values.filter { it.profileId == profileId } }
 
-    override suspend fun getAll(): List<VodDownloadEntity> = map.values.toList()
+    override suspend fun getAll(): List<VodDownloadEntity> =
+        synchronized(lock) { map.values.toList() }
 
-    override suspend fun getById(downloadId: String): VodDownloadEntity? = map[downloadId]
+    override suspend fun getById(downloadId: String): VodDownloadEntity? =
+        synchronized(lock) { map[downloadId] }
 
     override suspend fun findByItem(itemKind: String, itemId: String, profileId: String): VodDownloadEntity? =
-        map.values.firstOrNull { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId }
+        synchronized(lock) { map.values.firstOrNull { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId } }
 
     override suspend fun findAllByItem(itemKind: String, itemId: String, profileId: String): List<VodDownloadEntity> =
-        map.values.filter { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId }
+        synchronized(lock) { map.values.filter { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId } }
 
     override suspend fun upsert(entity: VodDownloadEntity) {
-        map[entity.downloadId] = entity
+        synchronized(lock) { map[entity.downloadId] = entity }
     }
 
     override suspend fun updateProgress(
@@ -2087,21 +2107,23 @@ private class V340FakeVodDownloadDao : VodDownloadDao {
         errorDetail: String,
         updatedAtEpochMs: Long,
     ) {
-        val cur = map[downloadId] ?: return
-        map[downloadId] = cur.copy(
-            bytesDownloaded = bytesDownloaded,
-            totalBytes = totalBytes,
-            status = status,
-            errorDetail = errorDetail,
-            updatedAtEpochMs = updatedAtEpochMs,
-        )
+        synchronized(lock) {
+            val cur = map[downloadId] ?: return
+            map[downloadId] = cur.copy(
+                bytesDownloaded = bytesDownloaded,
+                totalBytes = totalBytes,
+                status = status,
+                errorDetail = errorDetail,
+                updatedAtEpochMs = updatedAtEpochMs,
+            )
+        }
     }
 
     override suspend fun deleteById(downloadId: String) {
-        map.remove(downloadId)
+        synchronized(lock) { map.remove(downloadId) }
     }
 
     override suspend fun deleteForProfile(profileId: String) {
-        map.entries.removeAll { it.value.profileId == profileId }
+        synchronized(lock) { map.entries.removeAll { it.value.profileId == profileId } }
     }
 }

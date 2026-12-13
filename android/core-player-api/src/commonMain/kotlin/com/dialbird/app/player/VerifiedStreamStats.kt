@@ -19,10 +19,12 @@ object VerifiedStreamStatsFormatter {
         if (clean.isEmpty() || clean.equals("SDR", ignoreCase = true)) return "SDR"
         val upper = clean.uppercase()
         return when {
-            "DOLBY" in upper || "DOVI" in upper || upper == "DV" -> "DV"
-            "HDR10+" in upper -> "HDR10+"
-            "HLG" in upper -> "HLG"
-            "HDR" in upper -> "HDR"
+            "DOLBY" in upper || "DOVI" in upper || upper == "DV" ||
+                upper.startsWith("DV ") || upper.startsWith("DVH") ||
+                upper.startsWith("DVA") || upper.startsWith("DAV1") -> "DV"
+            "HDR10+" in upper || "HDR10PLUS" in upper || "HDR10_PLUS" in upper || "SMPTE2094" in upper -> "HDR10+"
+            "HLG" in upper || "ARIB-STD-B67" in upper -> "HLG"
+            "HDR" in upper || "SMPTE2084" in upper || upper == "PQ" -> "HDR"
             else -> clean.take(12)
         }
     }

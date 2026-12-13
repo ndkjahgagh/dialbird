@@ -75,6 +75,7 @@ class LanOnboardingControllerTest {
         var probe: (String, Int) -> String = { _, _ -> "AB:CD" }
         var pull: () -> String = { "{\"backup\":true}" }
         val pullArgs = mutableListOf<List<Any>>()
+        var createEndpointCalls = 0
         override fun resolveLocalLanIp(): String { ipCalls++; return ip }
         override fun generateQrMatrix(url: String, sizePx: Int): QrMatrix? = null
         override fun readAssetText(assetName: String) = "<html/>"
@@ -85,6 +86,12 @@ class LanOnboardingControllerTest {
         override fun pullBackupJson(host: String, port: Int, pin: String, expectedFingerprintPrefix: String): String {
             pullArgs += listOf(host, port, pin, expectedFingerprintPrefix)
             return pull()
+        }
+        override fun createOnboardingEndpoint(
+            callbacks: com.dialbird.app.vm.core.LanOnboardingCallbacks,
+        ): com.dialbird.app.data.config.LanOnboardingEndpoint? {
+            createEndpointCalls++
+            return null
         }
     }
 
@@ -256,6 +263,7 @@ class LanOnboardingControllerTest {
         e.c.setDefaultLanguage("es")
         e.c.onCleared()
         e.c.onCleared()
+        assertEquals(0, e.platform.createEndpointCalls)
         assertFalse(e.ui.value.lanSetup.isActive)
         assertEquals(0, e.host.settingsOpened)
         assertNull(e.toasts.state.value)

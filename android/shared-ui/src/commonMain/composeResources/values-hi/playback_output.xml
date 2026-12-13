@@ -1,3 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="player_radio_station_badge">रेडियो</string>
     <string name="player_stats_input_line">ऑडियो स्रोत · %1$s</string>

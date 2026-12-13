@@ -46,8 +46,8 @@ abstract class GenerateDialbirdBuildConstants : DefaultTask() {
     }
 }
 
-val dialbirdVersionName: String = providers.gradleProperty("dialbirdVersionName").get()
-val dialbirdVersionCode: Int = providers.gradleProperty("dialbirdVersionCode").get().trim().toInt()
+val dialbirdVersionName: Provider<String> = providers.gradleProperty("dialbirdVersionName")
+val dialbirdVersionCode: Provider<Int> = providers.gradleProperty("dialbirdVersionCode").map { it.trim().toInt() }
 
 val generateDialbirdBuildConstants by tasks.registering(GenerateDialbirdBuildConstants::class) {
     versionName.set(dialbirdVersionName)

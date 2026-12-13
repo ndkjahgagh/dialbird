@@ -32,7 +32,10 @@ object CalmWorkGate {
         nowUptimeMs: Long,
         lastInputUptimeMs: Long = lastUserInputUptimeMs.value,
         quietMs: Long = DEFAULT_QUIET_MS,
-    ): Boolean = lastInputUptimeMs <= 0L || (nowUptimeMs - lastInputUptimeMs) >= quietMs
+    ): Boolean =
+        lastInputUptimeMs <= 0L ||
+            nowUptimeMs < lastInputUptimeMs ||
+            (nowUptimeMs - lastInputUptimeMs) >= quietMs
 
     fun shouldWait(
         nowUptimeMs: Long,
@@ -47,10 +50,19 @@ object CalmWorkGate {
         maxPauseMs: Long = MAX_PAUSE_MS,
         uptimeProvider: () -> Long = ::platformUptimeMs,
     ) {
-        var waited = 0L
-        while (shouldWait(uptimeProvider(), quietMs = quietMs, waitedMs = waited, maxPauseMs = maxPauseMs)) {
-            delay(POLL_STEP_MS)
-            waited += POLL_STEP_MS
+        if (quietMs <= 0L || maxPauseMs <= 0L) return
+        val startUptimeMs = uptimeProvider()
+        var syntheticWaitedMs = 0L
+        while (true) {
+            val nowUptimeMs = uptimeProvider()
+            val realElapsedMs = (nowUptimeMs - startUptimeMs).coerceAtLeast(0L)
+            val waitedMs = maxOf(realElapsedMs, syntheticWaitedMs)
+            if (!shouldWait(nowUptimeMs, quietMs = quietMs, waitedMs = waitedMs, maxPauseMs = maxPauseMs)) {
+                return
+            }
+            val stepMs = minOf(POLL_STEP_MS, (maxPauseMs - waitedMs).coerceAtLeast(1L))
+            delay(stepMs)
+            syntheticWaitedMs += stepMs
         }
     }
 

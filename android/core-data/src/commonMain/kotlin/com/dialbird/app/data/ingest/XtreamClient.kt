@@ -8,6 +8,7 @@ import com.dialbird.app.data.db.SportsReplayEntity
 import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.mapping.SportsReplayFilter
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.net.urlEncodeFormUtf8
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodCategory
@@ -132,6 +133,7 @@ class XtreamClient(
         val authQs = authQuery(secrets)
         val effectiveUa = userAgent.ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
         val allowLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.XTREAM, secrets)
+        val lanPin = if (allowLan) lanPinForUrl(apiBase) else null
 
         val accountInfo = readAccount("$apiBase?$authQs", effectiveUa, allowLan)
         if (!accountInfo.active) {
@@ -154,13 +156,20 @@ class XtreamClient(
             allowPrivateLan = allowLan,
         ).use { resp ->
             val preferredExt = pickPreferredLiveExtension(accountInfo.allowedOutputFormats)
-            parseLiveStreamsStreamingAsync(resp.source, liveCats, maxEntries, liveExtension = preferredExt, onCandidate = onLiveCandidate)
+            parseLiveStreamsStreamingAsync(
+                source = resp.source,
+                categoriesById = liveCats,
+                maxEntries = maxEntries,
+                liveExtension = preferredExt,
+                lanOrigin = lanPin,
+                onCandidate = onLiveCandidate,
+            )
         }
 
         var replayRefreshFailed = false
         val sportsReplays = if (includeSportsReplayVod) {
             try {
-                fetchSportsReplayVodAsync(sourceId, apiBase, authQs, effectiveUa, allowLan)
+                fetchSportsReplayVodAsync(sourceId, apiBase, authQs, effectiveUa, allowLan, lanPin)
             } catch (e: Exception) {
                 SyncRequests.checkActiveSuspend()
                 if (e is CancellationException) throw e
@@ -185,6 +194,7 @@ class XtreamClient(
         authQs: String,
         userAgent: String,
         allowPrivateLan: Boolean,
+        lanOrigin: LanArtworkOriginPolicy.Pin? = null,
     ): List<SportsReplayEntity> {
         val vodCats = httpClient.openStreamBufferedAsync(
             url = "$apiBase?$authQs&action=get_vod_categories",
@@ -208,7 +218,7 @@ class XtreamClient(
                 longCatalogImport = true,
                 allowPrivateLan = allowPrivateLan,
             ).use { resp ->
-                parseReplayVodStreams(resp.source, sourceId, catName, out, seenIds, MAX_TOTAL_REPLAY_VOD)
+                parseReplayVodStreams(resp.source, sourceId, catName, out, seenIds, MAX_TOTAL_REPLAY_VOD, lanOrigin = lanOrigin)
             }
         }
         return out
@@ -288,15 +298,16 @@ class XtreamClient(
         val catParam = if (categoryId.isNotBlank() && categoryId != "*") "&category_id=${urlEncodeFormUtf8(categoryId)}" else ""
         val effectiveUa = userAgent.ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
         val allowLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.XTREAM, secrets)
+        val lanPin = if (allowLan) lanPinForUrl(apiBase) else null
         return httpClient.openStreamBufferedAsync(
             url = "$apiBase?username=$u&password=$p&action=$action$catParam",
             userAgent = effectiveUa,
             allowPrivateLan = allowLan,
         ).use { resp ->
             if (kind == VodKind.MOVIE) {
-                parseVodStreams(resp.source, sourceId, categoryId, categoryName, maxItems)
+                parseVodStreams(resp.source, sourceId, categoryId, categoryName, maxItems, lanOrigin = lanPin)
             } else {
-                parseSeriesList(resp.source, sourceId, categoryId, categoryName, maxItems)
+                parseSeriesList(resp.source, sourceId, categoryId, categoryName, maxItems, lanOrigin = lanPin)
             }
         }
     }
@@ -327,12 +338,13 @@ class XtreamClient(
         val p = urlEncodeFormUtf8(secrets.xtreamPassword)
         val effectiveUa = userAgent.ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
         val allowLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.XTREAM, secrets)
+        val lanPin = if (allowLan) lanPinForUrl(apiBase) else null
         return httpClient.openStreamBufferedAsync(
             url = "$apiBase?username=$u&password=$p&action=get_vod_info&vod_id=${urlEncodeFormUtf8(vodId)}",
             userAgent = effectiveUa,
             allowPrivateLan = allowLan,
         ).use { resp ->
-            parseMovieInfo(resp.source, item)
+            parseMovieInfo(resp.source, item, lanOrigin = lanPin)
         }
     }
 
@@ -362,12 +374,13 @@ class XtreamClient(
         val p = urlEncodeFormUtf8(secrets.xtreamPassword)
         val effectiveUa = userAgent.ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
         val allowLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.XTREAM, secrets)
+        val lanPin = if (allowLan) lanPinForUrl(apiBase) else null
         return httpClient.openStreamBufferedAsync(
             url = "$apiBase?username=$u&password=$p&action=get_series_info&series_id=${urlEncodeFormUtf8(seriesId)}",
             userAgent = effectiveUa,
             allowPrivateLan = allowLan,
         ).use { resp ->
-            parseSeriesInfo(resp.source, item)
+            parseSeriesInfo(resp.source, item, lanOrigin = lanPin)
         }
     }
 
@@ -457,6 +470,54 @@ class XtreamClient(
         private const val MAX_CATEGORIES = 10_000
         private const val MAX_TOTAL_REPLAY_VOD = M3uStreamParser.MAX_REPLAYS
         private val SAFE_EXT_RE = Regex("""^[a-z0-9]{1,8}$""")
+        private val SAFE_EPISODE_ID_RE = Regex("""^[A-Za-z0-9_-]{1,64}$""")
+        private val ISO_TIMESTAMP_RE = Regex("""^(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(?:\s*(Z|[+-]\d{2}:?\d{2}))?$""", RegexOption.IGNORE_CASE)
+
+        internal fun lanPinForUrl(rawUrl: String): LanArtworkOriginPolicy.Pin? {
+            val parsed = rawUrl.trim().toParsedHttpUrlOrNull() ?: return null
+            if (!StreamUrlResolver.isSafeHostString(parsed.host) || !StreamUrlResolver.isPrivateLanHostString(parsed.host)) {
+                return null
+            }
+            return LanArtworkOriginPolicy.pinOf(parsed.host, parsed.port)
+        }
+
+        private inline fun forEachArrayOrObjectItem(
+            reader: PureJsonReader,
+            allowEmptyObject: Boolean = false,
+            onItem: () -> Unit,
+        ): Boolean = when (reader.peek()) {
+            PureJsonToken.BEGIN_ARRAY -> {
+                reader.beginArray()
+                while (reader.hasNext()) {
+                    onItem()
+                }
+                reader.endArray()
+                true
+            }
+            PureJsonToken.BEGIN_OBJECT -> {
+                reader.beginObject()
+                var sawObjectEntry = false
+                while (reader.hasNext()) {
+                    reader.nextName()
+                    if (reader.peek() == PureJsonToken.BEGIN_OBJECT) sawObjectEntry = true
+                    onItem()
+                }
+                reader.endObject()
+                allowEmptyObject || sawObjectEntry
+            }
+            else -> false
+        }
+
+        private fun parseIsoTimestampEpochSec(raw: String): Long? {
+            val clean = raw.trim()
+            if (clean.isEmpty()) return null
+            val m = ISO_TIMESTAMP_RE.matchEntire(clean) ?: return null
+            val sec = m.groupValues[6].ifEmpty { "00" }
+            val tz = m.groupValues[7]
+            val compact = "${m.groupValues[1]}${m.groupValues[2]}${m.groupValues[3]}${m.groupValues[4]}${m.groupValues[5]}$sec" +
+                if (tz.isNotEmpty()) " $tz" else ""
+            return XmltvStreamParser.parseXmltvTimestampOrNull(compact)
+        }
 
         fun pickPreferredLiveExtension(allowedFormats: List<String>): String {
             if (allowedFormats.isEmpty()) return "ts"
@@ -470,7 +531,7 @@ class XtreamClient(
 
         fun parseAccountInfo(source: BufferedSource): XtreamAccountInfo {
             var hasUserInfo = false
-            var auth = 1
+            var auth = 0
             var status = "Active"
             var maxConn = 1
             var expEpoch: Long? = null
@@ -561,17 +622,20 @@ class XtreamClient(
                 if (reader.peek() != PureJsonToken.BEGIN_OBJECT) return emptyList()
                 reader.beginObject()
                 while (reader.hasNext()) {
-                    if (reader.nextName() == "epg_listings" && reader.peek() == PureJsonToken.BEGIN_ARRAY) {
-                        reader.beginArray()
-                        while (reader.hasNext()) {
+                    if (reader.nextName() == "epg_listings" &&
+                        (reader.peek() == PureJsonToken.BEGIN_ARRAY || reader.peek() == PureJsonToken.BEGIN_OBJECT)
+                    ) {
+                        forEachArrayOrObjectItem(reader, allowEmptyObject = true) {
                             if (out.size >= 24 || reader.peek() != PureJsonToken.BEGIN_OBJECT) {
                                 reader.skipValue()
-                                continue
+                                return@forEachArrayOrObjectItem
                             }
                             var rawTitle = ""
                             var rawDesc = ""
                             var startTs = 0L
                             var stopTs = 0L
+                            var rawStartIso = ""
+                            var rawEndIso = ""
                             var chId = ""
                             reader.beginObject()
                             while (reader.hasNext()) {
@@ -580,14 +644,22 @@ class XtreamClient(
                                     "description" -> rawDesc = readFlexibleString(reader, "")
                                     "start_timestamp" -> startTs = readFlexibleString(reader, "").toLongOrNull() ?: 0L
                                     "stop_timestamp" -> stopTs = readFlexibleString(reader, "").toLongOrNull() ?: 0L
+                                    "start" -> rawStartIso = readFlexibleString(reader, "")
+                                    "end", "stop" -> if (rawEndIso.isEmpty()) rawEndIso = readFlexibleString(reader, "") else reader.skipValue()
                                     "channel_id" -> chId = readFlexibleString(reader, "").trim().lowercase()
                                     else -> reader.skipValue()
                                 }
                             }
                             reader.endObject()
+                            if (startTs <= 0L && rawStartIso.isNotBlank()) {
+                                startTs = parseIsoTimestampEpochSec(rawStartIso) ?: 0L
+                            }
+                            if (stopTs <= 0L && rawEndIso.isNotBlank()) {
+                                stopTs = parseIsoTimestampEpochSec(rawEndIso) ?: 0L
+                            }
                             val decodedTitle = decodeXtreamBase64OrPlain(rawTitle)
                             val title = SmartChannelMapper.sanitizeMetadataField(decodedTitle)
-                            if (title.isEmpty() || startTs <= 0L || stopTs <= startTs) continue
+                            if (title.isEmpty() || startTs <= 0L || stopTs <= startTs) return@forEachArrayOrObjectItem
                             val desc = SmartChannelMapper.sanitizeMetadataField(decodeXtreamBase64OrPlain(rawDesc)).take(1200)
                             val tvg = chId.ifBlank { fallbackTvgIdLower }
                             out.add(
@@ -603,7 +675,6 @@ class XtreamClient(
                                 ),
                             )
                         }
-                        reader.endArray()
                     } else {
                         reader.skipValue()
                     }
@@ -614,18 +685,37 @@ class XtreamClient(
         }
 
         @OptIn(ExperimentalEncodingApi::class)
-        private fun decodeXtreamBase64OrPlain(raw: String): String {
+        internal fun decodeXtreamBase64OrPlain(raw: String): String {
             val clean = raw.trim()
             if (clean.isEmpty()) return ""
             // Xtream get_short_epg normally base64-encodes title & description.
+            // Require canonical base64 round-trip and guard short unpadded plain titles (e.g. "M3U8", "M2M2")
+            // from being garbled into ASCII symbol/digit gibberish.
             if (clean.length >= 4 && clean.length % 4 == 0 && !clean.contains(' ') &&
                 clean.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '+' || it == '/' || it == '=' }
             ) {
+                val hasPadding = clean.endsWith('=')
                 runCatching {
-                    val decoded = Base64.Default.decode(clean).decodeToString().trim()
-                    if (decoded.isNotEmpty() && decoded.none { it == '\uFFFD' || (it.code < 0x20 && it != '\n' && it != '\r' && it != '\t') }) {
-                        return decoded
+                    val bytes = Base64.Default.decode(clean)
+                    if (Base64.Default.encode(bytes) != clean) return@runCatching
+                    val decoded = bytes.decodeToString().trim()
+                    if (decoded.isEmpty()) return@runCatching
+                    val validChars = decoded.none {
+                        it == '\uFFFD' ||
+                            (it.code < 0x20 && it != '\n' && it != '\r' && it != '\t') ||
+                            it.code in 0x7F..0x9F
                     }
+                    if (!validChars) return@runCatching
+                    if (!hasPadding) {
+                        val hasSuspiciousSymbol = decoded.any { it in "<>^`{}|~\\" }
+                        if (hasSuspiciousSymbol) return@runCatching
+                        if (clean.length <= 8 && decoded.none(Char::isWhitespace)) {
+                            // Unpadded 4-8 char base64 (3-6 bytes) with no spaces must decode to natural letters
+                            // so short plain tokens like "M3U8" -> "3u<" or "M2M2" -> "3c6" are left intact.
+                            if (!decoded.all(Char::isLetter)) return@runCatching
+                        }
+                    }
+                    return decoded
                 }
             }
             return clean
@@ -635,13 +725,11 @@ class XtreamClient(
             val map = LinkedHashMap<String, String>()
             val bounded = BoundedBufferedSource(source, MAX_JSON_SMALL_BYTES).buffer()
             PureJsonReader(bounded, lenient = true).use { reader ->
-                if (reader.peek() != PureJsonToken.BEGIN_ARRAY) throw IOException("Invalid Xtream category list")
-                reader.beginArray()
-                while (reader.hasNext()) {
+                val ok = forEachArrayOrObjectItem(reader) {
                     if (map.size >= MAX_CATEGORIES) throw IOException("Xtream category limit exceeded")
                     if (reader.peek() != PureJsonToken.BEGIN_OBJECT) {
                         reader.skipValue()
-                        continue
+                        return@forEachArrayOrObjectItem
                     }
                     var catId = ""
                     var catName = ""
@@ -658,6 +746,7 @@ class XtreamClient(
                         map[catId] = catName
                     }
                 }
+                if (!ok) throw IOException("Invalid Xtream category list")
             }
             return map
         }
@@ -666,9 +755,10 @@ class XtreamClient(
             source: BufferedSource,
             categoriesById: Map<String, String>,
             maxEntries: Int = M3uStreamParser.DEFAULT_MAX_ENTRIES,
+            lanOrigin: LanArtworkOriginPolicy.Pin? = null,
         ): List<MappedChannelCandidate> {
             val out = ArrayList<MappedChannelCandidate>(512)
-            parseLiveStreamsStreaming(source, categoriesById, maxEntries) { out.add(it) }
+            parseLiveStreamsStreaming(source, categoriesById, maxEntries, lanOrigin = lanOrigin) { out.add(it) }
             return out
         }
 
@@ -677,6 +767,7 @@ class XtreamClient(
             categoriesById: Map<String, String>,
             safeExt: String,
             orderIdx: Int,
+            lanOrigin: LanArtworkOriginPolicy.Pin? = null,
         ): MappedChannelCandidate? {
             if (reader.peek() != PureJsonToken.BEGIN_OBJECT) {
                 reader.skipValue()
@@ -712,7 +803,7 @@ class XtreamClient(
             if (streamId < 1 || name.isEmpty()) return null
 
             val groupName = categoriesById[catId] ?: ""
-            val safeIcon = StreamUrlResolver.sanitizePublicLogoUrl(icon)
+            val safeIcon = StreamUrlResolver.sanitizeSourceScopedLogoUrl(icon, lanOrigin)
             val hasCatchup = tvArchive > 0
             val rawDays = tvArchiveDuration.coerceAtLeast(0)
             val normalizedDays = if (rawDays > 30) ((rawDays + 12) / 24).coerceIn(1, 30) else rawDays
@@ -733,32 +824,43 @@ class XtreamClient(
             )
         }
 
-        suspend fun parseLiveStreamsStreamingAsync(
+        private inline fun parseLiveStreamsCore(
             source: BufferedSource,
             categoriesById: Map<String, String>,
-            maxEntries: Int = M3uStreamParser.DEFAULT_MAX_ENTRIES,
-            liveExtension: String = "ts",
-            onCandidate: suspend (MappedChannelCandidate) -> Unit,
+            maxEntries: Int,
+            liveExtension: String,
+            lanOrigin: LanArtworkOriginPolicy.Pin?,
+            emit: (MappedChannelCandidate) -> Unit,
         ): Int {
             val safeExt = if (SAFE_EXT_RE.matches(liveExtension)) liveExtension else "ts"
             var orderIdx = 0
             val bounded = BoundedBufferedSource(source, MAX_JSON_STREAM_BYTES).buffer()
             PureJsonReader(bounded, lenient = true).use { reader ->
-                if (reader.peek() != PureJsonToken.BEGIN_ARRAY) {
-                    throw IOException("Xtream get_live_streams did not return a JSON array")
-                }
-                reader.beginArray()
-                while (reader.hasNext()) {
+                val ok = forEachArrayOrObjectItem(reader) {
                     if ((orderIdx and 0xFF) == 0) SyncRequests.checkActive()
                     if (orderIdx >= maxEntries) throw IOException("Live catalog exceeds $maxEntries channels")
-                    val cand = readNextLiveCandidate(reader, categoriesById, safeExt, orderIdx)
+                    val cand = readNextLiveCandidate(reader, categoriesById, safeExt, orderIdx, lanOrigin)
                     if (cand != null) {
                         orderIdx++
-                        onCandidate(cand)
+                        emit(cand)
                     }
+                }
+                if (!ok) {
+                    throw IOException("Xtream get_live_streams did not return a JSON array or object")
                 }
             }
             return orderIdx
+        }
+
+        suspend fun parseLiveStreamsStreamingAsync(
+            source: BufferedSource,
+            categoriesById: Map<String, String>,
+            maxEntries: Int = M3uStreamParser.DEFAULT_MAX_ENTRIES,
+            liveExtension: String = "ts",
+            lanOrigin: LanArtworkOriginPolicy.Pin? = null,
+            onCandidate: suspend (MappedChannelCandidate) -> Unit,
+        ): Int = parseLiveStreamsCore(source, categoriesById, maxEntries, liveExtension, lanOrigin) { cand ->
+            onCandidate(cand)
         }
 
         fun parseLiveStreamsStreaming(
@@ -766,28 +868,9 @@ class XtreamClient(
             categoriesById: Map<String, String>,
             maxEntries: Int = M3uStreamParser.DEFAULT_MAX_ENTRIES,
             liveExtension: String = "ts",
+            lanOrigin: LanArtworkOriginPolicy.Pin? = null,
             onCandidate: (MappedChannelCandidate) -> Unit,
-        ): Int {
-            val safeExt = if (SAFE_EXT_RE.matches(liveExtension)) liveExtension else "ts"
-            var orderIdx = 0
-            val bounded = BoundedBufferedSource(source, MAX_JSON_STREAM_BYTES).buffer()
-            PureJsonReader(bounded, lenient = true).use { reader ->
-                if (reader.peek() != PureJsonToken.BEGIN_ARRAY) {
-                    throw IOException("Xtream get_live_streams did not return a JSON array")
-                }
-                reader.beginArray()
-                while (reader.hasNext()) {
-                    if ((orderIdx and 0xFF) == 0) SyncRequests.checkActive()
-                    if (orderIdx >= maxEntries) throw IOException("Live catalog exceeds $maxEntries channels")
-                    val cand = readNextLiveCandidate(reader, categoriesById, safeExt, orderIdx)
-                    if (cand != null) {
-                        orderIdx++
-                        onCandidate(cand)
-                    }
-                }
-            }
-            return orderIdx
-        }
+        ): Int = parseLiveStreamsCore(source, categoriesById, maxEntries, liveExtension, lanOrigin, onCandidate)
 
         fun parseReplayVodStreams(
             source: BufferedSource,
@@ -796,19 +879,15 @@ class XtreamClient(
             out: MutableList<SportsReplayEntity>,
             seenIds: MutableSet<String>,
             maxItems: Int = MAX_TOTAL_REPLAY_VOD,
+            lanOrigin: LanArtworkOriginPolicy.Pin? = null,
         ) {
             if (!SportsReplayFilter.isSportsReplayCategory(categoryName)) return
             val bounded = BoundedBufferedSource(source, MAX_JSON_STREAM_BYTES).buffer()
             PureJsonReader(bounded, lenient = true).use { reader ->
-                if (reader.peek() != PureJsonToken.BEGIN_ARRAY) throw IOException("Invalid Xtream replay list")
-                reader.beginArray()
-                while (reader.hasNext()) {
-                    if (out.size >= maxItems) {
-                        break
-                    }
-                    if (reader.peek() != PureJsonToken.BEGIN_OBJECT) {
+                val ok = forEachArrayOrObjectItem(reader) {
+                    if (out.size >= maxItems || reader.peek() != PureJsonToken.BEGIN_OBJECT) {
                         reader.skipValue()
-                        continue
+                        return@forEachArrayOrObjectItem
                     }
                     var vodId = 0
                     var episodic = false
@@ -841,11 +920,11 @@ class XtreamClient(
                     }
                     reader.endObject()
 
-                    if (episodic || vodId < 1 || !SportsReplayFilter.isReplayItem(categoryName, name)) continue
+                    if (episodic || vodId < 1 || !SportsReplayFilter.isReplayItem(categoryName, name)) return@forEachArrayOrObjectItem
                     val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(name))
                     val streamRef = "xtream:vod:${vodId}.$ext"
                     val replayId = makeReplayId(sourceId, streamRef)
-                    if (!seenIds.add(replayId)) continue
+                    if (!seenIds.add(replayId)) return@forEachArrayOrObjectItem
                     out.add(
                         SportsReplayEntity(
                             replayId = replayId,
@@ -855,11 +934,12 @@ class XtreamClient(
                             streamRef = streamRef,
                             containerExt = ext,
                             addedEpochSec = added,
-                            iconUrl = StreamUrlResolver.sanitizePublicLogoUrl(icon),
+                            iconUrl = StreamUrlResolver.sanitizeSourceScopedLogoUrl(icon, lanOrigin),
                             normBlob = SmartChannelMapper.normalizeSearchBlob(cleanTitle),
                         ),
                     )
                 }
+                if (!ok) throw IOException("Invalid Xtream replay list")
             }
         }
 
@@ -869,22 +949,22 @@ class XtreamClient(
             categoryId: String,
             categoryName: String,
             maxItems: Int = DEFAULT_MAX_VOD_PER_CATEGORY,
+            lanOrigin: LanArtworkOriginPolicy.Pin? = null,
         ): VodCategoryPageResult {
             val out = ArrayList<VodCatalogItem>(minOf(maxItems, 256))
             val seenIds = HashSet<String>()
             var truncated = false
             val bounded = BoundedBufferedSource(source, MAX_JSON_STREAM_BYTES).buffer()
             PureJsonReader(bounded, lenient = true).use { reader ->
-                if (reader.peek() != PureJsonToken.BEGIN_ARRAY) return VodCategoryPageResult(emptyList())
-                reader.beginArray()
-                while (reader.hasNext()) {
+                val ok = forEachArrayOrObjectItem(reader) {
                     if (out.size >= maxItems) {
                         truncated = true
-                        break
+                        reader.skipValue()
+                        return@forEachArrayOrObjectItem
                     }
                     if (reader.peek() != PureJsonToken.BEGIN_OBJECT) {
                         reader.skipValue()
-                        continue
+                        return@forEachArrayOrObjectItem
                     }
                     var streamId = 0
                     var name = ""
@@ -927,9 +1007,9 @@ class XtreamClient(
                     }
                     reader.endObject()
 
-                    if (streamId < 1 || name.isEmpty()) continue
+                    if (streamId < 1 || name.isEmpty()) return@forEachArrayOrObjectItem
                     val id = "xc_vod:$sourceId:$streamId"
-                    if (!seenIds.add(id)) continue
+                    if (!seenIds.add(id)) return@forEachArrayOrObjectItem
                     val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(name))
                     val effectiveYear = year.ifEmpty { IngestRegexes.YEAR_HINT_RE.find(cleanTitle)?.groupValues?.getOrNull(1).orEmpty() }
                     out.add(
@@ -940,7 +1020,7 @@ class XtreamClient(
                             title = cleanTitle,
                             categoryId = itemCatId,
                             categoryName = categoryName,
-                            posterUrl = StreamUrlResolver.sanitizePublicLogoUrl(icon),
+                            posterUrl = StreamUrlResolver.sanitizeSourceScopedLogoUrl(icon, lanOrigin),
                             rating = rating,
                             year = effectiveYear,
                             addedEpochSec = added,
@@ -950,6 +1030,7 @@ class XtreamClient(
                         ),
                     )
                 }
+                if (!ok) return VodCategoryPageResult(emptyList())
             }
             return VodCategoryPageResult(items = out, hasMore = false, truncated = truncated)
         }
@@ -960,22 +1041,22 @@ class XtreamClient(
             categoryId: String,
             categoryName: String,
             maxItems: Int = DEFAULT_MAX_VOD_PER_CATEGORY,
+            lanOrigin: LanArtworkOriginPolicy.Pin? = null,
         ): VodCategoryPageResult {
             val out = ArrayList<VodCatalogItem>(minOf(maxItems, 256))
             val seenIds = HashSet<String>()
             var truncated = false
             val bounded = BoundedBufferedSource(source, MAX_JSON_STREAM_BYTES).buffer()
             PureJsonReader(bounded, lenient = true).use { reader ->
-                if (reader.peek() != PureJsonToken.BEGIN_ARRAY) return VodCategoryPageResult(emptyList())
-                reader.beginArray()
-                while (reader.hasNext()) {
+                val ok = forEachArrayOrObjectItem(reader) {
                     if (out.size >= maxItems) {
                         truncated = true
-                        break
+                        reader.skipValue()
+                        return@forEachArrayOrObjectItem
                     }
                     if (reader.peek() != PureJsonToken.BEGIN_OBJECT) {
                         reader.skipValue()
-                        continue
+                        return@forEachArrayOrObjectItem
                     }
                     var seriesId = 0
                     var name = ""
@@ -1013,9 +1094,9 @@ class XtreamClient(
                     }
                     reader.endObject()
 
-                    if (seriesId < 1 || name.isEmpty()) continue
+                    if (seriesId < 1 || name.isEmpty()) return@forEachArrayOrObjectItem
                     val id = "xc_ser:$sourceId:$seriesId"
-                    if (!seenIds.add(id)) continue
+                    if (!seenIds.add(id)) return@forEachArrayOrObjectItem
                     val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(name))
                     val effectiveYear = year.ifEmpty { IngestRegexes.YEAR_HINT_RE.find(cleanTitle)?.groupValues?.getOrNull(1).orEmpty() }
                     out.add(
@@ -1026,7 +1107,7 @@ class XtreamClient(
                             title = cleanTitle,
                             categoryId = itemCatId,
                             categoryName = categoryName,
-                            posterUrl = StreamUrlResolver.sanitizePublicLogoUrl(cover),
+                            posterUrl = StreamUrlResolver.sanitizeSourceScopedLogoUrl(cover, lanOrigin),
                             rating = rating,
                             year = effectiveYear,
                             addedEpochSec = lastMod,
@@ -1036,17 +1117,81 @@ class XtreamClient(
                         ),
                     )
                 }
+                if (!ok) return VodCategoryPageResult(emptyList())
             }
             return VodCategoryPageResult(items = out, hasMore = false, truncated = truncated)
         }
 
-        fun parseMovieInfo(source: BufferedSource, item: VodCatalogItem): VodDetailInfo {
+        private data class XtreamInfoFields(
+            val plot: String = "",
+            val genre: String = "",
+            val director: String = "",
+            val cast: String = "",
+            val durationSec: Int = 0,
+            val backdrop: String = "",
+        )
+
+        private fun readXtreamInfoObject(reader: PureJsonReader, readDuration: Boolean): XtreamInfoFields {
+            if (reader.peek() != PureJsonToken.BEGIN_OBJECT) {
+                reader.skipValue()
+                return XtreamInfoFields()
+            }
             var plot = ""
             var genre = ""
             var director = ""
             var cast = ""
             var durationSec = 0
             var backdrop = ""
+            reader.beginObject()
+            while (reader.hasNext()) {
+                when (reader.nextName()) {
+                    "plot", "description" -> {
+                        val p = SmartChannelMapper.sanitizeMetadataField(readFlexibleString(reader, "")).take(2000)
+                        if (plot.isEmpty()) plot = p
+                    }
+                    "genre" -> genre = SmartChannelMapper.sanitizeMetadataField(readFlexibleString(reader, "")).take(200)
+                    "director" -> director = SmartChannelMapper.sanitizeMetadataField(readFlexibleString(reader, "")).take(200)
+                    "cast", "actors" -> {
+                        val c = SmartChannelMapper.sanitizeMetadataField(readFlexibleString(reader, "")).take(400)
+                        if (cast.isEmpty()) cast = c
+                    }
+                    "duration_secs" -> {
+                        if (readDuration) {
+                            val s = readFlexibleInt(reader, 0)
+                            if (s > 0) durationSec = s
+                        } else {
+                            reader.skipValue()
+                        }
+                    }
+                    "duration" -> {
+                        if (readDuration) {
+                            val d = readFlexibleString(reader, "")
+                            if (durationSec <= 0) durationSec = parseDurationToSeconds(d)
+                        } else {
+                            reader.skipValue()
+                        }
+                    }
+                    "backdrop_path" -> backdrop = readFirstBackdropUrl(reader).ifEmpty { backdrop }
+                    else -> reader.skipValue()
+                }
+            }
+            reader.endObject()
+            return XtreamInfoFields(
+                plot = plot,
+                genre = genre,
+                director = director,
+                cast = cast,
+                durationSec = durationSec,
+                backdrop = backdrop,
+            )
+        }
+
+        fun parseMovieInfo(
+            source: BufferedSource,
+            item: VodCatalogItem,
+            lanOrigin: LanArtworkOriginPolicy.Pin? = null,
+        ): VodDetailInfo {
+            var info = XtreamInfoFields()
             var updatedExt = item.containerExt
             val bounded = BoundedBufferedSource(source, MAX_JSON_SMALL_BYTES).buffer()
             PureJsonReader(bounded, lenient = true).use { reader ->
@@ -1054,40 +1199,7 @@ class XtreamClient(
                 reader.beginObject()
                 while (reader.hasNext()) {
                     when (reader.nextName()) {
-                        "info" -> {
-                            if (reader.peek() == PureJsonToken.BEGIN_OBJECT) {
-                                reader.beginObject()
-                                while (reader.hasNext()) {
-                                    when (reader.nextName()) {
-                                        "plot", "description" -> {
-                                            val p = SmartChannelMapper.sanitizeMetadataField(readFlexibleString(reader, "")).take(2000)
-                                            if (plot.isEmpty()) plot = p
-                                        }
-                                        "genre" -> genre = SmartChannelMapper.sanitizeMetadataField(readFlexibleString(reader, "")).take(200)
-                                        "director" -> director = SmartChannelMapper.sanitizeMetadataField(readFlexibleString(reader, "")).take(200)
-                                        "cast", "actors" -> {
-                                            val c = SmartChannelMapper.sanitizeMetadataField(readFlexibleString(reader, "")).take(400)
-                                            if (cast.isEmpty()) cast = c
-                                        }
-                                        "duration_secs" -> {
-                                            val s = readFlexibleInt(reader, 0)
-                                            if (s > 0) durationSec = s
-                                        }
-                                        "duration" -> {
-                                            val d = readFlexibleString(reader, "")
-                                            if (durationSec <= 0) durationSec = parseDurationToSeconds(d)
-                                        }
-                                        "backdrop_path" -> {
-                                            backdrop = readFirstBackdropUrl(reader).ifEmpty { backdrop }
-                                        }
-                                        else -> reader.skipValue()
-                                    }
-                                }
-                                reader.endObject()
-                            } else {
-                                reader.skipValue()
-                            }
-                        }
+                        "info" -> info = readXtreamInfoObject(reader, readDuration = true)
                         "movie_data" -> {
                             if (reader.peek() == PureJsonToken.BEGIN_OBJECT) {
                                 reader.beginObject()
@@ -1117,21 +1229,21 @@ class XtreamClient(
             }
             return VodDetailInfo(
                 item = updatedItem,
-                plot = plot,
-                genre = genre,
-                director = director,
-                cast = cast,
-                durationSec = durationSec,
-                backdropUrl = StreamUrlResolver.sanitizePublicLogoUrl(backdrop),
+                plot = info.plot,
+                genre = info.genre,
+                director = info.director,
+                cast = info.cast,
+                durationSec = info.durationSec,
+                backdropUrl = StreamUrlResolver.sanitizeSourceScopedLogoUrl(info.backdrop, lanOrigin),
             )
         }
 
-        fun parseSeriesInfo(source: BufferedSource, item: VodCatalogItem): VodDetailInfo {
-            var plot = ""
-            var genre = ""
-            var director = ""
-            var cast = ""
-            var backdrop = ""
+        fun parseSeriesInfo(
+            source: BufferedSource,
+            item: VodCatalogItem,
+            lanOrigin: LanArtworkOriginPolicy.Pin? = null,
+        ): VodDetailInfo {
+            var info = XtreamInfoFields()
             val seasonsMap = LinkedHashMap<Int, MutableList<VodEpisodeItem>>()
             val seenEpisodeIds = HashSet<String>()
             val bounded = BoundedBufferedSource(source, MAX_JSON_SMALL_BYTES).buffer()
@@ -1140,35 +1252,15 @@ class XtreamClient(
                 reader.beginObject()
                 while (reader.hasNext()) {
                     when (reader.nextName()) {
-                        "info" -> {
-                            if (reader.peek() == PureJsonToken.BEGIN_OBJECT) {
-                                reader.beginObject()
-                                while (reader.hasNext()) {
-                                    when (reader.nextName()) {
-                                        "plot", "description" -> {
-                                            val p = SmartChannelMapper.sanitizeMetadataField(readFlexibleString(reader, "")).take(2000)
-                                            if (plot.isEmpty()) plot = p
-                                        }
-                                        "genre" -> genre = SmartChannelMapper.sanitizeMetadataField(readFlexibleString(reader, "")).take(200)
-                                        "director" -> director = SmartChannelMapper.sanitizeMetadataField(readFlexibleString(reader, "")).take(200)
-                                        "cast" -> cast = SmartChannelMapper.sanitizeMetadataField(readFlexibleString(reader, "")).take(400)
-                                        "backdrop_path" -> backdrop = readFirstBackdropUrl(reader).ifEmpty { backdrop }
-                                        else -> reader.skipValue()
-                                    }
-                                }
-                                reader.endObject()
-                            } else {
-                                reader.skipValue()
-                            }
-                        }
+                        "info" -> info = readXtreamInfoObject(reader, readDuration = false)
                         "episodes" -> {
                             when (reader.peek()) {
                                 PureJsonToken.BEGIN_OBJECT -> {
                                     reader.beginObject()
                                     while (reader.hasNext()) {
                                         val seasonKey = reader.nextName().trim().toIntOrNull() ?: 1
-                                        if (reader.peek() == PureJsonToken.BEGIN_ARRAY) {
-                                            readEpisodeArray(reader, item.sourceId, seasonKey, seasonsMap, seenEpisodeIds)
+                                        if (reader.peek() == PureJsonToken.BEGIN_ARRAY || reader.peek() == PureJsonToken.BEGIN_OBJECT) {
+                                            readEpisodeCollection(reader, item.sourceId, seasonKey, seasonsMap, seenEpisodeIds, lanOrigin)
                                         } else {
                                             reader.skipValue()
                                         }
@@ -1178,11 +1270,24 @@ class XtreamClient(
                                 PureJsonToken.BEGIN_ARRAY -> {
                                     reader.beginArray()
                                     var idx = 1
+                                    var flatEpFallback = 1
                                     while (reader.hasNext()) {
-                                        if (reader.peek() == PureJsonToken.BEGIN_ARRAY) {
-                                            readEpisodeArray(reader, item.sourceId, idx++, seasonsMap, seenEpisodeIds)
-                                        } else {
-                                            reader.skipValue()
+                                        when (reader.peek()) {
+                                            PureJsonToken.BEGIN_ARRAY -> {
+                                                readEpisodeCollection(reader, item.sourceId, idx++, seasonsMap, seenEpisodeIds, lanOrigin)
+                                            }
+                                            PureJsonToken.BEGIN_OBJECT -> {
+                                                flatEpFallback = readEpisodeObject(
+                                                    reader = reader,
+                                                    sourceId = item.sourceId,
+                                                    fallbackSeason = 1,
+                                                    epFallback = flatEpFallback,
+                                                    seasonsMap = seasonsMap,
+                                                    seenEpisodeIds = seenEpisodeIds,
+                                                    lanOrigin = lanOrigin,
+                                                )
+                                            }
+                                            else -> reader.skipValue()
                                         }
                                     }
                                     reader.endArray()
@@ -1202,103 +1307,123 @@ class XtreamClient(
             }
             return VodDetailInfo(
                 item = item,
-                plot = plot,
-                genre = genre,
-                director = director,
-                cast = cast,
-                backdropUrl = StreamUrlResolver.sanitizePublicLogoUrl(backdrop),
+                plot = info.plot,
+                genre = info.genre,
+                director = info.director,
+                cast = info.cast,
+                backdropUrl = StreamUrlResolver.sanitizeSourceScopedLogoUrl(info.backdrop, lanOrigin),
                 seasons = sortedSeasons,
             )
         }
 
-        private fun readEpisodeArray(
+        private fun readEpisodeCollection(
             reader: PureJsonReader,
             sourceId: String,
             fallbackSeason: Int,
             seasonsMap: MutableMap<Int, MutableList<VodEpisodeItem>>,
             seenEpisodeIds: MutableSet<String>,
+            lanOrigin: LanArtworkOriginPolicy.Pin? = null,
         ) {
-            reader.beginArray()
             var epFallback = 1
-            while (reader.hasNext()) {
+            forEachArrayOrObjectItem(reader) {
                 if (reader.peek() != PureJsonToken.BEGIN_OBJECT) {
                     reader.skipValue()
-                    continue
+                    return@forEachArrayOrObjectItem
                 }
-                var epId = ""
-                var epNum = 0
-                var seasonNum = fallbackSeason
-                var title = ""
-                var ext = "mp4"
-                var overview = ""
-                var durationSec = 0
-                var poster = ""
-                reader.beginObject()
-                while (reader.hasNext()) {
-                    when (reader.nextName()) {
-                        "id" -> epId = readFlexibleString(reader, "").trim()
-                        "episode_num" -> epNum = readFlexibleInt(reader, 0)
-                        "season" -> {
-                            val s = readFlexibleInt(reader, -1)
-                            if (s >= 0) seasonNum = s
-                        }
-                        "title" -> title = IngestRegexes.CR_LF_RE.replace(readFlexibleString(reader, ""), " ").trim()
-                        "container_extension" -> {
-                            val candidate = readFlexibleString(reader, "mp4").trim().lowercase()
-                            ext = if (SAFE_EXT_RE.matches(candidate)) candidate else "mp4"
-                        }
-                        "info" -> {
-                            if (reader.peek() == PureJsonToken.BEGIN_OBJECT) {
-                                reader.beginObject()
-                                while (reader.hasNext()) {
-                                    when (reader.nextName()) {
-                                        "plot", "overview" -> {
-                                            val p = SmartChannelMapper.sanitizeMetadataField(readFlexibleString(reader, "")).take(1200)
-                                            if (overview.isEmpty()) overview = p
-                                        }
-                                        "duration_secs" -> {
-                                            val s = readFlexibleInt(reader, 0)
-                                            if (s > 0) durationSec = s
-                                        }
-                                        "duration" -> {
-                                            val d = readFlexibleString(reader, "")
-                                            if (durationSec <= 0) durationSec = parseDurationToSeconds(d)
-                                        }
-                                        "movie_image" -> poster = readFlexibleString(reader, "").trim()
-                                        else -> reader.skipValue()
-                                    }
-                                }
-                                reader.endObject()
-                            } else {
-                                reader.skipValue()
-                            }
-                        }
-                        else -> reader.skipValue()
-                    }
-                }
-                reader.endObject()
-                if (epId.isEmpty() || epId == "0") continue
-                val fullId = "xc_ep:$sourceId:$epId"
-                if (!seenEpisodeIds.add(fullId)) continue
-                val resolvedEpNum = if (epNum > 0) epNum else epFallback
-                epFallback = resolvedEpNum + 1
-                val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(title))
-                    .ifBlank { "Episode $resolvedEpNum" }
-                seasonsMap.getOrPut(seasonNum) { ArrayList() }.add(
-                    VodEpisodeItem(
-                        id = fullId,
-                        seasonNumber = seasonNum,
-                        episodeNumber = resolvedEpNum,
-                        title = cleanTitle,
-                        overview = overview,
-                        durationSec = durationSec,
-                        posterUrl = StreamUrlResolver.sanitizePublicLogoUrl(poster),
-                        streamRef = "xtream:series:$epId.$ext",
-                        containerExt = ext,
-                    ),
+                epFallback = readEpisodeObject(
+                    reader = reader,
+                    sourceId = sourceId,
+                    fallbackSeason = fallbackSeason,
+                    epFallback = epFallback,
+                    seasonsMap = seasonsMap,
+                    seenEpisodeIds = seenEpisodeIds,
+                    lanOrigin = lanOrigin,
                 )
             }
-            reader.endArray()
+        }
+
+        private fun readEpisodeObject(
+            reader: PureJsonReader,
+            sourceId: String,
+            fallbackSeason: Int,
+            epFallback: Int,
+            seasonsMap: MutableMap<Int, MutableList<VodEpisodeItem>>,
+            seenEpisodeIds: MutableSet<String>,
+            lanOrigin: LanArtworkOriginPolicy.Pin? = null,
+        ): Int {
+            var epId = ""
+            var epNum = 0
+            var seasonNum = fallbackSeason
+            var title = ""
+            var ext = "mp4"
+            var overview = ""
+            var durationSec = 0
+            var poster = ""
+            reader.beginObject()
+            while (reader.hasNext()) {
+                when (reader.nextName()) {
+                    "id" -> epId = readFlexibleString(reader, "").trim()
+                    "episode_num" -> epNum = readFlexibleInt(reader, 0)
+                    "season" -> {
+                        val s = readFlexibleInt(reader, -1)
+                        if (s >= 0) seasonNum = s
+                    }
+                    "title" -> title = IngestRegexes.CR_LF_RE.replace(readFlexibleString(reader, ""), " ").trim()
+                    "container_extension" -> {
+                        val candidate = readFlexibleString(reader, "mp4").trim().lowercase()
+                        ext = if (SAFE_EXT_RE.matches(candidate)) candidate else "mp4"
+                    }
+                    "info" -> {
+                        if (reader.peek() == PureJsonToken.BEGIN_OBJECT) {
+                            reader.beginObject()
+                            while (reader.hasNext()) {
+                                when (reader.nextName()) {
+                                    "plot", "overview" -> {
+                                        val p = SmartChannelMapper.sanitizeMetadataField(readFlexibleString(reader, "")).take(1200)
+                                        if (overview.isEmpty()) overview = p
+                                    }
+                                    "duration_secs" -> {
+                                        val s = readFlexibleInt(reader, 0)
+                                        if (s > 0) durationSec = s
+                                    }
+                                    "duration" -> {
+                                        val d = readFlexibleString(reader, "")
+                                        if (durationSec <= 0) durationSec = parseDurationToSeconds(d)
+                                    }
+                                    "movie_image" -> poster = readFlexibleString(reader, "").trim()
+                                    else -> reader.skipValue()
+                                }
+                            }
+                            reader.endObject()
+                        } else {
+                            reader.skipValue()
+                        }
+                    }
+                    else -> reader.skipValue()
+                }
+            }
+            reader.endObject()
+            if (epId.isEmpty() || epId == "0" || !SAFE_EPISODE_ID_RE.matches(epId)) return epFallback
+            val fullId = "xc_ep:$sourceId:$epId"
+            if (!seenEpisodeIds.add(fullId)) return epFallback
+            val resolvedEpNum = if (epNum > 0) epNum else epFallback
+            val nextFallback = resolvedEpNum + 1
+            val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(title))
+                .ifBlank { "Episode $resolvedEpNum" }
+            seasonsMap.getOrPut(seasonNum) { ArrayList() }.add(
+                VodEpisodeItem(
+                    id = fullId,
+                    seasonNumber = seasonNum,
+                    episodeNumber = resolvedEpNum,
+                    title = cleanTitle,
+                    overview = overview,
+                    durationSec = durationSec,
+                    posterUrl = StreamUrlResolver.sanitizeSourceScopedLogoUrl(poster, lanOrigin),
+                    streamRef = "xtream:series:$epId.$ext",
+                    containerExt = ext,
+                ),
+            )
+            return nextFallback
         }
 
         private fun readFirstBackdropUrl(reader: PureJsonReader): String {
@@ -1332,14 +1457,18 @@ class XtreamClient(
         private fun makeReplayId(sourceId: String, streamRef: String): String =
             "rep_${SmartChannelMapper.sha256Hex16(sourceId, streamRef)}"
 
-        private fun readFlexibleString(reader: PureJsonReader, defaultValue: String): String {
+        private fun readFlexibleString(
+            reader: PureJsonReader,
+            defaultValue: String,
+            maxChars: Int = 4096,
+        ): String {
             return when (reader.peek()) {
                 PureJsonToken.NULL -> {
                     reader.nextNull()
                     defaultValue
                 }
-                PureJsonToken.STRING -> reader.nextString().take(4096)
-                PureJsonToken.NUMBER -> reader.nextString().take(64)
+                PureJsonToken.STRING -> reader.nextStringTruncated(maxChars)
+                PureJsonToken.NUMBER -> reader.nextStringTruncated(64)
                 PureJsonToken.BOOLEAN -> reader.nextBoolean().toString()
                 else -> {
                     reader.skipValue()
@@ -1356,7 +1485,7 @@ class XtreamClient(
                 }
                 PureJsonToken.NUMBER -> {
                     val raw = try {
-                        reader.nextString().trim()
+                        reader.nextStringTruncated(64).trim()
                     } catch (c: CancellationException) {
                         throw c
                     } catch (_: Exception) {
@@ -1369,7 +1498,7 @@ class XtreamClient(
                         ?: defaultValue
                 }
                 PureJsonToken.STRING -> {
-                    val raw = reader.nextString().trim()
+                    val raw = reader.nextStringTruncated(64).trim()
                     raw.toIntOrNull()
                         ?: raw.toDoubleOrNull()?.takeIf { it.isFinite() }?.toInt()
                         ?: defaultValue

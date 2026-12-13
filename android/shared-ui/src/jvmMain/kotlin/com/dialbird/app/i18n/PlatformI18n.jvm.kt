@@ -23,10 +23,28 @@ actual object PlatformI18n {
         skeleton: String,
         fallbackPattern: String,
     ): String {
+        val rawTag = languageTag.trim().replace('_', '-')
+        val requestedLocale = if (
+            rawTag.isEmpty() ||
+            rawTag.equals("system", ignoreCase = true) ||
+            rawTag.equals("default", ignoreCase = true)
+        ) {
+            Locale.getDefault()
+        } else {
+            Locale.forLanguageTag(rawTag)
+        }
         val locale = DialbirdLocales.resolveLocaleForTag(languageTag)
         val lang = locale.language.lowercase(Locale.ROOT)
-        val region = locale.country.uppercase(Locale.ROOT)
+        // Extract region before resolveLocaleForTag normalizes en-GB/en-AU/etc. to regionless "en".
+        val region = requestedLocale.country.ifBlank { Locale.getDefault().country }.uppercase(Locale.ROOT)
         val isDayFirst = lang in DAY_FIRST_LANGS || (lang == "en" && region in DAY_FIRST_EN_REGIONS)
+        val patternLocale = if (region.isNotEmpty() && locale.country.isEmpty()) {
+            runCatching {
+                Locale.Builder().setLanguage(lang).setRegion(region).build()
+            }.getOrDefault(locale)
+        } else {
+            locale
+        }
 
         val pattern24 = "HH:mm"
         val pattern12 = if (lang == "zh") "ah:mm" else "h:mm a"
@@ -47,7 +65,7 @@ actual object PlatformI18n {
                     null,
                     FormatStyle.SHORT,
                     IsoChronology.INSTANCE,
-                    locale,
+                    patternLocale,
                 )
             }.getOrNull().orEmpty().ifBlank { fallbackPattern }
             "EEEMMMd" -> dayDatePattern
@@ -56,7 +74,7 @@ actual object PlatformI18n {
                     FormatStyle.MEDIUM,
                     null,
                     IsoChronology.INSTANCE,
-                    locale,
+                    patternLocale,
                 )
             }.getOrNull().orEmpty().ifBlank { if (isDayFirst) "d MMM y" else "MMM d, yyyy" }
             "EEEMMMdHmz" -> if (lang == "zh") "$dayDatePattern $pattern24 z" else "$dayDatePattern, $pattern24 z"

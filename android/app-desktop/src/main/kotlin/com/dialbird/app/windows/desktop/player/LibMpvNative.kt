@@ -15,6 +15,15 @@ import com.sun.jna.ptr.PointerByReference
 import com.sun.jna.win32.StdCallLibrary
 import java.io.File
 import java.lang.ref.Reference
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
+import java.util.ArrayDeque
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 internal interface MpvWakeupCallback : Callback {
     fun invoke(d: Pointer?)
@@ -173,6 +182,30 @@ internal object LibMpvNative {
         val detail: String,
     )
 
+    internal data class LgplAuditCacheKey(
+        val canonicalPath: String,
+        val fileSize: Long,
+        val lastModifiedMillis: Long,
+        val sha256: String,
+    )
+
+    internal data class RenderParamLayout(
+        val pointerSize: Int,
+        val dataOffset: Long,
+        val entrySize: Long,
+    )
+
+    internal fun computeRenderParamLayout(pointerSize: Int = Native.POINTER_SIZE): RenderParamLayout {
+        val ptrSize = pointerSize.coerceAtLeast(4)
+        val dataOffset = maxOf(4, ptrSize).toLong()
+        val entrySize = dataOffset + ptrSize.toLong()
+        return RenderParamLayout(
+            pointerSize = ptrSize,
+            dataOffset = dataOffset,
+            entrySize = entrySize,
+        )
+    }
+
     data class PreflightDiagnostics(
         val os: DesktopOs,
         val available: Boolean,
@@ -195,6 +228,140 @@ internal object LibMpvNative {
         "--enable-nonfree",
         "-Dgpl=true",
     )
+
+    private const val SCAN_BUFFER_BYTES = 256 * 1024
+    private const val MAX_AUDIT_CACHE_ENTRIES = 64
+
+    private data class CachedLgplAudit(
+        val key: LgplAuditCacheKey,
+        val lastModifiedNanos: Long,
+        val result: LgplVerificationResult,
+    )
+
+    private val lgplAuditCache = ConcurrentHashMap<String, CachedLgplAudit>()
+    internal val lgplScanCountForTest = AtomicInteger(0)
+
+    internal fun clearLgplAuditCacheForTest() {
+        lgplAuditCache.clear()
+        lgplScanCountForTest.set(0)
+    }
+
+    internal fun cachedAuditKeyForTest(file: File): LgplAuditCacheKey? {
+        val canon = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+        return lgplAuditCache[canon]?.key
+    }
+
+    /**
+     * Compiled single-pass Aho-Corasick DFA over ASCII-lowercased [FORBIDDEN_GPL_MARKERS].
+     * Inspects each input byte exactly once with zero backtracking and zero cross-chunk carry buffers.
+     */
+    private class AhoCorasickByteScanner(val patterns: List<String>) {
+        private val lowerByte = IntArray(256) { b ->
+            if (b in 'A'.code..'Z'.code) b + 32 else b
+        }
+        private val transitions: IntArray
+        private val outputMasks: IntArray
+
+        init {
+            require(patterns.size <= 31) { "At most 31 patterns supported in Int bitmask" }
+            val nextList = ArrayList<IntArray>()
+            val failList = ArrayList<Int>()
+            val outList = ArrayList<Int>()
+            fun newNode(): Int {
+                val id = nextList.size
+                nextList.add(IntArray(256) { -1 })
+                failList.add(0)
+                outList.add(0)
+                return id
+            }
+            newNode() // root = 0
+            patterns.forEachIndexed { patternIdx, pattern ->
+                var node = 0
+                for (rawByte in pattern.toByteArray(Charsets.US_ASCII)) {
+                    val b = lowerByte[rawByte.toInt() and 0xFF]
+                    var next = nextList[node][b]
+                    if (next == -1) {
+                        next = newNode()
+                        nextList[node][b] = next
+                    }
+                    node = next
+                }
+                outList[node] = outList[node] or (1 shl patternIdx)
+            }
+            val queue = ArrayDeque<Int>()
+            for (c in 0 until 256) {
+                val child = nextList[0][c]
+                if (child != -1) {
+                    failList[child] = 0
+                    queue.add(child)
+                } else {
+                    nextList[0][c] = 0
+                }
+            }
+            while (queue.isNotEmpty()) {
+                val u = queue.removeFirst()
+                val failU = failList[u]
+                for (c in 0 until 256) {
+                    val v = nextList[u][c]
+                    if (v != -1) {
+                        val failV = nextList[failU][c]
+                        failList[v] = failV
+                        outList[v] = outList[v] or outList[failV]
+                        queue.add(v)
+                    } else {
+                        nextList[u][c] = nextList[failU][c]
+                    }
+                }
+            }
+            val flat = IntArray(nextList.size * 256)
+            for (i in nextList.indices) {
+                System.arraycopy(nextList[i], 0, flat, i * 256, 256)
+            }
+            transitions = flat
+            outputMasks = outList.toIntArray()
+        }
+
+        fun scanAndHash(file: File): Pair<List<String>, String> {
+            val md = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(SCAN_BUFFER_BYTES)
+            var state = 0
+            var foundMask = 0
+            val fullMask = (1 shl patterns.size) - 1
+            file.inputStream().use { inp ->
+                while (true) {
+                    val read = inp.read(buf)
+                    if (read <= 0) break
+                    md.update(buf, 0, read)
+                    if (foundMask != fullMask) {
+                        var s = state
+                        var mask = foundMask
+                        for (i in 0 until read) {
+                            val b = lowerByte[buf[i].toInt() and 0xFF]
+                            s = transitions[(s shl 8) or b]
+                            val out = outputMasks[s]
+                            if (out != 0) {
+                                mask = mask or out
+                            }
+                        }
+                        state = s
+                        foundMask = mask
+                    }
+                }
+            }
+            val found = ArrayList<String>()
+            for (idx in patterns.indices) {
+                if ((foundMask and (1 shl idx)) != 0) {
+                    found.add(patterns[idx])
+                }
+            }
+            val sha256 = md.digest().joinToString("") { "%02x".format(it) }
+            return found to sha256
+        }
+    }
+
+    private val gplScanner: AhoCorasickByteScanner by lazy {
+        AhoCorasickByteScanner(FORBIDDEN_GPL_MARKERS)
+    }
 
     @Volatile
     var resolvedDllFile: File? = null
@@ -345,11 +512,17 @@ internal object LibMpvNative {
     fun findLibMpvDirectory(): File? = findLibMpvFile()?.parentFile
 
     /**
-     * Scans a resolved `libmpv` binary in bounded chunks for forbidden GPL markers
-     * (`libx264`, `libx265`, `--enable-gpl`, `-Dgpl=true`, etc.) so Dialbird never ships
-     * or loads a GPL-contaminated `libmpv` build.
+     * Scans a resolved `libmpv` binary in a single streaming pass (Aho-Corasick DFA + simultaneous
+     * SHA-256) for forbidden GPL markers (`libx264`, `libx265`, `--enable-gpl`, `-Dgpl=true`, etc.)
+     * and caches verdicts keyed by `(canonicalPath, fileSize, lastModified, sha256)`.
      */
-    fun verifyLgplBinary(file: File): LgplVerificationResult {
+    fun verifyLgplBinary(file: File): LgplVerificationResult =
+        verifyLgplBinaryWithCache(file = file, stampFile = configuredAuditStampFile())
+
+    internal fun verifyLgplBinaryWithCache(
+        file: File,
+        stampFile: File? = null,
+    ): LgplVerificationResult {
         if (!file.isFile) {
             return LgplVerificationResult(
                 file = file,
@@ -358,30 +531,36 @@ internal object LibMpvNative {
                 detail = "Library file does not exist: ${file.absolutePath}",
             )
         }
-        val markerBytes = FORBIDDEN_GPL_MARKERS.map { it to it.toByteArray(Charsets.US_ASCII) }
-        val maxMarkerLen = markerBytes.maxOf { it.second.size }
-        val found = LinkedHashSet<String>()
-        val chunkSize = 64 * 1024
-        val buf = ByteArray(chunkSize + maxMarkerLen)
-        var carry = 0
-        runCatching {
-            file.inputStream().buffered().use { inp ->
-                while (true) {
-                    val read = inp.read(buf, carry, chunkSize)
-                    if (read <= 0) break
-                    val totalLen = carry + read
-                    for ((label, needle) in markerBytes) {
-                        if (label !in found && containsBytes(buf, totalLen, needle)) {
-                            found.add(label)
-                        }
-                    }
-                    if (found.size == markerBytes.size) break
-                    val nextCarry = minOf(maxMarkerLen - 1, totalLen)
-                    System.arraycopy(buf, totalLen - nextCarry, buf, 0, nextCarry)
-                    carry = nextCarry
+        val canonPath = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+        val fileSize = file.length()
+        val lastModMillis = file.lastModified()
+        val lastModNanos = readLastModifiedNanos(file, lastModMillis)
+
+        val memHit = lgplAuditCache[canonPath]
+        if (memHit != null &&
+            memHit.key.fileSize == fileSize &&
+            memHit.key.lastModifiedMillis == lastModMillis &&
+            memHit.lastModifiedNanos == lastModNanos
+        ) {
+            return memHit.result.copy(file = file)
+        }
+
+        if (stampFile != null) {
+            val stampHit = readMatchingAuditStamp(stampFile, canonPath, fileSize, lastModMillis)
+            if (stampHit != null) {
+                val actualSha256 = runCatching { computeFileSha256(file) }.getOrNull()
+                if (actualSha256 != null && actualSha256.equals(stampHit.key.sha256, ignoreCase = true)) {
+                    val restored = buildVerificationResult(file, stampHit.result.gplMarkersFound)
+                    storeAuditCache(canonPath, stampHit.key, lastModNanos, restored)
+                    return restored
                 }
             }
-        }.onFailure { err ->
+        }
+
+        lgplScanCountForTest.incrementAndGet()
+        val (markersList, sha256) = runCatching {
+            gplScanner.scanAndHash(file)
+        }.getOrElse { err ->
             return LgplVerificationResult(
                 file = file,
                 isLgplVerified = false,
@@ -389,8 +568,22 @@ internal object LibMpvNative {
                 detail = "Failed reading library for LGPL verification (${file.absolutePath}): ${err.message}",
             )
         }
-        val markersList = found.toList()
-        return if (markersList.isEmpty()) {
+        val result = buildVerificationResult(file, markersList)
+        val cacheKey = LgplAuditCacheKey(
+            canonicalPath = canonPath,
+            fileSize = fileSize,
+            lastModifiedMillis = lastModMillis,
+            sha256 = sha256,
+        )
+        storeAuditCache(canonPath, cacheKey, lastModNanos, result)
+        if (stampFile != null) {
+            runCatching { writeAuditStamp(stampFile, cacheKey, result) }
+        }
+        return result
+    }
+
+    private fun buildVerificationResult(file: File, markersList: List<String>): LgplVerificationResult =
+        if (markersList.isEmpty()) {
             LgplVerificationResult(
                 file = file,
                 isLgplVerified = true,
@@ -405,18 +598,105 @@ internal object LibMpvNative {
                 detail = "GPL marker(s) detected in ${file.absolutePath}: ${markersList.joinToString(", ")}",
             )
         }
+
+    private fun storeAuditCache(
+        canonPath: String,
+        key: LgplAuditCacheKey,
+        lastModNanos: Long,
+        result: LgplVerificationResult,
+    ) {
+        if (lgplAuditCache.size >= MAX_AUDIT_CACHE_ENTRIES && !lgplAuditCache.containsKey(canonPath)) {
+            lgplAuditCache.clear()
+        }
+        lgplAuditCache[canonPath] = CachedLgplAudit(key = key, lastModifiedNanos = lastModNanos, result = result)
     }
 
-    private fun containsBytes(haystack: ByteArray, haystackLen: Int, needle: ByteArray): Boolean {
-        if (needle.isEmpty() || haystackLen < needle.size) return false
-        val limit = haystackLen - needle.size
-        outer@ for (i in 0..limit) {
-            for (j in needle.indices) {
-                if (haystack[i + j] != needle[j]) continue@outer
+    private fun configuredAuditStampFile(): File? =
+        System.getProperty("dialbird.lgpl.auditCacheFile")?.trim()?.takeIf { it.isNotEmpty() }?.let(::File)
+
+    private fun readLastModifiedNanos(file: File, fallbackMillis: Long): Long = runCatching {
+        Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+            .lastModifiedTime()
+            .to(TimeUnit.NANOSECONDS)
+    }.getOrDefault(fallbackMillis * 1_000_000L)
+
+    private fun computeFileSha256(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(SCAN_BUFFER_BYTES)
+        file.inputStream().use { inp ->
+            while (true) {
+                val n = inp.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
             }
-            return true
         }
-        return false
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun readMatchingAuditStamp(
+        stampFile: File,
+        canonPath: String,
+        fileSize: Long,
+        lastModMillis: Long,
+    ): CachedLgplAudit? {
+        if (!stampFile.isFile || stampFile.length() !in 1L..256_000L) return null
+        val lines = runCatching { stampFile.readLines(StandardCharsets.UTF_8) }.getOrNull() ?: return null
+        for (line in lines) {
+            val parts = line.split('\t')
+            if (parts.size < 6) continue
+            if (parts[0] != canonPath) continue
+            val size = parts[1].toLongOrNull() ?: continue
+            val mtime = parts[2].toLongOrNull() ?: continue
+            val sha = parts[3].trim()
+            if (size != fileSize || mtime != lastModMillis || sha.length != 64) continue
+            val verified = parts[4] == "1"
+            val markers = if (parts[5].isBlank()) emptyList() else parts[5].split(',').filter { it.isNotEmpty() }
+            if (verified && markers.isNotEmpty()) continue
+            if (!verified && markers.isEmpty()) continue
+            val key = LgplAuditCacheKey(canonPath, size, mtime, sha)
+            val result = buildVerificationResult(File(canonPath), markers)
+            return CachedLgplAudit(key = key, lastModifiedNanos = mtime * 1_000_000L, result = result)
+        }
+        return null
+    }
+
+    private fun writeAuditStamp(
+        stampFile: File,
+        key: LgplAuditCacheKey,
+        result: LgplVerificationResult,
+    ) {
+        val parent = stampFile.parentFile
+        if (parent != null && !parent.exists()) parent.mkdirs()
+        val existingLines = if (stampFile.isFile && stampFile.length() <= 256_000L) {
+            runCatching { stampFile.readLines(StandardCharsets.UTF_8) }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        val kept = existingLines
+            .filter { it.isNotBlank() && !it.startsWith("${key.canonicalPath}\t") }
+            .takeLast(MAX_AUDIT_CACHE_ENTRIES - 1)
+        val encodedMarkers = result.gplMarkersFound.joinToString(",")
+        val newLine = listOf(
+            key.canonicalPath.replace('\t', ' ').replace('\r', ' ').replace('\n', ' '),
+            key.fileSize.toString(),
+            key.lastModifiedMillis.toString(),
+            key.sha256,
+            if (result.isLgplVerified) "1" else "0",
+            encodedMarkers,
+        ).joinToString("\t")
+        val content = (kept + newLine).joinToString("\n") + "\n"
+        val tmp = Files.createTempFile((parent ?: File(".")).toPath(), ".${stampFile.name}.", ".tmp").toFile()
+        try {
+            tmp.writeText(content, StandardCharsets.UTF_8)
+            try {
+                Files.move(tmp.toPath(), stampFile.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: Throwable) {
+                Files.move(tmp.toPath(), stampFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
+        }
     }
 
     fun diagnosePreflight(
@@ -726,13 +1006,16 @@ internal object LibMpvNative {
         api.mpv_command_async(mpv, replyUserData, StringArray(args, "UTF-8"))
 
     /**
-     * Reusable contiguous `mpv_render_param` C array (`16` bytes per entry on x64:
-     * `int type` (+4 pad) + `void *data`). Zero per-frame heap allocation once prepared.
+     * Reusable contiguous `mpv_render_param` C array (`int type` + aligned `void *data`,
+     * computed dynamically from `Native.POINTER_SIZE`: 8 bytes/entry +4 offset on 32-bit,
+     * 16 bytes/entry +8 offset on 64-bit). Zero per-frame heap allocation once prepared.
      */
     class RenderParamList(maxEntries: Int) {
         private val capacity = maxEntries.also { require(it > 0) { "maxEntries must be positive" } }
-        private val entrySize = 16L
-        val memory = Memory(capacity.toLong() * entrySize)
+        private val layout = computeRenderParamLayout(Native.POINTER_SIZE)
+        internal val entrySize: Long get() = layout.entrySize
+        internal val dataOffset: Long get() = layout.dataOffset
+        val memory = Memory(capacity.toLong() * layout.entrySize)
         private val refs = ArrayList<Any>()
         private var count = 0
 
@@ -744,9 +1027,9 @@ internal object LibMpvNative {
 
         fun addPointer(type: Int, ptr: Pointer?) {
             check(count < capacity) { "RenderParamList overflow: count=$count, maxEntries=$capacity" }
-            val offset = count * entrySize
+            val offset = count * layout.entrySize
             memory.setInt(offset, type)
-            memory.setPointer(offset + 8L, ptr)
+            memory.setPointer(offset + layout.dataOffset, ptr)
             count++
         }
 

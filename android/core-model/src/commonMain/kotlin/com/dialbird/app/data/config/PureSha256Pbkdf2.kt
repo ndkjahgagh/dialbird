@@ -21,78 +21,157 @@ internal object PureSha256Pbkdf2 {
         0x510e527f, -0x64fa9774, 0x1f83d9ab, 0x5be0cd19,
     )
 
-    fun sha256(data: ByteArray): ByteArray {
-        val bitLen = data.size.toLong() * 8L
-        val padZeroCount = ((56 - (data.size + 1) % 64) + 64) % 64
-        val padded = ByteArray(data.size + 1 + padZeroCount + 8)
-        data.copyInto(padded, 0)
-        padded[data.size] = 0x80.toByte()
-        for (i in 0 until 8) {
-            padded[padded.size - 8 + i] = ((bitLen ushr (56 - i * 8)) and 0xFFL).toByte()
+    private fun compressBlock(h: IntArray, block: ByteArray, off: Int, w: IntArray) {
+        for (t in 0 until 16) {
+            val base = off + t * 4
+            w[t] = ((block[base].toInt() and 0xFF) shl 24) or
+                ((block[base + 1].toInt() and 0xFF) shl 16) or
+                ((block[base + 2].toInt() and 0xFF) shl 8) or
+                (block[base + 3].toInt() and 0xFF)
+        }
+        for (t in 16 until 64) {
+            val wm15 = w[t - 15]
+            val s0 = wm15.rotateRight(7) xor wm15.rotateRight(18) xor (wm15 ushr 3)
+            val wm2 = w[t - 2]
+            val s1 = wm2.rotateRight(17) xor wm2.rotateRight(19) xor (wm2 ushr 10)
+            w[t] = w[t - 16] + s0 + w[t - 7] + s1
         }
 
-        val h = H0.copyOf()
-        val w = IntArray(64)
-        var off = 0
-        while (off < padded.size) {
-            for (t in 0 until 16) {
-                val base = off + t * 4
-                w[t] = ((padded[base].toInt() and 0xFF) shl 24) or
-                    ((padded[base + 1].toInt() and 0xFF) shl 16) or
-                    ((padded[base + 2].toInt() and 0xFF) shl 8) or
-                    (padded[base + 3].toInt() and 0xFF)
-            }
-            for (t in 16 until 64) {
-                val wm15 = w[t - 15]
-                val s0 = wm15.rotateRight(7) xor wm15.rotateRight(18) xor (wm15 ushr 3)
-                val wm2 = w[t - 2]
-                val s1 = wm2.rotateRight(17) xor wm2.rotateRight(19) xor (wm2 ushr 10)
-                w[t] = w[t - 16] + s0 + w[t - 7] + s1
-            }
+        var a = h[0]; var b = h[1]; var c = h[2]; var d = h[3]
+        var e = h[4]; var f = h[5]; var g = h[6]; var hv = h[7]
+        for (t in 0 until 64) {
+            val s1 = e.rotateRight(6) xor e.rotateRight(11) xor e.rotateRight(25)
+            val ch = (e and f) xor (e.inv() and g)
+            val temp1 = hv + s1 + ch + K[t] + w[t]
+            val s0 = a.rotateRight(2) xor a.rotateRight(13) xor a.rotateRight(22)
+            val maj = (a and b) xor (a and c) xor (b and c)
+            val temp2 = s0 + maj
+            hv = g; g = f; f = e; e = d + temp1
+            d = c; c = b; b = a; a = temp1 + temp2
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hv
+    }
 
-            var a = h[0]; var b = h[1]; var c = h[2]; var d = h[3]
-            var e = h[4]; var f = h[5]; var g = h[6]; var hv = h[7]
-            for (t in 0 until 64) {
-                val s1 = e.rotateRight(6) xor e.rotateRight(11) xor e.rotateRight(25)
-                val ch = (e and f) xor (e.inv() and g)
-                val temp1 = hv + s1 + ch + K[t] + w[t]
-                val s0 = a.rotateRight(2) xor a.rotateRight(13) xor a.rotateRight(22)
-                val maj = (a and b) xor (a and c) xor (b and c)
-                val temp2 = s0 + maj
-                hv = g; g = f; f = e; e = d + temp1
-                d = c; c = b; b = a; a = temp1 + temp2
-            }
-            h[0] += a; h[1] += b; h[2] += c; h[3] += d
-            h[4] += e; h[5] += f; h[6] += g; h[7] += hv
+    private fun writeDigest(h: IntArray, out: ByteArray, offset: Int = 0) {
+        for (i in 0 until 8) {
+            val v = h[i]
+            val p = offset + i * 4
+            out[p] = (v ushr 24).toByte()
+            out[p + 1] = (v ushr 16).toByte()
+            out[p + 2] = (v ushr 8).toByte()
+            out[p + 3] = v.toByte()
+        }
+    }
+
+    private fun finishFromMidstate(
+        midstate: IntArray,
+        state: IntArray,
+        data: ByteArray,
+        prefixBytes: Long,
+        tail: ByteArray,
+        w: IntArray,
+        out: ByteArray,
+    ) {
+        midstate.copyInto(state)
+        var off = 0
+        while (off + 64 <= data.size) {
+            compressBlock(state, data, off, w)
             off += 64
         }
+        val rem = data.size - off
+        if (rem > 0) {
+            data.copyInto(tail, destinationOffset = 0, startIndex = off, endIndex = data.size)
+        }
+        tail[rem] = 0x80.toByte()
+        if (rem >= 56) {
+            for (i in rem + 1 until 64) tail[i] = 0
+            compressBlock(state, tail, 0, w)
+            for (i in 0 until 56) tail[i] = 0
+        } else {
+            for (i in rem + 1 until 56) tail[i] = 0
+        }
+        val bitLen = (prefixBytes + data.size.toLong()) * 8L
+        for (i in 0 until 8) {
+            tail[56 + i] = ((bitLen ushr (56 - i * 8)) and 0xFFL).toByte()
+        }
+        compressBlock(state, tail, 0, w)
+        writeDigest(state, out, 0)
+    }
 
-        return ByteArray(32).also { out ->
-            for (i in 0 until 8) {
-                val v = h[i]
-                out[i * 4] = (v ushr 24).toByte()
-                out[i * 4 + 1] = (v ushr 16).toByte()
-                out[i * 4 + 2] = (v ushr 8).toByte()
-                out[i * 4 + 3] = v.toByte()
-            }
+    fun sha256(data: ByteArray): ByteArray {
+        val state = IntArray(8)
+        val tail = ByteArray(64)
+        val w = IntArray(64)
+        val out = ByteArray(32)
+        try {
+            finishFromMidstate(
+                midstate = H0,
+                state = state,
+                data = data,
+                prefixBytes = 0L,
+                tail = tail,
+                w = w,
+                out = out,
+            )
+            return out
+        } finally {
+            state.fill(0)
+            tail.fill(0)
+            w.fill(0)
         }
     }
 
     fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
         val blockKey = ByteArray(64)
-        val normKey = if (key.size > 64) sha256(key) else key
-        normKey.copyInto(blockKey, 0)
-        val ipad = ByteArray(64 + data.size)
-        val opad = ByteArray(64 + 32)
-        for (i in 0 until 64) {
-            val b = blockKey[i].toInt() and 0xFF
-            ipad[i] = (b xor 0x36).toByte()
-            opad[i] = (b xor 0x5c).toByte()
+        val hashedKey = if (key.size > 64) sha256(key) else null
+        val ipad = ByteArray(64)
+        val opad = ByteArray(64)
+        val innerMid = H0.copyOf()
+        val outerMid = H0.copyOf()
+        val state = IntArray(8)
+        val tail = ByteArray(64)
+        val w = IntArray(64)
+        val outerBlock = ByteArray(64)
+        val out = ByteArray(32)
+        try {
+            (hashedKey ?: key).copyInto(blockKey, 0)
+            for (i in 0 until 64) {
+                val b = blockKey[i].toInt() and 0xFF
+                ipad[i] = (b xor 0x36).toByte()
+                opad[i] = (b xor 0x5c).toByte()
+            }
+            compressBlock(innerMid, ipad, 0, w)
+            compressBlock(outerMid, opad, 0, w)
+            finishFromMidstate(
+                midstate = innerMid,
+                state = state,
+                data = data,
+                prefixBytes = 64L,
+                tail = tail,
+                w = w,
+                out = outerBlock,
+            )
+            outerBlock[32] = 0x80.toByte()
+            // 64-byte opad + 32-byte inner digest = 96 bytes = 768 bits (0x0300)
+            outerBlock[62] = 0x03
+            outerBlock[63] = 0x00
+            outerMid.copyInto(state)
+            compressBlock(state, outerBlock, 0, w)
+            writeDigest(state, out, 0)
+            return out
+        } finally {
+            blockKey.fill(0)
+            hashedKey?.fill(0)
+            ipad.fill(0)
+            opad.fill(0)
+            innerMid.fill(0)
+            outerMid.fill(0)
+            state.fill(0)
+            tail.fill(0)
+            w.fill(0)
+            outerBlock.fill(0)
         }
-        data.copyInto(ipad, 64)
-        val inner = sha256(ipad)
-        inner.copyInto(opad, 64)
-        return sha256(opad)
     }
 
     fun pbkdf2HmacSha256(
@@ -105,11 +184,45 @@ internal object PureSha256Pbkdf2 {
         require(keyBitLen > 0 && keyBitLen % 8 == 0) { "keyBitLen must be byte-aligned" }
         val dkLen = keyBitLen / 8
         val passwordBytes = encodeUtf8Zeroable(password)
+        val blockKey = ByteArray(64)
+        var hashedKey: ByteArray? = null
+        val ipad = ByteArray(64)
+        val opad = ByteArray(64)
+        val innerMid = H0.copyOf()
+        val outerMid = H0.copyOf()
+        val state = IntArray(8)
+        val tail = ByteArray(64)
+        val w = IntArray(64)
+        val innerBlock = ByteArray(64)
+        val outerBlock = ByteArray(64)
+        val t = ByteArray(32)
+        val blockInput = ByteArray(salt.size + 4)
         return try {
+            val normKey = if (passwordBytes.size > 64) {
+                sha256(passwordBytes).also { hashedKey = it }
+            } else {
+                passwordBytes
+            }
+            normKey.copyInto(blockKey, 0)
+            for (i in 0 until 64) {
+                val b = blockKey[i].toInt() and 0xFF
+                ipad[i] = (b xor 0x36).toByte()
+                opad[i] = (b xor 0x5c).toByte()
+            }
+            compressBlock(innerMid, ipad, 0, w)
+            compressBlock(outerMid, opad, 0, w)
+
+            // Fixed SHA-256 padding for 96-byte (64-byte pad + 32-byte digest = 768-bit) inner/outer blocks.
+            innerBlock[32] = 0x80.toByte()
+            innerBlock[62] = 0x03
+            innerBlock[63] = 0x00
+            outerBlock[32] = 0x80.toByte()
+            outerBlock[62] = 0x03
+            outerBlock[63] = 0x00
+
             val hLen = 32
             val blockCount = (dkLen + hLen - 1) / hLen
             val dk = ByteArray(blockCount * hLen)
-            val blockInput = ByteArray(salt.size + 4)
             salt.copyInto(blockInput, 0)
             for (blockIndex in 1..blockCount) {
                 blockInput[salt.size] = (blockIndex ushr 24).toByte()
@@ -117,19 +230,59 @@ internal object PureSha256Pbkdf2 {
                 blockInput[salt.size + 2] = (blockIndex ushr 8).toByte()
                 blockInput[salt.size + 3] = blockIndex.toByte()
 
-                var u = hmacSha256(passwordBytes, blockInput)
-                val t = u.copyOf()
+                // U_1 = HMAC(password, salt || INT_32_BE(blockIndex))
+                finishFromMidstate(
+                    midstate = innerMid,
+                    state = state,
+                    data = blockInput,
+                    prefixBytes = 64L,
+                    tail = tail,
+                    w = w,
+                    out = outerBlock,
+                )
+                outerMid.copyInto(state)
+                compressBlock(state, outerBlock, 0, w)
+                writeDigest(state, innerBlock, 0)
+                innerBlock.copyInto(t, destinationOffset = 0, startIndex = 0, endIndex = hLen)
+
+                // U_2 .. U_iterations: zero per-iteration heap allocations using precomputed midstates.
                 for (iter in 1 until iterations) {
-                    u = hmacSha256(passwordBytes, u)
+                    innerMid.copyInto(state)
+                    compressBlock(state, innerBlock, 0, w)
+                    writeDigest(state, outerBlock, 0)
+
+                    outerMid.copyInto(state)
+                    compressBlock(state, outerBlock, 0, w)
+                    writeDigest(state, innerBlock, 0)
+
                     for (j in 0 until hLen) {
-                        t[j] = (t[j].toInt() xor u[j].toInt()).toByte()
+                        t[j] = (t[j].toInt() xor innerBlock[j].toInt()).toByte()
                     }
                 }
                 t.copyInto(dk, (blockIndex - 1) * hLen)
             }
-            if (dk.size == dkLen) dk else dk.copyOf(dkLen)
+            if (dk.size == dkLen) {
+                dk
+            } else {
+                val trimmed = dk.copyOf(dkLen)
+                dk.fill(0)
+                trimmed
+            }
         } finally {
             passwordBytes.fill(0)
+            blockKey.fill(0)
+            hashedKey?.fill(0)
+            ipad.fill(0)
+            opad.fill(0)
+            innerMid.fill(0)
+            outerMid.fill(0)
+            state.fill(0)
+            tail.fill(0)
+            w.fill(0)
+            innerBlock.fill(0)
+            outerBlock.fill(0)
+            t.fill(0)
+            blockInput.fill(0)
         }
     }
 

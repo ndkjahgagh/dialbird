@@ -4,26 +4,25 @@ import android.graphics.Color as AndroidColor
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
+import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.view.SurfaceControl
 import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.CaptioningManager
-import android.window.SurfaceSyncGroup
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -157,10 +156,20 @@ internal fun SurfaceView.applyApi34SurfaceLifecycle() {
     }
 }
 
+// Older SurfaceViews must receive their overlay flag before attachment. On Android 16
+// and above the layer can change in place, keeping the decoder's output surface intact.
+internal fun needsPreAttachOverlay(isOverlaySurface: Boolean, sdk: Int): Boolean =
+    isOverlaySurface && sdk < 36
+
+// Negative layers stay behind Compose controls. The inset must be above the main video.
+internal fun tileCompositionOrder(isOverlaySurface: Boolean): Int = if (isOverlaySurface) -1 else -2
+
 /**
- * Synchronizes API 34+ `SurfaceView` aspect-ratio and bounds transitions using
- * [SurfaceSyncGroup] + `rootSurfaceControl` / `applyTransactionOnDraw` to avoid 1-2 frame
- * stretch flicker. Safe no-op when unattached or below API 34.
+ * `PL-P1-11`: Compose `AndroidView` layout already updates `SurfaceView` geometry cleanly
+ * alongside API 34+ `SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT`. The previous empty
+ * `SurfaceControl.Transaction()` leaked native handles (never closed) while triggering redundant
+ * `requestLayout()`/`invalidate()` churn inside `AndroidView.update`. Retained as a safe no-op
+ * helper preserving binary/source compatibility.
  */
 internal fun syncSurfaceBoundsTransitionApi34(
     view: SurfaceView,
@@ -170,26 +179,7 @@ internal fun syncSurfaceBoundsTransitionApi34(
     if (!shouldSyncSurfaceBoundsTransition(previousKey, currentKey)) return false
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
     if (!view.isAttachedToWindow) return false
-    val rsc = view.rootSurfaceControl ?: return false
-    return runCatching {
-        val syncGroup = SurfaceSyncGroup("dialbird-surface-resize")
-        var readyMarked = false
-        try {
-            val tx = SurfaceControl.Transaction()
-            rsc.applyTransactionOnDraw(tx)
-            syncGroup.add(rsc) {
-                view.requestLayout()
-                view.invalidate()
-            }
-            syncGroup.markSyncReady()
-            readyMarked = true
-        } finally {
-            if (!readyMarked) {
-                runCatching { syncGroup.markSyncReady() }
-            }
-        }
-        true
-    }.getOrDefault(false)
+    return false
 }
 
 private fun SurfaceView.syncResizeIfNeeded(
@@ -385,17 +375,60 @@ fun AndroidPlatformVideoSurface(
     }
 
     if (useTextureView) {
+        // P0-08: On handheld TextureView paths, defer ExoPlayer.setVideoTextureView until
+        // onSurfaceTextureAvailable (view.isAvailable == true) so MediaCodec never hops through
+        // an intermediate PlaceholderSurface before receiving the real SurfaceTexture.
         val textureRef = remember { mutableStateOf<TextureView?>(null) }
         val attachedTexturePlayerRef = remember { mutableStateOf<ExoPlayer?>(null) }
+        val pendingTexturePlayerRef = remember { mutableStateOf<ExoPlayer?>(null) }
+        val bindTextureWhenAvailable: (TextureView, ExoPlayer?) -> Unit = { view, targetPlayer ->
+            pendingTexturePlayerRef.value = targetPlayer
+            if (targetPlayer != null && targetPlayer.isSafeToTouch(isSlotReleased())) {
+                if (view.isAvailable) {
+                    if (attachedTexturePlayerRef.value !== targetPlayer) {
+                        targetPlayer.safeSetVideoTextureView(view, isSlotReleased())
+                        attachedTexturePlayerRef.value = targetPlayer
+                    }
+                } else {
+                    view.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                        override fun onSurfaceTextureAvailable(
+                            surface: SurfaceTexture,
+                            width: Int,
+                            height: Int,
+                        ) {
+                            view.surfaceTextureListener = null
+                            val p = pendingTexturePlayerRef.value
+                            if (p != null && p.isSafeToTouch(isSlotReleased()) && attachedTexturePlayerRef.value !== p) {
+                                p.safeSetVideoTextureView(view, isSlotReleased())
+                                attachedTexturePlayerRef.value = p
+                            }
+                        }
+
+                        override fun onSurfaceTextureSizeChanged(
+                            surface: SurfaceTexture,
+                            width: Int,
+                            height: Int,
+                        ) = Unit
+
+                        override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
+
+                        override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                    }
+                }
+            }
+        }
         DisposableEffect(player) {
             val tv = textureRef.value
             if (tv != null && player != null && attachedTexturePlayerRef.value !== player) {
-                player.safeSetVideoTextureView(tv, isSlotReleased())
-                attachedTexturePlayerRef.value = player
+                bindTextureWhenAvailable(tv, player)
             }
             onDispose {
                 val view = textureRef.value
+                pendingTexturePlayerRef.value = null
                 if (view != null) {
+                    if (attachedTexturePlayerRef.value == null) {
+                        view.surfaceTextureListener = null
+                    }
                     player?.safeClearVideoTextureView(view, isSlotReleased())
                 }
                 attachedTexturePlayerRef.value = null
@@ -410,8 +443,10 @@ fun AndroidPlatformVideoSurface(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                     )
                     textureRef.value = this
-                    player?.safeSetVideoTextureView(this, isSlotReleased())
-                    attachedTexturePlayerRef.value = player
+                    if (slot?.isMultiViewMode == true) {
+                        slot.tileView = WeakReference(this)
+                    }
+                    bindTextureWhenAvailable(this, player)
                 }
             },
             update = { view ->
@@ -421,16 +456,20 @@ fun AndroidPlatformVideoSurface(
                     slot.tileView = WeakReference(view)
                 }
                 if (needsAttach && player != null) {
-                    player.safeSetVideoTextureView(view, isSlotReleased())
-                    attachedTexturePlayerRef.value = player
+                    bindTextureWhenAvailable(view, player)
                 }
             },
             onRelease = { view ->
                 if (slot != null && slot.tileView?.get() === view) slot.tileView = null
+                pendingTexturePlayerRef.value = null
+                if (attachedTexturePlayerRef.value == null) {
+                    view.surfaceTextureListener = null
+                }
                 player?.safeClearVideoTextureView(view, isSlotReleased())
                 if (textureRef.value === view) {
                     textureRef.value = null
                 }
+                attachedTexturePlayerRef.value = null
             },
         )
         return
@@ -446,55 +485,72 @@ fun AndroidPlatformVideoSurface(
     )
 
     if (bypassAspectWrapper) {
-        val surfaceRef = remember { mutableStateOf<SurfaceView?>(null) }
-        val attachedBypassPlayerRef = remember { mutableStateOf<ExoPlayer?>(null) }
-        DisposableEffect(player) {
-            val sv = surfaceRef.value
-            if (sv != null && player != null && attachedBypassPlayerRef.value !== player) {
-                player.safeSetVideoSurfaceView(sv, isSlotReleased())
-                attachedBypassPlayerRef.value = player
+        val mediaOverlayZOrder = needsPreAttachOverlay(isOverlaySurface, Build.VERSION.SDK_INT)
+        key(mediaOverlayZOrder) {
+            val surfaceRef = remember { mutableStateOf<SurfaceView?>(null) }
+            val attachedBypassPlayerRef = remember { mutableStateOf<ExoPlayer?>(null) }
+            DisposableEffect(player) {
+                val sv = surfaceRef.value
+                if (sv != null && player != null && attachedBypassPlayerRef.value !== player) {
+                    player.safeSetVideoSurfaceView(sv, isSlotReleased())
+                    attachedBypassPlayerRef.value = player
+                }
+                onDispose {
+                    val view = surfaceRef.value
+                    if (view != null) {
+                        player?.safeClearVideoSurfaceView(view, isSlotReleased())
+                    }
+                    attachedBypassPlayerRef.value = null
+                }
             }
-            onDispose {
-                val view = surfaceRef.value
-                if (view != null) {
+            AndroidView(
+                modifier = modifier.clipToBounds(),
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        applyApi34SurfaceLifecycle()
+                        if (Build.VERSION.SDK_INT >= 36) {
+                            compositionOrder = tileCompositionOrder(isOverlaySurface)
+                        }
+                        if (mediaOverlayZOrder) {
+                            setZOrderMediaOverlay(true)
+                        }
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        )
+                        surfaceRef.value = this
+                        if (slot?.isMultiViewMode == true) {
+                            slot.tileView = WeakReference(this)
+                        }
+                        player?.safeSetVideoSurfaceView(this, isSlotReleased())
+                        attachedBypassPlayerRef.value = player
+                    }
+                },
+                update = { view ->
+                    if (Build.VERSION.SDK_INT >= 36) {
+                        val order = tileCompositionOrder(isOverlaySurface)
+                        if (view.compositionOrder != order) view.compositionOrder = order
+                    }
+                    val needsAttach = surfaceRef.value !== view || attachedBypassPlayerRef.value !== player
+                    surfaceRef.value = view
+                    if (slot?.isMultiViewMode == true && slot.tileView?.get() !== view) {
+                        slot.tileView = WeakReference(view)
+                    }
+                    if (needsAttach && player != null) {
+                        player.safeSetVideoSurfaceView(view, isSlotReleased())
+                        attachedBypassPlayerRef.value = player
+                    }
+                },
+                onRelease = { view ->
+                    if (slot != null && slot.tileView?.get() === view) slot.tileView = null
                     player?.safeClearVideoSurfaceView(view, isSlotReleased())
-                }
-                attachedBypassPlayerRef.value = null
-            }
+                    if (surfaceRef.value === view) {
+                        surfaceRef.value = null
+                    }
+                    attachedBypassPlayerRef.value = null
+                },
+            )
         }
-        AndroidView(
-            modifier = modifier.clipToBounds(),
-            factory = { ctx ->
-                SurfaceView(ctx).apply {
-                    applyApi34SurfaceLifecycle()
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    )
-                    surfaceRef.value = this
-                    player?.safeSetVideoSurfaceView(this, isSlotReleased())
-                    attachedBypassPlayerRef.value = player
-                }
-            },
-            update = { view ->
-                val needsAttach = surfaceRef.value !== view || attachedBypassPlayerRef.value !== player
-                surfaceRef.value = view
-                if (slot?.isMultiViewMode == true && slot.tileView?.get() !== view) {
-                    slot.tileView = WeakReference(view)
-                }
-                if (needsAttach && player != null) {
-                    player.safeSetVideoSurfaceView(view, isSlotReleased())
-                    attachedBypassPlayerRef.value = player
-                }
-            },
-            onRelease = { view ->
-                if (slot != null && slot.tileView?.get() === view) slot.tileView = null
-                player?.safeClearVideoSurfaceView(view, isSlotReleased())
-                if (surfaceRef.value === view) {
-                    surfaceRef.value = null
-                }
-            },
-        )
         return
     }
 
@@ -625,10 +681,21 @@ fun AndroidPlatformVideoSurface(
                 }
             }
         }
+        // Always paint once on state/seek/pause/brightness/surface transitions.
         renderCurrentAssFrame()
-        if (!assIsPlaying) return@LaunchedEffect
-        while (assIsPlaying && assController.isTrackLoaded && player.isSafeToTouch(isSlotReleased())) {
-            delay(33L)
+        // PL-P1-4: Never run a 30 Hz polling loop when AssHandler's native videoTimeCallback is
+        // actively driving frame renders; polling only runs for paused/direct-track fallback.
+        if (!assIsPlaying || assController.isDrivenByNativeVideoTimeCallback) {
+            return@LaunchedEffect
+        }
+        while (
+            assIsPlaying &&
+            assController.isTrackLoaded &&
+            !assController.isDrivenByNativeVideoTimeCallback &&
+            player.isSafeToTouch(isSlotReleased())
+        ) {
+            delay(if (assController.hasBoundAssHandler) 100L else 33L)
+            if (assController.isDrivenByNativeVideoTimeCallback) break
             renderCurrentAssFrame()
         }
     }
@@ -846,9 +913,11 @@ fun AndroidPlatformSubtitleOverlay(
     }
     val hdrDimPaint = remember { Paint() }
     val lastAppliedScale = remember { mutableFloatStateOf(1f) }
+    val appliedOverlayState = remember { SubtitleOverlayAppliedState() }
     val applyHdrDimLayer: (SubtitleView) -> Unit = { view ->
         if (shouldDimBitmaps) {
-            if (lastAppliedScale.floatValue != hdrDimScale || hdrDimPaint.colorFilter == null) {
+            val filterChanged = lastAppliedScale.floatValue != hdrDimScale || hdrDimPaint.colorFilter == null
+            if (filterChanged) {
                 hdrDimPaint.colorFilter = ColorMatrixColorFilter(
                     ColorMatrix(
                         floatArrayOf(
@@ -863,7 +932,7 @@ fun AndroidPlatformSubtitleOverlay(
             }
             if (view.layerType != View.LAYER_TYPE_HARDWARE) {
                 view.setLayerType(View.LAYER_TYPE_HARDWARE, hdrDimPaint)
-            } else {
+            } else if (filterChanged) {
                 view.setLayerPaint(hdrDimPaint)
             }
         } else {
@@ -884,17 +953,75 @@ fun AndroidPlatformSubtitleOverlay(
                 setFractionalTextSize(textSizeFraction)
                 applyHdrDimLayer(this)
                 setCues(effectiveCues)
+                appliedOverlayState.record(
+                    view = this,
+                    style = compatStyle,
+                    textSizeFraction = textSizeFraction,
+                    shouldDimBitmaps = shouldDimBitmaps,
+                    hdrDimScale = hdrDimScale,
+                    cues = effectiveCues,
+                )
             }
         },
         update = { view ->
-            view.setApplyEmbeddedStyles(false)
-            view.setApplyEmbeddedFontSizes(false)
-            view.setStyle(compatStyle)
-            view.setFractionalTextSize(textSizeFraction)
-            applyHdrDimLayer(view)
-            view.setCues(effectiveCues)
+            // PL-P2-1: Diff every SubtitleView property before mutating so parent recompositions
+            // do not cause redundant invalidations or LAYER_TYPE_HARDWARE GPU uploads.
+            val viewChanged = appliedOverlayState.lastView !== view
+            if (viewChanged) {
+                view.setApplyEmbeddedStyles(false)
+                view.setApplyEmbeddedFontSizes(false)
+            }
+            if (viewChanged || appliedOverlayState.lastStyle != compatStyle) {
+                view.setStyle(compatStyle)
+            }
+            if (viewChanged || appliedOverlayState.lastTextSizeFraction != textSizeFraction) {
+                view.setFractionalTextSize(textSizeFraction)
+            }
+            if (viewChanged ||
+                appliedOverlayState.lastShouldDimBitmaps != shouldDimBitmaps ||
+                appliedOverlayState.lastHdrDimScale != hdrDimScale
+            ) {
+                applyHdrDimLayer(view)
+            }
+            if (viewChanged || appliedOverlayState.lastCues != effectiveCues) {
+                view.setCues(effectiveCues)
+            }
+            appliedOverlayState.record(
+                view = view,
+                style = compatStyle,
+                textSizeFraction = textSizeFraction,
+                shouldDimBitmaps = shouldDimBitmaps,
+                hdrDimScale = hdrDimScale,
+                cues = effectiveCues,
+            )
         },
     )
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
+private class SubtitleOverlayAppliedState {
+    var lastView: SubtitleView? = null
+    var lastStyle: CaptionStyleCompat? = null
+    var lastTextSizeFraction: Float = Float.NaN
+    var lastShouldDimBitmaps: Boolean = false
+    var lastHdrDimScale: Float = Float.NaN
+    var lastCues: List<Cue>? = null
+
+    fun record(
+        view: SubtitleView,
+        style: CaptionStyleCompat,
+        textSizeFraction: Float,
+        shouldDimBitmaps: Boolean,
+        hdrDimScale: Float,
+        cues: List<Cue>,
+    ) {
+        lastView = view
+        lastStyle = style
+        lastTextSizeFraction = textSizeFraction
+        lastShouldDimBitmaps = shouldDimBitmaps
+        lastHdrDimScale = hdrDimScale
+        lastCues = cues
+    }
 }
 
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -907,11 +1034,14 @@ class AndroidSavedRecordingPlayer(
     override val state: StateFlow<SavedRecordingPlaybackState> = _state.asStateFlow()
     private var released = false
 
+    internal val isPlayerReleased: Boolean
+        get() = released || exoPlayer.isReleased
+
     private val positionTicker = object : Runnable {
         override fun run() {
-            if (released) return
+            if (isPlayerReleased) return
             publishState()
-            if (exoPlayer.isPlaying) {
+            if (!isPlayerReleased && exoPlayer.isPlaying) {
                 mainHandler.postDelayed(this, 250L)
             }
         }
@@ -960,7 +1090,7 @@ class AndroidSavedRecordingPlayer(
     }
 
     private fun publishState(hasErrorOverride: Boolean? = null) {
-        if (released) return
+        if (isPlayerReleased) return
         val pbState = exoPlayer.playbackState
         val hasErr = hasErrorOverride ?: (exoPlayer.playerError != null)
         val partDurations = extractPartDurations(exoPlayer.currentTimeline)
@@ -981,6 +1111,7 @@ class AndroidSavedRecordingPlayer(
     }
 
     override fun setMediaItems(uriStrings: List<String>, startPartIndex: Int, startPositionMs: Long) {
+        if (isPlayerReleased) return
         val items = uriStrings.map { MediaItem.fromUri(Uri.parse(it)) }
         val startPart = startPartIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
         val startPos = startPositionMs.coerceAtLeast(0L)
@@ -993,40 +1124,47 @@ class AndroidSavedRecordingPlayer(
     }
 
     override fun appendMediaItems(uriStrings: List<String>) {
-        if (uriStrings.isEmpty()) return
+        if (isPlayerReleased || uriStrings.isEmpty()) return
         uriStrings.forEach { raw ->
+            if (isPlayerReleased) return
             exoPlayer.addMediaItem(MediaItem.fromUri(Uri.parse(raw)))
         }
         publishState()
     }
 
     override fun prepareAndPlay() {
+        if (isPlayerReleased) return
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
         publishState()
     }
 
     override fun play() {
+        if (isPlayerReleased) return
         exoPlayer.play()
         publishState()
     }
 
     override fun pause() {
+        if (isPlayerReleased) return
         exoPlayer.pause()
         publishState()
     }
 
     override fun setPlayWhenReady(playWhenReady: Boolean) {
+        if (isPlayerReleased) return
         exoPlayer.playWhenReady = playWhenReady
         publishState()
     }
 
     override fun seekTo(partIndex: Int, positionMs: Long) {
+        if (isPlayerReleased) return
         exoPlayer.seekTo(partIndex.coerceAtLeast(0), positionMs.coerceAtLeast(0L))
         publishState()
     }
 
     override fun setPlaybackSpeed(speed: Float) {
+        if (isPlayerReleased) return
         runCatching { exoPlayer.setPlaybackSpeed(speed) }
     }
 
@@ -1034,8 +1172,10 @@ class AndroidSavedRecordingPlayer(
         if (released) return
         released = true
         mainHandler.removeCallbacks(positionTicker)
-        exoPlayer.removeListener(listener)
-        exoPlayer.release()
+        if (!exoPlayer.isReleased) {
+            runCatching { exoPlayer.removeListener(listener) }
+            runCatching { exoPlayer.release() }
+        }
     }
 }
 
@@ -1045,10 +1185,11 @@ fun AndroidPlatformSavedVideoSurface(
     player: PlatformSavedRecordingPlayer,
     modifier: Modifier = Modifier,
 ) {
-    val androidPlayer = (player as? AndroidSavedRecordingPlayer)?.exoPlayer
-    val isSavedPlayerReleased = { (player as? AndroidSavedRecordingPlayer)?.let { it.exoPlayer.isReleased } == true }
+    val savedPlayer = player as? AndroidSavedRecordingPlayer
+    val androidPlayer = savedPlayer?.exoPlayer
+    val isSavedPlayerReleased = { savedPlayer?.isPlayerReleased == true }
     var videoRatio by remember(androidPlayer) {
-        val vs = androidPlayer?.videoSize ?: VideoSize.UNKNOWN
+        val vs = androidPlayer?.takeIf { it.isSafeToTouch(isSavedPlayerReleased()) }?.videoSize ?: VideoSize.UNKNOWN
         val initRatio = if (vs.width > 0 && vs.height > 0) {
             ((vs.width.toFloat() * vs.pixelWidthHeightRatio) / vs.height.toFloat()).coerceIn(0.4f, 3.2f)
         } else {

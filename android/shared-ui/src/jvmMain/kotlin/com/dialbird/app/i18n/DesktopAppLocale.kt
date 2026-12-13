@@ -16,6 +16,7 @@ import org.jetbrains.compose.resources.ResourceEnvironment
 import org.jetbrains.compose.resources.ThemeQualifier
 import java.lang.reflect.Proxy
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Desktop (JVM) in-app language support.
@@ -29,11 +30,48 @@ import java.util.Locale
  */
 object DesktopAppLocale {
 
+    private val capturedSystemLocale = AtomicReference<Locale?>()
+
+    init {
+        captureSystemLocaleIfNeeded()
+    }
+
     /**
-     * OS locale captured before the app ever calls [Locale.setDefault]; "System default"
-     * restores it. Touch [DesktopAppLocale] at startup before any language is applied.
+     * OS locale captured once before the app mutates [Locale.setDefault]; "System default"
+     * restores it. Recovers the JVM startup locale from `user.language`/`user.country` if
+     * another initializer mutated [Locale.setDefault] before [DesktopAppLocale] was loaded.
      */
-    val systemLocale: Locale = Locale.getDefault()
+    val systemLocale: Locale
+        get() = captureSystemLocaleIfNeeded()
+
+    fun captureSystemLocaleIfNeeded(locale: Locale = resolveInitialOsLocale()): Locale {
+        capturedSystemLocale.compareAndSet(null, locale)
+        return capturedSystemLocale.get() ?: locale
+    }
+
+    private fun resolveInitialOsLocale(): Locale {
+        val currentDefault = Locale.getDefault()
+        val propLang = System.getProperty("user.language")?.trim().orEmpty()
+        if (propLang.isEmpty()) return currentDefault
+        val propRegion = System.getProperty("user.country")?.trim()
+            ?.ifEmpty { System.getProperty("user.region")?.trim().orEmpty() }
+            .orEmpty()
+        val propScript = System.getProperty("user.script")?.trim().orEmpty()
+        val propVariant = System.getProperty("user.variant")?.trim().orEmpty()
+        val matchesStartup = currentDefault.language.equals(propLang, ignoreCase = true) &&
+            (propRegion.isEmpty() || currentDefault.country.equals(propRegion, ignoreCase = true))
+        if (matchesStartup) return currentDefault
+        return runCatching {
+            Locale.Builder()
+                .setLanguage(propLang)
+                .apply {
+                    if (propRegion.isNotEmpty()) setRegion(propRegion)
+                    if (propScript.isNotEmpty()) setScript(propScript)
+                    if (propVariant.isNotEmpty()) setVariant(propVariant)
+                }
+                .build()
+        }.getOrDefault(currentDefault)
+    }
 
     /** The supported UI locale for [languageTag]; blank/"system" resolves against [systemLocale]. */
     fun resolve(languageTag: String): Locale {
@@ -47,8 +85,9 @@ object DesktopAppLocale {
      * and returns the resolved supported UI locale.
      */
     fun apply(languageTag: String): Locale {
+        val baseSystemLocale = captureSystemLocaleIfNeeded()
         val normalized = DialbirdLocales.normalizeTag(languageTag)
-        val target = if (normalized.isEmpty()) systemLocale else Locale.forLanguageTag(normalized)
+        val target = if (normalized.isEmpty()) baseSystemLocale else Locale.forLanguageTag(normalized)
         if (Locale.getDefault() != target) {
             Locale.setDefault(target)
         }
@@ -72,14 +111,14 @@ fun ProvideAppResourceLocale(locale: Locale, content: @Composable () -> Unit) {
         val dark = isSystemInDarkTheme()
         val density = LocalDensity.current.density
         val override = remember(locale, dark, density) {
-            ComposeEnvironmentOverride.forEnvironment(
-                ComposeResourceStrings.newEnvironment(
-                    language = LanguageQualifier(locale.language),
-                    region = RegionQualifier(locale.country),
-                    theme = ThemeQualifier.selectByValue(dark),
-                    density = DensityQualifier.selectByDensity(density),
-                ),
-            )
+            ComposeResourceStrings.newEnvironmentOrNull(
+                language = LanguageQualifier(locale.language),
+                region = RegionQualifier(locale.country),
+                theme = ThemeQualifier.selectByValue(dark),
+                density = DensityQualifier.selectByDensity(density),
+            )?.let { env ->
+                ComposeEnvironmentOverride.forEnvironment(env)
+            }
         }
         if (override != null) {
             CompositionLocalProvider(override, content = content)

@@ -1,7 +1,6 @@
 package com.dialbird.app.recording
 
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
-import com.dialbird.app.data.platformElapsedRealtimeMs
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
@@ -16,8 +15,24 @@ import kotlin.test.assertFailsWith
 class LiveCaptureFailoverTest {
     @get:Rule val scratch = TemporaryFolder()
 
+    private class VirtualClock(
+        var elapsedMs: Long = 10_000L,
+        var wallMs: Long = 1_700_000_000_000L,
+    ) {
+        fun attach(capture: LiveCapture): LiveCapture = capture.apply {
+            elapsedRealtimeClock = { elapsedMs }
+            wallClock = { wallMs }
+            sleepFn = { ms ->
+                val step = ms.coerceAtLeast(1L)
+                elapsedMs += step
+                wallMs += step
+            }
+        }
+    }
+
     @Test
     fun transientFailureStopsAfterAllDistinctFeedsExhaustRetries() {
+        val clock = VirtualClock()
         val primary = request("primary")
         val backup = request("backup")
         val fallbacks = listOf(primary, backup, backup).iterator()
@@ -26,13 +41,15 @@ class LiveCaptureFailoverTest {
             visited += host
             503 to ByteArray(0)
         }
-        val capture = LiveCapture(
-            dir = scratch.newFolder(),
-            request = primary,
-            endMs = System.currentTimeMillis() + 30_000,
-            client = client,
-            backupRequestProvider = { if (fallbacks.hasNext()) fallbacks.next() else null },
-            reconnectOutageBudgetMs = 0L,
+        val capture = clock.attach(
+            LiveCapture(
+                dir = scratch.newFolder(),
+                request = primary,
+                endMs = clock.wallMs + 30_000,
+                client = client,
+                backupRequestProvider = { if (fallbacks.hasNext()) fallbacks.next() else null },
+                reconnectOutageBudgetMs = 0L,
+            ),
         )
 
         val failure = assertFailsWith<CaptureError> { capture.run() }
@@ -42,6 +59,7 @@ class LiveCaptureFailoverTest {
 
     @Test
     fun permanentErrorsAdvanceToThirdFeedAndKeepItsMedia() {
+        val clock = VirtualClock()
         val fallbacks = listOf(request("backup"), request("extra")).iterator()
         val visited = mutableListOf<String>()
         val ts = ByteArray(188 * 3).apply { for (index in indices step 188) this[index] = 0x47 }
@@ -51,16 +69,18 @@ class LiveCaptureFailoverTest {
         }
         lateinit var capture: LiveCapture
         var written = 0L
-        capture = LiveCapture(
-            dir = scratch.newFolder(),
-            request = request("primary"),
-            endMs = System.currentTimeMillis() + 30_000,
-            client = client,
-            backupRequestProvider = { if (fallbacks.hasNext()) fallbacks.next() else null },
-            onBytesWritten = { bytes ->
-                written = bytes
-                capture.stop()
-            },
+        capture = clock.attach(
+            LiveCapture(
+                dir = scratch.newFolder(),
+                request = request("primary"),
+                endMs = clock.wallMs + 30_000,
+                client = client,
+                backupRequestProvider = { if (fallbacks.hasNext()) fallbacks.next() else null },
+                onBytesWritten = { bytes ->
+                    written = bytes
+                    capture.stop()
+                },
+            ),
         )
         capture.run()
         assertEquals(listOf("primary.example.invalid", "backup.example.invalid", "extra.example.invalid"), visited)
@@ -69,6 +89,7 @@ class LiveCaptureFailoverTest {
 
     @Test
     fun hlsSegmentRetriesStopOnLastFeedAndKeepEarlierMedia() {
+        val clock = VirtualClock()
         val playlist = """
             #EXTM3U
             #EXT-X-VERSION:3
@@ -91,14 +112,16 @@ class LiveCaptureFailoverTest {
         }
         val candidates = listOf(request("backup", "guide.m3u8")).iterator()
         var written = 0L
-        val capture = LiveCapture(
-            dir = scratch.newFolder(),
-            request = request("primary", "guide.m3u8"),
-            endMs = System.currentTimeMillis() + 30_000,
-            client = client,
-            backupRequestProvider = { if (candidates.hasNext()) candidates.next() else null },
-            onBytesWritten = { written = it },
-            reconnectOutageBudgetMs = 0L,
+        val capture = clock.attach(
+            LiveCapture(
+                dir = scratch.newFolder(),
+                request = request("primary", "guide.m3u8"),
+                endMs = clock.wallMs + 30_000,
+                client = client,
+                backupRequestProvider = { if (candidates.hasNext()) candidates.next() else null },
+                onBytesWritten = { written = it },
+                reconnectOutageBudgetMs = 0L,
+            ),
         )
 
         assertTrue(capture.run().isNotBlank())
@@ -122,6 +145,7 @@ class LiveCaptureFailoverTest {
         """.trimIndent().encodeToByteArray()
         val ts = ByteArray(188 * 3).apply { for (index in indices step 188) this[index] = 0x47 }
         for (renewUrl in listOf(true, false)) {
+            val clock = VirtualClock()
             var masterRequests = 0
             var badSegmentRequests = 0
             val client = fakeClient { _, path ->
@@ -150,15 +174,17 @@ class LiveCaptureFailoverTest {
             }
             lateinit var capture: LiveCapture
             var written = 0L
-            capture = LiveCapture(
-                dir = scratch.newFolder(),
-                request = request("primary", "master.m3u8"),
-                endMs = System.currentTimeMillis() + 30_000,
-                client = client,
-                onBytesWritten = {
-                    written = it
-                    capture.stop()
-                },
+            capture = clock.attach(
+                LiveCapture(
+                    dir = scratch.newFolder(),
+                    request = request("primary", "master.m3u8"),
+                    endMs = clock.wallMs + 30_000,
+                    client = client,
+                    onBytesWritten = {
+                        written = it
+                        capture.stop()
+                    },
+                ),
             )
             if (renewUrl) {
                 capture.run()
@@ -176,20 +202,23 @@ class LiveCaptureFailoverTest {
 
     @Test
     fun tsReconnectsToSameFeedAfterShortOutageWithoutBackupsAndKeepsEarlierPart() {
+        val clock = VirtualClock()
         val ts = ByteArray(188 * 3).apply { for (index in indices step 188) this[index] = 0x47 }
         var attempts = 0
         val dir = scratch.newFolder()
         lateinit var capture: LiveCapture
-        capture = LiveCapture(
-            dir = dir,
-            request = request("primary"),
-            endMs = System.currentTimeMillis() + 30_000,
-            client = fakeClient { _, _ ->
-                attempts++
-                // Healthy, then a ~1.5 s outage (two failed reconnects), then healthy again.
-                if (attempts == 2 || attempts == 3) 503 to ByteArray(0) else 200 to ts
-            },
-            onBytesWritten = { if (it >= 2L * ts.size) capture.stop() },
+        capture = clock.attach(
+            LiveCapture(
+                dir = dir,
+                request = request("primary"),
+                endMs = clock.wallMs + 30_000,
+                client = fakeClient { _, _ ->
+                    attempts++
+                    // Healthy, then a ~1.5 s outage (two failed reconnects), then healthy again.
+                    if (attempts == 2 || attempts == 3) 503 to ByteArray(0) else 200 to ts
+                },
+                onBytesWritten = { if (it >= 2L * ts.size) capture.stop() },
+            ),
         )
 
         assertTrue(capture.run().isNotBlank())
@@ -200,30 +229,34 @@ class LiveCaptureFailoverTest {
 
     @Test
     fun tsReconnectStopsOnceOutageBudgetIsSpentAndKeepsCapturedMedia() {
+        val clock = VirtualClock()
         val ts = ByteArray(188 * 3).apply { for (index in indices step 188) this[index] = 0x47 }
         var attempts = 0
         val dir = scratch.newFolder()
-        val startedAt = System.currentTimeMillis()
-        val capture = LiveCapture(
-            dir = dir,
-            request = request("primary"),
-            endMs = startedAt + 60_000,
-            client = fakeClient { _, _ ->
-                attempts++
-                if (attempts == 1) 200 to ts else 503 to ByteArray(0)
-            },
-            reconnectOutageBudgetMs = 1_500L,
+        val startedVirtualMs = clock.wallMs
+        val capture = clock.attach(
+            LiveCapture(
+                dir = dir,
+                request = request("primary"),
+                endMs = startedVirtualMs + 60_000,
+                client = fakeClient { _, _ ->
+                    attempts++
+                    if (attempts == 1) 200 to ts else 503 to ByteArray(0)
+                },
+                reconnectOutageBudgetMs = 1_500L,
+            ),
         )
 
         assertTrue(capture.run().isNotBlank())
         // The old behaviour gave up on the third request; the budget buys at least one more reconnect.
         assertTrue("attempts=$attempts", attempts >= 4)
-        assertTrue(System.currentTimeMillis() - startedAt < 30_000)
+        assertTrue(clock.wallMs - startedVirtualMs < 30_000)
         assertTrue(ts.contentEquals(dir.resolve("stream.ts").readBytes()))
     }
 
     @Test
     fun hlsReopensSameOriginAfterOutageWithoutBackupsAndAppendsToPlaylist() {
+        val clock = VirtualClock()
         val playlist = """
             #EXTM3U
             #EXT-X-VERSION:3
@@ -239,21 +272,23 @@ class LiveCaptureFailoverTest {
         var playlistRequests = 0
         val dir = scratch.newFolder()
         lateinit var capture: LiveCapture
-        capture = LiveCapture(
-            dir = dir,
-            request = request("primary", "guide.m3u8"),
-            endMs = System.currentTimeMillis() + 30_000,
-            client = fakeClient { _, path ->
-                when (path) {
-                    "/guide.m3u8" -> {
-                        playlistRequests++
-                        200 to playlist
+        capture = clock.attach(
+            LiveCapture(
+                dir = dir,
+                request = request("primary", "guide.m3u8"),
+                endMs = clock.wallMs + 30_000,
+                client = fakeClient { _, path ->
+                    when (path) {
+                        "/guide.m3u8" -> {
+                            playlistRequests++
+                            200 to playlist
+                        }
+                        "/playable.ts" -> 200 to ts
+                        else -> if (++flakyRequests <= 3) 503 to ByteArray(0) else 200 to ts
                     }
-                    "/playable.ts" -> 200 to ts
-                    else -> if (++flakyRequests <= 3) 503 to ByteArray(0) else 200 to ts
-                }
-            },
-            onBytesWritten = { if (it >= 2L * ts.size) capture.stop() },
+                },
+                onBytesWritten = { if (it >= 2L * ts.size) capture.stop() },
+            ),
         )
 
         assertTrue(capture.run().isNotBlank())
@@ -271,46 +306,48 @@ class LiveCaptureFailoverTest {
         val ts = ByteArray(188 * 3).apply { for (index in indices step 188) this[index] = 0x47 }
         var attempts = 0
         val dir = scratch.newFolder()
-        val startedAt = System.currentTimeMillis()
-        val negativeBase = -10_000_000L - platformElapsedRealtimeMs()
-        val negativeClockCapture = LiveCapture(
-            dir = dir,
-            request = request("primary"),
-            endMs = startedAt + 60_000,
-            client = fakeClient { _, _ ->
-                attempts++
-                if (attempts == 1) 200 to ts else 503 to ByteArray(0)
-            },
-            reconnectOutageBudgetMs = 800L,
-        ).also {
-            it.elapsedRealtimeClock = { negativeBase + platformElapsedRealtimeMs() }
-        }
+        val clock = VirtualClock(elapsedMs = -10_000_000L, wallMs = 1_700_000_000_000L)
+        val startedVirtualMs = clock.wallMs
+        val negativeClockCapture = clock.attach(
+            LiveCapture(
+                dir = dir,
+                request = request("primary"),
+                endMs = startedVirtualMs + 60_000,
+                client = fakeClient { _, _ ->
+                    attempts++
+                    if (attempts == 1) 200 to ts else 503 to ByteArray(0)
+                },
+                reconnectOutageBudgetMs = 800L,
+            ),
+        )
 
         assertTrue(negativeClockCapture.run().isNotBlank())
         assertTrue("attempts=$attempts", attempts >= 4)
-        assertTrue(System.currentTimeMillis() - startedAt < 15_000)
+        assertTrue(clock.wallMs - startedVirtualMs < 15_000)
         assertTrue(ts.contentEquals(dir.resolve("stream.ts").readBytes()))
 
         // 0-byte capture where < 2 slow attempts fail across endMs must still throw CaptureError(NO_MEDIA).
         var slowAttempts = 0
         var resolvedKey: CaptureMessageKey? = null
-        val windowEndMs = System.currentTimeMillis() + 180L
-        val zeroByteWindowClose = LiveCapture(
-            dir = scratch.newFolder(),
-            request = request("primary"),
-            endMs = windowEndMs,
-            client = fakeClient { _, _ ->
-                slowAttempts++
-                Thread.sleep(240L)
-                503 to ByteArray(0)
-            },
-            messageResolver = CaptureMessageResolver { key, fallback, _ ->
-                resolvedKey = key
-                fallback
-            },
-        ).also {
-            it.elapsedRealtimeClock = { negativeBase + platformElapsedRealtimeMs() }
-        }
+        val slowClock = VirtualClock(elapsedMs = -10_000_000L, wallMs = 1_700_000_000_000L)
+        val windowEndMs = slowClock.wallMs + 180L
+        val zeroByteWindowClose = slowClock.attach(
+            LiveCapture(
+                dir = scratch.newFolder(),
+                request = request("primary"),
+                endMs = windowEndMs,
+                client = fakeClient { _, _ ->
+                    slowAttempts++
+                    slowClock.elapsedMs += 240L
+                    slowClock.wallMs += 240L
+                    503 to ByteArray(0)
+                },
+                messageResolver = CaptureMessageResolver { key, fallback, _ ->
+                    resolvedKey = key
+                    fallback
+                },
+            ),
+        )
 
         val err = assertFailsWith<CaptureError> { zeroByteWindowClose.run() }
         assertEquals(1, slowAttempts)

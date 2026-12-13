@@ -15,7 +15,9 @@ import com.dialbird.app.plex.PlexTranscodeDecision
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class PlexSubtitlePolicyTest {
@@ -31,20 +33,23 @@ class PlexSubtitlePolicyTest {
         ratingKey = "42", key = "/library/metadata/42", type = "movie", title = "Fixture",
         media = listOf(PlexMediaVersion(bitrateKbps = 20000, parts = listOf(part))),
     )
-    private var decisionUrl = ""
+    private val decisionUrls = mutableListOf<String>()
     private var decision = PlexTranscodeDecision(videoDecision = "transcode", subtitleDecision = "burn")
     private val planner = PlexPlaybackPlanner { url, _, _ ->
-        decisionUrl = url
+        decisionUrls.add(url)
         decision
     }
     private suspend fun plan(
         selection: Long?,
         mode: PlexPlaybackMode = PlexPlaybackMode.CONTROLLED_TRANSCODE,
         policy: PlexSubtitlePolicy = PlexSubtitlePolicy.ALLOW_BURN_IF_FORCED,
-    ) = planner.planPlayback(
-        cfg, item, route = route, modeOverride = mode,
-        selectedSubtitleStreamId = selection, subtitlePolicy = policy,
-    )
+    ): com.dialbird.app.plex.PlexPlaybackPlan {
+        decisionUrls.clear()
+        return planner.planPlayback(
+            cfg, item, route = route, modeOverride = mode,
+            selectedSubtitleStreamId = selection, subtitlePolicy = policy,
+        )
+    }
 
     @Test
     fun explicitOffOverridesForcedServerDefaultInAllModes() = runTest {
@@ -69,44 +74,58 @@ class PlexSubtitlePolicyTest {
     fun forcedBurnNeedsExplicitValidSelectionAndOptInAndControlledTranscoding() = runTest {
         for (id in listOf(null, 0L, 20L, 21L, 999L)) {
             assertFalse(plan(id).subtitlesBurnedIn)
-            assertTrue("subtitles=none" in decisionUrl)
+            assertEquals(1, decisionUrls.size)
+            assertTrue("subtitles=none" in decisionUrls.single())
         }
         val client = plan(22, policy = PlexSubtitlePolicy.CLIENT_SIDE_NEVER_BURN)
+        assertEquals(1, decisionUrls.size)
+        assertTrue("subtitles=none" in decisionUrls.single())
         assertTrue("skipSubtitles=1" in client.primaryUrl)
         assertFalse(client.subtitlesBurnedIn)
         assertTrue(client.externalSubtitles.single { it.isDefault }.isForced)
         assertTrue(client.externalSubtitles.single { it.streamId == 21L }.isHearingImpaired)
         decision = PlexTranscodeDecision(videoDecision = "copy")
         assertTrue("subtitles=none" in plan(22, PlexPlaybackMode.FORCE_DIRECT_STREAM).primaryUrl)
-        assertTrue("subtitles=none" in decisionUrl)
+        assertEquals(1, decisionUrls.size)
+        assertTrue("subtitles=none" in decisionUrls.single())
     }
 
     @Test
     fun confirmedBurnAvoidsSecondRendererAndOnlyTargetsChosenStream() = runTest {
         for (mode in listOf(PlexPlaybackMode.AUTO, PlexPlaybackMode.CONTROLLED_TRANSCODE)) {
             val result = plan(22L, mode)
+            assertTrue(decisionUrls.isNotEmpty())
             assertTrue(result.isTranscode && result.subtitlesBurnedIn && result.clientSubtitlesDisabled)
             assertTrue(result.externalSubtitles.isEmpty())
-            for (url in listOf(decisionUrl, result.primaryUrl)) {
+            for (url in listOf(decisionUrls.last(), result.primaryUrl)) {
                 assertTrue("subtitleStreamID=22" in url && "subtitles=burn" in url && "skipSubtitles=0" in url)
             }
         }
         assertTrue(plan(23L).subtitlesBurnedIn)
+        assertEquals(1, decisionUrls.size)
     }
 
     @Test
     fun rejectedOrUnavailableDecisionLeavesClientSidecarEnabled() = runTest {
         decision = PlexTranscodeDecision(subtitleDecision = "none")
         val rejected = plan(22L)
-        assertTrue("subtitles=burn" in decisionUrl)
+        assertEquals(2, decisionUrls.size)
+        assertTrue("subtitles=burn" in decisionUrls[0])
+        assertTrue("subtitles=none" in decisionUrls[1])
+        val initialSession = decisionUrls[0].substringAfter("session=").substringBefore("&")
+        assertNotEquals(initialSession, rejected.sessionIdentifier)
+        assertTrue("session=${rejected.sessionIdentifier}" in decisionUrls[1])
+        assertTrue("session=${rejected.sessionIdentifier}" in rejected.primaryUrl)
         assertTrue("subtitles=none" in rejected.primaryUrl)
         assertFalse(rejected.clientSubtitlesDisabled)
         assertEquals(22L, rejected.externalSubtitles.single { it.isDefault }.streamId)
-        val unavailable = PlexPlaybackPlanner { _, _, _ -> error("Fixture unavailable") }.planPlayback(
-            cfg, item, route = route, modeOverride = PlexPlaybackMode.CONTROLLED_TRANSCODE,
-            selectedSubtitleStreamId = 22L, subtitlePolicy = PlexSubtitlePolicy.ALLOW_BURN_IF_FORCED,
-        )
-        assertTrue("subtitles=none" in unavailable.primaryUrl)
-        assertEquals(22L, unavailable.externalSubtitles.single { it.isDefault }.streamId)
+
+        // CONTROLLED_TRANSCODE fails closed when /decision is unavailable instead of returning an unregistered session.
+        assertFailsWith<IllegalStateException> {
+            PlexPlaybackPlanner { _, _, _ -> error("Fixture unavailable") }.planPlayback(
+                cfg, item, route = route, modeOverride = PlexPlaybackMode.CONTROLLED_TRANSCODE,
+                selectedSubtitleStreamId = 22L, subtitlePolicy = PlexSubtitlePolicy.ALLOW_BURN_IF_FORCED,
+            )
+        }
     }
 }

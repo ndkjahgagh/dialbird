@@ -1,3 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="guide_library_scope">La recherche couvre les titres déjà chargés dans la rubrique À la demande.</string>
     <string name="guide_tab_empty">Aucun résultat dans cet onglet.</string>

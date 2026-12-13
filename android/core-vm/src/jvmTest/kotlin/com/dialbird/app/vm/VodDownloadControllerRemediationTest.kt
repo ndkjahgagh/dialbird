@@ -1,0 +1,380 @@
+package com.dialbird.app.vm
+
+import com.dialbird.app.ActivePlaybackState
+import com.dialbird.app.ActivePlaybackTarget
+import com.dialbird.app.MainUiState
+import com.dialbird.app.PlexUiState
+import com.dialbird.app.data.config.EnabledAppModules
+import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.ParentRules
+import com.dialbird.app.data.config.PlexConfig
+import com.dialbird.app.data.config.PlexDownloadMode
+import com.dialbird.app.data.config.PlexRouteTier
+import com.dialbird.app.data.config.ResolvedPlaybackRequest
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.plex.PlexClient
+import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.plex.PlexMediaPart
+import com.dialbird.app.plex.PlexMediaVersion
+import com.dialbird.app.vm.core.PlaybackHost
+import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.VodDownloadPlatformHost
+import com.dialbird.app.vod.OfflineDownloadMetadataCodec
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertSame
+import kotlin.test.assertTrue
+
+/** Dedicated P0/P1 regression tests for [OfflineDownloadPolicy] and [VodDownloadController]. */
+class VodDownloadControllerRemediationTest {
+
+    private class FakeUi(initial: MainUiState) : UiStateAccess {
+        val flow = MutableStateFlow(initial)
+        override val value: MainUiState get() = flow.value
+        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
+    }
+
+    private class FakePlaybackHost(
+        var singlePlayerOpen: Boolean = false,
+    ) : PlaybackHost {
+        val closeCalls = AtomicInteger(0)
+        override val activeTarget: ActivePlaybackTarget? = null
+        override fun isSinglePlayerOpen(): Boolean = singlePlayerOpen
+        override fun closeSinglePlayer() {
+            closeCalls.incrementAndGet()
+            singlePlayerOpen = false
+        }
+        override fun stopGuidePreviewIfMatches(predicate: (ChannelEntity?) -> Boolean) = Unit
+        override fun openChannelInSinglePlayer(channel: ChannelEntity, gameId: String?) = Unit
+        override fun slot0PositionMs(): Long? = null
+        override fun stopCastPlaybackIfMatches(predicate: (ActivePlaybackTarget?) -> Boolean) = Unit
+    }
+
+    @Test
+    fun p0_05_offlineDownloadPolicyRejectsLockedPickerAndMutationRestrictedSessions() {
+        val lockedPlaceholder = MainUiState(
+            activeProfile = ProfileController.lockedPlaceholderProfile(),
+            parent = ParentRules(enabled = false),
+        )
+        assertFalse(
+            OfflineDownloadPolicy.allowsEnqueue("Kids", "G", lockedPlaceholder),
+            "Cold-start locked profile placeholder must never enqueue offline downloads",
+        )
+
+        val kidsRestricted = MainUiState(
+            activeProfile = UserProfileEntity(id = "kid", name = "Kid", isKidsProfile = true),
+            kidsSettingsUnlocked = false,
+            parent = ParentRules(enabled = false),
+        )
+        assertFalse(
+            OfflineDownloadPolicy.allowsEnqueue("Kids", "G", kidsRestricted),
+            "Kids profile (mutation-restricted) must not enqueue downloads it cannot pause/delete",
+        )
+
+        val parentLocked = MainUiState(
+            activeProfile = UserProfileEntity(id = UserProfileEntity.DEFAULT_ID, name = "Default"),
+            parent = ParentRules(enabled = true, unlocked = false, lockReplays = false, maxRating = "PG-13"),
+        )
+        assertFalse(
+            OfflineDownloadPolicy.allowsEnqueue("Movies", "PG", parentLocked),
+            "Locked parental controls session must reject offline download enqueue",
+        )
+
+        val unlocked = parentLocked.copy(parent = parentLocked.parent.copy(unlocked = true))
+        assertTrue(OfflineDownloadPolicy.allowsEnqueue("Movies", "PG", unlocked))
+    }
+
+    @Test
+    fun p1_01_enqueuePlexDownloadPreservesInheritedSectionAndRatingInOriginalAndTranscodedModes(): Unit = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-voddl-p1-01-").toFile()
+        val dlDir = tempDir.resolve("downloads").apply { mkdirs() }
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("test.db"))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val show = PlexMediaItem(
+                ratingKey = "show-100",
+                key = "/library/metadata/show-100",
+                type = "show",
+                title = "Mature Drama",
+                contentRating = "TV-MA",
+                librarySectionTitle = "TV Shows",
+            )
+            val episode = PlexMediaItem(
+                ratingKey = "ep-101",
+                key = "/library/metadata/ep-101",
+                type = "episode",
+                title = "Pilot",
+                grandparentRatingKey = "show-100",
+                grandparentTitle = "Mature Drama",
+                parentIndex = 1,
+                index = 1,
+                contentRating = "", // Blank on episode: must inherit TV-MA from show!
+                librarySectionTitle = "", // Blank on episode: must inherit "TV Shows" from show!
+                media = listOf(
+                    PlexMediaVersion(
+                        parts = listOf(
+                            PlexMediaPart(id = 1L, key = "/library/parts/1/file.mkv", container = "mkv"),
+                        ),
+                    ),
+                ),
+            )
+            val okHttp = OkHttpClient.Builder().addInterceptor { chain ->
+                val req = chain.request()
+                val body = if (req.url.encodedPath.contains("start.m3u8")) {
+                    "#EXTM3U\n#EXT-X-ENDLIST\n"
+                } else {
+                    "video-bytes-0123456789"
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody(null))
+                    .build()
+            }.build()
+            val httpClient = IptvHttpClient(okHttp)
+            val plexCfg = PlexConfig(
+                enabled = true,
+                accountToken = "tok-owner",
+                serverAccessToken = "tok-server",
+                serverMachineId = "srv-1",
+                wanBaseUrls = listOf("https://plex.example.invalid:32400"),
+            )
+            val ui = FakeUi(
+                MainUiState(
+                    enabledModules = EnabledAppModules(plex = true),
+                    plex = PlexUiState(
+                        isConfigured = true,
+                        serverMachineId = "srv-1",
+                        activeBaseUrl = "https://plex.example.invalid:32400",
+                        detailItem = show,
+                    ),
+                ),
+            )
+            val platform = object : VodDownloadPlatformHost {
+                override fun downloadsDirPath(): String = dlDir.absolutePath
+                override fun isWifiConnected(): Boolean = true
+                override fun maxOfflineStorageBytes(): Long = 500L * 1024L * 1024L
+            }
+            val controller = VodDownloadController(
+                parent = scope,
+                ui = ui,
+                dbProvider = { db },
+                secretStore = InMemorySecretStore(),
+                httpClient = httpClient,
+                platform = platform,
+                toasts = ToastController(scope, mainImmediate = Dispatchers.Default),
+                playback = FakePlaybackHost(),
+                openOfflineFile = {},
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = Dispatchers.Default,
+                plexClientFactory = { PlexClient(httpClient) },
+                plexConfigProvider = { plexCfg },
+                plexRouteProvider = { "https://plex.example.invalid:32400" to PlexRouteTier.WAN },
+            )
+
+            // 1. ORIGINAL mode must save inherited subtitle = "TV Shows" and inherited contentRating = "TV-MA".
+            val origId = controller.enqueuePlexDownload(
+                item = episode,
+                mode = PlexDownloadMode.ORIGINAL,
+                resolvedRequest = ResolvedPlaybackRequest(
+                    url = "https://plex.example.invalid:32400/library/parts/1/file.mkv",
+                    userAgent = "DialbirdTest",
+                ),
+                serverMachineId = "srv-1",
+                plexConfig = plexCfg,
+                plexBaseUrl = "https://plex.example.invalid:32400",
+            )
+            assertTrue(origId.isNotBlank())
+            controller.activeJobForTest(origId)?.join()
+            val origRow = db.vodDownloadDao().getById(origId)
+            assertNotNull(origRow)
+            assertEquals("TV Shows", origRow.subtitle, "ORIGINAL Plex download must store inherited section title")
+            assertEquals("TV-MA", OfflineDownloadMetadataCodec.decode(origRow.markersJson).contentRating)
+
+            // 2. Transcoded mode must pass effectiveSection & effectiveRating to PlexTranscodeDownloader.enqueue.
+            val ep2 = episode.copy(ratingKey = "ep-102", key = "/library/metadata/ep-102", index = 2)
+            val txId = controller.enqueuePlexDownload(
+                item = ep2,
+                mode = PlexDownloadMode.TRANSCODED_720P_4M,
+                serverMachineId = "srv-1",
+                plexConfig = plexCfg,
+                plexBaseUrl = "https://plex.example.invalid:32400",
+            )
+            assertTrue(txId.isNotBlank())
+            controller.activeJobForTest(txId)?.join()
+            val txRow = db.vodDownloadDao().getById(txId)
+            assertNotNull(txRow)
+            assertEquals("TV Shows", txRow.subtitle, "Transcoded Plex download must preserve inherited section title")
+            assertEquals(
+                "TV-MA",
+                OfflineDownloadMetadataCodec.decode(txRow.markersJson).contentRating,
+                "Transcoded Plex download must preserve inherited content rating instead of wiping it to blank",
+            )
+            controller.onCleared()
+        } finally {
+            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
+            runCatching { db.close() }
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p1_23_synchronizedManagerCacheAndActiveOfflinePlayerStopOnDelete(): Unit = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-voddl-p1-23-").toFile()
+        val dlDir = tempDir.resolve("downloads").apply { mkdirs() }
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("test.db"))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val httpClient = IptvHttpClient(OkHttpClient())
+            val playbackHost = FakePlaybackHost(singlePlayerOpen = true)
+            val downloadId = "dl_active_1"
+            val entity = VodDownloadEntity(
+                downloadId = downloadId,
+                profileId = UserProfileEntity.DEFAULT_ID,
+                sourceId = "src1",
+                itemKind = "iptv_movie",
+                itemId = "m1",
+                title = "Playing Movie",
+                subtitle = "Movies",
+                streamRef = "https://example.invalid/movie.mp4",
+                localPath = dlDir.resolve("movie.mp4").absolutePath,
+                status = VodDownloadEntity.STATUS_COMPLETED,
+                updatedAtEpochMs = 1000L,
+            )
+            db.vodDownloadDao().upsert(entity)
+            val ui = FakeUi(
+                MainUiState(
+                    vodDownloads = listOf(entity),
+                    singlePlayer = ActivePlaybackState(
+                        isSinglePlayerOpen = true,
+                        isOfflinePlayback = true,
+                        title = "Playing Movie",
+                    ),
+                ),
+            )
+            val platform = object : VodDownloadPlatformHost {
+                override fun downloadsDirPath(): String = dlDir.absolutePath
+                override fun isWifiConnected(): Boolean = true
+                override fun maxOfflineStorageBytes(): Long = 500L * 1024L * 1024L
+            }
+            val controller = VodDownloadController(
+                parent = scope,
+                ui = ui,
+                dbProvider = { db },
+                secretStore = InMemorySecretStore(),
+                httpClient = httpClient,
+                platform = platform,
+                toasts = ToastController(scope, mainImmediate = Dispatchers.Default),
+                playback = playbackHost,
+                openOfflineFile = {},
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = Dispatchers.Default,
+            )
+
+            // Concurrent getOrCreateManager / getOrCreateTranscodeDownloader must return identical instances.
+            val managers = (1..8).map { async(Dispatchers.IO) { controller.getOrCreateManager() } }.awaitAll()
+            val transcoders = (1..8).map { async(Dispatchers.IO) { controller.getOrCreateTranscodeDownloader() } }.awaitAll()
+            val firstMgr = managers.first()
+            val firstTx = transcoders.first()
+            assertNotNull(firstMgr)
+            assertNotNull(firstTx)
+            managers.forEach { assertSame(firstMgr, it) }
+            transcoders.forEach { assertSame(firstTx, it) }
+
+            // Deleting an offline download currently playing in single player must stop playback first.
+            controller.deleteVodDownload(downloadId)
+            withTimeout(10_000) {
+                while (db.vodDownloadDao().getById(downloadId) != null) delay(10)
+            }
+            assertEquals(1, playbackHost.closeCalls.get(), "active offline playback must be closed before deleting file")
+            controller.onCleared()
+        } finally {
+            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
+            runCatching { db.close() }
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p1_23_deleteAllForProfileCancelsInFlightSmartSyncJob(): Unit = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-voddl-smart-cancel-").toFile()
+        val dlDir = tempDir.resolve("downloads").apply { mkdirs() }
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("test.db"))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val started = CompletableDeferred<Unit>()
+            val smartSyncCompleted = AtomicBoolean(false)
+            val httpClient = IptvHttpClient(OkHttpClient())
+            val ui = FakeUi(
+                MainUiState(
+                    enabledModules = EnabledAppModules(plex = true),
+                    plex = PlexUiState(isConfigured = true, serverMachineId = "srv-1"),
+                ),
+            )
+            val platform = object : VodDownloadPlatformHost {
+                override fun downloadsDirPath(): String = dlDir.absolutePath
+                override fun isWifiConnected(): Boolean = true
+                override fun maxOfflineStorageBytes(): Long = 500L * 1024L * 1024L
+            }
+            val controller = VodDownloadController(
+                parent = scope,
+                ui = ui,
+                dbProvider = { db },
+                secretStore = InMemorySecretStore(),
+                httpClient = httpClient,
+                platform = platform,
+                toasts = ToastController(scope, mainImmediate = Dispatchers.Default),
+                playback = FakePlaybackHost(),
+                openOfflineFile = {},
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = Dispatchers.Default,
+                plexConfigProvider = {
+                    started.complete(Unit)
+                    runCatching { Thread.sleep(200L) }
+                    smartSyncCompleted.set(true)
+                    PlexConfig()
+                },
+            )
+            controller.triggerPlexSmartRulesEvaluationAsync()
+            withTimeout(5_000) { started.await() }
+            // Must cancel and join smartSyncJob before returning (proving join awaited in-flight job).
+            controller.deleteAllForProfile("prof_deleted")
+            assertTrue(smartSyncCompleted.get(), "deleteAllForProfile must join in-flight smartSyncJob before returning")
+            controller.onCleared()
+        } finally {
+            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
+            runCatching { db.close() }
+            tempDir.deleteRecursively()
+        }
+    }
+}

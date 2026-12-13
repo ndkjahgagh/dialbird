@@ -5,6 +5,7 @@ import com.dialbird.app.data.config.PlatformTlsKeyStore
 import com.dialbird.app.data.config.PlatformTlsKeyStoreRegistry
 import com.dialbird.app.data.config.StoredTlsKeyMaterial
 import com.dialbird.app.data.desktop.DesktopCredentialStore
+import com.dialbird.app.data.desktop.DesktopEncryptedVaultCodec
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.DesktopPlatformPaths
 import com.dialbird.app.data.desktop.detectDesktopOs
@@ -63,15 +64,6 @@ class WindowsTlsKeyStore internal constructor(
         pairedClientsFile = paths.pairedClientsFile,
         os = paths.os,
         keyProviderFactory = null,
-    )
-
-    @Serializable
-    private data class EncryptedEnvelope(
-        val version: Int = 1,
-        val algorithm: String? = null,
-        val ivBase64: String? = null,
-        val ciphertextBase64: String,
-        val scopedAccount: Boolean = false,
     )
 
     @Serializable
@@ -144,6 +136,40 @@ class WindowsTlsKeyStore internal constructor(
                 description = "Dialbird Windows TLS Keys",
             )
         }
+    }
+
+    override fun loadOrCreate(
+        alias: String,
+        rotateKey: Boolean,
+        isValid: (StoredTlsKeyMaterial) -> Boolean,
+        create: () -> StoredTlsKeyMaterial,
+    ): StoredTlsKeyMaterial = WindowsDpapi.withLockedFile(tlsKeysFile) {
+        val current = readKeyVaultLocked()
+        val dec = Base64.getDecoder()
+        if (!rotateKey) {
+            current.keys[alias]?.let { dto ->
+                val loaded = StoredTlsKeyMaterial(
+                    pkcs8PrivateKey = dec.decode(dto.pkcs8Base64),
+                    certDerChain = dto.certChainDerBase64.map { dec.decode(it) },
+                )
+                if (isValid(loaded)) return@withLockedFile loaded
+                loaded.pkcs8PrivateKey.fill(0)
+            }
+        }
+        val created = create()
+        val enc = Base64.getEncoder()
+        val dto = StoredKeyEntryDto(
+            pkcs8Base64 = enc.encodeToString(created.pkcs8PrivateKey),
+            certChainDerBase64 = created.certDerChain.map { enc.encodeToString(it) },
+        )
+        val next = current.copy(keys = current.keys + (alias to dto))
+        writeEncryptedJsonLocked(
+            file = tlsKeysFile,
+            plainJson = json.encodeToString(TlsKeyVault.serializer(), next),
+            entropy = KEYS_ENTROPY,
+            description = "Dialbird Windows TLS Keys",
+        )
+        created
     }
 
     fun getOrCreateCompanionPairingSecret(): String = WindowsDpapi.withLockedFile(pairedClientsFile) {
@@ -233,57 +259,24 @@ class WindowsTlsKeyStore internal constructor(
                     vaultAccount = DesktopCredentialStore.accountForVaultFile(file, os),
                 )
             }
-            DesktopCredentialStore.CachingAesVaultKeyProvider(baseProvider)
+            if (baseProvider is DesktopCredentialStore.CachingAesVaultKeyProvider) {
+                baseProvider
+            } else {
+                DesktopCredentialStore.CachingAesVaultKeyProvider(baseProvider)
+            }
         }
     }
 
     private fun readDecryptedJsonLocked(file: File, entropy: ByteArray): String {
-        val raw = file.readText(Charsets.UTF_8)
-        if (raw.isBlank()) throw IllegalStateException("Encrypted TLS key file is empty/corrupted: $file")
-        val env = try {
-            json.decodeFromString(EncryptedEnvelope.serializer(), raw)
-        } catch (e: Throwable) {
-            throw IllegalStateException("Encrypted TLS key envelope is malformed: $file", e)
-        }
-        val cipher = try {
-            Base64.getDecoder().decode(env.ciphertextBase64)
-        } catch (e: Throwable) {
-            throw IllegalStateException("Encrypted TLS key ciphertext is invalid Base64: $file", e)
-        }
-        val plainBytes = when (env.version) {
-            1 -> {
-                if (os != DesktopOs.WINDOWS) {
-                    throw IllegalStateException("Windows DPAPI TLS vault cannot be decrypted on ${os.name}")
-                }
-                WindowsDpapi.unprotect(cipher, entropy)
-            }
-            2 -> {
-                if (env.algorithm != ALG_AES_256_GCM) {
-                    throw IllegalStateException("Unsupported TLS vault algorithm: ${env.algorithm}")
-                }
-                val iv = try {
-                    Base64.getDecoder().decode(env.ivBase64 ?: "")
-                } catch (e: Throwable) {
-                    throw IllegalStateException("Invalid AES-GCM IV in TLS vault: $file", e)
-                }
-                if (iv.size != 12 || cipher.size < 16) {
-                    throw IllegalStateException("Malformed AES-GCM envelope in TLS vault: $file")
-                }
-                val legacy = keyProviderFactory == null && !env.scopedAccount && DesktopCredentialStore.isCustomVault(file, os)
-                val provider = if (legacy) DesktopCredentialStore.legacyKeyProvider(file, os) else keyProviderFor(file)
-                val key = DesktopCredentialStore.readOrFailClosedForExistingVault(file, provider)
-                try {
-                    PlatformCrypto.openAesGcm(key, iv, cipher).also {
-                        if (legacy) keyProviderFor(file).getOrCreateKey().fill(0)
-                    }
-                } catch (e: Throwable) {
-                    throw IllegalStateException("Failed to verify/decrypt AES-256-GCM TLS vault: $file", e)
-                } finally {
-                    key.fill(0)
-                }
-            }
-            else -> throw IllegalStateException("Unsupported TLS vault envelope version: ${env.version}")
-        }
+        val plainBytes = DesktopEncryptedVaultCodec.readDecryptedBytesLocked(
+            file = file,
+            os = os,
+            dpapiEntropy = entropy,
+            vaultLabel = "TLS vault",
+            keyProvider = keyProviderFor(file),
+            legacyKeyProviderFactory = { DesktopCredentialStore.legacyKeyProvider(file, os) },
+            hasCustomKeyProvider = keyProviderFactory != null,
+        )
         return plainBytes.toString(Charsets.UTF_8)
     }
 
@@ -294,31 +287,16 @@ class WindowsTlsKeyStore internal constructor(
         description: String,
     ) {
         val plainBytes = plainJson.toByteArray(Charsets.UTF_8)
-        val useDpapi = os == DesktopOs.WINDOWS && keyProviderFactory == null
-        val env = if (useDpapi) {
-            val cipher = WindowsDpapi.protect(plainBytes, entropy, description)
-            EncryptedEnvelope(
-                version = 1,
-                ciphertextBase64 = Base64.getEncoder().encodeToString(cipher),
-            )
-        } else {
-            val iv = PlatformCrypto.randomBytes(12)
-            val key = DesktopCredentialStore.resolveKeyForVaultWrite(file, keyProviderFor(file))
-            val cipher = try {
-                PlatformCrypto.sealAesGcm(key, iv, plainBytes)
-            } finally {
-                key.fill(0)
-            }
-            EncryptedEnvelope(
-                version = 2,
-                scopedAccount = keyProviderFactory == null && DesktopCredentialStore.isCustomVault(file, os),
-                algorithm = ALG_AES_256_GCM,
-                ivBase64 = Base64.getEncoder().encodeToString(iv),
-                ciphertextBase64 = Base64.getEncoder().encodeToString(cipher),
-            )
-        }
-        WindowsDpapi.writeUtf8Atomic(file, json.encodeToString(EncryptedEnvelope.serializer(), env))
-        DesktopCredentialStore.applyPosixOwnerOnlyPermissions(file)
+        DesktopEncryptedVaultCodec.writeEncryptedBytesLocked(
+            file = file,
+            plainBytes = plainBytes,
+            os = os,
+            useDpapi = os == DesktopOs.WINDOWS && keyProviderFactory == null,
+            dpapiEntropy = entropy,
+            dpapiDescription = description,
+            keyProvider = keyProviderFor(file),
+            scopedAccount = keyProviderFactory == null && DesktopCredentialStore.isCustomVault(file, os),
+        )
     }
 
     companion object {
@@ -327,7 +305,6 @@ class WindowsTlsKeyStore internal constructor(
                 DesktopCredentialStore.Local0600KeyFileProvider(DesktopCredentialStore.fallbackKey(file))
             }
 
-        private const val ALG_AES_256_GCM = "AES-256-GCM"
         private val KEYS_ENTROPY = "Dialbird.Windows.TlsKeyVault.DPAPI.v1".toByteArray(Charsets.UTF_8)
         private val CLIENTS_ENTROPY = "Dialbird.Windows.CompanionClients.DPAPI.v1".toByteArray(Charsets.UTF_8)
     }

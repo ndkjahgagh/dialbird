@@ -27,6 +27,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.concurrent.Volatile
@@ -55,6 +56,7 @@ class IptvVodController(
     @Volatile private var iptvVodLoadJob: Job? = null
     @Volatile private var iptvVodDetailJob: Job? = null
     @Volatile private var iptvVodRepoInstance: IptvVodRepository? = null
+    internal var searchDebounceMs: Long = DEFAULT_SEARCH_DEBOUNCE_MS
 
     private fun launchVodRequest(detail: Boolean = false, block: suspend CoroutineScope.() -> Unit) {
         val previous = if (detail) iptvVodDetailJob else iptvVodLoadJob
@@ -139,7 +141,7 @@ class IptvVodController(
     }
 
     fun setIptvVodEnabled(enabled: Boolean) {
-        if (ui.value.isMutationRestricted) return
+        if (ControllerAccessPolicy.isMutationBlocked(ui.value)) return
         persistEnabled(enabled)
         if (!enabled) {
             iptvVodLoadJob?.cancel()
@@ -297,7 +299,18 @@ class IptvVodController(
         val catId = curVod.selectedCategoryId ?: return
         val catName = curVod.categories.firstOrNull { it.id == catId }?.name.orEmpty()
         if (!allowsVodCategory(catName, st)) return
-        loadIptvVodItemsPageInternal(source, curVod.selectedKind, catId, catName, page = 1, searchQuery = query, append = false)
+        val debounceMs = if (query.isBlank()) 0L else searchDebounceMs
+        ui.update { it.copy(iptvVod = it.iptvVod.copy(isLoadingItems = true, errorMessage = null)) }
+        loadIptvVodItemsPageInternal(
+            source = source,
+            kind = curVod.selectedKind,
+            categoryId = catId,
+            categoryName = catName,
+            page = 1,
+            searchQuery = query,
+            append = false,
+            debounceMs = debounceMs,
+        )
     }
 
     fun loadMoreIptvVodItems() {
@@ -329,10 +342,19 @@ class IptvVodController(
         page: Int,
         searchQuery: String,
         append: Boolean,
+        debounceMs: Long = 0L,
     ) {
-        val repo = getOrCreateIptvVodRepo()
         launchVodRequest {
-            val defaultUa = ui.value.defaultUserAgent
+            if (debounceMs > 0L) {
+                delay(debounceMs)
+            }
+            val preSt = ui.value
+            if (isVodRestricted(preSt) || !allowsVodCategory(categoryName, preSt)) {
+                ui.update { it.copy(iptvVod = it.iptvVod.copy(isLoadingItems = false)) }
+                return@launchVodRequest
+            }
+            val repo = getOrCreateIptvVodRepo()
+            val defaultUa = preSt.defaultUserAgent
             val result = withContext(ioDispatcher) {
                 runSuspendCatching {
                     val secrets = secretStore.getSecrets(source.id)
@@ -464,5 +486,9 @@ class IptvVodController(
         iptvVodDetailJob?.cancel()
         iptvVodDetailJob = null
         ui.update { cur -> cur.copy(iptvVod = cur.iptvVod.copy(selectedDetail = null, isLoadingDetail = false)) }
+    }
+
+    companion object {
+        internal const val DEFAULT_SEARCH_DEBOUNCE_MS = 250L
     }
 }

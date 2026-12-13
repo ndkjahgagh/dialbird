@@ -71,26 +71,65 @@ object CustomSeedImporter {
         val replaceExisting = (root["replaceExisting"] as? JsonPrimitive)?.booleanOrNull ?: true
         val arr = root["sources"] as? JsonArray ?: return null
         val entries = ArrayList<SeedEntry>(arr.size)
+        val seenIds = HashSet<String>(arr.size)
         for ((i, el) in arr.withIndex()) {
             val obj = el as? JsonObject ?: continue
             val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
             val name = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-            if (id.isEmpty() || name.isEmpty() || ConfigBackupCodec.isReservedSourceId(id)) continue
+            if (id.isEmpty() || name.isEmpty() || ConfigBackupCodec.isReservedSourceId(id) || !seenIds.add(id)) continue
             val sourceType = SourceType.fromString(
                 (obj["sourceType"] as? JsonPrimitive)?.contentOrNull ?: SourceType.M3U_PLAYLIST.name,
             )
             val classificationMode = ClassificationMode.fromString(
                 (obj["classificationMode"] as? JsonPrimitive)?.contentOrNull ?: ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
             )
+            val playlistUrl = (obj["playlistUrl"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val epgUrl = (obj["epgUrl"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val xtreamBaseUrl = (obj["xtreamBaseUrl"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val xtreamBackupBaseUrl = (obj["xtreamBackupBaseUrl"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
             val fallbackUrls = parseStringArray(obj["xtreamFallbackBaseUrls"] as? JsonArray)
+            val portalUrl = (obj["portalUrl"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val dispatcharrUrl = (obj["dispatcharrUrl"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val hdhomerunHost = (obj["hdhomerunHost"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val rawUrls = listOf(playlistUrl, epgUrl, xtreamBaseUrl, xtreamBackupBaseUrl, portalUrl, dispatcharrUrl) + fallbackUrls
+            // P2-19 / #112: Reject any seed entry carrying non-HTTP/local/UNC/unsafe URLs.
+            if (rawUrls.any { it.isNotEmpty() && !StreamUrlResolver.isSafeHttpUrl(it) }) continue
+            if (hdhomerunHost.isNotEmpty() &&
+                (LocalPlaylistReference.isLocal(hdhomerunHost) || !StreamUrlResolver.isSafeHostString(hdhomerunHost.substringBefore(':')))
+            ) {
+                continue
+            }
+            val rawCustomHeaders = parseStringMap(obj["customHeaders"] as? JsonObject)
+            val firstCustomHeader = rawCustomHeaders.entries.firstOrNull()
+            val exportHeaderName = (obj["exportHeaderName"] as? JsonPrimitive)?.contentOrNull?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: (obj["customHeaderName"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: firstCustomHeader?.key.orEmpty()
+            val exportHeaderValue = (obj["exportHeaderValue"] as? JsonPrimitive)?.contentOrNull
+                ?.takeIf { it.isNotEmpty() }
+                ?: (obj["customHeaderValue"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
+                ?: firstCustomHeader?.value.orEmpty()
             val rawSecrets = SourceSecrets(
-                playlistUrl = (obj["playlistUrl"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
-                epgUrl = (obj["epgUrl"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
-                xtreamBaseUrl = (obj["xtreamBaseUrl"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
-                xtreamBackupBaseUrl = (obj["xtreamBackupBaseUrl"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
+                playlistUrl = playlistUrl,
+                epgUrl = epgUrl,
+                xtreamBaseUrl = xtreamBaseUrl,
+                xtreamBackupBaseUrl = xtreamBackupBaseUrl,
                 xtreamFallbackBaseUrls = fallbackUrls,
                 xtreamUsername = (obj["xtreamUsername"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
                 xtreamPassword = (obj["xtreamPassword"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                portalUrl = portalUrl,
+                portalMac = (obj["portalMac"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
+                portalUser = (obj["portalUser"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
+                portalPassword = (obj["portalPassword"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                hdhomerunHost = hdhomerunHost,
+                dispatcharrUrl = dispatcharrUrl,
+                dispatcharrProfile = (obj["dispatcharrProfile"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
+                dispatcharrApiUsername = (obj["dispatcharrApiUsername"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
+                dispatcharrApiPassword = (obj["dispatcharrApiPassword"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                dispatcharrApiToken = (obj["dispatcharrApiToken"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
+                exportHeaderName = exportHeaderName,
+                exportHeaderValue = exportHeaderValue,
+                allowPrivateLanForLocalPlaylist = (obj["allowPrivateLanForLocalPlaylist"] as? JsonPrimitive)?.booleanOrNull ?: false,
             )
             val sanitizedSecrets = StreamUrlResolver.sanitizeSecretsForSourceType(sourceType, rawSecrets)
             val entity = PlaylistSourceEntity(
@@ -123,6 +162,20 @@ object CustomSeedImporter {
         for (el in arr) {
             val item = (el as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
             if (item.isNotEmpty()) out.add(item)
+        }
+        return out
+    }
+
+    private fun parseStringMap(obj: JsonObject?): Map<String, String> {
+        if (obj == null || obj.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, String>(obj.size)
+        for ((k, v) in obj) {
+            val key = k.trim()
+            val value = (v as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            if (key.isNotEmpty() && value.isNotEmpty() && StreamUrlResolver.isValidCustomHeaderName(key)) {
+                val safeVal = StreamUrlResolver.sanitizeHeaderValue(value)
+                if (safeVal.isNotEmpty()) out[key] = safeVal
+            }
         }
         return out
     }
@@ -290,29 +343,34 @@ object CustomSeedImporter {
             ?: error("The credential vault cannot recover an interrupted seed import")
         val serialized = vault.readSeedRecovery()
         if (serialized != null) {
-            val recovery = seedJson.decodeFromString<Recovery>(serialized)
-            val db = dbProvider()
-            val committed = db.useReaderConnection { connection ->
-                val hasMarker = connection.usePrepared(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dialbird_seed_commit'",
-                ) { it.step() }
-                hasMarker && connection.usePrepared("SELECT token FROM dialbird_seed_commit WHERE slot = 1") {
-                    it.step() && it.getText(0) == recovery.token
-                }
-            }
-            if (committed) {
-                recovery.removedSourceIds.forEach(secretStore::deleteSecrets)
-                clearStartupCache()
-                runCatching { DialbirdDatabase.runWalMaintenance(db, truncate = true) }
-                check(prefs.edit(commit = true) {
-                    putBoolean(PREF_ONBOARDING_COMPLETED, true)
-                    putString(PREF_SEED_APPLIED_ID, recovery.seedId)
-                    putString(PREF_SEED_SHA256, recovery.digest)
-                }) { "Could not record the applied custom seed revision" }
+            // P1-47: Guard recovery JSON decoding so a corrupt vault payload clears safely instead of boot-looping.
+            val recovery = runCatching { seedJson.decodeFromString<Recovery>(serialized) }.getOrNull()
+            if (recovery == null) {
+                vault.writeSeedRecovery(null)
             } else {
-                secretStore.restoreRawSecretSnapshot(recovery.snapshots)
+                val db = dbProvider()
+                val committed = db.useReaderConnection { connection ->
+                    val hasMarker = connection.usePrepared(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dialbird_seed_commit'",
+                    ) { it.step() }
+                    hasMarker && connection.usePrepared("SELECT token FROM dialbird_seed_commit WHERE slot = 1") {
+                        it.step() && it.getText(0) == recovery.token
+                    }
+                }
+                if (committed) {
+                    recovery.removedSourceIds.forEach(secretStore::deleteSecrets)
+                    clearStartupCache()
+                    runCatching { DialbirdDatabase.runWalMaintenance(db, truncate = true) }
+                    check(prefs.edit(commit = true) {
+                        putBoolean(PREF_ONBOARDING_COMPLETED, true)
+                        putString(PREF_SEED_APPLIED_ID, recovery.seedId)
+                        putString(PREF_SEED_SHA256, recovery.digest)
+                    }) { "Could not record the applied custom seed revision" }
+                } else {
+                    secretStore.restoreRawSecretSnapshot(recovery.snapshots)
+                }
+                vault.writeSeedRecovery(null)
             }
-            vault.writeSeedRecovery(null)
         }
         check(prefs.edit(commit = true) { remove(PREF_SEED_RECOVERY_PENDING) }) {
             "Could not clear the pending seed recovery flag"

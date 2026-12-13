@@ -218,8 +218,12 @@ class RecorderDeviceTest {
         val dir = item.directory(context)
         try {
             feed().use { feed ->
-                fun capture(path: String, sub: String) = LiveCapture(dir.resolve(sub),
-                    ResolvedPlaybackRequest(feed.base + path, "Dialbird test"), System.currentTimeMillis() + 7200).run()
+                // This test owns the server bound to the device's private interface.
+                fun capture(path: String, sub: String) = LiveCapture(
+                    dir.resolve(sub),
+                    ResolvedPlaybackRequest(feed.base + path, "Dialbird test", allowPrivateLan = true),
+                    System.currentTimeMillis() + 7200,
+                ).run()
                 assertTrue(capture("/sample.ts", ".").contains("unavailable"))
                 val parts = item.mediaParts(context)
                 assertTrue("Unexpected saved parts: ${parts.size}", parts.size >= 3)

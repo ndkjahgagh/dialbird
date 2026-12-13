@@ -381,5 +381,89 @@ class CorePlayerApiCommonTest {
             )
         }
         assertEquals("portal materialize failed", err.message)
+        assertFalse(failingHandle.jumpToLiveEdge())
+        assertFalse(failingHandle.ownsCapacityLease())
+    }
+
+    @Test
+    fun playbackApiContractsFailClosedAndSortDefaultSubtitlesFirst() {
+        // P1-47: ResolvedPlaybackRequest defaults allowPrivateLan to false
+        val req = ResolvedPlaybackRequest(url = "https://cdn.example/live.m3u8", userAgent = "Dialbird")
+        assertFalse(req.allowPrivateLan)
+
+        // P1-47 + P2-31: Default subtitles sort first and tokened URLs are redacted from toString()
+        val nonDefault = ExternalSubtitleConfig(
+            url = "https://cdn.example/sub1.srt?token=secret-sub-1",
+            mimeType = "application/x-subrip",
+            language = "fr",
+            label = "French",
+            isDefault = false,
+        )
+        val defaultSub = ExternalSubtitleConfig(
+            url = "https://cdn.example/sub2.srt?token=secret-sub-2",
+            mimeType = "application/x-subrip",
+            language = "en",
+            label = "English",
+            isDefault = true,
+        )
+        val cfg = SlotPlaybackConfig(channelId = "ch-1", externalSubtitles = listOf(nonDefault, defaultSub))
+        assertEquals(listOf("English", "French"), cfg.activeSubtitles.map { it.label })
+        assertFalse(nonDefault.toString().contains("secret-sub-1"))
+        assertFalse(cfg.toString().contains("secret-sub-2"))
+
+        // P1-47: hasActivePlayback requires BUFFERING or READY (never ERROR/ENDED/IDLE)
+        val stateFlow = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
+        val engine = object : PlaybackEngine {
+            override val slots: StateFlow<Map<Int, PlayerSlotState>> = stateFlow.asStateFlow()
+            override fun acquireSlot(slotId: Int): PlayerSlotHandle = error("unused")
+            override fun releaseSlot(slotId: Int) = Unit
+            override fun supportsSoftwareVideoDecoder(): Boolean = false
+            override fun recommendedMaxMultiViewSlots(): Int = 1
+        }
+        for (inactiveStatus in listOf(SlotPlaybackStatus.IDLE, SlotPlaybackStatus.ENDED, SlotPlaybackStatus.ERROR)) {
+            stateFlow.value = mapOf(
+                0 to PlayerSlotState(slotId = 0, status = inactiveStatus, playWhenReady = true, isPlaying = true),
+            )
+            assertFalse(engine.hasActivePlayback(), "Expected inactive playback for $inactiveStatus")
+        }
+        for (activeStatus in listOf(SlotPlaybackStatus.BUFFERING, SlotPlaybackStatus.READY)) {
+            stateFlow.value = mapOf(
+                0 to PlayerSlotState(slotId = 0, status = activeStatus, playWhenReady = true, isPlaying = false),
+            )
+            assertTrue(engine.hasActivePlayback(), "Expected active playback for $activeStatus")
+        }
+
+        // P2-31: PlayerEngineConfig.normalized() clamps all numeric fields
+        val normalized = PlayerEngineConfig(
+            audioSyncOffsetMs = -9_999,
+            multiViewTileCount = 99,
+            liveBackBufferMs = 999_999,
+            liveTimeshiftSec = -50,
+            audioGainPercent = 500,
+            pgsHdrBrightnessPercent = 5,
+        ).normalized()
+        assertEquals(PlayerEngineConfig.MIN_AUDIO_SYNC_OFFSET_MS, normalized.audioSyncOffsetMs)
+        assertEquals(PlayerEngineConfig.MAX_MULTI_VIEW_TILE_COUNT, normalized.multiViewTileCount)
+        assertEquals(PlaybackConstants.MAX_LIVE_BACK_BUFFER_MS, normalized.liveBackBufferMs)
+        assertEquals(0, normalized.liveTimeshiftSec)
+        assertEquals(PlaybackConstants.MAX_AUDIO_GAIN_PERCENT, normalized.audioGainPercent)
+        assertEquals(PlayerEngineConfig.MIN_PGS_HDR_BRIGHTNESS_PERCENT, normalized.pgsHdrBrightnessPercent)
+
+        // P2-31: DeviceCapabilitySnapshot case-insensitive codecs and Bluetooth IAMF suppression
+        val btCaps = com.dialbird.app.player.DeviceCapabilitySnapshot(
+            videoCodecs = setOf("H264", "HEVC", "AV1"),
+            supportsDolbyVisionDisplay = true,
+            passthroughAudioCodecs = setOf("AC3", "IAMF"),
+            supportsSpatializer = false,
+            bluetoothAudioActive = true,
+        )
+        assertEquals(listOf("h264", "hevc", "av1"), btCaps.directPlayVideoCodecs())
+        val btAudio = btCaps.directPlayAudioCodecs(ffmpegAudioAvailable = false)
+        assertFalse("ac3" in btAudio)
+        assertFalse("iamf" in btAudio)
+
+        val hdmiAudio = btCaps.copy(bluetoothAudioActive = false).directPlayAudioCodecs(ffmpegAudioAvailable = false)
+        assertTrue("ac3" in hdmiAudio)
+        assertTrue("iamf" in hdmiAudio)
     }
 }

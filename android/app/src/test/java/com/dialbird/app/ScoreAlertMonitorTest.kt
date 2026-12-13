@@ -142,24 +142,28 @@ class ScoreAlertMonitorTest {
     }
 
     @Test
-    fun pendingGameThatEndsOrDisappears_isDropped() {
-        val m = ScoreAlertMonitor(cooldownMs = 15_000L)
+    fun pendingGameThatEndsFiresWalkOffAlertAndDisappearedGameUsesGraceWindow() {
+        val m = ScoreAlertMonitor(cooldownMs = 15_000L, disappearGraceMs = 150_000L)
         m.eval(1_000L, game("g1", "kc", "0", "0"), game("g2", "buf", "0", "0"))
         assertNotNull(m.eval(2_000L, game("g1", "kc", "7", "0"), game("g2", "buf", "0", "0")))
         assertNull(m.eval(3_000L, game("g1", "kc", "7", "0"), game("g2", "buf", "3", "0")))
-        // g2 finishes before the cooldown expires: no alert for it.
-        assertNull(
-            m.eval(
-                30_000L,
-                game("g1", "kc", "7", "0"),
-                game("g2", "buf", "3", "0", isLive = false, isCompleted = true),
-            ),
+        // g2 finishes with the changed score after cooldown expires: walk-off / final-score alert fires (P1-38).
+        val walkOff = m.eval(
+            30_000L,
+            game("g1", "kc", "7", "0"),
+            game("g2", "buf", "3", "0", isLive = false, isCompleted = true),
         )
-        // g2 reappearing as live is treated as new (silent baseline), not as an old pending change.
+        assertEquals("g2", walkOff?.gameId)
+        assertEquals("Ag2 3 - 0 Hg2", walkOff?.headline)
+        // Once completed and alerted, g2's baseline is cleared; reappearing as live re-seeds silently.
         assertNull(m.eval(60_000L, game("g1", "kc", "7", "0"), game("g2", "buf", "3", "0")))
-        // A game disappearing from the feed entirely is also forgotten.
+        // Transient disappearance shorter than disappearGraceMs (150s) preserves baseline (poll blip resilience).
         assertNull(m.eval(90_000L, game("g1", "kc", "7", "0")))
-        assertNull(m.eval(120_000L, game("g1", "kc", "7", "0"), game("g2", "buf", "10", "0")))
+        val afterBlip = m.eval(120_000L, game("g1", "kc", "7", "0"), game("g2", "buf", "10", "0"))
+        assertEquals("g2", afterBlip?.gameId)
+        // Disappearing longer than disappearGraceMs (150s) evicts the baseline cleanly.
+        assertNull(m.eval(280_000L, game("g1", "kc", "7", "0")))
+        assertNull(m.eval(300_000L, game("g1", "kc", "7", "0"), game("g2", "buf", "17", "0")))
     }
 
     @Test

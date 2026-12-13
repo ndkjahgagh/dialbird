@@ -50,8 +50,20 @@ object DialbirdNavPolicy {
         }
     }
 
-    fun handheldSectionsFor(state: MainUiState): List<NavSection> {
+    fun handheldSectionsFor(state: MainUiState, reimagined: Boolean = false): List<NavSection> {
         val mods = state.enabledModules
+        if (reimagined) {
+            return buildList {
+                addAll(tvSectionsFor(state).filterNot {
+                    it == NavSection.SETTINGS || (it == NavSection.HOME && mods.isPlexOnly)
+                })
+                if (mods.iptvLive) {
+                    add(NavSection.FAVORITES)
+                    add(NavSection.ALL_CHANNELS)
+                }
+                add(NavSection.SETTINGS)
+            }
+        }
         return buildList {
             if (mods.iptvLive) {
                 add(NavSection.TV_GUIDE)

@@ -57,7 +57,8 @@ object GuideAutoPreviewPolicy {
             return null
         }
         val cleanFocused = focusedChannelId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        if (cleanFocused == currentPreviewChannelId) return null
+        val cleanCurrent = currentPreviewChannelId?.trim()
+        if (cleanFocused == cleanCurrent) return null
         return cleanFocused
     }
 

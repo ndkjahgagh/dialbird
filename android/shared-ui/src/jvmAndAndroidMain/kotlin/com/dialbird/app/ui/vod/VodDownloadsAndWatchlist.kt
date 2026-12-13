@@ -1,0 +1,599 @@
+package com.dialbird.app.ui.vod
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil3.ImageLoader
+import com.dialbird.app.ContinueWatchingSource
+import com.dialbird.app.MainUiState
+import com.dialbird.app.UnifiedContinueWatchingItem
+import com.dialbird.app.data.config.VodWatchlistItem
+import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.i18n.DialbirdStringMappers
+import com.dialbird.app.ui.DialbirdConfirmDialog
+import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.theme.DialbirdAccentText
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdBorderSubtle
+import com.dialbird.app.ui.theme.DialbirdCardDivider
+import com.dialbird.app.ui.theme.DialbirdCardSurface
+import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdInfoCard
+import com.dialbird.app.ui.theme.DialbirdLiveGreen
+import com.dialbird.app.ui.theme.DialbirdMetadataTag
+import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.DialbirdShapeCard
+import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.DialbirdTextSubtle
+import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.theme.TabularTextStyle
+import com.dialbird.app.vm.OfflineDownloadPolicy
+import com.dialbird.shared.ui.generated.resources.*
+import org.jetbrains.compose.resources.stringResource
+import java.util.Locale
+
+@Composable
+internal fun vodDownloadStatusLabel(status: String): String = when (status) {
+    VodDownloadEntity.STATUS_QUEUED -> stringResource(Res.string.vod_download_status_queued)
+    VodDownloadEntity.STATUS_DOWNLOADING -> stringResource(Res.string.vod_download_status_downloading)
+    VodDownloadEntity.STATUS_PAUSED -> stringResource(Res.string.vod_download_status_paused)
+    VodDownloadEntity.STATUS_COMPLETED -> stringResource(Res.string.vod_download_status_completed)
+    VodDownloadEntity.STATUS_FAILED -> stringResource(Res.string.vod_download_status_failed)
+    VodDownloadEntity.STATUS_CANCELLED -> stringResource(Res.string.vod_download_status_cancelled)
+    else -> status
+}
+
+internal fun formatDownloadBytes(bytes: Long): String {
+    val b = bytes.coerceAtLeast(0L)
+    return when {
+        b >= 1_073_741_824L -> String.format(Locale.US, "%.2f GB", b / 1_073_741_824.0)
+        b >= 1_048_576L -> String.format(Locale.US, "%.1f MB", b / 1_048_576.0)
+        b >= 1_024L -> String.format(Locale.US, "%.0f KB", b / 1_024.0)
+        else -> "$b B"
+    }
+}
+
+internal fun canMutateOfflineDownload(dl: VodDownloadEntity, state: MainUiState?): Boolean =
+    state != null && !state.isMutationRestricted && OfflineDownloadPolicy.canMutate(dl, state)
+
+internal fun canDeleteOrPauseOfflineDownload(dl: VodDownloadEntity, state: MainUiState?): Boolean =
+    state != null && !state.isMutationRestricted && OfflineDownloadPolicy.canDeleteOrPause(dl, state)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun VodDownloadsBody(
+    downloads: List<VodDownloadEntity>,
+    imageLoader: ImageLoader,
+    state: MainUiState? = null,
+    jfImageLoader: ImageLoader? = null,
+    retryGeneration: Int = 0,
+    entryFocusRequester: FocusRequester? = null,
+    upFocusRequester: FocusRequester? = null,
+    onPause: (String) -> Unit,
+    onResume: (String) -> Unit,
+    onPlayOffline: (String) -> Unit,
+    onDelete: (String) -> Unit,
+) {
+    val uniqueDownloads = remember(downloads) { downloads.distinctBy { it.downloadId } }
+    var pendingDelete by remember { mutableStateOf<VodDownloadEntity?>(null) }
+
+    LaunchedEffect(uniqueDownloads, state?.isMutationRestricted, state == null) {
+        val current = pendingDelete ?: return@LaunchedEffect
+        val stillPresent = uniqueDownloads.any { it.downloadId == current.downloadId }
+        if (!stillPresent || !canDeleteOrPauseOfflineDownload(current, state)) {
+            pendingDelete = null
+        }
+    }
+
+    if (entryFocusRequester != null) {
+        RestoreFocusOnOverlayDismiss(
+            overlayOpen = pendingDelete != null,
+            restoreTarget = entryFocusRequester,
+            fallbackTarget = upFocusRequester ?: entryFocusRequester,
+            enabled = state?.isTvDevice == true,
+        )
+    }
+
+    if (uniqueDownloads.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(modifier = Modifier.widthIn(max = 520.dp)) {
+                DialbirdInfoCard(
+                    title = stringResource(Res.string.vod_downloads_empty_title),
+                    body = stringResource(Res.string.vod_downloads_empty_body),
+                )
+            }
+        }
+        return
+    }
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .let { if (entryFocusRequester != null) it.focusRequester(entryFocusRequester) else it }
+            .focusGroup(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(bottom = 24.dp),
+    ) {
+        itemsIndexed(uniqueDownloads, key = { _, dl -> dl.downloadId }, contentType = { _, _ -> "vod_download" }) { idx, dl ->
+            val statusColor = when (dl.status) {
+                VodDownloadEntity.STATUS_COMPLETED -> DialbirdLiveGreen
+                VodDownloadEntity.STATUS_FAILED -> DialbirdRose
+                VodDownloadEntity.STATUS_DOWNLOADING -> DialbirdGold
+                else -> DialbirdAccentText
+            }
+            val progressText = if (dl.totalBytes > 0L) {
+                val pct = ((dl.bytesDownloaded * 100L) / dl.totalBytes).coerceIn(0L, 100L)
+                "${formatDownloadBytes(dl.bytesDownloaded)} / ${formatDownloadBytes(dl.totalBytes)} · $pct%"
+            } else if (dl.bytesDownloaded > 0L) {
+                formatDownloadBytes(dl.bytesDownloaded)
+            } else {
+                ""
+            }
+            val progressFraction = if (dl.totalBytes > 0L) {
+                (dl.bytesDownloaded.toFloat() / dl.totalBytes.toFloat()).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(DialbirdShapeCard)
+                    .background(DialbirdCardSurface)
+                    .border(1.dp, DialbirdBorderSubtle, DialbirdShapeCard)
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (dl.posterUrl.isNotBlank()) {
+                    VodPosterArtwork(
+                        title = dl.title,
+                        posterUrl = dl.posterUrl,
+                        imageLoader = if (dl.sourceId == "jellyfin") jfImageLoader ?: imageLoader else imageLoader,
+                        retryGeneration = retryGeneration,
+                        decodeWidthPx = 120,
+                        decodeHeightPx = 180,
+                        cacheKey = null,
+                        isJellyfinArtwork = false,
+                        modifier = Modifier
+                            .width(52.dp)
+                            .height(78.dp)
+                            .clip(VodHeroPosterShape),
+                    )
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = dl.title,
+                            color = DialbirdWhite,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        DialbirdMetadataTag(
+                            text = vodDownloadStatusLabel(dl.status),
+                            tint = statusColor,
+                        )
+                    }
+                    if (dl.subtitle.isNotBlank()) {
+                        Text(
+                            text = dl.subtitle,
+                            color = DialbirdTextMuted,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (progressText.isNotBlank()) {
+                        Text(
+                            text = progressText,
+                            color = DialbirdTextSubtle,
+                            style = TabularTextStyle,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    if (dl.totalBytes > 0L) {
+                        val trackColor = DialbirdCardDivider
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(4.dp)
+                                    .drawBehind {
+                                        val r = size.height / 2f
+                                        drawRoundRect(trackColor, cornerRadius = CornerRadius(r, r))
+                                        if (progressFraction > 0f) {
+                                            drawRoundRect(statusColor, size = Size(size.width * progressFraction, size.height), cornerRadius = CornerRadius(r, r))
+                                        }
+                                    },
+                            )
+                        }
+                    }
+                    if (dl.status == VodDownloadEntity.STATUS_FAILED && dl.errorDetail.isNotBlank()) {
+                        Text(
+                            text = dl.errorDetail,
+                            color = DialbirdRose,
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val firstUpModifier = if (idx == 0 && upFocusRequester != null) {
+                            Modifier.focusProperties { up = upFocusRequester }
+                        } else {
+                            Modifier
+                        }
+                        val canMutateDl = canMutateOfflineDownload(dl, state)
+                        val canDeleteOrPauseDl = canDeleteOrPauseOfflineDownload(dl, state)
+                        if (dl.status == VodDownloadEntity.STATUS_COMPLETED) {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.vod_download_play_offline),
+                                selected = true,
+                                accentTint = DialbirdLiveGreen,
+                                modifier = firstUpModifier,
+                                onClick = { onPlayOffline(dl.downloadId) },
+                            )
+                        }
+                        if (canDeleteOrPauseDl &&
+                            (dl.status == VodDownloadEntity.STATUS_DOWNLOADING || dl.status == VodDownloadEntity.STATUS_QUEUED)
+                        ) {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.vod_download_pause),
+                                accentTint = DialbirdGold,
+                                modifier = firstUpModifier,
+                                onClick = { onPause(dl.downloadId) },
+                            )
+                        }
+                        if (canMutateDl &&
+                            (dl.status == VodDownloadEntity.STATUS_PAUSED ||
+                                dl.status == VodDownloadEntity.STATUS_FAILED ||
+                                dl.status == VodDownloadEntity.STATUS_CANCELLED)
+                        ) {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.vod_download_resume),
+                                accentTint = DialbirdGold,
+                                modifier = firstUpModifier,
+                                onClick = { onResume(dl.downloadId) },
+                            )
+                        }
+                        if (canDeleteOrPauseDl) {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.common_delete),
+                                accentTint = DialbirdRose,
+                                onClick = { pendingDelete = dl },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pendingDelete?.let { target ->
+        val sizeBytes = target.bytesDownloaded.takeIf { it > 0L } ?: target.totalBytes.takeIf { it > 0L }
+        val details = listOfNotNull(
+            target.title.takeIf { it.isNotBlank() },
+            target.subtitle.takeIf { it.isNotBlank() },
+            sizeBytes?.let(::formatDownloadBytes),
+        ).joinToString(" · ")
+        DialbirdConfirmDialog(
+            title = stringResource(
+                Res.string.common_source_status_pair,
+                stringResource(Res.string.common_delete),
+                stringResource(Res.string.vod_downloads_tab),
+            ),
+            body = details,
+            confirmLabel = stringResource(Res.string.common_delete),
+            cancelLabel = stringResource(Res.string.common_cancel),
+            destructive = true,
+            onConfirm = {
+                val id = target.downloadId
+                pendingDelete = null
+                if (canDeleteOrPauseOfflineDownload(target, state)) {
+                    onDelete(id)
+                }
+            },
+            onDismiss = { pendingDelete = null },
+        )
+    }
+}
+
+@Composable
+internal fun UnifiedContinueWatchingShelf(
+    items: List<UnifiedContinueWatchingItem>,
+    imageLoader: ImageLoader,
+    jfImageLoader: ImageLoader? = null,
+    retryGeneration: Int,
+    isTvDevice: Boolean,
+    isPhoneCompact: Boolean,
+    rowEntryFocusRequester: FocusRequester? = null,
+    onOpenItem: (UnifiedContinueWatchingItem) -> Unit,
+) {
+    val uniqueItems = remember(items) { items.distinctBy { it.key } }
+    if (uniqueItems.isEmpty()) return
+    val cardWidth = if (isTvDevice) 118.dp else if (isPhoneCompact) 108.dp else 132.dp
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = stringResource(Res.string.vod_smart_continue_watching),
+            color = DialbirdWhite,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.semantics { heading() },
+        )
+        LazyRow(
+            modifier = Modifier
+                .then(if (rowEntryFocusRequester != null) Modifier.focusRequester(rowEntryFocusRequester) else Modifier)
+                .focusGroup(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+        ) {
+            items(uniqueItems, key = { "ucw_${it.key}" }) { item ->
+                val frac = (item.completionPercent / 100f).coerceIn(0f, 1f)
+                VodPosterCardBase(
+                    title = item.title,
+                    subtitle = item.subtitle,
+                    rating = "",
+                    posterUrl = item.posterUrl,
+                    imageLoader = if (item.source == ContinueWatchingSource.JELLYFIN) jfImageLoader ?: imageLoader else imageLoader,
+                    retryGeneration = retryGeneration,
+                    progressFraction = frac,
+                    isJellyfinArtwork = false,
+                    modifier = Modifier.width(cardWidth),
+                    onClick = { onOpenItem(item) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun VodWatchlistShelf(
+    items: List<VodWatchlistItem>,
+    imageLoader: ImageLoader,
+    jfImageLoader: ImageLoader? = null,
+    retryGeneration: Int,
+    isTvDevice: Boolean,
+    isPhoneCompact: Boolean,
+    rowEntryFocusRequester: FocusRequester? = null,
+    onOpenItem: (VodWatchlistItem) -> Unit,
+    onToggleWatchlist: (VodWatchlistItem) -> Unit,
+) {
+    val active = remember(items) { items.filter { !it.deleted }.distinctBy { it.itemKey } }
+    if (active.isEmpty()) return
+    val cardWidth = if (isTvDevice) 118.dp else if (isPhoneCompact) 108.dp else 132.dp
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = stringResource(Res.string.vod_watchlist_title),
+            color = DialbirdWhite,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.semantics { heading() },
+        )
+        LazyRow(
+            modifier = Modifier
+                .then(if (rowEntryFocusRequester != null) Modifier.focusRequester(rowEntryFocusRequester) else Modifier)
+                .focusGroup(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+        ) {
+            items(active, key = { "wl_${it.itemKey}" }) { entry ->
+                VodPosterCardBase(
+                    title = entry.title,
+                    subtitle = entry.year.ifBlank { DialbirdStringMappers.localizedWatchlistKind(entry.itemKind) },
+                    rating = "",
+                    posterUrl = entry.posterUrl,
+                    imageLoader = if (entry.sourceId == "jellyfin") jfImageLoader ?: imageLoader else imageLoader,
+                    retryGeneration = retryGeneration,
+                    progressFraction = 0f,
+                    isInWatchlist = true,
+                    onToggleWatchlist = { onToggleWatchlist(entry) },
+                    isJellyfinArtwork = false,
+                    modifier = Modifier.width(cardWidth),
+                    onClick = { onOpenItem(entry) },
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun VodWatchlistAndContinueBody(
+    continueWatching: List<UnifiedContinueWatchingItem>,
+    watchlist: List<VodWatchlistItem>,
+    imageLoader: ImageLoader,
+    jfImageLoader: ImageLoader? = null,
+    retryGeneration: Int,
+    entryFocusRequester: FocusRequester,
+    upFocusRequester: FocusRequester,
+    onOpenContinueWatching: (UnifiedContinueWatchingItem) -> Unit,
+    onOpenWatchlistItem: (VodWatchlistItem) -> Unit,
+    onRemoveWatchlistItem: (VodWatchlistItem) -> Unit,
+) {
+    val uniqueContinue = remember(continueWatching) { continueWatching.distinctBy { it.key } }
+    val uniqueWatchlist = remember(watchlist) { watchlist.distinctBy { it.itemKey } }
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .focusRequester(entryFocusRequester),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(bottom = 24.dp),
+    ) {
+        if (uniqueContinue.isNotEmpty()) {
+            item(key = "wl_tab_continue") {
+                Text(
+                    text = stringResource(Res.string.vod_smart_continue_watching),
+                    color = DialbirdWhite,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() },
+                )
+            }
+            itemsIndexed(uniqueContinue, key = { _, it -> "wl_cw_${it.key}" }) { idx, item ->
+                DialbirdDoubleRingCard(
+                    modifier = Modifier.fillMaxWidth().let { mod ->
+                        if (idx == 0) mod.focusProperties { up = upFocusRequester } else mod
+                    },
+                    onClick = { onOpenContinueWatching(item) },
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = item.title,
+                                color = DialbirdWhite,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (item.subtitle.isNotBlank()) {
+                                Text(
+                                    text = item.subtitle,
+                                    color = DialbirdTextMuted,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        DialbirdMetadataTag("${item.completionPercent}%", DialbirdLiveGreen)
+                    }
+                }
+            }
+        }
+        if (uniqueWatchlist.isNotEmpty()) {
+            item(key = "wl_tab_watchlist") {
+                Text(
+                    text = stringResource(Res.string.vod_watchlist_title),
+                    color = DialbirdWhite,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() },
+                )
+            }
+            itemsIndexed(uniqueWatchlist, key = { _, it -> "wl_item_${it.itemKey}" }) { idx, entry ->
+                val itemLoader = if (entry.sourceId == "jellyfin") jfImageLoader ?: imageLoader else imageLoader
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    DialbirdDoubleRingCard(
+                        modifier = Modifier.weight(1f).let { mod ->
+                            if (uniqueContinue.isEmpty() && idx == 0) mod.focusProperties { up = upFocusRequester } else mod
+                        },
+                        onClick = { onOpenWatchlistItem(entry) },
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (entry.posterUrl.isNotBlank()) {
+                                VodPosterArtwork(
+                                    title = entry.title,
+                                    posterUrl = entry.posterUrl,
+                                    imageLoader = itemLoader,
+                                    retryGeneration = retryGeneration,
+                                    decodeWidthPx = 96,
+                                    decodeHeightPx = 144,
+                                    cacheKey = null,
+                                    isJellyfinArtwork = false,
+                                    modifier = Modifier
+                                        .width(36.dp)
+                                        .height(54.dp)
+                                        .clip(VodHeroPosterShape),
+                                )
+                            }
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = entry.title,
+                                    color = DialbirdWhite,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val kindLabel = DialbirdStringMappers.localizedWatchlistKind(entry.itemKind)
+                                val sub = listOf(entry.year, kindLabel).filter { it.isNotBlank() }.joinToString(" · ")
+                                if (sub.isNotBlank()) {
+                                    Text(
+                                        text = sub,
+                                        color = DialbirdTextMuted,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            DialbirdMetadataTag(stringResource(Res.string.common_watch), DialbirdGold)
+                        }
+                    }
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.vod_watchlist_remove),
+                        accentTint = DialbirdRose,
+                        onClick = { onRemoveWatchlistItem(entry) },
+                    )
+                }
+            }
+        }
+    }
+}

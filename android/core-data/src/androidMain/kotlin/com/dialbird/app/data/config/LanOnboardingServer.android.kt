@@ -7,6 +7,7 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
+import com.dialbird.app.data.net.DialbirdIpUtils
 import java.net.Inet4Address
 import java.util.Locale
 
@@ -53,14 +54,22 @@ actual open class LanOnboardingServerCompanionBase {
             val wm = context.applicationContext.getSystemService(WifiManager::class.java)
             val ipInt = wm?.connectionInfo?.ipAddress ?: 0
             if (ipInt != 0) {
-                return String.format(
-                    Locale.US,
-                    "%d.%d.%d.%d",
-                    ipInt and 0xff,
-                    (ipInt shr 8) and 0xff,
-                    (ipInt shr 16) and 0xff,
-                    (ipInt shr 24) and 0xff,
+                val bytes = byteArrayOf(
+                    (ipInt and 0xff).toByte(),
+                    ((ipInt shr 8) and 0xff).toByte(),
+                    ((ipInt shr 16) and 0xff).toByte(),
+                    ((ipInt shr 24) and 0xff).toByte(),
                 )
+                if (DialbirdIpUtils.isAllowedLanAddressBytes(bytes)) {
+                    return String.format(
+                        Locale.US,
+                        "%d.%d.%d.%d",
+                        ipInt and 0xff,
+                        (ipInt shr 8) and 0xff,
+                        (ipInt shr 16) and 0xff,
+                        (ipInt shr 24) and 0xff,
+                    )
+                }
             }
         }
         return ifaceIp ?: "127.0.0.1"
@@ -69,8 +78,9 @@ actual open class LanOnboardingServerCompanionBase {
     fun generateQrBitmap(content: String, sizePx: Int = 360): Bitmap? {
         val qr = LanOnboardingServer.generateQrMatrix(content, sizePx) ?: return null
         return runCatching {
+            val bits = qr.bits
             val pixels = IntArray(qr.width * qr.height) { idx ->
-                if (qr.bits[idx]) Color.BLACK else Color.WHITE
+                if (bits[idx]) Color.BLACK else Color.WHITE
             }
             Bitmap.createBitmap(pixels, qr.width, qr.height, Bitmap.Config.ARGB_8888)
         }.getOrNull()

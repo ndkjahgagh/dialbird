@@ -81,7 +81,15 @@ expect fun <T> StateFlow<T>.collectAsStateMultiplatform(): State<T>
 expect fun <T> Flow<T>.collectAsStateMultiplatform(initial: T): State<T>
 
 /** Outcome of a "save text document" request; [CANCELLED] means the user dismissed the picker. */
-enum class DocumentSaveOutcome { SAVED, FAILED, CANCELLED }
+enum class DocumentSaveOutcome { SAVED, FAILED, CANCELLED, UNAVAILABLE }
+
+/** Outcome of an "open text document" request distinguishing user cancellation from read failures. */
+enum class DocumentOpenOutcome { LOADED, FAILED, CANCELLED, UNAVAILABLE }
+
+data class DocumentOpenResult(
+    val outcome: DocumentOpenOutcome,
+    val content: String? = null,
+)
 
 @Composable
 expect fun rememberPlatformSaveTextDocumentLauncher(
@@ -92,6 +100,12 @@ expect fun rememberPlatformSaveTextDocumentLauncher(
 expect fun rememberPlatformOpenTextDocumentLauncher(
     maxBytes: Int,
     onResult: (String?) -> Unit,
+): (mimeTypes: Array<String>) -> Unit
+
+@Composable
+expect fun rememberPlatformOpenTextDocumentResultLauncher(
+    maxBytes: Int,
+    onResult: (DocumentOpenResult) -> Unit,
 ): (mimeTypes: Array<String>) -> Unit
 
 @Composable

@@ -22,7 +22,7 @@ function Assert-NoForbiddenGplMarkers {
     $markerBytes = @()
     $maxLen = 0
     foreach ($m in $Markers) {
-        $b = [System.Text.Encoding]::ASCII.GetBytes($m)
+        $b = [System.Text.Encoding]::ASCII.GetBytes($m.ToLowerInvariant())
         $markerBytes += ,@{ Label = $m; Bytes = $b }
         if ($b.Length -gt $maxLen) { $maxLen = $b.Length }
     }
@@ -45,8 +45,12 @@ function Assert-NoForbiddenGplMarkers {
                 for ($i = 0; $i -le $limit; $i++) {
                     $matched = $true
                     for ($j = 0; $j -lt $needle.Length; $j++) {
-                        if ($buf[$i + $j] -ne $needle[$j]) {
-                            $matched = false
+                        $rawByte = $buf[$i + $j]
+                        if ($rawByte -ge 65 -and $rawByte -le 90) {
+                            $rawByte = $rawByte + 32
+                        }
+                        if ($rawByte -ne $needle[$j]) {
+                            $matched = $false
                             break
                         }
                     }

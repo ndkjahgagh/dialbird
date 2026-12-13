@@ -208,6 +208,9 @@ class DispatcharrDvrClientTest {
         val meCalls = AtomicInteger(0)
         val postCalls = AtomicInteger(0)
         val listCalls = AtomicInteger(0)
+        val capturedPostAuth = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val capturedPostBody = java.util.concurrent.atomic.AtomicReference<String>("")
+        val capturedListAuth = java.util.concurrent.atomic.AtomicReference<String?>(null)
         var jobCreatedOnServer = false
 
         val interceptor = Interceptor { chain ->
@@ -231,6 +234,7 @@ class DispatcharrDvrClientTest {
                 }
                 path.endsWith("/api/channels/recordings/") && req.method == "GET" -> {
                     listCalls.incrementAndGet()
+                    capturedListAuth.set(req.header("Authorization"))
                     val body = if (jobCreatedOnServer) {
                         """[{"id":501,"channel":42,"title":"Live Match","start_time":"2026-12-03T18:00:00Z","end_time":"2026-12-03T19:00:00Z","status":"scheduled"}]"""
                     } else {
@@ -240,6 +244,10 @@ class DispatcharrDvrClientTest {
                 }
                 path.endsWith("/api/channels/recordings/") && req.method == "POST" -> {
                     postCalls.incrementAndGet()
+                    capturedPostAuth.set(req.header("Authorization"))
+                    val buf = okio.Buffer()
+                    req.body?.writeTo(buf)
+                    capturedPostBody.set(buf.readUtf8())
                     // Server actually saved the job, then socket timed out before response returned!
                     jobCreatedOnServer = true
                     throw IOException("Simulated read timeout after commit")
@@ -277,6 +285,13 @@ class DispatcharrDvrClientTest {
         assertEquals(DispatcharrRecordingStatus.SCHEDULED, rec.status)
         assertEquals(1, postCalls.get()) // Idempotently reconciled without second POST!
         assertTrue(listCalls.get() >= 2)
+        assertEquals("Bearer fresh_jwt_1", capturedPostAuth.get())
+        assertEquals("Bearer fresh_jwt_1", capturedListAuth.get())
+        val postJson = capturedPostBody.get()
+        assertTrue("POST body must include channel=42: $postJson", postJson.contains("\"channel\":42"))
+        assertTrue("POST body must include Live Match title: $postJson", postJson.contains("\"title\":\"Live Match\"") || postJson.contains("Live Match"))
+        assertTrue("POST body must include start_time: $postJson", postJson.contains("2026-12-03T18:00:00Z"))
+        assertTrue("POST body must include end_time: $postJson", postJson.contains("2026-12-03T19:00:00Z"))
     }
 
     @Test

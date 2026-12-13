@@ -105,6 +105,8 @@ class Wave4BPlexControllerTest {
                         """{"MediaContainer":{"generalDecisionCode":1001,"Metadata":[{"Media":[{"container":"mpegts","bitrate":25000,"Part":[{"Stream":[{"streamType":1,"codec":"hevc","decision":"copy"},{"streamType":2,"codec":"aac","decision":"copy"}]}]}]}]}}"""
                     "/library/metadata/888" in urlStr ->
                         """{"MediaContainer":{"Metadata":[{"ratingKey":"888","key":"/library/metadata/888","type":"movie","title":"MultiVersion","duration":2700000}]}}"""
+                    "/library/metadata/333" in urlStr ->
+                        """{"MediaContainer":{"Metadata":[{"ratingKey":"333","key":"/library/metadata/333","type":"movie","title":"Outbox Movie","duration":1000000,"viewOffset":100000}]}}"""
                     else -> """{"MediaContainer":{"size":0}}"""
                 }
                 Response.Builder()

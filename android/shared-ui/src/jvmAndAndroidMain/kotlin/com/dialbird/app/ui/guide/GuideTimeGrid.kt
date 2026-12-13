@@ -39,4 +39,25 @@ internal object GuideTimeGrid {
         // Reaching 0 means the paged window now coincides with the live window, which then follows the clock.
         return (stepOffset - advancedSteps).coerceIn(minStep.toLong(), maxStep.toLong()).toInt()
     }
+
+    /**
+     * Determines whether a day-jump pill ([dayDelta] calendar days from [slotFloorSec] in [zone])
+     * should be highlighted for [windowStartSec] and [windowStepOffset].
+     *
+     * The "Now" pill (`dayDelta == 0`) highlights only at the live `Now` offset (`windowStepOffset == 0`),
+     * while relative day pills (`-2`, `-1`, `+1`, etc.) match by local calendar [java.time.LocalDate] in
+     * [zone] so paging > 6 hours within Yesterday or Tomorrow preserves the active day highlight.
+     */
+    fun isDayJumpSelected(
+        dayDelta: Int,
+        windowStepOffset: Int,
+        slotFloorSec: Long,
+        windowStartSec: Long,
+        zone: ZoneId,
+    ): Boolean {
+        if (dayDelta == 0) return windowStepOffset == 0
+        val todayDate = Instant.ofEpochSecond(slotFloorSec).atZone(zone).toLocalDate()
+        val windowDate = Instant.ofEpochSecond(windowStartSec).atZone(zone).toLocalDate()
+        return windowDate == todayDate.plusDays(dayDelta.toLong())
+    }
 }

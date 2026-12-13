@@ -2,14 +2,17 @@ package com.dialbird.app.windows.desktop
 
 import com.dialbird.app.data.config.LocalPlaylistReference
 import com.dialbird.app.data.config.PreferencesStore
+import com.dialbird.app.data.ingest.FileLocalDocumentOpener
+import com.dialbird.app.data.ingest.LocalDocumentOpener
+import okio.BufferedSource
 
 /**
  * Desktop counterpart of Android's persisted `content://` read grants: the local playlist references (`file:` URIs
  * and absolute paths) the user actually picked with "Open playlist file" or typed into the source editor.
  *
- * Restoring a backup (a file or the LAN `/api/restore` payload) is untrusted input, so the desktop store host only
- * resolves a restored local reference when it is listed here. Anything else is rejected without touching the file
- * system: an attacker-supplied backup can neither probe arbitrary paths nor make Dialbird read them later.
+ * Enforced both when validating restored backups AND at file-open time via [GrantedLocalDocumentOpener]:
+ * an untrusted backup, LAN `/editor` payload, or synced DB row can never read arbitrary local or UNC paths
+ * unless the user explicitly granted that document on this machine.
  */
 class DesktopLocalDocumentGrants(private val prefs: PreferencesStore) {
 
@@ -18,6 +21,26 @@ class DesktopLocalDocumentGrants(private val prefs: PreferencesStore) {
         val key = reference.trim()
         if (key.isEmpty()) return false
         return synchronized(LOCK) { key in prefs.getStringSet(PREF_KEY) }
+    }
+
+    /**
+     * Open-time grant check:
+     * - Remote shares (UNC / `file://host/...`) require an exact string match in [PREF_KEY] without touching SMB.
+     * - Local files match either by exact string OR by canonical path equality with a non-remote granted file
+     *   (so a file picked as `file:///...` can also be opened via its canonical absolute path, while any ungranted
+     *   path on disk is rejected).
+     */
+    fun isGrantedForOpen(reference: String): Boolean {
+        val key = reference.trim()
+        if (key.isEmpty()) return false
+        val grantedSnapshot = synchronized(LOCK) { prefs.getStringSet(PREF_KEY).toSet() }
+        if (key in grantedSnapshot) return true
+        if (LocalPlaylistReference.isRemoteShare(key)) return false
+        val targetCanon = FileLocalDocumentOpener.resolveReadableFile(key)?.canonicalFile ?: return false
+        return grantedSnapshot.any { granted ->
+            !LocalPlaylistReference.isRemoteShare(granted) &&
+                FileLocalDocumentOpener.resolveFile(granted)?.canonicalFile == targetCanon
+        }
     }
 
     /**
@@ -42,5 +65,24 @@ class DesktopLocalDocumentGrants(private val prefs: PreferencesStore) {
         internal const val MAX_GRANTS = 128
         private const val MAX_REFERENCE_LENGTH = 4096
         private val LOCK = Any()
+    }
+}
+
+/**
+ * [LocalDocumentOpener] wrapper enforcing [DesktopLocalDocumentGrants.isGrantedForOpen] at open time
+ * before delegating to [delegate], preventing ungranted local file or UNC reads.
+ */
+internal class GrantedLocalDocumentOpener(
+    private val grants: DesktopLocalDocumentGrants,
+    private val delegate: LocalDocumentOpener = FileLocalDocumentOpener(),
+) : LocalDocumentOpener {
+    override fun handles(uriString: String): Boolean = delegate.handles(uriString)
+
+    override fun hasPersistedReadPermission(uriString: String): Boolean =
+        grants.isGrantedForOpen(uriString) && delegate.hasPersistedReadPermission(uriString)
+
+    override fun openBufferedSource(uriString: String): BufferedSource? {
+        if (!grants.isGrantedForOpen(uriString)) return null
+        return delegate.openBufferedSource(uriString)
     }
 }

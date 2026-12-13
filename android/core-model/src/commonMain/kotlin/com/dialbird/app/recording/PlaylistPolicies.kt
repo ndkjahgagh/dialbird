@@ -23,8 +23,11 @@ object PlaylistWriteThrottle {
     const val PLAYER_STUCK_TARGET_DURATIONS = 3.5
 
     /** Longest a pending segment may stay unpublished for a playlist with [targetDurationMs]. */
-    fun stalenessBoundMs(targetDurationMs: Long): Long =
-        if (targetDurationMs <= 0L) MAX_STALENESS_MS else minOf(MAX_STALENESS_MS, targetDurationMs * 3 / 2)
+    fun stalenessBoundMs(targetDurationMs: Long): Long = when {
+        targetDurationMs <= 0L -> MAX_STALENESS_MS
+        targetDurationMs >= MAX_STALENESS_MS -> MAX_STALENESS_MS
+        else -> minOf(MAX_STALENESS_MS, targetDurationMs * 3L / 2L)
+    }
 
     /**
      * @param pendingSegments segments appended since the last playlist write.
@@ -51,11 +54,12 @@ object PlaylistWriteThrottle {
 }
 
 object HlsPlaylistDurationPolicy {
-    fun initialTargetDurationSec(targetDurationUs: Long): Int =
-        if (targetDurationUs > 0L) ceil(targetDurationUs / 1_000_000.0).toInt().coerceAtLeast(1) else 1
+    private fun ceilDurationSec(durationUs: Long): Int =
+        if (durationUs > 0L) ceil(durationUs / 1_000_000.0).toInt().coerceAtLeast(1) else 1
 
-    fun effectiveSegmentDurationSec(segmentDurationUs: Long): Int =
-        if (segmentDurationUs > 0L) ceil(segmentDurationUs / 1_000_000.0).toInt().coerceAtLeast(1) else 1
+    fun initialTargetDurationSec(targetDurationUs: Long): Int = ceilDurationSec(targetDurationUs)
+
+    fun effectiveSegmentDurationSec(segmentDurationUs: Long): Int = ceilDurationSec(segmentDurationUs)
 
     fun requiresPlaylistRotationForLargerTarget(
         publishedTargetDurationSec: Int,

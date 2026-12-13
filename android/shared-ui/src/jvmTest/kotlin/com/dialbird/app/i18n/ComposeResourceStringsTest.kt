@@ -4,6 +4,7 @@ import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
+import com.dialbird.app.data.ingest.SyncStringKey
 import com.dialbird.app.jellyfin.MediaSegmentType
 import com.dialbird.app.ui.DialbirdKeyCharResult
 import com.dialbird.app.ui.JvmPlatformArtworkHost
@@ -14,9 +15,11 @@ import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.runBlocking
+import org.jetbrains.compose.resources.getPluralString
 import org.jetbrains.compose.resources.getString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -175,8 +178,7 @@ class ComposeResourceStringsTest {
         customCacheHost.shutdown()
     }
 
-    @Test
-    fun unifiedSevenLocalesHaveCompleteParityAndRemovedLocaleDirsAreAbsent() {
+    private fun locateSharedUiResourcesRoot(): File {
         val candidates = listOf(
             File("src/commonMain/composeResources"),
             File("android/shared-ui/src/commonMain/composeResources"),
@@ -184,7 +186,100 @@ class ComposeResourceStringsTest {
         )
         val resRoot = candidates.firstOrNull { File(it, "values/strings.xml").isFile }
         assertNotNull("Could not locate composeResources/values/strings.xml", resRoot)
+        return resRoot!!
+    }
 
+    private fun locateAppResRoot(): File {
+        val candidates = listOf(
+            File("../app/src/main/res"),
+            File("app/src/main/res"),
+            File("android/app/src/main/res"),
+            File("dialbird/android/app/src/main/res"),
+        )
+        val appRoot = candidates.firstOrNull { File(it, "values/strings.xml").isFile }
+        assertNotNull("Could not locate android/app/src/main/res/values/strings.xml", appRoot)
+        return appRoot!!
+    }
+
+    private data class ParsedLocaleXmls(
+        val fileNames: List<String>,
+        val strings: LinkedHashMap<String, String>,
+        val allStrings: LinkedHashMap<String, String>,
+        val plurals: LinkedHashMap<String, List<Pair<String, String>>>,
+        val rawByFile: Map<String, String>,
+    )
+
+    private fun parseLocaleDirectory(dir: File, expectPrologAndCleanEscapes: Boolean): ParsedLocaleXmls {
+        val factory = DocumentBuilderFactory.newInstance()
+        val xmlFiles = dir.listFiles { f -> f.isFile && f.name.endsWith(".xml") }
+            ?.sortedBy { it.name }
+            .orEmpty()
+        assertTrue("Expected XML files in ${dir.path}", xmlFiles.isNotEmpty())
+
+        val strings = linkedMapOf<String, String>()
+        val allStrings = linkedMapOf<String, String>()
+        val plurals = linkedMapOf<String, List<Pair<String, String>>>()
+        val rawByFile = linkedMapOf<String, String>()
+
+        for (file in xmlFiles) {
+            val raw = file.readText(Charsets.UTF_8)
+            rawByFile[file.name] = raw
+            if (expectPrologAndCleanEscapes) {
+                assertTrue(
+                    "${file.path} must start with <?xml version=\"1.0\" encoding=\"utf-8\"?>",
+                    raw.startsWith("""<?xml version="1.0" encoding="utf-8"?>"""),
+                )
+                assertFalse("${file.path} must not contain \\' escapes", raw.contains("\\'"))
+                assertFalse("${file.path} must not contain &apos; entities", raw.contains("&apos;"))
+            }
+            val doc = factory.newDocumentBuilder().parse(file)
+            val stringNodes = doc.getElementsByTagName("string")
+            for (i in 0 until stringNodes.length) {
+                val el = stringNodes.item(i) as Element
+                val name = el.getAttribute("name")
+                assertFalse(
+                    "Duplicate <string name=\"$name\"> across XMLs in ${dir.name} (${file.name})",
+                    allStrings.containsKey(name),
+                )
+                allStrings[name] = el.textContent
+                if (el.getAttribute("translatable") == "false") continue
+                strings[name] = el.textContent
+            }
+            val pluralNodes = doc.getElementsByTagName("plurals")
+            for (i in 0 until pluralNodes.length) {
+                val el = pluralNodes.item(i) as Element
+                val name = el.getAttribute("name")
+                assertFalse(
+                    "Duplicate <plurals name=\"$name\"> across XMLs in ${dir.name} (${file.name})",
+                    plurals.containsKey(name),
+                )
+                val items = mutableListOf<Pair<String, String>>()
+                val seenQuantities = hashSetOf<String>()
+                val children = el.getElementsByTagName("item")
+                for (j in 0 until children.length) {
+                    val item = children.item(j) as Element
+                    val qty = item.getAttribute("quantity")
+                    assertTrue(
+                        "Duplicate plural quantity '$qty' for $name in ${dir.name}/${file.name}",
+                        seenQuantities.add(qty),
+                    )
+                    items += qty to item.textContent
+                }
+                plurals[name] = items
+            }
+        }
+        return ParsedLocaleXmls(
+            fileNames = xmlFiles.map { it.name },
+            strings = strings,
+            allStrings = allStrings,
+            plurals = plurals,
+            rawByFile = rawByFile,
+        )
+    }
+
+    @Test
+    fun unifiedSevenLocalesHaveCompleteParityAndRemovedLocaleDirsAreAbsent() {
+        val resRoot = locateSharedUiResourcesRoot()
         val expectedDirs = listOf(
             "values",
             "values-es",
@@ -202,59 +297,247 @@ class ComposeResourceStringsTest {
             assertFalse("Unshipped locale dir $removed must be deleted", File(resRoot, removed).exists())
         }
 
-        val placeholderRegex = Regex("""%\d+\$[sd]""")
-        val factory = DocumentBuilderFactory.newInstance()
-        fun parseXml(file: File): Pair<Map<String, String>, Map<String, List<Pair<String, String>>>> {
-            val raw = file.readText()
-            assertFalse("${file.path} must not contain \\' escapes", raw.contains("\\'"))
-            val doc = factory.newDocumentBuilder().parse(file)
-            val strMap = linkedMapOf<String, String>()
-            val stringNodes = doc.getElementsByTagName("string")
-            for (i in 0 until stringNodes.length) {
-                val el = stringNodes.item(i) as Element
-                if (el.getAttribute("translatable") == "false") continue
-                strMap[el.getAttribute("name")] = el.textContent
-            }
-            val pluralMap = linkedMapOf<String, List<Pair<String, String>>>()
-            val pluralNodes = doc.getElementsByTagName("plurals")
-            for (i in 0 until pluralNodes.length) {
-                val el = pluralNodes.item(i) as Element
-                val items = mutableListOf<Pair<String, String>>()
-                val children = el.getElementsByTagName("item")
-                for (j in 0 until children.length) {
-                    val item = children.item(j) as Element
-                    items += item.getAttribute("quantity") to item.textContent
-                }
-                pluralMap[el.getAttribute("name")] = items
-            }
-            return strMap to pluralMap
-        }
+        val placeholderRegex = Regex("""%(?:\d+\$)?[sScdoxXeEfgGaAtTbBhH]""")
+        val arabicIndicDigitRegex = Regex("""[\u0660-\u0669]""")
+        val unisolatedArabicSignedTokenRegex = Regex("""(?:^|[\s(])([+-](?:\d+(?:\.\d+)?|%\d+\$[sd]))(?=$|[\s)])""")
+        val requiredArabicPluralForms = setOf("zero", "one", "two", "few", "many", "other")
 
-        val (enStrings, enPlurals) = parseXml(File(resRoot, "values/strings.xml"))
+        val en = parseLocaleDirectory(File(resRoot, "values"), expectPrologAndCleanEscapes = true)
+        assertEquals(
+            "Expected the complete shared UI resource inventory in values/",
+            setOf(
+                "strings.xml", "channel_grouping.xml", "demo.xml", "guide_library.xml",
+                "guide_search.xml", "playback_output.xml", "plex_history.xml", "provider_health.xml",
+                "recording_trash.xml", "reimagined.xml", "saved_guide_search.xml",
+            ),
+            en.fileNames.toSet(),
+        )
+
         for (dir in expectedDirs) {
-            val file = File(resRoot, "$dir/strings.xml")
-            assertTrue("Missing $dir/strings.xml", file.isFile)
-            val (strings, plurals) = parseXml(file)
-            assertEquals("String key parity mismatch in $dir", enStrings.keys, strings.keys)
-            assertEquals("Plural key parity mismatch in $dir", enPlurals.keys, plurals.keys)
-            for ((key, enVal) in enStrings) {
-                val trVal = strings[key].orEmpty()
+            val locDir = File(resRoot, dir)
+            assertTrue("Missing locale directory $dir", locDir.isDirectory)
+            val parsed = parseLocaleDirectory(locDir, expectPrologAndCleanEscapes = true)
+            assertEquals("XML file set mismatch in $dir", en.fileNames, parsed.fileNames)
+            assertEquals("String key parity mismatch in $dir", en.strings.keys, parsed.strings.keys)
+            assertEquals("Plural key parity mismatch in $dir", en.plurals.keys, parsed.plurals.keys)
+
+            // UI-SH-P1-27: Dispatcharr strict-HTTPS error must quote exact localized settings_strict_https_title.
+            val strictHttpsTitle = parsed.strings["settings_strict_https_title"].orEmpty()
+            val dispatcharrHttpsErr = parsed.strings["source_dispatcharr_err_https_required"].orEmpty()
+            assertTrue("Blank settings_strict_https_title in $dir", strictHttpsTitle.isNotBlank())
+            assertTrue(
+                "source_dispatcharr_err_https_required in $dir must contain exact settings_strict_https_title " +
+                    "'$strictHttpsTitle' but was '$dispatcharrHttpsErr'",
+                dispatcharrHttpsErr.contains(strictHttpsTitle),
+            )
+
+            // P3-07: demo_channel must not use triple-space layout hack.
+            val demoChannel = parsed.strings["demo_channel"].orEmpty()
+            assertFalse("demo_channel must not use triple-space layout hack in $dir: $demoChannel", demoChannel.contains("   "))
+
+            for ((key, enVal) in en.strings) {
+                val trVal = parsed.strings[key].orEmpty()
                 assertTrue("Blank string $key in $dir", trVal.isNotBlank())
                 assertFalse("Literal %% found in $dir/$key: $trVal", trVal.contains("%%"))
                 val enPh = placeholderRegex.findAll(enVal).map { it.value }.sorted().toList()
                 val trPh = placeholderRegex.findAll(trVal).map { it.value }.sorted().toList()
                 assertEquals("Placeholder mismatch for $key in $dir", enPh, trPh)
             }
-            for ((key, enItems) in enPlurals) {
-                val trItems = plurals[key].orEmpty()
-                assertTrue("$dir plural $key must include 'other'", trItems.any { it.first == "other" })
+            for ((key, enItems) in en.plurals) {
+                val trItems = parsed.plurals[key].orEmpty()
+                val qtySet = trItems.map { it.first }.toSet()
+                assertTrue("$dir plural $key must include 'other'", "other" in qtySet)
+                if (dir == "values-ar") {
+                    assertEquals(
+                        "Arabic plural $key must declare all 6 CLDR forms",
+                        requiredArabicPluralForms,
+                        qtySet,
+                    )
+                }
+                if (dir in setOf("values-es", "values-fr", "values-pt-rBR")) {
+                    assertEquals(
+                        "$dir plural $key should use uniform one/other quantities",
+                        setOf("one", "other"),
+                        qtySet,
+                    )
+                }
                 val enPh = placeholderRegex.findAll(enItems.first().second).map { it.value }.sorted().toList()
                 for ((qty, txt) in trItems) {
                     assertTrue("Blank plural $key[$qty] in $dir", txt.isNotBlank())
+                    assertFalse("Literal %% found in $dir plural $key[$qty]: $txt", txt.contains("%%"))
                     val trPh = placeholderRegex.findAll(txt).map { it.value }.sorted().toList()
                     assertEquals("Placeholder mismatch for plural $key[$qty] in $dir", enPh, trPh)
                 }
             }
+
+            if (dir == "values-ar") {
+                val optimizerPreview = parsed.strings["settings_title_optimizer_preview"].orEmpty()
+                assertFalse("Arabic settings_title_optimizer_preview must not use LTR arrow →", optimizerPreview.contains("→"))
+                assertTrue("Arabic settings_title_optimizer_preview must use RTL arrow ←", optimizerPreview.contains("←"))
+                for ((fileName, raw) in parsed.rawByFile) {
+                    assertFalse(
+                        "Eastern Arabic-Indic digit found in values-ar/$fileName",
+                        arabicIndicDigitRegex.containsMatchIn(raw),
+                    )
+                }
+                for ((key, value) in parsed.strings) {
+                    val badMatch = unisolatedArabicSignedTokenRegex.find(value)
+                    assertTrue(
+                        "Unisolated signed token '${badMatch?.groupValues?.getOrNull(1)}' in values-ar/$key: $value",
+                        badMatch == null,
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun appAndSharedUiSharedKeysMaintainFormatParityAcrossAllLocales() {
+        val sharedRoot = locateSharedUiResourcesRoot()
+        val appRoot = locateAppResRoot()
+        val placeholderRegex = Regex("""%(?:\d+\$)?[sScdoxXeEfgGaAtTbBhH]""")
+        fun signature(text: String): List<String> =
+            placeholderRegex.findAll(text.replace("%%", "")).map { it.value }.sorted().toList()
+
+        val dirs = listOf(
+            "values",
+            "values-es",
+            "values-fr",
+            "values-pt-rBR",
+            "values-zh-rCN",
+            "values-hi",
+            "values-ar",
+        )
+        for (dir in dirs) {
+            val shared = parseLocaleDirectory(File(sharedRoot, dir), expectPrologAndCleanEscapes = true)
+            val app = parseLocaleDirectory(File(appRoot, dir), expectPrologAndCleanEscapes = false)
+            val sharedStringKeys = app.allStrings.keys.intersect(shared.allStrings.keys)
+            val sharedPluralKeys = app.plurals.keys.intersect(shared.plurals.keys)
+            assertTrue("Expected >= 400 shared string keys between :app and :shared-ui in $dir", sharedStringKeys.size >= 400)
+            assertTrue("Expected >= 10 shared plural keys between :app and :shared-ui in $dir", sharedPluralKeys.size >= 10)
+
+            for (key in sharedStringKeys) {
+                val appSig = signature(app.allStrings.getValue(key))
+                val sharedSig = signature(shared.allStrings.getValue(key))
+                assertEquals("Format specifier drift between :app and :shared-ui for string '$key' in $dir", appSig, sharedSig)
+            }
+            for (key in sharedPluralKeys) {
+                val appSigs = app.plurals.getValue(key).map { signature(it.second) }.toSet()
+                val sharedSigs = shared.plurals.getValue(key).map { signature(it.second) }.toSet()
+                assertEquals("Format specifier drift between :app and :shared-ui for plural '$key' in $dir", appSigs, sharedSigs)
+            }
+        }
+    }
+
+    @Test
+    fun platformI18nJvmPreservesEnglishDayFirstRegionPatterns() {
+        val originalDefault = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.US)
+            assertEquals("EEE, MMM d", PlatformI18n.bestDateTimePattern("en-US", "EEEMMMd", "EEE, MMM d"))
+            assertEquals("EEE, MMM d", PlatformI18n.bestDateTimePattern("en", "EEEMMMd", "EEE, MMM d"))
+
+            for (region in listOf("GB", "AU", "IE", "IN", "NZ", "SG", "ZA")) {
+                assertEquals(
+                    "en-$region must use day-first date pattern",
+                    "EEE, d MMM",
+                    PlatformI18n.bestDateTimePattern("en-$region", "EEEMMMd", "EEE, MMM d"),
+                )
+                assertEquals(
+                    "en-$region-u-nu-latn (westernDigitLocale) must preserve day-first region",
+                    "EEE, d MMM",
+                    PlatformI18n.bestDateTimePattern("en-$region-u-nu-latn", "EEEMMMd", "EEE, MMM d"),
+                )
+            }
+
+            // Fallback to OS default country when tag has no explicit region
+            Locale.setDefault(Locale.UK)
+            assertEquals("EEE, d MMM", PlatformI18n.bestDateTimePattern("", "EEEMMMd", "EEE, MMM d"))
+            assertEquals("EEE, d MMM", PlatformI18n.bestDateTimePattern("en", "EEEMMMd", "EEE, MMM d"))
+            assertEquals("EEE, MMM d", PlatformI18n.bestDateTimePattern("en-US", "EEEMMMd", "EEE, MMM d"))
+        } finally {
+            Locale.setDefault(originalDefault)
+        }
+    }
+
+    @Test
+    fun espnQuarterAndOvertimeTemplatesAndDynamicPluralsResolveCleanly() = runBlocking {
+        suspend fun translateForLocale(tag: String, raw: String): String {
+            val env = ComposeResourceStrings.environmentForTag(tag)
+            return DialbirdStringMappers.translateEspnStatusTokens(
+                raw = raw,
+                halftimeLabel = getString(env, Res.string.sports_espn_halftime),
+                endOfLabel = getString(env, Res.string.sports_espn_end_of),
+                finalLabel = getString(env, Res.string.sports_status_final),
+                otLabel = getString(env, Res.string.sports_espn_ot),
+                delayedLabel = getString(env, Res.string.sports_espn_delayed),
+                topLabel = getString(env, Res.string.sports_espn_top),
+                botLabel = getString(env, Res.string.sports_espn_bot),
+                midLabel = getString(env, Res.string.sports_espn_mid),
+                quarterPrefix = getString(env, Res.string.sports_espn_quarter_prefix),
+                quarterFormat = getString(env, Res.string.sports_espn_quarter_fmt),
+                otFormat = getString(env, Res.string.sports_espn_ot_fmt),
+            )
+        }
+
+        // Chinese uses classifier 节 and 第N加时 for numbered OT while keeping plain 加时 for single OT.
+        assertEquals("第3节 4:12", translateForLocale("zh-CN", "Q3 4:12"))
+        assertEquals("已结束/第2加时", translateForLocale("zh-CN", "Final/2OT"))
+        assertEquals("已结束/加时", translateForLocale("zh-CN", "Final/OT"))
+        assertEquals("第2加时 1:05", translateForLocale("zh-CN", "2OT 1:05"))
+
+        // Arabic puts a space before quarter/OT numbers.
+        assertEquals("الربع 2 8:00", translateForLocale("ar", "Q2 8:00"))
+        assertEquals("منتهية/إضافي 2", translateForLocale("ar", "Final/2OT"))
+        assertEquals("منتهية/إضافي", translateForLocale("ar", "Final/OT"))
+
+        // English & Spanish remain crisp and idiomatic.
+        assertEquals("Q4 2:00", translateForLocale("en", "Q4 2:00"))
+        assertEquals("Final/2OT", translateForLocale("en", "Final/2OT"))
+        assertEquals("C4 2:00", translateForLocale("es", "Q4 2:00"))
+        assertEquals("Finalizado/2TE", translateForLocale("es", "Final/2OT"))
+
+        // RECORDINGS_ERR_DEVICE_LIMIT uses plural resource when passed numeric limit, and template caching works across locales.
+        val enStrings = ComposeResourceStrings { "en" }
+        enStrings.prewarm("en")
+        val limitOne = enStrings.str(VmStringKey.RECORDINGS_ERR_DEVICE_LIMIT, 1)
+        val limitTwo = enStrings.str(VmStringKey.RECORDINGS_ERR_DEVICE_LIMIT, 2)
+        assertTrue("Expected singular '1 recording' in: $limitOne", limitOne.contains("1 recording"))
+        assertFalse("Must not use plural '1 recordings' in: $limitOne", limitOne.contains("1 recordings"))
+        assertTrue("Expected plural '2 recordings' in: $limitTwo", limitTwo.contains("2 recordings"))
+
+        val arStrings = ComposeResourceStrings { "ar" }
+        arStrings.prewarm("ar")
+        val arLimitOne = arStrings.str(VmStringKey.RECORDINGS_ERR_DEVICE_LIMIT, 1)
+        val arLimitTwo = arStrings.str(VmStringKey.RECORDINGS_ERR_DEVICE_LIMIT, 2)
+        val arLimitThree = arStrings.str(VmStringKey.RECORDINGS_ERR_DEVICE_LIMIT, 3)
+        assertNotEquals("Arabic 1 vs 2 forms must differ", arLimitOne, arLimitTwo)
+        assertNotEquals("Arabic 2 vs 3 forms must differ", arLimitTwo, arLimitThree)
+
+        // Verify UiText.Plural forwards quantity when args is empty (UI-SH-P2-09).
+        val originalDefault = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.US)
+            assertEquals("1 channel", UiText.Plural(Res.plurals.channels, 1).resolve())
+            assertEquals("5 channels", UiText.Plural(Res.plurals.channels, 5).resolve())
+        } finally {
+            Locale.setDefault(originalDefault)
+        }
+
+        // Verify ComposeSyncMessageResolver template caching & new unit/plural resources resolve across all 7 locales.
+        for (tag in DialbirdLocales.SUPPORTED.map { it.tag }) {
+            val env = ComposeResourceStrings.environmentForTag(tag)
+            val syncResolver = ComposeSyncMessageResolver { tag }
+            assertFalse(syncResolver.resolveString(SyncStringKey.ERR_PROVIDER_TIMEOUT, "fallback").isBlank())
+            assertTrue(syncResolver.resolvePlural(SyncStringKey.PLURAL_READ_ENTRIES_NONE_SHOWN, 3, "fallback").contains("3"))
+
+            val pct = getString(env, Res.string.settings_unit_percent_fmt, "75")
+            assertTrue("Expected 75 and % in $tag: $pct", pct.contains("75") && pct.contains("%"))
+            assertFalse("Must not contain literal %% in $tag: $pct", pct.contains("%%"))
+            val failoverOne = getPluralString(env, Res.plurals.recordings_detail_failover_recovered_plural, 1, 1)
+            val failoverThree = getPluralString(env, Res.plurals.recordings_detail_failover_recovered_plural, 3, 3)
+            assertTrue(failoverOne.contains("1"))
+            assertTrue(failoverThree.contains("3"))
         }
     }
 }

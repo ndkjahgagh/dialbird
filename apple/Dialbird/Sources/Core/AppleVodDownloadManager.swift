@@ -8,7 +8,7 @@ import DialbirdCore
 /// - On iOS/iPadOS, stores downloads in `Application Support/Dialbird/Downloads` (excluded from iCloud backup).
 /// - On tvOS, stores downloads in `.cachesDirectory/Dialbird/Downloads` because tvOS reserves persistent
 ///   application support storage; exposes `isTvCacheOnly` so the UI surfaces a clear cache-eviction notice.
-final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost {
+final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, @unchecked Sendable {
     enum TransferError: Error, LocalizedError {
         case invalidPath
 

@@ -19,25 +19,24 @@ import com.dialbird.app.data.ingest.XtreamClient
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.player.DeviceMemoryTier
 import com.dialbird.app.player.MultiViewBudgetPolicy
+import com.dialbird.app.testing.DialbirdGlobalStateRule
 import com.dialbird.app.vod.VodKind
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Rule
 import org.junit.Test
 import java.io.ByteArrayInputStream
 
 class VodJellyfinAndV280RegressionTest {
 
-    @After
-    fun tearDown() {
-        StreamUrlResolver.resetConfiguredSecretsForTest()
-    }
+    @get:Rule
+    val globalState = DialbirdGlobalStateRule()
 
     @Test
     fun zeroOverheadLiveOnlyDefaults_areEnforced() {
@@ -337,11 +336,12 @@ class VodJellyfinAndV280RegressionTest {
         assertEquals(1080, highHero.maxHeight)
         assertEquals(60, highHero.maxFrameRate)
 
-        // Disabled toggle restores legacy 1080p@60 on all tiles
+        // Disabled toggle removes smart-scaling caps (allows 4K/60+, P1-40).
         val disabledCap = MultiViewBudgetPolicy.computeTileVideoCap("2x2", 3, 0, 4, DeviceMemoryTier.LOW, false)
-        assertEquals(1920, disabledCap.maxWidth)
-        assertEquals(1080, disabledCap.maxHeight)
-        assertEquals(60, disabledCap.maxFrameRate)
+        assertEquals(Int.MAX_VALUE, disabledCap.maxWidth)
+        assertEquals(Int.MAX_VALUE, disabledCap.maxHeight)
+        assertEquals(Int.MAX_VALUE, disabledCap.maxFrameRate)
+        assertEquals(Int.MAX_VALUE, disabledCap.maxBitrateBps)
     }
 
     @Test

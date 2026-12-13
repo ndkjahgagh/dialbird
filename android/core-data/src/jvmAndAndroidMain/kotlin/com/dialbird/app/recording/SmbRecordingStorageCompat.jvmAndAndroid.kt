@@ -185,7 +185,8 @@ actual open class SmbRecordingStorageBase actual constructor() {
             return (addr.hostAddress ?: return null) to parsed.port
         }
         if (':' in normalized) {
-            val addr = runCatching { InetAddress.getByName(normalized) }.getOrNull() ?: return null
+            val bytes = com.dialbird.app.data.net.DialbirdIpUtils.parseIpv6Literal(normalized) ?: return null
+            val addr = runCatching { InetAddress.getByAddress(bytes) }.getOrNull() ?: return null
             if (!isAllowedLanInetAddress(addr)) return null
             return (addr.hostAddress ?: return null) to parsed.port
         }
@@ -202,19 +203,48 @@ actual open class SmbRecordingStorageBase actual constructor() {
         return (chosen.hostAddress ?: return null) to parsed.port
     }
 
-    fun buildSmbConfig(encryptData: Boolean): SmbConfig {
+    internal class SmbNegotiatedWithoutEncryptionException(
+        message: String,
+    ) : SmbEncryptionRequiredException(message)
+
+    @JvmOverloads
+    fun buildSmbConfig(
+        encryptData: Boolean,
+        signingRequired: Boolean = false,
+    ): SmbConfig = buildSmbConfigInternal(
+        encryptData = encryptData,
+        signingRequired = signingRequired,
+        restrictToSmb3 = encryptData,
+    )
+
+    private fun buildSmbConfigInternal(
+        encryptData: Boolean,
+        signingRequired: Boolean,
+        restrictToSmb3: Boolean,
+    ): SmbConfig {
         val builder = SmbConfig.builder()
             .withTimeout(CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
             .withSoTimeout(SO_TIMEOUT_SEC, TimeUnit.SECONDS)
             .withEncryptData(encryptData)
+            .withSigningRequired(signingRequired)
             .withDfsEnabled(false)
-        if (encryptData) {
+        if (restrictToSmb3) {
             builder.withDialects(SMB2Dialect.SMB_3_1_1, SMB2Dialect.SMB_3_0_2, SMB2Dialect.SMB_3_0)
         }
         return builder.build()
     }
 
-    private fun buildSmbClient(encryptData: Boolean): SMBClient = SMBClient(buildSmbConfig(encryptData))
+    internal fun buildSmb2FallbackConfig(authenticated: Boolean): SmbConfig =
+        buildSmbConfig(encryptData = false, signingRequired = authenticated)
+
+    internal fun shouldAllowSmb2Fallback(error: Throwable, allowFallback: Boolean): Boolean =
+        allowFallback && error is SmbNegotiatedWithoutEncryptionException
+
+    private fun buildSmbClient(
+        encryptData: Boolean,
+        signingRequired: Boolean = false,
+        restrictToSmb3: Boolean = encryptData,
+    ): SMBClient = SMBClient(buildSmbConfigInternal(encryptData, signingRequired, restrictToSmb3))
 
     fun isNonEncryptionFailure(error: Throwable): Boolean {
         val chain = generateSequence<Throwable>(error) { it.cause }.take(8).toList()
@@ -249,43 +279,45 @@ actual open class SmbRecordingStorageBase actual constructor() {
             ?: throw IOException("SMB host is not a reachable private LAN address")
         val (verifiedIp, port) = target
 
-        fun openWithEncryption(encryptData: Boolean): SmbSessionHandle {
-            val client = buildSmbClient(encryptData)
+        fun openWithEncryption(
+            encryptData: Boolean,
+            signingRequired: Boolean,
+            restrictToSmb3: Boolean,
+        ): SmbSessionHandle {
+            val client = buildSmbClient(
+                encryptData = encryptData,
+                signingRequired = signingRequired,
+                restrictToSmb3 = restrictToSmb3,
+            )
             var connection: Connection? = null
             var session: Session? = null
             var share: DiskShare? = null
+            var passwordChars: CharArray? = null
             try {
-                connection = try {
-                    client.connect(verifiedIp, port)
-                } catch (connErr: Exception) {
-                    if (encryptData && !isNonEncryptionFailure(connErr)) {
-                        throw SmbEncryptionRequiredException("SMB3 encrypted connect failed", connErr)
-                    }
-                    throw connErr
-                }
+                connection = client.connect(verifiedIp, port)
                 val dialect = connection.negotiatedProtocol.dialect
                 val connSupportsEnc = connection.connectionContext.supportsEncryption()
                 if (encryptData && (!dialect.isSmb3x || !connSupportsEnc)) {
-                    throw SmbEncryptionRequiredException(
+                    throw SmbNegotiatedWithoutEncryptionException(
                         "SMB server negotiated $dialect without SMB3 encryption capability",
                     )
                 }
                 val auth = if (config.username.isBlank()) {
                     AuthenticationContext.guest()
                 } else {
+                    val chars = config.password.toCharArray()
+                    passwordChars = chars
                     AuthenticationContext(
                         config.username.trim(),
-                        config.password.toCharArray(),
+                        chars,
                         config.domain.trim(),
                     )
                 }
                 session = try {
                     connection.authenticate(auth)
-                } catch (authErr: Exception) {
-                    if (encryptData && !isNonEncryptionFailure(authErr)) {
-                        throw SmbEncryptionRequiredException("SMB3 session setup failed", authErr)
-                    }
-                    throw authErr
+                } finally {
+                    passwordChars?.fill('\u0000')
+                    passwordChars = null
                 }
                 val actuallyEncrypted = dialect.isSmb3x && connSupportsEnc && session.shouldEncryptData()
                 if (encryptData && !actuallyEncrypted) {
@@ -303,17 +335,28 @@ actual open class SmbRecordingStorageBase actual constructor() {
                 runCatching { connection?.close() }
                 runCatching { client.close() }
                 throw e
+            } finally {
+                passwordChars?.fill('\u0000')
             }
         }
 
         return try {
-            openWithEncryption(encryptData = true)
+            openWithEncryption(
+                encryptData = true,
+                signingRequired = false,
+                restrictToSmb3 = !config.allowUnencryptedSmb2Fallback,
+            )
         } catch (encryptedErr: Exception) {
-            if (isNonEncryptionFailure(encryptedErr) || !config.allowUnencryptedSmb2Fallback) {
+            if (!shouldAllowSmb2Fallback(encryptedErr, config.allowUnencryptedSmb2Fallback)) {
                 throw encryptedErr
             }
+            val authenticated = config.username.isNotBlank()
             try {
-                openWithEncryption(encryptData = false)
+                openWithEncryption(
+                    encryptData = false,
+                    signingRequired = authenticated,
+                    restrictToSmb3 = false,
+                )
             } catch (fallbackErr: Exception) {
                 fallbackErr.addSuppressed(encryptedErr)
                 throw fallbackErr
@@ -330,7 +373,13 @@ actual open class SmbRecordingStorageBase actual constructor() {
             built.append(seg)
             val cur = built.toString()
             if (!share.folderExists(cur)) {
-                share.mkdir(cur)
+                try {
+                    share.mkdir(cur)
+                } catch (e: SMBApiException) {
+                    if (e.status != NtStatus.STATUS_OBJECT_NAME_COLLISION || !share.folderExists(cur)) {
+                        throw e
+                    }
+                }
             }
         }
     }
@@ -387,7 +436,7 @@ actual open class SmbRecordingStorageBase actual constructor() {
                 )
             }
         } catch (e: Exception) {
-            val code = classifyTestErrorCode(e, allowFallback = config.allowUnencryptedSmb2Fallback)
+            val code = classifyTestErrorCode(e)
             SmbTestResult(
                 ok = false,
                 detail = safeUserErrorMessage(code),
@@ -396,7 +445,7 @@ actual open class SmbRecordingStorageBase actual constructor() {
         }
     }
 
-    fun classifyTestErrorCode(error: Throwable, @Suppress("UNUSED_PARAMETER") allowFallback: Boolean = true): String {
+    fun classifyTestErrorCode(error: Throwable): String {
         val chain = generateSequence<Throwable>(error) { it.cause }.take(8).toList()
         if (chain.any { it is SmbEncryptionRequiredException }) return "ENCRYPTION_REQUIRED"
         for (t in chain) {
@@ -414,6 +463,13 @@ actual open class SmbRecordingStorageBase actual constructor() {
         }
         return "SMB_ERROR"
     }
+
+    @Deprecated(
+        message = "allowFallback is unused; call classifyTestErrorCode(error)",
+        replaceWith = ReplaceWith("classifyTestErrorCode(error)"),
+    )
+    fun classifyTestErrorCode(error: Throwable, @Suppress("UNUSED_PARAMETER") allowFallback: Boolean): String =
+        classifyTestErrorCode(error)
 
     private fun safeUserErrorMessage(errorCode: String): String = when (errorCode) {
         "AUTH_FAILED" -> "Authentication failed. Check username and password."
@@ -483,15 +539,17 @@ actual open class SmbRecordingStorageBase actual constructor() {
         }
 
         val initialSink = runCatching { openSink(reopen = false) }.getOrNull() ?: return null
+        val writeLock = ReentrantLock()
         val ioLock = Any()
         var currentSink: ActiveSmbSink? = initialSink
         val stageBuf = ByteArray(SMB_STAGE_BUFFER_BYTES)
         var stageLen = 0
         var reconnectCount = 0
         var healthyBytesSinceReconnect = 0L
+        var sinkPoisoned = false
         val closedFlag = AtomicBoolean(false)
 
-        fun recordHealthyWriteBytesLocked(bytesWritten: Long) {
+        fun recordHealthyWriteBytes(bytesWritten: Long) {
             if (reconnectCount <= 0 || bytesWritten <= 0L) return
             healthyBytesSinceReconnect += bytesWritten
             if (healthyBytesSinceReconnect >= HEALTHY_BYTES_TO_RESET_RECONNECT) {
@@ -502,19 +560,42 @@ actual open class SmbRecordingStorageBase actual constructor() {
 
         val releaseAll = {
             if (closedFlag.compareAndSet(false, true)) {
-                synchronized(ioLock) {
-                    currentSink?.closeQuietly()
+                val sinkToClose = synchronized(ioLock) {
+                    val s = currentSink
                     currentSink = null
+                    s
+                }
+                sinkToClose?.closeQuietly()
+            }
+        }
+
+        fun sleepReconnectBackoff(delayMs: Long) {
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMs)
+            while (!closedFlag.get()) {
+                val remMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+                if (remMs <= 0L) break
+                try {
+                    Thread.sleep(minOf(50L, remMs))
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw StorageSinkException("SMB reconnect interrupted")
                 }
             }
         }
 
-        fun writePositionalWithReconnectLocked(src: ByteArray, srcOffset: Int, length: Int) {
+        fun writePositionalWithReconnect(
+            src: ByteArray,
+            srcOffset: Int,
+            length: Int,
+            onCommitted: ((Int) -> Unit)? = null,
+        ) {
             var curOff = srcOffset
             var remaining = length
             while (remaining > 0) {
                 if (closedFlag.get()) throw StorageSinkException("SMB recording handle is closed")
-                val sink = currentSink ?: throw StorageSinkException("SMB recording handle unavailable")
+                val sink = synchronized(ioLock) {
+                    if (closedFlag.get()) null else currentSink
+                } ?: throw StorageSinkException("SMB recording handle unavailable")
                 val chunkLen = minOf(remaining, SMB_STAGE_BUFFER_BYTES)
                 try {
                     val nLong = sink.file.write(src, committedOffset, curOff, chunkLen)
@@ -523,21 +604,57 @@ actual open class SmbRecordingStorageBase actual constructor() {
                     committedOffset += nLong
                     curOff += n
                     remaining -= n
-                    recordHealthyWriteBytesLocked(nLong)
+                    onCommitted?.invoke(n)
+                    recordHealthyWriteBytes(nLong)
                 } catch (firstErr: Exception) {
                     if (closedFlag.get() || reconnectCount >= MAX_WRITE_RECONNECTS) {
+                        sinkPoisoned = true
                         throw StorageSinkException("SMB recording write failed", firstErr)
                     }
-                    sink.closeQuietly()
-                    currentSink = null
+                    // Detach and close the broken sink outside ioLock, then sleep and reopen outside ioLock
+                    // so close() never blocks waiting on reconnect backoff or network handshakes.
+                    val detached = synchronized(ioLock) {
+                        val s = if (currentSink === sink) {
+                            currentSink = null
+                            sink
+                        } else {
+                            null
+                        }
+                        s
+                    }
+                    detached?.closeQuietly()
                     reconnectCount++
                     healthyBytesSinceReconnect = 0L
-                    runCatching { Thread.sleep(400L * reconnectCount) }
+                    try {
+                        sleepReconnectBackoff(400L * reconnectCount)
+                    } catch (e: StorageSinkException) {
+                        sinkPoisoned = true
+                        e.addSuppressed(firstErr)
+                        throw e
+                    }
+                    if (closedFlag.get()) {
+                        sinkPoisoned = true
+                        throw StorageSinkException("SMB recording handle closed during reconnect", firstErr)
+                    }
                     val reconnected = try {
-                        openSink(reopen = true).also { currentSink = it }
+                        openSink(reopen = true)
                     } catch (reErr: Exception) {
+                        sinkPoisoned = true
                         reErr.addSuppressed(firstErr)
                         throw StorageSinkException("SMB reconnect failed", reErr)
+                    }
+                    val installed = synchronized(ioLock) {
+                        if (closedFlag.get()) {
+                            false
+                        } else {
+                            currentSink = reconnected
+                            true
+                        }
+                    }
+                    if (!installed) {
+                        reconnected.closeQuietly()
+                        sinkPoisoned = true
+                        throw StorageSinkException("SMB recording handle closed during reconnect", firstErr)
                     }
                     try {
                         val nLong = reconnected.file.write(src, committedOffset, curOff, chunkLen)
@@ -546,8 +663,10 @@ actual open class SmbRecordingStorageBase actual constructor() {
                         committedOffset += nLong
                         curOff += n
                         remaining -= n
-                        recordHealthyWriteBytesLocked(nLong)
+                        onCommitted?.invoke(n)
+                        recordHealthyWriteBytes(nLong)
                     } catch (retryErr: Exception) {
+                        sinkPoisoned = true
                         retryErr.addSuppressed(firstErr)
                         throw StorageSinkException("SMB write failed after reconnect", retryErr)
                     }
@@ -556,26 +675,47 @@ actual open class SmbRecordingStorageBase actual constructor() {
         }
 
         fun flushStageLocked() {
-            if (stageLen <= 0) return
+            if (stageLen <= 0 || sinkPoisoned) return
             val count = stageLen
-            writePositionalWithReconnectLocked(stageBuf, 0, count)
-            stageLen = 0
+            var flushed = 0
+            try {
+                writePositionalWithReconnect(stageBuf, 0, count) { n ->
+                    flushed += n
+                }
+            } catch (e: Throwable) {
+                sinkPoisoned = true
+                throw e
+            } finally {
+                if (flushed > 0) {
+                    val remaining = (count - flushed).coerceAtLeast(0)
+                    if (remaining > 0) {
+                        System.arraycopy(stageBuf, flushed, stageBuf, 0, remaining)
+                    }
+                    stageLen = remaining
+                }
+            }
         }
 
         val guardedOut = object : OutputStream() {
             override fun write(b: Int) {
-                synchronized(ioLock) {
+                writeLock.lock()
+                try {
                     if (closedFlag.get()) throw StorageSinkException("SMB recording handle is closed")
+                    if (sinkPoisoned) throw StorageSinkException("SMB recording sink previously failed")
                     if (stageLen >= stageBuf.size) flushStageLocked()
                     stageBuf[stageLen++] = b.toByte()
+                } finally {
+                    writeLock.unlock()
                 }
             }
 
             override fun write(b: ByteArray, off: Int, len: Int) {
                 if (off < 0 || len < 0 || off + len > b.size) throw IndexOutOfBoundsException()
                 if (len == 0) return
-                synchronized(ioLock) {
+                writeLock.lock()
+                try {
                     if (closedFlag.get()) throw StorageSinkException("SMB recording handle is closed")
+                    if (sinkPoisoned) throw StorageSinkException("SMB recording sink previously failed")
                     var curOff = off
                     var remaining = len
                     if (stageLen > 0) {
@@ -591,7 +731,7 @@ actual open class SmbRecordingStorageBase actual constructor() {
                     }
                     if (remaining >= stageBuf.size) {
                         val directLen = remaining - (remaining % stageBuf.size)
-                        writePositionalWithReconnectLocked(b, curOff, directLen)
+                        writePositionalWithReconnect(b, curOff, directLen)
                         curOff += directLen
                         remaining -= directLen
                     }
@@ -599,22 +739,30 @@ actual open class SmbRecordingStorageBase actual constructor() {
                         System.arraycopy(b, curOff, stageBuf, stageLen, remaining)
                         stageLen += remaining
                     }
+                } finally {
+                    writeLock.unlock()
                 }
             }
 
             override fun flush() {
-                synchronized(ioLock) {
+                writeLock.lock()
+                try {
                     if (closedFlag.get()) throw StorageSinkException("SMB recording handle is closed")
+                    if (sinkPoisoned) throw StorageSinkException("SMB recording sink previously failed")
                     flushStageLocked()
+                } finally {
+                    writeLock.unlock()
                 }
             }
 
             override fun close() {
-                if (!closedFlag.get()) {
-                    runCatching {
-                        synchronized(ioLock) {
-                            if (!closedFlag.get()) flushStageLocked()
+                if (!closedFlag.get() && writeLock.tryLock()) {
+                    try {
+                        if (!closedFlag.get() && !sinkPoisoned) {
+                            runCatching { flushStageLocked() }
                         }
+                    } finally {
+                        writeLock.unlock()
                     }
                 }
                 releaseAll()
@@ -647,7 +795,7 @@ actual open class SmbRecordingStorageBase actual constructor() {
                     (it.status == NtStatus.STATUS_OBJECT_NAME_NOT_FOUND || it.status == NtStatus.STATUS_OBJECT_PATH_NOT_FOUND)
             }
             if (notFound) SmbDeleteResult.NotFound
-            else SmbDeleteResult.Failed(classifyTestErrorCode(e, allowFallback = config.allowUnencryptedSmb2Fallback))
+            else SmbDeleteResult.Failed(classifyTestErrorCode(e))
         }
     }
 
@@ -742,14 +890,19 @@ actual open class SmbRecordingStorageBase actual constructor() {
         if (!config.isConfigured || !SmbRecordingStorage.isAllowedLanSmbHost(config.host)) return null
         val cleanLock = SmbRecordingStorage.sanitizeRelativeFilePath(lockRelativePath) ?: return null
         val parentDir = cleanLock.substringBeforeLast('\\', "")
-        return try {
-            connectAndAuthenticate(config).use { handle ->
-                ensureDirectoryPath(handle.share, parentDir)
-                var lockFile: SmbFile? = null
+        val handle = try {
+            connectAndAuthenticate(config)
+        } catch (_: Exception) {
+            return null
+        }
+        return handle.use { activeHandle ->
+            var lockFile: SmbFile? = null
+            try {
                 try {
+                    ensureDirectoryPath(activeHandle.share, parentDir)
                     for (attempt in 0 until maxAttempts) {
                         try {
-                            lockFile = handle.share.openFile(
+                            lockFile = activeHandle.share.openFile(
                                 cleanLock,
                                 EnumSet.of(AccessMask.GENERIC_READ, AccessMask.GENERIC_WRITE),
                                 EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
@@ -769,14 +922,14 @@ actual open class SmbRecordingStorageBase actual constructor() {
                             runCatching { Thread.sleep(100L + (attempt * 120L)) }
                         }
                     }
-                    if (lockFile == null) return@use null
-                    block(handle.share)
-                } finally {
-                    runCatching { lockFile?.close() }
+                } catch (_: Exception) {
+                    return@use null
                 }
+                if (lockFile == null) return@use null
+                block(activeHandle.share)
+            } finally {
+                runCatching { lockFile?.close() }
             }
-        } catch (_: Exception) {
-            null
         }
     }
 

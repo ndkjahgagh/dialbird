@@ -1,5 +1,6 @@
 package com.dialbird.app.ui.settings
 
+import com.dialbird.app.testing.DialbirdGlobalStateRule
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -7,9 +8,7 @@ import java.io.File
 
 class OpenSourceLicensesTest {
 
-    private val appDir: File = File(System.getProperty("user.dir") ?: ".").let { dir ->
-        if (File(dir, "src/main").isDirectory) dir else File(dir, "app")
-    }
+    private val appDir: File = DialbirdGlobalStateRule.resolveAppDir()
 
     @Test
     fun everyLicenceTextAssetShips() {

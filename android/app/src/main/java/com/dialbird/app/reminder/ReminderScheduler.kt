@@ -10,9 +10,16 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
 import com.dialbird.app.R
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.ReminderEntity
+import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.i18n.AppLocaleContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -60,12 +67,83 @@ object ReminderScheduler {
 
     const val NOTIFICATION_CHANNEL_ID = "dialbird_game_reminders"
     internal const val NOTIFICATION_ID_BASE = 2820
+    internal const val UNIQUE_RESCHEDULE_WORK_NAME = "dialbird_reminder_reschedule"
+    internal const val PREFS_NAME = "dialbird_prefs"
+    internal const val PREF_REMINDER_OWNER_PREFIX = "reminder_owner_profile_"
+    internal const val PREF_EXACT_ALARM_DEGRADED = "reminder_exact_alarm_degraded"
     private const val MAX_LATE_WINDOW_SEC = 3600L
 
     fun canScheduleExactAlarms(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
         val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return false
         return alarmManager.canScheduleExactAlarms()
+    }
+
+    /**
+     * Returns true on Android 12+ (especially Android 14+ where SCHEDULE_EXACT_ALARM defaults to
+     * denied) when at least one reminder degraded to an inexact alarm and exact alarms remain
+     * unavailable, allowing settings UI to offer an optional system settings prompt.
+     */
+    fun needsExactAlarmPermissionPrompt(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        if (canScheduleExactAlarms(context)) return false
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(PREF_EXACT_ALARM_DEGRADED, false)
+    }
+
+    internal fun recordReminderOwnerProfile(context: Context, reminderId: String, profileId: String) {
+        if (reminderId.isBlank()) return
+        val effectiveProfileId = profileId.trim().ifEmpty { UserProfileEntity.DEFAULT_ID }
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(PREF_REMINDER_OWNER_PREFIX + reminderId, effectiveProfileId)
+                .apply()
+        }
+    }
+
+    internal fun readReminderOwnerProfile(context: Context, reminderId: String): String {
+        if (reminderId.isBlank()) return UserProfileEntity.DEFAULT_ID
+        return runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(PREF_REMINDER_OWNER_PREFIX + reminderId, null)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: UserProfileEntity.DEFAULT_ID
+        }.getOrDefault(UserProfileEntity.DEFAULT_ID)
+    }
+
+    internal fun clearReminderOwnerProfile(context: Context, reminderId: String) {
+        if (reminderId.isBlank()) return
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove(PREF_REMINDER_OWNER_PREFIX + reminderId)
+                .apply()
+        }
+    }
+
+    private fun recordExactAlarmDegraded(context: Context, degraded: Boolean) {
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_EXACT_ALARM_DEGRADED, degraded)
+                .apply()
+        }
+    }
+
+    fun enqueueReschedule(context: Context) {
+        val request = OneTimeWorkRequestBuilder<ReminderRescheduleWorker>()
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            .build()
+        runCatching {
+            WorkManager.getInstance(context.applicationContext)
+                .enqueueUniqueWork(UNIQUE_RESCHEDULE_WORK_NAME, ExistingWorkPolicy.REPLACE, request)
+        }
     }
 
     @SuppressLint("ScheduleExactAlarm")
@@ -90,6 +168,7 @@ object ReminderScheduler {
                     effectiveTriggerMs,
                     pendingIntent,
                 )
+                recordExactAlarmDegraded(context, false)
                 true
             } else {
                 alarmManager.setAndAllowWhileIdle(
@@ -97,6 +176,7 @@ object ReminderScheduler {
                     effectiveTriggerMs,
                     pendingIntent,
                 )
+                recordExactAlarmDegraded(context, true)
                 false
             }
         } catch (_: SecurityException) {
@@ -107,12 +187,14 @@ object ReminderScheduler {
                     pendingIntent,
                 )
             }
+            recordExactAlarmDegraded(context, true)
             false
         }
     }
 
     fun cancelReminder(context: Context, reminderId: String) {
         if (reminderId.isBlank()) return
+        clearReminderOwnerProfile(context, reminderId)
         val existing = PendingIntent.getBroadcast(
             context,
             0,
@@ -139,6 +221,22 @@ object ReminderScheduler {
         val nowSec = System.currentTimeMillis() / 1000L
         runSuspendCatching { dao.pruneExpired(nowSec - MAX_LATE_WINDOW_SEC) }
         val upcoming = runSuspendCatching { dao.getPending() }.getOrDefault(emptyList())
+        val activeIds = upcoming.mapTo(HashSet()) { it.reminderId }
+        if (canScheduleExactAlarms(appContext)) {
+            recordExactAlarmDegraded(appContext, false)
+        }
+        runCatching {
+            val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val staleKeys = prefs.all.keys.filter { key ->
+                key.startsWith(PREF_REMINDER_OWNER_PREFIX) &&
+                    key.removePrefix(PREF_REMINDER_OWNER_PREFIX) !in activeIds
+            }
+            if (staleKeys.isNotEmpty()) {
+                val editor = prefs.edit()
+                staleKeys.forEach(editor::remove)
+                editor.apply()
+            }
+        }
         for (reminder in upcoming) {
             if (!reminder.fired && reminder.triggerEpochSec >= nowSec - MAX_LATE_WINDOW_SEC) {
                 scheduleReminder(appContext, reminder)
@@ -182,5 +280,23 @@ object ReminderScheduler {
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+    }
+}
+
+class ReminderRescheduleWorker(
+    appContext: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result {
+        val prefs = applicationContext.getSharedPreferences(ReminderScheduler.PREFS_NAME, Context.MODE_PRIVATE)
+        if (!ReminderAlarmReceiver.isIptvLiveModuleEnabled(prefs)) {
+            return Result.success()
+        }
+        return runSuspendCatching {
+            ReminderScheduler.rescheduleAll(applicationContext)
+            Result.success()
+        }.getOrElse {
+            if (runAttemptCount < 3) Result.retry() else Result.failure()
+        }
     }
 }

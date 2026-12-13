@@ -46,9 +46,10 @@ NON_LATIN_LOCALES = {"ar", "el", "hi", "ja", "ko", "ru", "uk", "zh-Hans"}
 XML_ENTITY_RE = re.compile(r"&#x?[0-9a-fA-F]+;")
 FMT_TOKEN_RE = re.compile(r"%\d+\$[@a-zA-Z]+|%[@a-zA-Z]")
 SWIFT_LOC_KEY_RE = re.compile(
-    r'(?:\bloc|\bplural|\bformatString|\bappleString|\bstringResource|\bNSLocalizedString)\(\s*"([a-z][a-z0-9_]+)"'
+    r'(?:\bloc|\bplural|\bformatString|\bappleString|\bstringResource|\bNSLocalizedString|\blocalized)\(\s*"([a-z][a-z0-9_]+)"'
     r'|String\(localized:\s*"([a-z][a-z0-9_]+)"'
 )
+TOPSHELF_MAX_XCSTRINGS_BYTES = 65536
 REQUIRED_APPLE_LICENSES = (
     "Apache-2.0.txt",
     "LGPL-2.1.txt",
@@ -261,9 +262,8 @@ def _extract_xcstrings_texts(loc_obj):
     return []
 
 
-def verify_static(apple_root):
-    root = Path(apple_root)
-    xc_path = root / "Dialbird/Resources/Localizable.xcstrings"
+def _verify_xcstrings_catalog(xc_path):
+    require(xc_path.is_file() and xc_path.stat().st_size > 0, f"Missing or empty string catalog: {xc_path}")
     xc = json.loads(xc_path.read_text(encoding="utf-8"))
     strings = xc.get("strings", {})
     require(isinstance(strings, dict) and bool(strings), f"Empty or invalid string catalog: {xc_path}")
@@ -314,9 +314,16 @@ def verify_static(apple_root):
                 ):
                     untranslated_prose.append(f"{key}[{loc}]={val!r}")
 
-    require(not missing_locales, f"Missing Apple locales: {missing_locales[:15]}")
-    require(not xml_entity_hits, f"Literal XML numeric entities found in Localizable.xcstrings: {xml_entity_hits[:15]}")
-    require(not untranslated_prose, f"Untranslated English prose found in non-en Apple locales: {untranslated_prose[:20]}")
+    require(not missing_locales, f"Missing Apple locales in {xc_path.name}: {missing_locales[:15]}")
+    require(not xml_entity_hits, f"Literal XML numeric entities found in {xc_path.name}: {xml_entity_hits[:15]}")
+    require(not untranslated_prose, f"Untranslated English prose found in non-en Apple locales in {xc_path.name}: {untranslated_prose[:20]}")
+    return strings
+
+
+def verify_static(apple_root):
+    root = Path(apple_root)
+    xc_path = root / "Dialbird/Resources/Localizable.xcstrings"
+    strings = _verify_xcstrings_catalog(xc_path)
 
     tvos_warn_el = (
         (strings.get("vod_downloads_tvos_cache_warning") or {})
@@ -331,7 +338,20 @@ def verify_static(apple_root):
         f"Truncated Greek tvOS offline cache warning lacks storage-eviction clause: {tvos_warn_el}",
     )
 
+    topshelf_xc_path = root / "DialbirdTopShelf/Resources/TopShelf.xcstrings"
+    topshelf_strings = _verify_xcstrings_catalog(topshelf_xc_path)
+    require(
+        topshelf_xc_path.stat().st_size <= TOPSHELF_MAX_XCSTRINGS_BYTES,
+        f"TopShelf.xcstrings is unexpectedly large ({topshelf_xc_path.stat().st_size} bytes > {TOPSHELF_MAX_XCSTRINGS_BYTES}); keep only TopShelf keys",
+    )
+    for key, entry in topshelf_strings.items():
+        require(
+            key in strings and entry == strings[key],
+            f"TopShelf.xcstrings key {key!r} does not match Localizable.xcstrings",
+        )
+
     used_keys = set()
+    topshelf_used_keys = set()
     for swift_path in sorted(root.rglob("*.swift")):
         rel_parts = swift_path.relative_to(root).parts
         if any(part in {"build", "DerivedData", "Frameworks"} for part in rel_parts):
@@ -339,10 +359,16 @@ def verify_static(apple_root):
         text = swift_path.read_text(encoding="utf-8")
         require("allowAirPlay" not in text and "Int64(bitPattern: Unmanaged" not in text,
                 f"Disallowed tvOS/unsafe API in {swift_path}")
+        is_topshelf = rel_parts[0] == "DialbirdTopShelf"
         for match in SWIFT_LOC_KEY_RE.finditer(text):
-            used_keys.add(match.group(1) or match.group(2))
+            key = match.group(1) or match.group(2)
+            used_keys.add(key)
+            if is_topshelf:
+                topshelf_used_keys.add(key)
     missing_keys = sorted(used_keys - set(strings.keys()))
     require(not missing_keys, f"Missing Apple localization keys: {missing_keys}")
+    missing_topshelf_keys = sorted(topshelf_used_keys - set(topshelf_strings.keys()))
+    require(not missing_topshelf_keys, f"Missing TopShelf localization keys in TopShelf.xcstrings: {missing_topshelf_keys}")
 
     gpl_files = [str(p) for p in sorted(root.rglob("*")) if p.is_file() and p.name.casefold() == "gpl-3.0.txt"]
     require(not gpl_files, f"GPL-3.0.txt must not be present in apple/: {gpl_files}")
@@ -382,18 +408,47 @@ def verify_static(apple_root):
     for name, version in (inventory.get("packages") or {}).items():
         require(f'exactVersion: "{version}"' in project_text,
                 f"apple/project.yml is missing exactVersion pin {version!r} for package {name!r}")
+    topshelf_block_match = re.search(
+        r"(?ms)^  DialbirdTopShelf:\n(.*?)(?=^  \S|\Z)",
+        project_text,
+    )
+    if topshelf_block_match:
+        topshelf_block = topshelf_block_match.group(1)
+        require(
+            "Dialbird/Resources/Localizable.xcstrings" not in topshelf_block,
+            "DialbirdTopShelf must embed DialbirdTopShelf/Resources/TopShelf.xcstrings, not full Localizable.xcstrings",
+        )
+        require(
+            "DialbirdTopShelf/Resources/TopShelf.xcstrings" in topshelf_block,
+            "DialbirdTopShelf is missing DialbirdTopShelf/Resources/TopShelf.xcstrings in apple/project.yml",
+        )
 
-    archive_evidence = inventory.get("archive_evidence") or {}
-    for comp, meta in (inventory.get("source_repositories") or {}).items():
-        refs = meta.get("references") if isinstance(meta, dict) else None
-        if isinstance(refs, list) and not refs:
+    provenance = inventory.get("source_provenance")
+    require(isinstance(provenance, dict) and bool(provenance),
+            f"Missing or empty source_provenance in Apple native inventory: {inventory_path}")
+    missing_provenance = sorted(set(inventory["source_components"]) - set(provenance.keys()))
+    require(not missing_provenance,
+            f"Inventory source_provenance is missing entries for source_components: {missing_provenance}")
+    reference_exemptions = inventory.get("reference_exemptions") or {}
+    require(isinstance(reference_exemptions, dict),
+            f"Inventory reference_exemptions must be a JSON object: {inventory_path}")
+    for comp, meta in provenance.items():
+        require(isinstance(meta, dict), f"Inventory source_provenance.{comp} must be an object")
+        refs = meta.get("references")
+        require(isinstance(refs, list), f"Inventory source_provenance.{comp}.references must be a list")
+        valid_refs = [ref for ref in refs if isinstance(ref, str) and ref.strip()]
+        require(len(valid_refs) == len(refs),
+                f"Inventory source_provenance.{comp}.references contains blank or non-string items")
+        if not valid_refs:
+            exemption = reference_exemptions.get(comp)
             require(
-                bool(archive_evidence.get(comp)),
-                f"Inventory source_repositories.{comp} has empty references without archive_evidence documentation",
+                isinstance(exemption, str) and bool(exemption.strip()),
+                f"Inventory source_provenance.{comp} has empty references without explicit reference_exemptions entry",
             )
 
     return {
         "xcstrings_keys": len(strings),
+        "topshelf_keys": len(topshelf_strings),
         "swift_keys": len(used_keys),
         "locales": len(EXPECTED_APPLE_LOCALES),
         "licenses": len(required_lics),
@@ -456,6 +511,7 @@ def main():
             summary = verify_static(args.apple_root)
             print(
                 f"Apple static audit passed: {summary['xcstrings_keys']} xcstrings keys, "
+                f"{summary['topshelf_keys']} TopShelf keys, "
                 f"{summary['swift_keys']} Swift keys verified across {summary['locales']} locales "
                 f"and {summary['licenses']} license files."
             )

@@ -24,7 +24,8 @@ data class CastTargetRef(
     // Only serialized in local Cast preferences. A receiver cannot supply the owner of local history.
     val localOwnerProfileId: String? = null,
 ) {
-    fun toJsonObject(): JSONObject = JSONObject().apply {
+    /** Pure-Kotlin wire representation serialized into Chromecast `customData` (omits `localOwnerProfileId`). */
+    internal fun toWireMap(): Map<String, Any> = buildMap {
         put("dialbirdCastRef", 1)
         put("type", type)
         if (channelId.isNotEmpty()) put("channelId", channelId)
@@ -37,6 +38,12 @@ data class CastTargetRef(
         if (!originTeamKey.isNullOrBlank()) put("originTeamKey", originTeamKey)
         if (loadNonce.isNotEmpty()) put("loadNonce", loadNonce)
         if (contentHash.isNotEmpty()) put("contentHash", contentHash)
+    }
+
+    fun toJsonObject(): JSONObject = JSONObject().apply {
+        for ((key, value) in toWireMap()) {
+            put(key, value)
+        }
     }
 
     companion object {

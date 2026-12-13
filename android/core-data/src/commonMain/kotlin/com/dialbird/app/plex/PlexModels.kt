@@ -3,6 +3,7 @@ package com.dialbird.app.plex
 import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
 import kotlinx.serialization.Serializable
+import okio.IOException
 
 @Serializable
 data class PlexPinSession(
@@ -117,7 +118,12 @@ data class PlexMediaStream(
     val isAssSubtitle: Boolean
         get() = codec.lowercase() in setOf("ass", "ssa")
     val isDolbyVision: Boolean
-        get() = dolbyVisionProfile != null || profile.contains("dv", ignoreCase = true)
+        get() {
+            if (dolbyVisionProfile != null) return true
+            val p = profile.trim().lowercase()
+            if (p.isEmpty()) return false
+            return "dvhe" in p || "dvh1" in p || "dovi" in p || "dolby" in p
+        }
 }
 
 @Serializable
@@ -306,3 +312,8 @@ class PlexForceDirectStreamRejectedException(
 ) : IllegalStateException(
     "Force Direct Stream rejected: server returned videoDecision='$videoDecision'${if (reason.isNotBlank()) " ($reason)" else ""}",
 )
+
+class PlexHttpException(
+    val statusCode: Int,
+    message: String,
+) : IOException(message)

@@ -2,6 +2,7 @@ package com.dialbird.app.vm.core
 
 import kotlinx.coroutines.withContext
 import android.app.Application
+import android.app.LocaleManager
 import android.app.UiModeManager
 import android.content.Context
 import android.content.pm.PackageManager
@@ -11,6 +12,7 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
+import android.provider.Settings
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.os.LocaleListCompat
@@ -153,17 +155,23 @@ class AndroidLocaleHost(
     private val scope: CoroutineScope,
 ) : LocaleHost {
     override fun readEffectiveLanguageTag(): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val platformLocales = runCatching {
+                app.getSystemService(LocaleManager::class.java)?.applicationLocales
+            }.getOrNull()
+            if (platformLocales != null && !platformLocales.isEmpty) {
+                val tag = platformLocales[0]?.toLanguageTag().orEmpty()
+                val norm = DialbirdLocales.normalizeTag(tag)
+                if (norm.isNotEmpty()) return norm
+            }
+        }
         val appLocales = runCatching { AppCompatDelegate.getApplicationLocales() }.getOrNull()
         if (appLocales != null && !appLocales.isEmpty) {
             val tag = appLocales[0]?.toLanguageTag().orEmpty()
             val norm = DialbirdLocales.normalizeTag(tag)
             if (norm.isNotEmpty()) return norm
         }
-        return if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            AppLocaleContext.readStoredTag(app)
-        } else {
-            DialbirdLocales.SYSTEM_TAG
-        }
+        return AppLocaleContext.readStoredTag(app)
     }
 
     override fun readStoredLanguageTag(): String = AppLocaleContext.readStoredTag(app)
@@ -225,6 +233,9 @@ class AndroidStorePlatformHost(
     override fun supportsHandheldPip(): Boolean = cachedSupportsHandheldPip
     override fun appVersionName(): String = BuildConfig.VERSION_NAME
     override fun elapsedRealtimeMs(): Long = SystemClock.elapsedRealtime()
+    override fun bootCount(): Int = runCatching {
+        Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT, -1)
+    }.getOrDefault(-1)
     override fun currentTimeMs(): Long = System.currentTimeMillis()
 
     override fun savedStateGetString(key: String): String? = savedStateHandle.get<String>(key)
@@ -423,10 +434,16 @@ internal fun isWifiOrUnmeteredNetwork(context: Context): Boolean {
         ?: return false
     val active = cm.activeNetwork ?: return false
     val caps = cm.getNetworkCapabilities(active) ?: return false
-    return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
-        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    return isUnmeteredNetworkCapabilities(
+        hasNotMeteredCapability = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+        isActiveNetworkMetered = cm.isActiveNetworkMetered,
+    )
 }
+
+internal fun isUnmeteredNetworkCapabilities(
+    hasNotMeteredCapability: Boolean,
+    isActiveNetworkMetered: Boolean,
+): Boolean = hasNotMeteredCapability && !isActiveNetworkMetered
 
 internal fun resolveAppDownloadsDir(context: Context): File {
     val appCtx = context.applicationContext
@@ -459,6 +476,20 @@ class AndroidPlexPlatform(private val app: Application) : PlexPlatform {
         host: String,
         shareName: String,
         relativePath: String,
+    ): Boolean = probeSmbShare(
+        config = config,
+        host = host,
+        shareName = shareName,
+        relativePath = relativePath,
+        isConnectivityProbe = relativePath.trim().isEmpty(),
+    )
+
+    override suspend fun probeSmbShare(
+        config: PlexConfig,
+        host: String,
+        shareName: String,
+        relativePath: String,
+        isConnectivityProbe: Boolean,
     ): Boolean = withContext(Dispatchers.IO) {
         val cleanHost = host.trim()
         val cleanShare = shareName.trim().trim('/', '\\')
@@ -474,12 +505,19 @@ class AndroidPlexPlatform(private val app: Application) : PlexPlatform {
             allowUnencryptedSmb2Fallback = config.smbAllowUnencryptedSmb2Fallback,
         )
         val trimmedRel = relativePath.trim()
-        val probePath = trimmedRel.ifEmpty { ".dialbird_smb_probe" }
+        val probePath = if (isConnectivityProbe || trimmedRel.isEmpty()) ".dialbird_smb_probe" else trimmedRel
         val res = runCatching {
             SmbRecordingStorage.recordingSizeResult(smbCfg, probePath)
         }.getOrDefault(SmbSizeResult.Unreachable)
-        val leaf = trimmedRel.substringAfterLast('\\').substringAfterLast('/')
-        if (trimmedRel.isEmpty() || leaf == "probe") {
+        interpretSmbProbeResult(res = res, relativePath = trimmedRel, isConnectivityProbe = isConnectivityProbe)
+    }
+
+    companion object {
+        internal fun interpretSmbProbeResult(
+            res: SmbSizeResult,
+            relativePath: String,
+            isConnectivityProbe: Boolean,
+        ): Boolean = if (isConnectivityProbe || relativePath.trim().isEmpty()) {
             res is SmbSizeResult.Found || res is SmbSizeResult.NotFound
         } else {
             res is SmbSizeResult.Found
@@ -498,12 +536,13 @@ class AndroidPlexPlatform(private val app: Application) : PlexPlatform {
     }
 }
 
-class CredentialPlexSecretStore(private val store: CredentialStore) : PlexSecretStore {
-    constructor(app: Application) : this(CredentialStore.getInstance(app))
+class CredentialPlexSecretStore(private val storeProvider: () -> CredentialStore) : PlexSecretStore {
+    constructor(store: CredentialStore) : this({ store })
+    constructor(app: Application) : this({ CredentialStore.getInstance(app) })
 
-    override fun getPlexConfig(): PlexConfig = store.getPlexConfig()
-    override fun setPlexConfig(config: PlexConfig) = store.setPlexConfig(config)
-    override fun clearPlexConfig() = store.clearPlexConfig()
+    override fun getPlexConfig(): PlexConfig = storeProvider().getPlexConfig()
+    override fun setPlexConfig(config: PlexConfig) = storeProvider().setPlexConfig(config)
+    override fun clearPlexConfig() = storeProvider().clearPlexConfig()
 }
 
 class AndroidVodDownloadPlatformHost(

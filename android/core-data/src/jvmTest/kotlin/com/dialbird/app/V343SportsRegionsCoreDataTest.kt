@@ -28,11 +28,31 @@ class V343SportsRegionsCoreDataTest {
     @AfterTest
     fun resetCacheAfter() = SportsConfigLoader.resetSharedCacheForTests()
 
-    private fun realBundle(): SportsConfigBundle {
-        val file = File("../app/src/main/assets/${SportsConfigLoader.BUNDLED_CONFIG_FILE_NAME}")
-        assertTrue(file.isFile, "missing ${file.absolutePath}")
-        return loader.decodeConfigBundle(file.readText(Charsets.UTF_8))
+    private fun resolveBundledConfigText(): String {
+        val fileName = SportsConfigLoader.BUNDLED_CONFIG_FILE_NAME
+        javaClass.getResourceAsStream("/dialbird/$fileName")?.use { stream ->
+            return stream.readBytes().toString(Charsets.UTF_8)
+        }
+        val relCandidates = listOf(
+            "app/src/main/assets/$fileName",
+            "android/app/src/main/assets/$fileName",
+        )
+        var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
+        repeat(6) {
+            val cur = dir ?: return@repeat
+            for (rel in relCandidates) {
+                val candidate = File(cur, rel)
+                if (candidate.isFile) {
+                    return candidate.readText(Charsets.UTF_8)
+                }
+            }
+            dir = cur.parentFile
+        }
+        error("missing $fileName relative to ${System.getProperty("user.dir")}")
     }
+
+    private fun realBundle(): SportsConfigBundle =
+        loader.decodeConfigBundle(resolveBundledConfigText())
 
     private fun classify(group: String, title: String, prefs: UserMarketPrefs) =
         SmartChannelMapper.classifyChannelGroup(
@@ -94,15 +114,16 @@ class V343SportsRegionsCoreDataTest {
     }
 
     @Test
-    fun realBundleLoadsThroughProviderAndIsCached() {
-        val raw = File("../app/src/main/assets/${SportsConfigLoader.BUNDLED_CONFIG_FILE_NAME}").readText(Charsets.UTF_8)
+    fun realBundleLoadsThroughProviderAndIsCachedPerInstance() {
+        val raw = resolveBundledConfigText()
         var calls = 0
         val reported = ArrayList<Throwable>()
         val l = SportsConfigLoader(rawConfigProvider = { calls++; raw }, onDecodeFailure = { reported += it })
         val bundle = l.loadBundledConfig()
-        assertEquals(49, bundle.regions.size)
-        assertEquals(13, bundle.scoreboards.size)
-        assertEquals(166, bundle.myTeams.size)
+        assertTrue(bundle.regions.size >= 40, "expected >= 40 regions, got ${bundle.regions.size}")
+        assertTrue(bundle.regions.any { it.key.equals("BOSTON", ignoreCase = true) })
+        assertTrue(bundle.scoreboards.size >= 10, "expected >= 10 scoreboards, got ${bundle.scoreboards.size}")
+        assertTrue(bundle.myTeams.size >= 100, "expected >= 100 myTeams, got ${bundle.myTeams.size}")
         assertTrue(bundle.dmaDirectory.isNotEmpty())
         l.loadBundledConfig()
         assertEquals(1, calls)

@@ -12,33 +12,35 @@ class M3uChannelStorage(previous: List<StoredStreamIdentity>, secrets: SourceSec
     private data class OpenedIdentity(val stored: StoredStreamIdentity, val openedRef: String)
     private val cipher = StreamFieldCipher(secrets.streamStorageKey)
     private val openedRows = previous.mapNotNull { row ->
-        val opened = runCatching { cipher.open(row.streamRef) }.getOrNull() ?: return@mapNotNull null
+        val opened = runCatching {
+            cipher.open(row.streamRef, allowLegacyPlaintext = true)
+        }.getOrNull() ?: return@mapNotNull null
         OpenedIdentity(row, opened)
     }
     private val existing = openedRows.groupBy {
         identity(it.openedRef, it.stored.tvgId, it.stored.title, it.stored.rawGroup)
     }
-    private val existingByMeta = openedRows
-        .filter { it.stored.tvgId.isNotBlank() || it.stored.title.isNotBlank() }
-        .groupBy { Triple(it.stored.tvgId, it.stored.title, it.stored.rawGroup) }
+    private val existingByMeta = previous
+        .filter { it.tvgId.isNotBlank() || it.title.isNotBlank() }
+        .groupBy { Triple(it.tvgId, it.title, it.rawGroup) }
     private val claimed = HashSet<String>()
 
     fun prepare(channel: ChannelEntity): ChannelEntity {
         val key = identity(channel.streamRef, channel.tvgId, channel.title, channel.rawGroup)
         val options = existing[key].orEmpty()
         val refUrl = channel.streamRef.toParsedHttpUrlOrNull()
-        val stableId = if (refUrl == null || refUrl.toString() == key.first()) channel.channelId
+        val stableId = if (refUrl == null) channel.channelId
             else SmartChannelMapper.makeDeterministicChannelId(channel.sourceId, key.joinToString("\u0000"))
-        val prior = options.firstOrNull {
+        val priorId = options.firstOrNull {
             it.stored.channelId == channel.channelId || it.openedRef == channel.streamRef
-        }
-            ?: options.singleOrNull()
+        }?.stored?.channelId
+            ?: options.singleOrNull()?.stored?.channelId
             ?: if (channel.tvgId.isNotBlank() || channel.title.isNotBlank()) {
-                existingByMeta[Triple(channel.tvgId, channel.title, channel.rawGroup)]?.singleOrNull()
+                existingByMeta[Triple(channel.tvgId, channel.title, channel.rawGroup)]?.singleOrNull()?.channelId
             } else {
                 null
             }
-        val suggested = prior?.stored?.channelId ?: stableId
+        val suggested = priorId ?: stableId
         val id = claimUniqueId(suggested, channel.channelId, channel.sourceId)
         return channel.copy(
             channelId = id,
@@ -73,12 +75,28 @@ class M3uChannelStorage(previous: List<StoredStreamIdentity>, secrets: SourceSec
             }
         }
         val pathAndQuery = if (queryParts.isEmpty()) url.encodedPath else "${url.encodedPath}?${queryParts.joinToString("&")}"
-        return listOf(pathAndQuery, tvgId, title, group)
+        val keyLocation = if (queryParts.isEmpty() && url.encodedPath.lowercase() in GENERIC_STREAM_PATHS) {
+            "${url.host.lowercase()}:${url.port}$pathAndQuery"
+        } else {
+            pathAndQuery
+        }
+        return listOf(keyLocation, tvgId, title, group)
     }
 
     companion object {
         private val STABLE_IDENTITY_QUERY_KEYS = setOf(
             "id", "stream", "channel", "stream_id", "channel_id", "quality", "variant",
+        )
+        private val GENERIC_STREAM_PATHS = setOf(
+            "/",
+            "/playlist.m3u8",
+            "/index.m3u8",
+            "/master.m3u8",
+            "/stream.m3u8",
+            "/stream.ts",
+            "/live.m3u8",
+            "/live.ts",
+            "/video.m3u8",
         )
     }
 }

@@ -123,7 +123,8 @@ data class BackupChannelPrefEntry(
         customGroup = customGroup?.trim()?.take(60)?.takeIf { it.isNotEmpty() },
         backupChannelId = backupChannelId?.trim()?.takeIf { it.isNotEmpty() && it != channelId },
         preferredEngine = preferredEngine.ifBlank { "AUTO" },
-        audioGainPercent = audioGainPercent.coerceIn(50, 200),
+        // Preserve -100 as the explicit 100% per-channel override sentinel (P2-07 / #140).
+        audioGainPercent = if (audioGainPercent == -100) -100 else audioGainPercent.coerceIn(100, 200),
     )
 }
 
@@ -267,6 +268,17 @@ data class BackupPlaybackSettings(
     val rewindOnResumeSec: Int = 0,
     val watchedThresholdPercent: Int = 90,
     val jellyfinSkipMode: String = "PROMPT",
+    val audioGainPercent: Int = 100,
+    val playbackEnginePreference: String = "AUTO",
+    val doviProfile7Mode: String = "CONVERT_TO_8_1",
+    val pgsHdrBrightnessPercent: Int = 70,
+    val useLibassForAss: Boolean = true,
+    val forceTrueHdPassthrough: Boolean = false,
+    val plexAudioPassthroughCodecs: List<String>? = null,
+    val plexSubtitlePolicy: String = "CLIENT_SIDE_NEVER_BURN",
+    val introDbEnabled: Boolean = false,
+    val parentalIdleRelockMinutes: Int? = null,
+    val tvGuideGridMode: Boolean? = null,
 )
 
 /**
@@ -343,7 +355,7 @@ data class DialbirdBackupPayload(
      */
     fun resolvedFavoriteEntities(defaultAddedEpochSec: Long = 0L): List<FavoriteChannelEntity> {
         if (profileFavorites.isEmpty()) {
-            return favoriteChannelIds.mapIndexed { idx, cid ->
+            return favoriteChannelIds.distinct().mapIndexed { idx, cid ->
                 FavoriteChannelEntity(
                     channelId = cid,
                     addedEpochSec = defaultAddedEpochSec,
@@ -397,8 +409,19 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             PRE_DISPATCHARR_SCHEMA_VERSION
         }
 
-    const val ENCRYPTED_ENVELOPE_VERSION = 6
+    const val ENCRYPTED_ENVELOPE_VERSION = 7
+    const val LEGACY_ENCRYPTED_ENVELOPE_VERSION = 6
     const val ENCRYPTED_FORMAT = "dialbird-encrypted-backup"
+    private val ENCRYPTED_ENVELOPE_KEYS = setOf(
+        "app",
+        "format",
+        "envelopeVersion",
+        "kdf",
+        "iterations",
+        "saltB64",
+        "ivB64",
+        "ciphertextB64",
+    )
     const val PBKDF2_ALGORITHM = "PBKDF2WithHmacSHA256"
     const val PBKDF2_ITERATIONS = 600_000
     const val MIN_PASSPHRASE_LENGTH = 8
@@ -475,6 +498,19 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         return !StreamUrlResolver.isCredentialSafeTransportParsed(httpParsed, httpEquivalent, credentialed = false, knownSecrets = knownSecrets)
     }
 
+    private fun isSupportedEncryptedEnvelopeVersion(ver: Int?): Boolean =
+        ver == ENCRYPTED_ENVELOPE_VERSION || ver == LEGACY_ENCRYPTED_ENVELOPE_VERSION
+
+    private fun buildEnvelopeAad(
+        app: String,
+        format: String,
+        envelopeVersion: Int,
+        kdf: String,
+        iterations: Int,
+        saltB64: String,
+        ivB64: String,
+    ): ByteArray = "$app|$format|$envelopeVersion|$kdf|$iterations|$saltB64|$ivB64".encodeToByteArray()
+
     fun isEncryptedEnvelope(rawJson: String): Boolean {
         if (rawJson.length > MAX_BACKUP_BYTES) return false
         val trimmed = rawJson.trim()
@@ -483,7 +519,16 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         val root = runCatching { json.parseToJsonElement(trimmed) as? JsonObject }.getOrNull() ?: return false
         val fmt = (root["format"] as? JsonPrimitive)?.content
         val ver = (root["envelopeVersion"] as? JsonPrimitive)?.intOrNull
-        return fmt == ENCRYPTED_FORMAT && ver == ENCRYPTED_ENVELOPE_VERSION
+        return fmt == ENCRYPTED_FORMAT && isSupportedEncryptedEnvelopeVersion(ver)
+    }
+
+    private fun isStrictEncryptedEnvelope(trimmed: String): Boolean {
+        if (trimmed.length > MAX_BACKUP_BYTES || !trimmed.startsWith("{")) return false
+        val root = runCatching { json.parseToJsonElement(trimmed) as? JsonObject }.getOrNull() ?: return false
+        val fmt = (root["format"] as? JsonPrimitive)?.content
+        val ver = (root["envelopeVersion"] as? JsonPrimitive)?.intOrNull
+        if (fmt != ENCRYPTED_FORMAT || !isSupportedEncryptedEnvelopeVersion(ver)) return false
+        return root.keys.all { it in ENCRYPTED_ENVELOPE_KEYS }
     }
 
     fun requireBackupEnvelopeSize(envelopeJson: String, maxBytes: Int = MAX_BACKUP_BYTES) {
@@ -499,16 +544,28 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         }
         val salt = PlatformCrypto.randomBytes(SALT_BYTES)
         val iv = PlatformCrypto.randomBytes(GCM_IV_BYTES)
+        val saltB64 = Base64.Default.encode(salt)
+        val ivB64 = Base64.Default.encode(iv)
+        val aad = buildEnvelopeAad(
+            app = "Dialbird",
+            format = ENCRYPTED_FORMAT,
+            envelopeVersion = ENCRYPTED_ENVELOPE_VERSION,
+            kdf = PBKDF2_ALGORITHM,
+            iterations = PBKDF2_ITERATIONS,
+            saltB64 = saltB64,
+            ivB64 = ivB64,
+        )
         val keyBytes = deriveAesKey(passphrase, salt, PBKDF2_ITERATIONS)
         val ciphertext = try {
-            PlatformCrypto.sealAesGcm(keyBytes, iv, plaintextJson.encodeToByteArray())
+            PlatformCrypto.sealAesGcmWithAad(keyBytes, iv, plaintextJson.encodeToByteArray(), aad)
         } finally {
             keyBytes.fill(0)
         }
         val envelope = json.encodeToString(
             EncryptedBackupEnvelope(
-                saltB64 = Base64.Default.encode(salt),
-                ivB64 = Base64.Default.encode(iv),
+                envelopeVersion = ENCRYPTED_ENVELOPE_VERSION,
+                saltB64 = saltB64,
+                ivB64 = ivB64,
                 ciphertextB64 = Base64.Default.encode(ciphertext),
             )
         )
@@ -522,7 +579,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         requireBackupEnvelopeSize(envelopeJson)
         val env = runCatching { json.decodeFromString<EncryptedBackupEnvelope>(envelopeJson) }.getOrNull()
             ?: throw InvalidBackupPassphraseException("Invalid encrypted backup envelope")
-        require(env.format == ENCRYPTED_FORMAT && env.envelopeVersion == ENCRYPTED_ENVELOPE_VERSION) {
+        require(env.format == ENCRYPTED_FORMAT && isSupportedEncryptedEnvelopeVersion(env.envelopeVersion)) {
             "Unsupported encrypted backup envelope"
         }
         require(env.kdf == PBKDF2_ALGORITHM && env.iterations in 100_000..2_000_000) {
@@ -536,7 +593,20 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             ?.takeIf { it.size >= 16 } ?: throw InvalidBackupPassphraseException()
         val keyBytes = deriveAesKey(passphrase, salt, env.iterations)
         val plainBytes = try {
-            PlatformCrypto.openAesGcm(keyBytes, iv, ct)
+            if (env.envelopeVersion == ENCRYPTED_ENVELOPE_VERSION) {
+                val aad = buildEnvelopeAad(
+                    app = env.app,
+                    format = env.format,
+                    envelopeVersion = env.envelopeVersion,
+                    kdf = env.kdf,
+                    iterations = env.iterations,
+                    saltB64 = env.saltB64,
+                    ivB64 = env.ivB64,
+                )
+                PlatformCrypto.openAesGcmWithAad(keyBytes, iv, ct, aad)
+            } else {
+                PlatformCrypto.openAesGcm(keyBytes, iv, ct)
+            }
         } catch (_: Exception) {
             throw InvalidBackupPassphraseException()
         } finally {
@@ -607,11 +677,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             followedProgrammes = followedProgrammes,
             parentalContentLimits = parentalContentLimits,
         )
-        val envelope = encryptBackupJson(plain, passphrase)
-        if (envelope.encodeToByteArray().size > MAX_BACKUP_BYTES) {
-            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Encrypted backup exceeds the 2 MiB size limit")
-        }
-        return envelope
+        return encryptBackupJson(plain, passphrase)
     }
 
     fun exportJson(
@@ -687,6 +753,24 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
                 watchedThresholdPercent = ux.watchedThresholdPercent,
             )
         } ?: withJf
+        val knownSecrets = if (includeCredentials) emptySet() else {
+            buildSet {
+                for (sec in secretProvider.allSecrets().values) {
+                    addAll(StreamUrlResolver.extractKnownSecrets(sec))
+                }
+                for (extraUrl in secretProvider.allExtraEpgUrls().values) {
+                    addAll(StreamUrlResolver.extractUrlSecrets(extraUrl))
+                }
+                smbDvrConfig?.password?.trim()?.takeIf { it.length >= 3 }?.let(::add)
+                jellyfinConfig?.accessToken?.trim()?.takeIf { it.length >= 3 }?.let(::add)
+                plexConfig?.accountToken?.trim()?.takeIf { it.length >= 3 }?.let(::add)
+                plexConfig?.serverAccessToken?.trim()?.takeIf { it.length >= 3 }?.let(::add)
+                plexConfig?.homeUserTokens?.values?.forEach { t -> t.trim().takeIf { it.length >= 3 }?.let(::add) }
+                tmdbConfig?.apiReadAccessToken?.trim()?.takeIf { it.length >= 3 }?.let(::add)
+                userSyncConfig?.webDavPassword?.trim()?.takeIf { it.length >= 3 }?.let(::add)
+                userSyncConfig?.syncPassphrase?.trim()?.takeIf { it.length >= 3 }?.let(::add)
+            }
+        }
         val exportedPlex = when {
             plexConfig == null -> null
             includeCredentials -> plexConfig
@@ -694,6 +778,9 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
                 accountToken = "",
                 serverAccessToken = "",
                 homeUserTokens = emptyMap(),
+                lanBaseUrls = sanitizeServerUrlList(plexConfig.lanBaseUrls, knownSecrets),
+                tailscaleBaseUrls = sanitizeServerUrlList(plexConfig.tailscaleBaseUrls, knownSecrets),
+                wanBaseUrls = sanitizeServerUrlList(plexConfig.wanBaseUrls, knownSecrets),
                 smbUsername = "",
                 smbPassword = "",
             )
@@ -707,7 +794,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             userSyncConfig == null -> null
             includeCredentials -> userSyncConfig
             else -> userSyncConfig.copy(
-                webDavBaseUrl = sanitizeWebDavBaseUrl(userSyncConfig.webDavBaseUrl),
+                webDavBaseUrl = sanitizeWebDavBaseUrl(userSyncConfig.webDavBaseUrl, knownSecrets),
                 webDavUsername = "",
                 webDavPassword = "",
                 syncPassphrase = "",
@@ -797,39 +884,19 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
                     createdAtEpochMs = it.createdAtEpochMs,
                 )
             },
-            extraEpgSources = run {
-                val knownSecrets = if (includeCredentials) emptySet() else {
-                    buildSet {
-                        for (sec in secretProvider.allSecrets().values) {
-                            addAll(StreamUrlResolver.extractKnownSecrets(sec))
-                        }
-                        for (extraUrl in secretProvider.allExtraEpgUrls().values) {
-                            addAll(StreamUrlResolver.extractUrlSecrets(extraUrl))
-                        }
-                        smbDvrConfig?.password?.trim()?.takeIf { it.length >= 3 }?.let(::add)
-                        jellyfinConfig?.accessToken?.trim()?.takeIf { it.length >= 3 }?.let(::add)
-                        plexConfig?.accountToken?.trim()?.takeIf { it.length >= 3 }?.let(::add)
-                        plexConfig?.serverAccessToken?.trim()?.takeIf { it.length >= 3 }?.let(::add)
-                        plexConfig?.homeUserTokens?.values?.forEach { t -> t.trim().takeIf { it.length >= 3 }?.let(::add) }
-                        tmdbConfig?.apiReadAccessToken?.trim()?.takeIf { it.length >= 3 }?.let(::add)
-                        userSyncConfig?.webDavPassword?.trim()?.takeIf { it.length >= 3 }?.let(::add)
-                        userSyncConfig?.syncPassphrase?.trim()?.takeIf { it.length >= 3 }?.let(::add)
-                    }
+            extraEpgSources = extraEpgSources.map { epg ->
+                val actualUrl = secretProvider.getExtraEpgUrl(epg.id).ifBlank { epg.epgUrl }.trim()
+                val exportedUrl = if (includeCredentials || !urlMayContainCredentials(actualUrl, knownSecrets)) {
+                    actualUrl
+                } else {
+                    ""
                 }
-                extraEpgSources.map { epg ->
-                    val actualUrl = secretProvider.getExtraEpgUrl(epg.id).ifBlank { epg.epgUrl }.trim()
-                    val exportedUrl = if (includeCredentials || !urlMayContainCredentials(actualUrl, knownSecrets)) {
-                        actualUrl
-                    } else {
-                        ""
-                    }
-                    BackupExtraEpgSource(
-                        id = epg.id,
-                        name = epg.name,
-                        epgUrl = exportedUrl,
-                        enabled = epg.enabled,
-                    )
-                }
+                BackupExtraEpgSource(
+                    id = epg.id,
+                    name = epg.name,
+                    epgUrl = exportedUrl,
+                    enabled = epg.enabled,
+                )
             },
             autoDvrRules = autoDvrRules.map { rule ->
                 BackupAutoDvrRule(
@@ -952,29 +1019,29 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             throw BackupValidationException(BackupValidationError.INVALID_FORMAT, "Invalid or repeated profile ID")
         }
         if (!payload.sources.all { !isReservedSourceId(it.id) } ||
-            payload.sources.distinctBy { it.id }.size != payload.sources.size
+            payload.sources.distinctBy { it.id.trim() }.size != payload.sources.size
         ) {
             throw BackupValidationException(BackupValidationError.INVALID_SOURCE_ID, "Invalid or repeated source ID")
         }
         if (!payload.multiViewPresets.all { it.id.isNotBlank() } ||
-            payload.multiViewPresets.distinctBy { it.id }.size != payload.multiViewPresets.size
+            payload.multiViewPresets.distinctBy { it.id.trim() }.size != payload.multiViewPresets.size
         ) {
             throw BackupValidationException(BackupValidationError.INVALID_PRESET_ID, "Invalid or repeated multi-view preset ID")
         }
         if (!payload.extraEpgSources.all { !isReservedSourceId(it.id) } ||
-            payload.extraEpgSources.distinctBy { it.id }.size != payload.extraEpgSources.size
+            payload.extraEpgSources.distinctBy { it.id.trim() }.size != payload.extraEpgSources.size
         ) {
             throw BackupValidationException(BackupValidationError.INVALID_EXTRA_EPG_ID, "Invalid or repeated extra EPG source ID")
         }
-        val sourceIds = payload.sources.mapTo(HashSet(payload.sources.size)) { it.id }
-        if (payload.extraEpgSources.any { it.id in sourceIds }) {
+        val sourceIds = payload.sources.mapTo(HashSet(payload.sources.size)) { it.id.trim() }
+        if (payload.extraEpgSources.any { it.id.trim() in sourceIds }) {
             throw BackupValidationException(
                 BackupValidationError.COLLIDING_SOURCE_AND_EPG_ID,
                 "Backup contains colliding playlist and extra EPG source ID",
             )
         }
         if (!payload.autoDvrRules.all { it.id.isNotBlank() } ||
-            payload.autoDvrRules.distinctBy { it.id }.size != payload.autoDvrRules.size
+            payload.autoDvrRules.distinctBy { it.id.trim() }.size != payload.autoDvrRules.size
         ) {
             throw BackupValidationException(BackupValidationError.INVALID_RULE_ID, "Invalid or repeated Auto-DVR rule ID")
         }
@@ -992,6 +1059,9 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
                 p.accountToken.isNotBlank() ||
                     p.serverAccessToken.isNotBlank() ||
                     p.homeUserTokens.values.any { it.isNotBlank() } ||
+                    p.lanBaseUrls.any(::urlMayContainCredentials) ||
+                    p.tailscaleBaseUrls.any(::urlMayContainCredentials) ||
+                    p.wanBaseUrls.any(::urlMayContainCredentials) ||
                     p.smbUsername.isNotBlank() ||
                     p.smbPassword.isNotBlank()
             } == true ||
@@ -1006,12 +1076,20 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
                     u.syncPassphrase.isNotBlank()
             } == true
 
-    private fun sanitizeWebDavBaseUrl(rawUrl: String): String {
+    private fun sanitizeServerUrlList(urls: List<String>, knownSecrets: Collection<String>): List<String> =
+        urls.mapNotNull { raw ->
+            sanitizeWebDavBaseUrl(raw, knownSecrets).takeIf { it.isNotEmpty() }
+        }.distinct()
+
+    private fun sanitizeWebDavBaseUrl(
+        rawUrl: String,
+        knownSecrets: Collection<String> = emptySet(),
+    ): String {
         val clean = rawUrl.trim()
         if (clean.isEmpty()) return ""
         val parsed = clean.toParsedHttpUrlOrNull()
             ?: return ""
-        return parsed.newBuilder()
+        val stripped = parsed.newBuilder()
             .username("")
             .password("")
             .query(null)
@@ -1019,6 +1097,9 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             .build()
             .toString()
             .trimEnd('/')
+        // P1-06: Blank URLs that still carry path-embedded opaque tokens or known secrets so
+        // credential-free exports never leak tokens and pass decodeJson(allowPlaintextCredentials = false).
+        return if (urlMayContainCredentials(stripped, knownSecrets)) "" else stripped
     }
 
     private fun enforceCollectionCaps(
@@ -1080,7 +1161,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
     fun isAcceptedSchemaVersion(v: Int): Boolean = v in 1..CURRENT_SCHEMA_VERSION
 
     private val sensitiveFieldRegex = Regex(
-        """"(xtreamPassword|xtreamUsername|xtreamBaseUrl|xtreamBackupBaseUrl|xtreamFallbackBaseUrls|portalPassword|portalUser|portalMac|portalUrl|playlistUrl|epgUrl|discoveredEpgUrls|exportHeaderValue|smbPassword|smbUsername|jellyfinAccessToken|dispatcharrUrl|dispatcharrApiUsername|dispatcharrApiPassword|dispatcharrApiToken|accountToken|serverAccessToken|homeUserTokens|apiReadAccessToken|webDavUsername|webDavPassword|syncPassphrase|pinHash)"\s*:\s*("[^"]+"|\[[^\]"]*"[^"]+"|\{[^}]*"[^"]+"\s*:\s*"[^"]+")""",
+        """"(xtreamPassword|xtreamUsername|xtreamBaseUrl|xtreamBackupBaseUrl|xtreamFallbackBaseUrls|portalPassword|portalUser|portalMac|portalUrl|playlistUrl|epgUrl|discoveredEpgUrls|exportHeaderValue|streamStorageKey|smbPassword|smbUsername|jellyfinAccessToken|dispatcharrUrl|dispatcharrApiUsername|dispatcharrApiPassword|dispatcharrApiToken|accountToken|serverAccessToken|homeUserTokens|apiReadAccessToken|webDavUsername|webDavPassword|syncPassphrase|pinHash)"\s*:\s*("[^"]+"|\[[^\]"]*"[^"]+"|\{[^}]*"[^"]+"\s*:\s*"[^"]+")""",
     )
     private val includesCredsRegex = Regex(""""includesCredentials"\s*:\s*true""")
 
@@ -1090,7 +1171,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         if (trimmed.length > MAX_SECRET_SCAN_CHARS) return true
         val byteLen = trimmed.encodeToByteArray().size
         if (byteLen <= MAX_BACKUP_BYTES) {
-            if (isEncryptedEnvelope(trimmed)) return false
+            if (isStrictEncryptedEnvelope(trimmed)) return false
             val parsed = runCatching { decodeJson(trimmed) }.getOrNull()
             if (parsed != null) {
                 return hasAnyCredentialSecrets(parsed)

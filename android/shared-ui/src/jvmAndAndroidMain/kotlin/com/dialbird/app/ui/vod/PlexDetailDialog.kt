@@ -1,0 +1,522 @@
+package com.dialbird.app.ui.vod
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil3.ImageLoader
+import com.dialbird.app.DialbirdStore
+import com.dialbird.app.MainUiState
+import com.dialbird.app.PlexOwnership
+import com.dialbird.app.PlexUiState
+import com.dialbird.app.data.config.PlexDownloadMode
+import com.dialbird.app.data.config.PlexPlaybackMode
+import com.dialbird.app.data.config.PlexRouteTier
+import com.dialbird.app.data.db.PlexDownloadRuleEntity
+import com.dialbird.app.i18n.LocaleFormatters
+import com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID
+import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.plex.PlexMediaStream
+import com.dialbird.app.plex.PlexPartSpan
+import com.dialbird.app.ui.AdaptiveDialogScaffold
+import com.dialbird.app.ui.theme.DialbirdAccentText
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdLiveGreen
+import com.dialbird.app.ui.theme.DialbirdMetadataTag
+import com.dialbird.app.ui.theme.DialbirdShapeCard
+import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.vm.OfflineDownloadPolicy
+import com.dialbird.shared.ui.generated.resources.*
+import org.jetbrains.compose.resources.stringResource
+import java.util.Locale
+
+internal fun plexDetailArtworkCacheKey(plex: PlexUiState, item: PlexMediaItem): String {
+    val path = item.thumb.ifBlank { item.parentThumb }.ifBlank { item.grandparentThumb }
+    return PlexOwnership.artwork(plex, item, path, "detail:400x600:240x360")
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PlexDetailDialog(
+    viewModel: DialbirdStore,
+    item: PlexMediaItem,
+    state: MainUiState,
+    imageLoader: ImageLoader,
+    retryGeneration: Int,
+    onLoadChildren: (String) -> Unit,
+    onPlay: (
+        item: PlexMediaItem,
+        nextEp: PlexMediaItem?,
+        queue: List<PlexMediaItem>,
+        startOver: Boolean,
+        modeOverride: PlexPlaybackMode?,
+        audioId: Long?,
+        subId: Long?,
+        automaticSubtitles: Boolean,
+    ) -> Unit,
+    onDownload: (PlexMediaItem, PlexDownloadMode) -> Unit,
+    onToggleSmartRule: (PlexDownloadRuleEntity?, Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val plex = state.plex
+    val isShowOrSeason = item.type.equals("show", ignoreCase = true) ||
+        item.type.equals("season", ignoreCase = true)
+    val children = plex.detailChildren
+    val threshold = state.watchedThresholdPercent
+    val originalTarget = remember(item, children, plex.hubs, threshold) {
+        val continuing = plex.hubs.firstOrNull { it.hubIdentifier == PLEX_CONTINUE_WATCHING_HUB_ID }?.items.orEmpty()
+        plexDetailTarget(item, children, continuing, threshold)
+    }
+    val visibleChildren = remember(children) {
+        children.filter { it.type.equals("season", true) || it.isPlayableEpisode() }.distinctBy { it.ratingKey }
+    }
+    val episodes = remember(visibleChildren) { visibleChildren.filter { it.isPlayableEpisode() } }
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    var refreshed by remember(originalTarget?.ratingKey, plex.sessionRevision) { mutableStateOf<PlexMediaItem?>(null) }
+    val playableTarget = refreshed ?: originalTarget
+    val streams = playableTarget?.primaryPart?.streams.orEmpty()
+    val audioStreams = remember(streams) { streams.filter { it.isAudio } }
+    val subtitleStreams = remember(streams) { streams.filter { it.isSubtitle } }
+
+    var selectedAudioId by remember(playableTarget?.ratingKey, plex.sessionRevision) {
+        mutableStateOf<Long?>(null)
+    }
+    // Intentional (R-3): automaticSubtitles starts false with selectedSubId = null so saved subtitle preferences
+    // stay preserved on default Play; explicitly clicking "Auto" sets automaticSubtitles = true to reset them.
+    var automaticSubtitles by remember(playableTarget?.ratingKey, streams) { mutableStateOf(false) }
+    var selectedSubId by remember(playableTarget?.ratingKey, plex.sessionRevision) {
+        mutableStateOf<Long?>(null)
+    }
+    var selectedMode by remember(item.ratingKey, plex.preferredPlaybackMode) {
+        mutableStateOf(plex.preferredPlaybackMode)
+    }
+    val primaryActionFocus = remember { FocusRequester() }
+    val hasPrimaryFocusTarget = playableTarget != null || (isShowOrSeason && visibleChildren.isNotEmpty())
+
+    fun play(target: PlexMediaItem, restart: Boolean = false) {
+        val selected = target.ratingKey == playableTarget?.ratingKey
+        val index = episodes.indexOfFirst { it.ratingKey == target.ratingKey }
+        val next = if (index >= 0) episodes.getOrNull(index + 1) else null
+        onPlay(
+            target, next, if (index >= 0) episodes else emptyList(), restart, selectedMode,
+            if (selected) selectedAudioId else null,
+            if (selected) selectedSubId else null,
+            selected && automaticSubtitles && selectedSubId == null,
+        )
+    }
+
+    val badges = remember(playableTarget) { playableTarget?.let(::plexFormatBadges).orEmpty() }
+    val seriesKey = when {
+        item.type.equals("show", ignoreCase = true) -> item.ratingKey
+        item.grandparentRatingKey.isNotBlank() -> item.grandparentRatingKey
+        item.parentRatingKey.isNotBlank() && item.type.equals("season", ignoreCase = true) -> item.parentRatingKey
+        else -> ""
+    }
+    val seriesTitle = when {
+        item.type.equals("show", ignoreCase = true) -> item.title
+        item.grandparentTitle.isNotBlank() -> item.grandparentTitle
+        item.parentTitle.isNotBlank() && item.type.equals("season", ignoreCase = true) -> item.parentTitle
+        else -> item.title
+    }
+    val existingRule = remember(plex.smartRules, seriesKey, plex.serverMachineId) {
+        if (seriesKey.isBlank()) null
+        else plex.smartRules.firstOrNull {
+            it.seriesRatingKey == seriesKey &&
+                (plex.serverMachineId.isBlank() || it.serverMachineId == plex.serverMachineId)
+        }
+    }
+    val artworkPath = item.thumb.ifBlank { item.parentThumb }.ifBlank { item.grandparentThumb }
+    val detailArtworkKey = remember(
+        plex.artworkScope,
+        plex.artworkProfileId,
+        plex.activeHomeUserUuid,
+        plex.serverMachineId,
+        plex.sessionRevision,
+        item.ratingKey,
+        artworkPath,
+    ) {
+        plexDetailArtworkCacheKey(plex, item)
+    }
+
+    AdaptiveDialogScaffold(
+        title = item.title,
+        onDismissRequest = onDismiss,
+        maxWidth = 760.dp,
+        initialFocusRequester = primaryActionFocus.takeIf { hasPrimaryFocusTarget },
+        autoFocusCloseOnTv = !hasPrimaryFocusTarget,
+    ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 560.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item(key = "plex_detail_header") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    VodPosterArtwork(
+                        title = item.title,
+                        posterUrl = plexItemArtworkUrl(plex, item),
+                        imageLoader = imageLoader,
+                        retryGeneration = retryGeneration,
+                        decodeWidthPx = 240,
+                        decodeHeightPx = 360,
+                        cacheKey = detailArtworkKey,
+                        isJellyfinArtwork = false,
+                        modifier = Modifier
+                            .width(120.dp)
+                            .aspectRatio(2f / 3f)
+                            .clip(DialbirdShapeCard),
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val metaLine = listOfNotNull(
+                            item.year?.toString(),
+                            item.contentRating.takeIf { it.isNotBlank() },
+                            (item.durationMs / 60_000L).takeIf { it > 0L }?.let { stringResource(Res.string.common_minutes_short, it.toInt()) },
+                        ).joinToString(" · ")
+                        if (metaLine.isNotBlank()) {
+                            Text(text = metaLine, color = DialbirdTextMuted, fontSize = 13.sp)
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            plex.activeRouteTier?.let { tier ->
+                                DialbirdMetadataTag(
+                                    text = stringResource(plexRouteTierLabelRes(tier)),
+                                    tint = if (tier == PlexRouteTier.LAN_SMB) DialbirdLiveGreen else DialbirdGold,
+                                )
+                            }
+                            badges.forEach { badge ->
+                                DialbirdMetadataTag(text = badge, tint = DialbirdAccentText)
+                            }
+                        }
+                        if (item.summary.isNotBlank()) {
+                            Text(
+                                text = item.summary,
+                                color = DialbirdTextMuted,
+                                fontSize = 13.sp,
+                                maxLines = 5,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (plex.isLoadingDetail) {
+                item(key = "plex_detail_loading") {
+                    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = DialbirdGold)
+                    }
+                }
+            }
+
+            // Play Mode & Primary Play / Resume / Start Over Actions
+            if (playableTarget != null) {
+                item(key = "plex_detail_actions") {
+                    val incomplete = (playableTarget.primaryMedia?.parts?.size ?: 0) > 1 &&
+                        PlexPartSpan.resolve(playableTarget, playableTarget.primaryPart, null) == null
+                    if (incomplete) {
+                        Text(stringResource(Res.string.plex_split_incomplete), color = DialbirdTextMuted, fontSize = 13.sp)
+                    }
+                    val resumeMs = playableTarget.detailResumeMs(threshold).takeUnless { incomplete }
+                    val episode = playableTarget.episodeCaption()
+                    if (episode != null) {
+                        Text(
+                            text = if (isShowOrSeason && playableTarget.grandparentTitle.isNotBlank()) {
+                                episode.subtitle.ifBlank { playableTarget.title }
+                            } else {
+                                listOf(episode.title, episode.subtitle).filter { it.isNotBlank() }.joinToString(" · ")
+                            },
+                            fontSize = 14.sp,
+                            color = DialbirdWhite,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(bottom = 8.dp),
+                        )
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        DialbirdActionPill(
+                            label = if (resumeMs != null) {
+                                stringResource(Res.string.recordings_resume_at, LocaleFormatters.formatDuration(resumeMs, isRtl))
+                            } else stringResource(Res.string.common_play),
+                            selected = true,
+                            accentTint = DialbirdGold,
+                            focusRequester = primaryActionFocus,
+                            onClick = { play(playableTarget) },
+                        )
+                        if (resumeMs != null) {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.player_start_over),
+                                onClick = { play(playableTarget, restart = true) },
+                            )
+                        }
+                        listOf(
+                            PlexPlaybackMode.AUTO,
+                            PlexPlaybackMode.FORCE_DIRECT_PLAY,
+                            PlexPlaybackMode.FORCE_DIRECT_STREAM,
+                            PlexPlaybackMode.CONTROLLED_TRANSCODE,
+                        ).forEach { mode ->
+                            DialbirdActionPill(
+                                label = stringResource(plexPlaybackModeLabelRes(mode)),
+                                selected = selectedMode == mode,
+                                accentTint = DialbirdLiveGreen,
+                                onClick = { selectedMode = mode },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Audio & Subtitle Track Selectors
+            if (audioStreams.isNotEmpty()) {
+                item(key = "plex_detail_audio") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = stringResource(Res.string.plex_audio_tracks_title),
+                            color = DialbirdWhite,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            audioStreams.forEachIndexed { idx, st ->
+                                val fallbackLabel = stringResource(Res.string.player_audio_track_fallback, idx + 1)
+                                DialbirdActionPill(
+                                    label = formatPlexStreamLabel(st, fallbackLabel),
+                                    selected = (selectedAudioId ?: audioStreams.firstOrNull { it.selected }?.id
+                                        ?: audioStreams.firstOrNull()?.id) == st.id,
+                                    accentTint = DialbirdGold,
+                                    onClick = { selectedAudioId = st.id },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (playableTarget != null && viewModel.plexController.canFindSubtitles(playableTarget)) {
+                item(key = "plex_find_subs") {
+                    PlexFindSubtitles(viewModel, playableTarget, playableTarget.primaryPart?.id, plex.sessionRevision) { media, id ->
+                        refreshed = media
+                        selectedSubId = id
+                    }
+                }
+            }
+            if (subtitleStreams.isNotEmpty()) {
+                item(key = "plex_detail_subs") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = stringResource(Res.string.plex_subtitle_tracks_title),
+                            color = DialbirdWhite,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.common_auto),
+                                selected = selectedSubId == null,
+                                accentTint = DialbirdGold,
+                                onClick = { selectedSubId = null; automaticSubtitles = true },
+                            )
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.plex_subtitles_off),
+                                selected = selectedSubId == PLEX_SUBTITLES_OFF,
+                                accentTint = DialbirdGold,
+                                onClick = { selectedSubId = PLEX_SUBTITLES_OFF },
+                            )
+                            subtitleStreams.forEachIndexed { idx, st ->
+                                val fallbackLabel = stringResource(Res.string.player_subtitle_track_fallback, idx + 1)
+                                val track = formatPlexStreamLabel(st, fallbackLabel)
+                                val forced = stringResource(Res.string.plex_track_forced)
+                                DialbirdActionPill(
+                                    label = listOfNotNull(
+                                        track,
+                                        forced.takeIf { st.forced && !track.contains(it, true) },
+                                        "SDH".takeIf { st.hearingImpaired && !track.contains(it, true) },
+                                    ).joinToString(" · "),
+                                    selected = selectedSubId == st.id,
+                                    accentTint = DialbirdGold,
+                                    onClick = { selectedSubId = st.id },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Offline Download Actions & Smart Rule
+            val downloadTarget = playableTarget?.takeIf {
+                !state.isMutationRestricted && OfflineDownloadPolicy.allowsEnqueue(it.librarySectionTitle, it.contentRating, state)
+            }
+            val canManageRule = !state.isMutationRestricted && seriesKey.isNotBlank() &&
+                OfflineDownloadPolicy.allowsEnqueue(item.librarySectionTitle, item.contentRating, state)
+            if (downloadTarget != null || canManageRule) {
+                item(key = "plex_detail_dl") {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (downloadTarget != null) {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.plex_download_original),
+                                accentTint = DialbirdLiveGreen,
+                                onClick = { onDownload(downloadTarget, PlexDownloadMode.ORIGINAL) },
+                            )
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.plex_download_qsv_1080p),
+                                onClick = { onDownload(downloadTarget, PlexDownloadMode.TRANSCODED_1080P_8M) },
+                            )
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.plex_download_qsv_720p),
+                                onClick = { onDownload(downloadTarget, PlexDownloadMode.TRANSCODED_720P_4M) },
+                            )
+                        }
+                        if (canManageRule && plex.serverMachineId.isNotBlank()) {
+                            val activeRule = existingRule?.takeIf { it.enabled }
+                            val ruleActive = activeRule != null
+                            DialbirdActionPill(
+                                label = if (activeRule != null) {
+                                    stringResource(Res.string.plex_smart_rule_active, activeRule.keepNextUnwatchedCount)
+                                } else {
+                                    stringResource(Res.string.plex_smart_rule_next_n)
+                                },
+                                selected = ruleActive,
+                                accentTint = DialbirdGold,
+                                onClick = {
+                                    val nextRule = if (ruleActive) null else PlexDownloadRuleEntity(
+                                        profileId = state.activeProfile.id,
+                                        serverMachineId = plex.serverMachineId,
+                                        seriesRatingKey = seriesKey,
+                                        seriesTitle = seriesTitle,
+                                        keepNextUnwatchedCount = 3,
+                                        autoDeleteWatchedAndSynced = true,
+                                        wifiOnly = true,
+                                        downloadMode = PlexDownloadMode.ORIGINAL.name,
+                                        enabled = true,
+                                        updatedAtEpochMs = System.currentTimeMillis(),
+                                    )
+                                    onToggleSmartRule(nextRule, !ruleActive)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Season / Episode Drill-Down
+            if (isShowOrSeason && children.isNotEmpty()) {
+                val seasonsOnly = visibleChildren.isNotEmpty() && visibleChildren.all { it.type.equals("season", ignoreCase = true) }
+                item(key = "plex_detail_children_hdr") {
+                    Text(
+                        text = stringResource(
+                            when {
+                                visibleChildren.isEmpty() -> Res.string.vod_no_episodes_found
+                                seasonsOnly -> Res.string.plex_seasons_heading
+                                else -> Res.string.plex_episodes_heading
+                            },
+                        ),
+                        color = DialbirdWhite,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                }
+                itemsIndexed(visibleChildren, key = { _, child -> "plex_child_${child.ratingKey}" }) { idx, child ->
+                    DialbirdDoubleRingCard(
+                        modifier = Modifier.fillMaxWidth().let { mod ->
+                            if (playableTarget == null && idx == 0) mod.focusRequester(primaryActionFocus) else mod
+                        },
+                        onClick = {
+                            if (child.type.equals("season", ignoreCase = true)) {
+                                onLoadChildren(child.ratingKey)
+                            } else {
+                                play(child)
+                            }
+                        },
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val prefix = when {
+                                child.type.equals("episode", ignoreCase = true) && child.index != null -> "${child.index}. "
+                                else -> ""
+                            }
+                            Text(
+                                text = "$prefix${child.title}",
+                                color = DialbirdWhite,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            val durMin = (child.durationMs / 60_000L).takeIf { it > 0L }
+                            if (durMin != null) {
+                                Text(text = stringResource(Res.string.common_minutes_short, durMin.toInt()), color = DialbirdTextMuted, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatPlexStreamLabel(stream: PlexMediaStream, fallbackTrackLabel: String): String {
+    val primary = stream.extendedDisplayTitle.ifBlank { stream.displayTitle }
+    if (primary.isNotBlank()) return primary
+    val lang = stream.language.ifBlank { stream.languageCode.uppercase(Locale.ROOT) }.ifBlank { fallbackTrackLabel }
+    val codec = stream.codec.uppercase(Locale.ROOT)
+    return listOfNotNull(lang, codec.takeIf { it.isNotBlank() }).joinToString(" · ")
+}

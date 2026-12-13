@@ -92,9 +92,18 @@ actual class IptvHttpClient(
         lastModified: String,
         longGuideImport: Boolean,
         allowPrivateLan: Boolean,
+        zonePolicy: OriginZonePolicy?,
     ): ConditionalBufferedResult {
         val syncReqs = SyncRequests.currentSuspendOrNull()
-        val req = buildRequest(url, userAgent, headers, etag = etag, lastModified = lastModified, allowPrivateLan = allowPrivateLan)
+        val req = buildRequest(
+            url = url,
+            userAgent = userAgent,
+            headers = headers,
+            etag = etag,
+            lastModified = lastModified,
+            allowPrivateLan = allowPrivateLan,
+            zonePolicy = zonePolicy,
+        )
         val call = client.newCall(req)
         if (longGuideImport) call.timeout().timeout(20, TimeUnit.MINUTES)
         val (resp, cancelHook) = awaitEnqueuedResponse(call, syncReqs)
@@ -284,7 +293,6 @@ actual class IptvHttpClient(
         headers = headers,
         longTimeout = longCatalogImport,
         allowPrivateLan = allowPrivateLan,
-        syncReqs = null,
     )
 
     fun openStreamConditional(
@@ -303,7 +311,6 @@ actual class IptvHttpClient(
         lastModified = lastModified,
         longGuideImport = longGuideImport,
         allowPrivateLan = allowPrivateLan,
-        syncReqs = null,
     )
 
     fun fetchText(
@@ -323,12 +330,13 @@ actual class IptvHttpClient(
         val source = body.source()
         val out = java.io.ByteArrayOutputStream()
         val buf = ByteArray(16_384)
-        var total = 0
+        var total = 0L
+        val limit = maxBytes.toLong().coerceAtLeast(0L)
         while (true) {
             val n = source.read(buf)
             if (n < 0) break
-            total += n
-            if (total > maxBytes) {
+            total += n.toLong()
+            if (total > limit) {
                 throw IOException("Response exceeded $maxBytes byte limit")
             }
             out.write(buf, 0, n)
@@ -364,26 +372,25 @@ actual class IptvHttpClient(
         headers: Map<String, String>,
         longTimeout: Boolean,
         allowPrivateLan: Boolean,
-        syncReqs: SyncRequests?,
     ): Response {
         val req = buildRequest(url, userAgent, headers, etag = "", lastModified = "", allowPrivateLan = allowPrivateLan)
         val call = client.newCall(req)
         if (longTimeout) call.timeout().timeout(20, TimeUnit.MINUTES)
         val cancelHook = SyncCancelHandle { runCatching { call.cancel() } }
-        if (syncReqs != null) syncReqs.registerCancel(cancelHook) else SyncRequests.register(call)
+        SyncRequests.register(call)
         val resp = try {
             call.execute()
         } catch (t: Throwable) {
-            if (syncReqs != null) syncReqs.unregisterCancel(cancelHook) else SyncRequests.unregister(call)
+            SyncRequests.unregister(call)
             throw t
         }
         if (!resp.isSuccessful) {
             val code = resp.code
             resp.close()
-            if (syncReqs != null) syncReqs.unregisterCancel(cancelHook) else SyncRequests.unregister(call)
+            SyncRequests.unregister(call)
             throw IOException("HTTP $code")
         }
-        return wrapUnregisterOnClose(resp, call, syncReqs, cancelHook)
+        return wrapUnregisterOnClose(resp, call, null, cancelHook)
     }
 
     private fun executeStreamConditionalBlocking(
@@ -394,7 +401,6 @@ actual class IptvHttpClient(
         lastModified: String,
         longGuideImport: Boolean,
         allowPrivateLan: Boolean,
-        syncReqs: SyncRequests?,
     ): ConditionalHttpResult {
         val req = buildRequest(url, userAgent, headers, etag = etag, lastModified = lastModified, allowPrivateLan = allowPrivateLan)
         val call = client.newCall(req)
@@ -402,16 +408,16 @@ actual class IptvHttpClient(
         // can make continuous progress beyond the interactive request deadline on a TV.
         if (longGuideImport) call.timeout().timeout(20, TimeUnit.MINUTES)
         val cancelHook = SyncCancelHandle { runCatching { call.cancel() } }
-        if (syncReqs != null) syncReqs.registerCancel(cancelHook) else SyncRequests.register(call)
+        SyncRequests.register(call)
         val resp = try {
             call.execute()
         } catch (t: Throwable) {
-            if (syncReqs != null) syncReqs.unregisterCancel(cancelHook) else SyncRequests.unregister(call)
+            SyncRequests.unregister(call)
             throw t
         }
         if (resp.code == 304) {
             resp.close()
-            if (syncReqs != null) syncReqs.unregisterCancel(cancelHook) else SyncRequests.unregister(call)
+            SyncRequests.unregister(call)
             if (resp.request.header("If-None-Match").isNullOrBlank() && resp.request.header("If-Modified-Since").isNullOrBlank()) {
                 throw IOException("Unexpected 304 for an unconditional request")
             }
@@ -420,13 +426,13 @@ actual class IptvHttpClient(
         if (!resp.isSuccessful) {
             val code = resp.code
             resp.close()
-            if (syncReqs != null) syncReqs.unregisterCancel(cancelHook) else SyncRequests.unregister(call)
+            SyncRequests.unregister(call)
             throw IOException("HTTP $code")
         }
         val newEtag = resp.header("ETag").orEmpty().trim()
         val newLastMod = resp.header("Last-Modified").orEmpty().trim()
         return ConditionalHttpResult.Modified(
-            response = wrapUnregisterOnClose(resp, call, syncReqs, cancelHook),
+            response = wrapUnregisterOnClose(resp, call, null, cancelHook),
             etag = newEtag,
             lastModified = newLastMod,
         )
@@ -480,29 +486,21 @@ actual class IptvHttpClient(
         etag: String,
         lastModified: String,
         allowPrivateLan: Boolean = false,
+        zonePolicy: OriginZonePolicy? = null,
     ): Request {
-        val safeUa = StreamUrlResolver.sanitizeHeaderValue(userAgent).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
-        val reqBuilder = Request.Builder()
-            .url(url)
-            .header("User-Agent", safeUa)
-            .header("Accept", "*/*")
+        val sanitized = IptvHttpSecurity.sanitizeRequestHeaders(
+            userAgent = userAgent,
+            headers = headers,
+            etag = etag,
+            lastModified = lastModified,
+        )
+        val reqBuilder = Request.Builder().url(url)
+        for ((k, v) in sanitized) {
+            reqBuilder.header(k, v)
+        }
         // Always tag explicitly: the shared client's untagged default is fail-closed (no private LAN),
         // so only callers whose source is itself a configured private-LAN source opt in.
-        reqBuilder.tag(OriginZonePolicy::class.java, OriginZonePolicy(allowPrivateLan = allowPrivateLan))
-        if (etag.isNotBlank()) {
-            reqBuilder.header("If-None-Match", StreamUrlResolver.sanitizeHeaderValue(etag))
-        }
-        if (lastModified.isNotBlank()) {
-            reqBuilder.header("If-Modified-Since", StreamUrlResolver.sanitizeHeaderValue(lastModified))
-        }
-        for ((k, v) in headers) {
-            if (StreamUrlResolver.isValidCustomHeaderName(k)) {
-                val safeV = StreamUrlResolver.sanitizeHeaderValue(v)
-                if (safeV.isNotEmpty()) {
-                    reqBuilder.header(k.trim(), safeV)
-                }
-            }
-        }
+        reqBuilder.tag(OriginZonePolicy::class.java, zonePolicy ?: OriginZonePolicy(allowPrivateLan = allowPrivateLan))
         return reqBuilder.build()
     }
 
@@ -519,8 +517,11 @@ actual class IptvHttpClient(
         private val dohExecutor: ((Request) -> ByteArray?)? = null,
     ) : Dns {
         private data class Entry(val addresses: List<InetAddress>, val expiresAtMs: Long)
+        private val startNanos = System.nanoTime()
         private val cache = ConcurrentHashMap<String, Entry>()
         private val negativeCache = ConcurrentHashMap<String, Long>()
+
+        private fun monotonicNowMs(): Long = (System.nanoTime() - startNanos) / 1_000_000L
 
         override fun lookup(hostname: String): List<InetAddress> {
             val cleanHost = hostname.trim()
@@ -528,7 +529,7 @@ actual class IptvHttpClient(
                 throw UnknownHostException("Blocked unsafe host: $cleanHost")
             }
             val cacheKey = cleanHost.lowercase(Locale.ROOT)
-            val now = System.currentTimeMillis()
+            val now = monotonicNowMs()
             val hit = cache[cacheKey]
             if (hit != null && hit.expiresAtMs > now && hit.addresses.isNotEmpty()) {
                 return hit.addresses
@@ -593,6 +594,9 @@ actual class IptvHttpClient(
             val resolved = ArrayList<InetAddress>(4)
             var negativeReplies = 0
             for (recordType in listOf("A", "AAAA")) {
+                if (Thread.currentThread().isInterrupted) {
+                    throw UnknownHostException("DoH lookup interrupted for host: $cleanHost")
+                }
                 val url = PublicDohPolicy.buildDohQueryUrl(provider, cleanHost, recordType)
                 val req = Request.Builder()
                     .url(url)
@@ -637,10 +641,14 @@ actual class IptvHttpClient(
         fun clearNegativeCache() {
             negativeCache.clear()
         }
+
+        fun clearPositiveCache() {
+            cache.clear()
+        }
     }
 
     class SocketZoneGuardInterceptor(
-        private val defaultAllowPrivateLan: Boolean = true,
+        private val defaultAllowPrivateLan: Boolean = false,
     ) : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
             val req = chain.request()
@@ -648,19 +656,23 @@ actual class IptvHttpClient(
             val allowPrivateLan = policy?.allowPrivateLan ?: defaultAllowPrivateLan
             val lanOnly = policy?.lanOnly ?: false
             val peerAddr = chain.connection()?.socket()?.inetAddress
-            if (peerAddr != null) {
-                if (StreamUrlResolver.isBlockedSpecialAddress(peerAddr)) {
-                    runCatching { chain.connection()?.socket()?.close() }
-                    throw IOException("Blocked socket connection to special address")
+            if (peerAddr == null) {
+                if (!allowPrivateLan || lanOnly) {
+                    throw IOException("Blocked socket connection with unavailable peer address")
                 }
-                if (lanOnly && !DialbirdIpUtils.isAllowedLanAddressBytes(peerAddr.address)) {
-                    runCatching { chain.connection()?.socket()?.close() }
-                    throw IOException("Blocked LAN-only request connected to non-LAN peer")
-                }
-                if (!allowPrivateLan && StreamUrlResolver.isPrivateLanAddress(peerAddr)) {
-                    runCatching { chain.connection()?.socket()?.close() }
-                    throw IOException("Blocked public-origin socket connection to private LAN IP")
-                }
+                return chain.proceed(req)
+            }
+            if (StreamUrlResolver.isBlockedSpecialAddress(peerAddr)) {
+                runCatching { chain.connection()?.socket()?.close() }
+                throw IOException("Blocked socket connection to special address")
+            }
+            if (lanOnly && !DialbirdIpUtils.isAllowedLanAddressBytes(peerAddr.address)) {
+                runCatching { chain.connection()?.socket()?.close() }
+                throw IOException("Blocked LAN-only request connected to non-LAN peer")
+            }
+            if (!allowPrivateLan && StreamUrlResolver.isPrivateLanAddress(peerAddr)) {
+                runCatching { chain.connection()?.socket()?.close() }
+                throw IOException("Blocked public-origin socket connection to private LAN IP")
             }
             return chain.proceed(req)
         }
@@ -670,7 +682,7 @@ actual class IptvHttpClient(
         private val dns: CachedIpv4FirstDns,
         private val activeSecretsProvider: () -> Collection<String> = StreamUrlResolver::activeConfiguredSecrets,
         private val httpsOnlySecretsProvider: () -> Collection<String> = StreamUrlResolver::httpsOnlyConfiguredSecrets,
-        private val defaultAllowPrivateLan: Boolean = true,
+        private val defaultAllowPrivateLan: Boolean = false,
         private val blockHttpsToHttpDowngradeProvider: () -> Boolean = StreamUrlResolver::isStrictHttpsCredentialsEnabled,
     ) : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
@@ -683,12 +695,12 @@ actual class IptvHttpClient(
             var allowPrivateLan = zonePolicy?.allowPrivateLan ?: defaultAllowPrivateLan
             val lanOnly = zonePolicy?.lanOnly ?: false
             val rootOriginHost = zonePolicy?.rootOriginHost?.trim()?.takeIf { it.isNotEmpty() }
-            if (allowPrivateLan && rootOriginHost != null && !rootOriginHost.equals(initialUrl.host, ignoreCase = true)) {
-                val rootResolved = runCatching { dns.lookup(rootOriginHost) }.getOrNull()
-                // Public-origin HLS/DASH manifests must never pivot sub-requests onto private LAN hosts.
-                if (rootResolved.isNullOrEmpty() || rootResolved.any { !StreamUrlResolver.isPrivateLanAddress(it) }) {
-                    allowPrivateLan = false
-                }
+            if (allowPrivateLan && rootOriginHost != null &&
+                !IptvHttpSecurity.normalizeHost(rootOriginHost)
+                    .equals(IptvHttpSecurity.normalizeHost(initialUrl.host), ignoreCase = true)
+            ) {
+                // Never allow a sub-request scoped to rootOriginHost to pivot onto a different private LAN host.
+                allowPrivateLan = false
             }
             checkTransport(initialRequest, activeSecrets, httpsOnlySecrets, blockHttpsToHttpDowngrade = blockHttpsToHttpDowngrade)
             if (!StreamUrlResolver.isSafeHttpUrl(initialUrl.toString())) {
@@ -697,6 +709,7 @@ actual class IptvHttpClient(
             var chainCarriedCredentials: Boolean? = null
             fun computeInitialCarriedCredentials(): Boolean {
                 if (StreamUrlResolver.headersContainSensitiveMaterial(initialRequest.headers, activeSecrets)) return true
+                if (hasCredentialFormBody(initialRequest, activeSecrets)) return true
                 val initialHttpProbe = initialUrl.newBuilder().scheme("http").build().toString()
                 return !StreamUrlResolver.isCredentialSafeTransport(initialHttpProbe, credentialed = false, knownSecrets = activeSecrets)
             }
@@ -716,7 +729,8 @@ actual class IptvHttpClient(
             }
             val isConfiguredDualStackLanRoot = allowPrivateLan &&
                 rootOriginHost != null &&
-                rootOriginHost.equals(initialUrl.host, ignoreCase = true) &&
+                IptvHttpSecurity.normalizeHost(rootOriginHost)
+                    .equals(IptvHttpSecurity.normalizeHost(initialUrl.host), ignoreCase = true) &&
                 StreamUrlResolver.isPrivateLanHostString(rootOriginHost) &&
                 initialResolved.any { StreamUrlResolver.isPrivateLanAddress(it) }
             // Treat any mixed public+private RRset as public-origin so dual-stack spoofing cannot bypass cross-zone checks,
@@ -801,10 +815,13 @@ actual class IptvHttpClient(
                     OriginZonePolicy(
                         allowPrivateLan = effectivePolicy.allowPrivateLan && !leftLanZone && targetHasLan,
                         lanOnly = lanOnly,
+                        rootOriginHost = rootOriginHost,
                     ),
                 )
                 if (!preserveMethod && currentRequest.method != "GET" && currentRequest.method != "HEAD") {
                     nextBuilder.method("GET", null)
+                    // Drop body-credential tag once POST/PUT/PATCH body is stripped on 301/302/303 redirect.
+                    nextBuilder.tag(RawBodyCredentialsTag::class.java, null)
                 }
                 if (!sameOrigin || downgradeToHttp) {
                     // Strip sensitive custom/auth headers on cross-origin or HTTPS->HTTP redirects
@@ -982,7 +999,7 @@ actual class IptvHttpClient(
             upstreamDns: Dns = Dns.SYSTEM,
             activeSecretsProvider: () -> Collection<String> = StreamUrlResolver::activeConfiguredSecrets,
             httpsOnlySecretsProvider: () -> Collection<String> = StreamUrlResolver::httpsOnlyConfiguredSecrets,
-            defaultAllowPrivateLan: Boolean = true,
+            defaultAllowPrivateLan: Boolean = false,
             blockHttpsToHttpDowngrade: Boolean = false,
         ): OkHttpClient {
             val guardedDns = CachedIpv4FirstDns(upstreamDns)
@@ -1089,6 +1106,8 @@ actual class IptvHttpClient(
 
         actual fun configureDoh(enabled: Boolean, providerId: String) {
             PublicDohResolver.configure(enabled = enabled, providerId = providerId)
+            sharedDns.clearPositiveCache()
+            imageNegativeDns.clearPositiveCache()
             clearNegativeDnsCache()
         }
 
@@ -1098,6 +1117,8 @@ actual class IptvHttpClient(
 
         actual fun hydrateDohPrefs(prefs: PreferencesStore) {
             PublicDohResolver.hydrateFromPrefs(prefs)
+            sharedDns.clearPositiveCache()
+            imageNegativeDns.clearPositiveCache()
             clearNegativeDnsCache()
         }
 
@@ -1190,7 +1211,7 @@ actual class IptvHttpClient(
                     SafeRedirectAndSsrfInterceptor(
                         dns = effectiveDns,
                         defaultAllowPrivateLan = false,
-                        blockHttpsToHttpDowngradeProvider = { false },
+                        blockHttpsToHttpDowngradeProvider = strictHttpsProvider,
                     ),
                 )
                 .addInterceptor { chain ->
@@ -1259,7 +1280,8 @@ actual class IptvHttpClient(
             if (sameOrigin(candidate, allowedOrigin)) return true
             if (strictHttps && allowedOrigin.isHttps && !candidate.isHttps) return false
             if (candidate.host.equals(allowedOrigin.host, ignoreCase = true)) {
-                return true
+                // Prevent cross-port private-LAN pivots while still allowing public-host CDN port variance.
+                return !StreamUrlResolver.isPrivateLanHostString(allowedOrigin.host) || candidate.port == allowedOrigin.port
             }
             return StreamUrlResolver.isPublicNonLanHttpUrl(candidate.toString())
         }
@@ -1306,7 +1328,7 @@ actual class IptvHttpClient(
                     SafeRedirectAndSsrfInterceptor(
                         dns = imageNegativeDns,
                         defaultAllowPrivateLan = false,
-                        blockHttpsToHttpDowngradeProvider = { false },
+                        blockHttpsToHttpDowngradeProvider = StreamUrlResolver::isStrictHttpsCredentialsEnabled,
                     ),
                 )
                 .addNetworkInterceptor { chain ->

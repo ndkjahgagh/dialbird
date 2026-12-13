@@ -2,6 +2,7 @@ package com.dialbird.app.vm
 
 import com.dialbird.app.NavSection
 import com.dialbird.app.SportsHubUiState
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.ingest.SyncRepository
@@ -131,8 +132,19 @@ class SportsController(
         }
     }
 
+    private data class OnDemandEpgEnv(
+        val catalogGen: Long,
+        val epgRev: Long,
+    )
+    private data class CachedChannelPrograms(
+        val windowStartSec: Long,
+        val windowEndSec: Long,
+        val programs: List<EpgProgramEntity>,
+    )
+
     private val sportsReplaysGen = VmAtomicLong(0L)
     private val sportsMatchCacheRef = VmAtomicReference<Pair<SportsMatchEnv, BoundedLruMap<SportsMatchGameKey, SportsChannelMatcher.MatchedFeedAttachment>>?>(null)
+    private val onDemandEpgCacheRef = VmAtomicReference<Pair<OnDemandEpgEnv, BoundedLruMap<String, CachedChannelPrograms>>?>(null)
     @Volatile private var cachedEffectiveDmaDirectory: Map<String, Map<String, List<String>>> = emptyMap()
     @Volatile private var cachedSportsMatcherKey: Int = 0
     @Volatile private var cachedSportsMatcher: SportsChannelMatcher? = null
@@ -145,6 +157,8 @@ class SportsController(
 
     private var sportsJob: Job? = null
     private var sportsMatchJob: Job? = null
+    private val refreshGen = VmAtomicLong(0L)
+    private val matchGen = VmAtomicLong(0L)
     @Volatile private var sportsForeground = true
     private val scoreAlertMonitor = ScoreAlertMonitor()
     private var scoreAlertDismissJob: Job? = null
@@ -163,10 +177,12 @@ class SportsController(
     /** sportsMatchCacheRef.set(null) (catalogue projection, parental rules). */
     fun invalidateMatchCache() {
         sportsMatchCacheRef.set(null)
+        onDemandEpgCacheRef.set(null)
     }
 
     /** sportsMatchJob?.cancel() (parental rules). */
     fun cancelMatchJob() {
+        matchGen.incrementAndGet()
         sportsMatchJob?.cancel()
     }
 
@@ -178,6 +194,10 @@ class SportsController(
 
     /** Module gating: cancel all active sports jobs without killing [scope] so it can be re-enabled live. */
     fun shutdownForModuleDisabled() {
+        refreshGen.incrementAndGet()
+        matchGen.incrementAndGet()
+        standingsGen.incrementAndGet()
+        boxScoreGen.incrementAndGet()
         sportsJob?.cancel()
         sportsJob = null
         sportsMatchJob?.cancel()
@@ -192,6 +212,7 @@ class SportsController(
         standingsJob = null
         boxScoreJob?.cancel()
         boxScoreJob = null
+        onDemandEpgCacheRef.set(null)
         scoreAlertMonitor.reset()
         ui.update { cur ->
             cur.copy(
@@ -205,6 +226,10 @@ class SportsController(
 
     override fun onCleared() {
         super.onCleared()
+        refreshGen.incrementAndGet()
+        matchGen.incrementAndGet()
+        standingsGen.incrementAndGet()
+        boxScoreGen.incrementAndGet()
         sportsJob?.cancel()
         sportsJob = null
         sportsMatchJob?.cancel()
@@ -228,13 +253,17 @@ class SportsController(
      * sports data and runs maybeSyncOnLaunch, in that order, as before.
      */
     suspend fun bootstrap() {
-        sportsBundle = store.seedTeams()
-        cachedEffectiveDmaDirectory = withContext(defaultDispatcher) {
-            sportsConfigLoader.buildEffectiveDmaDirectory(sportsBundle)
+        val loadedBundle = store.seedTeams()
+        val loadedDma = withContext(defaultDispatcher) {
+            sportsConfigLoader.buildEffectiveDmaDirectory(loadedBundle)
         }
-        cachedSportsMatcher = null
-        val leagues = sportsBundle.scoreboards.map { LeagueMeta(it.key, it.label) }
-        val regions = sportsBundle.regions.map { it.region }.filter { it.isNotBlank() }.distinct()
+        synchronized(matcherLock) {
+            sportsBundle = loadedBundle
+            cachedEffectiveDmaDirectory = loadedDma
+            cachedSportsMatcher = null
+        }
+        val leagues = loadedBundle.scoreboards.map { LeagueMeta(it.key, it.label) }
+        val regions = loadedBundle.regions.map { it.region }.filter { it.isNotBlank() }.distinct()
         // Leagues are only known once the bundle loaded; only then is it safe to drop an empty enabled_leagues
         // that a bundle-less build or its backup persisted (it would otherwise disable every league).
         val repairedEmptyLeagues = leagues.isNotEmpty() && prefs.repairEmptyEnabledLeaguesOnce()
@@ -248,7 +277,7 @@ class SportsController(
         ui.update {
             it.copy(
                 availableRegions = regions,
-                availableMetros = sportsBundle.regions,
+                availableMetros = loadedBundle.regions,
                 availableLeagues = leagues,
                 enabledLeagues = effectiveLeagues,
                 selectedLeague = if (it.selectedLeague == "all" || it.selectedLeague in effectiveLeagues) it.selectedLeague else defaultLeague,
@@ -431,24 +460,47 @@ class SportsController(
         if (!ui.value.enabledModules.effectiveSports) return
         if (!sportsForeground && !isScoreAlertPollingEligible()) return
         sportsJob?.cancel()
+        val myRefreshGen = refreshGen.incrementAndGet()
         sportsJob = scope.launch {
-            val enabledTeamConfigs = withContext(ioDispatcher) { store.getEnabledTeams() }
-                .map { sportsConfigLoader.entityToConfig(it) }
+            val enabledTeamConfigs = runSuspendCatching {
+                withContext(ioDispatcher) { store.getEnabledTeams() }
+                    .map { sportsConfigLoader.entityToConfig(it) }
+            }.getOrElse { err ->
+                if (err is CancellationException) throw err
+                withContext(mainImmediate) {
+                    if (refreshGen.get() == myRefreshGen && ui.value.enabledModules.effectiveSports) {
+                        ui.update { it.copy(scoresStale = true) }
+                    }
+                }
+                return@launch
+            }
             val leagueKey = ui.value.selectedLeague
             val enabledLeagueSet = ui.value.enabledLeagues
+            val currentBundle = synchronized(matcherLock) { sportsBundle }
             val targetSb = if (leagueKey == "all" || isScoreAlertPollingEligible()) {
                 null
             } else {
-                sportsBundle.scoreboards.firstOrNull { it.key == leagueKey }
+                currentBundle.scoreboards.firstOrNull { it.key == leagueKey }
             }
-            val snap = espnClient.fetchMyTeamsAndLeague(
-                myTeams = enabledTeamConfigs,
-                targetScoreboard = targetSb,
-                allScoreboards = sportsBundle.scoreboards,
-                forceRefresh = force,
-                enabledLeagues = enabledLeagueSet,
-            )
+            val snap = runSuspendCatching {
+                espnClient.fetchMyTeamsAndLeague(
+                    myTeams = enabledTeamConfigs,
+                    targetScoreboard = targetSb,
+                    allScoreboards = currentBundle.scoreboards,
+                    forceRefresh = force,
+                    enabledLeagues = enabledLeagueSet,
+                )
+            }.getOrElse { err ->
+                if (err is CancellationException) throw err
+                withContext(mainImmediate) {
+                    if (refreshGen.get() == myRefreshGen && ui.value.enabledModules.effectiveSports) {
+                        ui.update { it.copy(scoresStale = true) }
+                    }
+                }
+                return@launch
+            }
             ensureActive()
+            if (refreshGen.get() != myRefreshGen || !ui.value.enabledModules.effectiveSports) return@launch
             lastEspnSnapshot = snap
             recomputeMatchedSports()
         }
@@ -456,6 +508,7 @@ class SportsController(
 
     fun recomputeMatchedSports() {
         if (!ui.value.enabledModules.effectiveSports) return
+        val myGen = matchGen.incrementAndGet()
         sportsMatchJob?.cancel()
         val snap = lastEspnSnapshot ?: return
         val idx = catalogIndex
@@ -463,17 +516,28 @@ class SportsController(
         val teamConfigs = teamEntities.map { sportsConfigLoader.entityToConfig(it) }
 
         sportsMatchJob = scope.launch(ioDispatcher) {
-            val effDma = cachedEffectiveDmaDirectory.ifEmpty {
-                sportsConfigLoader.buildEffectiveDmaDirectory(sportsBundle).also { cachedEffectiveDmaDirectory = it }
+            val (bundleSnap, existingDma) = synchronized(matcherLock) {
+                sportsBundle to cachedEffectiveDmaDirectory
+            }
+            val builtDma = existingDma.ifEmpty {
+                sportsConfigLoader.buildEffectiveDmaDirectory(bundleSnap)
             }
             val teamsKey = teamConfigs.hashCode()
             val matcher = synchronized(matcherLock) {
+                val activeBundle = sportsBundle
+                val activeDma = if (cachedEffectiveDmaDirectory.isNotEmpty()) {
+                    cachedEffectiveDmaDirectory
+                } else {
+                    builtDma.also {
+                        if (activeBundle === bundleSnap) cachedEffectiveDmaDirectory = it
+                    }
+                }
                 cachedSportsMatcher?.takeIf { cachedSportsMatcherKey == teamsKey }
                     ?: SportsChannelMatcher(
                         myTeams = teamConfigs,
-                        dmaDirectory = effDma,
+                        dmaDirectory = activeDma,
                         feedHealthStore = feedHealthStore,
-                        allMetros = sportsBundle.regions,
+                        allMetros = activeBundle.regions,
                     ).also {
                         cachedSportsMatcherKey = teamsKey
                         cachedSportsMatcher = it
@@ -523,6 +587,7 @@ class SportsController(
                     !g.isCompleted || (nowSec - g.startTs) <= 7L * 86_400L
                 }
             }
+            var epgPreloadFailed = false
             val preloadedByChannelId: Map<String, List<EpgProgramEntity>> = if (idx != null && idx.queryProgramsOnDemand) {
                 val uncachedGames = buildList {
                     addAll(filteredEvents)
@@ -543,7 +608,10 @@ class SportsController(
                     )
                     activeCache[gk] == null
                 }
-                if (uncachedGames.isEmpty()) {
+                val horizonStart = nowSec - ON_DEMAND_EPG_MAX_PAST_SEC
+                val horizonEnd = nowSec + ON_DEMAND_EPG_MAX_FUTURE_SEC
+                val epgRelevantGames = uncachedGames.filter { it.startTs in horizonStart..horizonEnd }
+                if (epgRelevantGames.isEmpty()) {
                     emptyMap()
                 } else {
                     val candMap = LinkedHashMap<String, ChannelEntity>()
@@ -568,12 +636,60 @@ class SportsController(
                     if (candMap.isEmpty()) {
                         emptyMap()
                     } else {
-                        val winStart = uncachedGames.minOf { it.startTs } - 1_800L
-                        val winEnd = uncachedGames.maxOf { it.startTs } + 14_400L
-                        val loaded = HashMap<String, List<EpgProgramEntity>>()
-                        for (batch in candMap.values.chunked(160)) {
+                        val clampMin = horizonStart - ON_DEMAND_EPG_LEAD_SEC
+                        val clampMax = horizonEnd + ON_DEMAND_EPG_TRAIL_SEC
+                        val winStart = (epgRelevantGames.minOf { it.startTs } - ON_DEMAND_EPG_LEAD_SEC)
+                            .coerceIn(clampMin, clampMax)
+                        val winEnd = (epgRelevantGames.maxOf { it.startTs } + ON_DEMAND_EPG_TRAIL_SEC)
+                            .coerceIn(winStart, clampMax)
+                        val epgEnv = OnDemandEpgEnv(catalogGen = env.catalogGen, epgRev = env.epgRev)
+                        val epgCachePair = onDemandEpgCacheRef.get()
+                        val activeEpgCache = if (epgCachePair != null && epgCachePair.first == epgEnv) {
+                            epgCachePair.second
+                        } else {
+                            BoundedLruMap<String, CachedChannelPrograms>(MAX_ON_DEMAND_EPG_CACHE_ENTRIES).also {
+                                onDemandEpgCacheRef.set(epgEnv to it)
+                            }
+                        }
+                        val loaded = HashMap<String, List<EpgProgramEntity>>(candMap.size)
+                        val channelsToQuery = ArrayList<ChannelEntity>()
+                        for (ch in candMap.values) {
+                            val indexed = idx.getPrograms(ch)
+                            if (indexed.isNotEmpty() &&
+                                indexed.minOf { it.startEpochSec } <= winStart &&
+                                indexed.maxOf { it.endEpochSec } >= winEnd
+                            ) {
+                                loaded[ch.channelId] = indexed
+                                continue
+                            }
+                            val cached = activeEpgCache[ch.channelId]
+                            if (cached != null && cached.windowStartSec <= winStart && cached.windowEndSec >= winEnd) {
+                                loaded[ch.channelId] = cached.programs
+                                continue
+                            }
+                            if (indexed.isNotEmpty()) {
+                                loaded[ch.channelId] = indexed
+                            }
+                            channelsToQuery.add(ch)
+                        }
+                        for (batch in channelsToQuery.chunked(160)) {
                             ensureActive()
-                            loaded.putAll(host.queryChannelProgramsAsync(batch, winStart, winEnd))
+                            val batchRes = runSuspendCatching {
+                                host.queryChannelProgramsAsync(batch, winStart, winEnd)
+                            }
+                            batchRes.fold(
+                                onSuccess = { rowsByChannel ->
+                                    for (ch in batch) {
+                                        val rows = rowsByChannel[ch.channelId].orEmpty()
+                                        loaded[ch.channelId] = rows
+                                        activeEpgCache[ch.channelId] = CachedChannelPrograms(winStart, winEnd, rows)
+                                    }
+                                },
+                                onFailure = { err ->
+                                    if (err is CancellationException) throw err
+                                    epgPreloadFailed = true
+                                },
+                            )
                         }
                         loaded
                     }
@@ -611,7 +727,9 @@ class SportsController(
                             }
                         }
                     }.also { computed ->
-                        activeCache[gameKey] = computed
+                        if (!epgPreloadFailed) {
+                            activeCache[gameKey] = computed
+                        }
                     }
                     attachment.applyTo(game)
                 }
@@ -640,7 +758,9 @@ class SportsController(
                 )
             }
 
+            if (matchGen.get() != myGen || !ui.value.enabledModules.effectiveSports) return@launch
             withContext(mainImmediate) {
+                if (matchGen.get() != myGen || !ui.value.enabledModules.effectiveSports) return@withContext
                 val curSt = ui.value
                 val enabledTeamKeys = teamConfigs.mapTo(HashSet()) { it.key }
                 val scoreAlert = if (curSt.scoreAlertsEnabled && curSt.singlePlayer.isSinglePlayerOpen && !curSt.effectiveParentRules.restricted && enabledTeamKeys.isNotEmpty()) {
@@ -660,17 +780,24 @@ class SportsController(
                     null
                 }
                 val keepPrevAlert = !curSt.effectiveParentRules.restricted
-                ui.update {
-                    it.copy(
-                        games = enrichedGames,
-                        myTeams = teamCards,
-                        scoresStale = snap.scoresStale,
-                        hasLoadedScoresOnce = true,
-                        lastScoresRefreshEpochSec = snap.lastSuccessEpochSec,
-                        unhealthyChannelIds = feedHealthStore.unhealthyChannelIds(nowMs),
-                        activeScoreAlert = scoreAlert ?: if (keepPrevAlert) it.activeScoreAlert else null,
-                    )
+                var published = false
+                ui.update { cur ->
+                    if (!cur.enabledModules.effectiveSports || matchGen.get() != myGen) {
+                        cur
+                    } else {
+                        published = true
+                        cur.copy(
+                            games = enrichedGames,
+                            myTeams = teamCards,
+                            scoresStale = snap.scoresStale || epgPreloadFailed,
+                            hasLoadedScoresOnce = true,
+                            lastScoresRefreshEpochSec = snap.lastSuccessEpochSec,
+                            unhealthyChannelIds = feedHealthStore.unhealthyChannelIds(nowMs),
+                            activeScoreAlert = scoreAlert ?: if (keepPrevAlert) cur.activeScoreAlert else null,
+                        )
+                    }
                 }
+                if (!published) return@withContext
                 if (scoreAlert != null) {
                     scoreAlertDismissJob?.cancel()
                     scoreAlertDismissJob = scope.launch {
@@ -943,7 +1070,12 @@ class SportsController(
 
     private companion object {
         const val MAX_MATCH_CACHE_ENTRIES = 400
+        const val MAX_ON_DEMAND_EPG_CACHE_ENTRIES = 2_000
         const val MAX_STANDINGS_CACHE_ENTRIES = 64
         const val MAX_BOX_SCORE_CACHE_ENTRIES = 256
+        const val ON_DEMAND_EPG_LEAD_SEC = 2L * 3_600L
+        const val ON_DEMAND_EPG_TRAIL_SEC = 6L * 3_600L
+        const val ON_DEMAND_EPG_MAX_PAST_SEC = 7L * 86_400L
+        const val ON_DEMAND_EPG_MAX_FUTURE_SEC = 14L * 86_400L
     }
 }

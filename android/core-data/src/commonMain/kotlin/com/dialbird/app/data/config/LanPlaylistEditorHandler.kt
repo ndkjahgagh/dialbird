@@ -9,9 +9,11 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -187,6 +189,8 @@ class LanPlaylistEditorHandler internal constructor(
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true; encodeDefaults = true }
     private val jobsLock = SynchronizedObject()
     private val activeProbeJobs = HashSet<Job>()
+    // P1-45: Shared across concurrent POST /probe requests so callers cannot amplify upstream probe concurrency.
+    private val probeSemaphore = Semaphore(PROBE_CONCURRENCY)
 
     private fun errJson(msg: String): String =
         """{"ok":false,"error":${json.encodeToString(msg)}}"""
@@ -240,14 +244,16 @@ class LanPlaylistEditorHandler internal constructor(
         return when (req.action.trim().lowercase()) {
             "add" -> {
                 val url = req.url.trim()
-                if (url.isEmpty() || !StreamUrlResolver.isSafePlaybackOrProviderTransport(url)) {
+                if (url.isEmpty() ||
+                    !StreamUrlResolver.isSafeHttpUrl(url) ||
+                    !StreamUrlResolver.isSafePlaybackOrProviderTransport(url)
+                ) {
                     400 to errJson("Invalid XMLTV URL")
                 } else {
-                    runCatching {
+                    runSuspendCatching {
                         val msg = addExtraEpg(req.name.trim(), url)
                         200 to json.encodeToString(EditorApplyResult(ok = true, message = msg))
                     }.getOrElse { err ->
-                        if (err is CancellationException) throw err
                         400 to errJson((err as? IllegalArgumentException)?.message?.take(160) ?: "Failed to add XMLTV source")
                     }
                 }
@@ -255,20 +261,32 @@ class LanPlaylistEditorHandler internal constructor(
             "toggle" -> {
                 val id = req.id.trim()
                 if (id.isEmpty()) 400 to errJson("Missing EPG source ID") else {
-                    toggleExtraEpg(id)
-                    200 to json.encodeToString(EditorApplyResult(ok = true, message = "Updated EPG source"))
+                    runSuspendCatching {
+                        toggleExtraEpg(id)
+                        200 to json.encodeToString(EditorApplyResult(ok = true, message = "Updated EPG source"))
+                    }.getOrElse {
+                        500 to errJson("Failed to update EPG source")
+                    }
                 }
             }
             "remove" -> {
                 val id = req.id.trim()
                 if (id.isEmpty()) 400 to errJson("Missing EPG source ID") else {
-                    removeExtraEpg(id)
-                    200 to json.encodeToString(EditorApplyResult(ok = true, message = "Removed EPG source"))
+                    runSuspendCatching {
+                        removeExtraEpg(id)
+                        200 to json.encodeToString(EditorApplyResult(ok = true, message = "Removed EPG source"))
+                    }.getOrElse {
+                        500 to errJson("Failed to remove EPG source")
+                    }
                 }
             }
             "sync" -> {
-                val msg = triggerEpgSync()
-                200 to json.encodeToString(EditorApplyResult(ok = true, message = msg))
+                runSuspendCatching {
+                    val msg = triggerEpgSync()
+                    200 to json.encodeToString(EditorApplyResult(ok = true, message = msg))
+                }.getOrElse {
+                    500 to errJson("Failed to sync EPG")
+                }
             }
             else -> 400 to errJson("Unknown EPG action")
         }
@@ -286,30 +304,40 @@ class LanPlaylistEditorHandler internal constructor(
         if (requestedIds.isEmpty()) {
             return 200 to json.encodeToString(EditorProbeResponse(ok = true, results = emptyList()))
         }
-        val targets = resolveProbeTargets(requestedIds)
-        val curJob = currentCoroutineContext().job
-        synchronized(jobsLock) { activeProbeJobs.add(curJob) }
-        val sem = Semaphore(PROBE_CONCURRENCY)
+        // P1-45: Run probe target resolution and HTTP probes in a tracked child Job created BEFORE
+        // resolveProbeTargets so cancelAllProbes() cancels the probes cleanly without killing the caller's HTTP coroutine.
+        val callerJob = currentCoroutineContext().job
+        val probeJob = Job(callerJob)
+        synchronized(jobsLock) { activeProbeJobs.add(probeJob) }
         return try {
-            val results = coroutineScope {
-                requestedIds.map { chId ->
-                    async(platformIoDispatcher) {
-                        sem.withPermit {
-                            val target = targets[chId]
-                            if (target == null || target.url.isBlank() || !StreamUrlResolver.isSafePlaybackOrProviderTransport(target.url, hasPrivateHeaders = StreamUrlResolver.hasPrivateHeaders(target.headers))) {
-                                EditorProbeResult(channelId = chId, ok = false, error = "UNAVAILABLE")
-                            } else {
-                                withTimeoutOrNull(PROBE_TIMEOUT_MS + 500L) {
-                                    probeRunner.probeTarget(target, PROBE_TIMEOUT_MS)
-                                } ?: EditorProbeResult(channelId = chId, ok = false, latencyMs = PROBE_TIMEOUT_MS, error = "TIMEOUT")
+            val results = withContext(probeJob) {
+                val targets = resolveProbeTargets(requestedIds)
+                coroutineScope {
+                    requestedIds.map { chId ->
+                        async(platformIoDispatcher) {
+                            probeSemaphore.withPermit {
+                                val target = targets[chId]
+                                if (target == null || target.url.isBlank() || !StreamUrlResolver.isSafePlaybackOrProviderTransport(target.url, hasPrivateHeaders = StreamUrlResolver.hasPrivateHeaders(target.headers))) {
+                                    EditorProbeResult(channelId = chId, ok = false, error = "UNAVAILABLE")
+                                } else {
+                                    withTimeoutOrNull(PROBE_TIMEOUT_MS + 500L) {
+                                        probeRunner.probeTarget(target, PROBE_TIMEOUT_MS)
+                                    } ?: EditorProbeResult(channelId = chId, ok = false, latencyMs = PROBE_TIMEOUT_MS, error = "TIMEOUT")
+                                }
                             }
                         }
-                    }
-                }.awaitAll()
+                    }.awaitAll()
+                }
             }
             200 to json.encodeToString(EditorProbeResponse(ok = true, results = results))
+        } catch (c: CancellationException) {
+            if (!callerJob.isActive) throw c
+            200 to json.encodeToString(EditorProbeResponse(ok = false, results = emptyList()))
+        } catch (_: Exception) {
+            500 to errJson("Failed to probe channels")
         } finally {
-            synchronized(jobsLock) { activeProbeJobs.remove(curJob) }
+            probeJob.cancel()
+            synchronized(jobsLock) { activeProbeJobs.remove(probeJob) }
         }
     }
 

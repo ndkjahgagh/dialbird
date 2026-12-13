@@ -168,26 +168,29 @@ object RecordingScheduler {
     @Synchronized
     internal fun recordPendingNasManifestRemoval(context: Context, targetId: String, subdir: String, recordingId: String) {
         val prefs = context.applicationContext.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
-        val cur = prefs.getStringSet(PREF_PENDING_NAS_REMOVALS, emptySet()).orEmpty().toMutableSet()
+        val cur = LinkedHashSet(prefs.getStringSet(PREF_PENDING_NAS_REMOVALS, emptySet()).orEmpty())
         val entry = PendingNasManifestRemoval(targetId, subdir, recordingId).encode()
         if (entry in cur) return
         while (cur.size >= 4096) cur.remove(cur.first())
         cur.add(entry)
-        prefs.edit().putStringSet(PREF_PENDING_NAS_REMOVALS, cur).apply()
+        prefs.edit().putStringSet(PREF_PENDING_NAS_REMOVALS, LinkedHashSet(cur)).apply()
     }
 
+    @Synchronized
     internal fun readPendingNasManifestRemovals(context: Context): List<PendingNasManifestRemoval> {
         val prefs = context.applicationContext.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
-        return prefs.getStringSet(PREF_PENDING_NAS_REMOVALS, emptySet()).orEmpty()
-            .mapNotNull(PendingNasManifestRemoval::decode)
+        val snapshot: Set<String> = prefs.getStringSet(PREF_PENDING_NAS_REMOVALS, emptySet())
+            ?.let { LinkedHashSet(it).toSet() }
+            ?: emptySet()
+        return snapshot.mapNotNull(PendingNasManifestRemoval::decode)
     }
 
     @Synchronized
     internal fun clearPendingNasManifestRemoval(context: Context, entry: PendingNasManifestRemoval) {
         val prefs = context.applicationContext.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
-        val cur = prefs.getStringSet(PREF_PENDING_NAS_REMOVALS, emptySet()).orEmpty().toMutableSet()
+        val cur = LinkedHashSet(prefs.getStringSet(PREF_PENDING_NAS_REMOVALS, emptySet()).orEmpty())
         if (cur.remove(entry.encode())) {
-            prefs.edit().putStringSet(PREF_PENDING_NAS_REMOVALS, cur).apply()
+            prefs.edit().putStringSet(PREF_PENDING_NAS_REMOVALS, LinkedHashSet(cur)).apply()
         }
     }
 
@@ -880,57 +883,79 @@ class RecordingAlarmReceiver : BroadcastReceiver() {
             return
         }
         val pending = goAsync()
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                if (intent.action == RecordingScheduler.START) {
-                    val id = intent.getStringExtra("id")?.takeIf { it.isNotBlank() }
-                        ?: intent.data?.encodedSchemeSpecificPart?.let(Uri::decode)
-                        ?: intent.data?.schemeSpecificPart
-                        ?: return@launch
-                    if (!RecordingScheduler.isDvrModuleEnabled(context)) {
-                        RecordingScheduler.cancelAlarmForRecording(context, id)
-                        return@launch
+        launchBoundedBroadcast(
+            onFinish = { pending.finish() },
+        ) {
+            if (intent.action == RecordingScheduler.START) {
+                val id = intent.getStringExtra("id")?.takeIf { it.isNotBlank() }
+                    ?: intent.data?.encodedSchemeSpecificPart?.let(Uri::decode)
+                    ?: intent.data?.schemeSpecificPart
+                    ?: return@launchBoundedBroadcast
+                if (!RecordingScheduler.isDvrModuleEnabled(appContext)) {
+                    RecordingScheduler.cancelAlarmForRecording(appContext, id)
+                    return@launchBoundedBroadcast
+                }
+                val dao = DialbirdDatabase.getInstance(appContext).recordingDao()
+                val item = dao.find(id) ?: return@launchBoundedBroadcast
+                if (item.sourceId == Recording.NAS_SHARED_SOURCE_ID) return@launchBoundedBroadcast
+                if (RecordingService.isRunning(id) || item.status !in setOf(Recording.ACTIVE, Recording.SCHEDULED)) return@launchBoundedBroadcast
+                val now = System.currentTimeMillis()
+                when (
+                    RecordingScheduler.decideRecordingAlarmAction(
+                        status = item.status,
+                        startMs = item.startMs,
+                        endMs = item.endMs,
+                        isAfterBoot = RecordingScheduler.isAfterBoot(item),
+                        nowMs = now,
+                    )
+                ) {
+                    RecordingScheduler.RecordingAlarmAction.REARM_FUTURE -> {
+                        if (RecordingScheduler.hasExactAccess(appContext)) {
+                            RecordingScheduler.rearmPublic(appContext, item)
+                        }
                     }
-                    val dao = DialbirdDatabase.getInstance(context).recordingDao()
-                    val item = dao.find(id) ?: return@launch
-                    if (item.sourceId == Recording.NAS_SHARED_SOURCE_ID) return@launch
-                    if (RecordingService.isRunning(id) || item.status !in setOf(Recording.ACTIVE, Recording.SCHEDULED)) return@launch
-                    val now = System.currentTimeMillis()
-                    when (
-                        RecordingScheduler.decideRecordingAlarmAction(
-                            status = item.status,
-                            startMs = item.startMs,
-                            endMs = item.endMs,
-                            isAfterBoot = RecordingScheduler.isAfterBoot(item),
-                            nowMs = now,
+                    RecordingScheduler.RecordingAlarmAction.REARM_FINALIZATION -> {
+                        RecordingScheduler.armFinalizationAlarm(appContext, item, now)
+                    }
+                    RecordingScheduler.RecordingAlarmAction.START_DUE -> {
+                        RecordingScheduler.startDue(appContext, id)
+                    }
+                    RecordingScheduler.RecordingAlarmAction.FINISH_UNAVAILABLE -> {
+                        RecordingScheduler.finishUnavailable(
+                            appContext,
+                            id,
+                            RecordingScheduler.expiredReason(appContext, item),
+                            RecordingScheduler.expiredDetailCode(item),
                         )
-                    ) {
-                        RecordingScheduler.RecordingAlarmAction.REARM_FUTURE -> {
-                            if (RecordingScheduler.hasExactAccess(context)) {
-                                RecordingScheduler.rearmPublic(context, item)
-                            }
-                        }
-                        RecordingScheduler.RecordingAlarmAction.REARM_FINALIZATION -> {
-                            RecordingScheduler.armFinalizationAlarm(context, item, now)
-                        }
-                        RecordingScheduler.RecordingAlarmAction.START_DUE -> {
-                            RecordingScheduler.startDue(context, id)
-                        }
-                        RecordingScheduler.RecordingAlarmAction.FINISH_UNAVAILABLE -> {
-                            RecordingScheduler.finishUnavailable(
-                                context,
-                                id,
-                                RecordingScheduler.expiredReason(context, item),
-                                RecordingScheduler.expiredDetailCode(item),
-                            )
-                        }
                     }
-                } else RecordingScheduler.reconcile(context, systemAction = intent.action)
+                }
+            } else {
+                RecordingScheduler.reconcile(appContext, systemAction = intent.action)
+            }
+        }
+    }
+
+    companion object {
+        internal const val BROADCAST_TIMEOUT_MS = 8_500L
+        internal val alarmScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        internal fun launchBoundedBroadcast(
+            scope: CoroutineScope = alarmScope,
+            timeoutMs: Long = BROADCAST_TIMEOUT_MS,
+            onFinish: () -> Unit,
+            block: suspend () -> Unit,
+        ): Job = scope.launch {
+            try {
+                withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) {
+                    block()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 // Prevent background alarm failures from crashing the broadcast process.
-            } finally { pending.finish() }
+            } finally {
+                onFinish()
+            }
         }
     }
 }

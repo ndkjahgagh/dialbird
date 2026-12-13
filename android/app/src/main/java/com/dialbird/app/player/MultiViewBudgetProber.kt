@@ -2,12 +2,39 @@ package com.dialbird.app.player
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.Build
+import java.util.Locale
 
 @Volatile
 private var cachedDecoderCap: Int? = null
+
+internal fun isSingleVdecTvCodecList(
+    codecNames: Collection<String>,
+    totalGiB: Double,
+    isTv: Boolean,
+): Boolean {
+    if (!isTv) return false
+    val hasSingleVdecVendor = codecNames.any { name ->
+        val lower = name.lowercase(Locale.US)
+        lower.startsWith("c2.mtk.") ||
+            lower.startsWith("omx.mtk.") ||
+            lower.startsWith("c2.mediatek.") ||
+            lower.startsWith("c2.amlogic.") ||
+            lower.startsWith("omx.amlogic.")
+    }
+    return hasSingleVdecVendor && (totalGiB <= 0.0 || totalGiB < 3.5)
+}
+
+/**
+ * `P0-09`: True on devices whose probed Multi-View hardware decoder cap is `<= 2` (such as
+ * MediaTek MT9689 Google TVs with a single VDEC block), enabling secondary-tile temporal
+ * decimation and conservative 2-tile defaults.
+ */
+internal fun isConstrainedMultiViewSoc(context: Context): Boolean =
+    MultiViewBudgetPolicy.probeRecommendedDecoderCap(context) <= 2
 
 private fun isNonAliasHardwareDecoder(info: MediaCodecInfo): Boolean {
     if (info.isEncoder) return false
@@ -103,10 +130,21 @@ fun MultiViewBudgetPolicy.probeRecommendedDecoderCap(context: Context): Int {
         val avcThroughputCap = probeHardwareThroughputTileCap(codecs, MediaFormat.MIMETYPE_VIDEO_AVC)
         val hevcThroughputCap = probeHardwareThroughputTileCap(codecs, MediaFormat.MIMETYPE_VIDEO_HEVC)
         val throughputTileCap = minOf(avcThroughputCap, hevcThroughputCap)
+        val isTv = runCatching {
+            context.packageManager?.hasSystemFeature(PackageManager.FEATURE_LEANBACK) == true
+        }.getOrDefault(false)
+        val hwVideoCodecNames = codecs
+            .filter { info ->
+                isNonAliasHardwareDecoder(info) &&
+                    info.supportedTypes.any { it.startsWith("video/", ignoreCase = true) }
+            }
+            .map { it.name }
 
         when {
             hardwareDecoderCap == 1 -> 1
+            hardwareDecoderCap == 2 -> 2
             memInfo.totalMem > 0L && totalGiB < 2.6 -> 2
+            isSingleVdecTvCodecList(hwVideoCodecNames, totalGiB, isTv) -> 2
             hardwareDecoderCap >= 4 && totalGiB >= 3.8 -> 4
             hardwareDecoderCap >= 3 && totalGiB >= 2.8 -> 3
             totalGiB >= 5.5 && hardwareDecoderCap == 0 -> 3

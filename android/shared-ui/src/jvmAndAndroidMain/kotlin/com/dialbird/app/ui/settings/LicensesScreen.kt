@@ -1,18 +1,21 @@
 package com.dialbird.app.ui.settings
 
-import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.ScrollableState
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -21,43 +24,51 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.LocalPlatformExtraOssComponents
+import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.dialbirdRepeatCount
 import com.dialbird.app.ui.isDpadDownKey
 import com.dialbird.app.ui.isDpadUpKey
 import com.dialbird.app.ui.isPageDownKey
 import com.dialbird.app.ui.isPageUpKey
+import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.ui.rememberViewportHeightDp
-import com.dialbird.shared.ui.generated.resources.*
-import org.jetbrains.compose.resources.stringResource
 import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.LocalIsTvDevice
-import kotlinx.coroutines.CoroutineScope
+import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.jetbrains.compose.resources.stringResource
 
 /** A licence whose full text ships in `assets/licenses/`. Names are proper names and stay untranslated. */
 enum class OssLicense(val displayName: String, val assetPath: String) {
@@ -151,68 +162,124 @@ object OpenSourceLicenses {
 private val LicensesInsetShape = RoundedCornerShape(10.dp)
 
 /**
- * TV D-pad friendly scrolling: the body is a single focusable with a visible focus ring; DPAD
- * UP/DOWN scroll it in 160 px steps and only fall through to focus search at the ends, so the
- * header/close button and the pills stay reachable.
+ * Splits long license/notice text into paragraph chunks capped at [maxChunkChars] so each
+ * [LazyColumn] item stays well below low-end TV GPU texture height limits.
  */
-private fun Modifier.tvScrollableBody(
-    tv: Boolean,
-    scrollState: ScrollState,
-    scope: CoroutineScope,
+internal fun splitLicenseParagraphs(raw: String, maxChunkChars: Int = 1500): List<String> {
+    if (raw.isEmpty()) return emptyList()
+    val normalized = raw.replace("\r\n", "\n").replace('\r', '\n')
+    val out = ArrayList<String>()
+    for (paragraph in normalized.split("\n\n")) {
+        if (paragraph.length <= maxChunkChars) {
+            out.add(paragraph)
+            continue
+        }
+        var current = StringBuilder()
+        for (line in paragraph.split('\n')) {
+            if (current.isNotEmpty() && current.length + 1 + line.length > maxChunkChars) {
+                out.add(current.toString())
+                current = StringBuilder()
+            }
+            if (line.length > maxChunkChars) {
+                if (current.isNotEmpty()) {
+                    out.add(current.toString())
+                    current = StringBuilder()
+                }
+                var start = 0
+                while (start < line.length) {
+                    val end = (start + maxChunkChars).coerceAtMost(line.length)
+                    out.add(line.substring(start, end))
+                    start = end
+                }
+            } else {
+                if (current.isNotEmpty()) current.append('\n')
+                current.append(line)
+            }
+        }
+        if (current.isNotEmpty()) {
+            out.add(current.toString())
+        }
+    }
+    return out
+}
+
+/**
+ * Shared TV D-pad and Desktop keyboard-mode scrollable container modifier.
+ * Scales scroll steps in `dp`, cancels in-flight scroll jobs to prevent animation fights, and
+ * switches to immediate `scrollBy` on key repeats.
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+internal fun Modifier.dialbirdKeyScrollable(
+    scrollableState: ScrollableState,
     focused: Boolean,
-    focusColor: Color,
     onFocused: (Boolean) -> Unit,
-): Modifier =
-    this
-        .clip(LicensesInsetShape)
+    shape: Shape = LicensesInsetShape,
+    focusableContainer: Boolean = true,
+): Modifier {
+    val isTv = LocalIsTvDevice.current
+    val isKeyboard = LocalInputModeManager.current.inputMode == InputMode.Keyboard
+    val keyNavEnabled = isTv || isKeyboard
+    val density = LocalDensity.current
+    val lineStepPx = with(density) { 80.dp.toPx() }
+    val pageStepPx = with(density) { 320.dp.toPx() }
+    val scope = rememberCoroutineScope()
+    val scrollJobRef = remember { arrayOfNulls<Job>(1) }
+    val focusColor = ClubhouseFocus
+
+    return this
+        .clip(shape)
         .border(
-            width = if (tv && focused) 2.dp else 0.dp,
-            color = if (tv && focused) focusColor else Color.Transparent,
-            shape = LicensesInsetShape,
+            width = if (keyNavEnabled && focusableContainer && focused) 2.dp else 0.dp,
+            color = if (keyNavEnabled && focusableContainer && focused) focusColor else Color.Transparent,
+            shape = shape,
         )
-        .padding(if (tv) 6.dp else 0.dp)
+        .padding(if (keyNavEnabled && focusableContainer) 6.dp else 0.dp)
         .then(
-            if (tv) {
+            if (keyNavEnabled) {
                 Modifier
-                    .onFocusChanged { onFocused(it.isFocused) }
-                    .focusable()
+                    .then(
+                        if (focusableContainer) {
+                            Modifier
+                                .onFocusChanged { onFocused(it.isFocused) }
+                                .focusable()
+                        } else {
+                            Modifier
+                        },
+                    )
                     .onPreviewKeyEvent { ev ->
                         if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                        when {
-                            ev.isDpadDownKey() -> if (scrollState.value < scrollState.maxValue) {
-                                scope.launch { scrollState.animateScrollTo((scrollState.value + 160).coerceAtMost(scrollState.maxValue)) }
-                                true
-                            } else false
-                            ev.isDpadUpKey() -> if (scrollState.value > 0) {
-                                scope.launch { scrollState.animateScrollTo((scrollState.value - 160).coerceAtLeast(0)) }
-                                true
-                            } else false
-                            ev.isPageDownKey() -> {
-                                scope.launch { scrollState.animateScrollTo((scrollState.value + 640).coerceAtMost(scrollState.maxValue)) }
-                                true
+                        val delta = when {
+                            ev.isDpadDownKey() -> if (scrollableState.canScrollForward) lineStepPx else null
+                            ev.isDpadUpKey() -> if (scrollableState.canScrollBackward) -lineStepPx else null
+                            ev.isPageDownKey() -> if (scrollableState.canScrollForward) pageStepPx else null
+                            ev.isPageUpKey() -> if (scrollableState.canScrollBackward) -pageStepPx else null
+                            else -> null
+                        } ?: return@onPreviewKeyEvent false
+                        scrollJobRef[0]?.cancel()
+                        val isRepeat = ev.dialbirdRepeatCount > 0
+                        scrollJobRef[0] = scope.launch {
+                            if (isRepeat) {
+                                scrollableState.scrollBy(delta)
+                            } else {
+                                scrollableState.animateScrollBy(delta)
                             }
-                            ev.isPageUpKey() -> {
-                                scope.launch { scrollState.animateScrollTo((scrollState.value - 640).coerceAtLeast(0)) }
-                                true
-                            }
-                            else -> false
                         }
+                        true
                     }
-            } else Modifier
+            } else {
+                Modifier
+            },
         )
-        .verticalScroll(scrollState)
+}
 
 /** Settings -> Help -> Open-source licences. */
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun OpenSourceLicensesDialog(onDismiss: () -> Unit) {
     var openAsset by remember { mutableStateOf<String?>(null) }
-    val asset = openAsset
-    if (asset != null) {
-        LicenseTextDialog(assetPath = asset, onBack = { openAsset = null })
-        return
-    }
     val tv = LocalIsTvDevice.current
+    val isKeyboard = LocalInputModeManager.current.inputMode == InputMode.Keyboard
     val extraComponents = LocalPlatformExtraOssComponents.current
     val activeComponents = remember(extraComponents) { OpenSourceLicenses.activeComponents(extraComponents) }
     val groupedByLicense = remember(activeComponents) { OpenSourceLicenses.byLicense(activeComponents) }
@@ -222,45 +289,98 @@ fun OpenSourceLicensesDialog(onDismiss: () -> Unit) {
             includeLgpl3GplReference = true,
         )
     }
-    val scrollState = rememberScrollState()
-    val scrollScope = rememberCoroutineScope()
-    var bodyFocused by remember { mutableStateOf(false) }
-    val focusRing = ClubhouseFocus
-    val maxBodyHeight = (rememberViewportHeightDp() * 0.55f).dp
+    val listState = rememberLazyListState()
+    val focusRestore = rememberTvFocusRestoreScope()
+    val closeFocus = remember { FocusRequester() }
+    val maxBodyHeight = (rememberViewportHeightDp() * 0.68f).dp
+
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = openAsset != null,
+        restoreTargetProvider = { focusRestore.restoreTarget() },
+        fallbackTarget = closeFocus,
+        enabled = tv || isKeyboard,
+    )
+
     AdaptiveDialogScaffold(
         title = stringResource(Res.string.settings_licenses_title),
         onDismissRequest = onDismiss,
         maxWidth = 620.dp,
+        closeFocusRequester = closeFocus,
         autoFocusCloseOnTv = true,
     ) {
-        Text(stringResource(Res.string.settings_licenses_intro), color = DialbirdTextMuted, fontSize = 13.sp)
-        Column(
+        // Place intro, component groups, and license text pills in one LazyColumn so compact/landscape
+        // viewports never crush the component list and returning from LicenseTextDialog preserves scroll.
+        LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false)
                 .heightIn(max = maxBodyHeight)
-                .tvScrollableBody(tv, scrollState, scrollScope, bodyFocused, focusRing) { bodyFocused = it },
+                .dialbirdKeyScrollable(
+                    scrollableState = listState,
+                    focused = false,
+                    onFocused = {},
+                    focusableContainer = false,
+                ),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            item(key = "licenses_intro") {
+                Text(stringResource(Res.string.settings_licenses_intro), color = DialbirdTextMuted, fontSize = 13.sp)
+            }
             for ((license, items) in groupedByLicense) {
+                item(key = "lic_hdr_${license.name}") {
+                    Text(
+                        license.displayName,
+                        color = DialbirdGold,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        modifier = Modifier.padding(top = 6.dp).semantics { heading() },
+                    )
+                }
+                items(
+                    items = items,
+                    key = { "lic_comp_${license.name}_${it.name}" },
+                    contentType = { "oss_component" },
+                ) { component ->
+                    Text(
+                        "• ${component.name}",
+                        color = DialbirdWhite,
+                        fontSize = 13.sp,
+                        style = TextStyle(textDirection = TextDirection.Ltr),
+                    )
+                }
+            }
+            item(key = "licenses_view_text_hdr") {
                 Text(
-                    license.displayName,
-                    color = DialbirdGold,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp,
-                    modifier = Modifier.padding(top = 6.dp).semantics { heading() },
+                    stringResource(Res.string.settings_licenses_view_text),
+                    color = DialbirdTextMuted,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(top = 8.dp),
                 )
-                for (c in items) {
-                    Text("• ${c.name}", color = DialbirdWhite, fontSize = 13.sp, style = TextStyle(textDirection = TextDirection.Ltr))
+            }
+            item(key = "licenses_pills") {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    for (path in assetPaths) {
+                        val focusKey = "lic_asset_$path"
+                        DialbirdActionPill(
+                            label = licenseAssetTitle(path),
+                            focusRequester = focusRestore.rememberRequester(focusKey),
+                        ) {
+                            focusRestore.mark(focusKey)
+                            openAsset = path
+                        }
+                    }
                 }
             }
         }
-        Text(stringResource(Res.string.settings_licenses_view_text), color = DialbirdTextMuted, fontSize = 12.sp)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (path in assetPaths) {
-                DialbirdActionPill(licenseAssetTitle(path)) { openAsset = path }
-            }
-        }
+    }
+
+    // Overlay LicenseTextDialog without unmounting OpenSourceLicensesDialog so scroll & focus survive Back.
+    openAsset?.let { asset ->
+        LicenseTextDialog(assetPath = asset, onBack = { openAsset = null })
     }
 }
 
@@ -272,48 +392,68 @@ private fun licenseAssetTitle(assetPath: String): String = when (assetPath) {
         ?: stringResource(Res.string.settings_licenses_title)
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun LicenseTextDialog(assetPath: String, onBack: () -> Unit) {
     val platformUi = LocalDialbirdPlatformUi.current
     val tv = LocalIsTvDevice.current
-    val scrollState = rememberScrollState()
-    val scrollScope = rememberCoroutineScope()
+    val isKeyboard = LocalInputModeManager.current.inputMode == InputMode.Keyboard
+    val listState = rememberLazyListState()
     var bodyFocused by remember { mutableStateOf(false) }
     val bodyFocus = remember { FocusRequester() }
-    val focusRing = ClubhouseFocus
     val maxBodyHeight = (rememberViewportHeightDp() * 0.65f).dp
     val text by produceState<String?>(initialValue = null, assetPath, platformUi) {
         value = withContext(Dispatchers.IO) {
             runCatching { platformUi.readAssetText(assetPath) }.getOrDefault("")
         }
     }
+    val paragraphs = remember(text) {
+        val loaded = text
+        if (loaded.isNullOrEmpty()) emptyList() else splitLicenseParagraphs(loaded)
+    }
     val title = licenseAssetTitle(assetPath)
     AdaptiveDialogScaffold(
         title = title,
         onDismissRequest = onBack,
         maxWidth = 720.dp,
-        initialFocusRequester = if (tv) bodyFocus else null,
+        initialFocusRequester = if (tv || isKeyboard) bodyFocus else null,
     ) {
         val loaded = text
-        Column(
+        LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false)
                 .heightIn(max = maxBodyHeight)
                 .focusRequester(bodyFocus)
-                .tvScrollableBody(tv, scrollState, scrollScope, bodyFocused, focusRing) { bodyFocused = it },
+                .dialbirdKeyScrollable(
+                    scrollableState = listState,
+                    focused = bodyFocused,
+                    onFocused = { bodyFocused = it },
+                ),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             when {
-                loaded == null -> Text(stringResource(Res.string.settings_licenses_loading), color = DialbirdTextMuted)
-                loaded.isEmpty() -> Text(stringResource(Res.string.settings_licenses_unavailable), color = DialbirdTextMuted)
-                else -> Text(
-                    loaded,
-                    color = DialbirdWhite,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    lineHeight = 15.sp,
-                    style = TextStyle(textDirection = TextDirection.Ltr),
-                )
+                loaded == null -> item(key = "lic_loading") {
+                    Text(stringResource(Res.string.settings_licenses_loading), color = DialbirdTextMuted)
+                }
+                loaded.isEmpty() -> item(key = "lic_unavailable") {
+                    Text(stringResource(Res.string.settings_licenses_unavailable), color = DialbirdTextMuted)
+                }
+                else -> itemsIndexed(
+                    items = paragraphs,
+                    key = { idx, _ -> "lic_p_$idx" },
+                    contentType = { _, _ -> "lic_paragraph" },
+                ) { _, paragraph ->
+                    Text(
+                        paragraph,
+                        color = DialbirdWhite,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        style = TextStyle(textDirection = TextDirection.Ltr),
+                    )
+                }
             }
         }
         Text(stringResource(Res.string.settings_licenses_scroll_hint), color = DialbirdTextMuted, fontSize = 12.sp)

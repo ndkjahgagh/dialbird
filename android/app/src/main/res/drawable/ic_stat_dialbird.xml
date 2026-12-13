@@ -1,17 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Dialbird Play. The host supplies the notification tint. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
-    android:viewportWidth="24"
-    android:viewportHeight="24">
-    <path
-        android:fillColor="@android:color/transparent"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeWidth="1.9"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:pathData="M4,4.5h16a2,2 0,0 1,2 2v10a2,2 0,0 1,-2 2H4a2,2 0,0 1,-2 -2v-10a2,2 0,0 1,2 -2z M8,21h8" />
-    <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M10,8l6,3.5l-6,3.5z" />
+    android:viewportWidth="112"
+    android:viewportHeight="112">
+    <group
+        android:pivotX="56"
+        android:pivotY="56"
+        android:scaleX="0.90"
+        android:scaleY="0.90">
+        <path
+            android:fillColor="#FFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M48 26.2C74 26.2 86 27.1 88.5 43.6L102.5 50.2Q106.8 52.4 102.6 55.2L88.8 62.2C88.6 84.8 83.2 89.9 50 89.9C15.5 89.9 10.6 84.4 10.6 58.9C10.6 33.4 15.2 26.2 48 26.2Z M36.3 48C36.3 43.8 39.8 41.8 43.4 44L61.3 54.7Q67.8 58.7 61.3 62.7L43.4 73.4C39.8 75.6 36.3 73.7 36.3 69.4Z M72.2 42.1a4.9 4.9 0 1 0 9.8 0a4.9 4.9 0 1 0-9.8 0Z" />
+        <path
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="7"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:pathData="M11.6 18.9L32.5 31.8L22 7.6" />
+        <path
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="6.2"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:pathData="M34.5 87L28.7 104.7M21 101.1L30.9 96.4L38.6 101.4M63.4 87L69.6 104.7M60.1 101.6L66.7 96.4L77.1 101.3" />
+    </group>
 </vector>

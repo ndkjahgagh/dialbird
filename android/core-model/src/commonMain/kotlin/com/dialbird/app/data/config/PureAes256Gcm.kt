@@ -4,7 +4,8 @@ import okio.IOException
 
 /**
  * Pure-Kotlin NIST FIPS-197 (AES-256) + SP 800-38D (GCM, 128-bit tag, 96-bit IV) fallback used on
- * Apple targets when Swift CryptoKit delegate has not been registered yet (e.g. K/N unit tests).
+ * Apple targets when no native Swift CryptoKit delegate is registered (e.g. standalone K/N tests)
+ * or when a legacy [AppleAesGcmDelegate] without [AppleAesGcmAadDelegate] receives non-empty AAD.
  */
 internal object PureAes256Gcm {
     private val SBOX = intArrayOf(
@@ -56,21 +57,28 @@ internal object PureAes256Gcm {
         return w
     }
 
-    private fun xtime(b: Int): Int = ((b shl 1) xor (if ((b and 0x80) != 0) 0x1b else 0)) and 0xFF
+    private fun xtime(b: Int): Int {
+        val mask = -((b ushr 7) and 1)
+        return ((b shl 1) xor (0x1b and mask)) and 0xFF
+    }
 
     private fun encryptBlock(w: IntArray, input: ByteArray): ByteArray {
         val s = IntArray(16) { input[it].toInt() and 0xFF }
-        addRoundKey(s, w, 0)
-        for (round in 1 until 14) {
+        return try {
+            addRoundKey(s, w, 0)
+            for (round in 1 until 14) {
+                for (i in 0 until 16) s[i] = SBOX[s[i]]
+                shiftRows(s)
+                mixColumns(s)
+                addRoundKey(s, w, round * 4)
+            }
             for (i in 0 until 16) s[i] = SBOX[s[i]]
             shiftRows(s)
-            mixColumns(s)
-            addRoundKey(s, w, round * 4)
+            addRoundKey(s, w, 14 * 4)
+            ByteArray(16) { s[it].toByte() }
+        } finally {
+            s.fill(0)
         }
-        for (i in 0 until 16) s[i] = SBOX[s[i]]
-        shiftRows(s)
-        addRoundKey(s, w, 14 * 4)
-        return ByteArray(16) { s[it].toByte() }
     }
 
     private fun addRoundKey(s: IntArray, w: IntArray, offset: Int) {
@@ -104,71 +112,87 @@ internal object PureAes256Gcm {
     private fun gfMul(x: ByteArray, h: ByteArray): ByteArray {
         val z = ByteArray(16)
         val v = h.copyOf()
-        for (i in 0 until 128) {
-            val bit = (x[i ushr 3].toInt() ushr (7 - (i and 7))) and 1
-            if (bit == 1) {
-                for (j in 0 until 16) z[j] = (z[j].toInt() xor v[j].toInt()).toByte()
+        try {
+            for (i in 0 until 128) {
+                val bitMask = -((x[i ushr 3].toInt() ushr (7 - (i and 7))) and 1)
+                for (j in 0 until 16) {
+                    z[j] = (z[j].toInt() xor (v[j].toInt() and bitMask)).toByte()
+                }
+                val lsbMask = -(v[15].toInt() and 1)
+                var carry = 0
+                for (j in 0 until 16) {
+                    val b = v[j].toInt() and 0xFF
+                    v[j] = ((b ushr 1) or carry).toByte()
+                    carry = (b and 1) shl 7
+                }
+                v[0] = (v[0].toInt() xor (0xE1 and lsbMask)).toByte()
             }
-            val lsb = v[15].toInt() and 1
-            var carry = 0
-            for (j in 0 until 16) {
-                val b = v[j].toInt() and 0xFF
-                v[j] = ((b ushr 1) or carry).toByte()
-                carry = (b and 1) shl 7
-            }
-            if (lsb == 1) {
-                v[0] = (v[0].toInt() xor 0xE1).toByte()
-            }
+            return z
+        } finally {
+            v.fill(0)
         }
-        return z
     }
 
     private fun ghash(h: ByteArray, aad: ByteArray, data: ByteArray): ByteArray {
         var y = ByteArray(16)
-        fun updateBlocks(src: ByteArray) {
-            var offset = 0
-            while (offset < src.size) {
-                val len = minOf(16, src.size - offset)
-                for (i in 0 until len) {
-                    y[i] = (y[i].toInt() xor src[offset + i].toInt()).toByte()
-                }
-                y = gfMul(y, h)
-                offset += 16
-            }
-        }
-        updateBlocks(aad)
-        updateBlocks(data)
         val lenBlock = ByteArray(16)
-        val aadBits = aad.size.toLong() * 8L
-        val dataBits = data.size.toLong() * 8L
-        for (i in 0 until 8) {
-            lenBlock[i] = ((aadBits ushr (56 - i * 8)) and 0xFFL).toByte()
-            lenBlock[8 + i] = ((dataBits ushr (56 - i * 8)) and 0xFFL).toByte()
+        try {
+            fun updateBlocks(src: ByteArray) {
+                var offset = 0
+                while (offset < src.size) {
+                    val len = minOf(16, src.size - offset)
+                    for (i in 0 until len) {
+                        y[i] = (y[i].toInt() xor src[offset + i].toInt()).toByte()
+                    }
+                    val next = gfMul(y, h)
+                    y.fill(0)
+                    y = next
+                    offset += 16
+                }
+            }
+            updateBlocks(aad)
+            updateBlocks(data)
+            val aadBits = aad.size.toLong() * 8L
+            val dataBits = data.size.toLong() * 8L
+            for (i in 0 until 8) {
+                lenBlock[i] = ((aadBits ushr (56 - i * 8)) and 0xFFL).toByte()
+                lenBlock[8 + i] = ((dataBits ushr (56 - i * 8)) and 0xFFL).toByte()
+            }
+            updateBlocks(lenBlock)
+            return y
+        } finally {
+            lenBlock.fill(0)
         }
-        updateBlocks(lenBlock)
-        return y
     }
 
     private fun gctr(w: IntArray, icb: ByteArray, input: ByteArray): ByteArray {
         if (input.isEmpty()) return ByteArray(0)
         val out = ByteArray(input.size)
         val cb = icb.copyOf()
-        var offset = 0
-        while (offset < input.size) {
-            val stream = encryptBlock(w, cb)
-            val len = minOf(16, input.size - offset)
-            for (i in 0 until len) {
-                out[offset + i] = (input[offset + i].toInt() xor stream[i].toInt()).toByte()
+        try {
+            var offset = 0
+            while (offset < input.size) {
+                val stream = encryptBlock(w, cb)
+                try {
+                    val len = minOf(16, input.size - offset)
+                    for (i in 0 until len) {
+                        out[offset + i] = (input[offset + i].toInt() xor stream[i].toInt()).toByte()
+                    }
+                } finally {
+                    stream.fill(0)
+                }
+                offset += 16
+                // inc32 on last 4 bytes big-endian
+                for (k in 15 downTo 12) {
+                    val next = (cb[k].toInt() and 0xFF) + 1
+                    cb[k] = next.toByte()
+                    if ((next and 0x100) == 0) break
+                }
             }
-            offset += 16
-            // inc32 on last 4 bytes big-endian
-            for (k in 15 downTo 12) {
-                val next = (cb[k].toInt() and 0xFF) + 1
-                cb[k] = next.toByte()
-                if ((next and 0x100) == 0) break
-            }
+            return out
+        } finally {
+            cb.fill(0)
         }
-        return out
     }
 
     private fun initialCounter(iv: ByteArray): ByteArray {
@@ -189,15 +213,35 @@ internal object PureAes256Gcm {
 
     fun seal(keyBytes: ByteArray, iv: ByteArray, plaintext: ByteArray, aad: ByteArray = ByteArray(0)): ByteArray {
         val w = expandKey256(keyBytes)
-        val h = encryptBlock(w, ByteArray(16))
-        val j0 = initialCounter(iv)
-        val ciphertext = gctr(w, inc32Copy(j0), plaintext)
-        val s = ghash(h, aad, ciphertext)
-        val tag = gctr(w, j0, s)
-        return ciphertext + tag
+        var h: ByteArray? = null
+        var j0: ByteArray? = null
+        var icb: ByteArray? = null
+        var s: ByteArray? = null
+        var tagMask: ByteArray? = null
+        try {
+            h = encryptBlock(w, ByteArray(16))
+            j0 = initialCounter(iv)
+            icb = inc32Copy(j0)
+            val ciphertext = gctr(w, icb, plaintext)
+            s = ghash(h, aad, ciphertext)
+            tagMask = gctr(w, j0, s)
+            val out = ByteArray(ciphertext.size + tagMask.size)
+            ciphertext.copyInto(out, 0)
+            tagMask.copyInto(out, ciphertext.size)
+            return out
+        } finally {
+            w.fill(0)
+            h?.fill(0)
+            j0?.fill(0)
+            icb?.fill(0)
+            s?.fill(0)
+            tagMask?.fill(0)
+        }
     }
 
     fun open(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray, aad: ByteArray = ByteArray(0)): ByteArray {
+        require(keyBytes.size == 32) { "Expected 32-byte AES-256 key" }
+        require(iv.size == 12) { "Expected 12-byte GCM IV" }
         if (ciphertextWithTag.size < 16) {
             throw IOException("Corrupted sealed stream reference")
         }
@@ -205,17 +249,32 @@ internal object PureAes256Gcm {
         val ciphertext = ciphertextWithTag.copyOfRange(0, cipherLen)
         val tag = ciphertextWithTag.copyOfRange(cipherLen, ciphertextWithTag.size)
         val w = expandKey256(keyBytes)
-        val h = encryptBlock(w, ByteArray(16))
-        val j0 = initialCounter(iv)
-        val s = ghash(h, aad, ciphertext)
-        val expectedTag = gctr(w, j0, s)
-        var diff = 0
-        for (i in 0 until 16) {
-            diff = diff or (tag[i].toInt() xor expectedTag[i].toInt())
+        var h: ByteArray? = null
+        var j0: ByteArray? = null
+        var icb: ByteArray? = null
+        var s: ByteArray? = null
+        var tagMask: ByteArray? = null
+        try {
+            h = encryptBlock(w, ByteArray(16))
+            j0 = initialCounter(iv)
+            s = ghash(h, aad, ciphertext)
+            tagMask = gctr(w, j0, s)
+            var diff = 0
+            for (i in 0 until 16) {
+                diff = diff or (tag[i].toInt() xor tagMask[i].toInt())
+            }
+            if (diff != 0) {
+                throw IOException("Could not decrypt stream reference; re-sync source")
+            }
+            icb = inc32Copy(j0)
+            return gctr(w, icb, ciphertext)
+        } finally {
+            w.fill(0)
+            h?.fill(0)
+            j0?.fill(0)
+            icb?.fill(0)
+            s?.fill(0)
+            tagMask?.fill(0)
         }
-        if (diff != 0) {
-            throw IOException("Could not decrypt stream reference; re-sync source")
-        }
-        return gctr(w, inc32Copy(j0), ciphertext)
     }
 }

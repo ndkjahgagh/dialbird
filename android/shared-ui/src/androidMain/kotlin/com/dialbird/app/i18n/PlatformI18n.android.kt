@@ -7,8 +7,17 @@ import androidx.core.text.TextUtilsCompat
 import java.util.Locale
 
 actual object PlatformI18n {
+    private fun resolveAndroidLocale(languageTag: String): Locale {
+        val tag = languageTag.trim()
+        return if (tag.isEmpty() || tag.equals("system", ignoreCase = true) || tag.equals("default", ignoreCase = true)) {
+            Locale.getDefault()
+        } else {
+            Locale.forLanguageTag(tag)
+        }
+    }
+
     actual fun isRtlLocale(languageTag: String): Boolean = runCatching {
-        val locale = Locale.forLanguageTag(languageTag)
+        val locale = resolveAndroidLocale(languageTag)
         TextUtilsCompat.getLayoutDirectionFromLocale(locale) == View.LAYOUT_DIRECTION_RTL
     }.getOrDefault(false)
 
@@ -17,7 +26,7 @@ actual object PlatformI18n {
         skeleton: String,
         fallbackPattern: String,
     ): String = runCatching {
-        val locale = Locale.forLanguageTag(languageTag)
+        val locale = resolveAndroidLocale(languageTag)
         DateFormat.getBestDateTimePattern(locale, skeleton)
     }.getOrNull().orEmpty().ifBlank { fallbackPattern }
 

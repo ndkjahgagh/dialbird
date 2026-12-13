@@ -63,7 +63,7 @@ final class TopShelfContentProvider: TVTopShelfContentProvider {
                 return item
             }
             let section = TVTopShelfItemCollection(items: items)
-            section.title = NSLocalizedString("nav_favorites", comment: "")
+            section.title = Self.localized("nav_favorites")
             sections.append(section)
         }
 
@@ -85,7 +85,7 @@ final class TopShelfContentProvider: TVTopShelfContentProvider {
                 return item
             }
             let section = TVTopShelfItemCollection(items: items)
-            section.title = NSLocalizedString("home_continue_watching_title", comment: "")
+            section.title = Self.localized("home_continue_watching_title")
             sections.append(section)
         }
 
@@ -110,7 +110,7 @@ final class TopShelfContentProvider: TVTopShelfContentProvider {
                 return item
             }
             let section = TVTopShelfItemCollection(items: items)
-            section.title = NSLocalizedString("sports_live_now", comment: "")
+            section.title = Self.localized("sports_live_now")
             sections.append(section)
         }
 
@@ -129,6 +129,15 @@ final class TopShelfContentProvider: TVTopShelfContentProvider {
         let section = TVTopShelfItemCollection(items: [homeItem])
         section.title = "Dialbird"
         return TVTopShelfSectionedContent(sections: [section])
+    }
+
+    private static func localized(_ key: String) -> String {
+        NSLocalizedString(
+            key,
+            tableName: "TopShelf",
+            bundle: Bundle(for: TopShelfContentProvider.self),
+            comment: ""
+        )
     }
 
     private static func validatedHttpImageUrl(_ raw: String) -> URL? {

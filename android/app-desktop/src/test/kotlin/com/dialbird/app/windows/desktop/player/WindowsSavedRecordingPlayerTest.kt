@@ -80,16 +80,23 @@ class WindowsSavedRecordingPlayerTest {
             assertEquals(workers, pool.corePoolSize)
             assertEquals(workers, pool.maximumPoolSize)
             assertTrue(pool.allowsCoreThreadTimeOut())
-            repeat(workers) {
-                pool.execute {
+            val tasks = List(workers) {
+                pool.submit {
                     started.countDown()
-                    release.await(30, TimeUnit.SECONDS)
+                    check(release.await(30, TimeUnit.SECONDS)) { "Proxy worker timed out before release" }
                 }
             }
             assertTrue("all proxy workers run concurrently", started.await(10, TimeUnit.SECONDS))
-        } finally {
             release.countDown()
-            pool.shutdownNow()
+            tasks.forEach { it.get(5, TimeUnit.SECONDS) }
+        } finally {
+            // Let released workers leave the latch before interrupting any stalled tasks.
+            release.countDown()
+            pool.shutdown()
+            if (!pool.awaitTermination(5, TimeUnit.SECONDS)) {
+                pool.shutdownNow()
+                assertTrue("proxy workers terminate after shutdown", pool.awaitTermination(5, TimeUnit.SECONDS))
+            }
         }
     }
 }

@@ -262,7 +262,9 @@
     },
     "libudfread": {
       "repository": "https://code.videolan.org/videolan/libudfread",
-      "references": []
+      "references": [
+        "libbluray-1.4.0-subproject"
+      ]
     },
     "fribidi": {
       "repository": "https://github.com/fribidi/fribidi",
@@ -420,7 +422,9 @@
     },
     "rust-stdlib": {
       "repository": "https://github.com/rust-lang/rust",
-      "references": []
+      "references": [
+        "libdovi-build-3.3.2-nightly-toolchain"
+      ]
     },
     "libunibreak": {
       "repository": "https://github.com/adah1972/libunibreak",

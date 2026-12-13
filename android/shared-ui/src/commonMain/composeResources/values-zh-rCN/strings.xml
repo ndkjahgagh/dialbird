@@ -107,7 +107,6 @@
     <string name="common_replay">回放</string>
     <string name="common_new">新内容</string>
     <string name="common_offline">离线</string>
-    <string name="common_offline_title">离线</string>
     <string name="common_active">正常</string>
     <string name="common_active_title">正常</string>
     <string name="common_upcoming">即将播出</string>
@@ -194,9 +193,7 @@
     <string name="onboarding_title_favorite_teams">关注球队</string>
     <string name="onboarding_title_connect_provider">连接服务商</string>
     <string name="onboarding_skip_setup">跳过设置</string>
-    <string name="onboarding_back_with_arrow">%1$s 返回</string>
-    <string name="onboarding_get_started_with_arrow">开始设置 %1$s</string>
-    <string name="onboarding_continue_with_arrow">继续 %1$s</string>
+    <string name="onboarding_get_started">开始设置</string>
     <string name="onboarding_finish_setup">完成设置</string>
     <string name="onboarding_welcome_heading">设置您的电视指南</string>
     <string name="onboarding_welcome_body_1">选择您关注的本地电视台、联赛和球队，然后连接您的服务商即可观看直播频道和体育回放。</string>
@@ -241,7 +238,6 @@
     <string name="guide_no_favorites_title">暂无收藏频道</string>
     <string name="guide_no_group_channels_title">此分组中暂无频道</string>
     <string name="guide_no_channels_title">暂无可用频道</string>
-    <string name="guide_loading_channels_body">您的播放源正在更新节目单。</string>
     <string name="guide_no_favorites_body">点击频道旁的星标即可将其收藏至此处。</string>
     <string name="guide_no_group_channels_body">请选择其他分组或返回全部频道。</string>
     <string name="guide_no_channels_body">请同步播放源以刷新频道列表。</string>
@@ -397,7 +393,6 @@
     <string name="sports_choose_broadcast">选择转播</string>
     <string name="sports_active_check">✓ 正常</string>
     <string name="sports_recommended_badge">推荐</string>
-    <string name="sports_recommended_title">推荐</string>
     <string name="sports_broadcast_fallback">转播</string>
     <string name="sports_no_upcoming_for_team">暂无 %1$s 的后续赛程。</string>
     <string name="sports_status_postponed">已推迟</string>
@@ -454,10 +449,7 @@
     <string name="player_stats_header">详细统计信息</string>
     <string name="player_stats_sampling">正在采样视频流…</string>
     <string name="player_stats_video_line">视频：%1$s @ %2$s · %3$s%4$s</string>
-    <string name="player_stats_audio_prefix">音频：%1$s</string>
     <string name="player_stats_buffer_line">缓冲：%1$s · 丢帧：%2$d%3$s%4$s</string>
-    <string name="player_brightness_hud">亮度 %1$d%</string>
-    <string name="player_volume_hud">音量 %1$d%</string>
     <string name="player_stall_prompt">视频流缓冲缓慢 — 请选择恢复操作</string>
     <string name="player_view_recordings">查看录制</string>
     <string name="player_retry_now">立即重试</string>
@@ -496,7 +488,6 @@
     <string name="player_audio_sync_label">音频同步 · %1$d ms</string>
     <string name="player_caption_style_pct">字幕样式 · %1$d%</string>
     <string name="player_caption_bg_pct">字幕背景 · %1$d%</string>
-    <string name="player_caption_edge_offset">字幕描边与偏移</string>
     <string name="player_video_decoder">视频解码器</string>
     <string name="player_try_backup_feed">尝试备用线路</string>
     <string name="player_audio_tracks">音轨</string>
@@ -519,7 +510,6 @@
     <string name="multiview_choose_channels">选择频道</string>
     <string name="multiview_autofill_sports">自动填充体育频道</string>
     <string name="multiview_load_saved_preset">加载已保存预设 (%1$d)</string>
-    <string name="multiview_layout_2split">二分屏</string>
     <string name="multiview_layout_2x2">2x2 四分屏</string>
     <string name="multiview_layout_1plus3">1+3 侧栏分屏</string>
     <string name="multiview_fullscreen">全屏</string>
@@ -619,7 +609,7 @@
     <string name="recordings_storage_internal_summary">保存到内部存储，占用 1 个服务商连接。</string>
     <string name="recordings_storage_external_summary">保存到外部文件夹 (%1$s)，占用 1 个服务商连接。</string>
     <string name="recordings_preemption_warning">此账号已达并发流上限。录制 %1$s 将停止当前直播播放。</string>
-    <string name="recordings_android15_limit_note">Android 将每日后台录制总时长限制为 6 小时。打开应用可重置配额。</string>
+    <string name="recordings_android15_limit_note">后台录制以前台服务方式运行。请在 Android 电池设置中将 Dialbird 设为不受限制，以确保长时间录制不中断。</string>
     <string name="recordings_alarm_permission_prompt">请在 Android 设置中允许“闹钟和提醒”权限，以便 Dialbird 准时开始录制。</string>
     <string name="recordings_allow_scheduled">允许预约录制</string>
     <string name="recordings_alarm_settings_fallback">打开 Android 设置 · 应用 · 特殊应用权限 · 闹钟和提醒。</string>
@@ -850,7 +840,7 @@
     <string name="settings_privacy_b4">在设置中移除播放源即可删除该播放源的信息。在 Android 上，您可以在设置中清除 Dialbird 的存储空间以删除本地记录。在桌面设备上，请关闭 Dialbird 并删除其本地数据文件夹。您自行保存或分享的副本须单独删除。服务商和 ESPN 将依据各自的隐私政策管理其收到的数据。</string>
     <string name="settings_privacy_b5">您提交的反馈会存储在私密支持收件箱中。可选诊断信息包括应用版本、Android API 级别或桌面 Java 版本，以及带时间戳的近期事件代码，其中可能包含失败原因。如需申请删除，请保留工单编号。</string>
     <string name="settings_privacy_h5">隐私咨询</string>
-    <string name="settings_privacy_b6">Dialbird 为本政策的发布方。请使用在线隐私表单联系发布方或请求删除先前的咨询记录。该表单会在托管于 Sites 的私密支持数据库中保存您的回复邮箱、留言、提交时间及编号，仅用于回复您的咨询。请保存确认页面显示的编号。请勿在留言中包含服务商密码、播放列表链接或账号令牌。</string>
+    <string name="settings_privacy_b6">Dialbird 为本政策的发布方。请使用在线隐私表单联系发布方或请求删除先前的咨询记录。该表单会在由表单服务提供商托管的私密支持数据库中保存您的回复邮箱、留言、提交时间及编号，仅用于回复您的咨询。请保存确认页面显示的编号。请勿在留言中包含服务商密码、播放列表链接或账号令牌。</string>
     <string name="settings_privacy_open_public">打开公开隐私政策</string>
     <string name="settings_privacy_contact">联系 Dialbird</string>
     <string name="settings_privacy_browser_unavailable">请在浏览器中打开显示的地址。</string>
@@ -997,7 +987,7 @@
     <string name="parental_already_enabled">家长控制已处于开启状态。</string>
     <string name="parental_pin_digit_requirement">请使用 4 至 8 位数字。</string>
     <string name="parental_incorrect_pin">PIN 不正确。</string>
-    <string name="parental_store_integrity_failed">无法验证此电脑上的家长控制数据（数据已被移动、从其他 Windows 帐户或电脑复制，或在 Dialbird 之外被修改），因此任何 PIN 都无法解锁。要重置家长控制，请关闭 Dialbird，删除 Dialbird 数据文件夹中的 parental-prefs.json，并从 prefs.json 中移除 parental_store_sealed 条目，然后设置新的 PIN。</string>
+    <string name="parental_store_integrity_failed">无法验证此电脑上的家长控制数据（数据已被移动、从其他用户帐户或电脑复制，或在 Dialbird 之外被修改），因此任何 PIN 都无法解锁。要重置家长控制，请关闭 Dialbird，清除 Dialbird 数据文件夹中已保存的家长控制文件，然后设置新的 PIN。</string>
     <string name="parental_update_failed">无法更新家长控制设置。</string>
     <string name="parental_access_required">需要家长权限。</string>
     <string name="parental_access_required_channel">观看此频道需要家长权限。</string>
@@ -1063,9 +1053,6 @@
     <string name="caption_edge_drop_shadow">投影</string>
     <string name="caption_timing_offset">字幕时间偏移 (%1$s)</string>
     <string name="caption_timing_offset_sub">提前或延后隐藏式字幕以匹配音频</string>
-    <string name="caption_offset_plus_half_s">+0.5秒</string>
-    <string name="caption_offset_plus_1s">+1秒</string>
-    <string name="caption_offset_plus_2s">+2秒</string>
 
     <!-- Notifications -->
     <string name="notif_bg_audio_channel_name">后台直播音频</string>
@@ -1181,7 +1168,7 @@
     <string name="err_external_insecure_creds">若要在其他播放器中打开含凭据的视频流，请使用 HTTPS 播放源。</string>
     <string name="err_external_unavailable">没有可用的兼容外部视频播放器。</string>
     <string name="err_external_disclosure_required">请先确认外部播放器提示，然后再在其他应用中打开此视频流。</string>
-    <string name="settings_afr_subtitle_desktop">在 Windows 上将显示器刷新率与视频匹配。仅无缝切换只会在当前刷新率导致画面抖动时，以当前分辨率更改刷新率；始终匹配会始终切换到最接近的刷新率。</string>
+    <string name="settings_afr_subtitle_desktop">在桌面端将显示器刷新率与视频匹配。仅无缝切换只会在当前刷新率导致画面抖动时，以当前分辨率更改刷新率；始终匹配会始终切换到最接近的刷新率。</string>
     <string name="err_external_player_not_found_desktop">未找到 mpv 或 VLC 播放器。请安装其中之一，或复制流地址后在你的播放器中打开。</string>
     <string name="external_player_copy_url">复制网址</string>
     <string name="external_player_url_copied">流地址已复制到剪贴板。其中可能包含你的提供商登录信息。</string>
@@ -1501,7 +1488,7 @@
     <string name="a11y_tv_editing_badge">编辑中</string>
     <string name="a11y_tv_field_browse_hint">浏览模式，按 OK 编辑</string>
     <string name="a11y_tv_field_edit_hint">正在编辑文本，按返回键完成</string>
-    <string name="a11y_tv_menu_action_hint">%1$s (MENU)</string>
+    <string name="a11y_tv_menu_action_hint">%1$s（菜单）</string>
     <string name="a11y_tv_ok_to_edit">按 OK 编辑</string>
     <string name="common_select_date">选择日期</string>
     <string name="common_select_time">选择时间</string>
@@ -1638,7 +1625,7 @@
     <string name="settings_jellyfin_quality_subtitle">自动模式优先直接播放（零服务器 CPU）；较低档位将请求服务端 HLS 转码。</string>
     <string name="settings_jellyfin_dialog_title">连接 Jellyfin 服务器</string>
     <string name="settings_jellyfin_url_label">Jellyfin 服务器地址</string>
-    <string name="settings_jellyfin_quick_connect_tab">快捷连接 (TV)</string>
+    <string name="settings_jellyfin_quick_connect_tab">快捷连接（电视）</string>
     <string name="settings_jellyfin_password_tab">用户名和密码</string>
     <string name="settings_jellyfin_quick_connect_hint">输入服务器地址获取 6 位连接码，然后在 Jellyfin 网页或手机应用中批准。</string>
     <string name="settings_jellyfin_get_code_btn">获取 6 位连接码</string>
@@ -1695,7 +1682,6 @@
     <string name="settings_score_alerts_subtitle">观看时为关注球队显示不抢占焦点的简短比分浮标（可选开启）</string>
     <string name="settings_score_alerts_spoiler_safe_title">防剧透提醒</string>
     <string name="settings_score_alerts_spoiler_safe_subtitle">观看时在比分提醒浮标中隐藏具体分数数字</string>
-    <string name="settings_lan_editor_btn">局域网网页播放列表与 EPG 编辑器</string>
     <string name="source_lan_editor_hint">播放列表与 EPG 编辑器：%1$s</string>
     <string name="settings_smb_saved_toast">已保存 SMB NAS 配置</string>
     <!-- Dispatcharr -->
@@ -1705,8 +1691,8 @@
     <string name="source_dispatcharr_description">连接到你的 Dispatcharr 服务器。频道、编号、名称、分组、台标、节目指南和直播流故障切换都在 Dispatcharr 中管理，Dialbird 会自动跟随。</string>
     <string name="source_dispatcharr_url_label">Dispatcharr 服务器 URL</string>
     <string name="source_dispatcharr_url_placeholder">http://192.168.1.50:9191</string>
-    <string name="source_dispatcharr_profile_label">频道配置文件（可选）</string>
-    <string name="source_dispatcharr_profile_hint">留空表示全部频道，或输入 Dispatcharr 频道配置文件的名称。</string>
+    <string name="source_dispatcharr_profile_label">频道配置（可选）</string>
+    <string name="source_dispatcharr_profile_hint">留空表示全部频道，或输入 Dispatcharr 频道配置的名称。</string>
     <string name="source_dispatcharr_xc_user_label">XC 用户名（可选）</string>
     <string name="source_dispatcharr_xc_pass_label">XC 密码（可选）</string>
     <string name="source_dispatcharr_xc_hint">仅当 Dispatcharr 要求用户账户时（例如远程访问）才需要。请同时填写或都不填。</string>
@@ -1722,10 +1708,10 @@
     <string name="source_dispatcharr_err_not_dispatcharr">此地址看起来不是 Dispatcharr 服务器。</string>
     <string name="source_dispatcharr_err_auth">Dispatcharr 需要有效的 XC 用户名和密码。</string>
     <string name="source_dispatcharr_err_forbidden">Dispatcharr 拒绝访问。请检查其网络访问设置。</string>
-    <string name="source_dispatcharr_err_profile">在 Dispatcharr 中未找到该频道配置文件。</string>
+    <string name="source_dispatcharr_err_profile">在 Dispatcharr 中未找到该频道配置。</string>
     <string name="source_dispatcharr_err_empty">Dispatcharr 未返回任何频道。</string>
     <string name="source_dispatcharr_err_timeout">Dispatcharr 服务器响应时间过长。</string>
-    <string name="source_dispatcharr_err_https_required">已开启“带凭据的请求必须使用 HTTPS”。请使用 https:// 开头的 Dispatcharr 地址并填写 XC 凭据，或删除凭据。</string>
+    <string name="source_dispatcharr_err_https_required">已开启“含凭据请求强制使用 HTTPS”。请使用 https:// 开头的 Dispatcharr 地址并填写 XC 凭据，或删除凭据。</string>
     <string name="source_dispatcharr_err_lan_blocked">Dialbird 已阻止此地址，因为该名称解析到了私有网络地址。请改为输入服务器的局域网 IP，例如 http://192.168.1.50:9191。</string>
     <string name="source_dispatcharr_err_creds_pair">请同时填写 XC 用户名和密码，或都留空。</string>
     <string name="source_dispatcharr_connections_label">同时播放的流</string>
@@ -1737,7 +1723,7 @@
     <string name="source_hdhr_use_dispatcharr">使用 Dispatcharr</string>
     <string name="err_sync_dispatcharr_url_invalid">Dispatcharr 服务器地址缺失或无效。请编辑该来源。</string>
     <string name="err_sync_dispatcharr_auth">Dispatcharr 拒绝访问。请检查 XC 用户名和密码或其网络访问设置。</string>
-    <string name="err_sync_dispatcharr_profile">未找到该 Dispatcharr 频道配置文件。请检查其名称。</string>
+    <string name="err_sync_dispatcharr_profile">未找到该 Dispatcharr 频道配置。请检查其名称。</string>
     <string name="err_backup_unsafe_dispatcharr_url">备份包含无效的 Dispatcharr 服务器地址。</string>
     <!-- v3.2.0 Community & Pro Player Features -->
     <string name="player_loudness_off">关闭</string>
@@ -1863,7 +1849,6 @@
     <string name="profiles_country_preset_all">所有国家/地区</string>
     <string name="profiles_card_title">家庭档案与儿童模式</string>
     <string name="profiles_card_subtitle">为家庭成员创建独立档案，支持可选 PIN 码锁定与儿童模式。</string>
-    <string name="profiles_active_label">当前：%1$s</string>
     <string name="profiles_switch_btn">切换档案</string>
     <string name="profiles_unlock_kids_settings">解锁儿童设置</string>
     <string name="profiles_lock_kids_settings">锁定儿童设置</string>
@@ -2025,10 +2010,8 @@
     <string name="plex_mode_direct_play">强制直接播放</string>
     <string name="plex_mode_direct_stream">强制直接串流</string>
     <string name="plex_mode_transcode">转码</string>
-    <string name="plex_home_users_label">Plex 家庭：</string>
     <string name="plex_home_pin_title">输入 Plex 家庭 PIN 码</string>
     <string name="plex_home_pin_body">输入 %1$s 的 4 位 PIN 码</string>
-    <string name="plex_home_pin_hint">4 位 PIN 码</string>
     <string name="plex_tab_home">首页</string>
     <string name="plex_tab_downloads">下载</string>
     <string name="plex_search_placeholder">搜索 Plex 电影、剧集和单集</string>
@@ -2041,12 +2024,10 @@
     <string name="plex_subtitle_tracks_title">字幕</string>
     <string name="plex_subtitles_off">关闭</string>
     <string name="plex_download_original">下载原片（直接）</string>
-    <string name="plex_download_qsv_1080p">省空间 QSV 1080p</string>
-    <string name="plex_download_qsv_720p">省空间 QSV 720p</string>
+    <string name="plex_download_qsv_1080p">省空间 1080p</string>
+    <string name="plex_download_qsv_720p">省空间 720p</string>
     <string name="plex_smart_rule_next_n">保留接下来 3 集未看剧集</string>
     <string name="plex_smart_rule_active">自动保留接下来 %1$d 集未看剧集</string>
-    <string name="plex_smart_rule_saved">智能离线规则已保存</string>
-    <string name="plex_smart_rule_removed">智能离线规则已移除</string>
     <string name="settings_cat_modules">应用功能</string>
     <string name="settings_cat_plex_av">Plex 与音视频</string>
     <string name="settings_modules_title">应用功能与已启用模块</string>
@@ -2078,11 +2059,11 @@
     <string name="settings_plex_smb_save_btn">保存 SMB 并测试路线</string>
     <string name="settings_plex_play_mode_title">默认 Plex 播放模式</string>
     <string name="settings_plex_remote_cap_title">远程广域网码率上限</string>
-    <string name="settings_plex_qsv_cap_title">QSV 转码码率上限</string>
+    <string name="settings_plex_qsv_cap_title">硬件转码码率上限</string>
     <string name="settings_plex_bitrate_original">原画</string>
     <string name="settings_plex_bitrate_mbps">%1$d Mbps</string>
     <string name="settings_av_dovi_title">杜比视界 Profile 7 模式</string>
-    <string name="settings_av_dovi_subtitle">在 Android TV/Apple 上将双层 FEL Profile 7 转为 Profile 8.1 或强制 HDR10</string>
+    <string name="settings_av_dovi_subtitle">在支持的电视设备上将双层 FEL Profile 7 转为 Profile 8.1 或强制 HDR10</string>
     <string name="settings_av_dovi_convert_81">转为 8.1</string>
     <string name="settings_av_dovi_pass_raw">原始直通</string>
     <string name="settings_av_dovi_force_hdr10">强制 HDR10</string>
@@ -2104,7 +2085,6 @@
     <string name="player_subtitle_sync_label">字幕同步</string>
     <string name="player_subtitle_sync_reset">重置</string>
     <string name="player_stats_rebuffers_line">重新缓冲：%1$d · 音频欠载：%2$d</string>
-    <string name="player_episodes_button">剧集</string>
     <string name="player_switch_stream_button">切换流</string>
     <string name="player_chapters_button">章节</string>
     <string name="player_auto_skip_label">自动跳过 %1$s</string>
@@ -2167,7 +2147,6 @@
     <string name="player_stats_memory_pss_heap">PSS %1$dMB · 堆 %2$dMB</string>
     <string name="player_stats_memory_heap">堆 %1$dMB</string>
     <string name="settings_licenses_gpl_ref">GNU GPL v3.0（LGPLv3 §4(b) 参考）</string>
-    <string name="player_stats_audio_raw_bitstream">原始比特流</string>
     <string name="settings_introdb_title">IntroDB 片头跳过标记（可选）</string>
     <string name="settings_introdb_subtitle">启用后将从 api.introdb.app 查询 IPTV 点播剧集的众包片头跳过时间点。</string>
     <string name="settings_jellyfin_skip_mode_title">片头与片段跳过</string>
@@ -2182,12 +2161,12 @@
     <string name="err_module_disabled">%1$s 模块已禁用</string>
     <string name="err_offline_dir_unavailable">离线下载目录不可用</string>
     <string name="err_offline_download_not_ready">离线下载尚未就绪</string>
-    <string name="err_offline_download_unavailable_profile">此配置文件无法使用该离线下载</string>
+    <string name="err_offline_download_unavailable_profile">此用户资料无法使用该离线下载</string>
     <string name="err_vod_downloads_parental">家长控制限制点播下载</string>
     <string name="err_vod_playback_parental">家长控制限制点播播放</string>
-    <string name="profile_err_incorrect_pin">配置文件 PIN 码不正确</string>
+    <string name="profile_err_incorrect_pin">用户资料 PIN 码不正确</string>
     <string name="profile_err_kids_exit_pin">退出儿童模式需要家长或管理员 PIN 码</string>
-    <string name="profile_err_unlock_manage">请先解锁儿童模式或家长控制以管理配置文件</string>
+    <string name="profile_err_unlock_manage">请先解锁儿童模式或家长控制以管理用户资料</string>
     <string name="vod_download_completed">已下载 %1$s</string>
     <string name="vod_download_failed">下载失败</string>
     <string name="plex_download_unlock">请解锁 Plex Home 后再下载</string>
@@ -2199,6 +2178,80 @@
     <string name="user_sync_reachable">可以连接同步服务器</string>
     <string name="user_sync_unreachable">无法连接同步服务器</string>
     <string name="user_sync_counts">已同步个人资料：%1$d。已同步收藏：%2$d。</string>
-    <string name="tmdb_key_saved">已保存 TMDB API 密钥</string>
-    <string name="tmdb_key_cleared">已清除 TMDB API 密钥</string>
+    <string name="tmdb_key_saved">已保存 TMDB 令牌</string>
+    <string name="tmdb_key_cleared">已清除 TMDB 令牌</string>
+
+    <!-- Remediation Plurals & Localized Strings -->
+    <plurals name="settings_mv_cap_tiles_plural">
+        <item quantity="other">%1$d 个画面</item>
+    </plurals>
+    <plurals name="settings_startup_cache_channels_plural">
+        <item quantity="other">%1$d 个频道</item>
+    </plurals>
+    <plurals name="settings_startup_cache_epg_plural">
+        <item quantity="other">%1$d 个 EPG 指南</item>
+    </plurals>
+    <plurals name="tv_clone_sas_verify_prompt_plural">
+        <item quantity="other">请输入共享电视上显示的安全码（至少前 %1$d 个字符）。只有安全码一致时才会发送 PIN。</item>
+    </plurals>
+    <plurals name="tv_clone_sas_err_short_plural">
+        <item quantity="other">请至少输入安全码的 %1$d 个字符。</item>
+    </plurals>
+    <plurals name="source_dispatcharr_tuners_plural">
+        <item quantity="other">报告了 %1$d 个调谐器</item>
+    </plurals>
+    <plurals name="source_dispatcharr_channels_plural">
+        <item quantity="other">%1$d 个频道</item>
+    </plurals>
+    <plurals name="recordings_detail_failover_recovered_plural">
+        <item quantity="other">已通过备用信号恢复（切换 %1$d 次）</item>
+    </plurals>
+    <plurals name="recordings_err_device_limit_plural">
+        <item quantity="other">此设备最多可同时重叠 %1$d 个录制任务。</item>
+    </plurals>
+    <plurals name="player_catchup_diag_window_bounds_plural">
+        <item quantity="other">回看窗口：%1$d 天 · 模板：%2$s</item>
+    </plurals>
+    <plurals name="recordings_badge_ad_breaks_plural">
+        <item quantity="other">%1$d 段广告</item>
+    </plurals>
+    <string name="sports_espn_quarter_fmt">第%1$s节</string>
+    <string name="sports_espn_ot_fmt">第%1$s加时</string>
+    <string name="settings_mv_cap_subtitle_v2">当前配额：min(连接数=%1$d, 上限=%2$d) = %3$s (%4$s)</string>
+    <string name="settings_startup_cache_stats_sub_v2">已缓存 %1$s · %2$s（%3$s）。不含凭据的快照，可即时启动。</string>
+    <string name="source_dispatcharr_test_ok_v2">Dispatcharr %1$s · %2$s · %3$s</string>
+    <string name="source_dispatcharr_test_ok_no_tuners_v2">Dispatcharr %1$s · %2$s</string>
+    <string name="common_ended">已结束</string>
+    <string name="browse_stop_preview">停止预览</string>
+    <string name="profile_color_sky">天蓝色</string>
+    <string name="profile_color_amber">琥珀色</string>
+    <string name="profile_color_emerald">翡翠绿</string>
+    <string name="profile_color_rose">玫瑰红</string>
+    <string name="profile_color_violet">紫罗兰</string>
+    <string name="profile_color_pink">粉红色</string>
+    <string name="settings_smb_password_reenter_warning">主机、共享名、用户名、域或 SMB2 设置已更改 — 请重新输入密码以保留。</string>
+    <string name="settings_smb_password_saved_hint">已保存密码 — 留空以保留原密码</string>
+    <string name="settings_smb_save_failed">无法保存 SMB 设置。请检查各项内容后重试。</string>
+    <string name="settings_backup_no_doc_picker">此设备上没有可用的文件选择器。</string>
+    <string name="settings_user_sync_clear_confirm_body">此操作会清除已保存的同步凭据并关闭此设备上的用户同步。远程文件不会被删除。</string>
+    <string name="settings_remove_token_a11y">移除 %1$s</string>
+    <string name="settings_unit_mbps_fmt">%1$s Mbps</string>
+    <string name="settings_unit_kbps_fmt">%1$s kbps</string>
+    <string name="settings_unit_fps_fmt">%1$s 帧/秒</string>
+    <string name="settings_unit_ms_fmt">%1$s 毫秒</string>
+    <string name="settings_unit_bytes_fmt">%1$s B</string>
+    <string name="settings_unit_kib_fmt">%1$s KiB</string>
+    <string name="settings_unit_percent_fmt">%1$s%</string>
+    <string name="settings_score_out_of_100_fmt">%1$d/100</string>
+    <string name="plex_profile_pin_protected_label">%1$s（需要 PIN）</string>
+    <string name="tv_clone_err_invalid_port">端口号必须在 1 到 65535 之间。</string>
+    <string name="tv_clone_err_probe_failed">无法连接到共享电视。</string>
+    <string name="tv_clone_err_import_failed">无法从共享电视导入设置。</string>
+    <string name="settings_picker_hour_label">小时</string>
+    <string name="settings_picker_minute_label">分钟</string>
+    <string name="settings_picker_decrease_a11y">减少%1$s</string>
+    <string name="settings_picker_increase_a11y">增加%1$s</string>
+    <string name="settings_cat_av">高质量音视频</string>
+    <string name="settings_av_only_title">高质量音视频</string>
+    <string name="settings_av_only_subtitle">Dolby Vision、eARC 直通与客户端字幕</string>
 </resources>

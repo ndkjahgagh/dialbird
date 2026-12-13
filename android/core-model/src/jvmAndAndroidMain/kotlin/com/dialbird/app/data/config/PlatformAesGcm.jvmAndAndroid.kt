@@ -14,17 +14,24 @@ import javax.crypto.spec.SecretKeySpec
 internal actual object PlatformAesGcm {
     private val random = SecureRandom()
 
-    actual fun randomBytes(count: Int): ByteArray = ByteArray(count).also(random::nextBytes)
+    actual fun randomBytes(count: Int): ByteArray {
+        require(count >= 0) { "count must be non-negative, got $count" }
+        return ByteArray(count).also(random::nextBytes)
+    }
 
     actual fun seal(keyBytes: ByteArray, iv: ByteArray, plaintext: ByteArray, aad: ByteArray): ByteArray {
+        require(keyBytes.size == 32) { "Expected 32-byte AES-256 key, got ${keyBytes.size}" }
+        require(iv.size == 12) { "Expected 12-byte GCM IV, got ${iv.size}" }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
         if (aad.isNotEmpty()) cipher.updateAAD(aad)
         return cipher.doFinal(plaintext)
     }
 
-    actual fun open(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray, aad: ByteArray): ByteArray =
-        try {
+    actual fun open(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray, aad: ByteArray): ByteArray {
+        require(keyBytes.size == 32) { "Expected 32-byte AES-256 key, got ${keyBytes.size}" }
+        require(iv.size == 12) { "Expected 12-byte GCM IV, got ${iv.size}" }
+        return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
             if (aad.isNotEmpty()) cipher.updateAAD(aad)
@@ -32,6 +39,7 @@ internal actual object PlatformAesGcm {
         } catch (e: GeneralSecurityException) {
             throw IOException("Could not decrypt stream reference; re-sync source", e)
         }
+    }
 }
 
 actual object PlatformCrypto {
@@ -43,6 +51,12 @@ actual object PlatformCrypto {
     actual fun openAesGcm(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray): ByteArray =
         PlatformAesGcm.open(keyBytes, iv, ciphertextWithTag)
 
+    actual fun sealAesGcmWithAad(keyBytes: ByteArray, iv: ByteArray, plaintext: ByteArray, aad: ByteArray): ByteArray =
+        PlatformAesGcm.seal(keyBytes, iv, plaintext, aad)
+
+    actual fun openAesGcmWithAad(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray, aad: ByteArray): ByteArray =
+        PlatformAesGcm.open(keyBytes, iv, ciphertextWithTag, aad)
+
     actual fun sha256(data: ByteArray): ByteArray =
         MessageDigest.getInstance("SHA-256").digest(data)
 
@@ -52,6 +66,8 @@ actual object PlatformCrypto {
         iterations: Int,
         keyBitLen: Int,
     ): ByteArray {
+        require(iterations > 0) { "iterations must be positive" }
+        require(keyBitLen > 0 && keyBitLen % 8 == 0) { "keyBitLen must be positive and byte-aligned" }
         val spec = PBEKeySpec(password, salt, iterations, keyBitLen)
         return try {
             SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded

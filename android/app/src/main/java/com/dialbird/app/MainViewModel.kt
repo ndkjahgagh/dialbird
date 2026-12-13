@@ -59,6 +59,7 @@ import com.dialbird.app.vm.core.CredentialJellyfinSecretStore
 import com.dialbird.app.vm.core.CredentialPlexSecretStore
 import com.dialbird.app.vm.core.CredentialSmbDvrSecretStore
 import com.dialbird.app.vm.core.DialbirdCastDevice
+import com.dialbird.app.vm.core.LazyCredentialStoreProxy
 import com.dialbird.app.vm.core.LazyRoomReminderStore
 import com.dialbird.app.vm.core.RoomMultiViewStore
 import com.dialbird.app.vm.core.SharedPrefsCastPrefs
@@ -68,11 +69,14 @@ import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vod.VodDownloadService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -93,7 +97,12 @@ class MainViewModel(
     private val db: DialbirdDatabase by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         DialbirdDatabase.getInstance(app)
     }
-    val secretStore = CredentialStore.getInstance(app)
+    // Deferred so MainViewModel.<init> never blocks the UI thread on CredentialStore's Keystore lock
+    // while DialbirdApplication warms EncryptedSharedPreferences on Dispatchers.IO (APP-P2-1).
+    val secretStore: CredentialStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        CredentialStore.getInstance(app)
+    }
+    private val lazySecretProxy = LazyCredentialStoreProxy { secretStore }
     private val initialCustomSeedPending = BuildConfig.HAS_CUSTOM_SEED ||
         androidPrefs.getBoolean(CustomSeedImporter.PREF_SEED_RECOVERY_PENDING, false)
     val playerPool = IptvPlayerPool(app)
@@ -104,13 +113,26 @@ class MainViewModel(
     private val androidStrings = AndroidStrings(app)
     private lateinit var androidCastBridge: AndroidCastBridge
 
+    sealed interface ExternalPlayerLaunchEvent {
+        data class Launch(
+            val request: com.dialbird.app.data.config.ResolvedPlaybackRequest,
+            val title: String,
+            val isCurrentStream: Boolean,
+        ) : ExternalPlayerLaunchEvent
+
+        data object Aborted : ExternalPlayerLaunchEvent
+    }
+
+    private val _externalPlayerLaunchEvents = Channel<ExternalPlayerLaunchEvent>(Channel.BUFFERED)
+    val externalPlayerLaunchEvents: Flow<ExternalPlayerLaunchEvent> = _externalPlayerLaunchEvents.receiveAsFlow()
+
     val store = DialbirdStore(
         parentScope = viewModelScope,
         prefs = AndroidSharedPreferencesStore(androidPrefs),
         parental = ParentalControls(app),
-        secretStore = secretStore,
-        smbSecretStore = CredentialSmbDvrSecretStore(secretStore),
-        jellyfinSecretStore = CredentialJellyfinSecretStore(secretStore),
+        secretStore = lazySecretProxy,
+        smbSecretStore = CredentialSmbDvrSecretStore { secretStore },
+        jellyfinSecretStore = CredentialJellyfinSecretStore { secretStore },
         dbProvider = { db },
         playbackEngine = playbackEngine,
         storePlatform = AndroidStorePlatformHost(app, savedStateHandle),
@@ -142,10 +164,10 @@ class MainViewModel(
                 castPrefs = SharedPrefsCastPrefs(androidPrefs),
             ).also { androidCastBridge = it }
         },
-        tmdbSecretStore = secretStore,
-        userSyncSecretStore = secretStore,
+        tmdbSecretStore = lazySecretProxy,
+        userSyncSecretStore = lazySecretProxy,
         vodDownloadPlatform = AndroidVodDownloadPlatformHost(app),
-        plexSecretStore = CredentialPlexSecretStore(secretStore),
+        plexSecretStore = CredentialPlexSecretStore { secretStore },
         plexPlatform = AndroidPlexPlatform(app),
         initialCustomSeedPresent = initialCustomSeedPending,
         runCustomSeedBootstrap = if (!initialCustomSeedPending) null else {
@@ -229,7 +251,7 @@ class MainViewModel(
     private val connectivityManager: ConnectivityManager? =
         runCatching { app.getSystemService(ConnectivityManager::class.java) }.getOrNull()
     private var plexNetworkCallback: ConnectivityManager.NetworkCallback? = null
-    private val initialNetworkCallbackSeen = AtomicBoolean(false)
+    private val networkTracker = NetworkConnectivityTracker()
     private val networkCallbacksActive = AtomicBoolean(false)
     private val plexConnectivityDebounceJob = AtomicReference<Job?>(null)
     private val vodDownloadTimeoutListener = VodDownloadService.TimeoutListener { _, _ ->
@@ -237,6 +259,7 @@ class MainViewModel(
     }
 
     init {
+        viewModelScope.launch(Dispatchers.IO) { runCatching { secretStore } }
         VodDownloadService.registerTimeoutListener(vodDownloadTimeoutListener)
         registerPlexConnectivityCallback()
     }
@@ -256,43 +279,52 @@ class MainViewModel(
         networkCallbacksActive.set(true)
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                handleNetworkCallbackEvent(
-                    hasInternetCapability = true,
-                    callbacksActive = networkCallbacksActive,
-                    initialCallbackSeen = initialNetworkCallbackSeen,
-                    uiStateProvider = { uiState },
-                    onPlexConnectivityChanged = ::scheduleDebouncedPlexConnectivityRefresh,
-                )
+                if (!networkCallbacksActive.get()) return
+                val decision = networkTracker.onAvailable(network.networkHandle)
+                if (decision == NetworkTransitionDecision.REFRESH_PLEX) {
+                    val currentState = runCatching { uiState.value }.getOrNull() ?: return
+                    if (currentState.enabledModules.plex) {
+                        scheduleDebouncedPlexConnectivityRefresh()
+                    }
+                }
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                handleNetworkCallbackEvent(
-                    hasInternetCapability = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
-                    callbacksActive = networkCallbacksActive,
-                    initialCallbackSeen = initialNetworkCallbackSeen,
-                    uiStateProvider = { uiState },
-                    onPlexConnectivityChanged = ::scheduleDebouncedPlexConnectivityRefresh,
+                if (!networkCallbacksActive.get()) return
+                val decision = networkTracker.onCapabilitiesChanged(
+                    networkHandle = network.networkHandle,
+                    transportMask = DialbirdApplication.extractTransportMask(networkCapabilities),
+                    hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                    validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
                 )
+                when (decision) {
+                    NetworkTransitionDecision.REFRESH_PLEX -> {
+                        val currentState = runCatching { uiState.value }.getOrNull() ?: return
+                        if (currentState.enabledModules.plex) {
+                            scheduleDebouncedPlexConnectivityRefresh()
+                        }
+                    }
+                    NetworkTransitionDecision.CANCEL_PENDING -> {
+                        plexConnectivityDebounceJob.getAndSet(null)?.cancel()
+                    }
+                    NetworkTransitionDecision.IGNORE -> Unit
+                }
             }
 
             override fun onLost(network: Network) {
                 if (!networkCallbacksActive.get()) return
-                val activeNet = cm.activeNetwork
-                val hasInternet = activeNet != null && runCatching {
-                    cm.getNetworkCapabilities(activeNet)
-                        ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
-                }.getOrDefault(false)
-                if (!hasInternet) {
-                    plexConnectivityDebounceJob.getAndSet(null)?.cancel()
-                    return
+                when (networkTracker.onLost(network.networkHandle)) {
+                    NetworkTransitionDecision.CANCEL_PENDING -> {
+                        plexConnectivityDebounceJob.getAndSet(null)?.cancel()
+                    }
+                    NetworkTransitionDecision.REFRESH_PLEX -> {
+                        val currentState = runCatching { uiState.value }.getOrNull() ?: return
+                        if (currentState.enabledModules.plex) {
+                            scheduleDebouncedPlexConnectivityRefresh()
+                        }
+                    }
+                    NetworkTransitionDecision.IGNORE -> Unit
                 }
-                handleNetworkCallbackEvent(
-                    hasInternetCapability = true,
-                    callbacksActive = networkCallbacksActive,
-                    initialCallbackSeen = initialNetworkCallbackSeen,
-                    uiStateProvider = { uiState },
-                    onPlexConnectivityChanged = ::scheduleDebouncedPlexConnectivityRefresh,
-                )
             }
         }
         val registered = runCatching {
@@ -374,23 +406,26 @@ class MainViewModel(
         !it.isMutationRestricted && ParentalGate.allowsExternalHandoff(it.effectiveParentRules)
     }
 
-    fun openCurrentStreamInExternalPlayer(
-        context: Context,
-        onNotLaunched: () -> Unit = {},
-    ) {
+    /**
+     * Resolves the current stream off-main without capturing any Activity reference (APP-P1-9),
+     * then emits a one-shot [ExternalPlayerLaunchEvent] collected by the started [MainActivity].
+     */
+    fun requestOpenCurrentStreamInExternalPlayer(onNotLaunched: () -> Unit = {}) {
         if (!canHandOffExternally()) {
             onNotLaunched()
+            _externalPlayerLaunchEvents.trySend(ExternalPlayerLaunchEvent.Aborted)
             showToast(androidStrings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
             return
         }
         if (uiState.value.singlePlayer.errorCode == PlaybackErrorCode.TRANSPORT_BLOCKED) {
             onNotLaunched()
+            _externalPlayerLaunchEvents.trySend(ExternalPlayerLaunchEvent.Aborted)
             ExternalPlayerLauncher.Result.INSECURE_CREDENTIALS.resolveMessage(getApplication())?.let(::showToast)
             return
         }
         val target = store.activeTarget
         viewModelScope.launch {
-            var launched = false
+            var dispatched = false
             try {
                 val resolvedPair = withContext(Dispatchers.IO) {
                     runSuspendCatching {
@@ -431,38 +466,35 @@ class MainViewModel(
                     showToast(androidStrings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
                     return@launch
                 }
-                val result = ExternalPlayerLauncher.launchExternalPlayer(
-                    context,
-                    selectedRequest,
-                    title,
-                    dnsPreValidated = true,
+                _externalPlayerLaunchEvents.send(
+                    ExternalPlayerLaunchEvent.Launch(
+                        request = selectedRequest,
+                        title = title,
+                        isCurrentStream = true,
+                    ),
                 )
-                if (result == ExternalPlayerLauncher.Result.LAUNCHED) {
-                    launched = true
-                    store.pauseSinglePlayerIfPlaying()
-                } else {
-                    result.resolveMessage(getApplication())?.let(::showToast)
-                }
+                dispatched = true
             } finally {
-                if (!launched) {
+                if (!dispatched) {
                     onNotLaunched()
+                    _externalPlayerLaunchEvents.trySend(ExternalPlayerLaunchEvent.Aborted)
                 }
             }
         }
     }
 
-    fun openChannelInExternalPlayer(
-        context: Context,
+    fun requestOpenChannelInExternalPlayer(
         channel: ChannelEntity,
         onNotLaunched: () -> Unit = {},
     ) {
         if (!canHandOffExternally()) {
             onNotLaunched()
+            _externalPlayerLaunchEvents.trySend(ExternalPlayerLaunchEvent.Aborted)
             showToast(androidStrings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
             return
         }
         viewModelScope.launch {
-            var launched = false
+            var dispatched = false
             try {
                 val authoritative = store.resolveAuthoritativeChannel(channel)
                 val hydrated = withContext(Dispatchers.IO) {
@@ -527,20 +559,49 @@ class MainViewModel(
                     canHandOffExternally() &&
                     store.allowsChannelWithPrefs(hydrated)
                 ) {
-                    val result = ExternalPlayerLauncher.launchExternalPlayer(context, req, hydrated.title, dnsPreValidated = true)
-                    if (result == ExternalPlayerLauncher.Result.LAUNCHED) {
-                        launched = true
-                    } else {
-                        result.resolveMessage(getApplication())?.let(::showToast)
-                    }
+                    _externalPlayerLaunchEvents.send(
+                        ExternalPlayerLaunchEvent.Launch(
+                            request = req,
+                            title = hydrated.title,
+                            isCurrentStream = false,
+                        ),
+                    )
+                    dispatched = true
                 }
             } finally {
-                if (!launched) {
+                if (!dispatched) {
                     onNotLaunched()
+                    _externalPlayerLaunchEvents.trySend(ExternalPlayerLaunchEvent.Aborted)
                 }
             }
         }
     }
+
+    internal fun onExternalPlayerLaunchOutcome(
+        result: ExternalPlayerLauncher.Result,
+        isCurrentStream: Boolean,
+    ) {
+        if (result == ExternalPlayerLauncher.Result.LAUNCHED) {
+            if (isCurrentStream) {
+                store.pauseSinglePlayerIfPlaying()
+            }
+        } else {
+            result.resolveMessage(getApplication())?.let(::showToast)
+        }
+    }
+
+    @Deprecated("Use requestOpenCurrentStreamInExternalPlayer() to avoid passing Activity across IO")
+    fun openCurrentStreamInExternalPlayer(
+        @Suppress("UNUSED_PARAMETER") context: Context,
+        onNotLaunched: () -> Unit = {},
+    ) = requestOpenCurrentStreamInExternalPlayer(onNotLaunched)
+
+    @Deprecated("Use requestOpenChannelInExternalPlayer() to avoid passing Activity across IO")
+    fun openChannelInExternalPlayer(
+        @Suppress("UNUSED_PARAMETER") context: Context,
+        channel: ChannelEntity,
+        onNotLaunched: () -> Unit = {},
+    ) = requestOpenChannelInExternalPlayer(channel, onNotLaunched)
 
     // ==================== ANDROID CAST UI HELPERS ====================
 
@@ -562,8 +623,31 @@ class MainViewModel(
     fun handleDeepLinkRecording(recordingId: String) = store.handleDeepLinkRecording(recordingId)
     fun handleDeepLinkCatchup(channelId: String, startEpochSec: Long) =
         store.handleDeepLinkCatchup(channelId, startEpochSec)
+    fun handleDeepLinkOfflineVod(downloadId: String) =
+        store.handleDeepLinkOfflineVod(downloadId)
     fun openPlexDeepLink(serverMachineId: String, ratingKey: String) =
         store.openPlexDeepLink(serverMachineId, ratingKey)
+    fun recordExternalWatchProgress(
+        profileId: String,
+        itemType: String,
+        itemId: String,
+        title: String,
+        channelId: String?,
+        positionMs: Long,
+        durationMs: Long,
+        completed: Boolean,
+        legacyKey: String? = null,
+    ) = store.recordExternalWatchProgress(
+        profileId = profileId,
+        itemType = itemType,
+        itemId = itemId,
+        title = title,
+        channelId = channelId,
+        positionMs = positionMs,
+        durationMs = durationMs,
+        completed = completed,
+        legacyKey = legacyKey,
+    )
     fun configureDeviceFormFactor(isTv: Boolean, pipSupported: Boolean, tvPipSupported: Boolean = false) =
         store.configureDeviceFormFactor(isTv, pipSupported, tvPipSupported)
     fun canEnterPictureInPicture(): Boolean = store.canEnterPictureInPicture()
@@ -617,8 +701,109 @@ class MainViewModel(
         super.onCleared()
     }
 
+    internal enum class NetworkTransitionDecision {
+        IGNORE,
+        REFRESH_PLEX,
+        CANCEL_PENDING,
+    }
+
+    /**
+     * Stateful network transition tracker suppressing the initial cold-start
+     * `(onAvailable, onCapabilitiesChanged)` pair and Wi-Fi RSSI capability ticks, while
+     * tracking known networks so `onLost` never queries `ConnectivityManager.activeNetwork`.
+     */
+    internal class NetworkConnectivityTracker {
+        private val lock = Any()
+        private val knownNetworks = HashMap<Long, DialbirdApplication.NetworkStateFingerprint>()
+        private var activeNetworkHandle: Long? = null
+        private var initialAvailableHandle: Long? = null
+        private var initialCapabilitiesSeen = false
+
+        fun onAvailable(networkHandle: Long): NetworkTransitionDecision = synchronized(lock) {
+            val existing = knownNetworks[networkHandle]
+            val next = existing?.copy(hasInternet = true) ?: DialbirdApplication.NetworkStateFingerprint(
+                networkHandle = networkHandle,
+                transportMask = DialbirdApplication.TRANSPORT_MASK_UNKNOWN,
+                hasInternet = true,
+                validated = false,
+            )
+            knownNetworks[networkHandle] = next
+            if (initialAvailableHandle == null && !initialCapabilitiesSeen) {
+                initialAvailableHandle = networkHandle
+                activeNetworkHandle = networkHandle
+                return@synchronized NetworkTransitionDecision.IGNORE
+            }
+            val switched = activeNetworkHandle != null && activeNetworkHandle != networkHandle
+            activeNetworkHandle = networkHandle
+            if (switched) NetworkTransitionDecision.REFRESH_PLEX else NetworkTransitionDecision.IGNORE
+        }
+
+        fun onCapabilitiesChanged(
+            networkHandle: Long,
+            transportMask: Int,
+            hasInternet: Boolean,
+            validated: Boolean,
+        ): NetworkTransitionDecision = synchronized(lock) {
+            val prev = knownNetworks[networkHandle]
+            val next = DialbirdApplication.NetworkStateFingerprint(
+                networkHandle = networkHandle,
+                transportMask = transportMask,
+                hasInternet = hasInternet,
+                validated = validated,
+            )
+            knownNetworks[networkHandle] = next
+            if (!initialCapabilitiesSeen) {
+                initialCapabilitiesSeen = true
+                if (initialAvailableHandle == null || initialAvailableHandle == networkHandle) {
+                    initialAvailableHandle = networkHandle
+                    activeNetworkHandle = networkHandle
+                    return@synchronized if (hasInternet) {
+                        NetworkTransitionDecision.IGNORE
+                    } else {
+                        NetworkTransitionDecision.CANCEL_PENDING
+                    }
+                }
+            }
+            if (!hasInternet) {
+                return@synchronized if (knownNetworks.values.none { it.hasInternet }) {
+                    NetworkTransitionDecision.CANCEL_PENDING
+                } else {
+                    NetworkTransitionDecision.IGNORE
+                }
+            }
+            val switchedHandle = activeNetworkHandle != null && activeNetworkHandle != networkHandle
+            activeNetworkHandle = networkHandle
+            val meaningfulChange = switchedHandle ||
+                prev == null ||
+                (prev.transportMask != DialbirdApplication.TRANSPORT_MASK_UNKNOWN && prev.transportMask != transportMask) ||
+                !prev.hasInternet ||
+                (!prev.validated && validated)
+            if (meaningfulChange) {
+                NetworkTransitionDecision.REFRESH_PLEX
+            } else {
+                NetworkTransitionDecision.IGNORE
+            }
+        }
+
+        fun onLost(networkHandle: Long): NetworkTransitionDecision = synchronized(lock) {
+            knownNetworks.remove(networkHandle)
+            val fallback = knownNetworks.values.firstOrNull { it.hasInternet }
+            if (fallback == null) {
+                if (activeNetworkHandle == networkHandle) {
+                    activeNetworkHandle = null
+                }
+                NetworkTransitionDecision.CANCEL_PENDING
+            } else {
+                val changed = activeNetworkHandle == networkHandle
+                activeNetworkHandle = fallback.networkHandle
+                if (changed) NetworkTransitionDecision.REFRESH_PLEX else NetworkTransitionDecision.IGNORE
+            }
+        }
+    }
+
     companion object {
         private const val PLEX_CONNECTIVITY_DEBOUNCE_MS = 500L
+
         internal fun handleNetworkCallbackEvent(
             hasInternetCapability: Boolean,
             callbacksActive: AtomicBoolean,

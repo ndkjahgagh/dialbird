@@ -45,7 +45,8 @@ class VodDownloadService : Service() {
         lastStartId = maxOf(lastStartId, startId)
         if (intent == null) {
             val stopNow = synchronized(stateLock) {
-                if (pendingStartCount == 0) {
+                if (pendingStartCount == 0 || timedOut) {
+                    pendingStartCount = 0
                     stopRequested = false
                     isRunning = false
                     true
@@ -60,6 +61,25 @@ class VodDownloadService : Service() {
         }
         val activeCount = intent.getIntExtra(EXTRA_ACTIVE_COUNT, 0)
         val activeTitle = intent.getStringExtra(EXTRA_ACTIVE_TITLE).orEmpty()
+        val intentGen = intent.getLongExtra(EXTRA_SESSION_GENERATION, sessionGeneration)
+
+        // Android 15+ dataSync quota already expired for this session generation: refuse to
+        // re-promote via startForeground() and immediately stop self (APP-P1-7).
+        val blockedByTimeout = synchronized(stateLock) {
+            if (timedOut && intentGen <= timedOutGeneration) {
+                pendingStartCount = 0
+                stopRequested = false
+                isRunning = false
+                true
+            } else {
+                false
+            }
+        }
+        if (blockedByTimeout) {
+            stopForegroundAndSelf(lastStartId)
+            return START_NOT_STICKY
+        }
+
         // Complete foreground promotion unconditionally for ACTION_START_OR_UPDATE (sent via
         // startForegroundService) before honouring any concurrent stop() or zero-count shutdown.
         val notification = buildNotification(maxOf(activeCount, 1), activeTitle)
@@ -73,21 +93,30 @@ class VodDownloadService : Service() {
             true
         }.getOrDefault(false)
         val shouldStopNow = synchronized(stateLock) {
-            pendingStartCount = (pendingStartCount - 1).coerceAtLeast(0)
-            if (pendingStartCount == 0) {
-                val stopNow = stopRequested || activeCount <= 0 || !promoted
+            if (timedOut && intentGen <= timedOutGeneration) {
+                pendingStartCount = 0
                 stopRequested = false
-                isRunning = !stopNow
-                stopNow
+                isRunning = false
+                true
+            } else if (!promoted) {
+                // Fatal foreground promotion failure: clear pendingStartCount atomically so
+                // VodDownloadService.stop() is never permanently wedged waiting on leaked counts.
+                pendingStartCount = 0
+                stopRequested = false
+                isRunning = false
+                true
             } else {
-                isRunning = promoted
-                false
+                pendingStartCount = (pendingStartCount - 1).coerceAtLeast(0)
+                if (pendingStartCount == 0) {
+                    val stopNow = stopRequested || activeCount <= 0
+                    stopRequested = false
+                    isRunning = !stopNow
+                    stopNow
+                } else {
+                    isRunning = true
+                    false
+                }
             }
-        }
-        if (!promoted && !shouldStopNow) {
-            removeNotification()
-            runCatching { stopSelfResult(lastStartId) }
-            return START_NOT_STICKY
         }
         if (shouldStopNow) {
             stopForegroundAndSelf(lastStartId)
@@ -98,18 +127,19 @@ class VodDownloadService : Service() {
 
     /**
      * Android 15+ (API 35+) `dataSync` foreground-service timeout hook.
-     * Immediately checkpoints/pauses active downloads via registered listeners and detaches the
-     * foreground service notification + stops self so the OS never throws
-     * `ForegroundServiceDidNotStopInTimeException`.
+     * Immediately checkpoints/pauses active downloads via registered listeners, latches
+     * [timedOut] for the current generation so queued intents cannot re-promote after quota expiry,
+     * and detaches the foreground service notification + stops self.
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
         val effectiveStartId = maxOf(lastStartId, startId)
         lastTimeoutFgsTypeForTest = fgsType
         synchronized(stateLock) {
-            if (pendingStartCount == 0) {
-                stopRequested = false
-                isRunning = false
-            }
+            timedOut = true
+            timedOutGeneration = sessionGeneration
+            pendingStartCount = 0
+            stopRequested = false
+            isRunning = false
         }
         for (listener in timeoutListeners) {
             runCatching { listener.onDownloadServiceTimeout(effectiveStartId, fgsType) }
@@ -120,9 +150,8 @@ class VodDownloadService : Service() {
     override fun onDestroy() {
         synchronized(stateLock) {
             isRunning = false
-            if (pendingStartCount == 0) {
-                stopRequested = false
-            }
+            pendingStartCount = 0
+            stopRequested = false
         }
         removeNotification()
         super.onDestroy()
@@ -130,7 +159,8 @@ class VodDownloadService : Service() {
 
     internal fun stopForegroundAndSelf(startId: Int) {
         synchronized(stateLock) {
-            if (pendingStartCount == 0) {
+            if (pendingStartCount == 0 || timedOut) {
+                pendingStartCount = 0
                 stopRequested = false
                 isRunning = false
             }
@@ -186,14 +216,21 @@ class VodDownloadService : Service() {
         private const val ACTION_START_OR_UPDATE = "com.dialbird.app.action.VOD_DOWNLOAD_UPDATE"
         private const val EXTRA_ACTIVE_COUNT = "extra_active_count"
         private const val EXTRA_ACTIVE_TITLE = "extra_active_title"
+        private const val EXTRA_SESSION_GENERATION = "extra_session_generation"
         const val NOTIFICATION_CHANNEL_ID = "dialbird_vod_downloads"
         const val NOTIF_ID = 2830
         private const val REQ_OPEN = 2821
 
         private val stateLock = Any()
-        private var pendingStartCount: Int = 0
+        internal var pendingStartCount: Int = 0
+            private set
         @Volatile
         private var stopRequested: Boolean = false
+        @Volatile
+        internal var timedOut: Boolean = false
+            private set
+        private var sessionGeneration: Long = 0L
+        private var timedOutGeneration: Long = -1L
 
         @Volatile
         var isRunning: Boolean = false
@@ -209,29 +246,55 @@ class VodDownloadService : Service() {
             timeoutListeners.remove(listener)
         }
 
+        internal fun resetSessionTimeoutForNewUserDownload() {
+            synchronized(stateLock) {
+                if (timedOut) {
+                    timedOut = false
+                    sessionGeneration++
+                }
+            }
+        }
+
         internal fun setRunningForTest(running: Boolean) {
             synchronized(stateLock) {
                 isRunning = running
                 if (!running) {
                     pendingStartCount = 0
                     stopRequested = false
+                    timedOut = false
+                    timedOutGeneration = -1L
                 }
             }
         }
+
+        internal fun setPendingStartCountForTest(count: Int) {
+            synchronized(stateLock) {
+                pendingStartCount = count.coerceAtLeast(0)
+            }
+        }
+
+        internal fun shouldBlockStartAfterTimeout(intentGeneration: Long): Boolean =
+            synchronized(stateLock) { timedOut && intentGeneration <= timedOutGeneration }
 
         fun startOrUpdate(context: Context, activeCount: Int, activeTitle: String?) {
             if (activeCount <= 0) {
                 stop(context)
                 return
             }
-            synchronized(stateLock) {
+            val gen = synchronized(stateLock) {
+                if (timedOut) return
+                if (!isRunning && pendingStartCount == 0) {
+                    sessionGeneration++
+                }
                 stopRequested = false
                 pendingStartCount++
+                sessionGeneration
             }
             val intent = Intent(context, VodDownloadService::class.java)
                 .setAction(ACTION_START_OR_UPDATE)
                 .putExtra(EXTRA_ACTIVE_COUNT, activeCount)
                 .putExtra(EXTRA_ACTIVE_TITLE, activeTitle.orEmpty())
+                .putExtra(EXTRA_SESSION_GENERATION, gen)
             runCatching {
                 ContextCompat.startForegroundService(context, intent)
             }.onFailure {

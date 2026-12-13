@@ -97,7 +97,7 @@ jobs:
       - name: Discover Available iOS and tvOS Simulators
         id: sims
         run: |
-          python3 - <<'PY'
+          python3 -B - <<'PY'
           import json, os, subprocess, sys
           raw = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"])
           devices = json.loads(raw).get("devices", {})
@@ -178,12 +178,12 @@ jobs:
           fi
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
             --max-time 300 --output "$RUNNER_TEMP/apple-native-materials.zip" -- "$MATERIALS_URL"
-          python3 scripts/verify_native_release.py materials --revision "$GITHUB_SHA" \
+          python3 -B scripts/verify_native_release.py materials --revision "$GITHUB_SHA" \
             --sha256 "$MATERIALS_SHA" --url "$MATERIALS_URL" "$RUNNER_TEMP/apple-native-materials.zip"
 
       - name: Select an App Store Connect supported Xcode
         run: |
-          python3 - <<'PY'
+          python3 -B - <<'PY'
           import os, re
           from pathlib import Path
           candidates = []
@@ -397,9 +397,9 @@ jobs:
           tvos_map="$(find build/derived-tvos -name 'Dialbird-LinkMap-normal-arm64.txt' -type f)"
           ios_mpv="$(find build/derived-ios/SourcePackages/checkouts -ipath '*/mpvkit/Package.swift' -type f)"
           tvos_mpv="$(find build/derived-tvos/SourcePackages/checkouts -ipath '*/mpvkit/Package.swift' -type f)"
-          python3 scripts/verify_native_release.py ipa ios "${ios[0]}" \
+          python3 -B scripts/verify_native_release.py ipa ios "${ios[0]}" \
             build/Dialbird-iOS.xcarchive/Products/Applications/Dialbird.app "$resolved" "$ios_map" "$ios_mpv"
-          python3 scripts/verify_native_release.py ipa tvos "${tvos[0]}" \
+          python3 -B scripts/verify_native_release.py ipa tvos "${tvos[0]}" \
             build/Dialbird-tvOS.xcarchive/Products/Applications/Dialbird.app "$resolved" "$tvos_map" "$tvos_mpv"
           xcrun altool --validate-app -f "${ios[0]}" -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
           xcrun altool --validate-app -f "${tvos[0]}" -t appletvos --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"

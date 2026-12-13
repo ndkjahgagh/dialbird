@@ -137,6 +137,12 @@ object DialbirdIpUtils {
         return out
     }
 
+    /** Formats a 4-byte IPv4 address into canonical dotted-decimal form (`a.b.c.d`). */
+    fun canonicalizeIpv4Bytes(address: ByteArray): String {
+        if (address.size != 4) return ""
+        return "${address[0].toInt() and 0xFF}.${address[1].toInt() and 0xFF}.${address[2].toInt() and 0xFF}.${address[3].toInt() and 0xFF}"
+    }
+
     /** Formats a 16-byte IPv6 address into RFC 5952 canonical lowercase form (matching OkHttp / InetAddress). */
     fun canonicalizeIpv6Bytes(address: ByteArray): String {
         if (address.size != 16) return ""
@@ -317,6 +323,12 @@ object DialbirdIpUtils {
         return false
     }
 
+    private fun isCloudLinkLocalMetadataIpv4(a: Int, b: Int, c: Int, d: Int): Boolean =
+        a == 169 && b == 254 && (
+            (c == 169 && (d == 254 || d == 253 || d == 123)) ||
+                (c == 170 && (d == 2 || d == 23))
+            )
+
     fun isAllowedLanAddressBytes(bytes: ByteArray): Boolean {
         if (bytes.size == 4) {
             val a = bytes[0].toInt() and 0xFF
@@ -324,7 +336,7 @@ object DialbirdIpUtils {
             val c = bytes[2].toInt() and 0xFF
             val d = bytes[3].toInt() and 0xFF
             if (a == 0 || a == 127 || a >= 224) return false
-            if (a == 169 && b == 254 && c == 169 && d == 254) return false
+            if (isCloudLinkLocalMetadataIpv4(a, b, c, d)) return false
             if (a == 100 && b == 100 && c == 100 && d == 200) return false
             return when {
                 a == 10 -> true
@@ -346,6 +358,9 @@ object DialbirdIpUtils {
             if ((0..9).all { bytes[it] == 0.toByte() } && (bytes[10].toInt() and 0xFF) == 0xFF && (bytes[11].toInt() and 0xFF) == 0xFF) {
                 return isAllowedLanAddressBytes(byteArrayOf(bytes[12], bytes[13], bytes[14], bytes[15]))
             }
+            extractEmbeddedIpv4(bytes)?.let { embedded ->
+                if (isBlockedSpecialAddressBytes(embedded)) return false
+            }
             val isLinkLocal = b0 == 0xFE && (b1 and 0xC0) == 0x80
             val isUla = (b0 and 0xFE) == 0xFC
             val isSiteLocal = b0 == 0xFE && (b1 and 0xC0) == 0xC0
@@ -354,23 +369,33 @@ object DialbirdIpUtils {
         return false
     }
 
+    /** Returns `true` for RFC 2365 IPv4 Administratively Scoped Multicast (`239.0.0.0/8`). */
+    fun isAdministrativelyScopedMulticast(address: ByteArray): Boolean =
+        address.size == 4 && (address[0].toInt() and 0xFF) == 239
+
     /**
      * Reach of a multicast group, deciding which `allowPrivateLan` policy a `udp`/`rtp` join follows. Shared by the
      * Android and Desktop libmpv network-target checks so a playlist entry gets the same verdict on both.
      *
-     * IPv4: 224.0.0.0/24 (Local Network Control Block, never forwarded) and 239.252.0.0/14 (RFC 2365 IPv4 Local
-     * Scope 239.255/16 and its reserved expansions) are [MulticastScope.LOCAL_NETWORK]; every other group is
-     * [MulticastScope.ROUTED]. IPv6 uses the RFC 4291 scope nibble: 0/1/F -> node-local/reserved, 2..5 -> local
-     * network, anything wider -> routed. Callers pass the bytes of an address already known to be multicast.
+     * IPv4: 224.0.0.0/24 (Local Network Control Block, never forwarded), 239.192.0.0/14 (RFC 2365 IPv4
+     * Organization-Local Scope), and 239.252.0.0/14 (RFC 2365 IPv4 Local Scope 239.255/16 and reserved expansions)
+     * are [MulticastScope.LOCAL_NETWORK]; when [strictRfc2365] is `true`, the entire RFC 2365 `239.0.0.0/8` block is
+     * classified as [MulticastScope.LOCAL_NETWORK]. Every other group is [MulticastScope.ROUTED]. IPv6 uses the
+     * RFC 4291 scope nibble: 0/1/F -> node-local/reserved, 2..5 -> local network, anything wider -> routed. Callers
+     * pass the bytes of an address already known to be multicast.
      */
-    fun classifyMulticastScope(address: ByteArray): MulticastScope = when (address.size) {
+    fun classifyMulticastScope(address: ByteArray): MulticastScope =
+        classifyMulticastScope(address, strictRfc2365 = false)
+
+    fun classifyMulticastScope(address: ByteArray, strictRfc2365: Boolean): MulticastScope = when (address.size) {
         4 -> {
             val a = address[0].toInt() and 0xFF
             val b = address[1].toInt() and 0xFF
             val c = address[2].toInt() and 0xFF
             when {
                 a == 224 && b == 0 && c == 0 -> MulticastScope.LOCAL_NETWORK
-                a == 239 && b >= 252 -> MulticastScope.LOCAL_NETWORK
+                strictRfc2365 && a == 239 -> MulticastScope.LOCAL_NETWORK
+                a == 239 && (b in 192..195 || b >= 252) -> MulticastScope.LOCAL_NETWORK
                 else -> MulticastScope.ROUTED
             }
         }

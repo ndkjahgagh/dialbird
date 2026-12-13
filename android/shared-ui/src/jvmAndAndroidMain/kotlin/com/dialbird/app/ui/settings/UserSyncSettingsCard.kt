@@ -1,0 +1,339 @@
+package com.dialbird.app.ui.settings
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.dialbird.app.SmbDvrUiState
+import com.dialbird.app.UserSyncStatus
+import com.dialbird.app.data.config.UserSyncBackend
+import com.dialbird.app.data.config.UserSyncConfig
+import com.dialbird.app.i18n.LocaleFormatters
+import com.dialbird.app.ui.DialbirdConfirmDialog
+import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.theme.ClubhouseTextField
+import com.dialbird.app.ui.theme.DialbirdAccentText
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdLiveGreen
+import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.shared.ui.generated.resources.*
+import kotlinx.coroutines.launch
+import org.jetbrains.compose.resources.stringResource
+import java.util.Locale
+import java.util.TimeZone
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun UserSyncSettingsCard(
+    syncConfig: UserSyncConfig,
+    syncStatus: UserSyncStatus,
+    smbDvr: SmbDvrUiState,
+    activeTimeZone: TimeZone,
+    use24HourTime: Boolean,
+    activeLocale: Locale,
+    cardModifier: Modifier = Modifier,
+    onConfigureSmbDvr: () -> Unit,
+    onSaveSyncConfig: suspend (config: UserSyncConfig, passwordOrToken: String?, passphrase: String?) -> Boolean,
+    onTestConnection: () -> Unit,
+    onSyncNow: () -> Unit,
+    onClearSync: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val isTv = LocalIsTvDevice.current
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val saveBtnFocus = remember { FocusRequester() }
+    val clearBtnFocus = remember { FocusRequester() }
+    var isSaving by remember { mutableStateOf(false) }
+    var confirmClearSync by remember { mutableStateOf(false) }
+    var selectedBackend by remember(syncConfig.backend, syncConfig.enabled) {
+        mutableStateOf(if (syncConfig.enabled) syncConfig.backend else UserSyncBackend.NONE)
+    }
+    var webDavUrl by remember(syncConfig.webDavBaseUrl) { mutableStateOf(syncConfig.webDavBaseUrl) }
+    var webDavUser by remember(syncConfig.webDavUsername) { mutableStateOf(syncConfig.webDavUsername) }
+    var webDavPass by remember { mutableStateOf("") }
+    var allowLanHttp by remember(syncConfig.webDavAllowPrivateLanHttp) { mutableStateOf(syncConfig.webDavAllowPrivateLanHttp) }
+    var smbPath by remember(syncConfig.smbRelativePath) { mutableStateOf(syncConfig.smbRelativePath.ifBlank { "DialbirdSync/dialbird-sync.json" }) }
+    var passphraseDraft by remember { mutableStateOf("") }
+    val busy = isSaving || syncStatus.isSyncing || syncStatus.isTesting
+
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = confirmClearSync,
+        restoreTarget = clearBtnFocus,
+        fallbackTarget = saveBtnFocus,
+        enabled = isTv,
+    )
+
+    SettingsCard(
+        title = stringResource(Res.string.settings_user_sync_title),
+        subtitle = stringResource(Res.string.settings_user_sync_subtitle),
+        modifier = cardModifier,
+    ) {
+        Text(
+            text = stringResource(Res.string.settings_e2e_sync_expanded_hint),
+            color = DialbirdTextMuted,
+            fontSize = 12.sp,
+        )
+        OptionChipGroup(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.UserSync],
+            modifier = Modifier.settingTargetAnchor(SettingTarget.UserSync),
+            title = stringResource(Res.string.settings_user_sync_backend_label),
+        ) {
+            DialbirdActionPill(
+                label = stringResource(Res.string.settings_user_sync_backend_disabled),
+                selected = selectedBackend == UserSyncBackend.NONE,
+                accentTint = DialbirdGold,
+                selectable = true,
+                enabled = !busy,
+            ) { selectedBackend = UserSyncBackend.NONE }
+            DialbirdActionPill(
+                label = stringResource(Res.string.settings_user_sync_backend_smb),
+                selected = selectedBackend == UserSyncBackend.SMB_NAS,
+                accentTint = DialbirdGold,
+                selectable = true,
+                enabled = !busy,
+            ) { selectedBackend = UserSyncBackend.SMB_NAS }
+            DialbirdActionPill(
+                label = stringResource(Res.string.settings_user_sync_backend_webdav),
+                selected = selectedBackend == UserSyncBackend.WEBDAV,
+                accentTint = DialbirdGold,
+                selectable = true,
+                enabled = !busy,
+            ) { selectedBackend = UserSyncBackend.WEBDAV }
+        }
+
+        if (selectedBackend == UserSyncBackend.SMB_NAS) {
+            val smbReady = smbDvr.enabled && smbDvr.host.isNotBlank() && smbDvr.share.isNotBlank()
+            val uncDisplay = LocaleFormatters.bidiWrap("\\\\${smbDvr.host}\\${smbDvr.share}", isRtl)
+            Text(
+                text = if (smbReady) {
+                    stringResource(Res.string.settings_user_sync_smb_status_ready, uncDisplay)
+                } else {
+                    stringResource(Res.string.settings_user_sync_smb_status_missing)
+                },
+                color = if (smbReady) DialbirdLiveGreen else DialbirdGold,
+                fontSize = 12.sp,
+            )
+            if (!smbReady) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.settings_dvr_smb_configure),
+                    accentTint = DialbirdGold,
+                    enabled = !busy,
+                    onClick = onConfigureSmbDvr,
+                )
+            }
+            ClubhouseTextField(
+                value = smbPath,
+                onValueChange = { smbPath = it },
+                enabled = !busy,
+                label = { Text(stringResource(Res.string.settings_user_sync_smb_path_label)) },
+                singleLine = true,
+                forceLtr = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        } else if (selectedBackend == UserSyncBackend.WEBDAV) {
+            ClubhouseTextField(
+                value = webDavUrl,
+                onValueChange = { webDavUrl = it },
+                enabled = !busy,
+                label = { Text(stringResource(Res.string.settings_user_sync_webdav_url_label)) },
+                singleLine = true,
+                forceLtr = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            ClubhouseTextField(
+                value = webDavUser,
+                onValueChange = { webDavUser = it },
+                enabled = !busy,
+                label = { Text(stringResource(Res.string.settings_user_sync_webdav_user_label)) },
+                singleLine = true,
+                forceLtr = true,
+                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            ClubhouseTextField(
+                value = webDavPass,
+                onValueChange = { webDavPass = it },
+                enabled = !busy,
+                label = { Text(stringResource(Res.string.settings_user_sync_webdav_pass_label)) },
+                supportingText = if (syncStatus.hasPassword) {
+                    { Text(stringResource(Res.string.settings_user_sync_webdav_pass_saved_hint)) }
+                } else {
+                    null
+                },
+                singleLine = true,
+                forceLtr = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    autoCorrectEnabled = false,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            SettingToggleRow(
+                title = stringResource(Res.string.settings_user_sync_webdav_lan_http_title),
+                subtitle = stringResource(Res.string.settings_user_sync_webdav_lan_http_subtitle),
+                checked = allowLanHttp,
+                enabled = !busy,
+                onCheckedChange = { allowLanHttp = it },
+            )
+        }
+
+        if (selectedBackend != UserSyncBackend.NONE) {
+            ClubhouseTextField(
+                value = passphraseDraft,
+                onValueChange = { passphraseDraft = it },
+                enabled = !busy,
+                label = { Text(stringResource(Res.string.settings_user_sync_passphrase_label)) },
+                supportingText = if (syncStatus.hasPassphrase) {
+                    { Text(stringResource(Res.string.settings_user_sync_passphrase_saved_hint)) }
+                } else {
+                    null
+                },
+                singleLine = true,
+                forceLtr = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    autoCorrectEnabled = false,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            DialbirdActionPill(
+                label = stringResource(Res.string.settings_user_sync_save_btn),
+                selected = true,
+                accentTint = DialbirdGold,
+                enabled = !busy,
+                focusRequester = saveBtnFocus,
+                onClick = {
+                    // Synchronous guard prevents concurrent saves on rapid double-taps (P1-24).
+                    if (isSaving || syncStatus.isSyncing || syncStatus.isTesting) return@DialbirdActionPill
+                    isSaving = true
+                    val candidate = syncConfig.copy(
+                        enabled = selectedBackend != UserSyncBackend.NONE,
+                        backend = selectedBackend,
+                        webDavBaseUrl = webDavUrl.trim(),
+                        webDavUsername = webDavUser.trim(),
+                        webDavAllowPrivateLanHttp = allowLanHttp,
+                        smbRelativePath = smbPath.trim().ifBlank { "DialbirdSync/dialbird-sync.json" },
+                    )
+                    val passSnapshot = webDavPass.takeIf { it.isNotEmpty() }
+                    val phraseSnapshot = passphraseDraft.takeIf { it.isNotEmpty() }
+                    scope.launch {
+                        try {
+                            val saved = onSaveSyncConfig(candidate, passSnapshot, phraseSnapshot)
+                            if (saved) {
+                                webDavPass = ""
+                                passphraseDraft = ""
+                            }
+                        } finally {
+                            isSaving = false
+                        }
+                    }
+                },
+            )
+            DialbirdActionPill(
+                label = stringResource(if (syncStatus.isTesting) Res.string.settings_user_sync_testing else Res.string.settings_user_sync_test_btn),
+                enabled = syncStatus.isConfigured && !busy,
+                accentTint = DialbirdAccentText,
+                onClick = onTestConnection,
+            )
+            DialbirdActionPill(
+                label = stringResource(if (syncStatus.isSyncing) Res.string.settings_user_sync_syncing else Res.string.settings_user_sync_now_btn),
+                enabled = syncStatus.isConfigured && !busy,
+                accentTint = DialbirdLiveGreen,
+                onClick = onSyncNow,
+            )
+            if (syncStatus.isConfigured || syncConfig.backend != UserSyncBackend.NONE) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.settings_user_sync_clear_btn),
+                    accentTint = DialbirdRose,
+                    enabled = !busy,
+                    focusRequester = clearBtnFocus,
+                    onClick = { confirmClearSync = true },
+                )
+            }
+        }
+
+        if (confirmClearSync) {
+            DialbirdConfirmDialog(
+                title = stringResource(Res.string.settings_user_sync_clear_btn),
+                body = stringResource(Res.string.settings_user_sync_clear_confirm_body),
+                confirmLabel = stringResource(Res.string.settings_user_sync_clear_btn),
+                destructive = true,
+                onConfirm = {
+                    confirmClearSync = false
+                    selectedBackend = UserSyncBackend.NONE
+                    webDavPass = ""
+                    passphraseDraft = ""
+                    onClearSync()
+                },
+                onDismiss = { confirmClearSync = false },
+            )
+        }
+
+        val lastSyncLabel = if (syncStatus.lastSyncEpochMs > 0L) {
+            stringResource(
+                Res.string.settings_user_sync_last_sync,
+                LocaleFormatters.formatDateTimeWithZone(syncStatus.lastSyncEpochMs, activeTimeZone.toZoneId(), use24HourTime, activeLocale),
+            )
+        } else {
+            stringResource(Res.string.settings_user_sync_never)
+        }
+        Text(text = lastSyncLabel, color = DialbirdTextMuted, fontSize = 12.sp)
+        if (syncStatus.lastSyncSummary.isNotBlank()) {
+            Text(text = syncStatus.lastSyncSummary, color = DialbirdLiveGreen, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        }
+        syncStatus.testMessage?.takeIf { it.isNotBlank() }?.let { msg ->
+            val msgColor = when (syncStatus.testOk) {
+                true -> DialbirdLiveGreen
+                false -> DialbirdRose
+                null -> DialbirdAccentText
+            }
+            Text(
+                text = msg,
+                color = msgColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+        syncStatus.lastSyncError?.takeIf { it.isNotBlank() }?.let { err ->
+            Text(
+                text = err,
+                color = DialbirdRose,
+                fontSize = 12.sp,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+    }
+}

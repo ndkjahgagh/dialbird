@@ -101,14 +101,11 @@ object DesktopDiagnosticsLogging {
         require(baseName.isNotBlank() && baseName.none { it == '/' || it == '\\' || it == '%' }) {
             "Invalid log base name: $baseName"
         }
-        // Captured before the stderr tee is installed: handler failures must be reported here, never into the
-        // tee (which would re-enter the FileHandler from another thread and can deadlock, see ConsoleOnlyErrorManager).
         val originalErr: PrintStream = System.err
         val fileHandler = runCatching {
             if (!logsDir.isDirectory && !logsDir.mkdirs() && !logsDir.isDirectory) {
                 error("Cannot create ${logsDir.absolutePath}")
             }
-            // FileHandler patterns treat '%' as an escape; keep literal '%' characters in the directory.
             val pattern = logsDir.absolutePath.replace("%", "%%") + File.separator + "$baseName-%g.log"
             FileHandler(pattern, limitBytes.coerceAtLeast(16 * 1024), fileCount.coerceAtLeast(1), true).apply {
                 encoding = Charsets.UTF_8.name()
@@ -122,10 +119,6 @@ object DesktopDiagnosticsLogging {
         }
 
         val root = Logger.getLogger("")
-        // Force LogManager to build its default (console) handlers now, bound to the real stderr, so a
-        // ConsoleHandler created later can never write into the stderr tee installed below.
-        // Those console handlers write to the original stderr, which for the agent is a persistent file too: give them
-        // the redacting formatter (restored on close).
         val consoleFormatters = root.handlers.filterIsInstance<ConsoleHandler>().associateWith { it.formatter }
         consoleFormatters.keys.forEach { it.formatter = RedactingLogFormatter() }
         root.addHandler(fileHandler)
@@ -134,17 +127,16 @@ object DesktopDiagnosticsLogging {
         }
         val appLogger = Logger.getLogger(LOGGER_NAME)
 
+        var teeStream: StderrLineTee? = null
         var teeErr: PrintStream? = null
         if (captureStderr) {
             val charset = stderrCharset()
-            teeErr = PrintStream(
-                StderrLineTee(originalErr, charset) { line ->
-                    val record = LogRecord(Level.INFO, line).apply { loggerName = STDERR_LOGGER_NAME }
-                    fileHandler.publish(record)
-                },
-                true,
-                charset.name(),
-            )
+            val tee = StderrLineTee(originalErr, charset) { line ->
+                val record = LogRecord(Level.INFO, line).apply { loggerName = STDERR_LOGGER_NAME }
+                fileHandler.publish(record)
+            }
+            teeStream = tee
+            teeErr = PrintStream(tee, true, charset.name())
             System.setErr(teeErr)
         }
 
@@ -159,9 +151,6 @@ object DesktopDiagnosticsLogging {
                 if (previousCrashHandler != null) {
                     previousCrashHandler.uncaughtException(thread, error)
                 } else {
-                    // Mirror the JVM default (ThreadGroup.uncaughtException) on the real console only; the
-                    // trace is already in the log file, so do not route it through the stderr tee again. The
-                    // original stderr can be a persistent agent log too, so the trace is redacted like the file copy.
                     runCatching {
                         val trace = StringWriter()
                         PrintWriter(trace).use { error.printStackTrace(it) }
@@ -179,6 +168,7 @@ object DesktopDiagnosticsLogging {
             fileHandler = fileHandler,
             originalErr = originalErr,
             teeErr = teeErr,
+            teeStream = teeStream,
             previousCrashHandler = previousCrashHandler,
             crashHandler = crashHandler,
             pinnedLoggers = pinnedLoggers + appLogger,
@@ -202,16 +192,25 @@ object DesktopDiagnosticsLogging {
     /**
      * Redacts credentials: configured source secrets (registered through
      * [StreamUrlResolver.updateActiveConfiguredSecrets] by the GUI and the DVR agent), URL userinfo, token
-     * query/header values, and, as a fallback for secrets that were never registered, username/password query
-     * parameters, Xtream path credentials (`/live/<user>/<pass>/` and the root `/<user>/<pass>/<id>` form) and
-     * `Cookie` / `Set-Cookie` / `Authorization` header values.
+     * query/header values, and, as a fallback for secrets that were never registered, username/password/pin query
+     * parameters, quoted/JSON passwords, Xtream path credentials (`/live/<user>/<pass>/` and `/<user>/<pass>/<id>`),
+     * and `Cookie` / `Set-Cookie` / `Authorization` / `X-Plex-Token` / `X-Emby-Token` / `X-MediaBrowser-Token` /
+     * `X-Api-Key` header values.
      */
     internal fun redactLogText(text: String): String = runCatching {
         var redacted = StreamUrlResolver.redactSecretsForLog(text, SourceSecrets())
         redacted = XTREAM_PATH_CREDENTIALS_RE.replace(redacted) { m -> "/${m.groupValues[1]}/***/***/" }
         redacted = XTREAM_ROOT_PATH_CREDENTIALS_RE.replace(redacted) { m -> "${m.groupValues[1]}/***/***/${m.groupValues[2]}" }
         redacted = QUERY_CREDENTIAL_RE.replace(redacted) { m -> "${m.groupValues[1]}***" }
-        redacted = PASSWORD_ASSIGNMENT_RE.replace(redacted) { m -> "${m.groupValues[1]}***" }
+        redacted = PASSWORD_ASSIGNMENT_RE.replace(redacted) { m ->
+            val raw = m.groupValues[2]
+            val replacement = when {
+                raw.startsWith('"') -> "\"***\""
+                raw.startsWith('\'') -> "'***'"
+                else -> "***"
+            }
+            "${m.groupValues[1]}$replacement"
+        }
         redacted = CREDENTIAL_HEADER_RE.replace(redacted) { m ->
             "${m.groupValues[1]}${if (m.groupValues[2].startsWith('"')) "\"***\"" else "***"}"
         }
@@ -231,39 +230,48 @@ object DesktopDiagnosticsLogging {
         RegexOption.IGNORE_CASE,
     )
 
-    /** Credential query parameters the resolver's token pattern does not cover (`username`, `user`, `u`, `p`, ...). */
+    /** Credential query parameters including short names and provider token/PIN params. */
     private val QUERY_CREDENTIAL_RE = Regex(
-        """([?&](?:username|user|u|password|passwd|pass|pwd|p|mac)=)([^&#\s"'<>]+)""",
+        """([?&](?:username|user|u|password|passwd|pass|pwd|p|mac|pin|x-plex-token|x-emby-token|x-mediabrowser-token|x-api-key|api_key|apikey)=)([^&#\s"'<>]+)""",
         RegexOption.IGNORE_CASE,
     )
 
-    /** `password=` outside a URL query (form bodies, `key=value` diagnostics). */
+    /**
+     * Password/PIN assignments outside a URL query: bare (`password=x`), single/double quoted
+     * (`password="x"`, `password='x'`), and JSON (`"password": "x"`, `"pw": "x"`, `"pin": "1234"`).
+     */
     private val PASSWORD_ASSIGNMENT_RE = Regex(
-        """((?<![A-Za-z0-9_\-])(?:password|passwd|pwd)\s*=\s*)([^&#\s"',;]+)""",
+        """((?<![A-Za-z0-9_\-])"?(?:password|passwd|pwd|pw|pin)"?\s*[:=]\s*)("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[^&#\s"',;}\]]+)""",
         RegexOption.IGNORE_CASE,
     )
+
+    private const val SENSITIVE_HEADER_NAMES =
+        """Set-Cookie|Cookie|Proxy-Authorization|Authorization|X-Plex-Token|X-Emby-Token|X-MediaBrowser-Token|X-Api-Key"""
 
     /**
      * Whole-value redaction of credential-bearing HTTP headers: `Cookie: a=b; c=d`, `Authorization: Basic ...` (rest of
-     * the line) and the JSON form `{"Authorization":"Basic ..."}` (only the quoted value).
+     * the line), `X-Plex-Token: ...`, and the JSON form `{"Authorization":"Basic ..."}` (only the quoted value).
      */
     private val CREDENTIAL_HEADER_RE = Regex(
-        """((?<![A-Za-z0-9_\-|&?])(?:Set-Cookie|Cookie|Proxy-Authorization|Authorization)"?\s*:\s*)("(?:[^"\\\r\n]|\\.)*"|[^\r\n]+)""",
+        """((?<![A-Za-z0-9_\-|&?])(?:$SENSITIVE_HEADER_NAMES)"?\s*:\s*)("(?:[^"\\\r\n]|\\.)*"|[^\r\n]+)""",
         RegexOption.IGNORE_CASE,
     )
 
     /**
-     * Header maps rendered with `=` (Kotlin/Java `Map.toString()`: `{Cookie=sid=1, Authorization=Basic x}`). The value
+     * Header maps rendered with `=` (Kotlin/Java `Map.toString()`: `{Cookie=sid=1, X-Plex-Token=abc}`). The value
      * ends at the next `, Name=` entry, `}` or the end of the line. Pipe/query forms (`|Cookie=`, `&cookie=`) are left
      * to [PIPE_COOKIE_RE] so the other pipe headers stay readable.
      */
     private val CREDENTIAL_HEADER_ASSIGNMENT_RE = Regex(
-        """((?<![A-Za-z0-9_\-|&?])(?:Set-Cookie|Cookie|Proxy-Authorization|Authorization)\s*=\s*)(?!\*\*\*)([^\r\n]+?)(?=,\s*[A-Za-z][A-Za-z0-9_\-]*=|[}\r\n]|$)""",
+        """((?<![A-Za-z0-9_\-|&?])(?:$SENSITIVE_HEADER_NAMES)\s*=\s*)(?!\*\*\*)([^\r\n]+?)(?=,\s*[A-Za-z][A-Za-z0-9_\-]*=|[}\r\n]|$)""",
         RegexOption.IGNORE_CASE,
     )
 
     /** Kodi/mpv pipe-style request headers appended to stream URLs (`|Cookie=...&User-Agent=...`). */
-    private val PIPE_COOKIE_RE = Regex("""([|&](?:cookie|cookies|authorization)=)([^&\s"'<>]+)""", RegexOption.IGNORE_CASE)
+    private val PIPE_COOKIE_RE = Regex(
+        """([|&](?:cookie|cookies|authorization|x-plex-token|x-emby-token|x-mediabrowser-token|x-api-key)=)([^&\s"'<>]+)""",
+        RegexOption.IGNORE_CASE,
+    )
 
     class Installation internal constructor(
         val logsDir: File,
@@ -271,6 +279,7 @@ object DesktopDiagnosticsLogging {
         internal val fileHandler: FileHandler,
         private val originalErr: PrintStream,
         private val teeErr: PrintStream?,
+        private val teeStream: StderrLineTee? = null,
         private val previousCrashHandler: Thread.UncaughtExceptionHandler?,
         private val crashHandler: Thread.UncaughtExceptionHandler?,
         @Suppress("unused") private val pinnedLoggers: List<Logger>,
@@ -279,11 +288,16 @@ object DesktopDiagnosticsLogging {
         /** Newest log file (generation 0) when this process owns the default log file name. */
         val currentLogFile: File get() = File(logsDir, "$baseName-0.log")
 
-        fun flush() = fileHandler.flush()
+        fun flush() {
+            runCatching { teeErr?.flush() }
+            fileHandler.flush()
+        }
 
         /** Restores stderr, the previous crash handler and the root handlers. Used by tests; production never closes. */
         override fun close() {
             synchronized(lock) {
+                runCatching { teeErr?.flush() }
+                runCatching { teeStream?.flushPendingOnClose() }
                 if (teeErr != null && System.err === teeErr) {
                     System.setErr(originalErr)
                 }
@@ -326,12 +340,6 @@ internal class RedactingLogFormatter : Formatter() {
 /**
  * Reports [java.util.logging.Handler] failures (write/open/flush/format errors, e.g. disk full or a log file
  * locked by antivirus during rotation) on the real console captured before the stderr tee was installed.
- *
- * The JUL default [java.util.logging.ErrorManager] prints to whatever [System.err] currently is, which after
- * [DesktopDiagnosticsLogging.install] is the tee. The FileHandler reports errors while holding its own monitor,
- * and the tee publishes to the FileHandler while the caller holds the stderr [PrintStream] monitor, so two
- * threads could deadlock (lock-order inversion). Writing to the original stream avoids both locks. Like the JUL
- * default, only the first error is reported so a persistently failing disk cannot flood the console.
  */
 internal class ConsoleOnlyErrorManager(private val console: PrintStream) : java.util.logging.ErrorManager() {
     @Volatile
@@ -350,8 +358,8 @@ internal class ConsoleOnlyErrorManager(private val console: PrintStream) : java.
 /**
  * Hands each completed line to [onLine] and forwards it, redacted, to [original]. Output is line-buffered: a line
  * reaches [original] only once it is complete (or [MAX_LINE_BYTES] long), because a credential split across two raw
- * writes could not be redacted. Re-entrant writes from the same thread (for example a logging failure reported on
- * stderr) are forwarded but not re-logged.
+ * writes could not be redacted. When flushing an oversized line at [MAX_LINE_BYTES], splits on a whitespace/UTF-8
+ * boundary so secrets straddling the 16 KiB mark are kept intact for redaction in the next chunk.
  */
 internal class StderrLineTee(
     private val original: OutputStream,
@@ -363,9 +371,11 @@ internal class StderrLineTee(
 
     @Synchronized
     override fun write(b: Int) {
-        if (b == '\n'.code) emitLine(terminated = true) else {
+        if (b == '\n'.code) {
+            emitLine(terminated = true)
+        } else {
             buffer.write(b)
-            if (buffer.size() >= MAX_LINE_BYTES) emitLine(terminated = false)
+            if (buffer.size() >= MAX_LINE_BYTES) emitOversizedChunk()
         }
     }
 
@@ -380,7 +390,7 @@ internal class StderrLineTee(
                 start = i + 1
             } else if (buffer.size() + (i - start + 1) >= MAX_LINE_BYTES) {
                 buffer.write(b, start, i - start + 1)
-                emitLine(terminated = false)
+                emitOversizedChunk()
                 start = i + 1
             }
         }
@@ -392,18 +402,65 @@ internal class StderrLineTee(
         runCatching { original.flush() }
     }
 
-    private fun emitLine(terminated: Boolean) {
-        var line = String(buffer.toByteArray(), charset)
-        buffer.reset()
-        if (terminated && line.endsWith('\r')) line = line.dropLast(1)
-        runCatching {
-            val forwarded = if (line.isEmpty()) line else DesktopDiagnosticsLogging.redactLogText(line)
-            original.write((if (terminated) forwarded + LINE_SEPARATOR else forwarded).toByteArray(charset))
+    @Synchronized
+    internal fun flushPendingOnClose() {
+        if (buffer.size() > 0) {
+            emitLine(terminated = false)
         }
-        if (line.isEmpty() || inSink.get()) return
+        runCatching { original.flush() }
+    }
+
+    private fun emitOversizedChunk() {
+        val raw = buffer.toByteArray()
+        buffer.reset()
+        val splitIndex = findSafeSplitIndex(raw)
+        if (splitIndex in 1 until raw.size) {
+            emitBytes(raw, 0, splitIndex, terminated = false)
+            buffer.write(raw, splitIndex, raw.size - splitIndex)
+        } else {
+            emitBytes(raw, 0, raw.size, terminated = false)
+        }
+    }
+
+    private fun findSafeSplitIndex(raw: ByteArray): Int {
+        val minKeep = (raw.size - BOUNDARY_LOOKBACK_BYTES).coerceAtLeast(raw.size / 2)
+        // Prefer splitting immediately AFTER whitespace so URLs / key=value / header tokens remain unbroken.
+        for (i in raw.size - 1 downTo minKeep) {
+            val c = raw[i].toInt() and 0xFF
+            if (c == ' '.code || c == '\t'.code || c == '\r'.code) {
+                val split = i + 1
+                if (split < raw.size) return split
+            }
+        }
+        // Fallback for unbroken 16 KiB tokens under UTF-8: avoid splitting inside a multi-byte code point.
+        if (charset == Charsets.UTF_8) {
+            for (i in raw.size - 1 downTo (raw.size - 4).coerceAtLeast(1)) {
+                val b = raw[i].toInt() and 0xFF
+                if ((b and 0xC0) != 0x80) {
+                    return i
+                }
+            }
+        }
+        return raw.size
+    }
+
+    private fun emitLine(terminated: Boolean) {
+        val raw = buffer.toByteArray()
+        buffer.reset()
+        emitBytes(raw, 0, raw.size, terminated)
+    }
+
+    private fun emitBytes(raw: ByteArray, off: Int, len: Int, terminated: Boolean) {
+        var line = String(raw, off, len, charset)
+        if (terminated && line.endsWith('\r')) line = line.dropLast(1)
+        val redacted = if (line.isEmpty()) line else DesktopDiagnosticsLogging.redactLogText(line)
+        runCatching {
+            original.write((if (terminated) redacted + LINE_SEPARATOR else redacted).toByteArray(charset))
+        }
+        if (redacted.isEmpty() || inSink.get()) return
         inSink.set(true)
         try {
-            runCatching { onLine(line) }
+            runCatching { onLine(redacted) }
         } finally {
             inSink.set(false)
         }
@@ -411,6 +468,7 @@ internal class StderrLineTee(
 
     private companion object {
         const val MAX_LINE_BYTES = 16 * 1024
+        const val BOUNDARY_LOOKBACK_BYTES = 1024
         val LINE_SEPARATOR: String = System.lineSeparator()
     }
 }

@@ -133,6 +133,31 @@ class GuideHealthPolicyTest {
         assertEquals(1_700_100_000L, summary.latestPlaylistSyncEpochSec)
         assertEquals(staleTs, summary.latestGuideSyncEpochSec)
         assertEquals(240, summary.totalGuideProgramsKept)
+
+        // Pure age staleness WITHOUT any sync error must also trigger GUIDE_STALE
+        val pureAgeSummary = GuideHealthPolicy.evaluate(
+            enabledSources = listOf(source(lastSyncEpgCount = 240)),
+            entriesBySourceId = mapOf(
+                "src_1" to SourceGuideHealthEntry(
+                    sourceId = "src_1",
+                    sourceName = "Main Provider",
+                    lastPlaylistSyncEpochSec = 1_700_200_000L,
+                    lastGuideAttemptEpochSec = 1_700_200_000L,
+                    lastGuideSuccessEpochSec = staleTs,
+                    lastGuideError = "",
+                    epgConfigured = true,
+                    programsKept = 240,
+                ),
+            ),
+            extraEpgSources = emptyList(),
+            totalVisibleChannels = 50,
+            totalGuidePrograms = 240,
+            isSyncing = false,
+            nowEpochSec = 1_700_200_000L,
+        )
+        assertEquals(GuideHealthStatus.GUIDE_STALE, pureAgeSummary.status)
+        assertTrue(pureAgeSummary.shouldShowBanner)
+        assertEquals("", pureAgeSummary.errorSummary)
     }
 
     @Test
@@ -172,7 +197,7 @@ class GuideHealthPolicyTest {
             enabledSources = listOf(
                 source(
                     id = "src_1",
-                    name = "Dream4k",
+                    name = "Secondary IPTV",
                     lastSyncEpochSec = 0L,
                     lastSyncEpgCount = 0,
                     lastSyncError = "Connection failed (Software caused connection abort)",
@@ -195,10 +220,10 @@ class GuideHealthPolicyTest {
         assertEquals(GuideHealthStatus.GUIDE_STALE, summary.status)
         assertEquals(true, summary.hasPlaylistSyncError)
         assertEquals(true, summary.shouldShowBanner)
-        assertEquals(listOf("Dream4k", "Backup"), summary.affectedSourceNames)
+        assertEquals(listOf("Secondary IPTV", "Backup"), summary.affectedSourceNames)
         assertEquals(
             listOf(
-                "Dream4k: Connection failed (Software caused connection abort)",
+                "Secondary IPTV: Connection failed (Software caused connection abort)",
                 "Backup: HTTP 503",
             ),
             summary.sourceErrorLines,
@@ -248,7 +273,7 @@ class GuideHealthPolicyTest {
                 ),
                 PlaylistSourceEntity(
                     id = "src_2",
-                    name = "Dream4k",
+                    name = "Secondary IPTV",
                     sourceType = "M3U_PLAYLIST",
                     classificationMode = "RAW_PROVIDER_SMART_FILTER",
                     enabled = true,
@@ -277,13 +302,13 @@ class GuideHealthPolicyTest {
         assertEquals(true, summaryWithZeroChSource.hasPlaylistSyncError)
         assertEquals(true, summaryWithZeroChSource.shouldShowBanner)
         assertEquals(
-            listOf("Main IPTV", "Dream4k", "Extra XMLTV"),
+            listOf("Main IPTV", "Secondary IPTV", "Extra XMLTV"),
             summaryWithZeroChSource.affectedSourceNames,
         )
         assertEquals(
             listOf(
                 "Main IPTV: Connect timed out",
-                "Dream4k: Software caused connection abort",
+                "Secondary IPTV: Software caused connection abort",
                 "Extra XMLTV: HTTP 502",
             ),
             summaryWithZeroChSource.sourceErrorLines,

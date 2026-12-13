@@ -107,6 +107,7 @@ private class ClubhouseFieldKeyState {
     var imeSeenWhileEditing: Boolean = false
     var confirmArmed: Boolean = false
     var backArmed: Boolean = false
+    var dpadMoveConsumedDir: FocusDirection? = null
 
     fun resetIme() {
         imeRequestedThisEdit = false
@@ -117,6 +118,7 @@ private class ClubhouseFieldKeyState {
         resetIme()
         confirmArmed = false
         backArmed = false
+        dpadMoveConsumedDir = null
     }
 }
 
@@ -269,28 +271,64 @@ fun ClubhouseTextField(
                             }
                         }
                         ev.isDpadDownKey() -> {
-                            if (ev.type == KeyEventType.KeyDown) {
-                                focusManager.moveFocus(FocusDirection.Down)
+                            when (ev.type) {
+                                KeyEventType.KeyDown -> {
+                                    val moved = focusManager.moveFocus(FocusDirection.Down)
+                                    keyState.dpadMoveConsumedDir = if (moved) FocusDirection.Down else null
+                                    moved
+                                }
+                                KeyEventType.KeyUp -> {
+                                    val consumed = keyState.dpadMoveConsumedDir == FocusDirection.Down
+                                    if (consumed) keyState.dpadMoveConsumedDir = null
+                                    consumed
+                                }
+                                else -> false
                             }
-                            true
                         }
                         ev.isDpadUpKey() -> {
-                            if (ev.type == KeyEventType.KeyDown) {
-                                focusManager.moveFocus(FocusDirection.Up)
+                            when (ev.type) {
+                                KeyEventType.KeyDown -> {
+                                    val moved = focusManager.moveFocus(FocusDirection.Up)
+                                    keyState.dpadMoveConsumedDir = if (moved) FocusDirection.Up else null
+                                    moved
+                                }
+                                KeyEventType.KeyUp -> {
+                                    val consumed = keyState.dpadMoveConsumedDir == FocusDirection.Up
+                                    if (consumed) keyState.dpadMoveConsumedDir = null
+                                    consumed
+                                }
+                                else -> false
                             }
-                            true
                         }
                         ev.isDpadLeftKey() -> {
-                            if (ev.type == KeyEventType.KeyDown) {
-                                focusManager.moveFocus(FocusDirection.Left)
+                            when (ev.type) {
+                                KeyEventType.KeyDown -> {
+                                    val moved = focusManager.moveFocus(FocusDirection.Left)
+                                    keyState.dpadMoveConsumedDir = if (moved) FocusDirection.Left else null
+                                    moved
+                                }
+                                KeyEventType.KeyUp -> {
+                                    val consumed = keyState.dpadMoveConsumedDir == FocusDirection.Left
+                                    if (consumed) keyState.dpadMoveConsumedDir = null
+                                    consumed
+                                }
+                                else -> false
                             }
-                            true
                         }
                         ev.isDpadRightKey() -> {
-                            if (ev.type == KeyEventType.KeyDown) {
-                                focusManager.moveFocus(FocusDirection.Right)
+                            when (ev.type) {
+                                KeyEventType.KeyDown -> {
+                                    val moved = focusManager.moveFocus(FocusDirection.Right)
+                                    keyState.dpadMoveConsumedDir = if (moved) FocusDirection.Right else null
+                                    moved
+                                }
+                                KeyEventType.KeyUp -> {
+                                    val consumed = keyState.dpadMoveConsumedDir == FocusDirection.Right
+                                    if (consumed) keyState.dpadMoveConsumedDir = null
+                                    consumed
+                                }
+                                else -> false
                             }
-                            true
                         }
                         ev.isDeleteKey() -> {
                             if (ev.type == KeyEventType.KeyDown && enabled) {

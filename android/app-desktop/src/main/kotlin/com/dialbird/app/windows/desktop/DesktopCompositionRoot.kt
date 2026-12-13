@@ -1,0 +1,590 @@
+package com.dialbird.app.windows.desktop
+
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.WindowPlacement
+import androidx.compose.ui.window.WindowPosition
+import com.dialbird.app.DialbirdStore
+import com.dialbird.app.data.config.ModuleGatingPolicy
+import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.db.CrossProcessRecordingInvalidator
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.desktop.DesktopCredentialStore
+import com.dialbird.app.data.desktop.DesktopPlatformPaths
+import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.windows.WindowsPlatformPaths
+import com.dialbird.app.data.windows.WindowsPreferencesStore
+import com.dialbird.app.data.windows.WindowsTlsKeyStore
+import com.dialbird.app.i18n.ComposeResourceStrings
+import com.dialbird.app.i18n.ComposeSyncMessageResolver
+import com.dialbird.app.i18n.DesktopAppLocale
+import com.dialbird.app.player.api.PlaybackEngineListener
+import com.dialbird.app.recording.ProviderQuota
+import com.dialbird.app.recording.Recording
+import com.dialbird.app.recording.forSource
+import com.dialbird.app.ui.JvmPlatformArtworkHost
+import com.dialbird.app.ui.SavedRecordingPlayerFactory
+import com.dialbird.app.ui.settings.FeedbackEvents
+import com.dialbird.app.vm.PeriodicRefreshOutcome
+import com.dialbird.app.vm.core.InProcessPeriodicSyncScheduler
+import com.dialbird.app.vm.core.JvmJellyfinPlatform
+import com.dialbird.app.vm.core.JvmMultiViewPlatform
+import com.dialbird.app.vm.core.LazyRoomReminderStore
+import com.dialbird.app.vm.core.PlaybackServiceHook
+import com.dialbird.app.vm.core.PreferencesSportsPrefs
+import com.dialbird.app.vm.core.PreferencesSyncPrefs
+import com.dialbird.app.vm.core.TvHomeHook
+import com.dialbird.app.windows.agent.DesktopDvrAgentLauncher
+import com.dialbird.app.windows.agent.DesktopDvrSchedulers
+import com.dialbird.app.windows.agent.WindowsRecordingStorage
+import com.dialbird.app.windows.desktop.player.LibMpvNative
+import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
+import com.dialbird.app.windows.desktop.player.WindowsSavedRecordingPlayer
+import com.sun.jna.Platform
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import java.awt.GraphicsEnvironment
+import java.awt.SystemTray
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import javax.swing.SwingUtilities
+
+internal const val PREF_WIN_X = "win_bounds_x"
+internal const val PREF_WIN_Y = "win_bounds_y"
+internal const val PREF_WIN_W = "win_bounds_w"
+internal const val PREF_WIN_H = "win_bounds_h"
+internal const val PREF_WIN_MAX = "win_bounds_maximized"
+private const val EXTRA_EPG_SCOPE_PREFS_FILE = "extra-epg-scope.json"
+private const val DESKTOP_AUTO_DVR_INITIAL_DELAY_MS = 10L * 60_000L
+private const val DESKTOP_AUTO_DVR_INTERVAL_MS = 6L * 60L * 60_000L
+
+internal data class SavedWindowBounds(
+    val position: WindowPosition,
+    val widthDp: Int,
+    val heightDp: Int,
+    val maximized: Boolean,
+)
+
+internal data class WindowBoundsSnapshot(
+    val placement: WindowPlacement,
+    val x: Int?,
+    val y: Int?,
+    val w: Int,
+    val h: Int,
+)
+
+internal fun loadInitialWindowBounds(prefs: WindowsPreferencesStore): SavedWindowBounds {
+    val w = prefs.getInt(PREF_WIN_W, 1360).coerceIn(840, 3840)
+    val h = prefs.getInt(PREF_WIN_H, 820).coerceIn(540, 2160)
+    val maximized = prefs.getBoolean(PREF_WIN_MAX, false)
+    val hasPos = prefs.contains(PREF_WIN_X) && prefs.contains(PREF_WIN_Y)
+    if (!hasPos) {
+        return SavedWindowBounds(WindowPosition.PlatformDefault, w, h, maximized)
+    }
+    val x = prefs.getInt(PREF_WIN_X, 80)
+    val y = prefs.getInt(PREF_WIN_Y, 80)
+    val visibleOnAnyDisplay = runCatching {
+        GraphicsEnvironment.getLocalGraphicsEnvironment().screenDevices.any { dev ->
+            val b = dev.defaultConfiguration.bounds
+            x in (b.x - 100)..(b.x + b.width - 120) && y in (b.y - 20)..(b.y + b.height - 120)
+        }
+    }.getOrDefault(false)
+    val pos = if (visibleOnAnyDisplay) WindowPosition(x.dp, y.dp) else WindowPosition.PlatformDefault
+    return SavedWindowBounds(pos, w, h, maximized)
+}
+
+/**
+ * Composition root for Dialbird Desktop (VP3-DSK-01).
+ * Owns single-instance coordination, cross-process sync lease, database/invalidator,
+ * stores, engines, OS bridges, and ordered off-EDT shutdown.
+ */
+internal class DesktopAppServices(
+    val paths: WindowsPlatformPaths,
+    val desktopPaths: DesktopPlatformPaths,
+    val singleInstanceLock: DesktopSingleInstanceCoordinator?,
+    val pendingRaiseBeforeUiReady: AtomicBoolean,
+    val raiseExistingWindowCallback: AtomicReference<(() -> Unit)?>,
+    val guiSyncLease: DesktopGuiSyncLease,
+    val guiSyncLeaseScope: CoroutineScope,
+    val companionPairingSecret: String?,
+    val dvrAgentAvailable: Boolean,
+    val prefs: WindowsPreferencesStore,
+    val appScope: CoroutineScope,
+    val rawPlaybackEngine: LibMpvPlaybackEngine,
+    val playbackEngine: DesktopPlaybackEngine,
+    val initialNativeHdrSurface: Boolean,
+    val languageTagState: MutableState<String>,
+    val strings: ComposeResourceStrings,
+    val artworkHost: JvmPlatformArtworkHost,
+    val dvrPlatform: WindowsRecordingScheduler,
+    val periodicSyncScheduler: InProcessPeriodicSyncScheduler,
+    val trayManager: DesktopTrayManager,
+    val store: DialbirdStore,
+    val uiBridge: WindowsPlatformUiBridge,
+    val volumeSyncListener: PlaybackEngineListener,
+    val savedPlayerFactory: SavedRecordingPlayerFactory,
+    val savedBounds: SavedWindowBounds,
+    val startMinimized: Boolean,
+    private val closeDatabase: () -> Unit,
+) {
+    /**
+     * Ordered desktop shutdown (VP1-DSK-15):
+     * 1. Flush stop reports while store/network are still active.
+     * 2. Cancel [appScope] BEFORE calling [DialbirdStore.onCleared] on the Swing EDT so no EDT
+     *    collector races `StreamCapacity` or store teardown.
+     * 3. Cancel [guiSyncLease] + [guiSyncLeaseScope], close engines/bridges/DB/single-instance lock.
+     */
+    fun performShutdown(
+        powerInhibitor: DesktopPowerInhibitor,
+        afrManager: WindowsDisplayAfrManager,
+        mediaAndTaskbarBridge: WindowsMediaAndTaskbarBridge,
+        onCompleteOnEdt: () -> Unit,
+    ) {
+        Thread({
+            runCatching {
+                runBlocking {
+                    store.flushShutdownStopReports(1_500L)
+                }
+            }
+            runCatching { rawPlaybackEngine.removeListener(volumeSyncListener) }
+            runCatching { periodicSyncScheduler.stop() }
+            // VP1-DSK-15: cancel appScope before store.onCleared() so EDT coroutines stop before store teardown.
+            runCatching { appScope.cancel() }
+            if (SwingUtilities.isEventDispatchThread()) {
+                runCatching { store.onCleared() }
+            } else {
+                runCatching { SwingUtilities.invokeAndWait { runCatching { store.onCleared() } } }
+            }
+            runCatching { rawPlaybackEngine.shutdown() }
+            runCatching { uiBridge.close() }
+            runCatching { trayManager.finishPreferenceWrites() }
+            runCatching { dvrPlatform.close() }
+            runCatching { mediaAndTaskbarBridge.close() }
+            runCatching { afrManager.close() }
+            runCatching { powerInhibitor.close() }
+            runCatching { artworkHost.shutdown() }
+            runCatching { guiSyncLease.close() }
+            runCatching { guiSyncLeaseScope.cancel() }
+            runCatching { closeDatabase() }
+            runCatching { singleInstanceLock?.close() }
+            SwingUtilities.invokeLater { onCompleteOnEdt() }
+        }, "dialbird-desktop-shutdown").apply {
+            isDaemon = false
+            start()
+        }
+    }
+
+    companion object {
+        /**
+         * Resolves the local provider quota for a recording mirrored into [StreamCapacity.device],
+         * returning null for Dispatcharr server-managed captures so they never consume a local slot (VP1-DSK-07).
+         */
+        internal fun resolveMirroredRecordingQuota(
+            rec: Recording,
+            sources: List<PlaylistSourceEntity>,
+            accountBySource: Map<String, String>,
+        ): ProviderQuota? {
+            if (rec.sourceId == Recording.NAS_SHARED_SOURCE_ID) return null
+            if (rec.originDevice?.contains("dispatcharr", ignoreCase = true) == true) return null
+            val source = sources.firstOrNull { it.id == rec.sourceId }
+            if (source != null && SourceType.fromString(source.sourceType) == SourceType.DISPATCHARR &&
+                rec.smbRelativePath.isNullOrBlank() && rec.safDocumentUri.isNullOrBlank() &&
+                !rec.originDevice.isNullOrBlank()
+            ) {
+                return null
+            }
+            return ProviderQuota.forSource(rec.sourceId, sources, accountBySource)
+        }
+
+        /**
+         * Creates all desktop services, returning `null` if an already-running instance was raised and
+         * this secondary process should exit cleanly.
+         */
+        fun initialize(
+            args: Array<String>,
+            desktopPaths: DesktopPlatformPaths,
+            paths: WindowsPlatformPaths,
+        ): DesktopAppServices? {
+            val pendingRaiseBeforeUiReady = AtomicBoolean(false)
+            val raiseExistingWindowCallback = AtomicReference<(() -> Unit)?>(null)
+            val singleInstanceLock: DesktopSingleInstanceCoordinator? = when (
+                val instanceResult = DesktopSingleInstanceCoordinator.acquireOrSignalExistingResult(
+                    rootDir = paths.rootDir,
+                    onRaiseRequested = {
+                        // VP1-DSK-09: always dispatch Compose/AWT window raising onto the Swing EDT.
+                        SwingUtilities.invokeLater {
+                            val cb = raiseExistingWindowCallback.get()
+                            if (cb != null) {
+                                cb.invoke()
+                            } else {
+                                pendingRaiseBeforeUiReady.set(true)
+                            }
+                        }
+                    },
+                )
+            ) {
+                is DesktopSingleInstanceCoordinator.AcquireResult.Acquired -> instanceResult.coordinator
+                DesktopSingleInstanceCoordinator.AcquireResult.SignaledExisting -> {
+                    System.err.println(
+                        "DialbirdDesktop is already running for ${paths.rootDir.absolutePath}; raised existing window.",
+                    )
+                    return null
+                }
+                is DesktopSingleInstanceCoordinator.AcquireResult.Failed -> {
+                    // VP1-DSK-09: degrade gracefully instead of aborting startup on NFS/FUSE filesystems without flock.
+                    val detail = instanceResult.cause?.let { " (${it.javaClass.simpleName}: ${it.message})" }.orEmpty()
+                    System.err.println(
+                        "DialbirdDesktop single-instance lock unavailable for ${paths.rootDir.absolutePath}: " +
+                            "${instanceResult.reason}$detail; continuing without single-instance lock.",
+                    )
+                    null
+                }
+            }
+            if (singleInstanceLock != null) {
+                Runtime.getRuntime().addShutdownHook(
+                    Thread { runCatching { singleInstanceLock.close() } }.apply {
+                        isDaemon = true
+                        name = "dialbird-single-instance-release"
+                    },
+                )
+            }
+
+            // Cross-process guide/catalog sync lease shared with the DVR agent daemon.
+            val guiSyncLeaseScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val guiSyncLease = DesktopGuiSyncLease(paths.rootDir)
+            guiSyncLease.start(guiSyncLeaseScope)
+            Runtime.getRuntime().addShutdownHook(
+                Thread {
+                    runCatching { guiSyncLease.close() }
+                    runCatching { guiSyncLeaseScope.cancel() }
+                }.apply {
+                    isDaemon = true
+                    name = "dialbird-sync-lease-release"
+                },
+            )
+
+            val tlsStore = WindowsTlsKeyStore(desktopPaths).registerGlobally()
+            val companionPairingSecret: String? = tlsStore.companionPairingSecretOrNull { e ->
+                System.err.println(
+                    "DialbirdDesktop: LAN DVR companion pairing disabled; pairing vault could not be keyed or decrypted " +
+                        "(${e.javaClass.simpleName}). If this persists after the OS keyring is available, remove the paired-clients vault to reset pairing.",
+                )
+            }
+            val prefs = WindowsPreferencesStore(paths)
+            val parentalPrefs = prefs.openParentalStore(paths)
+            val creds = DesktopCredentialStore(desktopPaths)
+            val plexSecretStore = WindowsPlexSecretStore(creds)
+            val taskScheduler = DesktopDvrSchedulers.forCurrentOs(paths)
+            val dvrAgentCommand = DesktopDvrAgentLauncher.resolveNativeAgentCommand(paths, taskScheduler)
+            val dvrAgentAvailable = paths.isPackaged || dvrAgentCommand != null
+
+            fun startDvrDaemonIfNeeded(dvrEnabled: Boolean) {
+                val result = runCatching {
+                    DesktopDvrAgentLauncher.startDaemonIfNeeded(paths, dvrEnabled, commandResolver = { dvrAgentCommand })
+                }.getOrDefault(DesktopDvrAgentLauncher.DaemonStartResult.FAILED)
+                when (result) {
+                    DesktopDvrAgentLauncher.DaemonStartResult.UNAVAILABLE -> System.err.println(
+                        "DialbirdDesktop: no native dialbird-dvr-agent launcher (development run); LAN DVR companion daemon not started.",
+                    )
+                    DesktopDvrAgentLauncher.DaemonStartResult.FAILED -> System.err.println(
+                        "DialbirdDesktop: the DVR agent daemon could not be started (packaged=${paths.isPackaged}).",
+                    )
+                    else -> Unit
+                }
+            }
+
+            // WP-01: Register logon recovery / auto-start DVR daemon only after explicit DVR opt-in.
+            if (ModuleGatingPolicy.isDvrExplicitlyEnabledInPrefs(prefs)) {
+                Thread {
+                    runCatching { taskScheduler.registerLogonRecoveryTask() }
+                    startDvrDaemonIfNeeded(dvrEnabled = true)
+                }.apply {
+                    isDaemon = true
+                    name = "dialbird-logon-task-sync"
+                }.start()
+            }
+
+            var dbInstance: DialbirdDatabase? = null
+            var dbInvalidator: CrossProcessRecordingInvalidator? = null
+            val dbLock = Any()
+            val dbWatchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            fun getDb(): DialbirdDatabase = synchronized(dbLock) {
+                dbInstance ?: DialbirdDatabase.buildJvmDatabase(paths.databaseFile).also { db ->
+                    dbInstance = db
+                    dbInvalidator = CrossProcessRecordingInvalidator(db, paths.databaseFile).also { it.start(dbWatchScope) }
+                }
+            }
+            fun closeDatabase() {
+                synchronized(dbLock) {
+                    runCatching { dbInvalidator?.closeAndAwait() }
+                    dbInvalidator = null
+                    runCatching { dbWatchScope.cancel() }
+                    runCatching { dbInstance?.close() }
+                    dbInstance = null
+                }
+            }
+
+            val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+            val rawPlaybackEngine = LibMpvPlaybackEngine(
+                paths = paths,
+                plexConfigProvider = { plexSecretStore.getPlexConfig() },
+                fallbackSmbDvrConfigProvider = { creds.getSmbDvrConfig() },
+            )
+            val initialNativeHdrSurface = Platform.isWindows() &&
+                prefs.getBoolean(DesktopTrayManager.PREF_NATIVE_HDR_SURFACE, false)
+            val playbackEngine = DesktopPlaybackEngine(rawPlaybackEngine)
+            val httpClient = IptvHttpClient()
+
+            val languageTagState = mutableStateOf(prefs.getString(WindowsLocaleHost.PREF_APP_LANGUAGE).orEmpty())
+            DesktopAppLocale.apply(languageTagState.value)
+            FeedbackEvents.record(FeedbackEvents.Event.APP_OPENED)
+            val localeHost = WindowsLocaleHost(prefs) { nextTag ->
+                languageTagState.value = nextTag
+            }
+            val strings = ComposeResourceStrings { languageTagState.value }
+            val artworkHost = JvmPlatformArtworkHost(cacheRootDir = desktopPaths.cacheDir)
+            val dvrPlatform = WindowsRecordingScheduler(
+                paths = paths,
+                prefs = prefs,
+                smbSecretStore = creds,
+                dbProvider = ::getDb,
+                scheduler = taskScheduler,
+            )
+            appScope.launch(Dispatchers.IO) {
+                runSuspendCatching { dvrPlatform.cancelScheduledDvrWorkIfDisabled() }
+            }
+
+            var storePlatformRef: WindowsStorePlatformHost? = null
+            val lastDvrModuleEnabled = AtomicBoolean(ModuleGatingPolicy.isDvrExplicitlyEnabledInPrefs(prefs))
+            val storePlatform = WindowsStorePlatformHost(
+                paths = paths,
+                prefs = prefs,
+                scheduler = taskScheduler,
+                onModulesChanged = { modules ->
+                    val wasDvrEnabled = lastDvrModuleEnabled.getAndSet(modules.effectiveDvr)
+                    if (!modules.effectiveDvr) {
+                        appScope.launch(Dispatchers.IO) {
+                            runSuspendCatching { dvrPlatform.cancelScheduledDvrWorkIfDisabled() }
+                        }
+                    } else if (!wasDvrEnabled) {
+                        appScope.launch(Dispatchers.IO) {
+                            runCatching { taskScheduler.registerLogonRecoveryTask() }
+                            runSuspendCatching { storePlatformRef?.reconcileAlarmsAndRecordings() }
+                            startDvrDaemonIfNeeded(dvrEnabled = true)
+                        }
+                    }
+                },
+                dbProvider = ::getDb,
+                onShutdownJellyfinImageLoader = { artworkHost.shutdownJellyfinImageLoader() },
+                syncMessageResolver = ComposeSyncMessageResolver { languageTagState.value },
+                extraEpgScopePrefs = WindowsPreferencesStore(File(paths.rootDir, EXTRA_EPG_SCOPE_PREFS_FILE)),
+                credentialStore = creds,
+            )
+            storePlatformRef = storePlatform
+
+            val plexPlatform = WindowsPlexPlatform(storePlatform = storePlatform)
+            val lanPlatform = WindowsLanPlatform(
+                localeHost = localeHost,
+                assetReader = { name -> WindowsPlatformUiBridge.readBundledResourceText(name) },
+            )
+            var storeRef: DialbirdStore? = null
+            val periodicSyncScheduler = InProcessPeriodicSyncScheduler(
+                scope = appScope,
+                refresh = { allowWhileBusy ->
+                    storeRef?.runInProcessPeriodicRefresh(allowWhileBusy) ?: PeriodicRefreshOutcome.DISABLED
+                },
+            )
+            val sourceSyncPlatform = WindowsSourceSyncPlatform(
+                playbackActiveProvider = { playbackEngine.hasActivePlayback() },
+                runningRecordingsProvider = {
+                    storeRef?.uiState?.value?.recordings?.any { it.status == Recording.ACTIVE } == true
+                },
+                periodicScheduler = periodicSyncScheduler,
+                startupCatalogStore = storePlatform.startupCatalogStore,
+            )
+            val espnFetcher = createDesktopEspnFetcher(
+                httpClient = httpClient,
+                isSportsModuleEnabled = { storeRef?.uiState?.value?.enabledModules?.effectiveSports != false },
+            )
+            val trayManager = DesktopTrayManager(prefs = prefs)
+            val parentalControls = ParentalControls(
+                prefs = parentalPrefs,
+                elapsed = storePlatform::elapsedRealtimeMs,
+                bootCount = storePlatform::bootCount,
+            )
+            val store = DialbirdStore(
+                parentScope = appScope,
+                prefs = prefs,
+                parental = parentalControls,
+                secretStore = creds,
+                smbSecretStore = creds,
+                jellyfinSecretStore = creds,
+                tmdbSecretStore = creds,
+                userSyncSecretStore = creds,
+                vodDownloadPlatform = DesktopVodDownloadPlatformHost(paths.downloadsDir),
+                plexSecretStore = plexSecretStore,
+                plexPlatform = plexPlatform,
+                dbProvider = ::getDb,
+                playbackEngine = playbackEngine,
+                storePlatform = storePlatform,
+                playbackServiceHook = PlaybackServiceHook.NoOp,
+                tvHomeHook = TvHomeHook.NoOp,
+                localeHost = localeHost,
+                dvrPlatform = dvrPlatform,
+                jellyfinPlatform = JvmJellyfinPlatform(storePlatform),
+                sourceSyncPlatform = sourceSyncPlatform,
+                syncPrefs = PreferencesSyncPrefs(prefs),
+                multiViewPlatform = JvmMultiViewPlatform(prefs, storePlatform, playbackEngine),
+                reminderAlarms = DesktopReminderAlarms(
+                    parental = parentalControls,
+                    languageTagProvider = { languageTagState.value },
+                    notifier = { caption, body, reminder ->
+                        trayManager.showNotification(caption, body) {
+                            appScope.launch {
+                                SwingUtilities.invokeLater { raiseExistingWindowCallback.get()?.invoke() }
+                                storeRef?.handleReminderDeepLink(reminder.reminderId, reminder.channelId, reminder.gameId)
+                            }
+                        }
+                    },
+                    notificationScope = appScope,
+                ),
+                reminderStore = LazyRoomReminderStore(::getDb),
+                sportsPrefs = PreferencesSportsPrefs(prefs),
+                espnFetcher = espnFetcher,
+                lanPlatform = lanPlatform,
+                strings = strings,
+                httpClient = httpClient,
+                mainImmediate = Dispatchers.Main.immediate,
+            )
+            storeRef = store
+
+            appScope.launch {
+                delay(DESKTOP_AUTO_DVR_INITIAL_DELAY_MS)
+                while (isActive) {
+                    store.evaluateAutoDvrRules()
+                    delay(DESKTOP_AUTO_DVR_INTERVAL_MS)
+                }
+            }
+
+            // D-06 & VP1-DSK-15: open Room DB on Dispatchers.IO so SQLite/migrations never block the Swing EDT.
+            playbackEngine.capacityMessages = DesktopCapacityMessages.forLanguage { languageTagState.value }
+            val recordingCapacityMirror = DesktopRecordingCapacityMirror()
+            appScope.launch {
+                val recordingDao = withContext(Dispatchers.IO) { getDb().recordingDao() }
+                combine(
+                    recordingDao.observe(),
+                    store.uiState
+                        .map { Triple(it.sources, it.multiViewBudget.accountBySource, it.enabledModules.effectiveDvr) }
+                        .distinctUntilChanged(),
+                ) { recordings, quotaInputs -> recordings to quotaInputs }
+                    .collectLatest { (recordings, quotaInputs) ->
+                        val (sources, accountBySource, dvrEnabled) = quotaInputs
+                        while (true) {
+                            val now = System.currentTimeMillis()
+                            val nextBoundary = recordingCapacityMirror.syncRecordings(
+                                recordings = if (dvrEnabled) recordings else emptyList(),
+                                nowMs = now,
+                            ) { rec -> resolveMirroredRecordingQuota(rec, sources, accountBySource) } ?: break
+                            delay((nextBoundary - now).coerceIn(250L, 60_000L))
+                        }
+                    }
+            }
+
+            appScope.launch(Dispatchers.IO) {
+                if (!LibMpvNative.isAvailable()) {
+                    System.err.println("Dialbird: libmpv unavailable: ${LibMpvNative.lastLoadDiagnostic.orEmpty()}")
+                    withContext(Dispatchers.Main) {
+                        store.setPlayerEngineUnavailable(true)
+                    }
+                }
+            }
+
+            val uiBridge = WindowsPlatformUiBridge(
+                localeHost = localeHost,
+                playbackEngine = rawPlaybackEngine,
+                initialDirProvider = { WindowsRecordingStorage.resolveConfiguredRootDir(paths, prefs) },
+                demoRoot = paths.downloadsDir,
+                prefs = prefs,
+            )
+            // VP2-DSK-05: syncSlotVolume(0) sets default volume without eagerly allocating slot 0.
+            uiBridge.syncSlotVolume(0)
+            val volumeSyncListener = object : PlaybackEngineListener {
+                override fun onPoolChanged() {
+                    appScope.launch(Dispatchers.Main.immediate) {
+                        for (id in 0..3) {
+                            if (rawPlaybackEngine.hasSlot(id)) {
+                                uiBridge.syncSlotVolume(id)
+                            }
+                        }
+                    }
+                }
+            }
+            rawPlaybackEngine.addListener(volumeSyncListener)
+
+            val savedPlayerFactory = SavedRecordingPlayerFactory { recId, smbRelativePath, expectedTargetId, isGrowingProvider, httpHeaders, allowedHttpOriginBaseUrl ->
+                WindowsSavedRecordingPlayer(
+                    paths = paths,
+                    smbSecretStore = creds,
+                    smbRelativePath = smbRelativePath,
+                    expectedTargetId = expectedTargetId,
+                    isGrowingProvider = isGrowingProvider,
+                    httpHeaders = httpHeaders,
+                    allowedHttpOriginBaseUrl = allowedHttpOriginBaseUrl,
+                    recordingId = recId.orEmpty(),
+                    sharedPrefs = prefs,
+                    sharedProxy = rawPlaybackEngine.sharedOrOwnedPlaybackProxy(),
+                )
+            }
+
+            val savedBounds = loadInitialWindowBounds(prefs)
+            val traySupported = !GraphicsEnvironment.isHeadless() && SystemTray.isSupported()
+            val startMinimized = args.contains("--minimized") && traySupported
+
+            return DesktopAppServices(
+                paths = paths,
+                desktopPaths = desktopPaths,
+                singleInstanceLock = singleInstanceLock,
+                pendingRaiseBeforeUiReady = pendingRaiseBeforeUiReady,
+                raiseExistingWindowCallback = raiseExistingWindowCallback,
+                guiSyncLease = guiSyncLease,
+                guiSyncLeaseScope = guiSyncLeaseScope,
+                companionPairingSecret = companionPairingSecret,
+                dvrAgentAvailable = dvrAgentAvailable,
+                prefs = prefs,
+                appScope = appScope,
+                rawPlaybackEngine = rawPlaybackEngine,
+                playbackEngine = playbackEngine,
+                initialNativeHdrSurface = initialNativeHdrSurface,
+                languageTagState = languageTagState,
+                strings = strings,
+                artworkHost = artworkHost,
+                dvrPlatform = dvrPlatform,
+                periodicSyncScheduler = periodicSyncScheduler,
+                trayManager = trayManager,
+                store = store,
+                uiBridge = uiBridge,
+                volumeSyncListener = volumeSyncListener,
+                savedPlayerFactory = savedPlayerFactory,
+                savedBounds = savedBounds,
+                startMinimized = startMinimized,
+                closeDatabase = ::closeDatabase,
+            )
+        }
+    }
+}

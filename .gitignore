@@ -18,6 +18,7 @@ dist/*.apk
 dist/*.aab
 .dialbird-release.lock
 __pycache__/
+**/__pycache__/
 *.py[cod]
 *.apk
 *.aab

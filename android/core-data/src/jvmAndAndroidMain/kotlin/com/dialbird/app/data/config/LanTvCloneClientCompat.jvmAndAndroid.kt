@@ -72,34 +72,49 @@ actual open class LanTvCloneClientBase actual constructor() {
         val sslCtx = SSLContext.getInstance("TLS").apply {
             init(null, arrayOf(probeTrustManager), SecureRandom())
         }
-        try {
-            java.net.Socket().use { rawSock ->
-                rawSock.connect(java.net.InetSocketAddress(verifiedLanAddresses.first(), port), 6_000)
-                rawSock.soTimeout = 6_000
-                (sslCtx.socketFactory.createSocket(rawSock, hostOnly, port, true) as javax.net.ssl.SSLSocket).use { tlsSock ->
-                    tlsSock.startHandshake()
+        val orderedAddresses = verifiedLanAddresses.sortedBy { if (it is Inet4Address) 0 else 1 }
+        var lastIoError: IOException? = null
+        for (addr in orderedAddresses) {
+            capturedSha256 = null
+            try {
+                java.net.Socket().use { rawSock ->
+                    rawSock.connect(java.net.InetSocketAddress(addr, port), 6_000)
+                    rawSock.soTimeout = 6_000
+                    (sslCtx.socketFactory.createSocket(rawSock, hostOnly, port, true) as javax.net.ssl.SSLSocket).use { tlsSock ->
+                        val modern = tlsSock.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }
+                        if (modern.isNotEmpty()) {
+                            tlsSock.enabledProtocols = modern.toTypedArray()
+                        }
+                        tlsSock.startHandshake()
+                    }
                 }
+                val found = capturedSha256
+                if (found != null) return found
+            } catch (ssl: javax.net.ssl.SSLHandshakeException) {
+                throw CloneClientException(
+                    CloneClientErrorCode.FINGERPRINT_MISMATCH,
+                    message = "TLS certificate inspection failed",
+                    cause = ssl,
+                )
+            } catch (io: IOException) {
+                lastIoError = io
             }
-        } catch (ssl: javax.net.ssl.SSLHandshakeException) {
-            throw CloneClientException(
-                CloneClientErrorCode.FINGERPRINT_MISMATCH,
-                message = "TLS certificate inspection failed",
-                cause = ssl,
-            )
-        } catch (io: IOException) {
+        }
+        if (lastIoError != null) {
             throw CloneClientException(
                 CloneClientErrorCode.NETWORK_ERROR,
-                message = io.message ?: "Could not connect to source TV",
-                cause = io,
+                message = lastIoError.message ?: "Could not connect to source TV",
+                cause = lastIoError,
             )
         }
-        return capturedSha256 ?: throw CloneClientException(
+        throw CloneClientException(
             CloneClientErrorCode.FINGERPRINT_MISMATCH,
             message = "Peer did not present a TLS certificate",
         )
     }
 
     fun discoverSharingTvs(timeoutMs: Long = 1_500L): List<DiscoveredCloneTv> {
+        val maxDiscovered = 64
         val found = LinkedHashMap<String, DiscoveredCloneTv>()
         val socket = runCatching { DatagramSocket() }.getOrNull() ?: return emptyList()
         socket.use { sock ->
@@ -115,7 +130,9 @@ actual open class LanTvCloneClientBase actual constructor() {
                     if (!nif.isUp || nif.isLoopback) continue
                     for (ia in nif.interfaceAddresses) {
                         val bcast = ia.broadcast
-                        if (bcast is Inet4Address) targets.add(bcast)
+                        if (bcast is Inet4Address && SmbRecordingStorage.isAllowedLanInetAddress(ia.address)) {
+                            targets.add(bcast)
+                        }
                     }
                 }
             }
@@ -124,9 +141,9 @@ actual open class LanTvCloneClientBase actual constructor() {
                     sock.send(DatagramPacket(queryBytes, queryBytes.size, dest, LanTvCloneClient.DISCOVERY_PORT))
                 }
             }
-            val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(400L, 4_000L)
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceIn(400L, 4_000L))
             val recvBuf = ByteArray(512)
-            while (System.currentTimeMillis() < deadline) {
+            while (System.nanoTime() - deadlineNs < 0L && found.size < maxDiscovered) {
                 val pkt = DatagramPacket(recvBuf, recvBuf.size)
                 try {
                     sock.receive(pkt)
@@ -137,7 +154,7 @@ actual open class LanTvCloneClientBase actual constructor() {
                 }
                 val addr = pkt.address ?: continue
                 if (!SmbRecordingStorage.isAllowedLanInetAddress(addr)) continue
-                val ip = addr.hostAddress ?: continue
+                val ip = addr.hostAddress?.substringBefore('%') ?: continue
                 val text = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
                 val parsed = LanTvCloneClient.parseDiscoveryReply(text, ip) ?: continue
                 found["$ip:${parsed.port}"] = parsed
@@ -205,8 +222,16 @@ actual open class LanTvCloneClientBase actual constructor() {
         val sslCtx = SSLContext.getInstance("TLS").apply {
             init(null, arrayOf(pinnedTrustManager), SecureRandom())
         }
+        val orderedAddresses = verifiedLanAddresses.sortedBy { if (it is Inet4Address) 0 else 1 }
+        val chosenIp = orderedAddresses.first().hostAddress?.substringBefore('%')?.trim().orEmpty()
+        if (chosenIp.isEmpty()) {
+            throw CloneClientException(
+                CloneClientErrorCode.INVALID_HOST,
+                message = "Clone host did not resolve to a usable LAN IP address.",
+            )
+        }
         val pinnedDns = object : okhttp3.Dns {
-            override fun lookup(hostname: String): List<InetAddress> = verifiedLanAddresses
+            override fun lookup(hostname: String): List<InetAddress> = orderedAddresses
         }
         val client = OkHttpClient.Builder()
             .dns(pinnedDns)
@@ -218,7 +243,9 @@ actual open class LanTvCloneClientBase actual constructor() {
             .readTimeout(15, TimeUnit.SECONDS)
             .build()
 
-        val formattedHost = if (':' in cleanHost && !cleanHost.startsWith("[")) "[$cleanHost]" else cleanHost
+        // Always use the resolved literal IP (IPv4-first, IPv6 %zone stripped) so Host and Origin headers
+        // match LanOnboardingServer's literal-IP Host validation even when the user entered a .local hostname.
+        val formattedHost = if (':' in chosenIp) "[$chosenIp]" else chosenIp
         val origin = "https://$formattedHost:$port"
         val req = Request.Builder()
             .url("$origin/api/clone-export")

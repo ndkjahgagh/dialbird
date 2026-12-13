@@ -57,7 +57,7 @@ class Wave6ADesktopEngineAndWasapiTest {
         assertEquals(32, WindowsDisplayHdrController.DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO().size())
         assertEquals(24, WindowsDisplayHdrController.DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE().size())
         assertEquals(84, WindowsDisplayHdrController.DISPLAYCONFIG_SOURCE_DEVICE_NAME().size())
-        assertEquals(104, WindowsDisplayHdrController.MONITORINFOEXW().size())
+        assertEquals(104, Win32DisplayNative.MONITORINFOEXW().size())
     }
 
     @Test
@@ -364,6 +364,7 @@ class Wave6ADesktopEngineAndWasapiTest {
         assertFalse(shouldUseNativeWidSurface(isWindows = true, isMultiView = true, preferNativeWid = true, enginePreferWid = true))
         assertFalse(shouldUseNativeWidSurface(isWindows = false, isMultiView = false, preferNativeWid = true, enginePreferWid = true))
         assertFalse(shouldUseNativeWidSurface(isWindows = true, isMultiView = false, preferNativeWid = false, enginePreferWid = false))
+        assertFalse(shouldUseNativeWidSurface(isWindows = true, isMultiView = false, preferNativeWid = true, enginePreferWid = true, suppressNativeOverlay = true))
     }
 
     @Test

@@ -6,6 +6,10 @@ import com.sun.jna.ptr.IntByReference
 import com.sun.jna.win32.StdCallLibrary
 import com.sun.jna.win32.W32APIOptions
 import java.io.File
+import java.nio.file.FileSystems
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.Locale
 
 enum class DesktopOs {
     WINDOWS,
@@ -66,6 +70,10 @@ class DesktopPlatformPaths internal constructor(
         require(safeId.isNotBlank() && safeId != "." && safeId != "..") {
             "Invalid sanitized recording ID"
         }
+        val baseName = safeId.substringBefore('.').uppercase(Locale.ROOT)
+        require(baseName !in WIN32_RESERVED_DEVICE_NAMES) {
+            "Recording ID uses a reserved OS device name: $safeId"
+        }
         val basePath = recordingsDir.toPath().normalize()
         val resolvedPath = basePath.resolve(safeId).normalize()
         require(resolvedPath.parent == basePath) { "Recording directory escaped recordings root" }
@@ -73,9 +81,19 @@ class DesktopPlatformPaths internal constructor(
     }
 
     fun ensureDirectories(): DesktopPlatformPaths {
-        listOf(rootDir, recordingsDir, downloadsDir, cacheDir, backupsDir, dvrLogsDir).forEach { dir ->
-            if (!dir.exists()) {
-                dir.mkdirs()
+        listOf(rootDir, recordingsDir, downloadsDir, cacheDir, backupsDir, dvrLogsDir, logsDir).forEach { dir ->
+            // WP-03: Never accept a pre-existing regular file as a usable data directory.
+            if (dir.exists()) {
+                if (!dir.isDirectory) {
+                    throw java.io.IOException("Data path exists and is not a directory: ${dir.absolutePath}")
+                }
+            } else {
+                if (!dir.mkdirs() && !dir.isDirectory) {
+                    throw java.io.IOException("Failed to create data directory: ${dir.absolutePath}")
+                }
+            }
+            if (supportsPosix && dir.isDirectory && (dir == rootDir || dir == backupsDir || dir == logsDir)) {
+                runCatching { Files.setPosixFilePermissions(dir.toPath(), posixOwnerOnlyDirPerms) }
             }
         }
         return this
@@ -100,9 +118,46 @@ class DesktopPlatformPaths internal constructor(
         private const val ERROR_INSUFFICIENT_BUFFER = 122
         private const val APPMODEL_ERROR_NO_PACKAGE = 15700
 
+        private val SAFE_PACKAGE_FAMILY_RE = Regex("^[A-Za-z0-9._-]{1,128}$")
+        private val WIN32_RESERVED_DEVICE_NAMES = setOf(
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        )
+        private val supportsPosix: Boolean by lazy {
+            FileSystems.getDefault().supportedFileAttributeViews().contains("posix")
+        }
+        private val posixOwnerOnlyDirPerms by lazy {
+            PosixFilePermissions.fromString("rwx------")
+        }
+
+        internal fun sanitizePackageFamilyName(raw: String?): String? {
+            val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            if (".." in trimmed || !SAFE_PACKAGE_FAMILY_RE.matches(trimmed)) return null
+            return trimmed
+        }
+
         const val PROP_DATA_DIR = "dialbird.dataDir"
         const val ENV_DATA_DIR = "DIALBIRD_DATA_DIR"
         const val PROP_PACKAGE_FAMILY = "dialbird.packageFamilyName"
+
+        /** WP-02: ASCII-safe UTF-8 Base64 encoding for passing Unicode data paths across Windows argv. */
+        fun encodeDataDirArgBase64(path: String): String =
+            java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(path.toByteArray(Charsets.UTF_8))
+
+        fun decodeDataDirArgBase64(encoded: String): String? = runCatching {
+            String(java.util.Base64.getUrlDecoder().decode(encoded.trim()), Charsets.UTF_8)
+                .trim()
+                .takeIf { it.isNotEmpty() }
+        }.getOrNull()
+
+        /** Rejects Windows ANSI-mangled paths containing replacement '?' characters. */
+        fun isValidCliDataDirArg(raw: String): Boolean {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return false
+            if (Platform.isWindows() && '?' in trimmed) return false
+            return true
+        }
 
         fun detect(
             overrideRootDir: File? = null,
@@ -121,8 +176,10 @@ class DesktopPlatformPaths internal constructor(
                 null
             }
             val familyName = if (os == DesktopOs.WINDOWS) {
-                queryPackageString { k32, lenRef, buf -> k32.GetCurrentPackageFamilyName(lenRef, buf) }
-                    ?: System.getProperty(PROP_PACKAGE_FAMILY)?.trim()?.takeIf { it.isNotEmpty() }
+                sanitizePackageFamilyName(
+                    queryPackageString { k32, lenRef, buf -> k32.GetCurrentPackageFamilyName(lenRef, buf) }
+                        ?: System.getProperty(PROP_PACKAGE_FAMILY),
+                )
             } else {
                 null
             }

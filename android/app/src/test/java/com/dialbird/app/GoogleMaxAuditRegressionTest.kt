@@ -96,12 +96,14 @@ class GoogleMaxAuditRegressionTest {
         val nat64Lan = InetAddress.getByName("64:ff9b::c0a8:0101")
         val localNat64 = InetAddress.getByName("64:ff9b:1::1234")
         val sixToFourLan = InetAddress.getByName("2002:c0a8:0101::1")
+        val teredoAddr = InetAddress.getByName("2001:0000:4136:e378:8000:63bf:3fff:fdd2")
         val classEBroadcast = InetAddress.getByName("255.255.255.255")
 
         assertTrue(StreamUrlResolver.isBlockedSpecialAddress(nat64Metadata))
         assertTrue(StreamUrlResolver.isPrivateLanAddress(nat64Lan))
         assertTrue(StreamUrlResolver.isPrivateLanAddress(localNat64))
         assertTrue(StreamUrlResolver.isPrivateLanAddress(sixToFourLan))
+        assertTrue(StreamUrlResolver.isBlockedSpecialAddress(teredoAddr) || StreamUrlResolver.isEmbeddedIpv4Address(teredoAddr))
         assertTrue(StreamUrlResolver.isBlockedSpecialAddress(classEBroadcast))
         assertFalse(StreamUrlResolver.isSafeHttpUrl("http://255.255.255.255/stream.ts"))
         assertFalse(StreamUrlResolver.isPublicNonLanHttpUrl("http://[64:ff9b::c0a8:0101]/admin"))
@@ -224,6 +226,7 @@ class GoogleMaxAuditRegressionTest {
                 streamRef = "https://cdn.example.com/live/101.ts",
             )
         )
+        assertEquals("ch_old", prepared.channelId)
         assertEquals("https://cdn.example.com/live/101.ts", StreamFieldCipher.open(prepared.streamRef, SourceSecrets(streamStorageKey = newKey)))
     }
 
@@ -502,10 +505,15 @@ class GoogleMaxAuditRegressionTest {
         ViewerTransport.resetForTests()
         try {
             ViewerTransport.captureClosed("account_A_scoped_test")
-            val handedOff = withTimeoutOrNull(1_000L) {
+            val handedOffUnrelated = withTimeoutOrNull(1_000L) {
                 ViewerTransport.awaitHandoff("account_B_scoped_test")
             }
-            assertEquals(true, handedOff)
+            assertEquals(true, handedOffUnrelated)
+            // Matching account MUST still wait for its settle window immediately after close.
+            val handedOffMatchingTooSoon = withTimeoutOrNull(100L) {
+                ViewerTransport.awaitHandoff("account_A_scoped_test")
+            }
+            assertEquals(null, handedOffMatchingTooSoon)
         } finally {
             ViewerTransport.resetForTests()
         }

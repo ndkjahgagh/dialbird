@@ -46,6 +46,7 @@ private data class AgentProbeResult(
     val packageFamilyName: String? = null,
     val rootDir: String,
     val databasePath: String,
+    val error: String? = null,
 )
 
 /**
@@ -120,8 +121,13 @@ object DvrAgentRunner {
                 "--data-dir" -> {
                     if (i + 1 >= args.size) return null
                     val raw = args[++i].trim()
-                    if (raw.isEmpty()) return null
+                    if (!DesktopPlatformPaths.isValidCliDataDirArg(raw)) return null
                     dataDir = File(raw)
+                }
+                "--data-dir-b64" -> {
+                    if (i + 1 >= args.size) return null
+                    val decoded = DesktopPlatformPaths.decodeDataDirArgBase64(args[++i]) ?: return null
+                    dataDir = File(decoded)
                 }
                 "--port" -> {
                     if (i + 1 >= args.size) return null
@@ -167,7 +173,22 @@ object DvrAgentRunner {
         },
     ): Int {
         val parsed = parseCliArgs(args) ?: run {
-            System.err.println("Usage: dialbird-dvr-agent [--probe | --version | --record <id> | --recover | --daemon] [--data-dir <path>] [--port <port>]")
+            if (args.contains("--probe")) {
+                val payload = AgentProbeResult(
+                    ok = false,
+                    app = "dialbird-dvr-agent",
+                    version = AGENT_VERSION,
+                    packaged = false,
+                    packageFullName = null,
+                    packageFamilyName = null,
+                    rootDir = "",
+                    databasePath = "",
+                    error = "Invalid CLI arguments (for non-ASCII paths use --data-dir-b64 or DIALBIRD_DATA_DIR)",
+                )
+                println(probeJson.encodeToString(AgentProbeResult.serializer(), payload))
+            } else {
+                System.err.println("Usage: dialbird-dvr-agent [--probe | --version | --record <id> | --recover | --daemon] [--data-dir <path> | --data-dir-b64 <b64>] [--port <port>]")
+            }
             return 2
         }
         if (parsed.mode == AgentCliMode.VERSION) {
@@ -175,8 +196,42 @@ object DvrAgentRunner {
             return 0
         }
 
-        val desktopPaths = DesktopPlatformPaths.detect(parsed.dataDir ?: defaultDataDir).ensureDirectories()
-        val paths = WindowsPlatformPaths.detect(desktopPaths.rootDir).ensureDirectories()
+        val detectedDesktop = DesktopPlatformPaths.detect(parsed.dataDir ?: defaultDataDir)
+        val detectedPaths = WindowsPlatformPaths.detect(detectedDesktop.rootDir)
+        if (parsed.mode == AgentCliMode.DAEMON && daemonStarter == null) {
+            if (!detectedPaths.prefsFile.isFile ||
+                !ModuleGatingPolicy.isDvrExplicitlyEnabledInPrefs(WindowsPreferencesStore(detectedPaths))
+            ) {
+                System.err.println("DVR module is not explicitly enabled in preferences; DVR agent daemon exiting without starting.")
+                return 0
+            }
+        }
+        val dirErr = runCatching {
+            detectedDesktop.ensureDirectories()
+            detectedPaths.ensureDirectories()
+        }.exceptionOrNull()
+        if (dirErr != null) {
+            val msg = dirErr.message ?: dirErr.javaClass.simpleName
+            if (parsed.mode == AgentCliMode.PROBE) {
+                val payload = AgentProbeResult(
+                    ok = false,
+                    app = "dialbird-dvr-agent",
+                    version = AGENT_VERSION,
+                    packaged = detectedPaths.isPackaged,
+                    packageFullName = detectedPaths.packageFullName,
+                    packageFamilyName = detectedPaths.packageFamilyName,
+                    rootDir = detectedPaths.rootDir.absolutePath,
+                    databasePath = detectedPaths.databaseFile.absolutePath,
+                    error = msg,
+                )
+                println(probeJson.encodeToString(AgentProbeResult.serializer(), payload))
+            } else {
+                System.err.println("dialbird-dvr-agent: unusable data directory: $msg")
+            }
+            return 1
+        }
+        val desktopPaths = detectedDesktop
+        val paths = detectedPaths
 
         // A duplicate `--daemon` is routine (at logon the MSIX StartupTask races the GUI's own launch, and the PID file
         // only appears once the winner holds the lock). It must exit before it opens a second FileHandler on the live
@@ -232,8 +287,8 @@ object DvrAgentRunner {
             }
             AgentCliMode.RECORD -> {
                 val prefs = WindowsPreferencesStore(paths)
-                if (!ModuleGatingPolicy.isDvrModuleEnabledInPrefs(prefs)) {
-                    System.err.println("DVR module is disabled; skipping --record.")
+                if (!ModuleGatingPolicy.isDvrExplicitlyEnabledInPrefs(prefs)) {
+                    System.err.println("DVR module is not explicitly enabled; skipping --record.")
                     return 0
                 }
                 val recId = parsed.recordId.orEmpty()
@@ -246,8 +301,8 @@ object DvrAgentRunner {
             }
             AgentCliMode.RECOVER -> {
                 val prefs = WindowsPreferencesStore(paths)
-                if (!ModuleGatingPolicy.isDvrModuleEnabledInPrefs(prefs)) {
-                    System.err.println("DVR module is disabled; skipping --recover.")
+                if (!ModuleGatingPolicy.isDvrExplicitlyEnabledInPrefs(prefs)) {
+                    System.err.println("DVR module is not explicitly enabled; skipping --recover.")
                     return 0
                 }
                 val executor = WindowsDvrExecutor(paths = paths, allowLoopbackStreams = parsed.allowLoopback)
@@ -412,8 +467,8 @@ object DvrAgentRunner {
         val desktopPaths = daemonPaths.desktop
         val effectivePaths = daemonPaths.windows
         val prefs = WindowsPreferencesStore(effectivePaths)
-        if (!ModuleGatingPolicy.isDvrModuleEnabledInPrefs(prefs)) {
-            System.err.println("DVR module is disabled in preferences; DVR agent daemon will not bind LAN Companion or mDNS ports.")
+        if (!ModuleGatingPolicy.isDvrExplicitlyEnabledInPrefs(prefs)) {
+            System.err.println("DVR module is not explicitly enabled in preferences; DVR agent daemon will not bind LAN Companion or mDNS ports.")
             runCatching { daemonLock.close() }
             return
         }
@@ -493,8 +548,11 @@ object DvrAgentRunner {
         )
 
         val inFlight = ConcurrentHashMap.newKeySet<String>()
-        // A capture started during a daemon guide refresh defers Dispatcharr catalog rebuilds, as in the GUI.
-        com.dialbird.app.data.ingest.SyncRepository.hasRunningRecordingsHook = { inFlight.isNotEmpty() }
+        // A capture started during a daemon guide refresh (in-process OR standalone OS-scheduled --record worker)
+        // defers Dispatcharr catalog rebuilds, as in the GUI (VP2-OPS-05).
+        com.dialbird.app.data.ingest.SyncRepository.hasRunningRecordingsHook = {
+            hasRunningDvrCaptures(effectivePaths, inFlight)
+        }
         val activeJobs = ConcurrentHashMap<String, Job>()
         val shuttingDown = AtomicBoolean(false)
         val stopLatch = CountDownLatch(1)
@@ -532,7 +590,7 @@ object DvrAgentRunner {
             }
             pollJob = scope.launch {
                 while (isActive && !shuttingDown.get()) {
-                    if (!ModuleGatingPolicy.isDvrModuleEnabledInPrefs(prefs)) {
+                    if (!ModuleGatingPolicy.isDvrExplicitlyEnabledInPrefs(prefs)) {
                         stopLatch.countDown()
                         break
                     }
@@ -579,23 +637,59 @@ object DvrAgentRunner {
             val fromShutdownHook = shuttingDown.getAndSet(true)
             pollJob?.cancel()
             autoDvrJob?.cancel()
-            runBlocking {
-                withTimeoutOrNull(5_000L) {
-                    handles.recoverJob.join()
-                    activeJobs.values.toList().forEach { it.join() }
-                }
-            }
-            if (hookRegistered && !fromShutdownHook) {
-                runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
-            }
-            runCatching { handles.mdns.close() }
-            runCatching { handles.companion.close() }
-            scope.cancel()
+            // VP1-OPS-03: always stop active captures before joining activeJobs and closing daemonDb
+            // (including DVR-module-disable exit, not only JVM shutdown hook).
+            stopActiveCapturesAndDrainJobs(
+                stopCaptures = {
+                    runCatching { executor.stopAllActiveCaptures() }
+                    runCatching { WindowsDvrExecutor.shutdownAllActiveCaptures() }
+                },
+                recoverJob = handles.recoverJob,
+                activeJobsProvider = { activeJobs.values.toList() },
+                cancelScope = {
+                    if (hookRegistered && !fromShutdownHook) {
+                        runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
+                    }
+                    runCatching { handles.mdns.close() }
+                    runCatching { handles.companion.close() }
+                    scope.cancel()
+                },
+            )
+            com.dialbird.app.data.ingest.SyncRepository.hasRunningRecordingsHook = { false }
             runCatching { autoDvrScheduler.close() }
             runCatching { daemonDb.close() }
             DesktopDvrAgentLauncher.clearDaemonPid(effectivePaths)
             runCatching { daemonLock.close() }
             mainCleanedUpLatch.countDown()
+        }
+    }
+
+    internal fun hasRunningDvrCaptures(paths: WindowsPlatformPaths, inFlight: Set<String>): Boolean =
+        inFlight.isNotEmpty() || WindowsRecordingStorage.hasAnyHeldRecordingLock(paths)
+
+    internal fun stopActiveCapturesAndDrainJobs(
+        stopCaptures: () -> Unit,
+        recoverJob: Job?,
+        activeJobsProvider: () -> List<Job>,
+        cancelScope: () -> Unit,
+        graceBeforeCancelMs: Long = 5_000L,
+        graceAfterCancelMs: Long = 2_000L,
+    ) {
+        stopCaptures()
+        runBlocking {
+            withTimeoutOrNull(graceBeforeCancelMs) {
+                recoverJob?.join()
+                activeJobsProvider().forEach { it.join() }
+            }
+        }
+        cancelScope()
+        val remaining = activeJobsProvider().filter { it.isActive }
+        if (remaining.isNotEmpty()) {
+            runBlocking {
+                withTimeoutOrNull(graceAfterCancelMs) {
+                    remaining.forEach { it.join() }
+                }
+            }
         }
     }
 }

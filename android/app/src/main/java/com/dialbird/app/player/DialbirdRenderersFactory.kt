@@ -1,0 +1,570 @@
+package com.dialbird.app.player
+
+import android.content.Context
+import android.media.AudioTrack
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.RendererCapabilities
+import androidx.media3.exoplayer.RenderersFactory
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.text.TextOutput
+import androidx.media3.exoplayer.text.TextRenderer
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
+import io.github.peerless2012.ass.media.AssHandler
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * `P0-09`: Smooth 2:1 odd-frame temporal decimator for unfocused secondary Multi-View tiles
+ * receiving single-rendition `>= 48 fps` TS streams on `<= 2`-decoder TV SoCs (e.g., MediaTek
+ * MT9689), halving presentation/HWC load before Media3 hits its 500 ms `dropBuffersToKeyframe()` cliff.
+ */
+internal class SecondaryTileFrameDecimator {
+    private var skipNext = false
+    private var eligible = false
+
+    fun shouldSkipOutputFrame(
+        isMultiView: Boolean,
+        isPrimaryOrFocused: Boolean,
+        isConstrainedSoc: Boolean,
+        forceDecimation: Boolean,
+        firstFrameRendered: Boolean,
+        isDecodeOnlyBuffer: Boolean,
+        isLastBuffer: Boolean,
+        effectiveFps: Float,
+    ): Boolean {
+        eligible = isMultiView && !isPrimaryOrFocused && firstFrameRendered &&
+            !isDecodeOnlyBuffer && !isLastBuffer && (isConstrainedSoc || forceDecimation) && effectiveFps >= 48f
+        if (!eligible) skipNext = false
+        return skipNext
+    }
+
+    // Media3 retries early buffers. Only its successful consumption callback advances parity.
+    fun onOutputConsumed() {
+        skipNext = eligible && !skipNext
+        eligible = false
+    }
+
+    fun reset() {
+        skipNext = false
+        eligible = false
+    }
+}
+
+/**
+ * Extracted Media3 [RenderersFactory] construction, codec selectors, Multi-View VDEC QoS priority
+ * & temporal decimation (`P0-09`), and caption lead-offset wrapper (decomposed from `IptvPlayerPool.kt`,
+ * `PL-P3-1`).
+ */
+@OptIn(UnstableApi::class)
+internal object DialbirdRenderersFactory {
+
+    internal const val SECONDARY_CONSTRAINED_OPERATING_RATE_FPS: Float = 24f
+    internal const val SECONDARY_DEFAULT_OPERATING_RATE_FPS: Float = 30f
+
+    internal data class MultiViewQosConfig(
+        val priority: Int,
+        val operatingRateFps: Float?,
+    )
+
+    /**
+     * `P0-09`: Computes MediaCodec QoS parameters for Multi-View tiles. Hero / focused tiles keep
+     * `KEY_PRIORITY = 0` (realtime) with native operating rate; unfocused secondary tiles drop to
+     * `KEY_PRIORITY = 1` (best-effort) + `KEY_OPERATING_RATE = 24f` (constrained `<= 2`-decoder
+     * SoCs) or `30f` so the shared VDEC guarantees smooth hero playback.
+     */
+    internal fun computeMultiViewMediaFormatQos(
+        isMultiView: Boolean,
+        isPrimaryOrFocused: Boolean,
+        isConstrainedSoc: Boolean,
+    ): MultiViewQosConfig? {
+        if (!isMultiView) return null
+        return if (isPrimaryOrFocused) {
+            MultiViewQosConfig(priority = 0, operatingRateFps = null)
+        } else {
+            MultiViewQosConfig(
+                priority = 1,
+                operatingRateFps = if (isConstrainedSoc) {
+                    SECONDARY_CONSTRAINED_OPERATING_RATE_FPS
+                } else {
+                    SECONDARY_DEFAULT_OPERATING_RATE_FPS
+                },
+            )
+        }
+    }
+
+    internal fun applyMultiViewMediaFormatQos(
+        mediaFormat: MediaFormat,
+        isMultiView: Boolean,
+        isPrimaryOrFocused: Boolean,
+        isConstrainedSoc: Boolean,
+    ) {
+        val qos = computeMultiViewMediaFormatQos(isMultiView, isPrimaryOrFocused, isConstrainedSoc) ?: return
+        runCatching { mediaFormat.setInteger(MediaFormat.KEY_PRIORITY, qos.priority) }
+        qos.operatingRateFps?.let { opRate ->
+            runCatching { mediaFormat.setFloat(MediaFormat.KEY_OPERATING_RATE, opRate) }
+        }
+    }
+
+    fun build(
+        context: Context,
+        config: PlayerEngineConfig,
+        isMultiView: Boolean,
+        routingPlan: DialbirdAudioRoutingPlan,
+        supportsJellyfinFfmpegAudio: Boolean,
+        mediaAudioAttributes: AudioAttributes,
+        bitstreamForceFailed: Boolean,
+        bluetoothAudioActive: Boolean,
+        isConstrainedSoc: Boolean,
+        syncOffsetRef: AtomicLong,
+        captionOffsetUsRef: AtomicLong,
+        broadcastLoudnessModeProvider: () -> BroadcastLoudnessMode,
+        gainPercentProvider: () -> Int,
+        enableLowLatencyProvider: () -> Boolean,
+        isPrimaryOrFocusedTileProvider: () -> Boolean,
+        forceTemporalDecimationProvider: () -> Boolean,
+        firstFrameRenderedProvider: () -> Boolean,
+        declaredFpsProvider: () -> Float,
+        stallDetector: AudioTrackStallDetector,
+        trackedAudioTrackRef: AtomicReference<AudioTrack?>,
+        mainHandler: Handler,
+        onLoudnessProcessorCreated: (BroadcastLoudnessAudioProcessor) -> Unit,
+        onAudioSinkCreated: (AudioSink) -> Unit,
+        onAudioTrackStallRecover: (AudioTrack, Long) -> Unit,
+        assHandler: AssHandler?,
+        slotIndex: Int,
+        streamGenProvider: () -> Long,
+    ): RenderersFactory {
+        val extMode = if (routingPlan.preferFfmpegAudio) {
+            DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+        } else {
+            DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+        }
+        // P0-07: Include isMultiView via forceLocalPcmForCapabilities so Multi-View never negotiates
+        // raw AC-3/E-AC-3 passthrough while bitstreamPassthroughActive == false.
+        val effectiveAudioCapabilities = DialbirdAudioCapabilities.buildEffectiveAudioCapabilities(
+            context = context,
+            config = config,
+            bitstreamForceFailed = bitstreamForceFailed,
+            audioAttributes = mediaAudioAttributes,
+            forceLocalPcmForDsp = routingPlan.forceLocalPcmForCapabilities,
+        )
+        val baseSelector = when {
+            // Honor an explicit software preference before applying the hardware-only grid
+            // default. A device with a failing hardware decoder needs a usable escape hatch.
+            config.videoDecoderMode == VideoDecoderMode.SOFTWARE -> SoftwarePreferringMediaCodecSelector()
+            isMultiView -> HardwareOnlyVideoMediaCodecSelector()
+            else -> MediaCodecSelector.DEFAULT
+        }
+        val supportsDvDisplay = DeviceMediaCapabilities.supportsDolbyVisionDisplay(context)
+        val codecSelector = if (supportsDvDisplay) {
+            baseSelector
+        } else {
+            DolbyVisionFallbackMediaCodecSelector(baseSelector)
+        }
+        val baseFactory = object : DefaultRenderersFactory(context) {
+            override fun buildVideoRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                eventHandler: Handler,
+                eventListener: VideoRendererEventListener,
+                allowedVideoJoiningTimeMs: Long,
+                out: java.util.ArrayList<Renderer>,
+            ) {
+                val dialbirdVideoRenderer = object : MediaCodecVideoRenderer(
+                    context,
+                    codecAdapterFactory,
+                    mediaCodecSelector,
+                    allowedVideoJoiningTimeMs,
+                    enableDecoderFallback,
+                    eventHandler,
+                    eventListener,
+                    MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
+                ) {
+                    private val secondaryDecimator = SecondaryTileFrameDecimator()
+
+                    override fun getCodecMaxValues(
+                        codecInfo: androidx.media3.exoplayer.mediacodec.MediaCodecInfo,
+                        format: Format,
+                        streamFormats: Array<Format>,
+                    ): CodecMaxValues {
+                        val base = super.getCodecMaxValues(codecInfo, format, streamFormats)
+                        val guarded = HdrBitstreamRewriters.computeGuardedCodecMaxValues(
+                            codecName = codecInfo.name,
+                            format = format,
+                            baseWidth = base.width,
+                            baseHeight = base.height,
+                            baseInputSize = base.inputSize,
+                        )
+                        return CodecMaxValues(guarded.width, guarded.height, guarded.inputSize)
+                    }
+
+                    override fun getMediaFormat(
+                        format: Format,
+                        codecMimeType: String,
+                        codecMaxValues: CodecMaxValues,
+                        codecOperatingRate: Float,
+                        deviceNeedsNoPostProcessWorkaround: Boolean,
+                        tunnelingAudioSessionId: Int,
+                    ): MediaFormat {
+                        val mediaFormat = super.getMediaFormat(
+                            format,
+                            codecMimeType,
+                            codecMaxValues,
+                            codecOperatingRate,
+                            deviceNeedsNoPostProcessWorkaround,
+                            tunnelingAudioSessionId,
+                        )
+                        HdrBitstreamRewriters.applyDeviceMediaFormatQuirks(mediaFormat, format)
+                        applyMultiViewMediaFormatQos(
+                            mediaFormat = mediaFormat,
+                            isMultiView = isMultiView,
+                            isPrimaryOrFocused = isPrimaryOrFocusedTileProvider(),
+                            isConstrainedSoc = isConstrainedSoc,
+                        )
+                        return mediaFormat
+                    }
+
+                    override fun canReuseCodec(
+                        codecInfo: androidx.media3.exoplayer.mediacodec.MediaCodecInfo,
+                        oldFormat: Format,
+                        newFormat: Format,
+                        allowMediaFormatReplacement: Boolean,
+                    ): DecoderReuseEvaluation {
+                        val overrideEval = HdrBitstreamRewriters.evaluateCodecReuseOverride(
+                            codecName = codecInfo.name,
+                            oldFormat = oldFormat,
+                            newFormat = newFormat,
+                        )
+                        if (overrideEval != null) {
+                            return overrideEval
+                        }
+                        return super.canReuseCodec(codecInfo, oldFormat, newFormat, allowMediaFormatReplacement)
+                    }
+
+                    override fun getMediaCodecConfiguration(
+                        codecInfo: androidx.media3.exoplayer.mediacodec.MediaCodecInfo,
+                        format: Format,
+                        crypto: android.media.MediaCrypto?,
+                        codecOperatingRate: Float,
+                    ): MediaCodecAdapter.Configuration {
+                        val cfg = super.getMediaCodecConfiguration(codecInfo, format, crypto, codecOperatingRate)
+                        if (Build.VERSION.SDK_INT >= 30 &&
+                            enableLowLatencyProvider() &&
+                            codecInfo.capabilities?.isFeatureSupported(
+                                MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency,
+                            ) == true
+                        ) {
+                            cfg.mediaFormat.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                        }
+                        return cfg
+                    }
+
+                    override fun processOutputBuffer(
+                        positionUs: Long,
+                        elapsedRealtimeUs: Long,
+                        codec: MediaCodecAdapter?,
+                        buffer: ByteBuffer?,
+                        bufferIndex: Int,
+                        bufferFlags: Int,
+                        sampleCount: Int,
+                        bufferPresentationTimeUs: Long,
+                        isDecodeOnlyBuffer: Boolean,
+                        isLastBuffer: Boolean,
+                        format: Format,
+                    ): Boolean {
+                        if (codec != null && isMultiView) {
+                            val fps = format.frameRate.takeIf { it > 0f } ?: declaredFpsProvider()
+                            if (secondaryDecimator.shouldSkipOutputFrame(
+                                    isMultiView = true,
+                                    isPrimaryOrFocused = isPrimaryOrFocusedTileProvider(),
+                                    isConstrainedSoc = isConstrainedSoc,
+                                    forceDecimation = forceTemporalDecimationProvider(),
+                                    firstFrameRendered = firstFrameRenderedProvider(),
+                                    isDecodeOnlyBuffer = isDecodeOnlyBuffer,
+                                    isLastBuffer = isLastBuffer,
+                                    effectiveFps = fps,
+                                )
+                            ) {
+                                skipOutputBuffer(codec, bufferIndex, bufferPresentationTimeUs)
+                                return true
+                            }
+                        }
+                        return super.processOutputBuffer(
+                            positionUs,
+                            elapsedRealtimeUs,
+                            codec,
+                            buffer,
+                            bufferIndex,
+                            bufferFlags,
+                            sampleCount,
+                            bufferPresentationTimeUs,
+                            isDecodeOnlyBuffer,
+                            isLastBuffer,
+                            format,
+                        )
+                    }
+
+                    override fun onProcessedOutputBuffer(presentationTimeUs: Long) {
+                        super.onProcessedOutputBuffer(presentationTimeUs)
+                        if (isMultiView) secondaryDecimator.onOutputConsumed()
+                    }
+
+                    override fun resetCodecStateForFlush() {
+                        secondaryDecimator.reset()
+                        super.resetCodecStateForFlush()
+                    }
+
+                    override fun onPositionReset(positionUs: Long, joining: Boolean, sampleStreamIsResetToKeyFrame: Boolean) {
+                        secondaryDecimator.reset()
+                        super.onPositionReset(positionUs, joining, sampleStreamIsResetToKeyFrame)
+                    }
+
+                    override fun onReset() {
+                        secondaryDecimator.reset()
+                        super.onReset()
+                    }
+                }
+                out.add(dialbirdVideoRenderer)
+            }
+
+            override fun buildAudioRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                audioSink: AudioSink,
+                eventHandler: Handler,
+                eventListener: AudioRendererEventListener,
+                out: java.util.ArrayList<Renderer>,
+            ) {
+                val ffmpegRenderer = if (supportsJellyfinFfmpegAudio) {
+                    runCatching {
+                        androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer(
+                            eventHandler,
+                            eventListener,
+                            audioSink,
+                        )
+                    }.getOrNull()
+                } else {
+                    null
+                }
+                // Defer multichannel clear AAC (>2ch) on MediaCodecAudioRenderer only when the
+                // FFmpeg renderer actually supports the exact format (clear, codec enabled, sink OK)
+                // so encrypted AAC or unsupported sink/native setups keep the platform renderer eligible.
+                val mediaCodecAudioRenderer = object : MediaCodecAudioRenderer(
+                    context,
+                    codecAdapterFactory,
+                    mediaCodecSelector,
+                    enableDecoderFallback,
+                    eventHandler,
+                    eventListener,
+                    audioSink,
+                ) {
+                    override fun supportsFormat(
+                        mediaCodecSelector: MediaCodecSelector,
+                        format: Format,
+                    ): Int {
+                        val ffmpegSupport = ffmpegRenderer?.let { runCatching { it.supportsFormat(format) }.getOrNull() }
+                        if (DialbirdAudioCapabilities.shouldDeferMediaCodecForMultichannelAac(
+                                format = format,
+                                supportsFfmpeg = supportsJellyfinFfmpegAudio,
+                                ffmpegFormatSupport = ffmpegSupport,
+                            )
+                        ) {
+                            return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_TYPE)
+                        }
+                        return super.supportsFormat(mediaCodecSelector, format)
+                    }
+                }
+                if (routingPlan.preferFfmpegAudio && ffmpegRenderer != null) {
+                    out.add(ffmpegRenderer)
+                    out.add(mediaCodecAudioRenderer)
+                } else {
+                    out.add(mediaCodecAudioRenderer)
+                    if (ffmpegRenderer != null) {
+                        out.add(ffmpegRenderer)
+                    }
+                }
+            }
+
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioOutputPlaybackParameters: Boolean,
+            ): AudioSink = DialbirdAudioSinkWrapper.buildAudioSink(
+                effectiveAudioCapabilities = effectiveAudioCapabilities,
+                routingPlan = routingPlan,
+                config = config,
+                bitstreamForceFailed = bitstreamForceFailed,
+                bluetoothAudioActive = bluetoothAudioActive,
+                enableFloatOutput = enableFloatOutput,
+                enableAudioOutputPlaybackParameters = enableAudioOutputPlaybackParameters,
+                broadcastLoudnessModeProvider = broadcastLoudnessModeProvider,
+                gainPercentProvider = gainPercentProvider,
+                syncOffsetRef = syncOffsetRef,
+                stallDetector = stallDetector,
+                trackedAudioTrackRef = trackedAudioTrackRef,
+                streamGenProvider = streamGenProvider,
+                mainHandler = mainHandler,
+                onLoudnessProcessorCreated = onLoudnessProcessorCreated,
+                onAudioSinkCreated = onAudioSinkCreated,
+                onAudioTrackStallRecover = onAudioTrackStallRecover,
+            )
+
+            override fun buildTextRenderers(
+                context: Context,
+                output: TextOutput,
+                outputLooper: Looper,
+                extensionRendererMode: Int,
+                out: java.util.ArrayList<Renderer>,
+            ) {
+                val base = TextRenderer(output, outputLooper).apply {
+                    experimentalSetLegacyDecodingEnabled(true)
+                }
+                out.add(
+                    DialbirdCaptionLeadOffsetTextRenderer(
+                        delegate = base,
+                        captionOffsetUsRef = captionOffsetUsRef,
+                        slotIndex = slotIndex,
+                        streamGenProvider = streamGenProvider,
+                    ),
+                )
+            }
+        }
+            .setEnableDecoderFallback(true)
+            .setExtensionRendererMode(extMode)
+            .setMediaCodecSelector(codecSelector)
+        return AssOverlayController.wrapRenderersFactory(baseFactory, assHandler)
+    }
+
+    internal class DolbyVisionFallbackMediaCodecSelector(
+        private val delegate: MediaCodecSelector,
+    ) : MediaCodecSelector {
+        override fun getDecoderInfos(
+            mimeType: String,
+            requiresSecureDecoder: Boolean,
+            requiresTunnelingDecoder: Boolean,
+        ) = if (mimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true)) {
+            delegate.getDecoderInfos(MimeTypes.VIDEO_H265, requiresSecureDecoder, requiresTunnelingDecoder)
+                .ifEmpty { delegate.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder) }
+        } else {
+            delegate.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
+        }
+    }
+
+    internal class HardwareOnlyVideoMediaCodecSelector : MediaCodecSelector {
+        override fun getDecoderInfos(
+            mimeType: String,
+            requiresSecureDecoder: Boolean,
+            requiresTunnelingDecoder: Boolean,
+        ) = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
+            .let { infos ->
+                if (!mimeType.startsWith("video/", ignoreCase = true)) {
+                    infos
+                } else {
+                    infos.filterNot { info ->
+                        IptvPlayerPool.isSoftwareCodec(info.name, info.softwareOnly)
+                    }
+                }
+            }
+    }
+
+    internal class SoftwarePreferringMediaCodecSelector : MediaCodecSelector {
+        override fun getDecoderInfos(
+            mimeType: String,
+            requiresSecureDecoder: Boolean,
+            requiresTunnelingDecoder: Boolean,
+        ) = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
+            .let { infos ->
+                if (!mimeType.startsWith("video/", ignoreCase = true) || infos.size <= 1) {
+                    infos
+                } else {
+                    val swFirst = infos.filter { info ->
+                        IptvPlayerPool.isSoftwareCodec(info.name, info.softwareOnly)
+                    }
+                    val hwRest = infos.filterNot { it in swFirst }
+                    (swFirst + hwRest).ifEmpty { infos }
+                }
+            }
+    }
+}
+
+/**
+ * Wraps Media3 [TextRenderer] so negative caption offsets advance subtitle presentation time
+ * earlier (pulling buffered cues ahead by |offsetMs|), while positive offsets defer to the
+ * overlay cue queue so live CEA-608/708 streams delay cleanly too (UI-P1-11).
+ * Isolates unexpected subtitle parser [RuntimeException]s inside [render] so malformed captions
+ * do not tear down video/audio playback.
+ */
+@OptIn(UnstableApi::class)
+internal open class DialbirdCaptionLeadOffsetTextRenderer(
+    private val delegate: Renderer,
+    private val captionOffsetUsRef: AtomicLong,
+    private val slotIndex: Int = 0,
+    private val streamGenProvider: () -> Long = { 0L },
+    private val warnLogger: (String, Throwable) -> Unit = { msg, err ->
+        runCatching { android.util.Log.w("IptvPlayerPool", msg, err) }
+    },
+) : Renderer by delegate {
+    private var lastWarnedStreamGen: Long = Long.MIN_VALUE
+
+    private fun shiftForLead(positionUs: Long): Long {
+        val rawOffsetUs = captionOffsetUsRef.get()
+        if (rawOffsetUs >= 0L || positionUs == C.TIME_UNSET) return positionUs
+        val leadUs = -rawOffsetUs
+        return if (positionUs <= Long.MAX_VALUE - leadUs) positionUs + leadUs else Long.MAX_VALUE
+    }
+
+    override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
+        try {
+            delegate.render(shiftForLead(positionUs), elapsedRealtimeUs)
+        } catch (e: RuntimeException) {
+            val gen = streamGenProvider()
+            if (lastWarnedStreamGen != gen) {
+                lastWarnedStreamGen = gen
+                warnLogger(
+                    "Isolated subtitle render failure on slot $slotIndex (streamGen=$gen)",
+                    e,
+                )
+            }
+        }
+    }
+
+    override fun disable() {
+        lastWarnedStreamGen = Long.MIN_VALUE
+        delegate.disable()
+    }
+
+    override fun reset() {
+        lastWarnedStreamGen = Long.MIN_VALUE
+        delegate.reset()
+    }
+
+    override fun resetPosition(positionUs: Long, sampleStreamIsResetToKeyFrame: Boolean) {
+        delegate.resetPosition(shiftForLead(positionUs), sampleStreamIsResetToKeyFrame)
+    }
+
+    override fun supportsResetPositionWithoutKeyFrameReset(positionUs: Long): Boolean =
+        delegate.supportsResetPositionWithoutKeyFrameReset(shiftForLead(positionUs))
+}

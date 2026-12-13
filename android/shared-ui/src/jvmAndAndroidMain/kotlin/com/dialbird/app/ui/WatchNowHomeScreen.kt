@@ -53,7 +53,10 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.data.config.VodWatchlistItem
+import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexMediaItem
@@ -69,6 +72,7 @@ import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.LocalDialbirdColors
+import com.dialbird.app.ui.theme.LocalReimagined
 import com.dialbird.app.ui.theme.rememberEpgNowBucketSecState
 import com.dialbird.app.ui.vod.JellyfinPosterCard
 import com.dialbird.app.ui.vod.PlexPosterCard
@@ -83,6 +87,124 @@ import com.dialbird.app.vm.core.jellyfinServerHttpOrigin
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
 
+/**
+ * Shared Home screen access policy ensuring Watchlist and Continue Watching shelves enforce the same
+ * module gating, Plex Home PIN lock, ParentalGate, and ProfileController rules as playback entry points.
+ */
+internal object HomeVodAccessPolicy {
+    fun filterWatchlist(
+        state: MainUiState,
+        showPlex: Boolean,
+        showJellyfin: Boolean,
+    ): List<VodWatchlistItem> {
+        val effRules = state.effectiveParentRules
+        if (effRules.restricted && effRules.lockReplays) return emptyList()
+        if (!DialbirdNavPolicy.canShowVodLibrary(state)) return emptyList()
+        val hasRatingCeiling = effRules.restricted && !effRules.maxRating.isNullOrBlank()
+        val hasGroupGate = (effRules.restricted && effRules.groups.isNotEmpty()) ||
+            !state.activeProfile.allowedGroupsJson.isNullOrBlank()
+        val activeServer = state.plex.serverMachineId.trim()
+        val activeUser = state.plex.activeHomeUserUuid.trim()
+        return state.vodWatchlist.filter { entry ->
+            if (entry.deleted) return@filter false
+            if (entry.profileId.isNotBlank() && entry.profileId != state.activeProfile.id) return@filter false
+            val kindLower = entry.itemKind.lowercase()
+            val isPlex = "plex" in kindLower || entry.sourceId == "plex"
+            val isJellyfin = !isPlex && ("jellyfin" in kindLower || entry.sourceId == "jellyfin")
+            when {
+                isPlex -> {
+                    if (!showPlex || state.plex.homeSessionLocked) return@filter false
+                    val entryServer = entry.serverIdentity.trim()
+                    val entryUser = entry.userIdentity.trim()
+                    if (entryServer.isNotEmpty() && activeServer.isNotEmpty() && entryServer != activeServer) {
+                        return@filter false
+                    }
+                    if (entryUser.isNotEmpty()) {
+                        if (!entryUser.equals(activeUser, ignoreCase = true)) return@filter false
+                    } else if (entryServer.isNotEmpty() && activeUser.isNotEmpty()) {
+                        return@filter false
+                    }
+                }
+                isJellyfin -> if (!showJellyfin) return@filter false
+                else -> if (!state.enabledModules.iptvVod) return@filter false
+            }
+            val itemRating = entry.contentRating.trim()
+            val itemCategory = entry.categoryName.trim()
+            if (effRules.restricted) {
+                if (hasRatingCeiling && itemRating.isEmpty()) return@filter false
+                if (itemRating.isNotEmpty()) {
+                    if (!ParentalGate.allowsRating(itemRating, effRules)) return@filter false
+                    if (effRules.blockAdult && ParentalGate.isAdultCategory(itemRating)) return@filter false
+                }
+                if (effRules.blockAdult && ParentalGate.isAdultCategory(entry.title)) return@filter false
+            }
+            if (hasGroupGate || itemCategory.isNotEmpty()) {
+                if (!ParentalGate.allowsVodCategory(itemCategory, effRules, itemRating.ifEmpty { null }) ||
+                    !ProfileController.allowsVodCategory(itemCategory, state.activeProfile)
+                ) {
+                    return@filter false
+                }
+            }
+            true
+        }
+    }
+
+    fun filterLocalProgress(
+        state: MainUiState,
+        showIptv: Boolean,
+        showPlex: Boolean,
+        showJellyfin: Boolean,
+        canPromote: (PlaybackProgressEntity) -> Boolean,
+    ): List<PlaybackProgressEntity> {
+        val effRules = state.effectiveParentRules
+        val vodParentalLocked = effRules.restricted && effRules.lockReplays
+        if (!showIptv || vodParentalLocked) return emptyList()
+        val restrictedOrScoped = effRules.restricted ||
+            state.activeProfile.isKidsProfile ||
+            !state.activeProfile.allowedGroupsJson.isNullOrBlank()
+        val channelsById = state.visibleChannels.associateBy { it.channelId }
+        return state.continueWatching.asSequence()
+            .filter { item ->
+                if (item.itemType.equals("live", ignoreCase = true) || item.positionMs <= 0L) return@filter false
+                if (item.profileId.isNotBlank() && item.profileId != state.activeProfile.id) return@filter false
+                val typeLower = item.itemType.lowercase()
+                val moduleAllowed = when {
+                    "plex" in typeLower -> showPlex && !state.plex.homeSessionLocked
+                    "jellyfin" in typeLower -> showJellyfin
+                    typeLower == "recording" || typeLower == "dvr" -> state.enabledModules.effectiveDvr
+                    typeLower == "offline_vod" -> showPlex && !state.plex.homeSessionLocked
+                    typeLower == "iptv_vod" -> state.enabledModules.iptvVod && state.showOnDemandTab
+                    typeLower == "replay" -> state.enabledModules.effectiveSports && !vodParentalLocked
+                    typeLower == "vod" -> (state.enabledModules.iptvVod || state.enabledModules.effectiveSports) && !vodParentalLocked
+                    else -> showIptv
+                }
+                if (!moduleAllowed) return@filter false
+                if (effRules.restricted && effRules.blockAdult && ParentalGate.isAdultCategory(item.title)) {
+                    return@filter false
+                }
+                val chId = item.channelId?.trim().orEmpty()
+                if (chId.isNotEmpty()) {
+                    val ch = channelsById[chId]
+                    if (ch != null) {
+                        if (!ParentalGate.allowsChannel(ch, effRules) ||
+                            !ProfileController.allowsChannel(ch, state.activeProfile)
+                        ) {
+                            return@filter false
+                        }
+                    } else if (restrictedOrScoped) {
+                        return@filter false
+                    }
+                }
+                if (restrictedOrScoped) {
+                    if (!canPromote(item)) return@filter false
+                }
+                true
+            }
+            .take(10)
+            .toList()
+    }
+}
+
 @Composable
 fun WatchNowHomeScreen(
     state: MainUiState,
@@ -94,6 +216,7 @@ fun WatchNowHomeScreen(
     val showIptv = mods.iptvLive
     val showSports = mods.effectiveSports
     val showDvr = mods.effectiveDvr
+    val canShowVod = DialbirdNavPolicy.canShowVodLibrary(state)
     val vodParentalLocked = state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays
     val showPlex = mods.plex && !vodParentalLocked && !state.plex.homeSessionLocked
     val showJellyfin = mods.jellyfin && state.jellyfin.enabled && state.jellyfin.isConfigured && !vodParentalLocked
@@ -131,7 +254,8 @@ fun WatchNowHomeScreen(
                 OfflineDownloadPolicy.canAccess(dl, state)
         }.take(12)
     }
-    val plexResume: PlexMediaItem? = plexShelves.firstOrNull { it.kind == PlexShelfKind.CONTINUE }?.items?.firstOrNull()
+    val plexResume = plexShelves.firstOrNull { it.kind == PlexShelfKind.CONTINUE }
+        ?.items?.firstOrNull(PlexMediaItem::availableForHomeResume)
 
     val jellyfinItems = remember(showJellyfin, state.jellyfin.resumeItems, state.effectiveParentRules, state.activeProfile) {
         if (showJellyfin) {
@@ -145,10 +269,29 @@ fun WatchNowHomeScreen(
         } else emptyList()
     }
     val resume = jellyfinItems.firstOrNull()
-    val otherProgress = remember(showIptv, vodParentalLocked, state.continueWatching) {
-        if (!showIptv || vodParentalLocked) emptyList()
-        else state.continueWatching.filter { !it.itemType.equals("live", ignoreCase = true) && it.positionMs > 0L }
-            .take(10)
+    val otherProgress = remember(
+        showIptv,
+        showPlex,
+        showJellyfin,
+        vodParentalLocked,
+        state.continueWatching,
+        state.effectiveParentRules,
+        state.activeProfile,
+        state.visibleChannels,
+        state.enabledModules,
+        state.showOnDemandTab,
+        state.plex.homeSessionLocked,
+        state.recordings,
+        state.sportsReplays,
+        state.vodDownloads,
+    ) {
+        HomeVodAccessPolicy.filterLocalProgress(
+            state = state,
+            showIptv = showIptv,
+            showPlex = showPlex,
+            showJellyfin = showJellyfin,
+            canPromote = viewModel::canPromoteHomeResume,
+        )
     }
     val localResume = if (plexResume == null && resume == null) {
         otherProgress.firstOrNull(viewModel::canPromoteHomeResume)
@@ -175,25 +318,71 @@ fun WatchNowHomeScreen(
         }
     }
 
-    var lastFocusedKey by rememberSaveable { mutableStateOf<String?>(null) }
+    val reimagined = LocalReimagined.current && !state.simpleTvMode
+    val owner = listOf(state.activeProfile.id, state.plex.serverMachineId, state.plex.activeHomeUserUuid,
+        state.jellyfin.serverUrl.hashCode(), state.jellyfin.username.hashCode())
+    var lastFocusedKey by rememberSaveable(owner, reimagined) { mutableStateOf<String?>(null) }
+    var lastFocusedScrollIndex by rememberSaveable(owner, reimagined) { mutableStateOf(0) }
     val requesters = rememberTvFocusRestoreScope()
+    val listState = androidx.compose.runtime.key(owner, reimagined) { rememberLazyListState() }
+    // Restore the entire feature, including its source and live badge, when entering from the header.
+    LaunchedEffect(lastFocusedKey, reimagined, state.isTvDevice) {
+        if (reimagined && state.isTvDevice && lastFocusedKey == "hero") {
+            listState.scrollToItem(0)
+        }
+    }
     LaunchedEffect(state.pendingContentFocusRestore, state.returnToContentFocusSeq) {
         if (state.pendingContentFocusRestore) {
             withFrameNanos { }
-            val restored = lastFocusedKey?.let {
-                runCatching { requesters.rememberRequester(it).requestFocus() }.getOrDefault(false)
+            var restored = lastFocusedKey?.let {
+                requesters.rememberRequester(it).requestFocusSafely()
+            } == true
+            if (!restored && lastFocusedKey != null) {
+                val totalItems = listState.layoutInfo.totalItemsCount
+                if (totalItems > 0) {
+                    val targetIdx = lastFocusedScrollIndex.coerceIn(0, totalItems - 1)
+                    listState.scrollToItem(targetIdx)
+                    withFrameNanos { }
+                    restored = lastFocusedKey?.let {
+                        requesters.rememberRequester(it).requestFocusSafely()
+                    } == true
+                }
             }
-            if (restored != true) runCatching { entryFocus.requestFocus() }
+            if (!restored) {
+                if (listState.firstVisibleItemIndex > 0) {
+                    listState.scrollToItem(0)
+                    withFrameNanos { }
+                }
+                entryFocus.requestFocusSafely()
+            }
             viewModel.consumePendingContentFocusRestore()
         }
     }
     fun Modifier.homeFocus(key: String): Modifier =
         focusRequester(requesters.rememberRequester(key)).onFocusChanged {
-            if (it.isFocused) lastFocusedKey = key
+            if (it.isFocused) {
+                lastFocusedKey = key
+                lastFocusedScrollIndex = listState.firstVisibleItemIndex
+            }
         }
 
-    val activeWatchlist = remember(state.vodWatchlist, vodParentalLocked) {
-        if (vodParentalLocked) emptyList() else state.vodWatchlist.filter { !it.deleted }
+    val activeWatchlist = remember(
+        state.vodWatchlist,
+        state.effectiveParentRules,
+        state.activeProfile,
+        state.enabledModules,
+        state.showOnDemandTab,
+        state.plex.homeSessionLocked,
+        state.plex.serverMachineId,
+        state.plex.activeHomeUserUuid,
+        showPlex,
+        showJellyfin,
+    ) {
+        HomeVodAccessPolicy.filterWatchlist(
+            state = state,
+            showPlex = showPlex,
+            showJellyfin = showJellyfin,
+        )
     }
     val smartContinueItems = remember(state.unifiedContinueWatching, showPlex, showJellyfin, vodParentalLocked, state.effectiveParentRules, state.activeProfile) {
         if (vodParentalLocked) {
@@ -216,11 +405,37 @@ fun WatchNowHomeScreen(
             }
         }
     }
-    val listState = rememberLazyListState()
+    val failingSources = remember(state.sources) {
+        state.sources.filter { it.enabled && it.lastSyncError.isNotBlank() }
+    }
+    val topGames = remember(state.games) { state.games.take(10) }
+    val topRecordings = remember(state.recordings) { state.recordings.take(8) }
+    val smartContinuePreview12 = remember(smartContinueItems) { smartContinueItems.take(12) }
+    val smartContinuePreview15 = remember(smartContinueItems) { smartContinueItems.take(15) }
+    val activeWatchlistPreview12 = remember(activeWatchlist) { activeWatchlist.take(12) }
+    val activeWatchlistPreview15 = remember(activeWatchlist) { activeWatchlist.take(15) }
+    val featuredLive = if (reimagined) remember(favorites, available, state.lastChannelId) {
+        favorites.firstOrNull() ?: available.firstOrNull { it.channelId == state.lastChannelId }
+            ?: available.firstOrNull()
+    } else null
+    val newHome = if (reimagined) remember(
+        owner, plexShelves, jellyfinItems, smartContinuePreview15, otherProgress, localResume,
+        featuredLive, available, favorites, state.watchedThresholdPercent, viewModel,
+    ) {
+        buildHomeFeed(
+            viewModel, plexShelves, jellyfinItems, smartContinuePreview15, otherProgress,
+            localResume, featuredLive, available.take(12), favorites, state.watchedThresholdPercent,
+        )
+    } else null
+    val newHomeHasEntry = newHome != null && (
+        newHome.hero != null || newHome.continuing.isNotEmpty() || newHome.live.isNotEmpty() ||
+            newHome.recent.isNotEmpty() || newHome.favorites.isNotEmpty() || (showDvr && topRecordings.isNotEmpty())
+        )
     val firstFocusableKey = remember(
+        newHomeHasEntry,
         state.simpleTvMode,
         showIptv,
-        state.showOnDemandTab,
+        canShowVod,
         smartContinueItems,
         activeWatchlist,
         hasHero,
@@ -238,13 +453,14 @@ fun WatchNowHomeScreen(
         if (state.simpleTvMode) {
             when {
                 showIptv -> "simple_live"
-                state.showOnDemandTab -> "simple_watchlist"
+                canShowVod -> "simple_watchlist"
                 smartContinueItems.isNotEmpty() -> "simple_ucw:${smartContinueItems.first().key}"
                 activeWatchlist.isNotEmpty() -> "simple_wl:${activeWatchlist.first().itemKey}"
                 else -> null
             }
         } else {
             when {
+                newHomeHasEntry -> null // The redesigned hero or first row owns the entry requester.
                 hasHero -> "hero"
                 showPlex && !state.plex.isConfigured -> "home_plex_setup"
                 plexShelves.isNotEmpty() -> plexShelves.first().let { it.cardKey(it.items.first()) }
@@ -302,11 +518,11 @@ fun WatchNowHomeScreen(
                             )
                         }
                     }
-                    if (state.showOnDemandTab) {
+                    if (canShowVod) {
                         item(key = "simple_watchlist") {
                             SimpleTvHomeCard(
                                 title = stringResource(Res.string.vod_watchlist_title),
-                                subtitle = stringResource(Res.string.nav_on_demand),
+                                subtitle = stringResource(DialbirdNavPolicy.navLabelRes(NavSection.VOD_LIBRARY, mods)),
                                 badge = if (activeWatchlist.isNotEmpty()) "${activeWatchlist.size}" else null,
                                 badgeColor = DialbirdGold,
                                 modifier = Modifier.width(236.dp).assignEntryFocusIfFirst("simple_watchlist"),
@@ -341,7 +557,7 @@ fun WatchNowHomeScreen(
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            items(smartContinueItems.take(12), key = { "simple_ucw:${it.key}" }) { item ->
+                            items(smartContinuePreview12, key = { "simple_ucw:${it.key}" }) { item ->
                                 val episode = item.plexItem?.episodeCaption()
                                 VodPosterCardBase(
                                     title = episode?.title ?: item.title,
@@ -372,10 +588,10 @@ fun WatchNowHomeScreen(
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            items(activeWatchlist.take(12), key = { "simple_wl:${it.itemKey}" }) { entry ->
+                            items(activeWatchlistPreview12, key = { "simple_wl:${it.itemKey}" }) { entry ->
                                 VodPosterCardBase(
                                     title = entry.title,
-                                    subtitle = entry.year.ifBlank { localizedWatchlistItemKind(entry.itemKind) },
+                                    subtitle = entry.year.ifBlank { DialbirdStringMappers.localizedWatchlistKind(entry.itemKind) },
                                     rating = "",
                                     posterUrl = entry.posterUrl,
                                     imageLoader = if (entry.sourceId == "jellyfin") jfImageLoader ?: defaultImageLoader else defaultImageLoader,
@@ -432,7 +648,31 @@ fun WatchNowHomeScreen(
             return@LazyColumn
         }
 
-        if (hasHero) {
+        if (newHome != null) {
+            reimaginedHomeItems(
+                feed = newHome,
+                state = state,
+                store = viewModel,
+                now = nowSecState,
+                imageLoader = defaultImageLoader,
+                jellyfinLoader = jfImageLoader,
+                entryFocus = entryFocus,
+                focusFor = { Modifier.homeFocus(it) },
+                canShowVod = canShowVod,
+            )
+            if (!newHomeHasEntry && firstFocusableKey == null) {
+                item("home_empty") {
+                    DialbirdActionPill(
+                        label = stringResource(
+                            if (canShowVod) DialbirdNavPolicy.navLabelRes(NavSection.VOD_LIBRARY, mods)
+                            else Res.string.common_open_settings,
+                        ),
+                        modifier = Modifier.focusRequester(entryFocus).homeFocus("home_empty"),
+                        onClick = { viewModel.selectSection(if (canShowVod) NavSection.VOD_LIBRARY else NavSection.SETTINGS) },
+                    )
+                }
+            }
+        } else if (hasHero) {
             item(key = "home_featured") {
                 val featuredPrograms = featuredChannel?.let { state.epgByChannelId[it.channelId].orEmpty() }.orEmpty()
                 val featuredProgram by remember(featuredChannel?.channelId, featuredPrograms, nowSecState) {
@@ -509,21 +749,31 @@ fun WatchNowHomeScreen(
         // Plex Shelves (when Plex module enabled)
         if (showPlex) {
             if (!state.plex.isConfigured) {
-                val plexSetupRequester = if ("home_plex_setup" == firstFocusableKey) entryFocus else null
+                val plexSetupRequester = if ("home_plex_setup" == firstFocusableKey) entryFocus else requesters.rememberRequester("home_plex_setup")
                 item(key = "home_plex_setup") {
-                    DialbirdInfoCard(
-                        title = stringResource(Res.string.home_plex_setup_title),
-                        body = stringResource(Res.string.home_plex_setup_subtitle),
-                        actionLabel = stringResource(Res.string.home_plex_open_btn),
-                        actionFocusRequester = plexSetupRequester,
-                        onAction = {
-                            viewModel.selectOnDemandSource("plex")
-                            viewModel.selectSection(NavSection.VOD_LIBRARY)
+                    Box(
+                        modifier = Modifier.onFocusChanged {
+                            if (it.hasFocus) {
+                                lastFocusedKey = "home_plex_setup"
+                                lastFocusedScrollIndex = listState.firstVisibleItemIndex
+                            }
                         },
-                    )
+                    ) {
+                        DialbirdInfoCard(
+                            title = stringResource(Res.string.home_plex_setup_title),
+                            body = stringResource(Res.string.home_plex_setup_subtitle),
+                            actionLabel = stringResource(Res.string.home_plex_open_btn),
+                            actionFocusRequester = plexSetupRequester,
+                            onAction = {
+                                viewModel.selectOnDemandSource("plex")
+                                viewModel.selectSection(NavSection.VOD_LIBRARY)
+                            },
+                        )
+                    }
                 }
             }
-            items(plexShelves, key = { "home_${it.kind.key}" }) { shelf ->
+            items(if (reimagined) plexShelves.filter { it.kind == PlexShelfKind.HISTORY } else plexShelves,
+                key = { "home_${it.kind.key}" }) { shelf ->
                 val headingRes = when (shelf.kind) {
                     PlexShelfKind.CONTINUE -> Res.string.home_plex_continue_watching
                     PlexShelfKind.HISTORY -> Res.string.home_plex_watch_history
@@ -622,7 +872,7 @@ fun WatchNowHomeScreen(
         }
 
         // IPTV Live Shelves (strictly gated by enabledModules.iptvLive)
-        if (showIptv) {
+        if (showIptv && (!reimagined || available.isEmpty())) {
             item(key = "home_live_heading") {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 4.dp),
@@ -700,7 +950,6 @@ fun WatchNowHomeScreen(
                     }
                 }
             } else {
-                val failingSources = state.sources.filter { it.enabled && it.lastSyncError.isNotBlank() }
                 item(key = "home_live_empty") {
                     if (!state.isSyncing && hasEnabledSource && failingSources.isNotEmpty()) {
                         Column(
@@ -742,8 +991,7 @@ fun WatchNowHomeScreen(
         }
 
         // Sports Hub Shelf (gated by effectiveSports)
-        if (showSports && state.games.isNotEmpty()) {
-            val topGames = state.games.take(10)
+        if (showSports && topGames.isNotEmpty()) {
             item(key = "home_sports_shelf") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
@@ -783,8 +1031,10 @@ fun WatchNowHomeScreen(
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    val localizedGameStatus = DialbirdStringMappers.localizedEspnStatusDetail(game.statusDetail)
+                                        .ifBlank { DialbirdStringMappers.localizedLeagueLabel(game.league, game.league) }
                                     Text(
-                                        game.statusDetail.ifBlank { game.league },
+                                        localizedGameStatus,
                                         color = palette.textMuted,
                                         style = MaterialTheme.typography.bodySmall,
                                         maxLines = 1,
@@ -799,8 +1049,7 @@ fun WatchNowHomeScreen(
         }
 
         // Recordings Shelf (gated by effectiveDvr)
-        if (showDvr && state.recordings.isNotEmpty()) {
-            val topRecordings = state.recordings.take(8)
+        if (!reimagined && showDvr && topRecordings.isNotEmpty()) {
             item(key = "home_recordings_shelf") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
@@ -856,7 +1105,7 @@ fun WatchNowHomeScreen(
         }
 
         // Smart Continue Watching Shelf (unified across IPTV VOD, Plex, Jellyfin, DVR, Offline)
-        if (smartContinueItems.isNotEmpty()) {
+        if (!reimagined && smartContinueItems.isNotEmpty()) {
             item(key = "home_smart_continue_watching") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
@@ -869,7 +1118,7 @@ fun WatchNowHomeScreen(
                         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(smartContinueItems.take(15), key = { "ucw:${it.key}" }) { item ->
+                        items(smartContinuePreview15, key = { "ucw:${it.key}" }) { item ->
                             val episode = item.plexItem?.episodeCaption()
                             VodPosterCardBase(
                                 title = episode?.title ?: item.title,
@@ -886,7 +1135,7 @@ fun WatchNowHomeScreen(
                     }
                 }
             }
-        } else if (jellyfinItems.isNotEmpty() || otherProgress.isNotEmpty()) {
+        } else if (!reimagined && (jellyfinItems.isNotEmpty() || otherProgress.isNotEmpty())) {
             item(key = "home_continue_watching") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
@@ -971,9 +1220,9 @@ fun WatchNowHomeScreen(
                             style = MaterialTheme.typography.titleLarge,
                             color = palette.textPrimary,
                         )
-                        if (state.showOnDemandTab) {
+                        if (canShowVod) {
                             DialbirdActionPill(
-                                label = stringResource(Res.string.nav_on_demand),
+                                label = stringResource(DialbirdNavPolicy.navLabelRes(NavSection.VOD_LIBRARY, mods)),
                                 accentTint = DialbirdGold,
                                 onClick = { viewModel.selectSection(NavSection.VOD_LIBRARY) },
                             )
@@ -983,10 +1232,10 @@ fun WatchNowHomeScreen(
                         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(activeWatchlist.take(15), key = { "wl:${it.itemKey}" }) { entry ->
+                        items(activeWatchlistPreview15, key = { "wl:${it.itemKey}" }) { entry ->
                             VodPosterCardBase(
                                 title = entry.title,
-                                subtitle = entry.year.ifBlank { localizedWatchlistItemKind(entry.itemKind) },
+                                subtitle = entry.year.ifBlank { DialbirdStringMappers.localizedWatchlistKind(entry.itemKind) },
                                 rating = "",
                                 posterUrl = entry.posterUrl,
                                 imageLoader = if (entry.sourceId == "jellyfin") jfImageLoader ?: defaultImageLoader else defaultImageLoader,
@@ -1003,18 +1252,6 @@ fun WatchNowHomeScreen(
             }
         }
     }
-}
-
-@Composable
-private fun localizedWatchlistItemKind(itemKind: String): String {
-    val norm = itemKind.trim().lowercase()
-    val resId = when {
-        norm == "plex_movie" -> Res.string.watchlist_kind_plex_movie
-        norm == "plex_show" || norm == "plex_season" || norm == "plex_episode" -> Res.string.watchlist_kind_plex_show
-        "series" in norm || "show" in norm || "episode" in norm -> Res.string.watchlist_kind_series
-        else -> Res.string.watchlist_kind_movie
-    }
-    return stringResource(resId)
 }
 
 @Composable

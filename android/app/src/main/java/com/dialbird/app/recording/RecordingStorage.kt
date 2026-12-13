@@ -131,36 +131,58 @@ object RecordingStorage {
     }
 
     /**
+     * Pure short-circuiting size resolution helper: avoids opening a redundant file descriptor
+     * Binder IPC when `ContentResolver.query(OpenableColumns.SIZE)` already returns a valid `> 0` size.
+     */
+    internal fun resolveSafDocumentByteSize(
+        querySize: () -> Long?,
+        openStatSize: () -> Long?,
+    ): Long? {
+        val queriedSize = querySize()
+        if (queriedSize != null && queriedSize > 0L) return queriedSize
+        val statSize = openStatSize() ?: return null
+        return when {
+            statSize >= 0L -> maxOf(statSize, queriedSize ?: 0L)
+            queriedSize != null && queriedSize >= 0L -> queriedSize
+            else -> -1L
+        }
+    }
+
+    /**
      * Returns the readable byte size for a SAF document URI, `-1L` if readable with unknown size,
      * or `null` if the URI is unreachable, revoked, deleted, or on a detached drive.
      */
     fun safDocumentByteSize(context: Context, uri: Uri): Long? {
         return runCatching {
-            var queriedSize: Long? = null
-            context.contentResolver.query(
-                uri,
-                arrayOf(OpenableColumns.SIZE),
-                null,
-                null,
-                null,
-            )?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    if (idx >= 0 && !cursor.isNull(idx)) {
-                        queriedSize = cursor.getLong(idx)
+            resolveSafDocumentByteSize(
+                querySize = {
+                    try {
+                        var queried: Long? = null
+                        context.contentResolver.query(
+                            uri,
+                            arrayOf(OpenableColumns.SIZE),
+                            null,
+                            null,
+                            null,
+                        )?.use { cursor ->
+                            if (cursor.moveToFirst()) {
+                                val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                                if (idx >= 0 && !cursor.isNull(idx)) {
+                                    queried = cursor.getLong(idx)
+                                }
+                            }
+                        }
+                        queried
+                    } catch (_: UnsupportedOperationException) {
+                        null
                     }
-                }
-            }
-            val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return@runCatching null
-            pfd.use { descriptor ->
-                val statSize = descriptor.statSize
-                val qSize = queriedSize
-                when {
-                    statSize >= 0L -> maxOf(statSize, qSize ?: 0L)
-                    qSize != null && qSize >= 0L -> qSize
-                    else -> -1L
-                }
-            }
+                },
+                openStatSize = {
+                    context.contentResolver.openFileDescriptor(uri, "r")?.use { descriptor ->
+                        descriptor.statSize
+                    }
+                },
+            )
         }.getOrNull()
     }
 
@@ -412,12 +434,7 @@ private fun sessions(dir: File) = dir.listFiles().orEmpty().mapNotNull { file ->
     }.sortedBy { it.first }
 
 fun Recording.finalizeOpenHlsPlaylists(context: Context) {
-        val dir = directory(context)
-        if (!dir.isDirectory) return
-        val folders = listOf(dir) + sessions(dir).map { it.second }
-        for (folder in folders) {
-            finalizeOpenHlsPlaylistsInDir(folder)
-        }
+        finalizeOpenHlsPlaylistsInDir(directory(context))
     }
 
 private fun partFiles(dir: File): List<File> {
@@ -434,30 +451,58 @@ private fun partFiles(dir: File): List<File> {
         }.sortedBy { it.first }.map { it.second }
     }
 
+private const val MAX_HLS_FINALIZE_DEPTH = 8
+
+/**
+ * Finalizes open `#EXT-X-PLAYLIST-TYPE:EVENT` HLS playlists in [folder] and recursively
+ * across `session-*` subdirectories, safely ignoring symbolic links and directory cycles.
+ */
 internal fun finalizeOpenHlsPlaylistsInDir(folder: File) {
     if (!folder.isDirectory) return
-    for (file in folder.listFiles().orEmpty()) {
-        if (!file.isFile || !file.name.endsWith(".m3u8")) continue
+    val rootCanonical = runCatching { folder.canonicalFile }.getOrNull() ?: folder.absoluteFile
+    val visited = HashSet<File>().apply { add(rootCanonical) }
+    finalizeOpenHlsPlaylistsInDirRecursive(folder, visited, depth = 0)
+}
+
+private fun finalizeOpenHlsPlaylistsInDirRecursive(
+    folder: File,
+    visited: MutableSet<File>,
+    depth: Int,
+) {
+    if (!folder.isDirectory || depth > MAX_HLS_FINALIZE_DEPTH) return
+    for (entry in folder.listFiles().orEmpty()) {
+        val entryPath = runCatching { entry.toPath() }.getOrNull() ?: continue
+        if (java.nio.file.Files.isSymbolicLink(entryPath)) continue
+        if (entry.isDirectory && entry.name.startsWith("session-")) {
+            if (depth < MAX_HLS_FINALIZE_DEPTH) {
+                val canonical = runCatching { entry.canonicalFile }.getOrNull() ?: continue
+                if (visited.add(canonical)) {
+                    finalizeOpenHlsPlaylistsInDirRecursive(entry, visited, depth + 1)
+                }
+            }
+            continue
+        }
+        if (!entry.isFile || !entry.name.endsWith(".m3u8")) continue
         runCatching {
-            val text = file.readText()
+            val text = entry.readText()
             if ("#EXT-X-STREAM-INF" in text) return@runCatching
             if ("#EXT-X-ENDLIST" in text && "#EXT-X-PLAYLIST-TYPE:EVENT" !in text) return@runCatching
             var updated = text.replace("#EXT-X-PLAYLIST-TYPE:EVENT", "#EXT-X-PLAYLIST-TYPE:VOD")
             if (!updated.endsWith("\n")) updated += "\n"
             if ("#EXT-X-ENDLIST" !in updated) updated += "#EXT-X-ENDLIST\n"
-            val tmp = File(folder, "${file.name}.fin.tmp")
+            val tmp = File(folder, "${entry.name}.fin.tmp")
             tmp.writeText(updated)
             try {
                 java.nio.file.Files.move(
                     tmp.toPath(),
-                    file.toPath(),
+                    entry.toPath(),
                     java.nio.file.StandardCopyOption.ATOMIC_MOVE,
                     java.nio.file.StandardCopyOption.REPLACE_EXISTING,
                 )
             } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
                 java.nio.file.Files.move(
                     tmp.toPath(),
-                    file.toPath(),
+                    entry.toPath(),
                     java.nio.file.StandardCopyOption.REPLACE_EXISTING,
                 )
             } finally {

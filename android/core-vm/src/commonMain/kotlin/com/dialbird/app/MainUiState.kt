@@ -637,6 +637,7 @@ data class MainUiState(
     val guidePreviewChannelId: String? = null,
     val directorySearchQuery: String = "",
     val guideSearchQuery: String = "",
+    val guideSearchRequestSeq: Long = 0L,
     val directoryFavoritesOnly: Boolean = false,
     val ftsSearchChannelIds: Set<String>? = null,
     val epgSearchResults: List<EpgSearchResult> = emptyList(),
@@ -854,11 +855,14 @@ data class MainUiState(
 
     /**
      * Parent PIN verified this session: parental controls are enabled and unlocked, or a Kids
-     * profile's settings were unlocked with the admin PIN.
+     * profile's settings were unlocked with the admin PIN. Always false while D-17 locked startup
+     * profile selection is required.
      */
     val isParentPinVerified: Boolean
-        get() = (parent.enabled && parent.unlocked) ||
-            (activeProfile.isKidsProfile && kidsSettingsUnlocked && !isProfileSelectionRequired)
+        get() = !isProfileSelectionRequired && (
+            (parent.enabled && parent.unlocked) ||
+                (activeProfile.isKidsProfile && kidsSettingsUnlocked)
+            )
 
     /**
      * Whether the active profile may switch Plex Home to [targetUuid]. Switching to the profile's own
@@ -883,10 +887,28 @@ data class MainUiState(
     val isPipAvailable: Boolean
         get() = supportsHandheldPip && !cast.isConnectingOrConnected
 
-    val vodCapableSources: List<PlaylistSourceEntity>
-        get() = sources.filter {
+    val vodCapableSources: List<PlaylistSourceEntity> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        sources.filter {
             it.enabled && it.sourceType != SourceType.HDHOMERUN.name && it.sourceType != SourceType.DISPATCHARR.name
         }
+    }
+
+    /** Precomputed O(1) source IDs that have at least one enabled catch-up-capable channel (P2-04). */
+    val catchupCapableSourceIds: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val eligibleSourceIds = sources
+            .asSequence()
+            .filter { it.enabled && it.sourceType != SourceType.STALKER.name }
+            .mapTo(HashSet()) { it.id }
+        if (eligibleSourceIds.isEmpty()) {
+            emptySet()
+        } else {
+            buildSet {
+                for (ch in allEnabledChannels) {
+                    if (ch.hasCatchup && ch.sourceId in eligibleSourceIds) add(ch.sourceId)
+                }
+            }
+        }
+    }
 
     val showOnDemandTab: Boolean
         get() {
@@ -904,3 +926,324 @@ data class MainUiState(
             }
         }
 }
+
+/** Focused domain UI state slices (P2-02) to minimize Compose/SwiftUI recomposition churn. */
+data class CatalogUiState(
+    val sources: List<PlaylistSourceEntity> = emptyList(),
+    val visibleChannels: List<ChannelEntity> = emptyList(),
+    val allEnabledChannels: List<ChannelEntity> = emptyList(),
+    val buckets: List<String> = emptyList(),
+    val selectedBucket: String? = null,
+    val groupPrefs: Map<String, GroupPrefEntity> = emptyMap(),
+    val hiddenGroups: Set<String> = emptySet(),
+    val channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
+    val channelGrouping: ChannelGrouping = ChannelGrouping.EMPTY,
+    val favoriteChannelIds: Set<String> = emptySet(),
+    val favoriteOrderIds: List<String> = emptyList(),
+    val recentChannelIds: List<String> = emptyList(),
+    val availableCustomGroups: List<String> = emptyList(),
+    val hasLoadedCatalog: Boolean = false,
+    val isSyncing: Boolean = false,
+    val unhealthyChannelIds: Set<String> = emptySet(),
+    val showUnhealthyFeeds: Boolean = true,
+    val verifiedStreamStats: Map<String, VerifiedStreamStats> = emptyMap(),
+    val vodCapableSources: List<PlaylistSourceEntity> = emptyList(),
+    val catchupCapableSourceIds: Set<String> = emptySet(),
+)
+
+data class PlaybackUiState(
+    val singlePlayer: ActivePlaybackState = ActivePlaybackState(),
+    val multiView: MultiViewUiState = MultiViewUiState(),
+    val multiViewBudget: MultiViewBudget = MultiViewBudget(0, 2, 0, false, emptyList()),
+    val canReturnToMultiView: Boolean = false,
+    val cast: CastSessionUiState = CastSessionUiState(),
+    val showCastCredentialWarning: Boolean = false,
+    val isInPictureInPictureMode: Boolean = false,
+    val supportsHandheldPip: Boolean = false,
+    val supportsTvPip: Boolean = false,
+    val playerEngineUnavailable: Boolean = false,
+    val audioGainPercent: Int = PlaybackConstants.MIN_AUDIO_GAIN_PERCENT,
+    val playbackEnginePreference: PlaybackEnginePreference = PlaybackEnginePreference.AUTO,
+    val showStatsForNerds: Boolean = false,
+    val showFormatBadges: Boolean = true,
+)
+
+data class EpgUiState(
+    val epgByChannelId: Map<String, List<EpgProgramEntity>> = emptyMap(),
+    val epgRevision: Long = 0L,
+    val epgSummaryEpochSec: Long = 0L,
+    val replayWindowProgramsByChannelId: Map<String, List<EpgProgramEntity>> = emptyMap(),
+    val epgSearchResults: List<EpgSearchResult> = emptyList(),
+    val guideSearchQuery: String = "",
+    val tvGuideGridMode: Boolean = true,
+    val tvGuideFavoritesOnly: Boolean = false,
+    val tvGuideReplaysOnly: Boolean = false,
+    val guidePreviewChannelId: String? = null,
+    val guideHealth: GuideHealthSummary = GuideHealthSummary(),
+    val guideHealthBySource: Map<String, SourceGuideHealthEntry> = emptyMap(),
+    val catchupDiagnostics: CatchupDiagnosticsState = CatchupDiagnosticsState(),
+)
+
+data class VodHubUiState(
+    val iptvVod: IptvVodUiState = IptvVodUiState(),
+    val jellyfin: JellyfinUiState = JellyfinUiState(),
+    val plex: PlexUiState = PlexUiState(),
+    val vodDownloads: List<VodDownloadEntity> = emptyList(),
+    val vodWatchlist: List<VodWatchlistItem> = emptyList(),
+    val unifiedContinueWatching: List<UnifiedContinueWatchingItem> = emptyList(),
+    val continueWatching: List<PlaybackProgressEntity> = emptyList(),
+    val progressByKey: Map<String, PlaybackProgressEntity> = emptyMap(),
+    val tmdbConfigured: Boolean = false,
+    val tmdbMetadataByKey: Map<String, VodMetadataCacheEntity> = emptyMap(),
+    val personFilterQuery: String = "",
+    val selectedOnDemandSourceKey: String = "",
+    val iptvVodEnabled: Boolean = false,
+    val showOnDemandTab: Boolean = false,
+)
+
+data class SecurityProfileUiState(
+    val parent: ParentRules = ParentRules(),
+    val activeProfile: UserProfileEntity = UserProfileEntity(id = UserProfileEntity.DEFAULT_ID, name = "Default"),
+    val profiles: List<UserProfileEntity> = listOf(activeProfile),
+    val showProfilePicker: Boolean = false,
+    val kidsSettingsUnlocked: Boolean = false,
+    val biometricParentalEnabled: Boolean = false,
+    val parentalIdleRelockMinutes: Int = com.dialbird.app.vm.ParentalIdleRelockPolicy.DEFAULT_MINUTES,
+    val effectiveParentRules: ParentRules = ParentRules(),
+    val isKidsModeRestricted: Boolean = false,
+    val isMutationRestricted: Boolean = false,
+    val isProfileSelectionRequired: Boolean = false,
+    val isProfilePickerVisible: Boolean = false,
+    val isParentPinVerified: Boolean = false,
+    val canSwitchPlexHomeUser: Boolean = true,
+)
+
+data class SettingsUiState(
+    val enabledModules: EnabledAppModules = EnabledAppModules(),
+    val modulesConfigured: Boolean = false,
+    val appLanguageTag: String = "",
+    val themeMode: AppThemeMode = AppThemeMode.DARK_OLED,
+    val themeLightStartMin: Int = 7 * 60,
+    val themeDarkStartMin: Int = 20 * 60,
+    val useDeviceLocalTimezone: Boolean = true,
+    val manualTimezoneId: String = "",
+    val use24HourTime: Boolean = false,
+    val autoResumeLastChannel: Boolean = false,
+    val defaultUserAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
+    val bgSyncEnabled: Boolean = true,
+    val bgSyncScope: BackgroundSyncScope = BackgroundSyncScope.FULL_CATALOG_AND_EPG,
+    val epgRefreshIntervalHours: Int = 12,
+    val syncOnLaunch: Boolean = true,
+    val syncOnMetered: Boolean = false,
+    val startupCatalogCacheEnabled: Boolean = true,
+    val afrMode: AfrMode = AfrMode.SEAMLESS_ONLY,
+    val afrScope: AfrScope = AfrScope.ALL,
+    val afrSwitchDelayMs: Int = 0,
+    val liveBufferProfile: LiveBufferProfile = LiveBufferProfile.NORMAL,
+    val audioOutputMode: AudioOutputMode = AudioOutputMode.AUTO,
+    val videoDecoderMode: VideoDecoderMode = VideoDecoderMode.HARDWARE,
+    val abrPolicy: AbrPolicy = AbrPolicy.AUTO_ABR,
+    val tunneledPlayback: Boolean = false,
+    val audioSyncOffsetMs: Int = 0,
+    val stereoDownmix: Boolean = false,
+    val broadcastLoudnessMode: BroadcastLoudnessMode = BroadcastLoudnessMode.OFF,
+    val liveTimeshiftSec: Int = 0,
+    val strictHttpsCredentials: Boolean = false,
+    val allowedCountries: Set<String> = emptySet(),
+    val countryFilterIncludeUntagged: Boolean = true,
+    val countryFilterMode: CountryFilterMode = CountryFilterMode.INCLUDE_ONLY,
+    val titleOptimizerEnabled: Boolean = false,
+    val titleOptimizerStripCountryPrefixes: Boolean = true,
+    val titleOptimizerWords: List<String> = TitleOptimizer.DEFAULT_WORDS,
+    val remoteKeyBindings: RemoteKeyBindings = RemoteKeyBindings(),
+    val captionStyle: CaptionStylePrefs = CaptionStylePrefs(),
+    val tvPipEnabled: Boolean = false,
+    val bgAudioEnabled: Boolean = false,
+    val dohEnabled: Boolean = false,
+    val dohProvider: DohProvider = DohProvider.CLOUDFLARE,
+    val introDbEnabled: Boolean = false,
+    val jellyfinSkipMode: JellyfinSkipSegmentMode = JellyfinSkipSegmentMode.PROMPT,
+    val doviProfile7Mode: DoviProfile7Mode = DoviProfile7Mode.CONVERT_TO_8_1,
+    val pgsHdrBrightnessPercent: Int = 70,
+    val useLibassForAss: Boolean = true,
+    val forceTrueHdPassthrough: Boolean = false,
+    val plexAudioPassthroughCodecs: Set<PlexAudioPassthroughCodec> = PlayerEngineConfig.DEFAULT_PLEX_PASSTHROUGH_CODECS,
+    val plexSubtitlePolicy: PlexSubtitlePolicy = PlexSubtitlePolicy.CLIENT_SIDE_NEVER_BURN,
+    val simpleTvMode: Boolean = false,
+    val rewindOnResumeSec: Int = 0,
+    val watchedThresholdPercent: Int = 90,
+    val autoPlayNextEpisode: Boolean = true,
+    val preferredVodAudioLang: String = "",
+    val preferredVodSubtitleLang: String = "",
+    val userSyncConfig: UserSyncConfig = UserSyncConfig(),
+    val userSyncStatus: UserSyncStatus = UserSyncStatus(),
+)
+
+data class DiagnosticsUiState(
+    val speedTest: SpeedTestUiState = SpeedTestUiState(),
+    val channelDiagnostics30s: ChannelDiagnostics30sState = ChannelDiagnostics30sState(),
+    val startupCacheStats: StartupCacheStats = StartupCacheStats(),
+    val lanSetup: LanSetupUiState = LanSetupUiState(),
+    val isHostForeground: Boolean = true,
+    val playerEngineUnavailable: Boolean = false,
+)
+
+fun MainUiState.toCatalogUiState(): CatalogUiState = CatalogUiState(
+    sources = sources,
+    visibleChannels = visibleChannels,
+    allEnabledChannels = allEnabledChannels,
+    buckets = buckets,
+    selectedBucket = selectedBucket,
+    groupPrefs = groupPrefs,
+    hiddenGroups = hiddenGroups,
+    channelPrefs = channelPrefs,
+    channelGrouping = channelGrouping,
+    favoriteChannelIds = favoriteChannelIds,
+    favoriteOrderIds = favoriteOrderIds,
+    recentChannelIds = recentChannelIds,
+    availableCustomGroups = availableCustomGroups,
+    hasLoadedCatalog = hasLoadedCatalog,
+    isSyncing = isSyncing,
+    unhealthyChannelIds = unhealthyChannelIds,
+    showUnhealthyFeeds = showUnhealthyFeeds,
+    verifiedStreamStats = verifiedStreamStats,
+    vodCapableSources = vodCapableSources,
+    catchupCapableSourceIds = catchupCapableSourceIds,
+)
+
+fun MainUiState.toPlaybackUiState(): PlaybackUiState = PlaybackUiState(
+    singlePlayer = singlePlayer,
+    multiView = multiView,
+    multiViewBudget = multiViewBudget,
+    canReturnToMultiView = canReturnToMultiView,
+    cast = cast,
+    showCastCredentialWarning = showCastCredentialWarning,
+    isInPictureInPictureMode = isInPictureInPictureMode,
+    supportsHandheldPip = supportsHandheldPip,
+    supportsTvPip = supportsTvPip,
+    playerEngineUnavailable = playerEngineUnavailable,
+    audioGainPercent = audioGainPercent,
+    playbackEnginePreference = playbackEnginePreference,
+    showStatsForNerds = showStatsForNerds,
+    showFormatBadges = showFormatBadges,
+)
+
+fun MainUiState.toEpgUiState(): EpgUiState = EpgUiState(
+    epgByChannelId = epgByChannelId,
+    epgRevision = epgRevision,
+    epgSummaryEpochSec = epgSummaryEpochSec,
+    replayWindowProgramsByChannelId = replayWindowProgramsByChannelId,
+    epgSearchResults = epgSearchResults,
+    guideSearchQuery = guideSearchQuery,
+    tvGuideGridMode = tvGuideGridMode,
+    tvGuideFavoritesOnly = tvGuideFavoritesOnly,
+    tvGuideReplaysOnly = tvGuideReplaysOnly,
+    guidePreviewChannelId = guidePreviewChannelId,
+    guideHealth = guideHealth,
+    guideHealthBySource = guideHealthBySource,
+    catchupDiagnostics = catchupDiagnostics,
+)
+
+fun MainUiState.toVodHubUiState(): VodHubUiState = VodHubUiState(
+    iptvVod = iptvVod,
+    jellyfin = jellyfin,
+    plex = plex,
+    vodDownloads = vodDownloads,
+    vodWatchlist = vodWatchlist,
+    unifiedContinueWatching = unifiedContinueWatching,
+    continueWatching = continueWatching,
+    progressByKey = progressByKey,
+    tmdbConfigured = tmdbConfigured,
+    tmdbMetadataByKey = tmdbMetadataByKey,
+    personFilterQuery = personFilterQuery,
+    selectedOnDemandSourceKey = selectedOnDemandSourceKey,
+    iptvVodEnabled = iptvVodEnabled,
+    showOnDemandTab = showOnDemandTab,
+)
+
+fun MainUiState.toSecurityProfileUiState(): SecurityProfileUiState = SecurityProfileUiState(
+    parent = parent,
+    activeProfile = activeProfile,
+    profiles = profiles,
+    showProfilePicker = showProfilePicker,
+    kidsSettingsUnlocked = kidsSettingsUnlocked,
+    biometricParentalEnabled = biometricParentalEnabled,
+    parentalIdleRelockMinutes = parentalIdleRelockMinutes,
+    effectiveParentRules = effectiveParentRules,
+    isKidsModeRestricted = isKidsModeRestricted,
+    isMutationRestricted = isMutationRestricted,
+    isProfileSelectionRequired = isProfileSelectionRequired,
+    isProfilePickerVisible = isProfilePickerVisible,
+    isParentPinVerified = isParentPinVerified,
+    canSwitchPlexHomeUser = canSwitchPlexHomeUser,
+)
+
+fun MainUiState.toSettingsUiState(): SettingsUiState = SettingsUiState(
+    enabledModules = enabledModules,
+    modulesConfigured = modulesConfigured,
+    appLanguageTag = appLanguageTag,
+    themeMode = themeMode,
+    themeLightStartMin = themeLightStartMin,
+    themeDarkStartMin = themeDarkStartMin,
+    useDeviceLocalTimezone = useDeviceLocalTimezone,
+    manualTimezoneId = manualTimezoneId,
+    use24HourTime = use24HourTime,
+    autoResumeLastChannel = autoResumeLastChannel,
+    defaultUserAgent = defaultUserAgent,
+    bgSyncEnabled = bgSyncEnabled,
+    bgSyncScope = bgSyncScope,
+    epgRefreshIntervalHours = epgRefreshIntervalHours,
+    syncOnLaunch = syncOnLaunch,
+    syncOnMetered = syncOnMetered,
+    startupCatalogCacheEnabled = startupCatalogCacheEnabled,
+    afrMode = afrMode,
+    afrScope = afrScope,
+    afrSwitchDelayMs = afrSwitchDelayMs,
+    liveBufferProfile = liveBufferProfile,
+    audioOutputMode = audioOutputMode,
+    videoDecoderMode = videoDecoderMode,
+    abrPolicy = abrPolicy,
+    tunneledPlayback = tunneledPlayback,
+    audioSyncOffsetMs = audioSyncOffsetMs,
+    stereoDownmix = stereoDownmix,
+    broadcastLoudnessMode = broadcastLoudnessMode,
+    liveTimeshiftSec = liveTimeshiftSec,
+    strictHttpsCredentials = strictHttpsCredentials,
+    allowedCountries = allowedCountries,
+    countryFilterIncludeUntagged = countryFilterIncludeUntagged,
+    countryFilterMode = countryFilterMode,
+    titleOptimizerEnabled = titleOptimizerEnabled,
+    titleOptimizerStripCountryPrefixes = titleOptimizerStripCountryPrefixes,
+    titleOptimizerWords = titleOptimizerWords,
+    remoteKeyBindings = remoteKeyBindings,
+    captionStyle = captionStyle,
+    tvPipEnabled = tvPipEnabled,
+    bgAudioEnabled = bgAudioEnabled,
+    dohEnabled = dohEnabled,
+    dohProvider = dohProvider,
+    introDbEnabled = introDbEnabled,
+    jellyfinSkipMode = jellyfinSkipMode,
+    doviProfile7Mode = doviProfile7Mode,
+    pgsHdrBrightnessPercent = pgsHdrBrightnessPercent,
+    useLibassForAss = useLibassForAss,
+    forceTrueHdPassthrough = forceTrueHdPassthrough,
+    plexAudioPassthroughCodecs = plexAudioPassthroughCodecs,
+    plexSubtitlePolicy = plexSubtitlePolicy,
+    simpleTvMode = simpleTvMode,
+    rewindOnResumeSec = rewindOnResumeSec,
+    watchedThresholdPercent = watchedThresholdPercent,
+    autoPlayNextEpisode = autoPlayNextEpisode,
+    preferredVodAudioLang = preferredVodAudioLang,
+    preferredVodSubtitleLang = preferredVodSubtitleLang,
+    userSyncConfig = userSyncConfig,
+    userSyncStatus = userSyncStatus,
+)
+
+fun MainUiState.toDiagnosticsUiState(): DiagnosticsUiState = DiagnosticsUiState(
+    speedTest = speedTest,
+    channelDiagnostics30s = channelDiagnostics30s,
+    startupCacheStats = startupCacheStats,
+    lanSetup = lanSetup,
+    isHostForeground = isHostForeground,
+    playerEngineUnavailable = playerEngineUnavailable,
+)

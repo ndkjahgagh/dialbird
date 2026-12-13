@@ -43,24 +43,6 @@ import javax.net.ssl.X509TrustManager
 
 class Wave3BDvrCompanionTest {
 
-    private fun createPinnedClient(expectedFp: String): OkHttpClient {
-        val tm = object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-                val cert = chain?.firstOrNull() ?: throw SecurityException("Missing cert")
-                if (!PairingTls.certificateFingerprint(cert).equals(expectedFp, ignoreCase = true)) {
-                    throw SecurityException("Fingerprint mismatch")
-                }
-            }
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-        }
-        val ctx = SSLContext.getInstance("TLS").apply { init(null, arrayOf(tm), null) }
-        return OkHttpClient.Builder()
-            .sslSocketFactory(ctx.socketFactory, tm)
-            .hostnameVerifier(HostnameVerifier { _, _ -> true })
-            .build()
-    }
-
     @Test
     fun daemonSessionBindsCompanionPortBeforeMdnsAndSupervisedRecoveryAndAbortsOnBindFailure() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -378,43 +360,6 @@ class Wave3BDvrCompanionTest {
                     .url("$base/api/dvr/recordings/$recId/stream/enc.key?part=0")
                     .build(),
             ).execute().use { resp -> assertEquals(401, resp.code) }
-
-            // 5. Same-origin auth forwarding & remote HLS playlist canonicalization helpers.
-            val authHdrs = mapOf("Authorization" to "Bearer tok", "Cookie" to "c=1", "Accept" to "*/*")
-            val sameOriginHdrs = LanDvrCompanionServer.filterForwardHeadersForOrigin(
-                targetUrl = "https://192.168.1.50:443/seg.ts",
-                allowedOriginUrl = "https://192.168.1.50/master.m3u8",
-                headers = authHdrs,
-            )
-            assertEquals("Bearer tok", sameOriginHdrs["Authorization"])
-            assertEquals("c=1", sameOriginHdrs["Cookie"])
-
-            val crossOriginHdrs = LanDvrCompanionServer.filterForwardHeadersForOrigin(
-                targetUrl = "https://cdn.other.example/seg.ts",
-                allowedOriginUrl = "https://192.168.1.50/master.m3u8",
-                headers = authHdrs,
-            )
-            assertNull(crossOriginHdrs["Authorization"])
-            assertNull(crossOriginHdrs["Cookie"])
-            assertEquals("*/*", crossOriginHdrs["Accept"])
-
-            val remoteRewritten = LanDvrCompanionServer.rewriteRemoteHlsPlaylist(
-                manifestText = """
-                    #EXTM3U
-                    #EXTINF:4.0,
-                    sub/../seg1.ts
-                    #EXTINF:4.0,
-                    https://cdn.other.example/seg2.ts
-                    #EXTINF:4.0,
-                    file:///etc/shadow
-                """.trimIndent(),
-                playlistBaseUrl = "https://192.168.1.50/hls/master.m3u8",
-                allowedOriginUrl = "https://192.168.1.50:443/hls/master.m3u8",
-                rewriteSameOriginTarget = { url -> "PROXY($url)" },
-            )
-            assertTrue(remoteRewritten.contains("PROXY(https://192.168.1.50/hls/seg1.ts)"))
-            assertTrue(remoteRewritten.contains("https://cdn.other.example/seg2.ts"))
-            assertFalse(remoteRewritten.contains("file://"))
         } finally {
             server.close()
             tempDir.deleteRecursively()

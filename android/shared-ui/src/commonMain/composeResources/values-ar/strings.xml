@@ -222,7 +222,6 @@
     <string name="common_replay">إعادة</string>
     <string name="common_new">جديد</string>
     <string name="common_offline">غير متصل</string>
-    <string name="common_offline_title">غير متصل</string>
     <string name="common_active">نشط</string>
     <string name="common_active_title">نشط</string>
     <string name="common_upcoming">قادم</string>
@@ -309,9 +308,7 @@
     <string name="onboarding_title_favorite_teams">الفرق المفضلة</string>
     <string name="onboarding_title_connect_provider">ربط مزوّد خدمة</string>
     <string name="onboarding_skip_setup">تخطي الإعداد</string>
-    <string name="onboarding_back_with_arrow">%1$s رجوع</string>
-    <string name="onboarding_get_started_with_arrow">ابدأ الآن %1$s</string>
-    <string name="onboarding_continue_with_arrow">متابعة %1$s</string>
+    <string name="onboarding_get_started">ابدأ الآن</string>
     <string name="onboarding_finish_setup">إنهاء الإعداد</string>
     <string name="onboarding_welcome_heading">إعداد دليل التلفزيون</string>
     <string name="onboarding_welcome_body_1">اختر محطاتك المحلية والدوريات والفرق التي تتابعها، ثم اربط مزوّد الخدمة لمشاهدة القنوات المباشرة وإعادة المباريات الرياضية.</string>
@@ -356,7 +353,6 @@
     <string name="guide_no_favorites_title">لا توجد قنوات مفضلة بعد</string>
     <string name="guide_no_group_channels_title">لا توجد قنوات في هذه المجموعة</string>
     <string name="guide_no_channels_title">لا توجد قنوات متاحة</string>
-    <string name="guide_loading_channels_body">يقوم المصدر بتحديث الدليل.</string>
     <string name="guide_no_favorites_body">حدد النجمة بجانب أي قناة لحفظها هنا.</string>
     <string name="guide_no_group_channels_body">اختر مجموعة أخرى أو عُد إلى جميع القنوات.</string>
     <string name="guide_no_channels_body">قم بمزامنة المصدر لتحديث قائمة القنوات.</string>
@@ -373,9 +369,9 @@
     <string name="guide_schedule_unavailable">الجدول غير متاح</string>
     <string name="guide_watch_live">مشاهدة مباشرة</string>
     <string name="guide_watch_live_title">مشاهدة مباشرة</string>
-    <string name="guide_day_jump_minus_2d">-2 يوم</string>
-    <string name="guide_time_jump_minus_2h">-2 س</string>
-    <string name="guide_time_jump_plus_2h">+2 س</string>
+    <string name="guide_day_jump_minus_2d">⁦-2⁩ يوم</string>
+    <string name="guide_time_jump_minus_2h">⁦-2⁩ س</string>
+    <string name="guide_time_jump_plus_2h">⁦+2⁩ س</string>
     <string name="guide_column_channel">القناة</string>
     <string name="guide_catchup_badge">بث فائت</string>
     <string name="guide_no_schedule_info">لا توجد بيانات جدول</string>
@@ -512,7 +508,6 @@
     <string name="sports_choose_broadcast">اختيار قناة البث</string>
     <string name="sports_active_check">✓ نشط</string>
     <string name="sports_recommended_badge">موصى به</string>
-    <string name="sports_recommended_title">موصى به</string>
     <string name="sports_broadcast_fallback">بث</string>
     <string name="sports_no_upcoming_for_team">لا توجد مباريات قادمة مدرجة لفريق %1$s.</string>
     <string name="sports_status_postponed">مؤجلة</string>
@@ -569,10 +564,7 @@
     <string name="player_stats_header">الإحصائيات التقنية</string>
     <string name="player_stats_sampling">جارٍ فحص البث…</string>
     <string name="player_stats_video_line">الفيديو: %1$s @ %2$s · %3$s%4$s</string>
-    <string name="player_stats_audio_prefix">الصوت: %1$s</string>
     <string name="player_stats_buffer_line">التخزين المؤقت: %1$s · الفاقد: %2$d%3$s%4$s</string>
-    <string name="player_brightness_hud">السطوع %1$d%</string>
-    <string name="player_volume_hud">الصوت %1$d%</string>
     <string name="player_stall_prompt">التخزين المؤقت للبث بطيء — اختر إجراء استرداد</string>
     <string name="player_view_recordings">عرض التسجيلات</string>
     <string name="player_retry_now">إعادة المحاولة الآن</string>
@@ -586,8 +578,8 @@
     <string name="player_sleep_badge">النوم %1$d د</string>
     <string name="player_up_next">التالي %1$s · %2$s</string>
     <string name="player_back_to_multiview">العودة إلى العرض المتعدد</string>
-    <string name="player_seek_minus_15s">-15 ث</string>
-    <string name="player_seek_plus_15s">+15 ث</string>
+    <string name="player_seek_minus_15s">⁦-15⁩ ث</string>
+    <string name="player_seek_plus_15s">⁦+15⁩ ث</string>
     <string name="player_ch_down">قناة -</string>
     <string name="player_ch_up">قناة +</string>
     <string name="player_recents">الأخيرة</string>
@@ -611,7 +603,6 @@
     <string name="player_audio_sync_label">مزامنة الصوت · %1$d مللي ث</string>
     <string name="player_caption_style_pct">نمط الترجمة · %1$d%</string>
     <string name="player_caption_bg_pct">خلفية الترجمة · %1$d%</string>
-    <string name="player_caption_edge_offset">حواف الترجمة وإزاحتها</string>
     <string name="player_video_decoder">فك تشفير الفيديو</string>
     <string name="player_try_backup_feed">تجربة بث احتياطي</string>
     <string name="player_audio_tracks">مسارات الصوت</string>
@@ -634,7 +625,6 @@
     <string name="multiview_choose_channels">اختيار القنوات</string>
     <string name="multiview_autofill_sports">ملء تلقائي بالرياضة</string>
     <string name="multiview_load_saved_preset">تحميل إعداد مسبق محفوظ (%1$d)</string>
-    <string name="multiview_layout_2split">تقسيم ثنائي</string>
     <string name="multiview_layout_2x2">شبكة 2x2</string>
     <string name="multiview_layout_1plus3">شريط 1+3</string>
     <string name="multiview_fullscreen">ملء الشاشة</string>
@@ -734,7 +724,7 @@
     <string name="recordings_storage_internal_summary">يُحفظ في التخزين الداخلي باستخدام اتصال واحد للمزوّد.</string>
     <string name="recordings_storage_external_summary">يُحفظ في المجلد الخارجي (%1$s) باستخدام اتصال واحد للمزوّد.</string>
     <string name="recordings_preemption_warning">بلغ هذا الحساب الحد الأقصى لمسارات البث. سيؤدي تسجيل %1$s إلى إيقاف عرض مباشر.</string>
-    <string name="recordings_android15_limit_note">يحدّ Android التسجيل في الخلفية بـ 6 ساعات يوميًا عبر جميع التسجيلات. يؤدي فتح التطبيق إلى إعادة ضبط الحصة.</string>
+    <string name="recordings_android15_limit_note">يعمل التسجيل في الخلفية كخدمة أمامية. أبقِ Dialbird غير مقيّد في إعدادات بطارية Android لتسجيلات طويلة دون انقطاع.</string>
     <string name="recordings_alarm_permission_prompt">اسمح بالمنبهات والتذكيرات في إعدادات Android ليتمكن Dialbird من البدء في الوقت المحدد.</string>
     <string name="recordings_allow_scheduled">السماح بالتسجيلات المجدولة</string>
     <string name="recordings_alarm_settings_fallback">افتح إعدادات Android · التطبيقات · وصول خاص للتطبيقات · المنبهات والتذكيرات.</string>
@@ -753,8 +743,8 @@
     <string name="recordings_empty_body">سجّل قناة مباشرة الآن أو اختر برنامجًا قادمًا من دليل التلفزيون.</string>
     <string name="recordings_badge_chase_play">جارٍ التسجيل (مشاهدة فورية)</string>
     <string name="recordings_badge_external_saf">خارجي (SAF)</string>
-    <string name="recordings_overtime_pad_tag">+%1$d د إضافي</string>
-    <string name="recordings_pre_pad_tag">-%1$d د</string>
+    <string name="recordings_overtime_pad_tag">⁦+%1$d⁩ د إضافي</string>
+    <string name="recordings_pre_pad_tag">⁦-%1$d⁩ د</string>
     <string name="recordings_resume_at">استئناف عند %1$s</string>
     <string name="recordings_resume_at_of">استئناف عند %1$s / %2$s</string>
     <string name="recordings_play_chase_play">تشغيل (مشاهدة أثناء التسجيل)</string>
@@ -794,10 +784,10 @@
     <string name="settings_light_mode_subtitle">التبديل إلى فاتح Clubhouse أثناء المشاهدة النهارية الساطعة</string>
     <string name="settings_oled_dark_start">بداية داكن OLED (%1$s)</string>
     <string name="settings_oled_dark_subtitle">التبديل إلى داكن OLED بالأسود الحقيقي للمشاهدة المسائية وفي الغرف المظلمة</string>
-    <string name="settings_step_minus_1h">-1 س</string>
-    <string name="settings_step_minus_30m">-30 د</string>
-    <string name="settings_step_plus_30m">+30 د</string>
-    <string name="settings_step_plus_1h">+1 س</string>
+    <string name="settings_step_minus_1h">⁦-1⁩ س</string>
+    <string name="settings_step_minus_30m">⁦-30⁩ د</string>
+    <string name="settings_step_plus_30m">⁦+30⁩ د</string>
+    <string name="settings_step_plus_1h">⁦+1⁩ س</string>
     <string name="settings_dvr_title">التسجيلات وتخزين DVR</string>
     <string name="settings_dvr_subtitle">اختر مكان حفظ تسجيلات DVR واضبط البدء المبكر وتمديد الوقت الإضافي للرياضة.</string>
     <string name="settings_dvr_storage_external">التخزين: مجلد خارجي (SAF) · %1$s</string>
@@ -965,7 +955,7 @@
     <string name="settings_privacy_b4">أزل أي مصدر من الإعدادات لحذف بياناته. على Android، امسح مساحة تخزين Dialbird من الإعدادات لحذف السجلات المحلية. وعلى الكمبيوتر، أغلق Dialbird واحذف مجلد بياناته المحلية. ويجب إزالة النسخ التي حفظتها أو شاركتها بشكل منفصل. وتخضع السجلات التي يتلقاها المزوّدون وESPN لسياساتهم الخاصة.</string>
     <string name="settings_privacy_b5">تُحفظ الملاحظات التي ترسلها في صندوق دعم خاص. تشمل التشخيصات الاختيارية إصدار التطبيق ومستوى واجهة API في Android أو إصدار Java على الكمبيوتر ورموز الأحداث الأخيرة مع توقيتها، وقد تتضمن سبب الإخفاق. احتفظ بالرقم المرجعي للحالة لطلبات الحذف.</string>
     <string name="settings_privacy_h5">استفسارات الخصوصية</string>
-    <string name="settings_privacy_b6">Dialbird هو الناشر المسؤول عن هذه السياسة. استخدم نموذج الخصوصية عبر الإنترنت للتواصل مع الناشر أو لطلب حذف استفسار سابق. يحفظ النموذج بريد الرد الإلكتروني والرسالة ووقت الإرسال ورقمًا مرجعيًا في قاعدة بيانات دعم خاصة مستضافة عبر Sites، وتُستخدم للرد على استفسارك. احتفظ بالرقم المرجعي من صفحة التأكيد. يُرجى عدم تضمين كلمات مرور المزوّدين أو روابط قوائم التشغيل أو رموز الحسابات في رسالتك.</string>
+    <string name="settings_privacy_b6">Dialbird هو الناشر المسؤول عن هذه السياسة. استخدم نموذج الخصوصية عبر الإنترنت للتواصل مع الناشر أو لطلب حذف استفسار سابق. يحفظ النموذج بريد الرد الإلكتروني والرسالة ووقت الإرسال ورقمًا مرجعيًا في قاعدة بيانات دعم خاصة يستضيفها مزوّد النموذج، وتُستخدم للرد على استفسارك. احتفظ بالرقم المرجعي من صفحة التأكيد. يُرجى عدم تضمين كلمات مرور المزوّدين أو روابط قوائم التشغيل أو رموز الحسابات في رسالتك.</string>
     <string name="settings_privacy_open_public">فتح سياسة الخصوصية العامة</string>
     <string name="settings_privacy_contact">التواصل مع Dialbird</string>
     <string name="settings_privacy_browser_unavailable">افتح العنوان المعروض في المتصفح.</string>
@@ -1052,7 +1042,7 @@
     <string name="source_err_xmltv_http">أدخل رابط XMLTV EPG صالحًا يبدأ بـ http:// أو https://.</string>
     <string name="source_err_header_value">تحتوي قيمة الترويسة المخصصة على أحرف HTTP غير صالحة.</string>
     <string name="source_err_header_name">اسم الترويسة المخصصة محجوز أو يحتوي على أحرف HTTP غير صالحة.</string>
-    <string name="source_err_epg_offset">يجب أن تكون إزاحة EPG دقائق صحيحة (من -720 إلى 720).</string>
+    <string name="source_err_epg_offset">يجب أن تكون إزاحة EPG دقائق صحيحة (من ⁦-720⁩ إلى 720).</string>
     <string name="source_err_doc_permission">لا يمكن لمزوّد المستندات هذا منح إذن قراءة دائم. اختر نسخة أخرى.</string>
     <string name="source_err_save_failed">تعذر حفظ هذا المصدر. افتح قفل الجهاز وأعد المحاولة. لا تزال بياناتك موجودة هنا.</string>
     <string name="source_discard_title">تجاهل التغييرات غير المحفوظة؟</string>
@@ -1112,7 +1102,7 @@
     <string name="parental_already_enabled">الرقابة الأبوية مفعّلة بالفعل.</string>
     <string name="parental_pin_digit_requirement">استخدم من 4 إلى 8 أرقام.</string>
     <string name="parental_incorrect_pin">رمز PIN غير صحيح.</string>
-    <string name="parental_store_integrity_failed">تعذّر التحقق من بيانات الرقابة الأبوية على هذا الكمبيوتر (نُقلت أو نُسخت من حساب Windows آخر أو جهاز كمبيوتر آخر أو عُدّلت خارج Dialbird)، لذا لا يمكن لأي رمز PIN فتح قفلها. لإعادة تعيين الرقابة الأبوية، أغلق Dialbird واحذف parental-prefs.json وأزل الإدخال parental_store_sealed من prefs.json في مجلد بيانات Dialbird، ثم عيّن رمز PIN جديدًا.</string>
+    <string name="parental_store_integrity_failed">تعذّر التحقق من بيانات الرقابة الأبوية على هذا الكمبيوتر (نُقلت أو نُسخت من حساب مستخدم آخر أو جهاز كمبيوتر آخر أو عُدّلت خارج Dialbird)، لذا لا يمكن لأي رمز PIN فتح قفلها. لإعادة تعيين الرقابة الأبوية، أغلق Dialbird وامسح ملفات الرقابة الأبوية المحفوظة في مجلد بيانات Dialbird، ثم عيّن رمز PIN جديدًا.</string>
     <string name="parental_update_failed">تعذر تحديث إعدادات الرقابة الأبوية.</string>
     <string name="parental_access_required">يتطلب وصول الوالدين.</string>
     <string name="parental_access_required_channel">يتطلب وصول الوالدين لمشاهدة هذه القناة.</string>
@@ -1178,9 +1168,6 @@
     <string name="caption_edge_drop_shadow">ظل بارز</string>
     <string name="caption_timing_offset">إزاحة توقيت الترجمة (%1$s)</string>
     <string name="caption_timing_offset_sub">تقديم الترجمة أو تأخيرها لمطابقة الصوت</string>
-    <string name="caption_offset_plus_half_s">+0.5 ث</string>
-    <string name="caption_offset_plus_1s">+1 ث</string>
-    <string name="caption_offset_plus_2s">+2 ث</string>
 
     <!-- Notifications -->
     <string name="notif_bg_audio_channel_name">صوت البث المباشر في الخلفية</string>
@@ -1296,7 +1283,7 @@
     <string name="err_external_insecure_creds">استخدم مصدر HTTPS لفتح بث يتضمن بيانات اعتماد في مشغّل آخر.</string>
     <string name="err_external_unavailable">لا يتوفر مشغّل فيديو خارجي متوافق.</string>
     <string name="err_external_disclosure_required">أكّد تنبيه المشغّل الخارجي قبل فتح هذا البث في تطبيق آخر.</string>
-    <string name="settings_afr_subtitle_desktop">مطابقة معدل تحديث الشاشة مع الفيديو على Windows. يغيّر وضع سلس فقط معدل التحديث وحده بالدقة الحالية، وفقط عندما يسبب المعدل الحالي تقطّعًا؛ ويبدّل وضع مطابقة دائمًا دائمًا إلى أقرب معدل.</string>
+    <string name="settings_afr_subtitle_desktop">مطابقة معدل تحديث الشاشة مع الفيديو على سطح المكتب. يغيّر وضع سلس فقط معدل التحديث وحده بالدقة الحالية، وفقط عندما يسبب المعدل الحالي تقطّعًا؛ ويبدّل وضع مطابقة دائمًا دائمًا إلى أقرب معدل.</string>
     <string name="err_external_player_not_found_desktop">لم يتم العثور على مشغّل mpv أو VLC. ثبّت أحدهما، أو انسخ عنوان البث وافتحه في مشغّلك.</string>
     <string name="external_player_copy_url">نسخ الرابط</string>
     <string name="external_player_url_copied">تم نسخ عنوان البث إلى الحافظة. قد يحتوي على بيانات تسجيل الدخول لدى مزوّدك.</string>
@@ -1443,8 +1430,8 @@
     <string name="guide_ctx_backup_provider">المزوّد</string>
     <string name="onboarding_add_hdhomerun">إضافة HDHomeRun OTA</string>
     <string name="player_jump_to_live">الانتقال إلى المباشر</string>
-    <string name="recordings_ad_jump_min">+%1$d د تخطي إعلان</string>
-    <string name="recordings_ad_jump_sec">+%1$d ث تخطي إعلان</string>
+    <string name="recordings_ad_jump_min">⁦+%1$d⁩ د تخطي إعلان</string>
+    <string name="recordings_ad_jump_sec">⁦+%1$d⁩ ث تخطي إعلان</string>
     <string name="recordings_ad_skipped">تم تخطي الفاصل الإعلاني</string>
     <string name="recordings_badge_ad_breaks">%1$d فواصل إعلانية</string>
     <string name="recordings_badge_failover">بث احتياطي</string>
@@ -1631,7 +1618,7 @@
     <string name="a11y_tv_editing_badge">قيد التعديل</string>
     <string name="a11y_tv_field_browse_hint">وضع التصفح، اضغط OK للتعديل</string>
     <string name="a11y_tv_field_edit_hint">تعديل النص، اضغط رجوع للإنهاء</string>
-    <string name="a11y_tv_menu_action_hint">%1$s (MENU)</string>
+    <string name="a11y_tv_menu_action_hint">%1$s (القائمة)</string>
     <string name="a11y_tv_ok_to_edit">OK للتعديل</string>
     <string name="common_select_date">اختيار التاريخ</string>
     <string name="common_select_time">اختيار الوقت</string>
@@ -1733,7 +1720,7 @@
     <string name="settings_title_optimizer_subtitle">يخفي وسوم IPTV مثل 4K وFHD وHEVC وVIP في الأسماء المعروضة دون تعديل بيانات القنوات المحفوظة.</string>
     <string name="settings_title_optimizer_strip_country_title">إزالة بادئات الدول</string>
     <string name="settings_title_optimizer_strip_country_subtitle">يزيل بادئات الدول في بداية الاسم مثل US| وUK: و[AE] وأيقونات الأعلام عند العرض.</string>
-    <string name="settings_title_optimizer_preview">معاينة: %1$s → %2$s</string>
+    <string name="settings_title_optimizer_preview">معاينة: %1$s ← %2$s</string>
     <string name="settings_title_optimizer_edit_words_btn">تعديل الكلمات المخفية (%1$d)</string>
     <string name="settings_title_optimizer_dialog_title">الكلمات والوسوم المخفية من العناوين</string>
     <string name="settings_title_optimizer_dialog_subtitle">يتم إخفاء الكلمات أو وسوم الجودة أو الرموز أدناه من أسماء القنوات المعروضة. اضغط على أي وسم لإزالته.</string>
@@ -1768,7 +1755,7 @@
     <string name="settings_jellyfin_quality_subtitle">تلقائي يستخدم التشغيل المباشر دون استهلاك معالج الخادم؛ الحدود الأقل تستخدم تحويل HLS.</string>
     <string name="settings_jellyfin_dialog_title">الاتصال بخادم Jellyfin</string>
     <string name="settings_jellyfin_url_label">رابط خادم Jellyfin</string>
-    <string name="settings_jellyfin_quick_connect_tab">Quick Connect (للتلفاز)</string>
+    <string name="settings_jellyfin_quick_connect_tab">الاتصال السريع (للتلفاز)</string>
     <string name="settings_jellyfin_password_tab">اسم المستخدم وكلمة المرور</string>
     <string name="settings_jellyfin_quick_connect_hint">أدخل رابط الخادم، اطلب رمزًا من 6 أرقام ثم وافق عليه من تطبيق أو موقع Jellyfin.</string>
     <string name="settings_jellyfin_get_code_btn">الحصول على رمز من 6 أرقام</string>
@@ -1792,8 +1779,8 @@
     <string name="jellyfin_err_connect_failed">تعذّر الاتصال بخادم Jellyfin</string>
     <string name="jellyfin_err_auth_failed">فشل تسجيل الدخول إلى Jellyfin</string>
     <string name="jellyfin_err_username_required">أدخل اسم مستخدم Jellyfin</string>
-    <string name="jellyfin_err_quick_connect_disabled">Quick Connect معطّل على هذا الخادم. استخدم اسم المستخدم وكلمة المرور.</string>
-    <string name="jellyfin_err_quick_connect_expired">انتهت صلاحية رمز Quick Connect. اطلب رمزًا جديدًا.</string>
+    <string name="jellyfin_err_quick_connect_disabled">الاتصال السريع معطّل على هذا الخادم. استخدم اسم المستخدم وكلمة المرور.</string>
+    <string name="jellyfin_err_quick_connect_expired">انتهت صلاحية رمز الاتصال السريع. اطلب رمزًا جديدًا.</string>
     <string name="jellyfin_err_load_failed">تعذّر تحميل مكتبة Jellyfin</string>
     <string name="jellyfin_err_playback_failed">تعذّر بدء تشغيل Jellyfin</string>
     <plurals name="jellyfin_artwork_load_failed">
@@ -1823,14 +1810,13 @@
     <string name="vod_watched">تمت المشاهدة</string>
     <string name="vod_season_label">الموسم %1$d</string>
     <string name="vod_next_episode">الحلقة التالية</string>
-    <string name="source_catchup_offset_label">إزاحة Catch-Up (دقيقة)</string>
-    <string name="source_catchup_offset_hint">يضبط وقت بدء إعادة التشغيل عند اختلاف ساعة المزوّد عن الدليل (-720 إلى 720 دقيقة)</string>
-    <string name="source_err_catchup_offset">يجب أن تكون إزاحة Catch-Up بالدقائق الصحيحة (-720 إلى 720).</string>
+    <string name="source_catchup_offset_label">إزاحة البث الفائت (دقيقة)</string>
+    <string name="source_catchup_offset_hint">يضبط وقت بدء إعادة التشغيل عند اختلاف ساعة المزوّد عن الدليل (⁦-720⁩ إلى 720 دقيقة)</string>
+    <string name="source_err_catchup_offset">يجب أن تكون إزاحة البث الفائت بالدقائق الصحيحة (⁦-720⁩ إلى 720).</string>
     <string name="settings_score_alerts_title">تنبيهات النتائج المباشرة داخل المشغّل</string>
     <string name="settings_score_alerts_subtitle">إظهار شارات نتائج موجزة دون سحب التركيز للفرق المتابَعة أثناء المشاهدة (اختياري)</string>
     <string name="settings_score_alerts_spoiler_safe_title">تنبيهات دون حرق النتائج</string>
     <string name="settings_score_alerts_spoiler_safe_subtitle">إخفاء أرقام النتيجة في التنبيهات أثناء التشغيل</string>
-    <string name="settings_lan_editor_btn">محرّر القوائم والدليل عبر LAN</string>
     <string name="source_lan_editor_hint">محرّر القوائم والدليل: %1$s</string>
     <string name="settings_smb_saved_toast">تم حفظ إعدادات SMB NAS</string>
     <!-- Dispatcharr -->
@@ -1860,7 +1846,7 @@
     <string name="source_dispatcharr_err_profile">لم يتم العثور على ملف القنوات في Dispatcharr.</string>
     <string name="source_dispatcharr_err_empty">لم يُرجع Dispatcharr أي قنوات.</string>
     <string name="source_dispatcharr_err_timeout">استغرق خادم Dispatcharr وقتًا طويلًا للرد.</string>
-    <string name="source_dispatcharr_err_https_required">خيار «طلب HTTPS للطلبات التي تتضمن بيانات اعتماد» مفعّل. استخدم عنوان Dispatcharr يبدأ بـ https:// مع بيانات اعتماد XC، أو احذفها.</string>
+    <string name="source_dispatcharr_err_https_required">خيار «اشتراط HTTPS للطلبات التي تحتوي على بيانات اعتماد» مفعّل. استخدم عنوان Dispatcharr يبدأ بـ https:// مع بيانات اعتماد XC، أو احذفها.</string>
     <string name="source_dispatcharr_err_lan_blocked">حظر Dialbird هذا العنوان لأن اسمه يشير إلى عنوان شبكة خاصة. أدخل عنوان IP المحلي للخادم بدلًا من ذلك، مثل http://192.168.1.50:9191.</string>
     <string name="source_dispatcharr_err_creds_pair">أدخل اسم مستخدم وكلمة مرور XC معًا، أو اترك كليهما فارغين.</string>
     <string name="source_dispatcharr_connections_label">البث المتزامن</string>
@@ -1897,7 +1883,7 @@
     <string name="settings_preferred_vod_audio_title">لغة صوت VOD الافتراضية</string>
     <string name="settings_preferred_vod_audio_subtitle">تُستخدم عند بدء العناوين حسب الطلب التي لا تملك تفضيلًا محفوظًا بعد.</string>
     <string name="settings_preferred_vod_subtitle_title">لغة ترجمة VOD الافتراضية</string>
-    <string name="settings_preferred_vod_subtitle_subtitle">تُستخدم للأفلام والمسلسلات و Catch-Up عندما لا يوجد تفضيل محفوظ.</string>
+    <string name="settings_preferred_vod_subtitle_subtitle">تُستخدم للأفلام والمسلسلات والبث الفائت عندما لا يوجد تفضيل محفوظ.</string>
     <string name="settings_vod_lang_auto">تلقائي (الافتراضي)</string>
     <string name="settings_auto_preview_guide_title">معاينة تلقائية أثناء التمرير</string>
     <string name="settings_auto_preview_guide_subtitle">تشغيل معاينة القناة المحددة تلقائيًا بعد التوقف 0.75 ثانية؛ اضغط موافق لملء الشاشة.</string>
@@ -1998,7 +1984,6 @@
     <string name="profiles_country_preset_all">كل الدول</string>
     <string name="profiles_card_title">ملفات العائلة ووضع الأطفال</string>
     <string name="profiles_card_subtitle">أنشئ ملفات منفصلة لأفراد الأسرة مع قفل برمز PIN اختياري ووضع الأطفال.</string>
-    <string name="profiles_active_label">النشط: %1$s</string>
     <string name="profiles_switch_btn">تبديل الملف</string>
     <string name="profiles_unlock_kids_settings">فتح إعدادات الأطفال</string>
     <string name="profiles_lock_kids_settings">قفل إعدادات الأطفال</string>
@@ -2015,12 +2000,12 @@
     <string name="player_go_back_to">العودة إلى…</string>
     <string name="player_go_back_to_title">العودة إلى…</string>
     <string name="player_go_back_to_subtitle">انتقل مباشرة إلى أرشيف الإعادة لهذه القناة حتى دون دليل برامج EPG.</string>
-    <string name="player_lookback_15m">-15 د</string>
-    <string name="player_lookback_30m">-30 د</string>
-    <string name="player_lookback_1h">-1 س</string>
-    <string name="player_lookback_2h">-2 س</string>
-    <string name="player_lookback_3h">-3 س</string>
-    <string name="player_lookback_6h">-6 س</string>
+    <string name="player_lookback_15m">⁦-15⁩ د</string>
+    <string name="player_lookback_30m">⁦-30⁩ د</string>
+    <string name="player_lookback_1h">⁦-1⁩ س</string>
+    <string name="player_lookback_2h">⁦-2⁩ س</string>
+    <string name="player_lookback_3h">⁦-3⁩ س</string>
+    <string name="player_lookback_6h">⁦-6⁩ س</string>
     <string name="player_test_catchup">اختبار الإعادة</string>
     <string name="player_catchup_diag_title">تشخيص الإعادة</string>
     <string name="player_catchup_diag_loading">جارٍ فحص نقطة نهاية أرشيف الإعادة…</string>
@@ -2160,10 +2145,8 @@
     <string name="plex_mode_direct_play">فرض التشغيل المباشر</string>
     <string name="plex_mode_direct_stream">فرض البث المباشر</string>
     <string name="plex_mode_transcode">تحويل الترميز</string>
-    <string name="plex_home_users_label">عائلة Plex:</string>
     <string name="plex_home_pin_title">أدخل رمز PIN لـ Plex Home</string>
     <string name="plex_home_pin_body">أدخل رمز PIN المكوّن من 4 أرقام لـ %1$s</string>
-    <string name="plex_home_pin_hint">رمز PIN من 4 أرقام</string>
     <string name="plex_tab_home">الرئيسية</string>
     <string name="plex_tab_downloads">التنزيلات</string>
     <string name="plex_search_placeholder">ابحث في أفلام ومسلسلات وحلقات Plex</string>
@@ -2176,12 +2159,10 @@
     <string name="plex_subtitle_tracks_title">الترجمة</string>
     <string name="plex_subtitles_off">إيقاف</string>
     <string name="plex_download_original">تنزيل الأصل (مباشر)</string>
-    <string name="plex_download_qsv_1080p">توفير المساحة QSV 1080p</string>
-    <string name="plex_download_qsv_720p">توفير المساحة QSV 720p</string>
+    <string name="plex_download_qsv_1080p">توفير المساحة 1080p</string>
+    <string name="plex_download_qsv_720p">توفير المساحة 720p</string>
     <string name="plex_smart_rule_next_n">الاحتفاظ بـ 3 حلقات غير مشاهدة</string>
     <string name="plex_smart_rule_active">يحتفظ تلقائيًا بـ %1$d غير مشاهدة</string>
-    <string name="plex_smart_rule_saved">تم حفظ قاعدة التنزيل الذكي</string>
-    <string name="plex_smart_rule_removed">تمت إزالة قاعدة التنزيل الذكي</string>
     <string name="settings_cat_modules">ميزات التطبيق</string>
     <string name="settings_cat_plex_av">Plex والصوت/الفيديو</string>
     <string name="settings_modules_title">ميزات التطبيق والوحدات المفعّلة</string>
@@ -2213,11 +2194,11 @@
     <string name="settings_plex_smb_save_btn">حفظ SMB واختبار المسار</string>
     <string name="settings_plex_play_mode_title">وضع تشغيل Plex الافتراضي</string>
     <string name="settings_plex_remote_cap_title">حد معدل البت عبر WAN البعيد</string>
-    <string name="settings_plex_qsv_cap_title">حد معدل بت التحويل QSV</string>
+    <string name="settings_plex_qsv_cap_title">حد معدل بت التحويل بالعتاد</string>
     <string name="settings_plex_bitrate_original">الأصلي</string>
     <string name="settings_plex_bitrate_mbps">%1$d ميجابت/ث</string>
     <string name="settings_av_dovi_title">وضع Dolby Vision Profile 7</string>
-    <string name="settings_av_dovi_subtitle">تحويل Profile 7 إلى Profile 8.1 على Android TV/Apple أو فرض HDR10</string>
+    <string name="settings_av_dovi_subtitle">تحويل Profile 7 إلى Profile 8.1 على أجهزة التلفاز المدعومة أو فرض HDR10</string>
     <string name="settings_av_dovi_convert_81">تحويل إلى 8.1</string>
     <string name="settings_av_dovi_pass_raw">تمرير خام</string>
     <string name="settings_av_dovi_force_hdr10">فرض HDR10</string>
@@ -2239,7 +2220,6 @@
     <string name="player_subtitle_sync_label">مزامنة الترجمة</string>
     <string name="player_subtitle_sync_reset">إعادة تعيين</string>
     <string name="player_stats_rebuffers_line">التقطعات: %1$d · نقص الصوت: %2$d</string>
-    <string name="player_episodes_button">الحلقات</string>
     <string name="player_switch_stream_button">البث</string>
     <string name="player_chapters_button">الفصول</string>
     <string name="player_auto_skip_label">تخطي تلقائي %1$s</string>
@@ -2302,7 +2282,6 @@
     <string name="player_stats_memory_pss_heap">PSS %1$d م.ب · الكومة %2$d م.ب</string>
     <string name="player_stats_memory_heap">الكومة %1$d م.ب</string>
     <string name="settings_licenses_gpl_ref">GNU GPL v3.0 (مرجع LGPLv3 §4(b))</string>
-    <string name="player_stats_audio_raw_bitstream">تدفق بتات خام</string>
     <string name="settings_introdb_title">علامات تخطي IntroDB (اختياري)</string>
     <string name="settings_introdb_subtitle">فعّل هذا الخيار لجلب توقيتات تخطي المقدمة المجتمعية من api.introdb.app لمسلسلات VOD.</string>
     <string name="settings_jellyfin_skip_mode_title">تخطي المقدمة والمقاطع</string>
@@ -2334,6 +2313,135 @@
     <string name="user_sync_reachable">يمكن الاتصال بخادم المزامنة</string>
     <string name="user_sync_unreachable">تعذّر الاتصال بخادم المزامنة</string>
     <string name="user_sync_counts">الملفات الشخصية المتزامنة: %1$d. المفضلة المتزامنة: %2$d.</string>
-    <string name="tmdb_key_saved">تم حفظ مفتاح TMDB API</string>
-    <string name="tmdb_key_cleared">تم مسح مفتاح TMDB API</string>
+    <string name="tmdb_key_saved">تم حفظ رمز TMDB</string>
+    <string name="tmdb_key_cleared">تم مسح رمز TMDB</string>
+
+    <!-- Remediation Plurals & Localized Strings -->
+    <plurals name="settings_mv_cap_tiles_plural">
+        <item quantity="zero">%1$d مربع</item>
+        <item quantity="one">مربع واحد (%1$d)</item>
+        <item quantity="two">مربعان (%1$d)</item>
+        <item quantity="few">%1$d مربعات</item>
+        <item quantity="many">%1$d مربعًا</item>
+        <item quantity="other">%1$d مربع</item>
+    </plurals>
+    <plurals name="settings_startup_cache_channels_plural">
+        <item quantity="zero">%1$d قناة</item>
+        <item quantity="one">قناة واحدة (%1$d)</item>
+        <item quantity="two">قناتان (%1$d)</item>
+        <item quantity="few">%1$d قنوات</item>
+        <item quantity="many">%1$d قناة</item>
+        <item quantity="other">%1$d قناة</item>
+    </plurals>
+    <plurals name="settings_startup_cache_epg_plural">
+        <item quantity="zero">%1$d دليل EPG</item>
+        <item quantity="one">دليل EPG واحد (%1$d)</item>
+        <item quantity="two">دليلا EPG (%1$d)</item>
+        <item quantity="few">%1$d أدلة EPG</item>
+        <item quantity="many">%1$d دليل EPG</item>
+        <item quantity="other">%1$d دليل EPG</item>
+    </plurals>
+    <plurals name="tv_clone_sas_verify_prompt_plural">
+        <item quantity="zero">اكتب رمز الأمان المعروض على التلفاز المشارِك (أول %1$d حرف على الأقل). لن يُرسَل رمز PIN إلا إذا تطابق.</item>
+        <item quantity="one">اكتب رمز الأمان المعروض على التلفاز المشارِك (أول حرف واحد (%1$d) على الأقل). لن يُرسَل رمز PIN إلا إذا تطابق.</item>
+        <item quantity="two">اكتب رمز الأمان المعروض على التلفاز المشارِك (أول حرفين (%1$d) على الأقل). لن يُرسَل رمز PIN إلا إذا تطابق.</item>
+        <item quantity="few">اكتب رمز الأمان المعروض على التلفاز المشارِك (أول %1$d أحرف على الأقل). لن يُرسَل رمز PIN إلا إذا تطابق.</item>
+        <item quantity="many">اكتب رمز الأمان المعروض على التلفاز المشارِك (أول %1$d حرفًا على الأقل). لن يُرسَل رمز PIN إلا إذا تطابق.</item>
+        <item quantity="other">اكتب رمز الأمان المعروض على التلفاز المشارِك (أول %1$d حرف على الأقل). لن يُرسَل رمز PIN إلا إذا تطابق.</item>
+    </plurals>
+    <plurals name="tv_clone_sas_err_short_plural">
+        <item quantity="zero">أدخل %1$d حرف على الأقل من رمز الأمان.</item>
+        <item quantity="one">أدخل حرفًا واحدًا (%1$d) على الأقل من رمز الأمان.</item>
+        <item quantity="two">أدخل حرفين (%1$d) على الأقل من رمز الأمان.</item>
+        <item quantity="few">أدخل %1$d أحرف على الأقل من رمز الأمان.</item>
+        <item quantity="many">أدخل %1$d حرفًا على الأقل من رمز الأمان.</item>
+        <item quantity="other">أدخل %1$d حرف على الأقل من رمز الأمان.</item>
+    </plurals>
+    <plurals name="source_dispatcharr_tuners_plural">
+        <item quantity="zero">تم الإبلاغ عن %1$d موالف</item>
+        <item quantity="one">تم الإبلاغ عن موالف واحد (%1$d)</item>
+        <item quantity="two">تم الإبلاغ عن موالفين (%1$d)</item>
+        <item quantity="few">تم الإبلاغ عن %1$d موالفات</item>
+        <item quantity="many">تم الإبلاغ عن %1$d موالفًا</item>
+        <item quantity="other">تم الإبلاغ عن %1$d موالف</item>
+    </plurals>
+    <plurals name="source_dispatcharr_channels_plural">
+        <item quantity="zero">%1$d قناة</item>
+        <item quantity="one">قناة واحدة (%1$d)</item>
+        <item quantity="two">قناتان (%1$d)</item>
+        <item quantity="few">%1$d قنوات</item>
+        <item quantity="many">%1$d قناة</item>
+        <item quantity="other">%1$d قناة</item>
+    </plurals>
+    <plurals name="recordings_detail_failover_recovered_plural">
+        <item quantity="zero">تمت الاستعادة عبر بث احتياطي (%1$d تبديل)</item>
+        <item quantity="one">تمت الاستعادة عبر بث احتياطي (تبديل واحد: %1$d)</item>
+        <item quantity="two">تمت الاستعادة عبر بث احتياطي (تبديلان: %1$d)</item>
+        <item quantity="few">تمت الاستعادة عبر بث احتياطي (%1$d تبديلات)</item>
+        <item quantity="many">تمت الاستعادة عبر بث احتياطي (%1$d تبديلًا)</item>
+        <item quantity="other">تمت الاستعادة عبر بث احتياطي (%1$d تبديل)</item>
+    </plurals>
+    <plurals name="recordings_err_device_limit_plural">
+        <item quantity="zero">يمكن تداخل ما يصل إلى %1$d تسجيل في الوقت نفسه على هذا الجهاز.</item>
+        <item quantity="one">يمكن إجراء تسجيل واحد (%1$d) في الوقت نفسه على هذا الجهاز.</item>
+        <item quantity="two">يمكن تداخل تسجيلين (%1$d) في الوقت نفسه على هذا الجهاز.</item>
+        <item quantity="few">يمكن تداخل ما يصل إلى %1$d تسجيلات في الوقت نفسه على هذا الجهاز.</item>
+        <item quantity="many">يمكن تداخل ما يصل إلى %1$d تسجيلًا في الوقت نفسه على هذا الجهاز.</item>
+        <item quantity="other">يمكن تداخل ما يصل إلى %1$d تسجيل في الوقت نفسه على هذا الجهاز.</item>
+    </plurals>
+    <plurals name="player_catchup_diag_window_bounds_plural">
+        <item quantity="zero">النافذة: %1$d يوم · القالب: %2$s</item>
+        <item quantity="one">النافذة: يوم واحد (%1$d) · القالب: %2$s</item>
+        <item quantity="two">النافذة: يومان (%1$d) · القالب: %2$s</item>
+        <item quantity="few">النافذة: %1$d أيام · القالب: %2$s</item>
+        <item quantity="many">النافذة: %1$d يومًا · القالب: %2$s</item>
+        <item quantity="other">النافذة: %1$d يوم · القالب: %2$s</item>
+    </plurals>
+    <plurals name="recordings_badge_ad_breaks_plural">
+        <item quantity="zero">%1$d فاصل إعلاني</item>
+        <item quantity="one">فاصل إعلاني واحد (%1$d)</item>
+        <item quantity="two">فاصلان إعلانيان (%1$d)</item>
+        <item quantity="few">%1$d فواصل إعلانية</item>
+        <item quantity="many">%1$d فاصلًا إعلانيًا</item>
+        <item quantity="other">%1$d فاصل إعلاني</item>
+    </plurals>
+    <string name="sports_espn_quarter_fmt">الربع %1$s</string>
+    <string name="sports_espn_ot_fmt">إضافي %1$s</string>
+    <string name="settings_mv_cap_subtitle_v2">السعة الحالية: الأدنى(الاتصالات=%1$d، الحد=%2$d) = %3$s (%4$s)</string>
+    <string name="settings_startup_cache_stats_sub_v2">مخزّن مؤقتًا: %1$s · %2$s (%3$s). لقطة خالية من بيانات الدخول لبدء فوري.</string>
+    <string name="source_dispatcharr_test_ok_v2">Dispatcharr %1$s · %2$s · %3$s</string>
+    <string name="source_dispatcharr_test_ok_no_tuners_v2">Dispatcharr %1$s · %2$s</string>
+    <string name="common_ended">انتهى</string>
+    <string name="browse_stop_preview">إيقاف المعاينة</string>
+    <string name="profile_color_sky">أزرق سماوي</string>
+    <string name="profile_color_amber">كهرماني</string>
+    <string name="profile_color_emerald">زمردي</string>
+    <string name="profile_color_rose">وردي داكن</string>
+    <string name="profile_color_violet">بنفسجي</string>
+    <string name="profile_color_pink">وردي</string>
+    <string name="settings_smb_password_reenter_warning">تغيّر المضيف أو المجلد المشترك أو اسم المستخدم أو النطاق أو إعداد SMB2 — أعد إدخال كلمة المرور للاحتفاظ بها.</string>
+    <string name="settings_smb_password_saved_hint">توجد كلمة مرور محفوظة — اتركه فارغًا للاحتفاظ بها</string>
+    <string name="settings_smb_save_failed">تعذّر حفظ إعدادات SMB. تحقّق من الحقول وحاول مجددًا.</string>
+    <string name="settings_backup_no_doc_picker">لا يتوفر منتقي مستندات على هذا الجهاز.</string>
+    <string name="settings_user_sync_clear_confirm_body">سيؤدي ذلك إلى مسح بيانات اعتماد المزامنة المحفوظة وإيقاف مزامنة المستخدم على هذا الجهاز. لن تُحذف الملفات البعيدة.</string>
+    <string name="settings_remove_token_a11y">إزالة %1$s</string>
+    <string name="settings_unit_mbps_fmt">⁦%1$s⁩ ميغابت/ث</string>
+    <string name="settings_unit_kbps_fmt">⁦%1$s⁩ كيلوبت/ث</string>
+    <string name="settings_unit_fps_fmt">⁦%1$s⁩ إطار/ث</string>
+    <string name="settings_unit_ms_fmt">⁦%1$s⁩ مللي ث</string>
+    <string name="settings_unit_bytes_fmt">⁦%1$s⁩ بايت</string>
+    <string name="settings_unit_kib_fmt">⁦%1$s⁩ كيلوبايت</string>
+    <string name="settings_unit_percent_fmt">⁦%1$s%⁩</string>
+    <string name="settings_score_out_of_100_fmt">⁦%1$d/100⁩</string>
+    <string name="plex_profile_pin_protected_label">%1$s (يتطلب رمز PIN)</string>
+    <string name="tv_clone_err_invalid_port">يجب أن يكون المنفذ بين 1 و65535.</string>
+    <string name="tv_clone_err_probe_failed">تعذّر الاتصال بالتلفاز المشارِك.</string>
+    <string name="tv_clone_err_import_failed">تعذّر استيراد الإعدادات من التلفاز المشارِك.</string>
+    <string name="settings_picker_hour_label">الساعة</string>
+    <string name="settings_picker_minute_label">الدقيقة</string>
+    <string name="settings_picker_decrease_a11y">تقليل %1$s</string>
+    <string name="settings_picker_increase_a11y">زيادة %1$s</string>
+    <string name="settings_cat_av">صوت وفيديو عالي الجودة</string>
+    <string name="settings_av_only_title">صوت وفيديو عالي الجودة</string>
+    <string name="settings_av_only_subtitle">Dolby Vision وتمرير eARC والترجمة من جهة العميل</string>
 </resources>

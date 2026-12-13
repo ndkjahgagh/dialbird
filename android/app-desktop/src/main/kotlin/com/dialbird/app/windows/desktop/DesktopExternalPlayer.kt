@@ -6,6 +6,7 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.detectDesktopOs
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
+import com.dialbird.app.windows.desktop.player.OriginBoundPlaybackProxy
 import com.sun.jna.platform.win32.Advapi32Util
 import com.sun.jna.platform.win32.WinReg
 import okhttp3.Dns
@@ -13,14 +14,21 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.File
 import java.net.InetAddress
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * D-13: desktop "Open in external player" hand-off.
  *
- * Launches the ORIGINAL upstream stream URL (never Dialbird's loopback proxy URL, which dies with the app and is
- * origin-bound) in a configured or discovered mpv or VLC, passing the stream's User-Agent / Referer / extra headers
- * through each player's own flags. Callers must have passed the same credential-disclosure acknowledgement Android
- * uses ([DisclosureGate]) because the full address, including provider logins, is handed to another program.
+ * Launches a validated playback target in a configured or discovered mpv or VLC executable.
+ * When an [OriginBoundPlaybackProxy] is supplied via [prepareLaunchCommand], HTTP(S) launches are routed
+ * through a short-lived local proxy session so auth headers & credentials never leak into process `argv` or
+ * across cross-origin 30x redirects, and DNS rebinding is blocked. Without a proxy, sensitive auth headers are
+ * stripped before building the direct command. Callers must still pass the one-time [DisclosureGate].
  */
 object DesktopExternalPlayer {
 
@@ -30,12 +38,25 @@ object DesktopExternalPlayer {
 
     enum class Block { INVALID_STREAM, INSECURE_CREDENTIALS, BLOCKED_DESTINATION }
 
+    internal data class PreparedLaunch(
+        val command: List<String>,
+        val proxySessionUrl: String? = null,
+        val unregisterProxySession: () -> Unit = {},
+    )
+
     /** Optional explicit player path (mpv or VLC executable) persisted in desktop prefs. */
     const val PREF_EXTERNAL_PLAYER_PATH = "desktop_external_player_path"
 
     /** Same override, for portable/scripted installs: `-Ddialbird.externalPlayer=` or `DIALBIRD_EXTERNAL_PLAYER`. */
     const val PROP_EXTERNAL_PLAYER = "dialbird.externalPlayer"
     const val ENV_EXTERNAL_PLAYER = "DIALBIRD_EXTERNAL_PLAYER"
+
+    /** Default upper bound for short-lived external-player proxy sessions if child process exit isn't observed. */
+    internal const val EXTERNAL_PROXY_SESSION_TTL_MS = 4L * 60L * 60_000L
+
+    private val externalProxyTtlScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "dialbird-ext-player-proxy-ttl").apply { isDaemon = true }
+    }
 
     /**
      * Non-HTTP schemes the desktop engine plays (D-08) and that mpv/VLC open natively. Kept identical to the
@@ -44,10 +65,27 @@ object DesktopExternalPlayer {
     private val NATIVE_STREAM_SCHEMES: Set<String> =
         LibMpvPlaybackEngine.ALLOWED_REMOTE_PLAYBACK_SCHEMES - setOf("http", "https", "smb", "plexsmb")
 
+    /** Cleartext native transport schemes subject to strict-HTTPS credential checks (excludes rtsps/rtmps). */
+    private val CLEARTEXT_NATIVE_SCHEMES: Set<String> = setOf("rtsp", "rtmp", "srt", "udp", "rtp")
+
+    /** Exact executable filenames permitted per OS (rejects scripts like mpv.sh / vlc.py or spoofed mpv.anything.exe). */
+    private val WINDOWS_MPV_EXES: Set<String> = setOf("mpv.exe", "mpv.com")
+    private val WINDOWS_VLC_EXES: Set<String> = setOf("vlc.exe")
+    private val UNIX_MPV_EXES: Set<String> = setOf("mpv", "io.mpv.mpv")
+    private val UNIX_VLC_EXES: Set<String> = setOf("vlc", "org.videolan.vlc")
+
+    /** Auth/credential headers that must never be exposed in process argv or global mpv headers without a proxy. */
+    private val STRIPPED_DIRECT_HEADERS: Set<String> = StreamUrlResolver.SENSITIVE_AUTH_HEADER_NAMES + setOf("cookie2")
+
     /** RFC 7230 `tchar` punctuation (header field names are `1*tchar`). */
     private const val HEADER_TOKEN_PUNCTUATION = "!#$%&'*+-.^_`|~"
 
     private val APP_PATH_KEYS = listOf("mpv.exe" to Kind.MPV, "vlc.exe" to Kind.VLC)
+
+    private val NATIVE_CRED_QUERY_PARAM_RE = Regex(
+        """[?&](?:username|user|password|pass|pwd|passphrase|token|tok|access_token|auth_token|auth|apikey|api_key|key|secret|session|session_id|sessionid|sid|jwt|sig|signature)=""",
+        RegexOption.IGNORE_CASE,
+    )
 
     /** Pure disclosure gate (mirrors Android `ExternalPlayerLauncher.disclosureGate`). */
     object DisclosureGate {
@@ -55,22 +93,25 @@ object DesktopExternalPlayer {
     }
 
     /**
-     * Player kind for an mpv/VLC executable, or null. On Windows only real PE images (`.exe` / `.com`) qualify:
-     * `ProcessBuilder` runs `.bat` / `.cmd` (and other script types) through `cmd.exe`, which re-parses the
-     * provider-controlled stream URL and headers (`&`, `|`, `^`, `%`) as shell syntax.
+     * Player kind for an mpv/VLC executable, or null. Strictly matches exact allow-listed binary names per OS
+     * so script wrappers (`mpv.bat`, `mpv.cmd`, `mpv.sh`, `vlc.py`) and arbitrary prefixed executables
+     * (`mpv.anything.exe`) are never launched.
      */
     fun kindFor(file: File, os: DesktopOs = detectDesktopOs()): Kind? {
         val name = file.name.lowercase(Locale.ROOT)
-        if (os == DesktopOs.WINDOWS && !isWindowsNativeExecutableName(name)) return null
-        return when {
-            name == "mpv" || name.startsWith("mpv.") || name == "io.mpv.mpv" -> Kind.MPV
-            name == "vlc" || name.startsWith("vlc.") || name == "org.videolan.vlc" -> Kind.VLC
-            else -> null
+        return when (os) {
+            DesktopOs.WINDOWS -> when (name) {
+                in WINDOWS_MPV_EXES -> Kind.MPV
+                in WINDOWS_VLC_EXES -> Kind.VLC
+                else -> null
+            }
+            DesktopOs.MACOS, DesktopOs.LINUX -> when (name) {
+                in UNIX_MPV_EXES -> Kind.MPV
+                in UNIX_VLC_EXES -> Kind.VLC
+                else -> null
+            }
         }
     }
-
-    private fun isWindowsNativeExecutableName(lowerName: String): Boolean =
-        lowerName.substringAfterLast('.', "").let { it == "exe" || it == "com" }
 
     /**
      * Resolves a player: explicit configuration first (pref, system property, environment), then mpv before VLC
@@ -96,8 +137,8 @@ object DesktopExternalPlayer {
         }
         for (kind in listOf(Kind.MPV, Kind.VLC)) {
             for (candidate in candidatesFor(kind, os, env, registryAppPath)) {
-                // A registry App Paths value is free-form: hold it to the same executable rule as configured paths.
-                if (os == DesktopOs.WINDOWS && !isWindowsNativeExecutableName(candidate.name.lowercase(Locale.ROOT))) continue
+                // Hold registry App Paths and discovered entries to the exact same binary allow-list.
+                if (kindFor(candidate, os) != kind) continue
                 if (isExecutable(candidate)) return Player(kind, candidate)
             }
         }
@@ -173,11 +214,10 @@ object DesktopExternalPlayer {
 
     /**
      * Sender-side checks before an address leaves Dialbird (mirrors Android `ExternalPlayerLauncher.validateDestination`):
-     * syntactically safe http(s) URL, credentials never over plain HTTP when strict-HTTPS applies, and no
-     * link-local / metadata / embedded-IPv4 destinations. Native rtsp/rtmp/udp/rtp/srt URLs (D-08) go through the
-     * engine's own SSRF gate ([LibMpvPlaybackEngine.isAllowedNativeNetworkTarget]): blocked/special and (unless
-     * [ResolvedPlaybackRequest.allowPrivateLan]) private-LAN hosts are refused, and literal `udp`/`rtp` multicast groups
-     * follow the same scope rules as in-app playback. Returns null when the request may be handed off.
+     * syntactically safe http(s) URL, credentials never over plain HTTP or cleartext native schemes (`rtsp`, `rtmp`,
+     * `srt`, `udp`, `rtp`) when strict-HTTPS applies, and no link-local / metadata / embedded-IPv4 destinations.
+     * Native rtsp/rtmp/udp/rtp/srt URLs (D-08) also pass [LibMpvPlaybackEngine.isAllowedNativeNetworkTarget].
+     * Returns null when the request may be handed off.
      */
     fun validateDestination(
         request: ResolvedPlaybackRequest,
@@ -189,6 +229,16 @@ object DesktopExternalPlayer {
         if (scheme in NATIVE_STREAM_SCHEMES) {
             if (!trimmed.startsWith("$scheme://", ignoreCase = true) || trimmed.length <= scheme.length + 3) return Block.INVALID_STREAM
             if (trimmed.any { it.code == 0x7F || it == '\\' }) return Block.INVALID_STREAM
+            if (scheme in CLEARTEXT_NATIVE_SCHEMES) {
+                if (StreamUrlResolver.containsCredentialPlaceholder(trimmed)) {
+                    return Block.INSECURE_CREDENTIALS
+                }
+                if (StreamUrlResolver.isStrictHttpsCredentialsEnabled() &&
+                    hasCleartextNativeCredentials(trimmed, scheme, request.headers)
+                ) {
+                    return Block.INSECURE_CREDENTIALS
+                }
+            }
             val dns = object : Dns {
                 override fun lookup(hostname: String): List<InetAddress> = dnsLookup(hostname).toList()
             }
@@ -212,6 +262,33 @@ object DesktopExternalPlayer {
         return null
     }
 
+    private fun hasCleartextNativeCredentials(
+        rawUrl: String,
+        scheme: String,
+        headers: Map<String, String>,
+    ): Boolean {
+        if (StreamUrlResolver.headersContainSensitiveMaterial(headers)) return true
+        val afterScheme = rawUrl.substring(scheme.length + 3)
+        val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+        val atIdx = authority.lastIndexOf('@')
+        // `udp://@239.0.0.1:1234` has an empty multicast bind prefix (atIdx == 0), NOT credentials.
+        if (atIdx > 0) return true
+        if (NATIVE_CRED_QUERY_PARAM_RE.containsMatchIn(afterScheme)) return true
+        // Probe the remainder via StreamUrlResolver's credential-safe transport heuristics (known secrets / tokens).
+        val probeRest = if (atIdx == 0) afterScheme.substring(1) else afterScheme
+        val httpProbe = "http://$probeRest"
+        val allKnown = LinkedHashSet<String>().apply {
+            addAll(StreamUrlResolver.httpsOnlyConfiguredSecrets())
+            addAll(StreamUrlResolver.activeConfiguredSecrets())
+        }
+        if (httpProbe.toHttpUrlOrNull() != null) {
+            if (!StreamUrlResolver.isCredentialSafeTransport(httpProbe, credentialed = false, knownSecrets = allKnown)) {
+                return true
+            }
+        }
+        return false
+    }
+
     /**
      * Strips characters that could break Windows command-line quoting or smuggle extra header lines: `"`, every
      * C0 control (CR/LF/NUL/TAB...) and DEL, plus trailing backslashes (which would escape the closing quote
@@ -226,13 +303,83 @@ object DesktopExternalPlayer {
             c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c in HEADER_TOKEN_PUNCTUATION
         }
 
+    internal fun isSensitiveHeaderName(name: String): Boolean =
+        name.trim().lowercase(Locale.ROOT) in STRIPPED_DIRECT_HEADERS
+
     private fun headerValue(request: ResolvedPlaybackRequest, name: String): String? =
         request.headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value?.takeIf { it.isNotBlank() }
 
     /**
-     * Builds the argument vector for [player]: mpv gets `--user-agent`, `--referrer` and one
-     * `--http-header-fields-append` per extra header (append never splits values on commas); VLC gets the per-item
-     * `:http-user-agent` / `:http-referrer` options (VLC cannot send other headers).
+     * Prepares an external player launch, routing HTTP(S) requests through a short-lived
+     * [OriginBoundPlaybackProxy] session when [proxy] is supplied so auth headers & URL credentials never
+     * appear in process `argv`, cross-origin 30x redirects cannot leak auth headers, and DNS rebinding is
+     * enforced by the proxy. Falls back to [buildCommand] (which strips sensitive auth headers) for native
+     * non-HTTP schemes or when no proxy is supplied.
+     */
+    internal fun prepareLaunchCommand(
+        player: Player,
+        request: ResolvedPlaybackRequest,
+        title: String,
+        proxy: OriginBoundPlaybackProxy? = null,
+        sessionTtlMs: Long = EXTERNAL_PROXY_SESSION_TTL_MS,
+        scheduler: ScheduledExecutorService = externalProxyTtlScheduler,
+    ): PreparedLaunch {
+        val trimmedUrl = request.url.trim()
+        val isHttp = trimmedUrl.startsWith("http://", ignoreCase = true) ||
+            trimmedUrl.startsWith("https://", ignoreCase = true)
+        if (proxy != null && isHttp) {
+            val effectiveUa = cleanArg(
+                headerValue(request, "User-Agent") ?: request.userAgent.ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT },
+            ).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
+            val proxyUrl = runCatching {
+                proxy.registerSession(
+                    targetUrl = trimmedUrl,
+                    userAgent = effectiveUa,
+                    headers = request.headers,
+                    allowPrivateLan = request.allowPrivateLan,
+                )
+            }.getOrNull()
+            if (proxyUrl != null) {
+                val unregistered = AtomicBoolean(false)
+                val expiryFutureRef = AtomicReference<ScheduledFuture<*>?>(null)
+                val unregister: () -> Unit = {
+                    if (unregistered.compareAndSet(false, true)) {
+                        runCatching { expiryFutureRef.getAndSet(null)?.cancel(false) }
+                        runCatching { proxy.unregisterSession(proxyUrl) }
+                    }
+                }
+                if (sessionTtlMs > 0L) {
+                    val future = runCatching {
+                        scheduler.schedule(Runnable { unregister() }, sessionTtlMs, TimeUnit.MILLISECONDS)
+                    }.getOrNull()
+                    if (unregistered.get()) {
+                        runCatching { future?.cancel(false) }
+                    } else {
+                        expiryFutureRef.set(future)
+                    }
+                }
+                // Pass only the local proxy URL to the external player; headers & auth stay inside the proxy.
+                val proxiedRequest = ResolvedPlaybackRequest(
+                    url = proxyUrl,
+                    userAgent = "",
+                    headers = emptyMap(),
+                    allowPrivateLan = request.allowPrivateLan,
+                )
+                return PreparedLaunch(
+                    command = buildCommand(player, proxiedRequest, title),
+                    proxySessionUrl = proxyUrl,
+                    unregisterProxySession = unregister,
+                )
+            }
+        }
+        return PreparedLaunch(command = buildCommand(player, request, title))
+    }
+
+    /**
+     * Builds the argument vector for [player]: mpv gets hardening flags (`--no-ytdl`, `--load-scripts=no`,
+     * `--load-unsafe-playlists=no`), `--user-agent`, `--referrer` and non-sensitive `--http-header-fields-append`
+     * entries (sensitive auth headers are stripped when launching directly without a proxy); VLC gets per-item
+     * `:http-user-agent` / `:http-referrer` options.
      */
     fun buildCommand(player: Player, request: ResolvedPlaybackRequest, title: String): List<String> {
         val url = request.url.trim()
@@ -246,7 +393,8 @@ object DesktopExternalPlayer {
                 val dropped = !isHeaderToken(key) || value.isEmpty() ||
                     key.equals("User-Agent", ignoreCase = true) ||
                     key.equals("Referer", ignoreCase = true) ||
-                    key.equals("Referrer", ignoreCase = true)
+                    key.equals("Referrer", ignoreCase = true) ||
+                    isSensitiveHeaderName(key)
                 if (dropped) null else "$key: $value"
             }
         val exe = player.executable.path
@@ -254,6 +402,9 @@ object DesktopExternalPlayer {
             Kind.MPV -> buildList {
                 add(exe)
                 add("--force-window=immediate")
+                add("--no-ytdl")
+                add("--load-scripts=no")
+                add("--load-unsafe-playlists=no")
                 if (cleanTitle.isNotEmpty()) add("--force-media-title=$cleanTitle")
                 if (userAgent.isNotEmpty()) add("--user-agent=$userAgent")
                 referrer?.let { add("--referrer=$it") }
@@ -274,6 +425,25 @@ object DesktopExternalPlayer {
     /** Starts the player detached from Dialbird's console streams. Returns false when the OS refuses to start it. */
     fun launch(command: List<String>, starter: (List<String>) -> Process? = ::startDetached): Boolean =
         runCatching { starter(command) != null }.getOrDefault(false)
+
+    /**
+     * Launches a [PreparedLaunch] and ties any short-lived proxy session to the child process lifetime,
+     * unregistering immediately if launch fails or as soon as the external player exits.
+     */
+    internal fun launchPrepared(
+        prepared: PreparedLaunch,
+        starter: (List<String>) -> Process? = ::startDetached,
+    ): Boolean {
+        val proc = runCatching { starter(prepared.command) }.getOrNull()
+        if (proc == null) {
+            runCatching { prepared.unregisterProxySession() }
+            return false
+        }
+        runCatching {
+            proc.onExit().whenComplete { _, _ -> runCatching { prepared.unregisterProxySession() } }
+        }
+        return true
+    }
 
     private fun startDetached(command: List<String>): Process =
         ProcessBuilder(command)

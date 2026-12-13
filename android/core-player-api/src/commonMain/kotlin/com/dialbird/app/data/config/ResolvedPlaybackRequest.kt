@@ -10,7 +10,7 @@ data class ResolvedPlaybackRequest(
     val headers: Map<String, String> = emptyMap(),
     val resolvePortalLink: (() -> ResolvedPlaybackRequest)? = null,
     val quota: ProviderQuota? = null,
-    val allowPrivateLan: Boolean = true,
+    val allowPrivateLan: Boolean = false,
     val resolvePortalLinkSuspend: (suspend () -> ResolvedPlaybackRequest)? = null,
     val drmConfig: DrmPlaybackConfig? = null,
     val preferredEngine: PlaybackEnginePreference = PlaybackEnginePreference.AUTO,

@@ -130,7 +130,6 @@
     <string name="common_replay">रीप्ले</string>
     <string name="common_new">नया</string>
     <string name="common_offline">ऑफ़लाइन</string>
-    <string name="common_offline_title">ऑफ़लाइन</string>
     <string name="common_active">सक्रिय</string>
     <string name="common_active_title">सक्रिय</string>
     <string name="common_upcoming">आगामी</string>
@@ -217,9 +216,7 @@
     <string name="onboarding_title_favorite_teams">पसंदीदा टीमें</string>
     <string name="onboarding_title_connect_provider">प्रदाता कनेक्ट करें</string>
     <string name="onboarding_skip_setup">सेटअप छोड़ें</string>
-    <string name="onboarding_back_with_arrow">%1$s वापस</string>
-    <string name="onboarding_get_started_with_arrow">शुरू करें %1$s</string>
-    <string name="onboarding_continue_with_arrow">जारी रखें %1$s</string>
+    <string name="onboarding_get_started">शुरू करें</string>
     <string name="onboarding_finish_setup">सेटअप पूरा करें</string>
     <string name="onboarding_welcome_heading">अपना टीवी गाइड सेट अप करें</string>
     <string name="onboarding_welcome_body_1">अपने स्थानीय स्टेशन, लीग और टीमें चुनें। फिर लाइव चैनल और खेल रीप्ले देखने के लिए अपना प्रदाता कनेक्ट करें।</string>
@@ -264,7 +261,6 @@
     <string name="guide_no_favorites_title">अभी तक कोई पसंदीदा चैनल नहीं है</string>
     <string name="guide_no_group_channels_title">इस समूह में कोई चैनल नहीं है</string>
     <string name="guide_no_channels_title">कोई चैनल उपलब्ध नहीं है</string>
-    <string name="guide_loading_channels_body">आपका स्रोत गाइड को अपडेट कर रहा है।</string>
     <string name="guide_no_favorites_body">किसी चैनल को यहाँ सहेजने के लिए उसके पास बने तारे को चुनें।</string>
     <string name="guide_no_group_channels_body">कोई अन्य समूह चुनें या सभी चैनलों पर लौटें।</string>
     <string name="guide_no_channels_body">चैनल सूची रीफ़्रेश करने के लिए अपना स्रोत सिंक करें।</string>
@@ -420,7 +416,6 @@
     <string name="sports_choose_broadcast">प्रसारण चुनें</string>
     <string name="sports_active_check">✓ सक्रिय</string>
     <string name="sports_recommended_badge">अनुशंसित</string>
-    <string name="sports_recommended_title">अनुशंसित</string>
     <string name="sports_broadcast_fallback">प्रसारण</string>
     <string name="sports_no_upcoming_for_team">%1$s के लिए कोई आगामी मैच सूचीबद्ध नहीं है।</string>
     <string name="sports_status_postponed">स्थगित</string>
@@ -477,10 +472,7 @@
     <string name="player_stats_header">तकनीकी आंकड़े</string>
     <string name="player_stats_sampling">स्ट्रीम की जाँच हो रही है…</string>
     <string name="player_stats_video_line">वीडियो: %1$s @ %2$s · %3$s%4$s</string>
-    <string name="player_stats_audio_prefix">ऑडियो: %1$s</string>
     <string name="player_stats_buffer_line">बफ़र: %1$s · ड्रॉप: %2$d%3$s%4$s</string>
-    <string name="player_brightness_hud">चमक %1$d%</string>
-    <string name="player_volume_hud">वॉल्यूम %1$d%</string>
     <string name="player_stall_prompt">स्ट्रीम बफ़रिंग धीमी है — कोई रिकवरी क्रिया चुनें</string>
     <string name="player_view_recordings">रिकॉर्डिंग देखें</string>
     <string name="player_retry_now">अभी पुनः प्रयास करें</string>
@@ -519,7 +511,6 @@
     <string name="player_audio_sync_label">ऑडियो सिंक · %1$d ms</string>
     <string name="player_caption_style_pct">कैप्शन शैली · %1$d%</string>
     <string name="player_caption_bg_pct">कैप्शन पृष्ठभूमि · %1$d%</string>
-    <string name="player_caption_edge_offset">कैप्शन किनारा और ऑफ़सेट</string>
     <string name="player_video_decoder">वीडियो डिकोडर</string>
     <string name="player_try_backup_feed">बैकअप फ़ीड आज़माएँ</string>
     <string name="player_audio_tracks">ऑडियो ट्रैक</string>
@@ -542,7 +533,6 @@
     <string name="multiview_choose_channels">चैनल चुनें</string>
     <string name="multiview_autofill_sports">खेल स्वतः भरें</string>
     <string name="multiview_load_saved_preset">सहेजा गया प्रीसेट लोड करें (%1$d)</string>
-    <string name="multiview_layout_2split">2-स्प्लिट</string>
     <string name="multiview_layout_2x2">2x2 क्वाड</string>
     <string name="multiview_layout_1plus3">1+3 रेल</string>
     <string name="multiview_fullscreen">फ़ुलस्क्रीन</string>
@@ -642,7 +632,7 @@
     <string name="recordings_storage_internal_summary">एक प्रदाता कनेक्शन का उपयोग करके आंतरिक स्टोरेज में सहेजा गया।</string>
     <string name="recordings_storage_external_summary">एक प्रदाता कनेक्शन का उपयोग करके बाहरी फ़ोल्डर (%1$s) में सहेजा गया।</string>
     <string name="recordings_preemption_warning">यह खाता अपनी स्ट्रीम सीमा पर है। %1$s रिकॉर्ड करने से एक लाइव दृश्य बंद हो जाएगा।</string>
-    <string name="recordings_android15_limit_note">Android बैकग्राउंड रिकॉर्डिंग को सभी रिकॉर्डिंग में प्रतिदिन छह घंटे तक सीमित करता है। ऐप खोलने से यह सीमा रीसेट हो जाती है।</string>
+    <string name="recordings_android15_limit_note">बैकग्राउंड रिकॉर्डिंग एक फ़ोरग्राउंड सेवा के रूप में चलती है। बिना रुकावट लंबी रिकॉर्डिंग के लिए Android बैटरी सेटिंग्स में Dialbird को अप्रतिबंधित रखें।</string>
     <string name="recordings_alarm_permission_prompt">Android सेटिंग्स में अलार्म और रिमाइंडर की अनुमति दें ताकि Dialbird समय पर शुरू हो सके।</string>
     <string name="recordings_allow_scheduled">निर्धारित रिकॉर्डिंग की अनुमति दें</string>
     <string name="recordings_alarm_settings_fallback">Android सेटिंग्स · ऐप्स · विशेष ऐप एक्सेस · अलार्म और रिमाइंडर खोलें।</string>
@@ -873,7 +863,7 @@
     <string name="settings_privacy_b4">किसी स्रोत की जानकारी हटाने के लिए सेटिंग्स में उस स्रोत को हटाएँ। Android पर स्थानीय रिकॉर्ड हटाने के लिए सेटिंग्स में Dialbird का स्टोरेज साफ़ करें। डेस्कटॉप पर Dialbird बंद करें और उसका स्थानीय डेटा फ़ोल्डर हटाएँ। आपके द्वारा सहेजी या शेयर की गई प्रतियाँ अलग से हटानी होंगी। प्रदाता और ESPN अपने-अपने नियमों के अंतर्गत उन्हें प्राप्त रिकॉर्ड को नियंत्रित करते हैं।</string>
     <string name="settings_privacy_b5">आप जो फ़ीडबैक सबमिट करते हैं वह एक निजी सहायता इनबॉक्स में सहेजा जाता है। वैकल्पिक डायग्नोस्टिक्स में ऐप का संस्करण, Android API स्तर या डेस्कटॉप Java संस्करण और हाल के इवेंट कोड उनके समय सहित शामिल होते हैं। इन कोड में विफलता का कारण भी हो सकता है। विलोपन अनुरोध के लिए केस संदर्भ संभाल कर रखें।</string>
     <string name="settings_privacy_h5">गोपनीयता पूछताछ</string>
-    <string name="settings_privacy_b6">इस नीति का प्रकाशक Dialbird है। प्रकाशक से संपर्क करने या पिछली पूछताछ को हटाने का अनुरोध करने के लिए ऑनलाइन गोपनीयता फ़ॉर्म का उपयोग करें। यह फ़ॉर्म आपका उत्तर ईमेल, संदेश, सबमिशन समय और एक संदर्भ Sites के माध्यम से होस्ट किए गए निजी सहायता डेटाबेस में सहेजता है। इनका उपयोग आपकी पूछताछ का उत्तर देने के लिए किया जाता है। पुष्टिकरण पृष्ठ से संदर्भ संभाल कर रखें। कृपया अपने संदेश में प्रदाता पासवर्ड, प्लेलिस्ट लिंक और खाता टोकन शामिल न करें।</string>
+    <string name="settings_privacy_b6">इस नीति का प्रकाशक Dialbird है। प्रकाशक से संपर्क करने या पिछली पूछताछ को हटाने का अनुरोध करने के लिए ऑनलाइन गोपनीयता फ़ॉर्म का उपयोग करें। यह फ़ॉर्म आपका उत्तर ईमेल, संदेश, सबमिशन समय और एक संदर्भ फ़ॉर्म प्रदाता द्वारा होस्ट किए गए निजी सहायता डेटाबेस में सहेजता है। इनका उपयोग आपकी पूछताछ का उत्तर देने के लिए किया जाता है। पुष्टिकरण पृष्ठ से संदर्भ संभाल कर रखें। कृपया अपने संदेश में प्रदाता पासवर्ड, प्लेलिस्ट लिंक और खाता टोकन शामिल न करें।</string>
     <string name="settings_privacy_open_public">सार्वजनिक गोपनीयता नीति खोलें</string>
     <string name="settings_privacy_contact">Dialbird से संपर्क करें</string>
     <string name="settings_privacy_browser_unavailable">प्रदर्शित पते को ब्राउज़र में खोलें।</string>
@@ -1020,7 +1010,7 @@
     <string name="parental_already_enabled">पैरेंटल कंट्रोल पहले से सक्षम हैं।</string>
     <string name="parental_pin_digit_requirement">4 से 8 अंक उपयोग करें।</string>
     <string name="parental_incorrect_pin">गलत PIN।</string>
-    <string name="parental_store_integrity_failed">इस कंप्यूटर पर अभिभावक नियंत्रण डेटा सत्यापित नहीं किया जा सका (इसे स्थानांतरित किया गया, किसी अन्य Windows खाते या PC से कॉपी किया गया, या Dialbird के बाहर बदला गया), इसलिए कोई भी PIN इसे अनलॉक नहीं कर सकता। अभिभावक नियंत्रण रीसेट करने के लिए Dialbird बंद करें, Dialbird डेटा फ़ोल्डर में parental-prefs.json हटाएँ और prefs.json से parental_store_sealed प्रविष्टि हटाएँ, फिर नया PIN सेट करें।</string>
+    <string name="parental_store_integrity_failed">इस कंप्यूटर पर अभिभावक नियंत्रण डेटा सत्यापित नहीं किया जा सका (इसे स्थानांतरित किया गया, किसी अन्य उपयोगकर्ता खाते या कंप्यूटर से कॉपी किया गया, या Dialbird के बाहर बदला गया), इसलिए कोई भी PIN इसे अनलॉक नहीं कर सकता। अभिभावक नियंत्रण रीसेट करने के लिए Dialbird बंद करें, Dialbird डेटा फ़ोल्डर में सहेजी गई अभिभावक नियंत्रण फ़ाइलें हटाएँ, फिर नया PIN सेट करें।</string>
     <string name="parental_update_failed">पैरेंटल कंट्रोल अपडेट नहीं किए जा सके।</string>
     <string name="parental_access_required">पैरेंट एक्सेस आवश्यक है।</string>
     <string name="parental_access_required_channel">इस चैनल के लिए पैरेंट एक्सेस आवश्यक है।</string>
@@ -1086,9 +1076,6 @@
     <string name="caption_edge_drop_shadow">ड्रॉप शैडो</string>
     <string name="caption_timing_offset">सबटाइटल टाइमिंग ऑफ़सेट (%1$s)</string>
     <string name="caption_timing_offset_sub">ऑडियो से मेल खाने के लिए क्लोज़्ड कैप्शन को पहले या बाद में खिसकाएँ</string>
-    <string name="caption_offset_plus_half_s">+0.5 से.</string>
-    <string name="caption_offset_plus_1s">+1 से.</string>
-    <string name="caption_offset_plus_2s">+2 से.</string>
 
     <!-- Notifications -->
     <string name="notif_bg_audio_channel_name">बैकग्राउंड लाइव ऑडियो</string>
@@ -1204,7 +1191,7 @@
     <string name="err_external_insecure_creds">किसी अन्य प्लेयर में क्रेडेंशियल वाली स्ट्रीम खोलने के लिए HTTPS स्रोत उपयोग करें।</string>
     <string name="err_external_unavailable">कोई संगत बाहरी वीडियो प्लेयर उपलब्ध नहीं है।</string>
     <string name="err_external_disclosure_required">इस स्ट्रीम को किसी अन्य ऐप में खोलने से पहले बाहरी प्लेयर सूचना की पुष्टि करें।</string>
-    <string name="settings_afr_subtitle_desktop">Windows पर मॉनिटर की रीफ़्रेश रेट को वीडियो से मिलाएँ। केवल सहज मौजूदा रिज़ॉल्यूशन पर सिर्फ़ रीफ़्रेश रेट बदलता है, और तभी जब मौजूदा रेट से झटके आएँ; हमेशा मिलाएँ हमेशा सबसे नज़दीकी रेट पर बदलता है।</string>
+    <string name="settings_afr_subtitle_desktop">डेस्कटॉप पर मॉनिटर की रीफ़्रेश रेट को वीडियो से मिलाएँ। केवल सहज मौजूदा रिज़ॉल्यूशन पर सिर्फ़ रीफ़्रेश रेट बदलता है, और तभी जब मौजूदा रेट से झटके आएँ; हमेशा मिलाएँ हमेशा सबसे नज़दीकी रेट पर बदलता है।</string>
     <string name="err_external_player_not_found_desktop">कोई mpv या VLC प्लेयर नहीं मिला। इनमें से एक इंस्टॉल करें, या स्ट्रीम का पता कॉपी करके अपने प्लेयर में खोलें।</string>
     <string name="external_player_copy_url">URL कॉपी करें</string>
     <string name="external_player_url_copied">स्ट्रीम का पता क्लिपबोर्ड पर कॉपी किया गया। इसमें आपके प्रोवाइडर का लॉगिन हो सकता है।</string>
@@ -1527,7 +1514,7 @@
     <string name="a11y_tv_editing_badge">संपादन</string>
     <string name="a11y_tv_field_browse_hint">ब्राउज़ मोड, संपादित करने के लिए OK दबाएँ</string>
     <string name="a11y_tv_field_edit_hint">टेक्स्ट संपादित हो रहा है, समाप्त करने के लिए वापस दबाएँ</string>
-    <string name="a11y_tv_menu_action_hint">%1$s (MENU)</string>
+    <string name="a11y_tv_menu_action_hint">%1$s (मेनू)</string>
     <string name="a11y_tv_ok_to_edit">संपादित करने हेतु OK</string>
     <string name="common_select_date">तिथि चुनें</string>
     <string name="common_select_time">समय चुनें</string>
@@ -1599,11 +1586,11 @@
     <string name="err_limit_autodvr_rules">%1$d Auto-DVR नियमों की अधिकतम सीमा पूरी हो गई है।</string>
     <string name="dvr_my_teams_none_enabled">अपनी टीमों को ऑटो-रिकॉर्ड करने के लिए मेरी टीमें में कम से कम एक टीम फ़ॉलो करें।</string>
     <string name="err_limit_extra_epg_sources">%1$d अतिरिक्त EPG स्रोतों की अधिकतम सीमा पूरी हो गई है।</string>
-    <string name="err_limit_multiview_presets">%1$d Multi-View प्रीसेट की अधिकतम सीमा पूरी हो गई है।</string>
+    <string name="err_limit_multiview_presets">%1$d मल्टी-व्यू प्रीसेट की अधिकतम सीमा पूरी हो गई है।</string>
     <string name="settings_extra_epg_host_hidden">डिवाइस पर सुरक्षित रूप से सहेजा गया</string>
     <string name="cast_reject_dns_blocked">Chromecast स्ट्रीम गंतव्य निजी-नेटवर्क सुरक्षा जाँच में विफल रहा।</string>
     <!-- Dialbird 2.7.0: Country Channel Filter, Title Optimizer & Backup Hardening -->
-    <string name="err_backup_invalid_preset_id">बैकअप में अमान्य Multi-View प्रीसेट ID।</string>
+    <string name="err_backup_invalid_preset_id">बैकअप में अमान्य मल्टी-व्यू प्रीसेट ID।</string>
     <string name="err_backup_too_many_sources">बैकअप में बहुत अधिक प्लेलिस्ट स्रोत हैं (अधिकतम %1$d)।</string>
     <string name="settings_channel_filter_card_title">चैनल फ़िल्टर और शीर्षक सफ़ाई</string>
     <string name="settings_channel_filter_card_subtitle">गाइड को चुनिंदा देशों तक सीमित करें और प्रदर्शित चैनल नामों से कच्चे प्रदाता टैग छिपाएँ।</string>
@@ -1664,7 +1651,7 @@
     <string name="settings_jellyfin_quality_subtitle">ऑटो बिना सर्वर CPU के डायरेक्ट प्ले उपयोग करता है; निचले विकल्प HLS ट्रांसकोडिंग करते हैं।</string>
     <string name="settings_jellyfin_dialog_title">Jellyfin सर्वर कनेक्ट करें</string>
     <string name="settings_jellyfin_url_label">Jellyfin सर्वर URL</string>
-    <string name="settings_jellyfin_quick_connect_tab">Quick Connect (TV)</string>
+    <string name="settings_jellyfin_quick_connect_tab">त्वरित कनेक्ट (TV)</string>
     <string name="settings_jellyfin_password_tab">उपयोगकर्ता नाम और पासवर्ड</string>
     <string name="settings_jellyfin_quick_connect_hint">सर्वर URL दर्ज करें, 6-अंकीय कोड प्राप्त करें और Jellyfin ऐप या वेब में स्वीकृत करें।</string>
     <string name="settings_jellyfin_get_code_btn">6-अंकीय कोड प्राप्त करें</string>
@@ -1688,8 +1675,8 @@
     <string name="jellyfin_err_connect_failed">Jellyfin सर्वर से कनेक्ट नहीं हो सका</string>
     <string name="jellyfin_err_auth_failed">Jellyfin साइन-इन विफल</string>
     <string name="jellyfin_err_username_required">अपना Jellyfin उपयोगकर्ता नाम दर्ज करें</string>
-    <string name="jellyfin_err_quick_connect_disabled">इस सर्वर पर Quick Connect बंद है। उपयोगकर्ता नाम और पासवर्ड का उपयोग करें।</string>
-    <string name="jellyfin_err_quick_connect_expired">Quick Connect कोड समाप्त हो गया। नया कोड मांगें।</string>
+    <string name="jellyfin_err_quick_connect_disabled">इस सर्वर पर त्वरित कनेक्ट बंद है। उपयोगकर्ता नाम और पासवर्ड का उपयोग करें।</string>
+    <string name="jellyfin_err_quick_connect_expired">त्वरित कनेक्ट कोड समाप्त हो गया। नया कोड मांगें।</string>
     <string name="jellyfin_err_load_failed">Jellyfin लाइब्रेरी लोड नहीं हो सकी</string>
     <string name="jellyfin_err_playback_failed">Jellyfin प्लेबैक शुरू नहीं हो सका</string>
     <plurals name="jellyfin_artwork_load_failed">
@@ -1722,7 +1709,6 @@
     <string name="settings_score_alerts_subtitle">फॉलो की गई टीमों के लिए प्लेबैक के दौरान संक्षिप्त स्कोर पिल दिखाएं (वैकल्पिक)</string>
     <string name="settings_score_alerts_spoiler_safe_title">स्पॉइलर-सुरक्षित अलर्ट</string>
     <string name="settings_score_alerts_spoiler_safe_subtitle">देखते समय स्कोर अलर्ट पिल में अंक छिपाएं</string>
-    <string name="settings_lan_editor_btn">LAN वेब प्लेलिस्ट और EPG संपादक</string>
     <string name="source_lan_editor_hint">प्लेलिस्ट और EPG संपादक: %1$s</string>
     <string name="settings_smb_saved_toast">SMB NAS कॉन्फ़िगरेशन सहेजा गया</string>
     <!-- Dispatcharr -->
@@ -1752,7 +1738,7 @@
     <string name="source_dispatcharr_err_profile">Dispatcharr में चैनल प्रोफ़ाइल नहीं मिली।</string>
     <string name="source_dispatcharr_err_empty">Dispatcharr ने कोई चैनल नहीं लौटाया।</string>
     <string name="source_dispatcharr_err_timeout">Dispatcharr सर्वर ने जवाब देने में बहुत समय लिया।</string>
-    <string name="source_dispatcharr_err_https_required">“क्रेडेंशियल वाले अनुरोधों के लिए HTTPS ज़रूरी” चालू है। XC क्रेडेंशियल के साथ https:// वाला Dispatcharr पता इस्तेमाल करें, या उन्हें हटा दें।</string>
+    <string name="source_dispatcharr_err_https_required">“क्रेडेंशियल वाले अनुरोधों के लिए HTTPS आवश्यक करें” चालू है। XC क्रेडेंशियल के साथ https:// वाला Dispatcharr पता इस्तेमाल करें, या उन्हें हटा दें।</string>
     <string name="source_dispatcharr_err_lan_blocked">Dialbird ने इस पते को रोक दिया क्योंकि इसका नाम निजी नेटवर्क पते पर जाता है। इसके बजाय सर्वर का लोकल IP पता डालें, जैसे http://192.168.1.50:9191।</string>
     <string name="source_dispatcharr_err_creds_pair">XC उपयोगकर्ता नाम और पासवर्ड दोनों दर्ज करें, या दोनों खाली छोड़ें।</string>
     <string name="source_dispatcharr_connections_label">एक साथ स्ट्रीम</string>
@@ -1776,20 +1762,20 @@
     <string name="player_quality_feeds_count">गुणवत्ता / फ़ीड (%1$d)</string>
     <string name="player_next_program">अगला कार्यक्रम</string>
     <string name="vod_up_next_in">अगला एपिसोड %1$d सेकंड में</string>
-    <string name="vod_up_next_catchup_in">अगला Catch-Up कार्यक्रम %1$d सेकंड में</string>
+    <string name="vod_up_next_catchup_in">अगला कैच-अप कार्यक्रम %1$d सेकंड में</string>
     <string name="vod_play_now">अभी चलाएं</string>
     <string name="settings_afr_scope_all">सभी सामग्री</string>
     <string name="settings_afr_scope_vod_only">केवल VOD</string>
     <string name="settings_afr_scope_live_only">केवल लाइव टीवी</string>
     <string name="settings_afr_scope_title">ऑटो फ़्रेम रेट दायरा</string>
     <string name="settings_afr_scope_subtitle">चुनें कि रिफ़्रेश-रेट मिलान सभी वीडियो, केवल VOD या केवल लाइव टीवी पर चले।</string>
-    <string name="settings_auto_play_next_title">अगला एपिसोड और Catch-Up स्वतः चलाएं</string>
-    <string name="settings_auto_play_next_subtitle">VOD एपिसोड और Catch-Up कार्यक्रम समाप्त होने पर 10 सेकंड की उलटी गिनती दिखाएं।</string>
+    <string name="settings_auto_play_next_title">अगला एपिसोड और कैच-अप स्वतः चलाएं</string>
+    <string name="settings_auto_play_next_subtitle">VOD एपिसोड और कैच-अप कार्यक्रम समाप्त होने पर 10 सेकंड की उलटी गिनती दिखाएं।</string>
     <string name="settings_loudness_subtitle">चैनल बदलने और विज्ञापनों के दौरान अचानक आवाज़ के उतार-चढ़ाव को वास्तविक समय में कम करें।</string>
     <string name="settings_preferred_vod_audio_title">डिफ़ॉल्ट VOD ऑडियो भाषा</string>
     <string name="settings_preferred_vod_audio_subtitle">ऐसे ऑन-डिमांड शीर्षक शुरू करते समय लागू होती है जिनका कोई सहेजा गया चयन नहीं है।</string>
     <string name="settings_preferred_vod_subtitle_title">डिफ़ॉल्ट VOD उपशीर्षक भाषा</string>
-    <string name="settings_preferred_vod_subtitle_subtitle">जब कोई शीर्षक या सीरीज़ विकल्प सहेजा न हो, तब फ़िल्मों, सीरीज़ और Catch-Up के लिए उपयोग होता है।</string>
+    <string name="settings_preferred_vod_subtitle_subtitle">जब कोई शीर्षक या सीरीज़ विकल्प सहेजा न हो, तब फ़िल्मों, सीरीज़ और कैच-अप के लिए उपयोग होता है।</string>
     <string name="settings_vod_lang_auto">ऑटो (डिफ़ॉल्ट)</string>
     <string name="settings_auto_preview_guide_title">स्क्रॉल करते समय ऑटो-प्रीव्यू</string>
     <string name="settings_auto_preview_guide_subtitle">0.75 सेकंड रुकने पर चयनित चैनल का प्रीव्यू अपने आप चलाएं; फ़ुल स्क्रीन के लिए OK दबाएं।</string>
@@ -1890,7 +1876,6 @@
     <string name="profiles_country_preset_all">सभी देश</string>
     <string name="profiles_card_title">पारिवारिक प्रोफ़ाइल और किड्स मोड</string>
     <string name="profiles_card_subtitle">परिवार के सदस्यों के लिए वैकल्पिक PIN लॉक और किड्स मोड के साथ अलग प्रोफ़ाइल बनाएँ।</string>
-    <string name="profiles_active_label">सक्रिय: %1$s</string>
     <string name="profiles_switch_btn">प्रोफ़ाइल बदलें</string>
     <string name="profiles_unlock_kids_settings">किड्स सेटिंग्स अनलॉक करें</string>
     <string name="profiles_lock_kids_settings">किड्स सेटिंग्स लॉक करें</string>
@@ -2007,7 +1992,7 @@
     <string name="onboarding_modules_plex_title">Plex मीडिया सर्वर</string>
     <string name="onboarding_modules_plex_subtitle">4K HDR, Dolby Vision, TrueHD/DTS-HD, LAN SMB और ऑफलाइन सिंक</string>
     <string name="onboarding_modules_jellyfin_title">Jellyfin</string>
-    <string name="onboarding_modules_jellyfin_subtitle">अपने Jellyfin सर्वर से फिल्में, शो और Quick Connect स्ट्रीम करें</string>
+    <string name="onboarding_modules_jellyfin_subtitle">अपने Jellyfin सर्वर से फिल्में, शो और त्वरित कनेक्ट स्ट्रीम करें</string>
     <string name="onboarding_modules_iptv_live_title">लाइव टीवी / IPTV</string>
     <string name="onboarding_modules_iptv_live_subtitle">EPG टीवी गाइड, पसंदीदा, चैनल सूची और मल्टी-व्यू</string>
     <string name="onboarding_modules_sports_title">स्पोर्ट्स हब</string>
@@ -2052,10 +2037,8 @@
     <string name="plex_mode_direct_play">फोर्स डायरेक्ट प्ले</string>
     <string name="plex_mode_direct_stream">फोर्स डायरेक्ट स्ट्रीम</string>
     <string name="plex_mode_transcode">ट्रांसकोड</string>
-    <string name="plex_home_users_label">Plex होम:</string>
     <string name="plex_home_pin_title">Plex होम PIN दर्ज करें</string>
     <string name="plex_home_pin_body">%1$s के लिए 4-अंकों का PIN दर्ज करें</string>
-    <string name="plex_home_pin_hint">4-अंकों का PIN</string>
     <string name="plex_tab_home">होम</string>
     <string name="plex_tab_downloads">डाउनलोड</string>
     <string name="plex_search_placeholder">Plex फिल्में, शो और एपिसोड खोजें</string>
@@ -2068,12 +2051,10 @@
     <string name="plex_subtitle_tracks_title">सबटाइटल</string>
     <string name="plex_subtitles_off">बंद</string>
     <string name="plex_download_original">ओरिजिनल डाउनलोड (डायरेक्ट)</string>
-    <string name="plex_download_qsv_1080p">स्पेस-सेवर QSV 1080p</string>
-    <string name="plex_download_qsv_720p">स्पेस-सेवर QSV 720p</string>
+    <string name="plex_download_qsv_1080p">स्पेस-सेवर 1080p</string>
+    <string name="plex_download_qsv_720p">स्पेस-सेवर 720p</string>
     <string name="plex_smart_rule_next_n">अगले 3 अनदेखे एपिसोड रखें</string>
     <string name="plex_smart_rule_active">अगले %1$d अनदेखे ऑटो-सेव</string>
-    <string name="plex_smart_rule_saved">स्मार्ट ऑफलाइन नियम सहेजा गया</string>
-    <string name="plex_smart_rule_removed">स्मार्ट ऑफलाइन नियम हटाया गया</string>
     <string name="settings_cat_modules">ऐप सुविधाएं</string>
     <string name="settings_cat_plex_av">Plex और A/V</string>
     <string name="settings_modules_title">ऐप सुविधाएं और सक्षम मॉड्यूल</string>
@@ -2105,11 +2086,11 @@
     <string name="settings_plex_smb_save_btn">SMB सहेजें और रूट जांचें</string>
     <string name="settings_plex_play_mode_title">डिफ़ॉल्ट Plex प्ले मोड</string>
     <string name="settings_plex_remote_cap_title">रिमोट WAN बिटरेट सीमा</string>
-    <string name="settings_plex_qsv_cap_title">QSV ट्रांसकोड बिटरेट सीमा</string>
+    <string name="settings_plex_qsv_cap_title">हार्डवेयर ट्रांसकोड बिटरेट सीमा</string>
     <string name="settings_plex_bitrate_original">मूल</string>
     <string name="settings_plex_bitrate_mbps">%1$d Mbps</string>
     <string name="settings_av_dovi_title">Dolby Vision प्रोफ़ाइल 7 मोड</string>
-    <string name="settings_av_dovi_subtitle">Android TV/Apple पर Profile 7 को Profile 8.1 में बदलें या HDR10 फ़ोर्स करें</string>
+    <string name="settings_av_dovi_subtitle">समर्थित TV डिवाइस पर Profile 7 को Profile 8.1 में बदलें या HDR10 फ़ोर्स करें</string>
     <string name="settings_av_dovi_convert_81">8.1 में बदलें</string>
     <string name="settings_av_dovi_pass_raw">रॉ पास करें</string>
     <string name="settings_av_dovi_force_hdr10">HDR10 फ़ोर्स करें</string>
@@ -2131,7 +2112,6 @@
     <string name="player_subtitle_sync_label">उपशीर्षक सिंक</string>
     <string name="player_subtitle_sync_reset">रीसेट</string>
     <string name="player_stats_rebuffers_line">रीबफ़र: %1$d · ऑडियो अंडररन: %2$d</string>
-    <string name="player_episodes_button">एपिसोड</string>
     <string name="player_switch_stream_button">स्ट्रीम</string>
     <string name="player_chapters_button">अध्याय</string>
     <string name="player_auto_skip_label">ऑटो-स्किप %1$s</string>
@@ -2194,7 +2174,6 @@
     <string name="player_stats_memory_pss_heap">PSS %1$dMB · हीप %2$dMB</string>
     <string name="player_stats_memory_heap">हीप %1$dMB</string>
     <string name="settings_licenses_gpl_ref">GNU GPL v3.0 (LGPLv3 §4(b) संदर्भ)</string>
-    <string name="player_stats_audio_raw_bitstream">रॉ बिटस्ट्रीम</string>
     <string name="settings_introdb_title">IntroDB स्किप मार्कर (वैकल्पिक)</string>
     <string name="settings_introdb_subtitle">IPTV VOD सीरीज़ के लिए api.introdb.app से क्राउड-सोर्स्ड इंट्रो टाइमस्टैम्प खोजने के लिए ऑप्ट-इन करें।</string>
     <string name="settings_jellyfin_skip_mode_title">इंट्रो और सेगमेंट स्किप</string>
@@ -2226,6 +2205,91 @@
     <string name="user_sync_reachable">सिंक सर्वर उपलब्ध है</string>
     <string name="user_sync_unreachable">सिंक सर्वर से कनेक्ट नहीं हो सका</string>
     <string name="user_sync_counts">सिंक की गई प्रोफ़ाइलें: %1$d। सिंक किए गए पसंदीदा: %2$d।</string>
-    <string name="tmdb_key_saved">TMDB API कुंजी सहेजी गई</string>
-    <string name="tmdb_key_cleared">TMDB API कुंजी हटाई गई</string>
+    <string name="tmdb_key_saved">TMDB टोकन सहेजा गया</string>
+    <string name="tmdb_key_cleared">TMDB टोकन हटाया गया</string>
+
+    <!-- Remediation Plurals & Localized Strings -->
+    <plurals name="settings_mv_cap_tiles_plural">
+        <item quantity="one">%1$d टाइल</item>
+        <item quantity="other">%1$d टाइलें</item>
+    </plurals>
+    <plurals name="settings_startup_cache_channels_plural">
+        <item quantity="one">%1$d चैनल</item>
+        <item quantity="other">%1$d चैनल</item>
+    </plurals>
+    <plurals name="settings_startup_cache_epg_plural">
+        <item quantity="one">%1$d EPG गाइड</item>
+        <item quantity="other">%1$d EPG गाइड</item>
+    </plurals>
+    <plurals name="tv_clone_sas_verify_prompt_plural">
+        <item quantity="one">साझा करने वाले TV पर दिखाया गया सुरक्षा कोड टाइप करें (कम से कम पहला %1$d अक्षर)। आपका PIN केवल मेल खाने पर ही भेजा जाता है।</item>
+        <item quantity="other">साझा करने वाले TV पर दिखाया गया सुरक्षा कोड टाइप करें (कम से कम पहले %1$d अक्षर)। आपका PIN केवल मेल खाने पर ही भेजा जाता है।</item>
+    </plurals>
+    <plurals name="tv_clone_sas_err_short_plural">
+        <item quantity="one">सुरक्षा कोड का कम से कम %1$d अक्षर दर्ज करें।</item>
+        <item quantity="other">सुरक्षा कोड के कम से कम %1$d अक्षर दर्ज करें।</item>
+    </plurals>
+    <plurals name="source_dispatcharr_tuners_plural">
+        <item quantity="one">%1$d ट्यूनर की जानकारी मिली</item>
+        <item quantity="other">%1$d ट्यूनर की जानकारी मिली</item>
+    </plurals>
+    <plurals name="source_dispatcharr_channels_plural">
+        <item quantity="one">%1$d चैनल</item>
+        <item quantity="other">%1$d चैनल</item>
+    </plurals>
+    <plurals name="recordings_detail_failover_recovered_plural">
+        <item quantity="one">बैकअप फ़ीड के माध्यम से पुनर्प्राप्त (%1$d फ़ेलओवर)</item>
+        <item quantity="other">बैकअप फ़ीड के माध्यम से पुनर्प्राप्त (%1$d फ़ेलओवर)</item>
+    </plurals>
+    <plurals name="recordings_err_device_limit_plural">
+        <item quantity="one">इस डिवाइस पर एक बार में अधिकतम %1$d रिकॉर्डिंग चल सकती है।</item>
+        <item quantity="other">इस डिवाइस पर एक साथ अधिकतम %1$d रिकॉर्डिंग ओवरलैप हो सकती हैं।</item>
+    </plurals>
+    <plurals name="player_catchup_diag_window_bounds_plural">
+        <item quantity="one">अवधि: %1$d दिन · टेम्पलेट: %2$s</item>
+        <item quantity="other">अवधि: %1$d दिन · टेम्पलेट: %2$s</item>
+    </plurals>
+    <plurals name="recordings_badge_ad_breaks_plural">
+        <item quantity="one">%1$d विज्ञापन ब्रेक</item>
+        <item quantity="other">%1$d विज्ञापन ब्रेक</item>
+    </plurals>
+    <string name="sports_espn_quarter_fmt">Q%1$s</string>
+    <string name="sports_espn_ot_fmt">%1$sOT</string>
+    <string name="settings_mv_cap_subtitle_v2">वर्तमान बजट: min(कनेक्शन=%1$d, सीमा=%2$d) = %3$s (%4$s)</string>
+    <string name="settings_startup_cache_stats_sub_v2">कैश किया गया: %1$s · %2$s (%3$s)। तुरंत स्टार्टअप के लिए बिना क्रेडेंशियल वाला स्नैपशॉट।</string>
+    <string name="source_dispatcharr_test_ok_v2">Dispatcharr %1$s · %2$s · %3$s</string>
+    <string name="source_dispatcharr_test_ok_no_tuners_v2">Dispatcharr %1$s · %2$s</string>
+    <string name="common_ended">समाप्त</string>
+    <string name="browse_stop_preview">प्रीव्यू रोकें</string>
+    <string name="profile_color_sky">आसमानी नीला</string>
+    <string name="profile_color_amber">एम्बर</string>
+    <string name="profile_color_emerald">पन्ना हरा</string>
+    <string name="profile_color_rose">गुलाब लाल</string>
+    <string name="profile_color_violet">बैंगनी</string>
+    <string name="profile_color_pink">गुलाबी</string>
+    <string name="settings_smb_password_reenter_warning">होस्ट, शेयर, उपयोगकर्ता नाम, डोमेन या SMB2 सेटिंग बदल गई है — पासवर्ड बनाए रखने के लिए इसे फिर से दर्ज करें।</string>
+    <string name="settings_smb_password_saved_hint">पासवर्ड सहेजा गया है — बनाए रखने के लिए खाली छोड़ें</string>
+    <string name="settings_smb_save_failed">SMB सेटिंग्स सहेजी नहीं जा सकीं। फ़ील्ड जांचें और फिर से प्रयास करें।</string>
+    <string name="settings_backup_no_doc_picker">इस डिवाइस पर कोई दस्तावेज़ पिकर उपलब्ध नहीं है।</string>
+    <string name="settings_user_sync_clear_confirm_body">यह सहेजे गए सिंक क्रेडेंशियल हटाता है और इस डिवाइस पर उपयोगकर्ता सिंक बंद करता है। रिमोट फ़ाइलें नहीं हटाई जातीं।</string>
+    <string name="settings_remove_token_a11y">%1$s हटाएँ</string>
+    <string name="settings_unit_mbps_fmt">%1$s Mbps</string>
+    <string name="settings_unit_kbps_fmt">%1$s kbps</string>
+    <string name="settings_unit_fps_fmt">%1$s fps</string>
+    <string name="settings_unit_ms_fmt">%1$s मि.से.</string>
+    <string name="settings_unit_bytes_fmt">%1$s B</string>
+    <string name="settings_unit_kib_fmt">%1$s KiB</string>
+    <string name="settings_unit_percent_fmt">%1$s%</string>
+    <string name="settings_score_out_of_100_fmt">%1$d/100</string>
+    <string name="plex_profile_pin_protected_label">%1$s (PIN आवश्यक)</string>
+    <string name="tv_clone_err_invalid_port">पोर्ट 1 और 65535 के बीच होना चाहिए।</string>
+    <string name="tv_clone_err_probe_failed">साझा करने वाले TV से कनेक्ट नहीं हो सका।</string>
+    <string name="tv_clone_err_import_failed">साझा करने वाले TV से सेटिंग्स आयात नहीं हो सकीं।</string>
+    <string name="settings_picker_hour_label">घंटा</string>
+    <string name="settings_picker_minute_label">मिनट</string>
+    <string name="settings_picker_decrease_a11y">%1$s घटाएँ</string>
+    <string name="settings_picker_increase_a11y">%1$s बढ़ाएँ</string>
+    <string name="settings_cat_av">उच्च-गुणवत्ता A/V</string>
+    <string name="settings_av_only_title">उच्च-गुणवत्ता A/V</string>
+    <string name="settings_av_only_subtitle">Dolby Vision, eARC पासथ्रू और क्लाइंट-साइड उपशीर्षक</string>
 </resources>

@@ -254,23 +254,44 @@ class AppleNativeReleaseTest(unittest.TestCase):
         res_dir = apple_root / "Dialbird/Resources"
         lic_dir = res_dir / "Licenses"
         src_dir = apple_root / "Dialbird/Sources"
+        topshelf_src_dir = apple_root / "DialbirdTopShelf/Sources"
+        topshelf_res_dir = apple_root / "DialbirdTopShelf/Resources"
         lic_dir.mkdir(parents=True)
         src_dir.mkdir(parents=True)
+        topshelf_src_dir.mkdir(parents=True)
+        topshelf_res_dir.mkdir(parents=True)
 
+        nav_entry = {
+            "localizations": {
+                loc: {"stringUnit": {"state": "translated", "value": f"Guide-{loc}"}}
+                for loc in sorted(EXPECTED_APPLE_LOCALES)
+            }
+        }
+        fav_entry = {
+            "localizations": {
+                loc: {"stringUnit": {"state": "translated", "value": f"Favorites-{loc}"}}
+                for loc in sorted(EXPECTED_APPLE_LOCALES)
+            }
+        }
         xcstrings = {
             "sourceLanguage": "en",
             "strings": {
-                "nav_tv_guide": {
-                    "localizations": {
-                        loc: {"stringUnit": {"state": "translated", "value": f"Guide-{loc}"}}
-                        for loc in sorted(EXPECTED_APPLE_LOCALES)
-                    }
-                }
+                "nav_tv_guide": nav_entry,
+                "nav_favorites": fav_entry,
+            },
+            "version": "1.0",
+        }
+        topshelf_xcstrings = {
+            "sourceLanguage": "en",
+            "strings": {
+                "nav_favorites": fav_entry,
             },
             "version": "1.0",
         }
         (res_dir / "Localizable.xcstrings").write_text(json.dumps(xcstrings), encoding="utf-8")
+        (topshelf_res_dir / "TopShelf.xcstrings").write_text(json.dumps(topshelf_xcstrings), encoding="utf-8")
         (src_dir / "Sample.swift").write_text('let x = loc("nav_tv_guide")\n', encoding="utf-8")
+        (topshelf_src_dir / "TopShelfSample.swift").write_text('let y = Self.localized("nav_favorites")\n', encoding="utf-8")
         for plist_name in ("Info-iOS.plist", "Info-tvOS.plist"):
             (apple_root / "Dialbird" / plist_name).write_bytes(
                 plistlib.dumps({"NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True}})
@@ -278,10 +299,10 @@ class AppleNativeReleaseTest(unittest.TestCase):
         inv = {
             "packages": {"mpvkit": "1.1.0-n9.0.2"},
             "notices": ["THIRD-PARTY-NOTICES.txt"],
-            "source_components": ["mpvkit"],
-            "source_repositories": {
+            "source_components": ["mpvkit", "libudfread"],
+            "source_provenance": {
                 "mpvkit": {"repository": "https://example.org/mpvkit", "references": ["1.1.0"]},
-                "libudfread": {"repository": "https://example.org/libudfread", "references": []},
+                "libudfread": {"repository": "https://example.org/libudfread", "references": ["libbluray-1.4.0-subproject"]},
             },
             "archive_evidence": {
                 "libudfread": "Resolved from libbluray subproject.",
@@ -290,17 +311,33 @@ class AppleNativeReleaseTest(unittest.TestCase):
         (lic_dir / INVENTORY_NAME).write_text(json.dumps(inv), encoding="utf-8")
         for lic in REQUIRED_APPLE_LICENSES:
             (lic_dir / lic).write_text("license text\n", encoding="utf-8")
-        (apple_root / "project.yml").write_text('packages:\n  MPVKit:\n    exactVersion: "1.1.0-n9.0.2"\n', encoding="utf-8")
+        (apple_root / "project.yml").write_text(
+            'packages:\n'
+            '  MPVKit:\n'
+            '    exactVersion: "1.1.0-n9.0.2"\n'
+            'targets:\n'
+            '  DialbirdTopShelf:\n'
+            '    sources:\n'
+            '      - path: DialbirdTopShelf/Sources\n'
+            '      - path: DialbirdTopShelf/Resources/TopShelf.xcstrings\n',
+            encoding="utf-8",
+        )
         return apple_root
 
     def test_verify_static_checks_repo_and_rejects_regressions(self):
         repo_apple = Path(__file__).resolve().parents[1]
         summary = verify_static(repo_apple)
         self.assertGreater(summary["xcstrings_keys"], 100)
+        self.assertEqual(summary["topshelf_keys"], 3)
         self.assertEqual(summary["locales"], len(EXPECTED_APPLE_LOCALES))
 
+        # Verify actual repo inventory populates non-empty references for libudfread and rust-stdlib.
+        repo_inv = json.loads((repo_apple / "Dialbird/Resources/Licenses" / INVENTORY_NAME).read_text(encoding="utf-8"))
+        self.assertTrue(repo_inv["source_provenance"]["libudfread"]["references"])
+        self.assertTrue(repo_inv["source_provenance"]["rust-stdlib"]["references"])
+
         fixture = self._make_static_apple_fixture()
-        self.assertEqual(verify_static(fixture)["swift_keys"], 1)
+        self.assertEqual(verify_static(fixture)["swift_keys"], 2)
 
         # Reject conflicting ATS keys (NSAllowsArbitraryLoads=true + NSAllowsLocalNetworking=true)
         (fixture / "Dialbird/Info-iOS.plist").write_bytes(
@@ -331,6 +368,29 @@ class AppleNativeReleaseTest(unittest.TestCase):
             verify_static(fixture)
         (fixture / "Dialbird/Sources/Sample.swift").write_text('let x = loc("nav_tv_guide")\n', encoding="utf-8")
 
+        # Reject TopShelf Swift key absent from TopShelf.xcstrings
+        (fixture / "DialbirdTopShelf/Sources/TopShelfSample.swift").write_text(
+            'let y = Self.localized("nav_tv_guide")\n',
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "Missing TopShelf localization keys"):
+            verify_static(fixture)
+        (fixture / "DialbirdTopShelf/Sources/TopShelfSample.swift").write_text(
+            'let y = Self.localized("nav_favorites")\n',
+            encoding="utf-8",
+        )
+
+        # Reject DialbirdTopShelf embedding full Localizable.xcstrings
+        proj_path = fixture / "project.yml"
+        orig_proj = proj_path.read_text(encoding="utf-8")
+        proj_path.write_text(
+            orig_proj.replace("DialbirdTopShelf/Resources/TopShelf.xcstrings", "Dialbird/Resources/Localizable.xcstrings"),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "not full Localizable.xcstrings"):
+            verify_static(fixture)
+        proj_path.write_text(orig_proj, encoding="utf-8")
+
         # Reject GPL-3.0.txt
         gpl = fixture / "Dialbird/Resources/Licenses/GPL-3.0.txt"
         gpl.write_text("gpl\n", encoding="utf-8")
@@ -338,13 +398,18 @@ class AppleNativeReleaseTest(unittest.TestCase):
             verify_static(fixture)
         gpl.unlink()
 
-        # Reject empty source_repositories references lacking archive_evidence
+        # Reject empty source_provenance references unless explicitly listed in reference_exemptions
         inv_path = fixture / "Dialbird/Resources/Licenses" / INVENTORY_NAME
         inv = json.loads(inv_path.read_text(encoding="utf-8"))
-        inv["archive_evidence"] = {}
+        inv["source_provenance"]["libudfread"]["references"] = []
         inv_path.write_text(json.dumps(inv), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "empty references without archive_evidence"):
+        with self.assertRaisesRegex(ValueError, "empty references without explicit reference_exemptions"):
             verify_static(fixture)
+
+        # Explicit reference_exemptions allows empty references intentionally
+        inv["reference_exemptions"] = {"libudfread": "Documented fixture exemption"}
+        inv_path.write_text(json.dumps(inv), encoding="utf-8")
+        verify_static(fixture)
 
 
 if __name__ == "__main__":

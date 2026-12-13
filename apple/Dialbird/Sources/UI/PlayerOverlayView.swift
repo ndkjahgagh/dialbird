@@ -1851,7 +1851,7 @@ struct PlayerOverlayView: View {
 
 /// In-memory sprite-sheet cache & redirect-safe non-disk-caching URLSession for Jellyfin Trickplay
 /// and Plex seek previews. Private Plex frames (`spec.sessionOnly == true`) bypass shared memory/disk caches.
-private final class TrickplaySpriteCache {
+private final class TrickplaySpriteCache: @unchecked Sendable {
     static let shared = TrickplaySpriteCache()
     private static let maxSheetBytes = 16 * 1024 * 1024
 

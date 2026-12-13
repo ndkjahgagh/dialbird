@@ -9,6 +9,7 @@ import com.dialbird.app.data.db.MultiViewPresetEntity
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.StreamFormat
+import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackConfig
@@ -121,13 +122,16 @@ class PlaybackEngineTilePlayback(
     private val engine: PlaybackEngine,
     private val scope: CoroutineScope,
     private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val onVideoCapsChanged: ((layout: String, focusedSlotIndex: Int, tileCount: Int, smartScalingEnabled: Boolean) -> Unit)? = null,
 ) : TilePlayback {
 
     private val slotConfigs = SynchronizedVmMap<Int, PlayerEngineConfig>()
     private val preferExtAudioMap = SynchronizedVmMap<Int, Boolean>()
     private val multiViewSlotFlags = SynchronizedVmMap<Int, Boolean>()
-    private val slotOpenJobs = SynchronizedVmMap<Int, Job>()
-    private val slotOpenGens = SynchronizedVmMap<Int, Long>()
+    private val slotOpenLock = SynchronizedObject()
+    private val slotOpenJobs = HashMap<Int, Job>()
+    private val slotOpenGens = HashMap<Int, Long>()
+    private val slotActiveOpen = HashMap<Int, Boolean>()
     private val nextOpenGen = VmAtomicLong(0L)
     private val slotCacheLock = SynchronizedObject()
     private val cachedSlots = HashMap<Int, EngineTileSlot>()
@@ -167,7 +171,7 @@ class PlaybackEngineTilePlayback(
     override fun releaseUnusedBeforeAllocate(keepSlots: Set<Int>) {
         val knownSlots = LinkedHashSet<Int>().apply {
             addAll(engine.slots.value.keys)
-            addAll(slotOpenJobs.snapshot().keys)
+            synchronized(slotOpenLock) { addAll(slotOpenJobs.keys) }
             addAll(multiViewSlotFlags.snapshot().keys)
             synchronized(slotCacheLock) { addAll(cachedSlots.keys) }
         }
@@ -177,14 +181,22 @@ class PlaybackEngineTilePlayback(
     }
 
     override fun stopStream(slot: TileSlot, clearItems: Boolean) {
-        slotOpenJobs.remove(slot.slotIndex)?.cancel()
-        slotOpenGens[slot.slotIndex] = nextOpenGen.incrementAndGet()
+        val jobToCancel = synchronized(slotOpenLock) {
+            slotActiveOpen[slot.slotIndex] = false
+            slotOpenGens[slot.slotIndex] = nextOpenGen.incrementAndGet()
+            slotOpenJobs.remove(slot.slotIndex)
+        }
+        jobToCancel?.cancel()
         engine.acquireSlot(slot.slotIndex).stop(clearItems)
     }
 
     override fun releaseSlot(slotIndex: Int) {
-        slotOpenJobs.remove(slotIndex)?.cancel()
-        slotOpenGens[slotIndex] = nextOpenGen.incrementAndGet()
+        val jobToCancel = synchronized(slotOpenLock) {
+            slotActiveOpen.remove(slotIndex)
+            slotOpenGens[slotIndex] = nextOpenGen.incrementAndGet()
+            slotOpenJobs.remove(slotIndex)
+        }
+        jobToCancel?.cancel()
         multiViewSlotFlags.remove(slotIndex)
         slotConfigs.remove(slotIndex)
         preferExtAudioMap.remove(slotIndex)
@@ -233,9 +245,6 @@ class PlaybackEngineTilePlayback(
         forcedFormat: StreamFormat,
     ) {
         val slotId = slot.slotIndex
-        slotOpenJobs.remove(slotId)?.cancel()
-        val gen = nextOpenGen.incrementAndGet()
-        slotOpenGens[slotId] = gen
         val isMv = slot.isMultiViewMode
         multiViewSlotFlags[slotId] = isMv
         val handle = engine.acquireSlot(slotId)
@@ -249,19 +258,37 @@ class PlaybackEngineTilePlayback(
             enableMediaSession = !isMv,
             engineConfig = slotConfigs[slotId] ?: PlayerEngineConfig(),
         )
-        val job = scope.launch(mainImmediate, start = CoroutineStart.LAZY) {
-            try {
-                if (slotOpenGens[slotId] != gen) return@launch
-                handle.open(request, cfg)
-                ensureActive()
-                if (slotOpenGens[slotId] != gen) {
-                    handle.stop(clearItems = true)
+        var previousJob: Job? = null
+        val job: Job = synchronized(slotOpenLock) {
+            previousJob = slotOpenJobs.remove(slotId)
+            val gen = nextOpenGen.incrementAndGet()
+            slotOpenGens[slotId] = gen
+            slotActiveOpen[slotId] = true
+            val created = scope.launch(mainImmediate, start = CoroutineStart.LAZY) {
+                try {
+                    val stillCurrentBeforeOpen = synchronized(slotOpenLock) { slotOpenGens[slotId] == gen }
+                    if (!stillCurrentBeforeOpen) return@launch
+                    handle.open(request, cfg)
+                    ensureActive()
+                    val shouldStopStale = synchronized(slotOpenLock) {
+                        slotOpenGens[slotId] != gen && slotActiveOpen[slotId] != true
+                    }
+                    if (shouldStopStale) {
+                        handle.stop(clearItems = true)
+                    }
+                } finally {
+                    val self = coroutineContext.job
+                    synchronized(slotOpenLock) {
+                        if (slotOpenJobs[slotId] === self) {
+                            slotOpenJobs.remove(slotId)
+                        }
+                    }
                 }
-            } finally {
-                slotOpenJobs.remove(slotId, coroutineContext.job)
             }
+            slotOpenJobs[slotId] = created
+            created
         }
-        slotOpenJobs[slotId] = job
+        previousJob?.cancel()
         job.start()
     }
 
@@ -274,5 +301,20 @@ class PlaybackEngineTilePlayback(
         focusedSlotIndex: Int,
         tileCount: Int,
         smartScalingEnabled: Boolean,
-    ) = Unit
+    ) {
+        val clampedCount = tileCount.coerceIn(1, 4)
+        val mvFlags = multiViewSlotFlags.snapshot()
+        for ((slotId, isMv) in mvFlags) {
+            if (!isMv) continue
+            val prev = slotConfigs[slotId] ?: PlayerEngineConfig()
+            val updated = prev.copy(multiViewTileCount = clampedCount)
+            if (updated != prev) {
+                slotConfigs[slotId] = updated
+                if (engine.hasSlot(slotId)) {
+                    engine.applyLiveSettings(slotId, updated, VideoAspectMode.FIT)
+                }
+            }
+        }
+        onVideoCapsChanged?.invoke(layout, focusedSlotIndex, clampedCount, smartScalingEnabled)
+    }
 }

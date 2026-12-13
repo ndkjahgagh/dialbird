@@ -1,10 +1,20 @@
 package com.dialbird.app.player
 
 /** Main-thread state for one logical selection. A decoder restart never renews its retry budget. */
-internal class VideoOutputGuard(private val timingProbe: Boolean = false) {
+internal class VideoOutputGuard(
+    private val timingProbe: Boolean = false,
+    private val stallTimeoutMs: Long = DEFAULT_STALL_TIMEOUT_MS,
+) {
+    companion object {
+        const val DEFAULT_STALL_TIMEOUT_MS: Long = 12_000L
+    }
+
     enum class Action { NONE, RESTART, FAIL }
 
-    private var detector = VideoFrameStallDetector(requireProgressBeforeArming = timingProbe)
+    private var detector = VideoFrameStallDetector(
+        timeoutMs = stallTimeoutMs,
+        requireProgressBeforeArming = timingProbe,
+    )
     var attemptedRestart = false
         private set
 
@@ -15,7 +25,7 @@ internal class VideoOutputGuard(private val timingProbe: Boolean = false) {
         if (attemptedRestart) return Action.FAIL
         attemptedRestart = true
         // The output has already demonstrated that this device exposes a working signal.
-        detector = VideoFrameStallDetector()
+        detector = VideoFrameStallDetector(timeoutMs = stallTimeoutMs)
         return Action.RESTART
     }
 }

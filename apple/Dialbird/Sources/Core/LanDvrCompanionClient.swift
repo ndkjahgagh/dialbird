@@ -4,7 +4,7 @@ import Network
 import Security
 import DialbirdCore
 
-struct CompanionServerRecord: Codable, Equatable, Identifiable {
+struct CompanionServerRecord: Codable, Equatable, Identifiable, Sendable {
     var id: String { "\(host):\(port)" }
     var host: String
     var port: Int
@@ -14,7 +14,7 @@ struct CompanionServerRecord: Codable, Equatable, Identifiable {
     var clientId: String
 }
 
-struct CompanionStatusResponse: Codable {
+struct CompanionStatusResponse: Codable, Sendable {
     var ok: Bool
     var packaged: Bool = false
     var activeCount: Int = 0
@@ -23,7 +23,7 @@ struct CompanionStatusResponse: Codable {
     var atomicScheduleTrims: Bool? = nil
 }
 
-struct CompanionWindowTrimPayload: Codable, Equatable {
+struct CompanionWindowTrimPayload: Codable, Equatable, Sendable {
     var recordingId: String
     var startMs: Int64
     var endMs: Int64
@@ -33,7 +33,7 @@ struct CompanionWindowTrimPayload: Codable, Equatable {
     var postPaddingMinutes: Int
 }
 
-struct CompanionRecordingItem: Codable, Identifiable, Equatable {
+struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
     var id: String
     var channelId: String
     var sourceId: String
@@ -138,7 +138,7 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable {
     }
 }
 
-struct DiscoveredCompanionServer: Identifiable, Equatable {
+struct DiscoveredCompanionServer: Identifiable, Equatable, Sendable {
     var id: String { "\(host):\(port)" }
     var name: String
     var host: String
@@ -163,7 +163,7 @@ private struct CompanionErrorReply: Decodable {
     var code: String?
 }
 
-struct CompanionSchedulePayload: Codable, Equatable {
+struct CompanionSchedulePayload: Codable, Equatable, Sendable {
     var id: String?
     var channelId: String
     var sourceId: String
@@ -182,7 +182,7 @@ struct CompanionSchedulePayload: Codable, Equatable {
 
 /// Pinned-TLS + Bearer client for Dialbird's Windows Desktop LAN DVR Companion (`:dvr-agent`),
 /// enabling iPhone, iPad, and Apple TV to schedule closed-app recordings onto a Windows PC / NAS.
-final class LanDvrCompanionClient: NSObject {
+final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
     static let keychainKey = "dialbird.lan_companion_server_v1"
     static let bonjourServiceType = "_dialbird-dvr._tcp"
     /// `NSError.userInfo` key carrying the companion's machine-readable error `code`, when it sent one.
@@ -646,7 +646,7 @@ final class LanDvrCompanionClient: NSObject {
 /// Requires a full 64-hex-char SHA-256 leaf fingerprint (constant-time comparison) on all authenticated
 /// calls, refuses all HTTP redirects (preventing 302 cleartext pinning bypass), and only allows unpinned
 /// certificate capture when `allowTrustOnFirstUseProbe == true`.
-final class CompanionPinnedSessionDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
+final class CompanionPinnedSessionDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
     private let expectedNormalizedHex: String?
     private let allowTrustOnFirstUseProbe: Bool
     private let lock = NSLock()
@@ -719,7 +719,7 @@ final class CompanionPinnedSessionDelegate: NSObject, URLSessionDelegate, URLSes
     }
 }
 
-private final class DiscoveryCancellationBox {
+private final class DiscoveryCancellationBox: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private var browser: BonjourServiceDiscovery?
@@ -740,7 +740,7 @@ private final class DiscoveryCancellationBox {
     }
 }
 
-private final class BonjourServiceDiscovery {
+private final class BonjourServiceDiscovery: @unchecked Sendable {
     private enum State {
         case idle
         case running
@@ -901,7 +901,7 @@ private final class BonjourServiceDiscovery {
 
 /// Loopback-only HTTP relay on 127.0.0.1 translating unauthenticated local player HEAD/Range requests
 /// into certificate-fingerprint-pinned + Bearer-authenticated incremental HTTPS streams to the Windows PC.
-private final class CompanionLoopbackStreamProxy {
+private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
     private static let maxRegisteredRoutes = 32
     private static let maxConcurrentConnections = 16
     private static let maxHeaderBytes = 16 * 1024
@@ -1188,7 +1188,7 @@ private final class CompanionLoopbackStreamProxy {
     }
 }
 
-private final class CompanionStreamingRelayDelegate: NSObject, URLSessionDataDelegate {
+private final class CompanionStreamingRelayDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let conn: NWConnection
     private let pinDelegate: CompanionPinnedSessionDelegate
     private let stateLock = NSLock()

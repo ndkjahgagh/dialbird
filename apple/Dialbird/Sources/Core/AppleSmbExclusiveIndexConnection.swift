@@ -10,8 +10,8 @@ import Darwin
 /// Android. Every index operation uses this exact transport. libSMB2's low-level
 /// client does not reconnect a failed context, so a writer that loses ownership
 /// also loses its ability to publish.
-final class AppleSmbExclusiveIndexConnection {
-    struct LockOpenRequestSpec: Equatable {
+final class AppleSmbExclusiveIndexConnection: @unchecked Sendable {
+    struct LockOpenRequestSpec: Equatable, Sendable {
         let requested_oplock_level: UInt8
         let impersonation_level: UInt32
         let desired_access: UInt32

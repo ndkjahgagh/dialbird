@@ -54,6 +54,16 @@ object CommercialSkipMarkers {
                     merged[merged.lastIndex] = prev.copy(endMs = combinedEnd)
                     continue
                 }
+                // Cannot merge without exceeding MAX_BREAK_MS: clamp overlapping start to prev.endMs
+                // and drop if the non-overlapping remainder is shorter than MIN_BREAK_MS.
+                if (m.startMs < prev.endMs) {
+                    val clampedStart = prev.endMs
+                    if (m.endMs - clampedStart < MIN_BREAK_MS) continue
+                    if (merged.size < MAX_MARKERS) {
+                        merged.add(m.copy(startMs = clampedStart))
+                    }
+                    continue
+                }
             }
             if (merged.size < MAX_MARKERS) {
                 merged.add(m)
@@ -82,6 +92,7 @@ class Scte35TsScanner(
 ) {
     private val packetBuf = ByteArray(TS_PACKET_SIZE)
     private var packetFill = 0
+    private var synced = false
     private var pmtPids = IntArray(4)
     private var pmtPidCount = 0
     private var parsedPmt = false
@@ -90,6 +101,7 @@ class Scte35TsScanner(
     private val markers = ArrayList<AdBreakMarker>()
     private var activeBreakStartMs: Long? = null
     private var activePlannedEndMs: Long? = null
+    private var activeEventId: Long? = null
     private var baseMediaMs: Long = 0L
     private var firstPts90k: Long = NO_PTS
     private var latestPts90k: Long = NO_PTS
@@ -191,6 +203,7 @@ class Scte35TsScanner(
         latestPts90k = NO_PTS
         lastPtsElapsedMs = nowElapsedMs
         packetFill = 0
+        synced = false
         parsedPmt = false
         pmtPidCount = 0
         scte35PidCount = 0
@@ -206,10 +219,32 @@ class Scte35TsScanner(
         val limit = offset + length
         while (pos < limit) {
             if (packetFill == 0) {
-                while (pos < limit && (data[pos].toInt() and 0xFF) != TS_SYNC_BYTE) {
-                    pos++
+                if (synced && (data[pos].toInt() and 0xFF) != TS_SYNC_BYTE) {
+                    synced = false
                 }
-                if (pos >= limit) break
+                if (!synced) {
+                    var found = -1
+                    var i = pos
+                    while (i < limit) {
+                        if ((data[i].toInt() and 0xFF) == TS_SYNC_BYTE) {
+                            if (i + TS_PACKET_SIZE < limit) {
+                                if ((data[i + TS_PACKET_SIZE].toInt() and 0xFF) == TS_SYNC_BYTE) {
+                                    synced = true
+                                    found = i
+                                    break
+                                }
+                            } else {
+                                // Not enough remaining bytes in this chunk for a 2-packet lookahead
+                                // (e.g. single 188-byte packet feeds): accept candidate sync byte.
+                                found = i
+                                break
+                            }
+                        }
+                        i++
+                    }
+                    if (found < 0) break
+                    pos = found
+                }
             }
             val need = TS_PACKET_SIZE - packetFill
             val copyLen = minOf(need, limit - pos)
@@ -218,9 +253,15 @@ class Scte35TsScanner(
             pos += copyLen
             if (packetFill == TS_PACKET_SIZE) {
                 packetFill = 0
-                if ((packetBuf[0].toInt() and 0xFF) == TS_SYNC_BYTE) {
-                    inspectPacket(packetBuf, nowElapsedMs)
+                if (!synced && pos < limit) {
+                    if ((data[pos].toInt() and 0xFF) == TS_SYNC_BYTE) {
+                        synced = true
+                    } else {
+                        // False sync across chunk boundary; discard bogus packet and resync.
+                        continue
+                    }
                 }
+                inspectPacket(packetBuf, nowElapsedMs)
             }
         }
     }
@@ -261,7 +302,7 @@ class Scte35TsScanner(
         val openStart = activeBreakStartMs
         if (openStart != null) {
             val relNow = currentMediaTimeMs(nowElapsedMs).coerceAtLeast(openStart)
-            val end = activePlannedEndMs ?: relNow
+            val end = activePlannedEndMs?.coerceAtMost(relNow) ?: relNow
             if (end - openStart >= 10_000L) {
                 copy.add(AdBreakMarker(openStart, end, AdBreakMarker.SOURCE_SCTE35))
             }
@@ -275,12 +316,24 @@ class Scte35TsScanner(
             val relEnd = currentMediaTimeMs(endElapsedMs).coerceAtLeast(openStart)
             val resolvedEnd = activePlannedEndMs?.coerceAtMost(relEnd) ?: relEnd
             if (resolvedEnd - openStart >= 10_000L) {
-                markers.add(AdBreakMarker(openStart, resolvedEnd, AdBreakMarker.SOURCE_SCTE35))
+                appendMarker(AdBreakMarker(openStart, resolvedEnd, AdBreakMarker.SOURCE_SCTE35))
             }
             activeBreakStartMs = null
             activePlannedEndMs = null
+            activeEventId = null
         }
         return CommercialSkipMarkers.normalize(markers)
+    }
+
+    private fun appendMarker(marker: AdBreakMarker) {
+        if (marker.durationMs < 10_000L) return
+        if (markers.size >= MAX_INTERMEDIATE_MARKERS) {
+            val compacted = CommercialSkipMarkers.normalize(markers)
+            markers.clear()
+            markers.addAll(compacted)
+            if (markers.size >= MAX_INTERMEDIATE_MARKERS) return
+        }
+        markers.add(marker)
     }
 
     private fun inspectPacket(pkt: ByteArray, nowElapsedMs: Long) {
@@ -312,17 +365,18 @@ class Scte35TsScanner(
             return
         }
 
-        // Track 90 kHz PES PTS clock from audio/video PES headers (start code 0x00 0x00 0x01).
+        // Track 90 kHz PES PTS clock from audio/video PES headers (start code 0x00 0x00 0x01, stream_id 0xC0..0xEF).
         if (payloadOffset + 14 <= TS_PACKET_SIZE &&
             pkt[payloadOffset] == 0.toByte() &&
             pkt[payloadOffset + 1] == 0.toByte() &&
             pkt[payloadOffset + 2] == 1.toByte()
         ) {
             val streamId = pkt[payloadOffset + 3].toInt() and 0xFF
-            if (streamId >= 0xC0) {
-                val ptsDtsFlags = (pkt[payloadOffset + 7].toInt() and 0xC0)
-                if ((ptsDtsFlags and 0x80) != 0) {
-                    val pts = parsePesPts90k(pkt, payloadOffset + 9)
+            if (streamId in 0xC0..0xEF) {
+                val ptsDtsFlags = pkt[payloadOffset + 7].toInt() and 0xC0
+                val pesHeaderDataLen = pkt[payloadOffset + 8].toInt() and 0xFF
+                if ((ptsDtsFlags == 0x80 || ptsDtsFlags == 0xC0) && pesHeaderDataLen >= 5) {
+                    val pts = parsePesPts90k(pkt, payloadOffset + 9, ptsDtsFlags)
                     if (pts != NO_PTS) {
                         val prevLatest = latestPts90k
                         if (firstPts90k == NO_PTS || prevLatest == NO_PTS) {
@@ -365,6 +419,8 @@ class Scte35TsScanner(
         val pointerEnd = minOf(TS_PACKET_SIZE, payloadOffset + 1 + pointer)
         if (activeAssemblerCount > 0) {
             findActiveAssembler(pid)?.let { asm ->
+                // Ignore duplicate TS PUSI packets carrying the same continuity counter so active partial assembly survives.
+                if (cc == asm.lastCc) return
                 if (pointer > 0 && ((asm.lastCc + 1) and 0x0F) == cc) {
                     asm.lastCc = cc
                     appendAndMaybeParseSection(asm, pkt, payloadOffset + 1, pointerEnd, nowElapsedMs)
@@ -372,40 +428,48 @@ class Scte35TsScanner(
                 if (asm.pid == pid) resetAssembler(asm)
             }
         }
-        val secStart = payloadOffset + 1 + pointer
-        if (secStart >= TS_PACKET_SIZE) return
-
-        val tableId = pkt[secStart].toInt() and 0xFF
-        if (tableId == 0xFF) return
-        val shouldParse = when {
-            pid == 0x0000 && tableId == 0x00 -> true
-            tableId == 0x02 && containsPid(pmtPids, pmtPidCount, pid) -> true
-            tableId == 0xFC && (containsPid(scte35Pids, scte35PidCount, pid) || (!parsedPmt && scte35PidCount == 0 && pid >= 0x0020)) -> true
-            else -> false
-        }
-        if (!shouldParse) return
-
-        if (secStart + 3 <= TS_PACKET_SIZE) {
-            val secLen = (((pkt[secStart + 1].toInt() and 0x0F) shl 8) or (pkt[secStart + 2].toInt() and 0xFF))
-            val totalLen = 3 + secLen
-            if (totalLen > MAX_SCTE35_SECTION_BYTES) return
-            if (secStart + totalLen <= TS_PACKET_SIZE) {
-                dispatchSection(tableId, pkt, secStart, secStart + totalLen, nowElapsedMs)
-            } else {
-                val asm = obtainAssembler(pid, tableId) ?: return
-                asm.lastCc = cc
-                asm.expectedLen = totalLen
-                val copyLen = TS_PACKET_SIZE - secStart
-                pkt.copyInto(asm.buf, destinationOffset = 0, startIndex = secStart, endIndex = TS_PACKET_SIZE)
-                asm.len = copyLen
+        var secStart = payloadOffset + 1 + pointer
+        while (secStart < TS_PACKET_SIZE) {
+            val tableId = pkt[secStart].toInt() and 0xFF
+            if (tableId == 0xFF) break
+            val shouldParse = when {
+                pid == 0x0000 && tableId == 0x00 -> true
+                tableId == 0x02 && containsPid(pmtPids, pmtPidCount, pid) -> true
+                tableId == 0xFC && (containsPid(scte35Pids, scte35PidCount, pid) || (!parsedPmt && scte35PidCount == 0 && pid >= 0x0020)) -> true
+                else -> false
             }
-        } else {
-            val asm = obtainAssembler(pid, tableId) ?: return
-            asm.lastCc = cc
-            asm.expectedLen = -1
-            val copyLen = TS_PACKET_SIZE - secStart
-            pkt.copyInto(asm.buf, destinationOffset = 0, startIndex = secStart, endIndex = TS_PACKET_SIZE)
-            asm.len = copyLen
+
+            if (secStart + 3 <= TS_PACKET_SIZE) {
+                val secLen = (((pkt[secStart + 1].toInt() and 0x0F) shl 8) or (pkt[secStart + 2].toInt() and 0xFF))
+                val totalLen = 3 + secLen
+                if (totalLen > MAX_SCTE35_SECTION_BYTES) break
+                if (secStart + totalLen <= TS_PACKET_SIZE) {
+                    if (shouldParse) {
+                        dispatchSection(tableId, pkt, secStart, secStart + totalLen, nowElapsedMs)
+                    }
+                    secStart += totalLen
+                } else {
+                    if (shouldParse) {
+                        val asm = obtainAssembler(pid, tableId) ?: break
+                        asm.lastCc = cc
+                        asm.expectedLen = totalLen
+                        val copyLen = TS_PACKET_SIZE - secStart
+                        pkt.copyInto(asm.buf, destinationOffset = 0, startIndex = secStart, endIndex = TS_PACKET_SIZE)
+                        asm.len = copyLen
+                    }
+                    break
+                }
+            } else {
+                if (shouldParse) {
+                    val asm = obtainAssembler(pid, tableId) ?: break
+                    asm.lastCc = cc
+                    asm.expectedLen = -1
+                    val copyLen = TS_PACKET_SIZE - secStart
+                    pkt.copyInto(asm.buf, destinationOffset = 0, startIndex = secStart, endIndex = TS_PACKET_SIZE)
+                    asm.len = copyLen
+                }
+                break
+            }
         }
     }
 
@@ -455,14 +519,16 @@ class Scte35TsScanner(
         }
     }
 
-    private fun parsePesPts90k(pkt: ByteArray, o: Int): Long {
+    private fun parsePesPts90k(pkt: ByteArray, o: Int, ptsDtsFlags: Int): Long {
         if (o + 5 > TS_PACKET_SIZE) return NO_PTS
         val p0 = pkt[o].toInt() and 0xFF
         val p1 = pkt[o + 1].toInt() and 0xFF
         val p2 = pkt[o + 2].toInt() and 0xFF
         val p3 = pkt[o + 3].toInt() and 0xFF
         val p4 = pkt[o + 4].toInt() and 0xFF
-        // Validate PES marker bits
+        // Validate ISO/IEC 13818-1 PTS top nibble (`0010` for PTS-only, `0011` for PTS+DTS) and marker bits.
+        val expectedTopNibble = if (ptsDtsFlags == 0xC0) 0x30 else 0x20
+        if ((p0 and 0xF0) != expectedTopNibble) return NO_PTS
         if ((p0 and 0x01) == 0 || (p2 and 0x01) == 0 || (p4 and 0x01) == 0) return NO_PTS
         val b32to30 = ((p0 ushr 1) and 0x07).toLong() shl 30
         val b29to22 = p1.toLong() shl 22
@@ -486,15 +552,32 @@ class Scte35TsScanner(
         return pts to (cursor + 5)
     }
 
-    private fun recordTransition(outOfNetwork: Boolean, cueTimeMs: Long, breakDurationMs: Long?) {
+    private fun cancelActiveBreak(eventId: Long) {
+        if (activeBreakStartMs != null && (activeEventId == null || activeEventId == eventId)) {
+            activeBreakStartMs = null
+            activePlannedEndMs = null
+            activeEventId = null
+        }
+    }
+
+    private fun recordTransition(
+        outOfNetwork: Boolean,
+        cueTimeMs: Long,
+        breakDurationMs: Long?,
+        eventId: Long? = null,
+    ) {
         if (outOfNetwork) {
             val prevStart = activeBreakStartMs
             if (prevStart != null) {
                 val elapsed = cueTimeMs - prevStart
                 if (elapsed >= 10_000L) {
-                    markers.add(AdBreakMarker(prevStart, activePlannedEndMs ?: cueTimeMs, AdBreakMarker.SOURCE_SCTE35))
+                    val closedEnd = activePlannedEndMs?.coerceAtMost(cueTimeMs) ?: cueTimeMs
+                    if (closedEnd - prevStart >= 10_000L) {
+                        appendMarker(AdBreakMarker(prevStart, closedEnd, AdBreakMarker.SOURCE_SCTE35))
+                    }
                     activeBreakStartMs = cueTimeMs
                     activePlannedEndMs = breakDurationMs?.let { cueTimeMs + it }
+                    activeEventId = eventId
                 } else {
                     // Repeated SCTE-35 out-of-network pre-roll cue for the same break:
                     // preserve the earliest break start and retain/extend the planned end.
@@ -506,18 +589,23 @@ class Scte35TsScanner(
                         breakDurationMs != null -> cueTimeMs + breakDurationMs
                         else -> prevPlannedEnd
                     }
+                    if (activeEventId == null && eventId != null) {
+                        activeEventId = eventId
+                    }
                 }
             } else {
                 activeBreakStartMs = cueTimeMs
                 activePlannedEndMs = breakDurationMs?.let { cueTimeMs + it }
+                activeEventId = eventId
             }
         } else {
             val prevStart = activeBreakStartMs
             if (prevStart != null && cueTimeMs - prevStart >= 10_000L) {
-                markers.add(AdBreakMarker(prevStart, cueTimeMs, AdBreakMarker.SOURCE_SCTE35))
+                appendMarker(AdBreakMarker(prevStart, cueTimeMs, AdBreakMarker.SOURCE_SCTE35))
             }
             activeBreakStartMs = null
             activePlannedEndMs = null
+            activeEventId = null
         }
     }
 
@@ -532,15 +620,8 @@ class Scte35TsScanner(
         if (secStart + totalLen > bufLimit) return false
         var crc = -1 // 0xFFFFFFFF
         for (idx in secStart until secStart + totalLen) {
-            val b = buf[idx].toInt() and 0xFF
-            for (bit in 7 downTo 0) {
-                val msb = (crc ushr 31) and 1
-                val inBit = (b ushr bit) and 1
-                crc = crc shl 1
-                if ((msb xor inBit) != 0) {
-                    crc = crc xor 0x04C11DB7
-                }
-            }
+            val tableIdx = ((crc ushr 24) xor (buf[idx].toInt() and 0xFF)) and 0xFF
+            crc = (crc shl 8) xor MPEG2_CRC32_TABLE[tableIdx]
         }
         return crc == 0
     }
@@ -628,11 +709,19 @@ class Scte35TsScanner(
         ptsAdj: Long,
         nowElapsedMs: Long,
     ) {
-        if (cmdOffset + 6 > secEnd) return
-        if (spliceCommandLength in 1..4) return
+        if (cmdOffset + 5 > secEnd) return
+        if (spliceCommandLength != 0x0FFF && spliceCommandLength < 5) return
 
+        val spliceEventId = ((pkt[cmdOffset].toLong() and 0xFFL) shl 24) or
+            ((pkt[cmdOffset + 1].toLong() and 0xFFL) shl 16) or
+            ((pkt[cmdOffset + 2].toLong() and 0xFFL) shl 8) or
+            (pkt[cmdOffset + 3].toLong() and 0xFFL)
         val cancelFlag = (pkt[cmdOffset + 4].toInt() and 0x80) != 0
-        if (cancelFlag) return
+        if (cancelFlag) {
+            cancelActiveBreak(spliceEventId)
+            return
+        }
+        if (cmdOffset + 6 > secEnd) return
         val flags = pkt[cmdOffset + 5].toInt() and 0xFF
         val outOfNetwork = (flags and 0x80) != 0
         val programSpliceFlag = (flags and 0x40) != 0
@@ -675,7 +764,12 @@ class Scte35TsScanner(
         }
 
         val cueTimeMs = resolveCueTimeMs(splicePts90k, ptsAdj, nowElapsedMs)
-        recordTransition(outOfNetwork = outOfNetwork, cueTimeMs = cueTimeMs, breakDurationMs = breakDurationMs)
+        recordTransition(
+            outOfNetwork = outOfNetwork,
+            cueTimeMs = cueTimeMs,
+            breakDurationMs = breakDurationMs,
+            eventId = spliceEventId,
+        )
     }
 
     private fun parseTimeSignal(
@@ -688,6 +782,8 @@ class Scte35TsScanner(
     ) {
         val parsed = parseSpliceTimePts90k(pkt, cmdOffset, secEnd) ?: return
         val splicePts90k = parsed.first
+        val minCmdLen = parsed.second - cmdOffset
+        if (spliceCommandLength != 0x0FFF && spliceCommandLength < minCmdLen) return
         val descLenOffset = if (spliceCommandLength != 0x0FFF) cmdOffset + spliceCommandLength else parsed.second
         if (descLenOffset + 2 > secEnd) return
         val descLoopLen = ((pkt[descLenOffset].toInt() and 0xFF) shl 8) or (pkt[descLenOffset + 1].toInt() and 0xFF)
@@ -702,14 +798,20 @@ class Scte35TsScanner(
             val nextDesc = body + len
             if (nextDesc > dLimit) break
             // segmentation_descriptor (tag = 0x02, identifier = "CUEI")
-            if (tag == 0x02 && len >= 12 &&
+            if (tag == 0x02 && len >= 9 &&
                 pkt[body].toInt() == 'C'.code &&
                 pkt[body + 1].toInt() == 'U'.code &&
                 pkt[body + 2].toInt() == 'E'.code &&
                 pkt[body + 3].toInt() == 'I'.code
             ) {
+                val segEventId = ((pkt[body + 4].toLong() and 0xFFL) shl 24) or
+                    ((pkt[body + 5].toLong() and 0xFFL) shl 16) or
+                    ((pkt[body + 6].toLong() and 0xFFL) shl 8) or
+                    (pkt[body + 7].toLong() and 0xFFL)
                 val cancel = (pkt[body + 8].toInt() and 0x80) != 0
-                if (!cancel && body + 10 < nextDesc) {
+                if (cancel) {
+                    cancelActiveBreak(segEventId)
+                } else if (len >= 12 && body + 10 < nextDesc) {
                     val segFlags = pkt[body + 9].toInt() and 0xFF
                     val programSegFlag = (segFlags and 0x80) != 0
                     val durationFlag = (segFlags and 0x40) != 0
@@ -738,9 +840,19 @@ class Scte35TsScanner(
                             val segTypeId = pkt[c].toInt() and 0xFF
                             when (segTypeId) {
                                 0x22, 0x30, 0x32, 0x34, 0x36 ->
-                                    recordTransition(outOfNetwork = true, cueTimeMs = cueTimeMs, breakDurationMs = segDurationMs)
+                                    recordTransition(
+                                        outOfNetwork = true,
+                                        cueTimeMs = cueTimeMs,
+                                        breakDurationMs = segDurationMs,
+                                        eventId = segEventId,
+                                    )
                                 0x23, 0x31, 0x33, 0x35, 0x37 ->
-                                    recordTransition(outOfNetwork = false, cueTimeMs = cueTimeMs, breakDurationMs = null)
+                                    recordTransition(
+                                        outOfNetwork = false,
+                                        cueTimeMs = cueTimeMs,
+                                        breakDurationMs = null,
+                                        eventId = segEventId,
+                                    )
                             }
                         }
                     }
@@ -755,8 +867,17 @@ class Scte35TsScanner(
         private const val TS_SYNC_BYTE = 0x47
         private const val MAX_SCTE35_SECTION_BYTES = 4096
         private const val MAX_SCTE35_ASSEMBLERS = 4
+        private const val MAX_INTERMEDIATE_MARKERS = 256
         private const val PTS_MASK = 0x1FFFFFFFFL
         private const val PTS_MODULO = 0x200000000L
         private const val NO_PTS = -1L
+
+        private val MPEG2_CRC32_TABLE: IntArray = IntArray(256) { i ->
+            var c = i shl 24
+            repeat(8) {
+                c = if ((c and Int.MIN_VALUE) != 0) (c shl 1) xor 0x04C11DB7 else (c shl 1)
+            }
+            c
+        }
     }
 }

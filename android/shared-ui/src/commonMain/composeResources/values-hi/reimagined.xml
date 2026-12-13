@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="re_ui_layout">इंटरफ़ेस</string>
+    <string name="re_ui_classic">क्लासिक</string>
+    <string name="re_ui_display">डिस्प्ले पैनल</string>
+    <string name="re_ui_light">हल्का</string>
+    <string name="re_ui_dark">गहरा</string>
+    <string name="re_ui_live_tv">लाइव टीवी</string>
+</resources>

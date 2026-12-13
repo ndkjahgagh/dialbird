@@ -1,5 +1,6 @@
 ﻿package com.dialbird.app.sports
 
+import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
@@ -73,7 +74,7 @@ class SportsChannelMatcher(
                 if (ch.callSign.isNotEmpty()) {
                     csTmp.getOrPut(ch.callSign.uppercase()) { mutableListOf() }.add(ch)
                 }
-                if (ch.network.isNotEmpty() && (mbTmp[ch.channelId] ?: ch.bucket) != "Live Events") {
+                if (ch.visibility != "hidden_pool" && ch.network.isNotEmpty() && (mbTmp[ch.channelId] ?: ch.bucket) != "Live Events") {
                     val cNet = SmartChannelMapper.canonicalizeBroadcastNetwork(ch.network)
                     netTmp.getOrPut(cNet) { mutableListOf() }.add(ch)
                 }
@@ -343,7 +344,7 @@ class SportsChannelMatcher(
             val csUp = ch.callSign.uppercase()
 
             // 1 & 2. Competing Team Home-DMA Station Check
-            if (csUp.isNotEmpty() && csUp in allTeamCallSigns) {
+            if (ch.visibility != "hidden_pool" && csUp.isNotEmpty() && csUp in allTeamCallSigns) {
                 teamPrio = allTeamCallSigns[csUp] ?: 1
                 if (epgState == "confirmed") {
                     confidence = "confirmed_xmltv"
@@ -352,9 +353,15 @@ class SportsChannelMatcher(
                 } else if (csUp in localCallSignMeta && epgState != "contradicted") {
                     val (listedNet, metaPrio) = localCallSignMeta.getValue(csUp)
                     teamPrio = metaPrio
-                    if (ch.network.isEmpty() || ch.network == listedNet || listedNet in ch.normBlob) {
+                    val listedNetPadded = SmartChannelMapper.normalizeSearchBlob(listedNet)
+                        .takeIf { it.isNotEmpty() }
+                        ?.let { " $it " }
+                    if (ch.network.isEmpty() ||
+                        SmartChannelMapper.canonicalizeBroadcastNetwork(ch.network) == listedNet ||
+                        (listedNetPadded != null && listedNetPadded in ch.paddedBlob)
+                    ) {
                         confidence = "inferred_home_dma"
-                        rankTier = 2
+                        rankTier = 4
                         badge = "Home Market (Inferred)"
                     }
                 }
@@ -373,7 +380,7 @@ class SportsChannelMatcher(
                     badge = "Verified EPG"
                 } else if (epgState != "contradicted") {
                     confidence = "inferred_home_dma"
-                    rankTier = 2
+                    rankTier = 4
                     badge = "Home Market (Inferred)"
                 }
             }
@@ -444,12 +451,10 @@ class SportsChannelMatcher(
                 }
             }
 
-            if (epgState == "confirmed") {
+            if (confidence != null && epgState == "confirmed") {
                 confidence = "confirmed_xmltv"
                 rankTier = 1
                 badge = "Verified EPG"
-            } else if (confidence == "inferred_home_dma") {
-                rankTier = 4
             }
             if (confidence == null || epgState == "contradicted") continue
 
@@ -489,46 +494,45 @@ class SportsChannelMatcher(
             )
         }
 
-        scoredCandidates.sortWith(
-            Comparator { a, b ->
-                var c = a.hTier.compareTo(b.hTier)
-                if (c != 0) return@Comparator c
-                c = a.rankTier.compareTo(b.rankTier)
-                if (c != 0) return@Comparator c
-                c = a.teamPrio.compareTo(b.teamPrio)
-                if (c != 0) return@Comparator c
-                c = a.srcPrio.compareTo(b.srcPrio)
-                if (c != 0) return@Comparator c
-                c = a.isStandby.compareTo(b.isStandby)
-                if (c != 0) return@Comparator c
-                c = b.channel.fpsTier.compareTo(a.channel.fpsTier)
-                if (c != 0) return@Comparator c
-                c = b.channel.heightPx.compareTo(a.channel.heightPx)
-                if (c != 0) return@Comparator c
-                c = a.failCnt.compareTo(b.failCnt)
-                if (c != 0) return@Comparator c
-                String.CASE_INSENSITIVE_ORDER.compare(a.channel.title, b.channel.title)
-            }
-        )
+        val scoredComparator = Comparator<ScoredFeed> { a, b ->
+            var c = a.hTier.compareTo(b.hTier)
+            if (c != 0) return@Comparator c
+            c = a.rankTier.compareTo(b.rankTier)
+            if (c != 0) return@Comparator c
+            c = a.teamPrio.compareTo(b.teamPrio)
+            if (c != 0) return@Comparator c
+            c = a.srcPrio.compareTo(b.srcPrio)
+            if (c != 0) return@Comparator c
+            c = a.isStandby.compareTo(b.isStandby)
+            if (c != 0) return@Comparator c
+            c = b.channel.fpsTier.compareTo(a.channel.fpsTier)
+            if (c != 0) return@Comparator c
+            c = b.channel.heightPx.compareTo(a.channel.heightPx)
+            if (c != 0) return@Comparator c
+            c = a.failCnt.compareTo(b.failCnt)
+            if (c != 0) return@Comparator c
+            String.CASE_INSENSITIVE_ORDER.compare(a.channel.title, b.channel.title)
+        }
+        scoredCandidates.sortWith(scoredComparator)
 
-        val feeds = mutableListOf<GameFeedOption>()
-        val matchedChannels = mutableListOf<Pair<ChannelEntity, GameFeedOption>>()
+        val combinedScored = mutableListOf<ScoredFeed>()
         val seenIds = HashSet<String>()
         for (item in scoredCandidates) {
             if (!seenIds.add(item.channel.channelId)) continue
-            feeds.add(item.feed)
-            matchedChannels.add(item.channel to item.feed)
-            if (feeds.size >= 18) break
+            combinedScored.add(item)
+            if (combinedScored.size >= 18) break
         }
 
-        if (feeds.size < 18 && matchedChannels.isNotEmpty()) {
-            val seenAltKeys = matchedChannels.map { (c, _) -> c.canonicalKey to c.sourceId }.toHashSet()
-            val candidatePeers = ArrayList<Pair<ChannelEntity, GameFeedOption>>()
+        val resolvedPeerPrograms = HashMap<String, List<EpgProgramEntity>>()
+        if (combinedScored.isNotEmpty() && (combinedScored.size < 18 || combinedScored.first().hTier > 0)) {
+            val healthSnapshot = feedHealthStore.healthSnapshot(nowMs)
+            val seenAltKeys = combinedScored.map { it.channel.canonicalKey to it.channel.sourceId }.toHashSet()
+            val candidatePeers = ArrayList<Pair<ChannelEntity, ScoredFeed>>()
             val peerIdsSeen = HashSet(seenIds)
-            for ((baseCh, baseFeed) in matchedChannels.take(4)) {
-                for (peer in index.getFailoverPeers(baseCh, peerIdsSeen)) {
+            for (baseScored in combinedScored.take(4)) {
+                for (peer in index.getFailoverPeers(baseScored.channel, peerIdsSeen, healthTiers = healthSnapshot)) {
                     if (peerIdsSeen.add(peer.channelId)) {
-                        candidatePeers.add(peer to baseFeed)
+                        candidatePeers.add(peer to baseScored)
                     }
                 }
             }
@@ -538,7 +542,7 @@ class SportsChannelMatcher(
             } else {
                 emptyMap()
             }
-            for ((peer, baseFeed) in candidatePeers) {
+            for ((peer, baseScored) in candidatePeers) {
                 seenIds.add(peer.channelId)
                 val pKey = peer.canonicalKey to peer.sourceId
                 if (pKey in seenAltKeys) continue
@@ -547,10 +551,13 @@ class SportsChannelMatcher(
                 } else {
                     programsFor(peer)
                 }
+                resolvedPeerPrograms[peer.channelId] = peerProgs
                 val peerEpg = epgStatusForChannel(peerProgs, game.startTs, eventTitle, epgMatchupPairs)
                 if (peerEpg == "contradicted") continue
                 seenAltKeys.add(pKey)
-                val (hTier, _) = feedHealthStore.healthTier(peer.channelId, nowMs)
+                val baseFeed = baseScored.feed
+                val (hTier, failCnt) = healthSnapshot[peer.channelId] ?: feedHealthStore.healthTier(peer.channelId, nowMs)
+                val srcPrio = index.sourcesById[peer.sourceId]?.priority ?: 100
                 val (altConf, altLabel, altRank) = if (peerEpg == "confirmed") {
                     Triple("confirmed_xmltv", "Verified EPG • Alt", 1)
                 } else {
@@ -558,41 +565,56 @@ class SportsChannelMatcher(
                     val baseBadge = if (baseFeed.badge == "Verified EPG") "Alternate Feed" else baseFeed.badge
                     Triple(c, "$baseBadge • Alt", maxOf(baseFeed.rankTier, 2))
                 }
-                feeds.add(
-                    GameFeedOption(
-                        channelId = peer.channelId,
-                        sourceId = peer.sourceId,
-                        title = peer.title,
-                        group = peer.rawGroup,
-                        bucket = peer.bucket,
-                        callSign = peer.callSign,
-                        network = peer.network,
-                        carriageConfidence = altConf,
-                        badge = altLabel,
+                combinedScored.add(
+                    ScoredFeed(
+                        channel = peer,
+                        feed = GameFeedOption(
+                            channelId = peer.channelId,
+                            sourceId = peer.sourceId,
+                            title = peer.title,
+                            group = peer.rawGroup,
+                            bucket = peer.bucket,
+                            callSign = peer.callSign,
+                            network = peer.network,
+                            carriageConfidence = altConf,
+                            badge = altLabel,
+                            rankTier = altRank,
+                            healthTier = hTier,
+                            fpsTier = peer.fpsTier,
+                            heightPx = peer.heightPx,
+                            hasCatchup = peer.hasCatchup,
+                        ),
+                        hTier = hTier,
                         rankTier = altRank,
-                        healthTier = hTier,
-                        fpsTier = peer.fpsTier,
-                        heightPx = peer.heightPx,
-                        hasCatchup = peer.hasCatchup,
-                    )
+                        teamPrio = baseScored.teamPrio,
+                        srcPrio = srcPrio,
+                        isStandby = 1,
+                        failCnt = failCnt,
+                    ),
                 )
-                if (feeds.size >= 18) break
             }
+            combinedScored.sortWith(scoredComparator)
         }
+
+        val finalScored = combinedScored.take(18)
+        val feeds = finalScored.map { it.feed }
 
         // Link Catch-Up or Sports Replay VOD for completed games
         var catchupChanId: String? = null
         var catchupProg: EpgProgramEntity? = null
         var matchedReplay: SportsReplayEntity? = null
         if (game.isCompleted && game.startTs > 0L) {
-            for ((ch, _) in matchedChannels) {
+            val nowSec = nowMs / 1000L
+            for (scored in finalScored) {
+                val ch = scored.channel
                 if (!ch.hasCatchup) continue
                 val winStart = game.startTs - 1800L
                 val winEnd = game.startTs + 14_400L
-                val progs = programsFor(ch).filter { it.endEpochSec > winStart && it.startEpochSec < winEnd }
+                val chProgs = resolvedPeerPrograms[ch.channelId] ?: programsFor(ch)
+                val progs = chProgs.filter { it.endEpochSec > winStart && it.startEpochSec < winEnd }
                 val hit = progs.firstOrNull { prog ->
-                    val pad = " ${prog.normBlob} "
-                    matchesEvent(pad, eventTitle, epgMatchupPairs)
+                    StreamUrlResolver.isCatchupAvailable(ch, prog, nowSec) &&
+                        matchesEvent(" ${prog.normBlob} ", eventTitle, epgMatchupPairs)
                 }
                 if (hit != null) {
                     catchupChanId = ch.channelId
@@ -622,7 +644,7 @@ class SportsChannelMatcher(
         teamSpecificToks: List<String>,
     ): SportsReplayEntity? {
         if (homePadded.isEmpty() && awayPadded.isEmpty() && teamSpecificToks.isEmpty()) return null
-                val gameDate = if (game.startTs > 0L) {
+        val gameDate = if (game.startTs > 0L) {
             Instant.fromEpochSeconds(game.startTs).toLocalDateTime(TimeZone.currentSystemDefault()).date
         } else {
             null
@@ -685,7 +707,7 @@ class SportsChannelMatcher(
     ): Triple<Map<String, List<String>>, List<String>, Int> {
         for (mt in myTeams) {
             for (lg in mt.leagues) {
-                if (lg.leagueKey == league && lg.espnId == team.espnId) {
+                if (lg.leagueKey == league && lg.espnId.isNotBlank() && lg.espnId == team.espnId) {
                     return Triple(mt.homeDmaCallSigns, mt.rsnKeywords, 0)
                 }
             }

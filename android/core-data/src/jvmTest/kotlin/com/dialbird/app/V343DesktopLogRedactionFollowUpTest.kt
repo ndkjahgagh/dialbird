@@ -49,6 +49,51 @@ class V343DesktopLogRedactionFollowUpTest {
     }
 
     @Test
+    fun jsonQuotedPasswordsAndPinsAreRedacted() {
+        val out = redact(
+            """payload={"password": "my secret pass 99", "pin": "246810", "passwd": 'quoted pw 7', "action": "save"}""",
+        )
+        assertFalse(out.contains("my secret pass 99"), out)
+        assertFalse(out.contains("246810"), out)
+        assertFalse(out.contains("quoted pw 7"), out)
+        assertTrue(out.contains(""""action": "save""""), out)
+    }
+
+    @Test
+    fun plexEmbyMediaBrowserAndApiKeyTokensAreRedactedAcrossFormats() {
+        val out = redact(
+            "headers:\n" +
+                "X-Plex-Token: plexTokSecret11\n" +
+                "X-Emby-Token: embyTokSecret22\n" +
+                "X-MediaBrowser-Token: mbTokSecret33\n" +
+                "X-Api-Key: apiKeySecret44\n" +
+                "url=https://plex.example.invalid/library/sections?view=all&X-Plex-Token=plexQuery55&pin=9876\n" +
+                """json={"X-Plex-Token":"plexJson66","X-Emby-Token":"embyJson77","X-Api-Key":"apiJson88"}""" + "\n" +
+                "map={X-Plex-Token=plexMap99, X-Emby-Token=embyMap00, User-Agent=Dialbird}\n" +
+                "pipe=https://example.invalid/v.m3u8|User-Agent=Dialbird&X-Plex-Token=plexPipe12&X-Api-Key=apiPipe34",
+        )
+        for (secret in listOf(
+            "plexTokSecret11",
+            "embyTokSecret22",
+            "mbTokSecret33",
+            "apiKeySecret44",
+            "plexQuery55",
+            "9876",
+            "plexJson66",
+            "embyJson77",
+            "apiJson88",
+            "plexMap99",
+            "embyMap00",
+            "plexPipe12",
+            "apiPipe34",
+        )) {
+            assertFalse(out.contains(secret), "$secret leaked in: $out")
+        }
+        assertTrue(out.contains("view=all"), out)
+        assertTrue(out.contains("User-Agent=Dialbird"), out)
+    }
+
+    @Test
     fun rootThreeSegmentXtreamLiveUrlsAreRedacted() {
         val out = redact("open failed: http://example.invalid:8080/alice77/hunter22/12345.ts (HTTP 403)")
         assertFalse(out.contains("alice77"), out)
@@ -168,6 +213,22 @@ class V343DesktopLogRedactionFollowUpTest {
     }
 
     @Test
+    fun stderrTeeSplitsOversizedLineAtBoundaryWithoutLeakingBoundaryCredential() {
+        val original = ByteArrayOutputStream()
+        val logged = mutableListOf<String>()
+        val tee = StderrLineTee(original, Charsets.UTF_8) { logged += it }
+        val out = PrintStream(tee, true, Charsets.UTF_8)
+        // Place a whitespace-delimited credential right across the 16 KiB boundary.
+        val pad = "a".repeat(16_370)
+        out.println("$pad password=BoundarySecret99 tail")
+        out.flush()
+        val forwarded = original.toString(Charsets.UTF_8)
+        assertFalse(forwarded.contains("BoundarySecret99"), "boundary split must not cleave and leak credentials")
+        assertTrue(logged.none { it.contains("BoundarySecret99") }, "logged chunks must not leak credentials")
+        assertTrue(forwarded.contains("password=***"), "redacted credential token must still appear intact")
+    }
+
+    @Test
     fun uncaughtExceptionTraceOnTheOriginalStderrIsRedacted() {
         val root = Files.createTempDirectory("dialbird-crash-redact").toFile().also { tempDirs += it }
         val captured = ByteArrayOutputStream()
@@ -201,7 +262,9 @@ class V343DesktopLogRedactionFollowUpTest {
         assertEquals("dvr-agent-worker-record", DesktopDiagnosticsLogging.agentWorkerLogBaseName("RECORD"))
         assertEquals("dvr-agent-worker-recover", DesktopDiagnosticsLogging.agentWorkerLogBaseName("recover"))
         assertEquals("dvr-agent-worker-worker", DesktopDiagnosticsLogging.agentWorkerLogBaseName("%/"))
-        assertTrue(DesktopDiagnosticsLogging.WORKER_FILE_COUNT * DesktopDiagnosticsLogging.WORKER_LIMIT_BYTES <
-            DesktopDiagnosticsLogging.DEFAULT_FILE_COUNT * DesktopDiagnosticsLogging.DEFAULT_LIMIT_BYTES)
+        assertTrue(
+            DesktopDiagnosticsLogging.WORKER_FILE_COUNT * DesktopDiagnosticsLogging.WORKER_LIMIT_BYTES <
+                DesktopDiagnosticsLogging.DEFAULT_FILE_COUNT * DesktopDiagnosticsLogging.DEFAULT_LIMIT_BYTES,
+        )
     }
 }

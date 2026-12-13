@@ -1,6 +1,7 @@
 package com.dialbird.app.vm.core
 
 import android.app.Application
+import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
 import com.dialbird.app.data.config.CommercialSkipMode
@@ -64,8 +65,15 @@ class AndroidDvrPlatform(
     }
 
     override fun stopRecordingService(recordingId: String) {
-        runCatching {
-            app.startService(RecordingScheduler.service(app, RecordingScheduler.STOP, recordingId))
+        // Android 8+ rejects startService() when the app is in the background; signal the active
+        // in-process RecordingService directly and only fall back to stopService() when safe.
+        if (RecordingService.requestStop(recordingId)) {
+            return
+        }
+        if (!RecordingService.hasRunningRecordings()) {
+            runCatching {
+                app.stopService(Intent(app, RecordingService::class.java))
+            }
         }
     }
 
@@ -129,8 +137,10 @@ class AndroidDvrPlatform(
     }
 }
 
-class CredentialSmbDvrSecretStore(private val store: CredentialStore) : SmbDvrSecretStore {
-    override fun getSmbDvrConfig(): SmbDvrConfig = store.getSmbDvrConfig()
-    override fun setSmbDvrConfig(config: SmbDvrConfig) = store.setSmbDvrConfig(config)
-    override fun clearSmbDvrConfig() = store.clearSmbDvrConfig()
+class CredentialSmbDvrSecretStore(private val storeProvider: () -> CredentialStore) : SmbDvrSecretStore {
+    constructor(store: CredentialStore) : this({ store })
+
+    override fun getSmbDvrConfig(): SmbDvrConfig = storeProvider().getSmbDvrConfig()
+    override fun setSmbDvrConfig(config: SmbDvrConfig) = storeProvider().setSmbDvrConfig(config)
+    override fun clearSmbDvrConfig() = storeProvider().clearSmbDvrConfig()
 }

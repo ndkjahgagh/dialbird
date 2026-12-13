@@ -12,6 +12,7 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.coroutines.CancellationException
+import okio.IOException
 
 /**
  * Pure, deterministic playback planner for Plex items across all 5 branches:
@@ -39,7 +40,9 @@ class PlexPlaybackPlanner(
                     registerWithSyncRequests = false,
                 ),
             )
-            check(response.code in 200..299) { "Plex decision returned HTTP ${response.code}" }
+            if (response.code !in 200..299) {
+                throw PlexHttpException(response.code, "Plex decision returned HTTP ${response.code}")
+            }
             PlexClient.parseTranscodeDecisionResponse(response.bodyText)
         },
     )
@@ -65,6 +68,7 @@ class PlexPlaybackPlanner(
         deviceCapabilities: DeviceCapabilitySnapshot? = null,
         ffmpegAudioAvailable: Boolean = true,
         subtitlePolicy: PlexSubtitlePolicy = PlexSubtitlePolicy.CLIENT_SIDE_NEVER_BURN,
+        includeTokenInQuery: Boolean = false,
     ): PlexPlaybackPlan {
         // 1. Offline completed file -> zero network
         val offlinePath = localOfflinePath?.trim().orEmpty()
@@ -111,7 +115,8 @@ class PlexPlaybackPlanner(
             deviceName = deviceName,
             playbackId = playbackId,
         )
-        val directHttpUrl = PlexClient.buildDirectFileUrl(baseUrl, mediaPart.key, token)
+        val queryToken = if (includeTokenInQuery) token else ""
+        val directHttpUrl = PlexClient.buildDirectFileUrl(baseUrl, mediaPart.key, queryToken)
         val smbTarget = if (activeRoute.tier == PlexRouteTier.LAN_SMB) {
             PlexEndpointRacer.resolveSmbTarget(config, baseUrl, mediaPart.file)
         } else {
@@ -127,7 +132,7 @@ class PlexPlaybackPlanner(
         val effectiveSubtitleStreamId = selectedSubtitleStreamId
             ?: mediaPart.streams.firstOrNull { it.isSubtitle && it.selected && it.id > 0L }?.id
         val clientSubtitles = if (effectiveSubtitleStreamId == 0L) emptyList() else {
-            applySubtitleSelection(buildClientSideSubtitles(baseUrl, mediaPart, token), effectiveSubtitleStreamId)
+            applySubtitleSelection(buildClientSideSubtitles(baseUrl, mediaPart, queryToken), effectiveSubtitleStreamId)
         }
         // A server default or a forced flag alone must never change the video stream.
         val forcedBurnStreamId = selectedSubtitleStreamId?.takeIf { id ->
@@ -179,6 +184,7 @@ class PlexPlaybackPlanner(
                 device = device,
                 deviceName = deviceName,
                 playbackId = playbackId,
+                includeTokenInQuery = includeTokenInQuery,
             )
 
             PlexPlaybackMode.CONTROLLED_TRANSCODE -> buildControlledTranscodePlan(
@@ -206,6 +212,7 @@ class PlexPlaybackPlanner(
                 device = device,
                 deviceName = deviceName,
                 playbackId = playbackId,
+                includeTokenInQuery = includeTokenInQuery,
             )
 
             PlexPlaybackMode.AUTO -> planAuto(
@@ -237,6 +244,7 @@ class PlexPlaybackPlanner(
                 device = device,
                 deviceName = deviceName,
                 playbackId = playbackId,
+                includeTokenInQuery = includeTokenInQuery,
             )
         }
         return plan.copy(
@@ -274,6 +282,7 @@ class PlexPlaybackPlanner(
         playbackId: String,
         deviceCapabilities: DeviceCapabilitySnapshot? = null,
         ffmpegAudioAvailable: Boolean = true,
+        includeTokenInQuery: Boolean = false,
     ): PlexPlaybackPlan {
         val withinWanCap = route.tier != PlexRouteTier.WAN ||
             config.remoteMaxBitrateKbps <= 0 ||
@@ -306,6 +315,7 @@ class PlexPlaybackPlanner(
                     headers = headers,
                     allowPrivateLan = allowPrivateLan,
                     failOpen = true,
+                    includeTokenInQuery = includeTokenInQuery,
                 )
             } else {
                 null
@@ -359,10 +369,14 @@ class PlexPlaybackPlanner(
                     deviceName = deviceName,
                     playbackId = playbackId,
                     playbackMode = PlexPlaybackMode.AUTO,
+                    includeTokenInQuery = includeTokenInQuery,
                 )
             }
             if (directStreamAttempt.isSuccess) {
                 return directStreamAttempt.getOrThrow()
+            }
+            directStreamAttempt.exceptionOrNull()?.let { err ->
+                if (isAuthError(err)) throw err
             }
         }
 
@@ -392,6 +406,7 @@ class PlexPlaybackPlanner(
             deviceName = deviceName,
             playbackId = playbackId,
             playbackMode = PlexPlaybackMode.AUTO,
+            includeTokenInQuery = includeTokenInQuery,
         )
     }
 
@@ -462,6 +477,7 @@ class PlexPlaybackPlanner(
         playbackMode: PlexPlaybackMode = PlexPlaybackMode.FORCE_DIRECT_STREAM,
         deviceCapabilities: DeviceCapabilitySnapshot? = null,
         ffmpegAudioAvailable: Boolean = true,
+        includeTokenInQuery: Boolean = false,
     ): PlexPlaybackPlan {
         val decision = evaluateDecision(
             deviceCapabilities = deviceCapabilities,
@@ -486,6 +502,7 @@ class PlexPlaybackPlanner(
             headers = headers,
             allowPrivateLan = allowPrivateLan,
             failOpen = false,
+            includeTokenInQuery = includeTokenInQuery,
         ) ?: PlexTranscodeDecision()
         if (!decision.videoDecision.equals("copy", ignoreCase = true)) {
             throw PlexForceDirectStreamRejectedException(
@@ -495,11 +512,12 @@ class PlexPlaybackPlanner(
                     .ifBlank { decision.transcodeDecisionText },
             )
         }
+        val queryToken = if (includeTokenInQuery) token else ""
         val startUrl = PlexClient.buildTranscodeStartUrl(
             deviceCapabilities = deviceCapabilities,
             ffmpegAudioAvailable = ffmpegAudioAvailable,
             baseUrl = baseUrl,
-            token = token,
+            token = queryToken,
             clientIdentifier = clientId,
             sessionIdentifier = sessionIdentifier,
             ratingKey = item.ratingKey,
@@ -563,6 +581,7 @@ class PlexPlaybackPlanner(
         playbackMode: PlexPlaybackMode = PlexPlaybackMode.CONTROLLED_TRANSCODE,
         deviceCapabilities: DeviceCapabilitySnapshot? = null,
         ffmpegAudioAvailable: Boolean = true,
+        includeTokenInQuery: Boolean = false,
     ): PlexPlaybackPlan {
         val targetBitrateKbps = when {
             route.tier == PlexRouteTier.WAN && config.remoteMaxBitrateKbps > 0 && config.transcodeMaxBitrateKbps > 0 ->
@@ -574,7 +593,8 @@ class PlexPlaybackPlanner(
             else -> DEFAULT_TRANSCODE_BITRATE_KBPS
         }.coerceAtLeast(MIN_TRANSCODE_BITRATE_KBPS)
 
-        val decision = evaluateDecision(
+        // Fail closed when /decision fails so we never emit an unregistered start.m3u8 session.
+        var decision = evaluateDecision(
             deviceCapabilities = deviceCapabilities,
             ffmpegAudioAvailable = ffmpegAudioAvailable,
             baseUrl = baseUrl,
@@ -598,21 +618,58 @@ class PlexPlaybackPlanner(
             playbackId = playbackId,
             headers = headers,
             allowPrivateLan = allowPrivateLan,
-            failOpen = true,
-        )
+            failOpen = false,
+            includeTokenInQuery = includeTokenInQuery,
+        ) ?: throw IOException("Plex transcode /decision returned no response")
 
-        // Keep rendering locally if the server rejects the request or no decision is available.
+        // Keep rendering locally if the server declines forced burn-in.
         val confirmedBurn = forcedBurnStreamId?.takeIf {
-            decision != null && decision.generalDecisionCode < 2000 &&
+            decision.generalDecisionCode < 2000 &&
                 decision.subtitleDecision.equals("burn", ignoreCase = true)
         }
+        var effectiveSessionId = sessionIdentifier
+        var effectiveHeaders = headers
+        if (forcedBurnStreamId != null && confirmedBurn == null) {
+            // Subtitle parameters changed from burn -> none: rotate session ID and re-register /decision
+            // so start.m3u8 matches the server's registered transcode session.
+            effectiveSessionId = PlatformCrypto.generateUuid()
+            effectiveHeaders = headers + ("X-Plex-Session-Identifier" to effectiveSessionId)
+            decision = evaluateDecision(
+                deviceCapabilities = deviceCapabilities,
+                ffmpegAudioAvailable = ffmpegAudioAvailable,
+                baseUrl = baseUrl,
+                token = token,
+                clientId = clientId,
+                sessionIdentifier = effectiveSessionId,
+                ratingKey = item.ratingKey,
+                directPlay = false,
+                directStream = true,
+                maxVideoBitrateKbps = targetBitrateKbps,
+                controlledTranscode = true,
+                forcedBurnStreamId = null,
+                audioStreamId = selectedAudioStreamId,
+                mediaIndex = mediaIndex,
+                partIndex = partIndex,
+                location = location,
+                platform = platform,
+                platformVersion = platformVersion,
+                device = device,
+                deviceName = deviceName,
+                playbackId = playbackId,
+                headers = effectiveHeaders,
+                allowPrivateLan = allowPrivateLan,
+                failOpen = false,
+                includeTokenInQuery = includeTokenInQuery,
+            ) ?: throw IOException("Plex transcode /decision returned no response after subtitle fallback")
+        }
+        val queryToken = if (includeTokenInQuery) token else ""
         val startUrl = PlexClient.buildTranscodeStartUrl(
             deviceCapabilities = deviceCapabilities,
             ffmpegAudioAvailable = ffmpegAudioAvailable,
             baseUrl = baseUrl,
-            token = token,
+            token = queryToken,
             clientIdentifier = clientId,
-            sessionIdentifier = sessionIdentifier,
+            sessionIdentifier = effectiveSessionId,
             ratingKey = item.ratingKey,
             directPlay = false,
             directStream = true,
@@ -632,7 +689,7 @@ class PlexPlaybackPlanner(
         val effectiveTier = if (route.tier == PlexRouteTier.LAN_SMB) PlexRouteTier.LAN_HTTP else route.tier
         return PlexPlaybackPlan(
             ratingKey = item.ratingKey,
-            sessionIdentifier = sessionIdentifier,
+            sessionIdentifier = effectiveSessionId,
             playbackMode = playbackMode,
             routeTier = effectiveTier,
             primaryUrl = startUrl,
@@ -643,10 +700,10 @@ class PlexPlaybackPlanner(
             externalSubtitles = if (confirmedBurn == null) clientSubtitles else emptyList(),
             selectedAudioStreamId = selectedAudioStreamId,
             selectedSubtitleStreamId = selectedSubtitleStreamId,
-            bitrateKbps = decision?.bitrateKbps?.takeIf { it in 1..targetBitrateKbps } ?: targetBitrateKbps,
-            container = decision?.container?.ifBlank { "mpegts" } ?: "mpegts",
+            bitrateKbps = decision.bitrateKbps.takeIf { it in 1..targetBitrateKbps } ?: targetBitrateKbps,
+            container = decision.container.ifBlank { "mpegts" },
             allowPrivateLan = allowPrivateLan,
-            headers = headers,
+            headers = effectiveHeaders,
             playbackId = playbackId,
         )
     }
@@ -677,13 +734,15 @@ class PlexPlaybackPlanner(
         deviceCapabilities: DeviceCapabilitySnapshot? = null,
         ffmpegAudioAvailable: Boolean = true,
         forcedBurnStreamId: Long? = null,
+        includeTokenInQuery: Boolean = headers.keys.none { it.equals("X-Plex-Token", ignoreCase = true) },
     ): PlexTranscodeDecision? {
+        val queryToken = if (includeTokenInQuery) token else ""
         val decisionUrl = PlexClient.buildTranscodeDecisionUrl(
             forcedBurnStreamId = forcedBurnStreamId,
             deviceCapabilities = deviceCapabilities,
             ffmpegAudioAvailable = ffmpegAudioAvailable,
             baseUrl = baseUrl,
-            token = token,
+            token = queryToken,
             clientIdentifier = clientId,
             sessionIdentifier = sessionIdentifier,
             ratingKey = ratingKey,
@@ -705,9 +764,25 @@ class PlexPlaybackPlanner(
         return try {
             transcodeDecisionFetcher(decisionUrl, headers, allowPrivateLan)
         } catch (err: Throwable) {
-            if (err is CancellationException || !failOpen) throw err
+            if (err is CancellationException || !failOpen || isAuthError(err)) throw err
             null
         }
+    }
+
+    private fun isAuthError(err: Throwable): Boolean {
+        var cur: Throwable? = err
+        var depth = 0
+        while (cur != null && depth++ < 8) {
+            if (cur is PlexHttpException && (cur.statusCode == 401 || cur.statusCode == 403)) {
+                return true
+            }
+            val msg = cur.message.orEmpty()
+            if ("HTTP 401" in msg || "HTTP 403" in msg || "(401)" in msg || "(403)" in msg) {
+                return true
+            }
+            cur = cur.cause
+        }
+        return false
     }
 
     private fun shouldFallbackFromDirectPlay(decision: PlexTranscodeDecision?): Boolean {

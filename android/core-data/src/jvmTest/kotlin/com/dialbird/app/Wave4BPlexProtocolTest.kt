@@ -39,6 +39,7 @@ import okio.Path.Companion.toPath
 import org.junit.After
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -164,13 +165,13 @@ class Wave4BPlexProtocolTest {
         assertEquals(7_500, txPlan.bitrateKbps)
         assertEquals("mpegts", txPlan.container)
 
-        // CONTROLLED_TRANSCODE falls back safely if /decision returns HTTP error
+        // CONTROLLED_TRANSCODE fails closed if /decision returns HTTP error (no unregistered start.m3u8 session)
         decisionUrls.clear()
         failDecision = true
-        val txFallbackPlan = planner.planPlayback(cfg, item, route = lanRoute, modeOverride = PlexPlaybackMode.CONTROLLED_TRANSCODE)
-        assertTrue(txFallbackPlan.isTranscode)
+        assertFailsWith<IOException> {
+            planner.planPlayback(cfg, item, route = lanRoute, modeOverride = PlexPlaybackMode.CONTROLLED_TRANSCODE)
+        }
         assertEquals(1, decisionUrls.size)
-        assertEquals(8_000, txFallbackPlan.bitrateKbps)
 
         // AUTO over HTTP direct play invokes /decision with http/mkv profile and direct-plays when generalDecisionCode=1000
         decisionUrls.clear()
@@ -535,6 +536,7 @@ class Wave4BPlexProtocolTest {
                 serverAccessToken = "tok-b",
                 serverMachineId = "srv-B",
                 clientIdentifier = "cid-b",
+                ownerUserUuid = "u-admin",
             )
             val flushedB = PlexOfflineOutboxSyncer.flushPending(db, plexClient, cfgB, baseUrl, "Android", { now.get() })
             assertEquals(2, flushedB) // ratingKey 200 (deduped group) + ratingKey 201 (conflict-resolved)

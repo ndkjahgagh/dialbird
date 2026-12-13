@@ -38,24 +38,6 @@ import javax.net.ssl.X509TrustManager
 
 class LanDvrCompanionServerSecurityAndMdnsTest {
 
-    private fun createPinnedClient(expectedFp: String): OkHttpClient {
-        val tm = object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-                val cert = chain?.firstOrNull() ?: throw SecurityException("Missing cert")
-                if (!PairingTls.certificateFingerprint(cert).equals(expectedFp, ignoreCase = true)) {
-                    throw SecurityException("Fingerprint mismatch")
-                }
-            }
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-        }
-        val ctx = SSLContext.getInstance("TLS").apply { init(null, arrayOf(tm), null) }
-        return OkHttpClient.Builder()
-            .sslSocketFactory(ctx.socketFactory, tm)
-            .hostnameVerifier(HostnameVerifier { _, _ -> true })
-            .build()
-    }
-
     @Test
     fun enforcesBothCertAndBearerWhenCertBoundAndBearerOnlyWhenUnbound() {
         val tempDir = java.nio.file.Files.createTempDirectory("dialbird-companion-auth-").toFile()

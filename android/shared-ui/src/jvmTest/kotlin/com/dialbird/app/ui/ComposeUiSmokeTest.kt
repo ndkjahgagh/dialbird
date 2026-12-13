@@ -13,34 +13,12 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
-import com.dialbird.app.DialbirdStore
 import com.dialbird.app.NavSection
-import com.dialbird.app.data.config.InMemoryPreferencesStore
-import com.dialbird.app.data.config.InMemorySecretStore
-import com.dialbird.app.data.config.ParentalControls
-import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.db.ChannelEntity
-import com.dialbird.app.data.db.ClassificationMode
-import com.dialbird.app.data.db.DialbirdDatabase
-import com.dialbird.app.data.db.PlaylistSourceEntity
-import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.mapping.CountryFilterMode
-import com.dialbird.app.player.BroadcastLoudnessMode
-import com.dialbird.app.player.StreamDiagnosticsSnapshot
-import com.dialbird.app.player.TrackType
-import com.dialbird.app.player.VideoDecoderMode
-import com.dialbird.app.player.api.PlaybackEngine
-import com.dialbird.app.player.api.PlaybackEngineListener
-import com.dialbird.app.player.api.PlayerSlotHandle
-import com.dialbird.app.player.api.PlayerSlotState
-import com.dialbird.app.player.api.SlotPlaybackConfig
-import com.dialbird.app.player.api.SlotPlaybackStatus
-import com.dialbird.app.sports.EspnFetchSnapshot
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.HybridTvOledPalette
 import com.dialbird.app.ui.theme.LocalIsTvDevice
-import com.dialbird.app.vm.core.EspnFetcher
-import com.dialbird.app.vm.core.JvmStorePlatformHost
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.channels
 import com.dialbird.shared.ui.generated.resources.common_syncing_clock
@@ -52,24 +30,7 @@ import com.dialbird.shared.ui.generated.resources.plex_sans_medium
 import com.dialbird.shared.ui.generated.resources.plex_sans_regular
 import com.dialbird.shared.ui.generated.resources.plex_sans_semibold
 import com.dialbird.shared.ui.generated.resources.settings_country_filter_title
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
-import kotlinx.coroutines.test.setMain
-import kotlinx.coroutines.withTimeout
 import org.jetbrains.compose.resources.getPluralString
 import org.jetbrains.compose.resources.getString
 import org.junit.Assert.assertEquals
@@ -78,63 +39,10 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.nio.file.Files
 import java.util.Locale
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.Executors
 
-@OptIn(ExperimentalTestApi::class, ExperimentalCoroutinesApi::class)
+@OptIn(ExperimentalTestApi::class)
 class ComposeUiSmokeTest {
-
-    private class StubPlaybackEngine : PlaybackEngine {
-        private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
-        private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
-        override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
-
-        override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
-            override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
-                _slots.update { cur ->
-                    cur + (
-                        slotId to PlayerSlotState(
-                            slotId = slotId,
-                            channelId = config.channelId,
-                            isLive = config.isLive,
-                            isMultiView = config.isMultiView,
-                            status = SlotPlaybackStatus.READY,
-                            playWhenReady = config.playWhenReady,
-                            isPlaying = config.playWhenReady,
-                        )
-                        )
-                }
-            }
-
-            override fun play() {}
-            override fun pause() {}
-            override fun seekTo(positionMs: Long) {}
-            override fun stop() {}
-            override fun setVolume(volume: Float) {}
-            override fun setPlaybackSpeed(speed: Float) {}
-            override fun setAudioDelayMs(delayMs: Long) {}
-            override fun setLoudnessMode(mode: BroadcastLoudnessMode) {}
-            override fun selectTrack(type: TrackType, trackId: String?) {}
-            override fun setVideoDecoderOverride(mode: VideoDecoderMode?) {}
-            override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot.EMPTY
-        }
-
-        override fun releaseSlot(slotId: Int) {
-            _slots.update { it - slotId }
-        }
-
-        override fun supportsSoftwareVideoDecoder(): Boolean = false
-        override fun recommendedMaxMultiViewSlots(): Int = 2
-        override fun addListener(listener: PlaybackEngineListener) {
-            listeners.addIfAbsent(listener)
-        }
-
-        override fun removeListener(listener: PlaybackEngineListener) {
-            listeners.remove(listener)
-        }
-    }
 
     @Test
     fun allSevenLocalesResolveComposeResourcesCleanly() = runBlocking {
@@ -191,75 +99,21 @@ class ComposeUiSmokeTest {
 
     @Test
     fun watchNowHomeAndDialbirdRootRenderOnJvmHeadlessUiTest() = runComposeUiTest {
-        val originalLocale = Locale.getDefault()
-        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-ui-smoke-main") }
-        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
-        var tempDir: java.io.File? = null
-        var db: DialbirdDatabase? = null
-        var parentScope: CoroutineScope? = null
-        var store: DialbirdStore? = null
-        try {
-            Locale.setDefault(Locale.ENGLISH)
-            Dispatchers.setMain(mainDispatcher)
-            val createdDir = Files.createTempDirectory("dialbird-shared-ui-smoke-").toFile().also { tempDir = it }
-            val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db")).also { db = it }
-            val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
-            runBlocking {
-                openedDb.playlistSourceDao().upsert(
-                    PlaylistSourceEntity(
-                        id = "src-smoke",
-                        name = "Example Source",
-                        sourceType = SourceType.M3U_PLAYLIST.name,
-                        classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
-                        maxConnections = 2,
-                        enabled = true,
-                    ),
-                )
-                openedDb.channelDao().insertBatch(
-                    listOf(
-                        ChannelEntity(
-                            channelId = "ch-news-1",
-                            sourceId = "src-smoke",
-                            streamRef = "https://example.invalid/live/news1.m3u8",
-                            title = "Example News HD",
-                            visibility = "visible",
-                        ),
-                    ),
-                )
-            }
-
-            val prefs = InMemoryPreferencesStore().apply {
-                edit(commit = true) { putBoolean("onboarding_completed", true) }
-            }
-            val noOpEspn = EspnFetcher { _, _, _, _, _ ->
-                EspnFetchSnapshot(
-                    scoreboardEventsByLeague = emptyMap(),
-                    teamSchedules = emptyMap(),
-                    allEvents = emptyList(),
-                    scoresStale = false,
-                    lastSuccessEpochSec = 0.0,
-                )
-            }
-            val createdStore = DialbirdStore(
-                parentScope = activeScope,
-                prefs = prefs,
-                parental = ParentalControls(prefs),
-                secretStore = InMemorySecretStore(),
-                dbProvider = { openedDb },
-                playbackEngine = StubPlaybackEngine(),
-                storePlatform = JvmStorePlatformHost(),
-                espnFetcher = noOpEspn,
-                mainImmediate = mainDispatcher,
-            )
-            store = createdStore
-
-            runBlocking {
-                withTimeout(10_000) {
-                    createdStore.uiState.first { st ->
-                        st.visibleChannels.any { it.channelId == "ch-news-1" }
-                    }
-                }
-            }
+        withTestDialbirdStore(
+            channels = listOf(
+                ChannelEntity(
+                    channelId = "ch-news-1",
+                    sourceId = "src-smoke",
+                    streamRef = "https://example.invalid/live/news1.m3u8",
+                    title = "Example News HD",
+                    visibility = "visible",
+                ),
+            ),
+            sourceId = "src-smoke",
+            sourceName = "Example Source",
+            threadName = "dialbird-ui-smoke-main",
+            tempDirPrefix = "dialbird-shared-ui-smoke-",
+        ) { createdStore, _ ->
             createdStore.setCountryFilterMode(CountryFilterMode.EXCLUDE_SELECTED)
             assertEquals(CountryFilterMode.EXCLUDE_SELECTED, createdStore.uiState.value.countryFilterMode)
 
@@ -309,18 +163,6 @@ class ComposeUiSmokeTest {
                     .fetchSemanticsNodes().isNotEmpty()
             }
             onAllNodesWithText("TV Guide", substring = true)[0].assertExists()
-        } finally {
-            store?.onCleared()
-            runBlocking {
-                withContext(NonCancellable) {
-                    parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
-                }
-            }
-            runCatching { db?.close() }
-            Dispatchers.resetMain()
-            mainExecutor.shutdownNow()
-            tempDir?.deleteRecursively()
-            Locale.setDefault(originalLocale)
         }
     }
 }

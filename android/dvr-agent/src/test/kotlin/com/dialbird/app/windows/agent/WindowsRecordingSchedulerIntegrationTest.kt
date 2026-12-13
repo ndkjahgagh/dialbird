@@ -1,5 +1,7 @@
 package com.dialbird.app.windows.agent
 
+import com.dialbird.app.data.config.EnabledAppModules
+import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
@@ -44,6 +46,10 @@ class WindowsRecordingSchedulerIntegrationTest {
 
         val tempDir = Files.createTempDirectory("dialbird-dvr-integ-").toFile()
         val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+        ModuleGatingPolicy.persistModules(
+            WindowsPreferencesStore(paths),
+            EnabledAppModules(iptvLive = true, dvrRecordings = true),
+        )
         val scheduler = WindowsTaskScheduler(paths)
         val recId = "rec_test_${System.currentTimeMillis()}"
         val testTaskName = scheduler.recordingTaskName(recId, prefix = "DVR_Test_")

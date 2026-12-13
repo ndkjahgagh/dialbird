@@ -20,7 +20,18 @@ class BoundedBufferedSource(
     override fun read(sink: Buffer, byteCount: Long): Long {
         if (byteCount <= 0L) return 0L
         syncRequests?.checkActive() ?: SyncRequests.checkActive()
-        val n = delegate.read(sink, byteCount)
+        val remaining = maxBytes - bytesRead
+        if (remaining <= 0L) {
+            val probeBuf = Buffer()
+            val probe = delegate.read(probeBuf, 1L)
+            if (probe > 0L) {
+                probeBuf.clear()
+                throw IOException("Decompressed stream exceeded $maxBytes byte limit")
+            }
+            return probe
+        }
+        val toRead = minOf(byteCount, remaining)
+        val n = delegate.read(sink, toRead)
         if (n > 0L) {
             bytesRead += n
             if (bytesRead > maxBytes) {

@@ -4,9 +4,9 @@ import CommonCrypto
 import Security
 import DialbirdCore
 
-/// Native Apple CryptoKit (AES-256-GCM) and CommonCrypto (PBKDF2-HMAC-SHA256) bridge
-/// registered into KMP `:core-model` (`AppleAesGcmBridge`) at app launch.
-final class AppleCryptoBridge: NSObject, AppleAesGcmDelegate {
+/// Native Apple CryptoKit (AES-256-GCM with optional AAD) and CommonCrypto (PBKDF2-HMAC-SHA256)
+/// bridge registered into KMP `:core-model` (`AppleAesGcmBridge`) at app launch.
+final class AppleCryptoBridge: NSObject, AppleAesGcmAadDelegate, @unchecked Sendable {
     static let shared = AppleCryptoBridge()
 
     private override init() {
@@ -32,14 +32,67 @@ final class AppleCryptoBridge: NSObject, AppleAesGcmDelegate {
     }
 
     func seal(keyBytes: KotlinByteArray, iv: KotlinByteArray, plaintext: KotlinByteArray) -> KotlinByteArray? {
-        let keyData = Data(kotlinByteArray: keyBytes)
-        let ivData = Data(kotlinByteArray: iv)
+        sealInternal(
+            keyData: Data(kotlinByteArray: keyBytes),
+            ivData: Data(kotlinByteArray: iv),
+            plainData: Data(kotlinByteArray: plaintext),
+            aadData: Data()
+        )
+    }
+
+    func open(keyBytes: KotlinByteArray, iv: KotlinByteArray, ciphertextWithTag: KotlinByteArray) -> KotlinByteArray? {
+        openInternal(
+            keyData: Data(kotlinByteArray: keyBytes),
+            ivData: Data(kotlinByteArray: iv),
+            body: Data(kotlinByteArray: ciphertextWithTag),
+            aadData: Data()
+        )
+    }
+
+    func sealWithAad(
+        keyBytes: KotlinByteArray,
+        iv: KotlinByteArray,
+        plaintext: KotlinByteArray,
+        aad: KotlinByteArray
+    ) -> KotlinByteArray? {
+        sealInternal(
+            keyData: Data(kotlinByteArray: keyBytes),
+            ivData: Data(kotlinByteArray: iv),
+            plainData: Data(kotlinByteArray: plaintext),
+            aadData: Data(kotlinByteArray: aad)
+        )
+    }
+
+    func openWithAad(
+        keyBytes: KotlinByteArray,
+        iv: KotlinByteArray,
+        ciphertextWithTag: KotlinByteArray,
+        aad: KotlinByteArray
+    ) -> KotlinByteArray? {
+        openInternal(
+            keyData: Data(kotlinByteArray: keyBytes),
+            ivData: Data(kotlinByteArray: iv),
+            body: Data(kotlinByteArray: ciphertextWithTag),
+            aadData: Data(kotlinByteArray: aad)
+        )
+    }
+
+    private func sealInternal(
+        keyData: Data,
+        ivData: Data,
+        plainData: Data,
+        aadData: Data
+    ) -> KotlinByteArray? {
         guard keyData.count == 32, ivData.count == 12 else { return nil }
-        let plainData = Data(kotlinByteArray: plaintext)
         do {
             let key = SymmetricKey(data: keyData)
             let nonce = try AES.GCM.Nonce(data: ivData)
-            let sealed = try AES.GCM.seal(plainData, using: key, nonce: nonce)
+            let sealed: AES.GCM.SealedBox
+            if aadData.isEmpty {
+                sealed = try AES.GCM.seal(plainData, using: key, nonce: nonce)
+            } else {
+                sealed = try AES.GCM.seal(plainData, using: key, nonce: nonce, authenticating: aadData)
+            }
             var combined = Data()
             combined.reserveCapacity(sealed.ciphertext.count + sealed.tag.count)
             combined.append(sealed.ciphertext)
@@ -50,12 +103,13 @@ final class AppleCryptoBridge: NSObject, AppleAesGcmDelegate {
         }
     }
 
-    func open(keyBytes: KotlinByteArray, iv: KotlinByteArray, ciphertextWithTag: KotlinByteArray) -> KotlinByteArray? {
-        let keyData = Data(kotlinByteArray: keyBytes)
-        let ivData = Data(kotlinByteArray: iv)
-        guard keyData.count == 32, ivData.count == 12 else { return nil }
-        let body = Data(kotlinByteArray: ciphertextWithTag)
-        guard body.count >= 16 else { return nil }
+    private func openInternal(
+        keyData: Data,
+        ivData: Data,
+        body: Data,
+        aadData: Data
+    ) -> KotlinByteArray? {
+        guard keyData.count == 32, ivData.count == 12, body.count >= 16 else { return nil }
         do {
             let key = SymmetricKey(data: keyData)
             let nonce = try AES.GCM.Nonce(data: ivData)
@@ -63,7 +117,12 @@ final class AppleCryptoBridge: NSObject, AppleAesGcmDelegate {
             let cipher = body.subdata(in: 0..<tagStart)
             let tag = body.subdata(in: tagStart..<body.count)
             let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: cipher, tag: tag)
-            let opened = try AES.GCM.open(box, using: key)
+            let opened: Data
+            if aadData.isEmpty {
+                opened = try AES.GCM.open(box, using: key)
+            } else {
+                opened = try AES.GCM.open(box, using: key, authenticating: aadData)
+            }
             return opened.toKotlinByteArray()
         } catch {
             return nil

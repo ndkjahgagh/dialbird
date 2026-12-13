@@ -21,6 +21,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.datetime.Clock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import okio.IOException
 
 /**
@@ -40,6 +44,7 @@ class UserSyncRepository(
 ) {
     private val tombstoneLock = SynchronizedObject()
     private val applyMutex = Mutex()
+    private val syncMutex = Mutex()
 
     private fun loadTombstonesLocked(): UserSyncTombstoneState {
         val raw = prefs.getString(PREF_SYNC_TOMBSTONES, null) ?: return UserSyncTombstoneState()
@@ -115,22 +120,38 @@ class UserSyncRepository(
 
     fun recordChannelPrefUpdated(channelId: String, timestampMs: Long = nowMs()) {
         updateTombstones { cur ->
-            cur.copy(channelPrefUpdatedAt = cur.channelPrefUpdatedAt + (channelId to timestampMs.coerceAtLeast(1L)))
+            cur.copy(
+                channelPrefUpdatedAt = cur.channelPrefUpdatedAt + (channelId to timestampMs.coerceAtLeast(1L)),
+                channelPrefTombstones = cur.channelPrefTombstones - channelId,
+            )
         }
     }
 
     fun recordChannelPrefDeleted(channelId: String, timestampMs: Long = nowMs()) {
-        recordChannelPrefUpdated(channelId, timestampMs)
+        updateTombstones { cur ->
+            cur.copy(
+                channelPrefTombstones = cur.channelPrefTombstones + (channelId to timestampMs.coerceAtLeast(1L)),
+                channelPrefUpdatedAt = cur.channelPrefUpdatedAt - channelId,
+            )
+        }
     }
 
     fun recordGroupPrefUpdated(groupKey: String, timestampMs: Long = nowMs()) {
         updateTombstones { cur ->
-            cur.copy(groupPrefUpdatedAt = cur.groupPrefUpdatedAt + (groupKey to timestampMs.coerceAtLeast(1L)))
+            cur.copy(
+                groupPrefUpdatedAt = cur.groupPrefUpdatedAt + (groupKey to timestampMs.coerceAtLeast(1L)),
+                groupPrefTombstones = cur.groupPrefTombstones - groupKey,
+            )
         }
     }
 
     fun recordGroupPrefDeleted(groupKey: String, timestampMs: Long = nowMs()) {
-        recordGroupPrefUpdated(groupKey, timestampMs)
+        updateTombstones { cur ->
+            cur.copy(
+                groupPrefTombstones = cur.groupPrefTombstones + (groupKey to timestampMs.coerceAtLeast(1L)),
+                groupPrefUpdatedAt = cur.groupPrefUpdatedAt - groupKey,
+            )
+        }
     }
 
     suspend fun exportLocalPayload(
@@ -224,7 +245,9 @@ class UserSyncRepository(
         val channelPrefs = db.channelPrefDao().getAll().mapNotNull { cp ->
             val recordedTs = state.channelPrefUpdatedAt[cp.channelId]
             if (cp.isDefault() && recordedTs == null) return@mapNotNull null
-            val effectiveTs = recordedTs ?: exportedAtMs.coerceAtLeast(1L)
+            // P1-41: Default missing/evicted timestamps to 1L (never exportedAtMs) so 90-day / 2000-entry
+            // pruning never stamps ancient local rows as "now" and clobbers newer remote edits or deletions.
+            val effectiveTs = recordedTs ?: 1L
             SyncedChannelPref(
                 channelId = cp.channelId,
                 hidden = cp.hidden,
@@ -244,7 +267,8 @@ class UserSyncRepository(
             )
         }.toMutableList()
         val activeChannelPrefIds = channelPrefs.mapTo(HashSet(channelPrefs.size)) { it.channelId }
-        for ((cid, ts) in state.channelPrefUpdatedAt) {
+        // P1-41: Emit deleted channel prefs strictly from explicit deletion tombstones (never from channelPrefUpdatedAt).
+        for ((cid, ts) in state.channelPrefTombstones) {
             if (cid !in activeChannelPrefIds) {
                 channelPrefs.add(
                     SyncedChannelPref(
@@ -258,7 +282,7 @@ class UserSyncRepository(
 
         val groupPrefs = db.groupPrefDao().getAll().map { gp ->
             val recordedTs = state.groupPrefUpdatedAt[gp.groupKey]
-            val effectiveTs = recordedTs ?: if (!gp.hidden && gp.sortOrder == 0) 1L else exportedAtMs.coerceAtLeast(1L)
+            val effectiveTs = recordedTs ?: 1L
             SyncedGroupPref(
                 groupKey = gp.groupKey,
                 hidden = gp.hidden,
@@ -268,7 +292,7 @@ class UserSyncRepository(
             )
         }.toMutableList()
         val activeGroupPrefKeys = groupPrefs.mapTo(HashSet(groupPrefs.size)) { it.groupKey }
-        for ((gk, ts) in state.groupPrefUpdatedAt) {
+        for ((gk, ts) in state.groupPrefTombstones) {
             if (gk !in activeGroupPrefKeys) {
                 groupPrefs.add(
                     SyncedGroupPref(
@@ -334,17 +358,22 @@ class UserSyncRepository(
         val nextProfileTombstones = LinkedHashMap<String, Long>()
         val nextProfileUpdatedAt = LinkedHashMap<String, Long>()
         val nextCpUpdatedAt = LinkedHashMap<String, Long>()
+        val nextCpTombstones = LinkedHashMap<String, Long>()
         val nextGpUpdatedAt = LinkedHashMap<String, Long>()
+        val nextGpTombstones = LinkedHashMap<String, Long>()
 
         val incomingProfiles = ArrayList<SyncedProfile>()
         val deletedProfileIds = ArrayList<String>()
         for (p in merged.profiles) {
-            if (p.deleted && p.id != UserProfileEntity.DEFAULT_ID) {
-                deletedProfileIds.add(p.id)
-                nextProfileTombstones[p.id] = p.updatedAtEpochMs
+            val cleanId = p.id.trim()
+            if (cleanId.isEmpty()) continue
+            val normalizedProfile = if (cleanId == p.id) p else p.copy(id = cleanId)
+            if (normalizedProfile.deleted && cleanId != UserProfileEntity.DEFAULT_ID) {
+                deletedProfileIds.add(cleanId)
+                nextProfileTombstones[cleanId] = normalizedProfile.updatedAtEpochMs
             } else {
-                incomingProfiles.add(p)
-                nextProfileUpdatedAt[p.id] = p.updatedAtEpochMs
+                incomingProfiles.add(normalizedProfile)
+                nextProfileUpdatedAt[cleanId] = normalizedProfile.updatedAtEpochMs
             }
         }
 
@@ -392,17 +421,26 @@ class UserSyncRepository(
         }
 
         for (cp in merged.channelPrefs) {
-            nextCpUpdatedAt[cp.channelId] = cp.updatedAtEpochMs
+            if (cp.deleted) {
+                nextCpTombstones[cp.channelId] = cp.updatedAtEpochMs
+            } else {
+                nextCpUpdatedAt[cp.channelId] = cp.updatedAtEpochMs
+            }
         }
         for (gp in merged.groupPrefs) {
-            nextGpUpdatedAt[gp.groupKey] = gp.updatedAtEpochMs
+            if (gp.deleted) {
+                nextGpTombstones[gp.groupKey] = gp.updatedAtEpochMs
+            } else {
+                nextGpUpdatedAt[gp.groupKey] = gp.updatedAtEpochMs
+            }
         }
 
-        val latestTombstonesBeforeTx = loadTombstones()
-
+        var latestTombstonesBeforeTx = UserSyncTombstoneState()
         val deletedProfileSet = HashSet<String>()
         val removedFiles = mutableSetOf<String>()
         db.runInWriteTransaction {
+            // Read tombstones INSIDE the write transaction so concurrent local mutations right before tx lock are captured (P1-41).
+            latestTombstonesBeforeTx = loadTombstones()
             val existingProfilesById = db.userProfileDao().getAll().associateBy { it.id }
             val preSyncProfileIds = preSyncLocal?.profiles
                 ?.filterNot { it.deleted }
@@ -419,7 +457,9 @@ class UserSyncRepository(
                 db.favoriteDao().deleteAll(pid)
                 db.playbackProgressDao().deleteForProfile(pid)
                 db.recentChannelDao().clearAll(pid)
-                db.vodDownloadDao().getForProfile(pid).mapTo(removedFiles) { it.localPath }
+                for (dl in db.vodDownloadDao().getForProfile(pid)) {
+                    collectDownloadLocalFiles(dl, removedFiles)
+                }
                 db.vodDownloadDao().deleteForProfile(pid)
                 db.plexOfflineProgressOutboxDao().deleteForProfile(pid)
                 db.plexDownloadRuleDao().deleteForProfile(pid)
@@ -436,16 +476,18 @@ class UserSyncRepository(
                     finalProfilesById[p.id] = existing
                     nextProfileUpdatedAt[p.id] = localModTs
                 } else {
+                    val fallbackName = if (p.id == UserProfileEntity.DEFAULT_ID) "Default" else "Profile"
                     finalProfilesById[p.id] = UserProfileEntity(
                         id = p.id,
-                        name = p.name.ifBlank { if (p.id == UserProfileEntity.DEFAULT_ID) "Default" else "Profile" },
-                        avatarColor = p.avatarColor,
+                        name = p.name.trim().ifBlank { fallbackName }.take(60),
+                        avatarColor = p.avatarColor.trim().ifBlank { "#38BDF8" },
                         isKidsProfile = p.isKidsProfile,
                         pinHash = p.pinHash,
                         allowedGroupsJson = p.allowedGroupsJson,
                         countryFilterJson = p.countryFilterJson,
                         createdAtEpochMs = p.createdAtEpochMs,
-                        plexHomeUserUuid = p.plexHomeUserUuid ?: existing?.plexHomeUserUuid,
+                        plexHomeUserUuid = p.plexHomeUserUuid?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: existing?.plexHomeUserUuid,
                     )
                 }
             }
@@ -578,18 +620,25 @@ class UserSyncRepository(
             val cpUpserts = LinkedHashMap<String, ChannelPrefEntity>()
             val cpDeletes = HashSet<String>()
             for (cp in merged.channelPrefs) {
-                val localModTs = latestTombstonesBeforeTx.channelPrefUpdatedAt[cp.channelId] ?: 0L
+                val localModTs = maxOf(
+                    latestTombstonesBeforeTx.channelPrefUpdatedAt[cp.channelId] ?: 0L,
+                    latestTombstonesBeforeTx.channelPrefTombstones[cp.channelId] ?: 0L,
+                )
                 val updatedAfterSnap = snapshotTimestampMs != null && localModTs > snapshotTimestampMs
                 val currentLocal = currentCpMap[cp.channelId]
                 val preSyncEntity = preSyncActiveCpMap[cp.channelId]?.toEntity()
                 val modifiedLocallyMidSync = preSyncLocal != null && currentLocal != preSyncEntity
                 if (updatedAfterSnap || modifiedLocallyMidSync) {
+                    val effectiveTs = maxOf(localModTs, (snapshotTimestampMs ?: 0L) + 1L)
                     if (currentLocal != null) {
                         cpUpserts[cp.channelId] = currentLocal
+                        nextCpUpdatedAt[cp.channelId] = effectiveTs
+                        nextCpTombstones.remove(cp.channelId)
                     } else {
                         cpDeletes.add(cp.channelId)
+                        nextCpTombstones[cp.channelId] = effectiveTs
+                        nextCpUpdatedAt.remove(cp.channelId)
                     }
-                    nextCpUpdatedAt[cp.channelId] = maxOf(localModTs, (snapshotTimestampMs ?: 0L) + 1L)
                 } else if (cp.deleted) {
                     if (cp.channelId in currentCpMap) {
                         cpDeletes.add(cp.channelId)
@@ -607,6 +656,7 @@ class UserSyncRepository(
                         if (addedMidSync || updatedAfterSnap) {
                             cpUpserts[cid] = curCp
                             nextCpUpdatedAt[cid] = maxOf(localModTs, (snapshotTimestampMs ?: 0L) + 1L)
+                            nextCpTombstones.remove(cid)
                         }
                     }
                 }
@@ -628,18 +678,25 @@ class UserSyncRepository(
             val finalGpMap = LinkedHashMap<String, GroupPrefEntity>(currentGpMap)
             var gpDeletedAny = false
             for (gp in merged.groupPrefs) {
-                val localModTs = latestTombstonesBeforeTx.groupPrefUpdatedAt[gp.groupKey] ?: 0L
+                val localModTs = maxOf(
+                    latestTombstonesBeforeTx.groupPrefUpdatedAt[gp.groupKey] ?: 0L,
+                    latestTombstonesBeforeTx.groupPrefTombstones[gp.groupKey] ?: 0L,
+                )
                 val updatedAfterSnap = snapshotTimestampMs != null && localModTs > snapshotTimestampMs
                 val currentLocal = currentGpMap[gp.groupKey]
                 val preSyncEntity = preSyncActiveGpMap[gp.groupKey]?.toEntity()
                 val modifiedLocallyMidSync = preSyncLocal != null && currentLocal != preSyncEntity
                 if (updatedAfterSnap || modifiedLocallyMidSync) {
+                    val effectiveTs = maxOf(localModTs, (snapshotTimestampMs ?: 0L) + 1L)
                     if (currentLocal != null) {
                         finalGpMap[gp.groupKey] = currentLocal
-                    } else if (finalGpMap.remove(gp.groupKey) != null) {
-                        gpDeletedAny = true
+                        nextGpUpdatedAt[gp.groupKey] = effectiveTs
+                        nextGpTombstones.remove(gp.groupKey)
+                    } else {
+                        if (finalGpMap.remove(gp.groupKey) != null) gpDeletedAny = true
+                        nextGpTombstones[gp.groupKey] = effectiveTs
+                        nextGpUpdatedAt.remove(gp.groupKey)
                     }
-                    nextGpUpdatedAt[gp.groupKey] = maxOf(localModTs, (snapshotTimestampMs ?: 0L) + 1L)
                 } else if (gp.deleted) {
                     if (finalGpMap.remove(gp.groupKey) != null) {
                         gpDeletedAny = true
@@ -657,6 +714,7 @@ class UserSyncRepository(
                         val updatedAfterSnap = snapshotTimestampMs != null && localModTs > snapshotTimestampMs
                         if (addedMidSync || updatedAfterSnap) {
                             nextGpUpdatedAt[gk] = maxOf(localModTs, (snapshotTimestampMs ?: 0L) + 1L)
+                            nextGpTombstones.remove(gk)
                         }
                     }
                 }
@@ -672,7 +730,10 @@ class UserSyncRepository(
         }
 
         if (removedFiles.isNotEmpty()) {
-            val retainedPaths = db.vodDownloadDao().getAll().mapTo(HashSet()) { it.localPath }
+            val retainedPaths = HashSet<String>()
+            for (dl in db.vodDownloadDao().getAll()) {
+                collectDownloadLocalFiles(dl, retainedPaths)
+            }
             for (file in removedFiles) {
                 if (file.isNotBlank() && file !in retainedPaths) deleteDownloadFile(file)
             }
@@ -719,18 +780,36 @@ class UserSyncRepository(
                     nextProgTombstones[k] = maxOf(nextProgTombstones[k] ?: 0L, ts)
                 }
             }
+            for ((k, ts) in latestNow.channelPrefTombstones) {
+                val changedDuringApply = ts != latestTombstonesBeforeTx.channelPrefTombstones[k]
+                val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
+                if ((changedDuringApply || afterSnap) && ts >= (nextCpUpdatedAt[k] ?: 0L)) {
+                    nextCpTombstones[k] = maxOf(nextCpTombstones[k] ?: 0L, ts)
+                    nextCpUpdatedAt.remove(k)
+                }
+            }
             for ((k, ts) in latestNow.channelPrefUpdatedAt) {
                 val changedDuringApply = ts != latestTombstonesBeforeTx.channelPrefUpdatedAt[k]
                 val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
-                if (changedDuringApply || afterSnap) {
+                if ((changedDuringApply || afterSnap) && ts > (nextCpTombstones[k] ?: 0L)) {
                     nextCpUpdatedAt[k] = maxOf(nextCpUpdatedAt[k] ?: 0L, ts)
+                    nextCpTombstones.remove(k)
+                }
+            }
+            for ((k, ts) in latestNow.groupPrefTombstones) {
+                val changedDuringApply = ts != latestTombstonesBeforeTx.groupPrefTombstones[k]
+                val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
+                if ((changedDuringApply || afterSnap) && ts >= (nextGpUpdatedAt[k] ?: 0L)) {
+                    nextGpTombstones[k] = maxOf(nextGpTombstones[k] ?: 0L, ts)
+                    nextGpUpdatedAt.remove(k)
                 }
             }
             for ((k, ts) in latestNow.groupPrefUpdatedAt) {
                 val changedDuringApply = ts != latestTombstonesBeforeTx.groupPrefUpdatedAt[k]
                 val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
-                if (changedDuringApply || afterSnap) {
+                if ((changedDuringApply || afterSnap) && ts > (nextGpTombstones[k] ?: 0L)) {
                     nextGpUpdatedAt[k] = maxOf(nextGpUpdatedAt[k] ?: 0L, ts)
+                    nextGpTombstones.remove(k)
                 }
             }
             UserSyncTombstoneState(
@@ -743,6 +822,8 @@ class UserSyncRepository(
                 profileUpdatedAt = nextProfileUpdatedAt,
                 lastKnownEnabledModules = latestNow.lastKnownEnabledModules,
                 enabledModulesUpdatedAtMs = latestNow.enabledModulesUpdatedAtMs,
+                channelPrefTombstones = nextCpTombstones,
+                groupPrefTombstones = nextGpTombstones,
             )
         }
 
@@ -845,110 +926,118 @@ class UserSyncRepository(
         smbConfigOverride: SmbDvrConfig? = null,
         deviceId: String = "dialbird",
     ): UserSyncResult = withContext(ioDispatcher) {
-        val config = configOverride ?: secretProvider.getUserSyncConfig() ?: return@withContext UserSyncResult.NotConfigured
-        if (!config.isConfigured) return@withContext UserSyncResult.NotConfigured
+        // Serialize concurrent sync callers on the same device to avoid lost-update races (P1-41).
+        syncMutex.withLock {
+            val config = configOverride ?: secretProvider.getUserSyncConfig() ?: return@withLock UserSyncResult.NotConfigured
+            if (!config.isConfigured) return@withLock UserSyncResult.NotConfigured
 
-        var loadedSmbConfig: SmbDvrConfig? = null
-        try {
-            var attempt = 0
-            while (true) {
-                val timestamp = nowMs()
-                val localPayload = exportLocalPayload(deviceId = deviceId, exportedAtMs = timestamp)
-                var remoteEtag: String? = null
-                var iterationSmbCfg: SmbDvrConfig? = null
-                val remoteEnvelope: String? = when (config.backend) {
-                    UserSyncBackend.NONE -> return@withContext UserSyncResult.NotConfigured
-                    UserSyncBackend.WEBDAV -> {
-                        val readRes = webDavTransport.readTextWithEtag(config, DEFAULT_WEBDAV_SYNC_FILE)
-                        remoteEtag = readRes.etag
-                        readRes.text
-                    }
-                    UserSyncBackend.SMB_NAS -> {
-                        val smbCfg = (smbConfigOverride ?: secretProvider.getSmbDvrConfig()
-                            ?: throw IOException("SMB NAS DVR configuration is required for SMB sync")).also {
-                            loadedSmbConfig = it
-                            iterationSmbCfg = it
+            var loadedSmbConfig: SmbDvrConfig? = null
+            try {
+                var attempt = 0
+                while (true) {
+                    val timestamp = nowMs()
+                    val localPayload = exportLocalPayload(deviceId = deviceId, exportedAtMs = timestamp)
+                    var remoteEtag: String? = null
+                    var remoteLastModified: String? = null
+                    var iterationSmbCfg: SmbDvrConfig? = null
+                    val remoteEnvelope: String? = when (config.backend) {
+                        UserSyncBackend.NONE -> return@withLock UserSyncResult.NotConfigured
+                        UserSyncBackend.WEBDAV -> {
+                            val readRes = webDavTransport.readTextWithEtag(config, DEFAULT_WEBDAV_SYNC_FILE)
+                            remoteEtag = readRes.etag
+                            remoteLastModified = readRes.lastModified
+                            readRes.text
                         }
-                        if (!smbCfg.isConfigured) throw IOException("SMB NAS is not configured")
-                        when (val res = SmbRecordingStorage.readTextFileResult(smbCfg, config.smbRelativePath, ConfigBackupCodec.MAX_BACKUP_BYTES)) {
-                            is SmbTextReadResult.Found -> res.text
-                            SmbTextReadResult.NotFound -> null
-                            SmbTextReadResult.ReadError -> throw IOException("Failed to read SMB sync file")
-                        }
-                    }
-                }
-
-                val remotePayload: UserSyncPayload? = remoteEnvelope?.let { env ->
-                    val plainJson = ConfigBackupCodec.decryptBackupJson(env, config.syncPassphrase)
-                    json.decodeFromString<UserSyncPayload>(plainJson)
-                }
-
-                val merged = if (remotePayload != null) {
-                    mergeSyncPayloads(localPayload, remotePayload).copy(
-                        exportedAtEpochMs = timestamp,
-                        deviceId = deviceId,
-                    )
-                } else {
-                    localPayload
-                }
-
-                val encodedMerged = json.encodeToString(merged)
-                val encryptedEnvelope = ConfigBackupCodec.encryptBackupJson(encodedMerged, config.syncPassphrase)
-                ConfigBackupCodec.requireBackupEnvelopeSize(encryptedEnvelope)
-
-                try {
-                    when (config.backend) {
-                        UserSyncBackend.WEBDAV -> webDavTransport.writeText(
-                            config = config,
-                            relativePath = DEFAULT_WEBDAV_SYNC_FILE,
-                            content = encryptedEnvelope,
-                            expectedEtag = remoteEtag,
-                            createOnly = remoteEnvelope == null,
-                        )
                         UserSyncBackend.SMB_NAS -> {
-                            val smbCfg = iterationSmbCfg ?: smbConfigOverride ?: secretProvider.getSmbDvrConfig()?.also {
+                            val smbCfg = (smbConfigOverride ?: secretProvider.getSmbDvrConfig()
+                                ?: throw IOException("SMB NAS DVR configuration is required for SMB sync")).also {
                                 loadedSmbConfig = it
-                            } ?: throw IOException("SMB NAS DVR configuration is required for SMB sync")
-                            if (!SmbRecordingStorage.writeTextFileAtomic(smbCfg, config.smbRelativePath, encryptedEnvelope)) {
-                                throw IOException("Failed to write encrypted sync file to SMB NAS")
+                                iterationSmbCfg = it
+                            }
+                            if (!smbCfg.isConfigured) throw IOException("SMB NAS is not configured")
+                            when (val res = SmbRecordingStorage.readTextFileResult(smbCfg, config.smbRelativePath, ConfigBackupCodec.MAX_BACKUP_BYTES)) {
+                                is SmbTextReadResult.Found -> res.text
+                                SmbTextReadResult.NotFound -> null
+                                SmbTextReadResult.ReadError -> throw IOException("Failed to read SMB sync file")
                             }
                         }
-                        UserSyncBackend.NONE -> Unit
                     }
-                } catch (e: WebDavSyncTransport.WebDavPreconditionFailedException) {
-                    if (attempt < MAX_WEBDAV_PRECONDITION_RETRIES) {
-                        attempt++
-                        continue
-                    }
-                    throw e
-                }
 
-                applyMergedPayload(merged, preSyncLocal = localPayload, snapshotTimestampMs = timestamp)
-                return@withContext UserSyncResult.Success(
-                    mergedPayload = merged,
-                    hadRemoteSnapshot = remotePayload != null,
-                    syncedAtEpochMs = timestamp,
-                )
+                    val remotePayload: UserSyncPayload? = remoteEnvelope?.let { env ->
+                        val plainJson = ConfigBackupCodec.decryptBackupJson(env, config.syncPassphrase)
+                        json.decodeFromString<UserSyncPayload>(plainJson)
+                    }
+
+                    val merged = if (remotePayload != null) {
+                        mergeSyncPayloads(localPayload, remotePayload).copy(
+                            exportedAtEpochMs = timestamp,
+                            deviceId = deviceId,
+                        )
+                    } else {
+                        localPayload
+                    }
+
+                    val encodedMerged = json.encodeToString(merged)
+                    val encryptedEnvelope = ConfigBackupCodec.encryptBackupJson(encodedMerged, config.syncPassphrase)
+                    ConfigBackupCodec.requireBackupEnvelopeSize(encryptedEnvelope)
+
+                    try {
+                        when (config.backend) {
+                            UserSyncBackend.WEBDAV -> webDavTransport.writeText(
+                                config = config,
+                                relativePath = DEFAULT_WEBDAV_SYNC_FILE,
+                                content = encryptedEnvelope,
+                                expectedEtag = remoteEtag,
+                                createOnly = remoteEnvelope == null,
+                                expectedLastModified = remoteLastModified,
+                            )
+                            UserSyncBackend.SMB_NAS -> {
+                                val smbCfg = iterationSmbCfg ?: smbConfigOverride ?: secretProvider.getSmbDvrConfig()?.also {
+                                    loadedSmbConfig = it
+                                } ?: throw IOException("SMB NAS DVR configuration is required for SMB sync")
+                                if (!SmbRecordingStorage.writeTextFileAtomic(smbCfg, config.smbRelativePath, encryptedEnvelope)) {
+                                    throw IOException("Failed to write encrypted sync file to SMB NAS")
+                                }
+                            }
+                            UserSyncBackend.NONE -> Unit
+                        }
+                    } catch (e: WebDavSyncTransport.WebDavPreconditionFailedException) {
+                        if (attempt < MAX_WEBDAV_PRECONDITION_RETRIES) {
+                            attempt++
+                            continue
+                        }
+                        throw e
+                    }
+
+                    applyMergedPayload(merged, preSyncLocal = localPayload, snapshotTimestampMs = timestamp)
+                    return@withLock UserSyncResult.Success(
+                        mergedPayload = merged,
+                        hadRemoteSnapshot = remotePayload != null,
+                        syncedAtEpochMs = timestamp,
+                    )
+                }
+                @Suppress("UNREACHABLE_CODE")
+                error("Unreachable")
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                val safeReason = t.message?.let { raw ->
+                    val extraSecrets = buildList {
+                        config.syncPassphrase.takeIf { it.isNotEmpty() }?.let(::add)
+                        config.webDavUsername.takeIf { it.isNotEmpty() }?.let(::add)
+                        config.webDavPassword.takeIf { it.isNotEmpty() }?.let(::add)
+                        config.webDavBaseUrl.takeIf { it.isNotEmpty() }?.let(::add)
+                        loadedSmbConfig?.username?.takeIf { it.isNotEmpty() }?.let(::add)
+                        loadedSmbConfig?.password?.takeIf { it.isNotEmpty() }?.let(::add)
+                    }
+                    val scrubbedUrls = CredentialRedactor.redactUrlsInText(raw)
+                    CredentialRedactor.redactSecretsForLog(
+                        text = scrubbedUrls,
+                        secrets = extraSecrets + StreamUrlResolver.activeConfiguredSecrets(),
+                    ).take(240)
+                } ?: "Sync failed"
+                UserSyncResult.Failed(safeReason)
             }
-            @Suppress("UNREACHABLE_CODE")
-            error("Unreachable")
-        } catch (c: CancellationException) {
-            throw c
-        } catch (t: Throwable) {
-            val safeReason = t.message?.let { raw ->
-                var out = raw
-                config.syncPassphrase.takeIf { it.isNotEmpty() }?.let { secret ->
-                    out = out.replace(secret, "***")
-                }
-                config.webDavPassword.takeIf { it.isNotEmpty() }?.let { secret ->
-                    out = out.replace(secret, "***")
-                }
-                loadedSmbConfig?.password?.takeIf { it.isNotEmpty() }?.let { secret ->
-                    out = out.replace(secret, "***")
-                }
-                out.take(240)
-            } ?: "Sync failed"
-            UserSyncResult.Failed(safeReason)
         }
     }
 
@@ -1000,6 +1089,8 @@ class UserSyncRepository(
                 channelPrefUpdatedAt = pruneTimestampMap(state.channelPrefUpdatedAt, MAX_CHANNEL_PREF_TIMESTAMPS, cutoffMs),
                 groupPrefUpdatedAt = pruneTimestampMap(state.groupPrefUpdatedAt, MAX_GROUP_PREF_TIMESTAMPS, cutoffMs),
                 profileUpdatedAt = pruneTimestampMap(state.profileUpdatedAt, MAX_PROFILE_TOMBSTONES, cutoffMs),
+                channelPrefTombstones = pruneTimestampMap(state.channelPrefTombstones, MAX_CHANNEL_PREF_TIMESTAMPS, cutoffMs),
+                groupPrefTombstones = pruneTimestampMap(state.groupPrefTombstones, MAX_GROUP_PREF_TIMESTAMPS, cutoffMs),
             )
         }
 
@@ -1009,20 +1100,47 @@ class UserSyncRepository(
             prettyPrint = false
         }
 
+        private fun collectDownloadLocalFiles(
+            download: com.dialbird.app.data.db.VodDownloadEntity,
+            out: MutableSet<String>,
+        ) {
+            fun addIfLocal(raw: String?) {
+                val clean = raw?.trim().orEmpty()
+                if (clean.isEmpty()) return
+                if (clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)) return
+                out.add(clean)
+            }
+            addIfLocal(download.localPath)
+            addIfLocal(download.posterUrl)
+            val rawSidecars = download.subtitleSidecarsJson.trim()
+            if (rawSidecars.length > 2 && rawSidecars.startsWith("[")) {
+                val arr = runCatching { json.parseToJsonElement(rawSidecars) as? JsonArray }.getOrNull()
+                if (arr != null) {
+                    for (el in arr) {
+                        val obj = el as? JsonObject ?: continue
+                        addIfLocal((obj["localPath"] as? JsonPrimitive)?.contentOrNull)
+                        addIfLocal((obj["path"] as? JsonPrimitive)?.contentOrNull)
+                        addIfLocal((obj["url"] as? JsonPrimitive)?.contentOrNull)
+                    }
+                }
+            }
+        }
+
         private fun SyncedChannelPref.toEntity(): ChannelPrefEntity = ChannelPrefEntity(
             channelId = channelId,
             hidden = hidden,
             customEpgTvgId = customEpgTvgId,
-            epgOffsetMinutes = epgOffsetMinutes,
+            epgOffsetMinutes = epgOffsetMinutes.coerceIn(-720, 720),
             preferredVideoDecoder = preferredVideoDecoder,
             preferredAudioMode = preferredAudioMode,
-            audioOffsetMs = audioOffsetMs,
+            audioOffsetMs = audioOffsetMs.coerceIn(-1000, 1000),
             customSortOrder = customSortOrder,
-            customTitle = customTitle,
-            customGroup = customGroup,
-            backupChannelId = backupChannelId,
-            preferredEngine = preferredEngine,
-            audioGainPercent = audioGainPercent,
+            customTitle = customTitle?.trim()?.take(80)?.takeIf { it.isNotEmpty() },
+            customGroup = customGroup?.trim()?.take(60)?.takeIf { it.isNotEmpty() },
+            backupChannelId = backupChannelId?.trim()?.takeIf { it.isNotEmpty() && it != channelId },
+            preferredEngine = preferredEngine.ifBlank { "AUTO" },
+            // Preserve -100 as the explicit 100% per-channel override sentinel (P2-07 / #140).
+            audioGainPercent = if (audioGainPercent == -100) -100 else audioGainPercent.coerceIn(100, 200),
         )
 
         private fun SyncedGroupPref.toEntity(): GroupPrefEntity = GroupPrefEntity(

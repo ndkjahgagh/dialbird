@@ -13,6 +13,7 @@ import com.dialbird.app.data.ingest.DispatcharrConfig
 import com.dialbird.app.data.ingest.DispatcharrIngest
 import com.dialbird.app.data.ingest.DispatcharrProbeError
 import com.dialbird.app.data.ingest.DispatcharrUrls
+import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.PrivateLanResolutionBlocked
 import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.data.mapping.SmartChannelMapper
@@ -234,7 +235,12 @@ class DispatcharrReviewFixesTest {
 
         StreamUrlResolver.setStrictHttpsCredentialsEnabled(true)
         try {
-            val res = DispatcharrClient().probe("http://192.168.1.50:9191", "", "exampleuser", "examplepass1")
+            val noNetClient = IptvHttpClient(
+                okhttp3.OkHttpClient.Builder()
+                    .addInterceptor { _ -> error("Strict HTTPS guard must reject before any network request") }
+                    .build(),
+            )
+            val res = DispatcharrClient(noNetClient).probe("http://192.168.1.50:9191", "", "exampleuser", "examplepass1")
             assertEquals(DispatcharrProbeError.HTTPS_REQUIRED, res.error)
         } finally {
             StreamUrlResolver.setStrictHttpsCredentialsEnabled(false)

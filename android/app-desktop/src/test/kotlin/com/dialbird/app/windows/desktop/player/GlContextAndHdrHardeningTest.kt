@@ -1,0 +1,397 @@
+package com.dialbird.app.windows.desktop.player
+
+import com.dialbird.app.player.VideoAspectMode
+import com.dialbird.app.windows.desktop.Win32DisplayNative
+import com.sun.jna.Function
+import com.sun.jna.Memory
+import com.sun.jna.Pointer
+import com.sun.jna.win32.StdCallLibrary
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Behavioral tests for Win32/OpenGL context hardening, GL error & PBO frame-0 priming correctness,
+ * Multi-View readback capping/pacing, HDR controller coalesced async dispatch & multi-monitor A->B
+ * restoration, and video surface overlay suppression / aspect-ratio geometry.
+ */
+class GlContextAndHdrHardeningTest {
+
+    // ---------------------------------------------------------------- VP1-DSK-03 & VP1-DSK-16: Win32 & GL ABI
+
+    @Test
+    fun win32GlContextUsesHwndMessageStdCallCallbackAndThreadSafeWindowTeardown() {
+        assertTrue(
+            "WndProcCallback must extend StdCallCallback for Win32 WNDPROC ABI",
+            StdCallLibrary.StdCallCallback::class.java.isAssignableFrom(Win32GlContext.WndProcCallback::class.java),
+        )
+
+        val spec = Win32GlContext.hiddenWindowCreationSpec()
+        assertEquals(Win32GlContext.WS_POPUP, spec.dwStyle)
+        assertEquals(Win32GlContext.HWND_MESSAGE_VALUE, Pointer.nativeValue(spec.hWndParent))
+
+        assertEquals(Function.ALT_CONVENTION, DesktopGlContext.glCallingConvention(isWindows = true))
+        assertEquals(Function.C_CONVENTION, DesktopGlContext.glCallingConvention(isWindows = false))
+
+        // Same-thread teardown calls DestroyWindow directly; cross-thread posts WM_CLOSE instead.
+        val dummyHwnd = Pointer.createConstant(0x1234L)
+        var destroyed = 0
+        var postedClose = 0
+        assertTrue(
+            Win32GlContext.destroyHiddenWindowForThread(
+                hwnd = dummyHwnd,
+                ownerThreadId = 42L,
+                currentThreadId = 42L,
+                destroyWindow = { destroyed++; true },
+                postCloseMessage = { postedClose++; true },
+            ),
+        )
+        assertEquals(1, destroyed)
+        assertEquals(0, postedClose)
+
+        assertTrue(
+            Win32GlContext.destroyHiddenWindowForThread(
+                hwnd = dummyHwnd,
+                ownerThreadId = 42L,
+                currentThreadId = 99L,
+                destroyWindow = { destroyed++; true },
+                postCloseMessage = { postedClose++; true },
+            ),
+        )
+        assertEquals(1, destroyed)
+        assertEquals(1, postedClose)
+    }
+
+    // ---------------------------------------------------------------- VP1-DSK-16: glGetError() & frame-0 PBO priming
+
+    private class FakeGlBindings(
+        private val oomOnTexImage: Boolean = false,
+        private val oomOnBufferData: Boolean = false,
+    ) : GlPipelineBindings {
+        override val isComplete: Boolean = true
+        private var pendingError: Int = DesktopGlContext.GL_NO_ERROR
+        private var nextId = 1
+        private var boundPbo = 0
+        private var currentFrameMarker: Byte = 0
+        private val pboStorage = HashMap<Int, Memory>()
+        var deleteBuffersCalls = 0
+        var deleteFramebuffersCalls = 0
+        var deleteTexturesCalls = 0
+
+        fun setNextRenderedByte(marker: Byte) {
+            currentFrameMarker = marker
+        }
+
+        override fun getError(): Int {
+            val e = pendingError
+            pendingError = DesktopGlContext.GL_NO_ERROR
+            return e
+        }
+
+        override fun genTextures(count: Int, outIds: Memory) {
+            for (i in 0 until count) outIds.setInt(i * 4L, nextId++)
+        }
+
+        override fun deleteTextures(count: Int, ids: Memory) {
+            deleteTexturesCalls++
+        }
+
+        override fun bindTexture(target: Int, texId: Int) = Unit
+        override fun texParameteri(target: Int, pname: Int, param: Int) = Unit
+
+        override fun texImage2D(
+            target: Int,
+            level: Int,
+            internalFormat: Int,
+            width: Int,
+            height: Int,
+            border: Int,
+            format: Int,
+            type: Int,
+            pixels: Pointer?,
+        ) {
+            if (oomOnTexImage) pendingError = DesktopGlContext.GL_OUT_OF_MEMORY
+        }
+
+        override fun pixelStorei(pname: Int, param: Int) = Unit
+
+        override fun readPixels(x: Int, y: Int, width: Int, height: Int, format: Int, type: Int, pixels: Pointer?) {
+            val buf = pboStorage[boundPbo] ?: return
+            val bytes = ByteArray(width * height * 4) { currentFrameMarker }
+            buf.write(0L, bytes, 0, bytes.size)
+        }
+
+        override fun genFramebuffers(count: Int, outIds: Memory) {
+            for (i in 0 until count) outIds.setInt(i * 4L, nextId++)
+        }
+
+        override fun bindFramebuffer(target: Int, fboId: Int) = Unit
+        override fun framebufferTexture2D(target: Int, attachment: Int, texTarget: Int, texId: Int, level: Int) = Unit
+        override fun checkFramebufferStatus(target: Int): Int = DesktopGlContext.GL_FRAMEBUFFER_COMPLETE
+
+        override fun deleteFramebuffers(count: Int, ids: Memory) {
+            deleteFramebuffersCalls++
+        }
+
+        override fun genBuffers(count: Int, outIds: Memory) {
+            for (i in 0 until count) outIds.setInt(i * 4L, nextId++)
+        }
+
+        override fun deleteBuffers(count: Int, ids: Memory) {
+            deleteBuffersCalls++
+            pboStorage.clear()
+        }
+
+        override fun bindBuffer(target: Int, bufferId: Int) {
+            boundPbo = bufferId
+        }
+
+        override fun bufferData(target: Int, size: Long, data: Pointer?, usage: Int) {
+            if (oomOnBufferData) {
+                pendingError = DesktopGlContext.GL_OUT_OF_MEMORY
+                return
+            }
+            pboStorage[boundPbo] = Memory(size)
+        }
+
+        override fun mapBufferRange(target: Int, offset: Long, length: Long, access: Int): Pointer? =
+            pboStorage[boundPbo]
+
+        override fun unmapBuffer(target: Int) = Unit
+    }
+
+    @Test
+    fun glPipelineFailsCleanlyOnGlOutOfMemoryDuringTextureAndPboAllocation() {
+        val texOomGl = FakeGlBindings(oomOnTexImage = true)
+        val texPipeline = GlFboPboPipeline(gl = texOomGl, makeCurrentFn = { true })
+        assertFalse(texPipeline.ensureSize(64, 64))
+        assertEquals("Texture must be released on GL_OUT_OF_MEMORY", 1, texOomGl.deleteTexturesCalls)
+
+        val pboOomGl = FakeGlBindings(oomOnBufferData = true)
+        val pboPipeline = GlFboPboPipeline(gl = pboOomGl, makeCurrentFn = { true })
+        assertFalse(pboPipeline.ensureSize(64, 64))
+        assertEquals("PBOs must be released on GL_OUT_OF_MEMORY", 1, pboOomGl.deleteBuffersCalls)
+        assertEquals("FBO must be released on GL_OUT_OF_MEMORY", 1, pboOomGl.deleteFramebuffersCalls)
+        assertEquals("Texture must be released on GL_OUT_OF_MEMORY", 1, pboOomGl.deleteTexturesCalls)
+    }
+
+    @Test
+    fun glPipelineFrameZeroPboPrimingNeverEmitsFrameZeroTwice() {
+        val gl = FakeGlBindings()
+        val pipeline = GlFboPboPipeline(gl = gl, makeCurrentFn = { true })
+        val dst = Memory(4L * 4L * 4L)
+        val emittedFrames = ArrayList<Byte>()
+
+        fun renderFrame(marker: Byte) {
+            gl.setNextRenderedByte(marker)
+            val copied = pipeline.renderAndCopyBgra(4, 4, dst) { true }
+            if (copied) {
+                emittedFrames.add(dst.getByte(0L))
+            }
+        }
+
+        // Frame 0 emits immediately; Frame 1 primes the async PBO ring without duplicating Frame 0;
+        // Frame 2 emits Frame 1; Frame 3 emits Frame 2.
+        renderFrame(10)
+        renderFrame(20)
+        renderFrame(30)
+        renderFrame(40)
+        assertEquals(listOf<Byte>(10, 20, 30), emittedFrames)
+
+        // Immediate paused seek/flush drains Frame 50 right away, and resuming never duplicates Frame 50.
+        pipeline.requestImmediateReadback()
+        renderFrame(50)
+        renderFrame(60)
+        renderFrame(70)
+        assertEquals(listOf<Byte>(10, 20, 30, 50, 60), emittedFrames)
+    }
+
+    // ---------------------------------------------------------------- VP2-DSK-02: Multi-View readback cap & pacing
+
+    @Test
+    fun multiViewCapsReadbackDimensionsAndPacesHighFrameRateTiles() {
+        val (mvW, mvH) = MpvRenderPipeline.computeRenderTargetSize(
+            viewportW = 1920,
+            viewportH = 1080,
+            videoW = 3840,
+            videoH = 2160,
+            isMultiView = true,
+        )
+        assertEquals(960, mvW)
+        assertEquals(540, mvH)
+
+        // Single-player still allows full 4K when viewport is 4K.
+        val (spW, spH) = MpvRenderPipeline.computeRenderTargetSize(
+            viewportW = 3840,
+            viewportH = 2160,
+            videoW = 3840,
+            videoH = 2160,
+            isMultiView = false,
+        )
+        assertEquals(3840, spW)
+        assertEquals(2160, spH)
+
+        // 60fps interval (16.6ms) in Multi-View is paced; single-player and paused/forced redraws are never paced.
+        val t0 = 1_000_000_000L
+        val delayMv = MpvRenderPipeline.multiViewPacingDelayNs(
+            isMultiView = true,
+            forceRedraw = false,
+            isPaused = false,
+            nowNs = t0 + 16_000_000L,
+            lastRenderNs = t0,
+        )
+        assertTrue("Expected positive pacing delay for 60fps Multi-View tile, was $delayMv", delayMv > 15_000_000L)
+        assertEquals(
+            0L,
+            MpvRenderPipeline.multiViewPacingDelayNs(
+                isMultiView = false,
+                forceRedraw = false,
+                isPaused = false,
+                nowNs = t0 + 16_000_000L,
+                lastRenderNs = t0,
+            ),
+        )
+        assertEquals(
+            0L,
+            MpvRenderPipeline.multiViewPacingDelayNs(
+                isMultiView = true,
+                forceRedraw = true,
+                isPaused = false,
+                nowNs = t0 + 1_000_000L,
+                lastRenderNs = t0,
+            ),
+        )
+    }
+
+    // ---------------------------------------------------------------- VP1-DSK-13: HDR async coalescing & multi-monitor A->B
+
+    @Test
+    fun hdrControllerOffloadsAndCoalescesAsyncCallsWithoutBlockingCaller() {
+        val firstCallStarted = CountDownLatch(1)
+        val allowFirstCallFinish = CountDownLatch(1)
+        val setCalls = CopyOnWriteArrayList<Pair<String, Boolean>>()
+        val callCounter = AtomicInteger(0)
+        val backend = object : WindowsDisplayHdrBackend {
+            @Volatile var enabled = false
+            override fun queryDisplayCapability(targetHwnd: Long): DisplayHdrCapability =
+                DisplayHdrCapability(supported = true, currentlyEnabled = enabled, displayName = "\\\\.\\DISPLAY1")
+            override fun setAdvancedColorEnabled(targetHwnd: Long, enabled: Boolean): Boolean =
+                setAdvancedColorEnabledForMonitor("\\\\.\\DISPLAY1", targetHwnd, enabled)
+            override fun setAdvancedColorEnabledForMonitor(monitorKey: String, targetHwnd: Long, enabled: Boolean): Boolean {
+                if (callCounter.incrementAndGet() == 1) {
+                    firstCallStarted.countDown()
+                    allowFirstCallFinish.await(3, TimeUnit.SECONDS)
+                }
+                this.enabled = enabled
+                setCalls.add(monitorKey to enabled)
+                return true
+            }
+        }
+        val controller = WindowsDisplayHdrController(backend = backend)
+        try {
+            val t0 = System.nanoTime()
+            controller.onSlotFormatChangedAsync(0, "HDR10", targetHwnd = 1001L)
+            assertTrue(firstCallStarted.await(2, TimeUnit.SECONDS))
+            // Flood 20 rapid SDR/HDR transitions while DWM is stalled on call #1 -> must return immediately & coalesce!
+            repeat(19) { idx ->
+                controller.onSlotFormatChangedAsync(0, if (idx % 2 == 0) "SDR" else "HDR10", targetHwnd = 1001L)
+            }
+            controller.onSlotFormatChangedAsync(0, "SDR", targetHwnd = 1001L)
+            val callerElapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            assertTrue("Async HDR dispatch must never stall caller thread, took ${callerElapsedMs}ms", callerElapsedMs < 500L)
+
+            allowFirstCallFinish.countDown()
+            assertTrue(controller.awaitPendingAsyncForTest(3_000L))
+            // Coalesced: initial enable(true) + single final restore(false) instead of 20 DWM switches!
+            assertEquals(listOf("\\\\.\\DISPLAY1" to true, "\\\\.\\DISPLAY1" to false), setCalls)
+            assertFalse(controller.toggledToHdrByDialbird)
+        } finally {
+            allowFirstCallFinish.countDown()
+            controller.close()
+        }
+    }
+
+    @Test
+    fun hdrControllerRestoresMonitorABeforeSwitchingToMonitorBOnWindowMove() {
+        val monitorState = LinkedHashMap<String, DisplayHdrCapability>().apply {
+            put("\\\\.\\DISPLAY1", DisplayHdrCapability(supported = true, currentlyEnabled = false, displayName = "\\\\.\\DISPLAY1"))
+            put("\\\\.\\DISPLAY2", DisplayHdrCapability(supported = true, currentlyEnabled = false, displayName = "\\\\.\\DISPLAY2"))
+            put("\\\\.\\DISPLAY3", DisplayHdrCapability(supported = false, currentlyEnabled = false, displayName = "\\\\.\\DISPLAY3"))
+        }
+        var currentWindowMonitor = "\\\\.\\DISPLAY1"
+        val transitions = CopyOnWriteArrayList<Pair<String, Boolean>>()
+
+        val backend = object : WindowsDisplayHdrBackend {
+            override fun resolveMonitorKey(targetHwnd: Long): String = currentWindowMonitor
+            override fun queryDisplayCapability(targetHwnd: Long): DisplayHdrCapability? = monitorState[currentWindowMonitor]
+            override fun setAdvancedColorEnabled(targetHwnd: Long, enabled: Boolean): Boolean =
+                setAdvancedColorEnabledForMonitor(currentWindowMonitor, targetHwnd, enabled)
+            override fun setAdvancedColorEnabledForMonitor(monitorKey: String, targetHwnd: Long, enabled: Boolean): Boolean {
+                transitions.add(monitorKey to enabled)
+                val cur = monitorState[monitorKey] ?: return false
+                monitorState[monitorKey] = cur.copy(currentlyEnabled = enabled)
+                return true
+            }
+        }
+
+        val controller = WindowsDisplayHdrController(backend = backend)
+        try {
+            // 1. Start HDR10 on Monitor A (DISPLAY1).
+            assertEquals(HdrToggleDecision.ENABLE_SYSTEM_HDR, controller.onSlotFormatChanged(0, "HDR10", targetHwnd = 500L))
+            assertEquals("\\\\.\\DISPLAY1", controller.activeMonitorKey)
+            assertTrue(monitorState["\\\\.\\DISPLAY1"]!!.currentlyEnabled)
+
+            // 2. Move the SAME window HWND from Monitor A -> Monitor B (DISPLAY2, HDR-capable SDR).
+            currentWindowMonitor = "\\\\.\\DISPLAY2"
+            assertEquals(HdrToggleDecision.ENABLE_SYSTEM_HDR, controller.onSlotFormatChanged(0, "HDR10", targetHwnd = 500L))
+            assertEquals("\\\\.\\DISPLAY2", controller.activeMonitorKey)
+            assertFalse("Monitor A must be restored to SDR", monitorState["\\\\.\\DISPLAY1"]!!.currentlyEnabled)
+            assertTrue("Monitor B must now be in HDR", monitorState["\\\\.\\DISPLAY2"]!!.currentlyEnabled)
+
+            // 3. Move window from Monitor B -> Monitor C (DISPLAY3, SDR-only): Monitor B restored, Monitor C untouched.
+            currentWindowMonitor = "\\\\.\\DISPLAY3"
+            assertEquals(HdrToggleDecision.RESTORE_SYSTEM_SDR, controller.onSlotFormatChanged(0, "HDR10", targetHwnd = 500L))
+            assertNull(controller.activeMonitorKey)
+            assertFalse(controller.toggledToHdrByDialbird)
+            assertFalse(monitorState["\\\\.\\DISPLAY2"]!!.currentlyEnabled)
+
+            assertEquals(
+                listOf(
+                    "\\\\.\\DISPLAY1" to true,
+                    "\\\\.\\DISPLAY1" to false,
+                    "\\\\.\\DISPLAY2" to true,
+                    "\\\\.\\DISPLAY2" to false,
+                ),
+                transitions,
+            )
+        } finally {
+            controller.close()
+        }
+    }
+
+    // ---------------------------------------------------------------- VP1-DSK-16, VP2-DSK-10, VP3-DSK-04
+
+    @Test
+    fun videoSurfacesHonorOverlaySuppressionAspectModesAndSharedMonitorInfoStruct() {
+        assertTrue(shouldUseNativeWidSurface(isWindows = true, isMultiView = false, preferNativeWid = true, enginePreferWid = false, suppressNativeOverlay = false))
+        assertFalse(shouldUseNativeWidSurface(isWindows = true, isMultiView = false, preferNativeWid = true, enginePreferWid = true, suppressNativeOverlay = true))
+
+        val fit = computeAspectDestRect(1920f, 1080f, 1280f, 720f, VideoAspectMode.FIT)
+        val ratio43 = computeAspectDestRect(1920f, 1080f, 1280f, 720f, VideoAspectMode.RATIO_4_3)
+        val fill = computeAspectDestRect(1920f, 1080f, 1280f, 960f, VideoAspectMode.FILL)
+        assertEquals(1920f, fit.width, 0.5f)
+        assertEquals(1440f, ratio43.width, 0.5f)
+        assertEquals(1440f, fill.height, 0.5f)
+
+        val info = Win32DisplayNative.MONITORINFOEXW()
+        assertTrue(info.cbSize > 0)
+        "\\\\.\\DISPLAY1".toCharArray().copyInto(info.szDevice)
+        assertEquals("\\\\.\\DISPLAY1", info.deviceNameString())
+    }
+}

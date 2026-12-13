@@ -1,0 +1,1759 @@
+package com.dialbird.app.store
+
+import com.dialbird.app.DialbirdStore
+import com.dialbird.app.MainUiState
+import com.dialbird.app.UnifiedContinueWatchingItem
+import com.dialbird.app.ContinueWatchingSource
+import com.dialbird.app.data.mapping.ChannelGrouping
+import com.dialbird.app.data.mapping.CountryFilterConfig
+import com.dialbird.app.data.config.ParentRules
+import com.dialbird.app.data.config.ParentalGate
+import com.dialbird.app.data.config.StartupCacheStats
+import com.dialbird.app.data.config.StartupCatalogCache
+import com.dialbird.app.data.config.UxPreferencesStore
+import com.dialbird.app.data.config.VodWatchlistItem
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ChannelPrefEntity
+import com.dialbird.app.data.db.FavoriteChannelEntity
+import com.dialbird.app.data.db.GroupPrefEntity
+import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.RecentChannelEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.db.SportsReplayEntity
+import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.data.db.runInWriteTransaction
+import com.dialbird.app.jellyfin.JellyfinClient
+import com.dialbird.app.data.mapping.CatalogSortPolicy
+import com.dialbird.app.sports.ChannelDirectoryPolicy
+import com.dialbird.app.data.mapping.SportsReplayFilter
+import com.dialbird.app.data.mapping.TitleOptimizer
+import com.dialbird.app.data.mapping.TitleOptimizerConfig
+import com.dialbird.app.ActivePlaybackTarget
+import com.dialbird.app.player.AudioOutputMode
+import com.dialbird.app.player.MultiViewBudget
+import com.dialbird.app.player.MultiViewBudgetPolicy
+import com.dialbird.app.player.VideoDecoderMode
+import com.dialbird.app.data.ingest.withDispatcharrConnectionPolicy
+import com.dialbird.app.recording.Recording
+import com.dialbird.app.data.ingest.SyncRepository
+import com.dialbird.app.vm.ProfileController
+import com.dialbird.app.ToastAction
+import com.dialbird.app.vm.core.VmAtomicLong
+import com.dialbird.app.vm.core.VmAtomicReference
+import com.dialbird.app.vm.core.SuspendStartupCatalogReader
+import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.app.vm.core.audioOutputLabel
+import com.dialbird.app.vm.core.decoderLabel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlin.concurrent.Volatile
+
+/**
+ * Owns Room catalog/progress/favorites/downloads observers, off-main catalog projection,
+ * channel/group/favorite ordering mutations, unified Continue Watching enrichment, and
+ * Android TV Home Channel / Watch Next publishing.
+ *
+ * Incorporates:
+ * - `P0-03`: Cross-profile/locked-session guard in `toggleFavorite` Undo action.
+ * - `P0-06`: Fail-closed DVR recording filtering in `computeUnifiedContinueWatching` when `recording == null`.
+ * - `P1-19`: Equal-size delete+insert channel-preference diff fix in `observeDatabase()`.
+ * - `P1-20`: Mutex + transaction serialization for `moveGroupOrder`, `toggleGroupHidden`, and `moveChannelOrder`.
+ * - `P3-11`: Dead `hasGroupFilter` local removed.
+ */
+internal class CatalogProjectionCoordinator(
+    private val store: DialbirdStore,
+) {
+    val latestRawEnabledChannels = VmAtomicReference<List<ChannelEntity>>(emptyList())
+
+    @Volatile
+    var rawEnabledChannelsById: Map<String, ChannelEntity> = emptyMap()
+
+    @Volatile
+    var rawChannelsByFeedKey: Map<String, List<ChannelEntity>> = emptyMap()
+
+    @Volatile
+    var rawChannelsByNormTitle: Map<String, List<ChannelEntity>> = emptyMap()
+
+    @Volatile
+    var rawChannelsByTvgIdLower: Map<String, List<ChannelEntity>> = emptyMap()
+
+    @Volatile
+    var enabledChannelsById: Map<String, ChannelEntity> = emptyMap()
+
+    @Volatile
+    var manualFeedGroups: Map<String, List<ChannelEntity>> = emptyMap()
+
+    @Volatile
+    var rawContinueWatching: List<PlaybackProgressEntity> = emptyList()
+
+    @Volatile
+    var rawReplays: List<SportsReplayEntity> = emptyList()
+
+    @Volatile
+    var rawRecordings: List<Recording> = emptyList()
+
+    @Volatile
+    var rawVodDownloads: List<VodDownloadEntity> = emptyList()
+
+    @Volatile
+    var hasLoadedRecordings: Boolean = false
+
+    @Volatile
+    var hasLoadedReplays: Boolean = false
+
+    @Volatile
+    var hasLoadedVodDownloads: Boolean = false
+
+    @Volatile
+    var hasLoadedFavoritesFromRoom: Boolean = false
+
+    @Volatile
+    var hasLoadedRecentsFromRoom: Boolean = false
+
+    val catalogProjectionGen = VmAtomicLong(0L)
+
+    internal val channelGroupingMutex = Mutex()
+    private var dbObserverJobs: List<Job> = emptyList()
+
+    private var cachedVisibleNavKey: Pair<List<ChannelEntity>, Set<String>>? = null
+    private var cachedVisibleIndexById: Map<String, Int> = emptyMap()
+    private var cachedFavoriteNavChannels: List<ChannelEntity> = emptyList()
+
+    fun updateRawEnabledIndexes(channels: List<ChannelEntity>) {
+        rawEnabledChannelsById = channels.associateBy { it.channelId }
+        val byFeed = HashMap<String, MutableList<ChannelEntity>>()
+        val byTitle = HashMap<String, MutableList<ChannelEntity>>()
+        val byTvg = HashMap<String, MutableList<ChannelEntity>>()
+        for (ch in channels) {
+            val fk = ch.canonicalKey.trim()
+            if (fk.isNotEmpty()) byFeed.getOrPut(fk) { ArrayList(2) }.add(ch)
+            val nt = ParentalGate.normalizeTitleForMatch(ch.title)
+            if (nt.isNotEmpty()) byTitle.getOrPut(nt) { ArrayList(2) }.add(ch)
+            if (ch.tvgIdLower.isNotEmpty()) byTvg.getOrPut(ch.tvgIdLower) { ArrayList(2) }.add(ch)
+        }
+        rawChannelsByFeedKey = byFeed
+        rawChannelsByNormTitle = byTitle
+        rawChannelsByTvgIdLower = byTvg
+    }
+
+    fun visibleIndexFor(state: MainUiState): Map<String, Int> {
+        val prevKey = cachedVisibleNavKey
+        if (prevKey != null && prevKey.first === state.visibleChannels && prevKey.second === state.favoriteChannelIds) {
+            return cachedVisibleIndexById
+        }
+        val idxMap = HashMap<String, Int>(state.visibleChannels.size)
+        for (i in state.visibleChannels.indices) {
+            idxMap[state.visibleChannels[i].channelId] = i
+        }
+        val favList = ChannelDirectoryPolicy.resolveFavoriteChannels(state.visibleChannels, state.favoriteChannelIds)
+        cachedVisibleIndexById = idxMap
+        cachedFavoriteNavChannels = favList
+        cachedVisibleNavKey = state.visibleChannels to state.favoriteChannelIds
+        return idxMap
+    }
+
+    fun favoriteNavigationChannelsFor(state: MainUiState): List<ChannelEntity> {
+        visibleIndexFor(state)
+        return cachedFavoriteNavChannels
+    }
+
+    fun launchStartupCatalogCacheLoad() {
+        store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
+            val stSnap = store.uiStateHolder.value
+            if (!stSnap.enabledModules.iptvLive) return@launchTracked
+            // PAR-01: behind the locked placeholder the cache is neither shown nor deleted (it belongs to the
+            // restored profile and is applied once that profile's PIN is verified).
+            if (stSnap.isProfileSelectionRequired) return@launchTracked
+            val parentRules = store.parental.rules()
+            val activeProf = stSnap.activeProfile
+            val profileCacheDisallowed = activeProf.isKidsProfile ||
+                !ChannelGrouping.read(store.prefs, activeProf.id).isEmpty ||
+                !activeProf.allowedGroupsJson.isNullOrBlank() ||
+                !activeProf.countryFilterJson.isNullOrBlank()
+            val cacheEnabled = stSnap.startupCatalogCacheEnabled
+            if (parentRules.enabled || profileCacheDisallowed) {
+                store.storePlatform.clearStartupCatalogCache()
+                withContext(store.mainImmediate) {
+                    store.uiStateHolder.update { it.copy(startupCacheStats = StartupCacheStats()) }
+                }
+                return@launchTracked
+            }
+            val (snap, stats) = if (store.storePlatform is SuspendStartupCatalogReader) {
+                store.storePlatform.readStartupCatalog(cacheEnabled, parentRules.enabled)
+            } else {
+                store.storePlatform.loadStartupCatalog(cacheEnabled, parentRules.enabled)
+            }
+            if (snap != null && !snap.profileId.equals(activeProf.id, ignoreCase = false)) {
+                store.storePlatform.clearStartupCatalogCache()
+                withContext(store.mainImmediate) {
+                    store.uiStateHolder.update { it.copy(startupCacheStats = StartupCacheStats()) }
+                }
+                return@launchTracked
+            }
+            if (cacheEnabled && snap != null && catalogProjectionGen.get() == 0L && latestRawEnabledChannels.get().isEmpty()) {
+                val cachedSources = StartupCatalogCache.toSourceEntities(snap)
+                    .map { it.withDispatcharrConnectionPolicy(store.secretStore::getSecrets) }
+                val cachedChannels = StartupCatalogCache.toChannelEntities(snap, parentRules, activeProfile = activeProf)
+                val cachedEpg = StartupCatalogCache.toEpgSummaryMap(snap)
+                val cachedById = cachedChannels.associateBy { it.channelId }
+                withContext(store.mainImmediate) {
+                    var appliedStartupCache = false
+                    store.uiStateHolder.update { cur ->
+                        if (catalogProjectionGen.get() == 0L &&
+                            latestRawEnabledChannels.get().isEmpty() &&
+                            cur.activeProfile == activeProf &&
+                            !cur.effectiveParentRules.enabled
+                        ) {
+                            enabledChannelsById = cachedById
+                            appliedStartupCache = true
+                            cur.copy(
+                                hasLoadedCatalog = true,
+                                sources = cachedSources,
+                                visibleChannels = cachedChannels,
+                                allEnabledChannels = cachedChannels,
+                                buckets = snap.buckets,
+                                favoriteOrderIds = if (hasLoadedFavoritesFromRoom) cur.favoriteOrderIds else snap.favoriteOrderIds,
+                                favoriteChannelIds = if (hasLoadedFavoritesFromRoom) cur.favoriteChannelIds else snap.favoriteOrderIds.toSet(),
+                                recentChannelIds = if (hasLoadedRecentsFromRoom) cur.recentChannelIds else snap.recentChannelIds,
+                                epgByChannelId = if (cur.epgByChannelId.isEmpty()) cachedEpg else cur.epgByChannelId,
+                                epgSummaryEpochSec = if (cur.epgSummaryEpochSec == 0L) snap.savedAtEpochSec else cur.epgSummaryEpochSec,
+                                startupCacheStats = stats,
+                            )
+                        } else {
+                            cur.copy(startupCacheStats = stats)
+                        }
+                    }
+                    if (appliedStartupCache && !store.uiStateHolder.value.isSyncing) {
+                        store.sync.publishSyncStatusText(
+                            store.sync.computeIdleSyncStatusText(cachedSources, snap.totalVisibleCount),
+                        )
+                    }
+                }
+                return@launchTracked
+            }
+            withContext(store.mainImmediate) {
+                store.uiStateHolder.update { it.copy(startupCacheStats = stats) }
+            }
+        }
+    }
+
+    fun applyChannelFiltersAndBuckets(
+        allEnabled: List<ChannelEntity>,
+        hiddenGroups: Set<String>,
+        groupPrefs: Map<String, GroupPrefEntity>,
+        channelPrefs: Map<String, ChannelPrefEntity>,
+        parent: ParentRules = store.uiStateHolder.value.parent,
+        sources: List<PlaylistSourceEntity> = store.uiStateHolder.value.sources,
+        activeProfile: UserProfileEntity = store.uiStateHolder.value.activeProfile,
+    ): Pair<List<ChannelEntity>, List<String>> {
+        val st = store.uiStateHolder.value
+        val sourceTypes = HashMap<String, String>(sources.size)
+        for (src in sources) sourceTypes[src.id] = src.sourceType
+        val effectiveCountryFilter = ProfileController.effectiveCountryFilter(
+            CountryFilterConfig(
+                allowedCountries = st.allowedCountries,
+                includeUntagged = st.countryFilterIncludeUntagged,
+                mode = st.countryFilterMode,
+            ),
+            activeProfile,
+        )
+        return CatalogSortPolicy.filterAndSortVisible(
+            allEnabled = allEnabled,
+            hiddenGroups = hiddenGroups,
+            groupPrefs = groupPrefs,
+            channelPrefs = channelPrefs,
+            parent = parent,
+            countryFilter = effectiveCountryFilter,
+            titleOptimizer = TitleOptimizerConfig(
+                enabled = st.titleOptimizerEnabled,
+                stripCountryPrefixes = st.titleOptimizerStripCountryPrefixes,
+                words = st.titleOptimizerWords,
+            ),
+            sourceTypeBySourceId = sourceTypes,
+        )
+    }
+
+    fun extractAvailableCustomGroups(
+        channelPrefs: Map<String, ChannelPrefEntity>,
+        parent: ParentRules,
+    ): List<String> = channelPrefs.values
+        .mapNotNull { it.customGroup?.trim()?.takeIf { g -> g.isNotEmpty() } }
+        .filterNot { g -> parent.restricted && g in parent.groups }
+        .distinct()
+        .sorted()
+
+    fun scheduleTvHomeChannelSync() {
+        if (!store.tvHomeHook.isSupported || !store.uiStateHolder.value.enabledModules.iptvLive) return
+        // AND-4: the locked placeholder's empty favorites must not wipe the launcher row; re-synced after the switch.
+        if (store.uiStateHolder.value.isProfileSelectionRequired) return
+        val snap = store.uiStateHolder.value
+        val rawChannels = latestRawEnabledChannels.get().ifEmpty { snap.allEnabledChannels }
+        if (!snap.hasLoadedCatalog || (rawChannels.isEmpty() && snap.sources.any { it.enabled })) return
+        store.jobs.launchKeyed(store.parentScope, SettingsCoordinator.JOB_TV_HOME_SYNC, store.ioDispatcher) {
+            delay(500L)
+            val st = store.uiStateHolder.value
+            if (st.isProfileSelectionRequired) return@launchKeyed
+            val latestRaw = latestRawEnabledChannels.get().ifEmpty { st.allEnabledChannels }
+            if (!st.hasLoadedCatalog || (latestRaw.isEmpty() && st.sources.any { it.enabled })) return@launchKeyed
+            val byId = st.visibleChannels.associateBy { it.channelId }
+            val orderedFavs = st.favoriteOrderIds.mapNotNull { byId[it] }
+            val favSeen = orderedFavs.map { it.channelId }.toSet()
+            val extraFavs = st.visibleChannels.filter { it.channelId in st.favoriteChannelIds && it.channelId !in favSeen }
+            val favChannels = orderedFavs + extraFavs
+            if (st.favoriteChannelIds.isNotEmpty() && favChannels.isEmpty() && st.visibleChannels.isEmpty()) return@launchKeyed
+            val liveGames = (st.games + st.providerEvents).filter { it.isLive }
+            store.tvHomeHook.syncHomeChannel(
+                favoriteChannels = favChannels,
+                liveGames = liveGames,
+                allEnabledChannels = latestRaw,
+                channelPrefs = st.channelPrefs,
+            )
+        }
+    }
+
+    fun scheduleTvHomeWatchNextSync(progressItems: List<PlaybackProgressEntity>) {
+        if (!store.tvHomeHook.isSupported || !store.uiStateHolder.value.enabledModules.iptvLive) return
+        // AND-4: never delete the Watch Next rows for the locked placeholder's empty progress list.
+        if (store.uiStateHolder.value.isProfileSelectionRequired) return
+        val snap = store.uiStateHolder.value
+        if (!snap.hasLoadedCatalog || !hasLoadedRecordings || !hasLoadedReplays) return
+        store.jobs.launchKeyed(store.parentScope, SettingsCoordinator.JOB_TV_HOME_WATCH_NEXT, store.ioDispatcher) {
+            delay(400L)
+            val st = store.uiStateHolder.value
+            if (st.isProfileSelectionRequired) return@launchKeyed
+            val rawChannels = latestRawEnabledChannels.get().ifEmpty { st.allEnabledChannels }
+            if (!st.hasLoadedCatalog || !hasLoadedRecordings || !hasLoadedReplays) return@launchKeyed
+            val useRawIndexes = latestRawEnabledChannels.get().isNotEmpty() && rawEnabledChannelsById.isNotEmpty()
+            store.tvHomeHook.publishWatchNext(
+                progressItems = progressItems,
+                recordings = st.recordings,
+                allEnabledChannels = rawChannels,
+                liveReplayIds = st.sportsReplays.map { it.replayId }.toSet(),
+                channelPrefs = st.channelPrefs,
+                channelsByIdOverride = if (useRawIndexes) rawEnabledChannelsById else null,
+                channelsByFeedKey = if (useRawIndexes) rawChannelsByFeedKey else null,
+                channelsByNormTitle = if (useRawIndexes) rawChannelsByNormTitle else null,
+            )
+        }
+    }
+
+    suspend fun reloadCatalogFromDb() {
+        val (sources, rawAllEnabled) = withContext(store.ioDispatcher) {
+            val srcs = store.db.playlistSourceDao().getAll()
+            val raw = store.db.channelDao().getAllEnabledChannels()
+            latestRawEnabledChannels.set(raw)
+            updateRawEnabledIndexes(raw)
+            srcs to raw
+        }
+        projectCatalogOffMain(
+            sources = sources,
+            rawAllEnabled = rawAllEnabled,
+            recomputeConnectionBudget = true,
+            rebuildEpgAndSports = true,
+            triggerPostLoadActions = false,
+        )
+    }
+
+    suspend fun projectCatalogOffMain(
+        sources: List<PlaylistSourceEntity>,
+        rawAllEnabled: List<ChannelEntity>,
+        groupPrefsOverride: Map<String, GroupPrefEntity>? = null,
+        hiddenGroupsOverride: Set<String>? = null,
+        channelPrefsOverride: Map<String, ChannelPrefEntity>? = null,
+        recomputeConnectionBudget: Boolean = false,
+        rebuildEpgAndSports: Boolean = false,
+        triggerPostLoadActions: Boolean = false,
+    ) {
+        val gen = catalogProjectionGen.incrementAndGet()
+        val snap = store.uiStateHolder.value
+        val effGroupPrefs = groupPrefsOverride ?: snap.groupPrefs
+        val effHiddenGroups = hiddenGroupsOverride ?: snap.hiddenGroups
+        val effChannelPrefs = channelPrefsOverride ?: snap.channelPrefs
+        val effParent = ParentalGate.effectiveRules(snap.parent, snap.activeProfile)
+        val effProfile = snap.activeProfile
+        val hasProfileGroupFilter = !effProfile.allowedGroupsJson.isNullOrBlank()
+        val hasProfileCountryFilter = ProfileController.parseCountryFilter(effProfile.countryFilterJson)?.isActive == true
+        val hasProfileFilter = hasProfileGroupFilter || hasProfileCountryFilter
+        val effRecordings = snap.recordings
+        val effContinueWatching = rawContinueWatching
+        val effVodDownloads = rawVodDownloads.ifEmpty { snap.vodDownloads }
+        val enabled = sources.filter { it.enabled }
+
+        val computed = withContext(store.defaultDispatcher) {
+            val sourceTypesById = if (hasProfileCountryFilter) {
+                sources.associate { it.id to it.sourceType }
+            } else {
+                emptyMap()
+            }
+            val permitted = if (!effParent.restricted && !hasProfileFilter) {
+                rawAllEnabled
+            } else {
+                rawAllEnabled.filter { ch ->
+                    val customGroup = effChannelPrefs[ch.channelId]?.customGroup
+                    (!effParent.restricted || ParentalGate.allowsChannel(
+                        channel = ch,
+                        rules = effParent,
+                        customGroup = customGroup,
+                    )) && (!hasProfileFilter || ProfileController.allowsChannel(
+                        channel = ch,
+                        profile = effProfile,
+                        customGroup = customGroup,
+                        sourceType = sourceTypesById[ch.sourceId],
+                    ))
+                }
+            }
+            val grouping = ChannelGrouping.read(store.prefs, effProfile.id)
+            val allowed = grouping.project(permitted, enabled)
+            val (visibleFiltered, orderedBuckets) = applyChannelFiltersAndBuckets(
+                allEnabled = allowed,
+                hiddenGroups = effHiddenGroups,
+                groupPrefs = effGroupPrefs,
+                channelPrefs = effChannelPrefs,
+                parent = effParent,
+                sources = sources,
+                activeProfile = effProfile,
+            )
+            val useRawIndexes = rawAllEnabled === latestRawEnabledChannels.get() &&
+                rawEnabledChannelsById.size == rawAllEnabled.size &&
+                rawEnabledChannelsById.isNotEmpty()
+            val allowedById = if (allowed === rawAllEnabled && useRawIndexes) {
+                rawEnabledChannelsById
+            } else {
+                allowed.associateBy { it.channelId }
+            }
+            val filteredCw = store.parentalSession.filterContinueWatchingForParent(
+                items = effContinueWatching,
+                parent = snap.parent,
+                recordings = effRecordings,
+                allEnabledChannels = rawAllEnabled,
+                channelPrefs = effChannelPrefs,
+                channelsByIdOverride = if (useRawIndexes) rawEnabledChannelsById else null,
+                channelsByFeedKey = if (useRawIndexes) rawChannelsByFeedKey else null,
+                channelsByNormTitle = if (useRawIndexes) rawChannelsByNormTitle else null,
+                activeProfile = effProfile,
+                vodDownloads = effVodDownloads,
+                stateForOfflineCheck = snap,
+            )
+            val progressMap = filteredCw.associateBy { it.itemKey }
+            val customGroups = extractAvailableCustomGroups(effChannelPrefs, effParent)
+            if (recomputeConnectionBudget) {
+                store.feedHealthStoreInternal.reconcileCatalogTitles(allowedById)
+            }
+            val fastBudget = MultiViewBudgetPolicy.computeBudget(
+                enabledSources = enabled,
+                deviceDecoderCap = snap.multiViewDecoderCap,
+                accountBySource = snap.multiViewBudget.accountBySource,
+                eligibleChannels = allowed,
+                maxDistinctVisibleChannels = visibleFiltered.size,
+            )
+            val previewState = snap.copy(
+                hasLoadedCatalog = true,
+                sources = sources,
+                groupPrefs = effGroupPrefs,
+                hiddenGroups = effHiddenGroups,
+                channelPrefs = effChannelPrefs,
+                allEnabledChannels = allowed,
+                visibleChannels = visibleFiltered,
+                buckets = orderedBuckets,
+                selectedBucket = snap.selectedBucket?.takeIf { it in orderedBuckets },
+                availableCustomGroups = customGroups,
+                continueWatching = filteredCw,
+                progressByKey = progressMap,
+            )
+            val unifiedCw = computeUnifiedContinueWatching(previewState)
+            CatalogProjectionResult(
+                grouping = grouping,
+                manualGroups = if (allowed === permitted) emptyMap() else allowed.asSequence()
+                    .filter { ChannelGrouping.isManualKey(it.canonicalKey) }.groupBy { it.canonicalKey },
+                allowed = allowed,
+                allowedById = allowedById,
+                visible = visibleFiltered,
+                buckets = orderedBuckets,
+                continueWatching = filteredCw,
+                progressByKey = progressMap,
+                unifiedContinueWatching = unifiedCw,
+                customGroups = customGroups,
+                unhealthyIds = store.feedHealthStoreInternal.unhealthyChannelIds(),
+                budget = fastBudget,
+            )
+        }
+
+        var published = false
+        store.uiStateHolder.update { cur ->
+            // Check under the same lock that publishes a profile change. Updating lookup
+            // indexes outside that boundary could reintroduce the previous profile's feeds.
+            if (catalogProjectionGen.get() != gen || cur.parent != snap.parent || cur.activeProfile != effProfile) {
+                return@update cur
+            }
+            enabledChannelsById = computed.allowedById
+            manualFeedGroups = computed.manualGroups
+            published = true
+            cur.copy(
+                hasLoadedCatalog = true,
+                sources = sources,
+                groupPrefs = effGroupPrefs,
+                hiddenGroups = effHiddenGroups,
+                channelPrefs = effChannelPrefs,
+                channelGrouping = computed.grouping,
+                channelGroupingProfileId = effProfile.id,
+                allEnabledChannels = computed.allowed,
+                visibleChannels = computed.visible,
+                buckets = computed.buckets,
+                selectedBucket = cur.selectedBucket?.takeIf { it in computed.buckets },
+                availableCustomGroups = computed.customGroups,
+                continueWatching = computed.continueWatching,
+                progressByKey = computed.progressByKey,
+                unifiedContinueWatching = computed.unifiedContinueWatching,
+                unhealthyChannelIds = computed.unhealthyIds,
+            )
+        }
+        if (!published) return
+        store.diagnostics.retainSources(enabled.mapTo(mutableSetOf()) { it.id })
+        store.sports.invalidateMatchCache()
+        if (!store.uiStateHolder.value.isSyncing) {
+            store.sync.publishSyncStatusText(store.sync.computeIdleSyncStatusText(sources, computed.visible.size))
+        }
+        store.multiView.enforceMultiViewBudgetOnActiveSlots(computed.budget)
+        store.rehydratePendingCastTargetIfNeededInternal()
+        if (recomputeConnectionBudget) {
+            store.multiView.refreshConnectionBudgetAsync(enabled)
+        }
+        store.sync.scheduleStartupCatalogCacheSave()
+        store.epgGuide.refreshGuideHealth()
+        if (rebuildEpgAndSports) {
+            store.epgGuide.rebuildEpgAndSportsIndex()
+            scheduleTvHomeChannelSync()
+            scheduleTvHomeWatchNextSync(rawContinueWatching)
+        }
+        if (triggerPostLoadActions) {
+            maybeRestoreProcessDeathState(computed.allowed)
+            val deepLinkConsumed = store.deepLinks.maybeExecutePendingDeepLink()
+            if (!deepLinkConsumed && store.deepLinks.pendingDeepLink == null) {
+                store.deepLinks.maybeAutoResumeLastChannel(computed.visible)
+            }
+        }
+    }
+
+    private data class CatalogProjectionResult(
+        val grouping: ChannelGrouping,
+        val manualGroups: Map<String, List<ChannelEntity>>,
+        val allowed: List<ChannelEntity>,
+        val allowedById: Map<String, ChannelEntity>,
+        val visible: List<ChannelEntity>,
+        val buckets: List<String>,
+        val continueWatching: List<PlaybackProgressEntity>,
+        val progressByKey: Map<String, PlaybackProgressEntity>,
+        val unifiedContinueWatching: List<UnifiedContinueWatchingItem>,
+        val customGroups: List<String>,
+        val unhealthyIds: Set<String>,
+        val budget: MultiViewBudget,
+    )
+
+    private fun maybeRestoreProcessDeathState(allowedChannels: List<ChannelEntity>) {
+        if (allowedChannels.isEmpty()) return
+        val restoredSearch = store.uiStateHolder.value.directorySearchQuery
+        if (restoredSearch.isNotBlank() &&
+            store.uiStateHolder.value.ftsSearchChannelIds == null &&
+            !store.jobs.isActive(ParentalSessionCoordinator.JOB_SEARCH)
+        ) {
+            store.epgGuide.setDirectorySearchQuery(restoredSearch)
+        }
+        // D-17: keep restored Multi-View tiles pending until a PIN-verified profile replaces the locked placeholder.
+        if (store.uiStateHolder.value.isProfileSelectionRequired) {
+            store.hostLifecycle.multiViewRestoreDeferredByProfilePicker = true
+            return
+        }
+        store.multiView.maybeRestorePendingTiles(allowedChannels)
+    }
+
+    private fun sameDownloadAccess(a: List<VodDownloadEntity>, b: List<VodDownloadEntity>): Boolean =
+        a === b || (a.size == b.size && a.indices.all { i ->
+            val left = a[i]
+            val right = b[i]
+            left.downloadId == right.downloadId && left.profileId == right.profileId &&
+                left.sourceId == right.sourceId && left.itemId == right.itemId && left.status == right.status &&
+                left.subtitle == right.subtitle && left.markersJson == right.markersJson &&
+                left.plexUserUuid == right.plexUserUuid && left.plexServerMachineId == right.plexServerMachineId
+        })
+
+    fun projectWatchProgress(state: MainUiState, items: List<PlaybackProgressEntity>): MainUiState {
+        val progress = store.parentalSession.filterContinueWatchingForParent(
+            items = items.filter { it.profileId == state.activeProfile.id },
+            parent = state.parent,
+            recordings = state.recordings,
+            allEnabledChannels = latestRawEnabledChannels.get().ifEmpty { state.allEnabledChannels },
+            channelPrefs = state.channelPrefs,
+            activeProfile = state.activeProfile,
+            vodDownloads = state.vodDownloads,
+            stateForOfflineCheck = state,
+        )
+        val projected = state.copy(continueWatching = progress, progressByKey = progress.associateBy { it.itemKey })
+        return projected.copy(unifiedContinueWatching = computeUnifiedContinueWatching(projected))
+    }
+
+    private fun sameProjectionSessionGuard(cur: MainUiState, snap: MainUiState): Boolean =
+        cur.parent == snap.parent &&
+            cur.activeProfile == snap.activeProfile &&
+            cur.plex.homeSessionLocked == snap.plex.homeSessionLocked &&
+            cur.plex.activeHomeUserUuid == snap.plex.activeHomeUserUuid &&
+            cur.plex.serverMachineId == snap.plex.serverMachineId &&
+            cur.jellyfin.isConfigured == snap.jellyfin.isConfigured &&
+            cur.jellyfin.serverUrl == snap.jellyfin.serverUrl &&
+            cur.jellyfin.userId == snap.jellyfin.userId
+
+    fun cancelDbObservers() {
+        dbObserverJobs.forEach { it.cancel() }
+        dbObserverJobs = emptyList()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun observeDatabase() {
+        cancelDbObservers()
+        data class RecordingProjection(
+            val recs: List<Recording>,
+            val cw: List<PlaybackProgressEntity>,
+            val progressMap: Map<String, PlaybackProgressEntity>,
+            val unifiedCw: List<UnifiedContinueWatchingItem>,
+        )
+        data class DownloadProjection(
+            val downloads: List<VodDownloadEntity>,
+            val cw: List<PlaybackProgressEntity>,
+            val progressMap: Map<String, PlaybackProgressEntity>,
+            val unifiedCw: List<UnifiedContinueWatchingItem>,
+        )
+        data class PlexSessionProjection(
+            val downloads: List<VodDownloadEntity>,
+            val watchlist: List<VodWatchlistItem>,
+            val cw: List<PlaybackProgressEntity>,
+            val progressMap: Map<String, PlaybackProgressEntity>,
+            val unifiedCw: List<UnifiedContinueWatchingItem>,
+        )
+        val observed = mutableListOf<Job>()
+        val activeProfileIds = store.uiStateHolder.raw.map { it.activeProfile.id }.distinctUntilChanged()
+        val iptvLiveEnabled = store.uiStateHolder.raw.map { it.enabledModules.iptvLive }.distinctUntilChanged()
+
+        observed += store.jobs.launchTracked(store.parentScope) {
+            store.db.recordingDao().observe().collectLatest { all ->
+                rawRecordings = all
+                hasLoadedRecordings = true
+                val snap = store.uiStateHolder.value
+                val projection = withContext(store.defaultDispatcher) {
+                    val rawChannels = latestRawEnabledChannels.get().ifEmpty { snap.allEnabledChannels }
+                    val recs = store.parentalSession.filterRecordingsForState(all, snap)
+                    val cw = store.parentalSession.filterContinueWatchingForParent(
+                        items = rawContinueWatching,
+                        parent = snap.parent,
+                        recordings = recs,
+                        allEnabledChannels = rawChannels,
+                        channelPrefs = snap.channelPrefs,
+                        activeProfile = snap.activeProfile,
+                        vodDownloads = rawVodDownloads.ifEmpty { snap.vodDownloads },
+                        stateForOfflineCheck = snap,
+                    )
+                    val map = cw.associateBy { it.itemKey }
+                    val ucw = computeUnifiedContinueWatching(
+                        snap.copy(recordings = recs, continueWatching = cw, progressByKey = map),
+                    )
+                    RecordingProjection(recs, cw, map, ucw)
+                }
+                store.uiStateHolder.update { cur ->
+                    val usePrecomputed = sameProjectionSessionGuard(cur, snap)
+                    if (!usePrecomputed) return@update projectWatchProgress(
+                        cur.copy(recordings = store.parentalSession.filterRecordingsForState(all, cur)),
+                        rawContinueWatching,
+                    )
+                    cur.copy(
+                        recordings = projection.recs,
+                        continueWatching = projection.cw,
+                        progressByKey = projection.progressMap,
+                        unifiedContinueWatching = projection.unifiedCw,
+                    )
+                }
+                scheduleTvHomeWatchNextSync(rawContinueWatching)
+                store.deepLinks.maybeExecutePendingDeepLink()
+            }
+        }
+        observed += store.jobs.launchTracked(store.parentScope) {
+            activeProfileIds.flatMapLatest { pid ->
+                store.db.playbackProgressDao().observeRecent(30, pid)
+            }.collectLatest { items ->
+                rawContinueWatching = items
+                val snap = store.uiStateHolder.value
+                val (filteredCw, progressMap, unifiedCw) = withContext(store.defaultDispatcher) {
+                    val rawChannels = latestRawEnabledChannels.get().ifEmpty { snap.allEnabledChannels }
+                    val cw = store.parentalSession.filterContinueWatchingForParent(
+                        items = items,
+                        parent = snap.parent,
+                        recordings = snap.recordings,
+                        allEnabledChannels = rawChannels,
+                        channelPrefs = snap.channelPrefs,
+                        activeProfile = snap.activeProfile,
+                        vodDownloads = rawVodDownloads.ifEmpty { snap.vodDownloads },
+                        stateForOfflineCheck = snap,
+                    )
+                    val map = cw.associateBy { it.itemKey }
+                    val ucw = computeUnifiedContinueWatching(
+                        snap.copy(continueWatching = cw, progressByKey = map),
+                    )
+                    Triple(cw, map, ucw)
+                }
+                store.uiStateHolder.update { cur ->
+                    if (!sameProjectionSessionGuard(cur, snap) || !sameDownloadAccess(cur.vodDownloads, snap.vodDownloads)) {
+                        projectWatchProgress(cur, items)
+                    } else {
+                        cur.copy(
+                            continueWatching = filteredCw,
+                            progressByKey = progressMap,
+                            unifiedContinueWatching = unifiedCw,
+                        )
+                    }
+                }
+                scheduleTvHomeWatchNextSync(items)
+            }
+        }
+        observed += store.jobs.launchTracked(store.parentScope) {
+            iptvLiveEnabled.flatMapLatest { enabled ->
+                if (!enabled) emptyFlow() else store.db.multiViewPresetDao().observeAll()
+            }.collectLatest { presets ->
+                store.uiStateHolder.update { it.copy(multiViewPresets = presets) }
+            }
+        }
+        observed += store.jobs.launchTracked(store.parentScope) {
+            iptvLiveEnabled.flatMapLatest { enabled ->
+                if (!enabled) emptyFlow() else store.db.extraEpgSourceDao().observeAll()
+            }.collectLatest { extraSources ->
+                val hosts = withContext(store.ioDispatcher) {
+                    val encHosts = store.sync.buildExtraEpgDisplayHosts()
+                    val merged = HashMap<String, String>(extraSources.size)
+                    for (src in extraSources) {
+                        val origin = encHosts[src.id]?.takeIf { it.isNotBlank() }
+                            ?: store.sync.extractDisplayOrigin(src.epgUrl)
+                        if (origin.isNotEmpty()) merged[src.id] = origin
+                    }
+                    merged
+                }
+                store.uiStateHolder.update { it.copy(extraEpgSources = extraSources, extraEpgDisplayHosts = hosts) }
+            }
+        }
+        observed += store.jobs.launchTracked(store.parentScope) {
+            store.db.autoDvrRuleDao().observeAll().collectLatest { rules ->
+                store.uiStateHolder.update { it.copy(autoDvrRules = rules) }
+            }
+        }
+        observed += store.jobs.launchTracked(store.parentScope) {
+            iptvLiveEnabled.flatMapLatest { enabled ->
+                if (!enabled) emptyFlow() else SyncRepository.epgRevision
+            }.collectLatest { revision ->
+                store.uiStateHolder.update { it.copy(epgRevision = revision) }
+            }
+        }
+        observed += store.jobs.launchTracked(store.parentScope) {
+            data class CatalogSourceKey(
+                val id: String,
+                val enabled: Boolean,
+                val priority: Int,
+                val name: String,
+                val sourceType: String,
+                val classificationMode: String,
+                val maxConnections: Int,
+                val providerConnectionLimit: Int?,
+                val includeUnmatchedGroups: Boolean,
+                val includeSportsReplayVod: Boolean,
+                val includedGroupsJson: String,
+                val epgOffsetMinutes: Int,
+                val userAgent: String,
+                val serverTimezone: String,
+            )
+            data class CombineTuple(
+                val sources: List<PlaylistSourceEntity>,
+                val groupPrefs: List<GroupPrefEntity>,
+                val channelPrefs: List<ChannelPrefEntity>,
+                val catalogRev: Long,
+            )
+            var lastSourceKeys: List<CatalogSourceKey>? = null
+            var lastChannelPrefsById: Map<String, ChannelPrefEntity>? = null
+            var lastGroupPrefs: List<GroupPrefEntity>? = null
+            var lastCatalogRev: Long = -1L
+            iptvLiveEnabled.flatMapLatest { enabled ->
+                if (!enabled) {
+                    lastSourceKeys = null
+                    lastChannelPrefsById = null
+                    lastGroupPrefs = null
+                    lastCatalogRev = -1L
+                    emptyFlow()
+                } else {
+                    combine(
+                        store.db.playlistSourceDao().observeAll(),
+                        store.db.groupPrefDao().observeAll(),
+                        store.db.channelPrefDao().observeAll(),
+                        SyncRepository.catalogRevision,
+                    ) { sources, groupPrefsList, channelPrefsList, catalogRev ->
+                        CombineTuple(sources, groupPrefsList, channelPrefsList, catalogRev)
+                    }
+                }
+            }.collectLatest { (sources, groupPrefsList, channelPrefsList, catalogRev) ->
+                val curSourceKeys = sources.map {
+                    CatalogSourceKey(
+                        id = it.id,
+                        enabled = it.enabled,
+                        priority = it.priority,
+                        name = it.name,
+                        sourceType = it.sourceType,
+                        classificationMode = it.classificationMode,
+                        maxConnections = it.maxConnections,
+                        providerConnectionLimit = it.providerConnectionLimit,
+                        includeUnmatchedGroups = it.includeUnmatchedGroups,
+                        includeSportsReplayVod = it.includeSportsReplayVod,
+                        includedGroupsJson = it.includedGroupsJson.orEmpty(),
+                        epgOffsetMinutes = it.epgOffsetMinutes,
+                        userAgent = it.userAgent.orEmpty(),
+                        serverTimezone = it.serverTimezone,
+                    )
+                }
+                val sourcesCatalogChanged = lastSourceKeys != curSourceKeys || lastCatalogRev != catalogRev
+                val groupPrefsChanged = lastGroupPrefs != groupPrefsList
+                val channelMap = channelPrefsList.associateBy { it.channelId }
+                val prevChMap = lastChannelPrefsById
+                var visibilityPrefsChanged = prevChMap == null
+                var epgPrefsChanged = prevChMap == null
+                // P1-19: Count matched existing keys so equal-size delete+insert swaps never skip deletion checks.
+                if (prevChMap != null) {
+                    var matchedExisting = 0
+                    for ((k, nextP) in channelMap) {
+                        val prevP = prevChMap[k]
+                        if (prevP == null) {
+                            if (nextP.hidden || nextP.customTitle != null || nextP.customGroup != null || nextP.customSortOrder != 0) visibilityPrefsChanged = true
+                            if (nextP.customEpgTvgId.isNotEmpty() || nextP.epgOffsetMinutes != 0) epgPrefsChanged = true
+                        } else {
+                            matchedExisting++
+                            if (prevP != nextP) {
+                                if (prevP.hidden != nextP.hidden ||
+                                    prevP.customTitle != nextP.customTitle ||
+                                    prevP.customGroup != nextP.customGroup ||
+                                    prevP.customSortOrder != nextP.customSortOrder
+                                ) visibilityPrefsChanged = true
+                                if (prevP.customEpgTvgId != nextP.customEpgTvgId ||
+                                    prevP.epgOffsetMinutes != nextP.epgOffsetMinutes
+                                ) epgPrefsChanged = true
+                            }
+                        }
+                    }
+                    if (matchedExisting < prevChMap.size) {
+                        for ((k, old) in prevChMap) {
+                            if (k !in channelMap) {
+                                if (old.hidden || old.customTitle != null || old.customGroup != null || old.customSortOrder != 0) visibilityPrefsChanged = true
+                                if (old.customEpgTvgId.isNotEmpty() || old.epgOffsetMinutes != 0) epgPrefsChanged = true
+                            }
+                        }
+                    }
+                }
+                val rawAllEnabled = if (sourcesCatalogChanged) {
+                    withContext(store.ioDispatcher) {
+                        store.db.channelDao().getAllEnabledChannels().also {
+                            latestRawEnabledChannels.set(it)
+                            updateRawEnabledIndexes(it)
+                        }
+                    }
+                } else {
+                    latestRawEnabledChannels.get()
+                }
+                val groupMap = groupPrefsList.associateBy { it.groupKey }
+                val hiddenSet = groupPrefsList.filter { it.hidden }.map { it.groupKey }.toSet()
+                val needsProjection = sourcesCatalogChanged || groupPrefsChanged || visibilityPrefsChanged || lastSourceKeys == null
+                if (!needsProjection || !store.uiStateHolder.value.enabledModules.iptvLive) {
+                    store.uiStateHolder.update { it.copy(sources = sources, channelPrefs = channelMap) }
+                    if (epgPrefsChanged && store.uiStateHolder.value.enabledModules.iptvLive) {
+                        store.epgGuide.rebuildEpgAndSportsIndex()
+                    }
+                    if (store.uiStateHolder.value.enabledModules.iptvLive) {
+                        lastSourceKeys = curSourceKeys
+                        lastGroupPrefs = groupPrefsList
+                        lastChannelPrefsById = channelMap
+                        lastCatalogRev = catalogRev
+                    }
+                    return@collectLatest
+                }
+                projectCatalogOffMain(
+                    sources = sources,
+                    rawAllEnabled = rawAllEnabled,
+                    groupPrefsOverride = groupMap,
+                    hiddenGroupsOverride = hiddenSet,
+                    channelPrefsOverride = channelMap,
+                    recomputeConnectionBudget = sourcesCatalogChanged,
+                    rebuildEpgAndSports = sourcesCatalogChanged || groupPrefsChanged || epgPrefsChanged || visibilityPrefsChanged,
+                    triggerPostLoadActions = sourcesCatalogChanged,
+                )
+                lastSourceKeys = curSourceKeys
+                lastGroupPrefs = groupPrefsList
+                lastChannelPrefsById = channelMap
+                lastCatalogRev = catalogRev
+            }
+        }
+        observed += store.jobs.launchTracked(store.parentScope) {
+            combine(iptvLiveEnabled, activeProfileIds) { enabled, pid -> enabled to pid }
+                .distinctUntilChanged()
+                .flatMapLatest { (enabled, pid) ->
+                    if (!enabled) emptyFlow() else store.db.favoriteDao().observeAll(pid)
+                }.collectLatest { favs ->
+                    hasLoadedFavoritesFromRoom = true
+                    store.uiStateHolder.update {
+                        it.copy(
+                            favoriteChannelIds = favs.map { f -> f.channelId }.toSet(),
+                            favoriteOrderIds = favs.map { f -> f.channelId },
+                        )
+                    }
+                    scheduleTvHomeChannelSync()
+                    if (catalogProjectionGen.get() > 0L) store.sync.scheduleStartupCatalogCacheSave()
+                }
+        }
+        observed += store.jobs.launchTracked(store.parentScope) {
+            combine(iptvLiveEnabled, activeProfileIds) { enabled, pid -> enabled to pid }
+                .distinctUntilChanged()
+                .flatMapLatest { (enabled, pid) ->
+                    if (!enabled) emptyFlow() else store.db.recentChannelDao().observeRecents(40, pid)
+                }.collectLatest { recents ->
+                    hasLoadedRecentsFromRoom = true
+                    store.uiStateHolder.update { it.copy(recentChannelIds = recents.map { r -> r.channelId }) }
+                    if (catalogProjectionGen.get() > 0L) store.sync.scheduleStartupCatalogCacheSave()
+                }
+        }
+        observed += store.jobs.launchTracked(store.parentScope) {
+            activeProfileIds.flatMapLatest { pid ->
+                store.db.vodDownloadDao().observeForProfile(pid)
+            }.collectLatest { downloads ->
+                hasLoadedVodDownloads = true
+                rawVodDownloads = downloads
+                val snap = store.uiStateHolder.value
+                val projection = withContext(store.defaultDispatcher) {
+                    val dls = downloads.filter { store.parentalSession.canAccessOfflineDownload(it, snap) }
+                    val rawChannels = latestRawEnabledChannels.get().ifEmpty { snap.allEnabledChannels }
+                    val cw = store.parentalSession.filterContinueWatchingForParent(
+                        items = rawContinueWatching,
+                        parent = snap.parent,
+                        recordings = snap.recordings,
+                        allEnabledChannels = rawChannels,
+                        channelPrefs = snap.channelPrefs,
+                        activeProfile = snap.activeProfile,
+                        vodDownloads = downloads,
+                        stateForOfflineCheck = snap,
+                    )
+                    val map = cw.associateBy { it.itemKey }
+                    val ucw = computeUnifiedContinueWatching(
+                        snap.copy(vodDownloads = dls, continueWatching = cw, progressByKey = map),
+                    )
+                    DownloadProjection(dls, cw, map, ucw)
+                }
+                store.uiStateHolder.update { cur ->
+                    val sameGuard = sameProjectionSessionGuard(cur, snap)
+                    if (!sameGuard) return@update projectWatchProgress(
+                        cur.copy(vodDownloads = downloads.filter { store.parentalSession.canAccessOfflineDownload(it, cur) }),
+                        rawContinueWatching,
+                    )
+                    cur.copy(
+                        vodDownloads = projection.downloads,
+                        continueWatching = projection.cw,
+                        progressByKey = projection.progressMap,
+                        unifiedContinueWatching = projection.unifiedCw,
+                    )
+                }
+            }
+        }
+        observed += store.jobs.launchTracked(store.parentScope) {
+            iptvLiveEnabled.flatMapLatest { enabled ->
+                if (!enabled) emptyFlow() else store.db.reminderDao().observePending()
+            }.collectLatest { pendingReminders ->
+                store.uiStateHolder.update { it.copy(reminders = pendingReminders) }
+                val activeId = store.uiStateHolder.value.activeReminderBanner?.reminder?.reminderId
+                if (activeId != null && pendingReminders.none { it.reminderId == activeId }) {
+                    val stillExists = withContext(store.ioDispatcher) {
+                        store.db.reminderDao().getById(activeId) != null
+                    }
+                    if (!stillExists) store.dismissReminderBanner(acknowledge = false)
+                }
+            }
+        }
+        observed += store.jobs.launchTracked(store.parentScope) {
+            combine(store.db.sportsReplayDao().observeAll(), store.db.playlistSourceDao().observeAll()) { reps, srcs ->
+                reps to srcs
+            }.collectLatest { (reps, srcs) ->
+                val (deduped, countsBySource) = withContext(store.defaultDispatcher) {
+                    val valid = reps.filter { SportsReplayFilter.isReplayItem(it.categoryName, it.title) }
+                    val counts = valid.groupingBy { it.sourceId }.eachCount()
+                    val priorities = srcs.associate { it.id to it.priority }
+                    SportsReplayFilter.deduplicateReplays(valid, priorities) to counts
+                }
+                rawReplays = deduped
+                hasLoadedReplays = true
+                store.sports.bumpReplaysGen()
+                store.uiStateHolder.update { cur ->
+                    val effRules = ParentalGate.effectiveRules(cur.parent, cur.activeProfile)
+                    val visibleReplays = if (effRules.restricted && effRules.lockReplays) {
+                        emptyList()
+                    } else {
+                        rawReplays.filter {
+                            ParentalGate.allowsVodCategory(it.categoryName, effRules) &&
+                                ProfileController.allowsVodCategory(it.categoryName, cur.activeProfile)
+                        }
+                    }
+                    cur.copy(
+                        sportsReplays = visibleReplays,
+                        replayCountsBySource = countsBySource,
+                    )
+                }
+                store.sports.catalogIndex?.replays = store.uiStateHolder.value.sportsReplays
+                store.sports.recomputeMatchedSports()
+                store.rehydratePendingCastTargetIfNeededInternal()
+                store.deepLinks.maybeExecutePendingDeepLink()
+            }
+        }
+        observed += store.jobs.launchTracked(store.parentScope) {
+            store.db.myTeamDao().observeAll().collectLatest { teams ->
+                store.uiStateHolder.update { it.copy(myTeamEntities = teams) }
+                store.sports.recomputeMatchedSports()
+            }
+        }
+        observed += store.jobs.launchTracked(store.parentScope) {
+            store.uiStateHolder.raw
+                .map { Triple(it.plex.hubs, it.jellyfin.resumeItems, it.enabledModules) }
+                .distinctUntilChanged()
+                .collectLatest {
+                    withContext(store.defaultDispatcher) { refreshUnifiedContinueWatching() }
+                }
+        }
+        observed += store.jobs.launchTracked(store.parentScope) {
+            store.uiStateHolder.raw.map { it.isParentPinVerified }.distinctUntilChanged().collect { verified ->
+                if (!verified) store.plexController.onParentAccessRevoked()
+            }
+        }
+        observed += store.jobs.launchTracked(store.parentScope) {
+            data class PlexSessionKey(
+                val locked: Boolean,
+                val homeUserUuid: String,
+                val serverMachineId: String,
+                val configured: Boolean,
+                val jellyfinServer: String,
+                val jellyfinUser: String,
+                val jellyfinConfigured: Boolean,
+                val profileId: String,
+            )
+            store.uiStateHolder.raw
+                .map {
+                    PlexSessionKey(
+                        it.plex.homeSessionLocked,
+                        it.plex.activeHomeUserUuid,
+                        it.plex.serverMachineId,
+                        it.plex.isConfigured,
+                        it.jellyfin.serverUrl,
+                        it.jellyfin.userId,
+                        it.jellyfin.isConfigured,
+                        it.activeProfile.id,
+                    )
+                }
+                .distinctUntilChanged()
+                .collectLatest { session ->
+                    val curOffline = store.singlePlayback.activeOfflineDownload
+                    val curTarget = store.activeTarget
+                    val snap = store.uiStateHolder.value
+                    if (curOffline != null && !store.parentalSession.canAccessOfflineDownload(curOffline, snap)) {
+                        store.closeSinglePlayer()
+                    } else if (curTarget is ActivePlaybackTarget.PlexItemTarget &&
+                        (session.locked || !session.configured || !store.parentalSession.isTargetAllowedByRules(curTarget, snap.parent))
+                    ) {
+                        store.closeSinglePlayer()
+                    } else if (curTarget is ActivePlaybackTarget.JellyfinItemTarget &&
+                        (!session.jellyfinConfigured || !store.parentalSession.isTargetAllowedByRules(curTarget, snap.parent))
+                    ) {
+                        store.closeSinglePlayer()
+                    }
+                    store.castBridge.stopCastPlaybackIfMatches { castTarget ->
+                        (castTarget is ActivePlaybackTarget.PlexItemTarget &&
+                            (session.locked || !session.configured || !store.parentalSession.isTargetAllowedByRules(castTarget, snap.parent))) ||
+                            (castTarget is ActivePlaybackTarget.JellyfinItemTarget &&
+                                (!session.jellyfinConfigured || !store.parentalSession.isTargetAllowedByRules(castTarget, snap.parent)))
+                    }
+                    val rawDls = rawVodDownloads
+                    val watchlistForProfile = withContext(store.ioDispatcher) {
+                        UxPreferencesStore.readVodWatchlist(store.prefs, profileId = snap.activeProfile.id)
+                    }
+                    val projection = withContext(store.defaultDispatcher) {
+                        val dls = rawDls.filter { store.parentalSession.canAccessOfflineDownload(it, snap) }
+                        val wl = store.parentalSession.filterVodWatchlistForState(watchlistForProfile, snap)
+                        val rawChannels = latestRawEnabledChannels.get().ifEmpty { snap.allEnabledChannels }
+                        val cw = store.parentalSession.filterContinueWatchingForParent(
+                            items = rawContinueWatching,
+                            parent = snap.parent,
+                            recordings = snap.recordings,
+                            allEnabledChannels = rawChannels,
+                            channelPrefs = snap.channelPrefs,
+                            activeProfile = snap.activeProfile,
+                            vodDownloads = rawDls,
+                            stateForOfflineCheck = snap,
+                        )
+                        val map = cw.associateBy { it.itemKey }
+                        val ucw = computeUnifiedContinueWatching(
+                            snap.copy(vodDownloads = dls, vodWatchlist = wl, continueWatching = cw, progressByKey = map),
+                        )
+                        PlexSessionProjection(dls, wl, cw, map, ucw)
+                    }
+                    store.uiStateHolder.update { cur ->
+                        if (!sameProjectionSessionGuard(cur, snap)) {
+                            projectWatchProgress(
+                                cur.copy(vodDownloads = rawDls.filter { store.parentalSession.canAccessOfflineDownload(it, cur) }),
+                                rawContinueWatching,
+                            )
+                        } else {
+                            cur.copy(
+                                vodDownloads = projection.downloads,
+                                vodWatchlist = projection.watchlist,
+                                continueWatching = projection.cw,
+                                progressByKey = projection.progressMap,
+                                unifiedContinueWatching = projection.unifiedCw,
+                            )
+                        }
+                    }
+                }
+        }
+        dbObserverJobs = observed
+    }
+
+    suspend fun reloadProfileScopedState(profileId: String) {
+        val cleanPid = profileId.trim().ifEmpty { UserProfileEntity.DEFAULT_ID }
+        val (favs, recents, progressItems, downloads) = withContext(store.ioDispatcher) {
+            val f = store.db.favoriteDao().getAll(cleanPid)
+            val r = store.db.recentChannelDao().getRecents(40, cleanPid)
+            val p = store.db.playbackProgressDao().getAll(cleanPid).take(30)
+            val d = store.db.vodDownloadDao().getForProfile(cleanPid)
+            listOf(f, r, p, d)
+        }
+        @Suppress("UNCHECKED_CAST")
+        val typedFavs = favs as List<FavoriteChannelEntity>
+        @Suppress("UNCHECKED_CAST")
+        val typedRecents = recents as List<RecentChannelEntity>
+        @Suppress("UNCHECKED_CAST")
+        val typedProgress = progressItems as List<PlaybackProgressEntity>
+        @Suppress("UNCHECKED_CAST")
+        val typedDownloads = downloads as List<VodDownloadEntity>
+
+        val watchlistForProfile = withContext(store.ioDispatcher) {
+            UxPreferencesStore.readVodWatchlist(store.prefs, profileId = cleanPid)
+        }
+        val followedForProfile = withContext(store.ioDispatcher) {
+            UxPreferencesStore.readFollowedProgrammes(store.prefs, profileId = cleanPid)
+        }
+        val snap = store.uiStateHolder.value
+        if (snap.activeProfile.id != cleanPid) return
+        val (filteredDls, filteredWl, filteredCw, progressMap, unifiedCw) = withContext(store.defaultDispatcher) {
+            val rawChannels = latestRawEnabledChannels.get().ifEmpty { snap.allEnabledChannels }
+            val dls = typedDownloads.filter { store.parentalSession.canAccessOfflineDownload(it, snap) }
+            val wl = store.parentalSession.filterVodWatchlistForState(watchlistForProfile, snap)
+            val cw = store.parentalSession.filterContinueWatchingForParent(
+                items = typedProgress,
+                parent = snap.parent,
+                recordings = snap.recordings,
+                allEnabledChannels = rawChannels,
+                channelPrefs = snap.channelPrefs,
+                activeProfile = snap.activeProfile,
+                vodDownloads = typedDownloads,
+                stateForOfflineCheck = snap,
+            )
+            val map = cw.associateBy { it.itemKey }
+            val preview = snap.copy(
+                favoriteChannelIds = typedFavs.map { it.channelId }.toSet(),
+                favoriteOrderIds = typedFavs.map { it.channelId },
+                recentChannelIds = typedRecents.map { it.channelId },
+                continueWatching = cw,
+                progressByKey = map,
+                vodDownloads = dls,
+                vodWatchlist = wl,
+                followedProgrammes = followedForProfile,
+            )
+            val ucw = computeUnifiedContinueWatching(preview)
+            listOf(dls, wl, cw, map, ucw)
+        }
+        @Suppress("UNCHECKED_CAST")
+        val finalDls = filteredDls as List<VodDownloadEntity>
+        @Suppress("UNCHECKED_CAST")
+        val finalWl = filteredWl as List<VodWatchlistItem>
+        @Suppress("UNCHECKED_CAST")
+        val finalCw = filteredCw as List<PlaybackProgressEntity>
+        @Suppress("UNCHECKED_CAST")
+        val finalMap = progressMap as Map<String, PlaybackProgressEntity>
+        @Suppress("UNCHECKED_CAST")
+        val finalUcw = unifiedCw as List<UnifiedContinueWatchingItem>
+        withContext(store.mainImmediate) {
+            if (store.uiStateHolder.value.activeProfile != snap.activeProfile) return@withContext
+            rawContinueWatching = typedProgress
+            rawVodDownloads = typedDownloads
+            hasLoadedVodDownloads = true
+            hasLoadedFavoritesFromRoom = true
+            hasLoadedRecentsFromRoom = true
+            store.uiStateHolder.update { cur ->
+                if (cur.activeProfile != snap.activeProfile) return@update cur
+                if (!sameProjectionSessionGuard(cur, snap)) {
+                    val latest = cur.copy(
+                        favoriteChannelIds = typedFavs.map { it.channelId }.toSet(),
+                        favoriteOrderIds = typedFavs.map { it.channelId },
+                        recentChannelIds = typedRecents.map { it.channelId },
+                        vodDownloads = typedDownloads.filter { store.parentalSession.canAccessOfflineDownload(it, cur) },
+                        vodWatchlist = store.parentalSession.filterVodWatchlistForState(watchlistForProfile, cur),
+                        followedProgrammes = followedForProfile,
+                    )
+                    return@update projectWatchProgress(latest, typedProgress)
+                }
+                cur.copy(
+                    favoriteChannelIds = typedFavs.map { it.channelId }.toSet(),
+                    favoriteOrderIds = typedFavs.map { it.channelId },
+                    recentChannelIds = typedRecents.map { it.channelId },
+                    continueWatching = finalCw,
+                    progressByKey = finalMap,
+                    vodDownloads = finalDls,
+                    vodWatchlist = finalWl,
+                    followedProgrammes = followedForProfile,
+                    unifiedContinueWatching = finalUcw,
+                )
+            }
+        }
+    }
+
+    fun reclassifyLocalChannelsAsync() {
+        if (!store.uiStateHolder.value.enabledModules.iptvLive || store.uiStateHolder.value.sources.isEmpty()) return
+        store.jobs.launchKeyed(store.parentScope, SettingsCoordinator.JOB_RECLASSIFY) {
+            delay(300L)
+            store.syncRepository.reclassifyLocalChannelsForMarkets(store.buildUserMarketPrefs())
+            reloadCatalogFromDb()
+            store.sports.refreshSportsData(force = false)
+        }
+    }
+
+    fun toggleFavorite(channelId: String, channelTitle: String = "") {
+        if (!store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
+        val profileId = store.uiStateHolder.value.activeProfile.id
+        store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
+            val removedExisting = store.db.runInWriteTransaction {
+                val all = store.db.favoriteDao().getAll(profileId)
+                val existing = all.firstOrNull { it.channelId == channelId }
+                if (existing != null) {
+                    store.db.favoriteDao().deleteById(channelId, profileId)
+                    existing
+                } else {
+                    val nextSortOrder = (all.maxOfOrNull { it.sortOrder } ?: -1) + 1
+                    store.db.favoriteDao().upsert(
+                        FavoriteChannelEntity(
+                            profileId = profileId,
+                            channelId = channelId,
+                            addedEpochSec = store.storePlatform.currentTimeMs() / 1000L,
+                            sortOrder = nextSortOrder,
+                        ),
+                    )
+                    null
+                }
+            }
+            store.userSync.recordFavoriteChange(profileId, channelId, deleted = removedExisting != null)
+            if (channelTitle.isNotEmpty()) {
+                withContext(store.mainImmediate) {
+                    if (removedExisting != null) {
+                        store.showToast(
+                            store.str(VmStringKey.ERR_FAV_REMOVED, channelTitle),
+                            action = ToastAction(store.str(VmStringKey.COMMON_UNDO)) {
+                                // P0-03: Never mutate a previous profile or locked session via a stale Undo toast.
+                                val cur = store.uiStateHolder.value
+                                if (cur.activeProfile.id != profileId ||
+                                    cur.isMutationRestricted ||
+                                    !store.parentalSession.allowsChannelIdWithPrefs(channelId)
+                                ) {
+                                    return@ToastAction
+                                }
+                                store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
+                                    store.db.favoriteDao().upsert(removedExisting)
+                                    store.userSync.recordFavoriteChange(profileId, channelId, deleted = false)
+                                }
+                                store.showToast(store.str(VmStringKey.ERR_FAV_RESTORED, channelTitle))
+                            },
+                        )
+                    } else {
+                        store.showToast(store.str(VmStringKey.ERR_FAV_ADDED, channelTitle))
+                    }
+                }
+            }
+        }
+    }
+
+    fun moveFavoriteOrder(channelId: String, delta: Int) {
+        if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
+        val profileId = store.uiStateHolder.value.activeProfile.id
+        val visibleIds = store.uiStateHolder.value.visibleChannels.mapTo(HashSet()) { it.channelId }
+        store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
+            var changed = false
+            store.db.runInWriteTransaction {
+                val all = store.db.favoriteDao().getAll(profileId)
+                val visibleFavs = all.filter { it.channelId in visibleIds }.toMutableList()
+                val hiddenFavs = all.filterNot { it.channelId in visibleIds }
+                val idx = visibleFavs.indexOfFirst { it.channelId == channelId }
+                val targetIdx = idx + delta
+                if (idx < 0 || targetIdx !in visibleFavs.indices) return@runInWriteTransaction
+                val item = visibleFavs.removeAt(idx)
+                visibleFavs.add(targetIdx, item)
+                val renumbered = (visibleFavs + hiddenFavs).mapIndexed { i, fav -> fav.copy(sortOrder = i) }
+                store.db.favoriteDao().upsertAll(renumbered)
+                changed = true
+            }
+            if (changed) {
+                store.userSync.recordFavoriteChange(profileId, channelId, deleted = false)
+            }
+        }
+    }
+
+    fun toggleGroupHidden(groupKey: String) {
+        if (store.uiStateHolder.value.isMutationRestricted) return
+        store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
+            val nextHidden = store.groupPrefMutex.withLock {
+                val existing = store.db.groupPrefDao().getAll().firstOrNull { it.groupKey == groupKey }
+                val toggled = !(existing?.hidden ?: false)
+                store.db.groupPrefDao().upsert(
+                    GroupPrefEntity(
+                        groupKey = groupKey,
+                        hidden = toggled,
+                        sortOrder = existing?.sortOrder ?: 0,
+                    ),
+                )
+                store.userSync.recordGroupPrefUpdated(groupKey)
+                toggled
+            }
+            if (nextHidden && store.uiStateHolder.value.selectedBucket == groupKey) {
+                store.uiStateHolder.update { it.copy(selectedBucket = null) }
+            }
+        }
+    }
+
+    fun moveGroupOrder(groupKey: String, delta: Int) {
+        if (store.uiStateHolder.value.isMutationRestricted) return
+        store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
+            // P1-20: Serialize concurrent group reorders under groupPrefMutex + write transaction.
+            store.groupPrefMutex.withLock {
+                val existingByKey = store.db.groupPrefDao().getAll().associateBy { it.groupKey }
+                val defaultOrder = Int.MAX_VALUE / 2
+                val ordered = store.uiStateHolder.value.buckets
+                    .sortedWith(compareBy { existingByKey[it]?.sortOrder ?: defaultOrder })
+                    .toMutableList()
+                val idx = ordered.indexOf(groupKey)
+                val targetIdx = idx + delta
+                if (idx < 0 || targetIdx !in ordered.indices) return@withLock
+                val moved = ordered.removeAt(idx)
+                ordered.add(targetIdx, moved)
+                val orderedSet = ordered.toHashSet()
+                val updated = ordered.mapIndexed { i, key ->
+                    val cur = existingByKey[key]
+                    GroupPrefEntity(groupKey = key, hidden = cur?.hidden ?: false, sortOrder = i)
+                } + existingByKey.values.filter { it.groupKey !in orderedSet }.mapIndexed { offset, hiddenPref ->
+                    hiddenPref.copy(sortOrder = ordered.size + offset)
+                }
+                store.db.runInWriteTransaction {
+                    store.db.groupPrefDao().upsertAll(updated)
+                }
+                updated.forEach { store.userSync.recordGroupPrefUpdated(it.groupKey) }
+            }
+        }
+    }
+
+    fun updateChannelPrefAsync(
+        channelId: String,
+        transform: (ChannelPrefEntity) -> ChannelPrefEntity,
+    ) {
+        store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
+            store.channelPrefMutex.withLock {
+                val existing = store.db.channelPrefDao().getById(channelId) ?: ChannelPrefEntity(channelId = channelId)
+                store.db.channelPrefDao().upsert(transform(existing))
+                store.userSync.recordChannelPrefUpdated(channelId)
+            }
+        }
+    }
+
+    fun setChannelHidden(channelId: String, hidden: Boolean, title: String = "") {
+        if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
+        updateChannelPrefAsync(channelId) { it.copy(hidden = hidden) }
+        if (title.isNotEmpty()) {
+            if (hidden) {
+                store.showToast(
+                    store.str(VmStringKey.ERR_CHANNEL_HID, title),
+                    action = ToastAction(store.str(VmStringKey.COMMON_UNDO)) {
+                        setChannelHidden(channelId, hidden = false, title = title)
+                    },
+                )
+            } else {
+                store.showToast(store.str(VmStringKey.ERR_CHANNEL_RESTORED, title))
+            }
+        }
+    }
+
+    fun setChannelDecoderOverride(channelId: String, mode: VideoDecoderMode?) {
+        if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
+        updateChannelPrefAsync(channelId) { it.copy(preferredVideoDecoder = mode?.name ?: "AUTO") }
+        store.showToast(
+            store.str(
+                VmStringKey.ERR_CHANNEL_DECODER_SET,
+                mode?.let { store.stringsInternal.decoderLabel(it) } ?: store.str(VmStringKey.COMMON_AUTO_GLOBAL),
+            ),
+        )
+    }
+
+    fun setChannelEpgOffset(channelId: String, offsetMinutes: Int) {
+        if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
+        val clamped = offsetMinutes.coerceIn(-720, 720)
+        updateChannelPrefAsync(channelId) { it.copy(epgOffsetMinutes = clamped) }
+        store.showToast(store.str(VmStringKey.ERR_CHANNEL_EPG_OFFSET_SET, clamped))
+    }
+
+    fun setChannelAudioModeOverride(channelId: String, mode: AudioOutputMode?) {
+        if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
+        updateChannelPrefAsync(channelId) { it.copy(preferredAudioMode = mode?.name ?: "AUTO") }
+        store.showToast(
+            store.str(
+                VmStringKey.ERR_CHANNEL_AUDIO_SET,
+                mode?.let { store.stringsInternal.audioOutputLabel(it) } ?: store.str(VmStringKey.COMMON_AUTO_GLOBAL),
+            ),
+        )
+    }
+
+    fun setChannelAudioOffsetMs(channelId: String, offsetMs: Int) {
+        if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
+        val clamped = offsetMs.coerceIn(-1000, 1000)
+        updateChannelPrefAsync(channelId) { it.copy(audioOffsetMs = clamped) }
+        val st = store.uiStateHolder.value
+        val activeSlot0 = (st.singlePlayer.isSinglePlayerOpen && st.singlePlayer.activeChannelId == channelId) ||
+            (!st.singlePlayer.isSinglePlayerOpen && st.guidePreviewChannelId == channelId)
+        if (activeSlot0) {
+            val effective = if (clamped != 0) clamped else st.audioSyncOffsetMs
+            store.playbackEngine.updateAudioSyncOffsetMs(effective)
+        }
+        store.showToast(
+            if (clamped == 0) {
+                store.str(VmStringKey.ERR_CHANNEL_AUDIO_OFFSET_GLOBAL)
+            } else {
+                store.str(VmStringKey.ERR_CHANNEL_AUDIO_OFFSET_MS, clamped)
+            },
+        )
+    }
+
+    fun setChannelCustomEpgTvgId(channelId: String, customTvgId: String) {
+        if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
+        val clean = customTvgId.trim()
+        updateChannelPrefAsync(channelId) { it.copy(customEpgTvgId = clean) }
+        store.showToast(
+            if (clean.isEmpty()) {
+                store.str(VmStringKey.ERR_CHANNEL_EPG_ID_RESET)
+            } else {
+                store.str(VmStringKey.ERR_CHANNEL_EPG_ID_ASSIGNED, clean)
+            },
+        )
+    }
+
+    fun resolveDisplayChannelTitle(
+        channel: ChannelEntity,
+        state: MainUiState = store.uiStateHolder.value,
+    ): String {
+        state.channelPrefs[channel.channelId]?.customTitle?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        val visibleIdx = visibleIndexFor(state)[channel.channelId]
+        if (visibleIdx != null) {
+            state.visibleChannels.getOrNull(visibleIdx)?.title?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return if (state.titleOptimizerEnabled) {
+            TitleOptimizer.cleanSingle(
+                rawTitle = channel.title,
+                config = TitleOptimizerConfig(
+                    enabled = true,
+                    stripCountryPrefixes = state.titleOptimizerStripCountryPrefixes,
+                    words = state.titleOptimizerWords,
+                ),
+            )
+        } else {
+            channel.title
+        }
+    }
+
+    fun renameChannel(channelId: String, customTitle: String?) {
+        if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
+        val clean = customTitle?.trim()?.take(80)?.takeIf { it.isNotEmpty() }
+        updateChannelPrefAsync(channelId) { it.copy(customTitle = clean) }
+        if (store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen &&
+            store.uiStateHolder.value.singlePlayer.isLiveStream &&
+            store.uiStateHolder.value.singlePlayer.activeChannelId == channelId
+        ) {
+            val st = store.uiStateHolder.value
+            val rawCh = rawEnabledChannelsById[channelId]
+                ?: st.allEnabledChannels.firstOrNull { it.channelId == channelId }
+            val fallbackTitle = if (rawCh != null && st.titleOptimizerEnabled) {
+                TitleOptimizer.cleanSingle(
+                    rawTitle = rawCh.title,
+                    config = TitleOptimizerConfig(
+                        enabled = true,
+                        stripCountryPrefixes = st.titleOptimizerStripCountryPrefixes,
+                        words = st.titleOptimizerWords,
+                    ),
+                )
+            } else {
+                rawCh?.title.orEmpty()
+            }
+            store.uiStateHolder.update { cur ->
+                cur.copy(singlePlayer = cur.singlePlayer.copy(title = clean ?: fallbackTitle))
+            }
+        }
+        store.showToast(
+            if (clean == null) {
+                store.str(VmStringKey.ERR_CHANNEL_NAME_RESET)
+            } else {
+                store.str(VmStringKey.ERR_CHANNEL_RENAMED, clean)
+            },
+        )
+    }
+
+    fun assignChannelCustomGroup(channelId: String, customGroup: String?) {
+        if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
+        val clean = customGroup?.trim()?.take(60)?.takeIf { it.isNotEmpty() }
+        if (clean != null &&
+            store.uiStateHolder.value.effectiveParentRules.restricted &&
+            clean in store.uiStateHolder.value.effectiveParentRules.groups
+        ) {
+            return
+        }
+        updateChannelPrefAsync(channelId) { it.copy(customGroup = clean) }
+        store.showToast(
+            if (clean == null) {
+                store.str(VmStringKey.ERR_CHANNEL_GROUP_RESET)
+            } else {
+                store.str(VmStringKey.ERR_CHANNEL_GROUP_ASSIGNED, clean)
+            },
+        )
+    }
+
+    fun editChannelGrouping(profileId: String, edit: ChannelGrouping.Edit) {
+        if (!store.parentalSession.requireUnlockedMutation()) return
+        store.jobs.launchTracked(store.parentScope) {
+            channelGroupingMutex.withLock {
+                val state = store.uiStateHolder.value
+                if (state.activeProfile.id != profileId || state.channelGroupingProfileId != profileId ||
+                    state.isMutationRestricted || state.isProfileSelectionRequired ||
+                    !state.enabledModules.iptvLive || latestRawEnabledChannels.get().isEmpty()
+                ) return@withLock
+                val changed = state.channelGrouping.edited(
+                    edit,
+                    enabledChannelsById,
+                    ChannelGrouping.eligibleSources(state.sources),
+                ) ?: return@withLock
+                val saved = withContext(store.ioDispatcher) {
+                    val latest = store.uiStateHolder.value
+                    if (latest.activeProfile.id != profileId || latest.isMutationRestricted ||
+                        ChannelGrouping.read(store.prefs, profileId) != state.channelGrouping
+                    ) return@withContext false
+                    try {
+                        changed.save(store.prefs, profileId)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+                val current = store.uiStateHolder.value
+                if (current.activeProfile.id != profileId) return@withLock
+                if (!saved) {
+                    store.showToast(store.str(VmStringKey.ERR_SOURCE_CHANGE_FAILED))
+                    return@withLock
+                }
+                projectCatalogOffMain(
+                    sources = current.sources,
+                    rawAllEnabled = latestRawEnabledChannels.get(),
+                    rebuildEpgAndSports = true,
+                )
+            }
+        }
+    }
+
+    fun setChannelBackupChannelId(channelId: String, backupChannelId: String?) {
+        if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
+        val clean = backupChannelId?.trim()?.takeIf { it.isNotEmpty() && it != channelId }
+        if (clean != null && !store.parentalSession.allowsChannelIdWithPrefs(clean)) return
+        updateChannelPrefAsync(channelId) { it.copy(backupChannelId = clean) }
+        if (clean == null) {
+            store.showToast(store.str(VmStringKey.GUIDE_CTX_BACKUP_CLEARED))
+        } else {
+            val backupTitle = store.uiStateHolder.value.allEnabledChannels.firstOrNull { it.channelId == clean }?.title ?: clean
+            store.showToast(store.str(VmStringKey.GUIDE_CTX_BACKUP_SAVED, backupTitle))
+        }
+    }
+
+    fun moveChannelOrder(channelId: String, delta: Int) {
+        if (store.uiStateHolder.value.isMutationRestricted) return
+        store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
+            // P1-20: Snapshot bucket order and apply DB-backed customSortOrder INSIDE channelPrefMutex so
+            // back-to-back moves never compute against stale pre-lock snapshots.
+            store.channelPrefMutex.withLock {
+                if (store.uiStateHolder.value.isMutationRestricted) return@withLock
+                val visible = store.uiStateHolder.value.visibleChannels
+                val target = visible.firstOrNull { it.channelId == channelId } ?: return@withLock
+                val existingById = store.db.channelPrefDao().getAll().associateBy { it.channelId }
+                val defaultOrder = Int.MAX_VALUE / 2
+                val inBucket = visible
+                    .filter { it.bucket == target.bucket }
+                    .sortedWith(
+                        compareBy { ch ->
+                            existingById[ch.channelId]?.customSortOrder?.takeIf { it != 0 } ?: defaultOrder
+                        },
+                    )
+                    .toMutableList()
+                val idx = inBucket.indexOfFirst { it.channelId == channelId }
+                val targetIdx = idx + delta
+                if (idx < 0 || targetIdx !in inBucket.indices) return@withLock
+                val moved = inBucket.removeAt(idx)
+                inBucket.add(targetIdx, moved)
+                val maxExistingOrderedIdx = inBucket.indexOfLast {
+                    (existingById[it.channelId]?.customSortOrder ?: 0) != 0
+                }
+                val writeLimit = maxOf(idx, targetIdx, maxExistingOrderedIdx).coerceAtMost(inBucket.lastIndex)
+                val updated = ArrayList<ChannelPrefEntity>(writeLimit + 1)
+                for (i in 0..writeLimit) {
+                    val ch = inBucket[i]
+                    val cur = existingById[ch.channelId] ?: ChannelPrefEntity(channelId = ch.channelId)
+                    val nextOrder = i + 1
+                    if (cur.customSortOrder != nextOrder) {
+                        updated.add(cur.copy(customSortOrder = nextOrder))
+                    }
+                }
+                if (updated.isNotEmpty()) {
+                    store.db.runInWriteTransaction {
+                        store.db.channelPrefDao().upsertAll(updated)
+                    }
+                    updated.forEach { store.userSync.recordChannelPrefUpdated(it.channelId) }
+                }
+            }
+        }
+    }
+
+    fun computeUnifiedContinueWatching(state: MainUiState = store.uiStateHolder.value): List<UnifiedContinueWatchingItem> {
+        val raw = store.uxPersonalization.computeUnifiedContinueWatching(state)
+        if (raw.isEmpty()) return raw
+        val effRules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
+        val downloadsById = (rawVodDownloads.ifEmpty { state.vodDownloads }).associateBy { it.downloadId }
+        var needsResyncSort = false
+        val filteredAndEnriched = raw.mapNotNull { item ->
+            when (item.source) {
+                ContinueWatchingSource.OFFLINE_VOD -> {
+                    val dlId = item.progressEntity?.itemId ?: return@mapNotNull null
+                    val dl = downloadsById[dlId]
+                    val allowed = dl != null && store.parentalSession.canAccessOfflineDownload(dl, state)
+                    if (!allowed) return@mapNotNull null
+                    item
+                }
+                ContinueWatchingSource.PLEX -> {
+                    if (state.plex.homeSessionLocked || (effRules.restricted && effRules.lockReplays)) return@mapNotNull null
+                    val px = item.plexItem
+                    if (px != null && (
+                            !ParentalGate.allowsVodCategory(px.librarySectionTitle, effRules) ||
+                                !ParentalGate.allowsRating(store.singlePlayback.plexParentalRating(px, state), effRules) ||
+                                !ProfileController.allowsVodCategory(px.librarySectionTitle, state.activeProfile)
+                            )
+                    ) {
+                        return@mapNotNull null
+                    }
+                    item
+                }
+                ContinueWatchingSource.JELLYFIN -> {
+                    if (effRules.restricted && effRules.lockReplays) return@mapNotNull null
+                    val jf = item.jellyfinItem
+                    if (jf != null) {
+                        val vn = store.resolveJellyfinViewName(jf, state)
+                        if (!ParentalGate.allowsVodCategory(vn, effRules) ||
+                            !ParentalGate.allowsRating(store.singlePlayback.jellyfinParentalRating(jf, state), effRules) ||
+                            !ProfileController.allowsVodCategory(vn, state.activeProfile)
+                        ) {
+                            return@mapNotNull null
+                        }
+                    }
+                    val enrichedPoster = item.posterUrl.ifBlank {
+                        if (jf != null && state.jellyfin.serverUrl.isNotBlank()) {
+                            JellyfinClient.buildItemImageUrl(
+                                serverUrl = state.jellyfin.serverUrl,
+                                itemId = jf.primaryImageItemId.ifBlank { jf.id },
+                                imageType = jf.primaryImageType.ifBlank { "Primary" },
+                                tag = jf.primaryImageTag,
+                            )
+                        } else {
+                            ""
+                        }
+                    }
+                    val enrichedUpdated = if (item.updatedAtEpochMs > 0L) {
+                        item.updatedAtEpochMs
+                    } else {
+                        state.progressByKey[item.key]?.updatedAtEpochMs ?: 0L
+                    }
+                    if (enrichedUpdated != item.updatedAtEpochMs) needsResyncSort = true
+                    if (enrichedPoster != item.posterUrl || enrichedUpdated != item.updatedAtEpochMs) {
+                        item.copy(posterUrl = enrichedPoster, updatedAtEpochMs = enrichedUpdated)
+                    } else {
+                        item
+                    }
+                }
+                ContinueWatchingSource.IPTV_VOD -> {
+                    if (effRules.restricted && effRules.lockReplays) return@mapNotNull null
+                    if (effRules.hasRatingCeiling) {
+                        val prog = item.progressEntity ?: return@mapNotNull null
+                        val isLegacySportsReplay = prog.itemType.equals("vod", ignoreCase = true) &&
+                            state.sportsReplays.any { it.replayId == prog.itemId }
+                        if (!isLegacySportsReplay) {
+                            val vodMatch = store.findResidentIptvVodMatch(state, prog.itemId) ?: return@mapNotNull null
+                            if (!ParentalGate.allowsRating(store.singlePlayback.iptvVodParentalRating(vodMatch.first, state), effRules)) {
+                                return@mapNotNull null
+                            }
+                        }
+                    }
+                    val cat = item.progressEntity?.channelId?.trim().orEmpty()
+                    if (!ParentalGate.allowsVodCategory(cat, effRules) ||
+                        !ProfileController.allowsVodCategory(cat, state.activeProfile)
+                    ) {
+                        return@mapNotNull null
+                    }
+                    item
+                }
+                ContinueWatchingSource.REPLAY,
+                ContinueWatchingSource.CATCHUP -> {
+                    if (effRules.restricted && effRules.lockReplays) return@mapNotNull null
+                    val chId = item.progressEntity?.channelId
+                    if (chId != null && !store.parentalSession.allowsChannelIdWithPrefs(chId, effRules, state.channelPrefs, state.activeProfile)) {
+                        return@mapNotNull null
+                    }
+                    item
+                }
+                ContinueWatchingSource.DVR_RECORDING -> {
+                    // P0-06: Fail closed when recording metadata is missing rather than exposing an unverified item.
+                    val rec = item.recording ?: return@mapNotNull null
+                    if (!store.dvr.canAccessRecording(rec)) return@mapNotNull null
+                    item
+                }
+            }
+        }
+        if (!needsResyncSort) return filteredAndEnriched
+        val threshold = state.watchedThresholdPercent.coerceIn(75, 98)
+        return filteredAndEnriched.sortedWith(
+            compareByDescending<UnifiedContinueWatchingItem> { it.updatedAtEpochMs }
+                .thenByDescending { it.completionPercent in 1 until threshold }
+                .thenByDescending { it.completionPercent },
+        )
+    }
+
+    fun refreshUnifiedContinueWatching(): List<UnifiedContinueWatchingItem> =
+        store.uiStateHolder.updateAndGet { cur ->
+            val computed = computeUnifiedContinueWatching(cur)
+            if (computed == cur.unifiedContinueWatching) cur else cur.copy(unifiedContinueWatching = computed)
+        }.unifiedContinueWatching
+}

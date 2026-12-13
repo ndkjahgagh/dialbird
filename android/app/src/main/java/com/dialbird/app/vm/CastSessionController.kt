@@ -156,27 +156,30 @@ class CastSessionController(
         return runCatching { prefJson.decodeFromString<CastTargetRef>(raw) }.getOrNull()
     }
 
-    private fun castWarningScopeKey(
+    internal fun castWarningScopeKey(
         state: MainUiState = ui.value,
         device: com.dialbird.app.cast.CastSessionUiState = castController.state.value,
-    ): String {
+    ): String? {
         val profileId = state.activeProfile.id.ifBlank { com.dialbird.app.data.db.UserProfileEntity.DEFAULT_ID }
-        val receiverKey = device.deviceName.trim().ifBlank { "default_receiver" }
-        return "$profileId|$receiverKey"
+        val receiverId = device.deviceId.trim().ifBlank { castController.currentDeviceId()?.trim().orEmpty() }
+        if (receiverId.isEmpty()) return null
+        return "$profileId|$receiverId"
     }
 
     fun hasAcknowledgedCastWarning(): Boolean {
         val st = ui.value
         val effRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
         if (!ParentalGate.allowsExternalHandoff(effRules)) return false
-        return prefs.isCastWarningAcknowledged(castWarningScopeKey(st, castController.state.value))
+        val scopeKey = castWarningScopeKey(st, castController.state.value) ?: return false
+        return prefs.isCastWarningAcknowledged(scopeKey)
     }
 
     fun acknowledgeCastWarning() {
         val st = ui.value
         val effRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
         if (!ParentalGate.allowsExternalHandoff(effRules)) return
-        prefs.acknowledgeCastWarning(castWarningScopeKey(st, castController.state.value))
+        val scopeKey = castWarningScopeKey(st, castController.state.value) ?: return
+        prefs.acknowledgeCastWarning(scopeKey)
     }
 
     fun stopCastPlaybackIfMatches(predicate: (ActivePlaybackTarget?) -> Boolean) {

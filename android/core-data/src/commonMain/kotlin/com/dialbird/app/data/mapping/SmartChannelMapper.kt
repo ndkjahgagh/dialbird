@@ -77,7 +77,6 @@ object SmartChannelMapper {
     )
 
     private val MULTI_SPACE_RE = Regex("""\s+""")
-    private val CONTROL_CHARS_RE = Regex("""[\x00-\x1f\x7f]""")
     private val NON_ALNUM_RE = Regex("""[^A-Z0-9]+""")
     private val CANONICAL_NON_ALNUM_RE = Regex("""[^\p{L}\p{N}]+""")
     private val GROUP_SUFFIX_RE = Regex(
@@ -519,12 +518,6 @@ object SmartChannelMapper {
         val precompiledMetros: List<PrecompiledMetro> = emptyList(),
     )
 
-    private fun compileCityBoundaryRegexes(metro: MetroRegionConfig): List<Regex> =
-        metro.cities.mapNotNull { city ->
-            val cUp = city.trim().uppercase()
-            if (cUp.isEmpty()) null else Regex("""(?<![A-Z0-9])${Regex.escape(cUp)}(?![A-Z0-9])""")
-        }
-
     private fun precompileMetro(metro: MetroRegionConfig): PrecompiledMetro {
         val cities = metro.cities
             .map { it.trim().uppercase() }
@@ -553,21 +546,13 @@ object SmartChannelMapper {
                 (it.key in prefs.regionalMetroKeys || it.region in prefs.enabledRegions)
         }
         val primCs = LinkedHashSet<String>()
-        val primFlatMap = HashMap<String, Set<String>>()
         for (m in primMetros) {
-            val flat = LinkedHashSet<String>()
-            m.callSigns.values.forEach { list -> list.forEach { it.uppercase().let { up -> primCs.add(up); flat.add(up) } } }
-            primFlatMap[m.key] = flat
+            m.callSigns.values.forEach { list -> list.forEach { primCs.add(it.uppercase()) } }
         }
         val regCs = LinkedHashSet<String>()
-        val regFlatMap = HashMap<String, Set<String>>()
         for (m in regMetros) {
-            val flat = LinkedHashSet<String>()
-            m.callSigns.values.forEach { list -> list.forEach { it.uppercase().let { up -> regCs.add(up); flat.add(up) } } }
-            regFlatMap[m.key] = flat
+            m.callSigns.values.forEach { list -> list.forEach { regCs.add(it.uppercase()) } }
         }
-        val primRegexes = primMetros.map { it to compileCityBoundaryRegexes(it) }
-        val regRegexes = regMetros.map { it to compileCityBoundaryRegexes(it) }
         val orderedMetros = (primMetros + regMetros + all).distinctBy { it.key }
         val precompiled = orderedMetros.map(::precompileMetro)
         // Only selections that resolve to a known metro count as "configured". Stale or unknown keys (a backup
@@ -581,10 +566,6 @@ object SmartChannelMapper {
             primaryMetros = primMetros,
             regionalMetros = regMetros,
             allMetros = all,
-            primaryCityRegexes = primRegexes,
-            regionalCityRegexes = regRegexes,
-            primaryFlatCallSigns = primFlatMap,
-            regionalFlatCallSigns = regFlatMap,
             precompiledMetros = precompiled,
         )
     }
@@ -762,40 +743,23 @@ object SmartChannelMapper {
 
     private fun isPrimaryMarketAffiliate(
         cs: String,
-        combinedUp: String,
         matcher: CompiledMarketMatcher,
-    ): Boolean {
-        if (!matcher.hasSelectedMarkets) return false
-        if (cs.isNotEmpty() && cs in matcher.primaryCallSigns) return true
-        return matcher.primaryCityRegexes.any { (metro, regexes) ->
-            val allowedCs = matcher.primaryFlatCallSigns[metro.key].orEmpty()
-            cs.isNotEmpty() && cs in allowedCs && regexes.any { it.containsMatchIn(combinedUp) }
-        }
-    }
+    ): Boolean = matcher.hasSelectedMarkets && cs.isNotEmpty() && cs in matcher.primaryCallSigns
 
     private fun isRegionalMarketAffiliate(
         cs: String,
-        combinedUp: String,
         matcher: CompiledMarketMatcher,
-    ): Boolean {
-        if (!matcher.hasSelectedMarkets) return false
-        if (cs.isNotEmpty() && cs in matcher.regionalCallSigns) return true
-        return matcher.regionalCityRegexes.any { (metro, regexes) ->
-            val allowedCs = matcher.regionalFlatCallSigns[metro.key].orEmpty()
-            cs.isNotEmpty() && cs in allowedCs && regexes.any { it.containsMatchIn(combinedUp) }
-        }
-    }
+    ): Boolean = matcher.hasSelectedMarkets && cs.isNotEmpty() && cs in matcher.regionalCallSigns
 
     private fun classifyAffiliate(
         cs: String,
-        combinedUp: String,
         matcher: CompiledMarketMatcher,
         allowUnconfiguredFallback: Boolean,
     ): ClassificationOutcome? {
-        if (isPrimaryMarketAffiliate(cs, combinedUp, matcher)) {
+        if (isPrimaryMarketAffiliate(cs, matcher)) {
             return ClassificationOutcome("visible", "Local TV")
         }
-        if (isRegionalMarketAffiliate(cs, combinedUp, matcher)) {
+        if (isRegionalMarketAffiliate(cs, matcher)) {
             return ClassificationOutcome("visible", "Regional TV")
         }
         if (!matcher.hasSelectedMarkets && allowUnconfiguredFallback && cs.isNotEmpty()) {
@@ -822,6 +786,7 @@ object SmartChannelMapper {
         titleClean: String,
         addedTs: Long = 0L,
         nowTs: Long = Clock.System.now().toEpochMilliseconds() / 1000L,
+        refDate: LocalDate? = null,
     ): Boolean {
         val t = titleClean.trim()
         if (t.isEmpty()) return false
@@ -835,13 +800,13 @@ object SmartChannelMapper {
         }
         if (GENERIC_EVENT_SLOT_RE.matches(t)) return false
 
-        val refDate = Instant.fromEpochSeconds(nowTs).toLocalDateTime(TimeZone.currentSystemDefault()).date
-        val refYear = refDate.year
+        val resolvedRefDate = refDate ?: Instant.fromEpochSeconds(nowTs).toLocalDateTime(TimeZone.currentSystemDefault()).date
+        val refYear = resolvedRefDate.year
 
         fun dayDelta(year: Int, month1Based: Int, day: Int): Int? {
             if (month1Based !in 1..12 || day !in 1..31) return null
             val evDate = runCatching { LocalDate(year, month1Based, day) }.getOrNull() ?: return null
-            return refDate.daysUntil(evDate)
+            return resolvedRefDate.daysUntil(evDate)
         }
 
         var hasFreshDate = false
@@ -913,6 +878,7 @@ object SmartChannelMapper {
         addedTs: Long = 0L,
         nowTs: Long = Clock.System.now().toEpochMilliseconds() / 1000L,
         marketMatcher: CompiledMarketMatcher = CompiledMarketMatcher(false, emptySet(), emptySet(), emptyList(), emptyList(), emptyList()),
+        refDate: LocalDate? = null,
     ): ClassificationOutcome {
         val grpClean = normalizeProviderText(groupTitle)
         val grpNorm = grpClean.uppercase()
@@ -948,7 +914,7 @@ object SmartChannelMapper {
         }
 
         if (isNamedProviderEvent(titleClean) && isEventContext(grpClean) &&
-            isActiveDynamicEvent(titleClean, addedTs, nowTs)) {
+            isActiveDynamicEvent(titleClean, addedTs, nowTs, refDate)) {
             return ClassificationOutcome("visible", "Live Events")
         }
         simpleGroups[grpNorm]?.let { return ClassificationOutcome("visible", it) }
@@ -969,7 +935,7 @@ object SmartChannelMapper {
             if (SKY_SPORTS_NFL_RE.containsMatchIn(combined)) {
                 return ClassificationOutcome("hidden_pool", "Hidden UK/CA Sports")
             }
-            return if (isActiveDynamicEvent(titleClean, addedTs = addedTs, nowTs = nowTs)) {
+            return if (isActiveDynamicEvent(titleClean, addedTs = addedTs, nowTs = nowTs, refDate = refDate)) {
                 ClassificationOutcome("visible", "Live Events")
             } else {
                 ClassificationOutcome("dropped", "Dropped")
@@ -1027,7 +993,7 @@ object SmartChannelMapper {
                 return ClassificationOutcome("dropped", "Dropped")
             }
             val cs = extractCallSign(titleClean, tvgClean).ifBlank { inferLocalCallSign(titleClean, grpClean, marketMatcher) }
-            classifyAffiliate(cs, combinedUp, marketMatcher, allowUnconfiguredFallback = false)?.let { return it }
+            classifyAffiliate(cs, marketMatcher, allowUnconfiguredFallback = false)?.let { return it }
             if (UK_CA_4K_SPORTS_RE.containsMatchIn(combined)) return ClassificationOutcome("hidden_pool", "Hidden UK/CA Sports")
             if (US_SPORTS_4K_RE.containsMatchIn(combined)) return ClassificationOutcome("visible", "US Sports")
             if (US_NEWS_4K_RE.containsMatchIn(combined)) return ClassificationOutcome("visible", "US News")
@@ -1039,7 +1005,7 @@ object SmartChannelMapper {
 
         if (grpNorm in US_BROADCAST_GROUPS_NORM || grpBase in US_BROADCAST_GROUPS_NORM) {
             val cs = extractCallSign(titleClean, tvgClean).ifBlank { inferLocalCallSign(titleClean, grpClean, marketMatcher) }
-            classifyAffiliate(cs, combinedUp, marketMatcher, allowUnconfiguredFallback = true)?.let { return it }
+            classifyAffiliate(cs, marketMatcher, allowUnconfiguredFallback = true)?.let { return it }
             if (cs.isEmpty()) {
                 if (detectNetwork("", titleClean, tvgClean) in MIXED_SPORTS_NETWORKS ||
                     MIXED_SPORTS_RSN_RE.containsMatchIn(combined)
@@ -1058,7 +1024,7 @@ object SmartChannelMapper {
             val cs = extractCallSign(titleClean, tvgClean, allowAmbiguous = false).ifBlank {
                 inferLocalCallSign(titleClean, grpClean, marketMatcher)
             }
-            classifyAffiliate(cs, combinedUp, marketMatcher, allowUnconfiguredFallback = false)?.let { return it }
+            classifyAffiliate(cs, marketMatcher, allowUnconfiguredFallback = false)?.let { return it }
             if (detectNetwork("", titleClean, tvgClean) in MIXED_SPORTS_NETWORKS ||
                 MIXED_SPORTS_RSN_RE.containsMatchIn(combined)
             ) {
@@ -1077,7 +1043,7 @@ object SmartChannelMapper {
 
         if (grpNorm in HIDDEN_UK_CA_SPORTS_GROUPS_NORM || grpBase in HIDDEN_UK_CA_SPORTS_GROUPS_NORM) {
             if (SPORTSNET_PLUS_RE.containsMatchIn(combined)) {
-                return if (isActiveDynamicEvent(titleClean, addedTs = addedTs, nowTs = nowTs)) {
+                return if (isActiveDynamicEvent(titleClean, addedTs = addedTs, nowTs = nowTs, refDate = refDate)) {
                     ClassificationOutcome("visible", "Live Events")
                 } else {
                     ClassificationOutcome("dropped", "Dropped")
@@ -1169,7 +1135,8 @@ object SmartChannelMapper {
     ): (MappedChannelCandidate) -> ChannelEntity? {
         val matcher = compileMarketMatcher(marketPrefs)
         val mode = ClassificationMode.fromString(source.classificationMode)
-        return { candidate -> mapCandidateWithMatcher(source, mode, candidate, candidate.sortOrder, nowEpochSec, matcher) }
+        val refDate = Instant.fromEpochSeconds(nowEpochSec).toLocalDateTime(TimeZone.currentSystemDefault()).date
+        return { candidate -> mapCandidateWithMatcher(source, mode, candidate, candidate.sortOrder, nowEpochSec, matcher, refDate) }
     }
 
     fun mapCandidateToEntity(
@@ -1179,6 +1146,7 @@ object SmartChannelMapper {
         marketPrefs: UserMarketPrefs = UserMarketPrefs(),
     ): ChannelEntity? {
         val matcher = compileMarketMatcher(marketPrefs)
+        val refDate = Instant.fromEpochSeconds(nowEpochSec).toLocalDateTime(TimeZone.currentSystemDefault()).date
         return mapCandidateWithMatcher(
             source = source,
             mode = ClassificationMode.fromString(source.classificationMode),
@@ -1186,6 +1154,7 @@ object SmartChannelMapper {
             idx = cand.sortOrder,
             nowEpochSec = nowEpochSec,
             marketMatcher = matcher,
+            refDate = refDate,
         )
     }
 
@@ -1196,6 +1165,7 @@ object SmartChannelMapper {
         idx: Int,
         nowEpochSec: Long,
         marketMatcher: CompiledMarketMatcher,
+        refDate: LocalDate? = null,
     ): ChannelEntity? {
         val grp = sanitizeMetadataField(normalizeDisplayText(cand.rawGroup)).ifBlank { "Uncategorized" }
         val tvgId = sanitizeMetadataField(cand.tvgId)
@@ -1212,6 +1182,7 @@ object SmartChannelMapper {
             addedTs = cand.addedEpochSec,
             nowTs = nowEpochSec,
             marketMatcher = marketMatcher,
+            refDate = refDate,
         )
         if (outcome.visibility == "dropped") return null
 
@@ -1360,10 +1331,10 @@ object SmartChannelMapper {
             secondaryNetworkKey = "",
             fpsTier = fpsTier,
             heightPx = heightPx,
-            hasCatchup = false,
-            catchupType = "",
-            catchupDays = 0,
-            catchupSource = "",
+            hasCatchup = cand.hasCatchup,
+            catchupType = cand.catchupType,
+            catchupDays = cand.catchupDays,
+            catchupSource = cand.catchupSource,
             streamUserAgent = cand.streamUserAgent,
             streamReferer = cand.streamReferer,
             normBlob = normBlob,
@@ -1372,6 +1343,7 @@ object SmartChannelMapper {
             drmScheme = cand.drmScheme,
             drmLicenseRef = cand.drmLicenseRef,
             tvgShiftMinutes = cand.tvgShiftMinutes.coerceIn(-1440, 1440),
+            catchupCorrectionMinutes = cand.catchupCorrectionMinutes.coerceIn(-1440, 1440),
             streamHeadersRef = StoredStreamHeaders.encode(cand.streamHeaders),
         )
     }
@@ -1384,11 +1356,12 @@ object SmartChannelMapper {
     ): List<ChannelEntity> {
         val mode = ClassificationMode.fromString(source.classificationMode)
         val marketMatcher = compileMarketMatcher(marketPrefs)
+        val refDate = Instant.fromEpochSeconds(nowEpochSec).toLocalDateTime(TimeZone.currentSystemDefault()).date
         val seenIds = HashSet<String>(candidates.size)
         val out = ArrayList<ChannelEntity>(candidates.size)
 
         for ((idx, cand) in candidates.withIndex()) {
-            val entity = mapCandidateWithMatcher(source, mode, cand, idx, nowEpochSec, marketMatcher) ?: continue
+            val entity = mapCandidateWithMatcher(source, mode, cand, idx, nowEpochSec, marketMatcher, refDate) ?: continue
             if (seenIds.add(entity.channelId)) {
                 out.add(entity)
             }
@@ -1412,11 +1385,10 @@ object SmartChannelMapper {
         val matcher = compileMarketMatcher(marketPrefs)
         val changed = mutableListOf<ChannelEntity>()
         for (ch in channels) {
-            if (ch.bucket !in AFFILIATE_BUCKETS && ch.bucket != "US Local TV") continue
-            val combinedUp = "${normalizeProviderText(ch.title)} ${normalizeProviderText(ch.tvgName)}".uppercase()
+            if (ch.bucket !in AFFILIATE_BUCKETS) continue
             val cs = ch.callSign.ifBlank { extractCallSign(ch.title, ch.tvgName) }
                 .ifBlank { inferLocalCallSign(ch.title, ch.rawGroup, matcher) }
-            val nextOutcome = classifyAffiliate(cs, combinedUp, matcher, allowUnconfiguredFallback = true)
+            val nextOutcome = classifyAffiliate(cs, matcher, allowUnconfiguredFallback = true)
                 ?: ClassificationOutcome("hidden_pool", "Hidden US Affiliates")
             val normalizedVis = if (nextOutcome.visibility == "visible") "visible" else nextOutcome.visibility
             val nextVisibility = if (ch.visibility == "standby" && normalizedVis == "visible") "standby" else normalizedVis
@@ -1435,7 +1407,8 @@ object SmartChannelMapper {
                 (ch.visibility != normalizedVis && ch.visibility != "standby") ||
                 ch.callSign != cs ||
                 ch.sortOrder != nextSortOrder ||
-                ch.canonicalKey != nextCanon
+                ch.canonicalKey != nextCanon ||
+                ch.secondaryNetworkKey != nextSecNet
             ) {
                 changed.add(
                     ch.copy(
@@ -1585,7 +1558,7 @@ object SmartChannelMapper {
             g.startsWith("CAN ") || g.startsWith("CANADA") || g.startsWith("|EN|") || g.startsWith("EN|")
     }
 
-    private val COPY_PREFIX_RE = Regex("""^(?:[A-Z]{2,3}\s*[|:\-]\s*)+""")
+    private val COPY_PREFIX_RE = Regex("""^(?:[A-Z]{2,3}\s*[|:\-]\s*)+""", RegexOption.IGNORE_CASE)
     private val COPY_BRACKET_RE = Regex("""[\[(][^\])]{1,32}[\])]""")
     private val COPY_NOISE_WORD_RE = Regex(
         """\b(?:4K|UHD|FHD|HD|SD|HEVC|H265|H\.265|H264|H\.264|60FPS|50FPS|30FPS|RAW|VIP|BACKUP|BU|ALT|MIRROR)\b|\b(?:FEED|COPY|BACKUP|CH)\s*\d+\b""",
@@ -1817,13 +1790,16 @@ object SmartChannelMapper {
             val isExact = cand.canonicalKey.isNotEmpty() && cand.canonicalKey == target.canonicalKey
             val sameSrc = cand.sourceId == target.sourceId
             val isCopy = !isExact && targetCopyKey.isNotEmpty() && normalizeCopyFallbackKey(cand.title) == targetCopyKey
+            val isNet = !isExact && !isCopy &&
+                target.secondaryNetworkKey.isNotEmpty() &&
+                cand.secondaryNetworkKey == target.secondaryNetworkKey
             when {
                 isExact && !sameSrc -> exactAltSrc.add(cand)
                 isExact && sameSrc -> exactSameSrc.add(cand)
                 isCopy && !sameSrc -> copyAltSrc.add(cand)
                 isCopy && sameSrc -> copySameSrc.add(cand)
-                !sameSrc -> netAltSrc.add(cand)
-                else -> netSameSrc.add(cand)
+                isNet && !sameSrc -> netAltSrc.add(cand)
+                isNet && sameSrc -> netSameSrc.add(cand)
             }
         }
 

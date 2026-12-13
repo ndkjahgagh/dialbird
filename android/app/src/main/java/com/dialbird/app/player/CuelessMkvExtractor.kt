@@ -10,6 +10,7 @@ import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.SeekPoint
 import androidx.media3.extractor.TrackOutput
+import java.math.BigInteger
 import java.util.TreeMap
 
 /**
@@ -23,9 +24,29 @@ internal object CuelessMkvSeekPolicy {
     const val CLUSTER_ID_2 = 0xB6.toByte()
     const val CLUSTER_ID_3 = 0x75.toByte()
 
+    private const val INFO_ID_0 = 0x15.toByte()
+    private const val INFO_ID_1 = 0x49.toByte()
+    private const val INFO_ID_2 = 0xA9.toByte()
+    private const val INFO_ID_3 = 0x66.toByte()
+
+    const val DEFAULT_TIMECODE_SCALE_NS = 1_000_000L
+
+    private const val EBML_ID_CLUSTER_TIMECODE = 0xE7
+    private const val EBML_ID_SIMPLE_BLOCK = 0xA3
+    private const val EBML_ID_BLOCK_GROUP = 0xA0
+    private const val EBML_ID_TIMECODE_SCALE = 0x2AD7B1
+    private const val MAX_HEADER_CHILDREN_TO_SCAN = 16
+    private const val MAX_INFO_CHILDREN_TO_SCAN = 32
+
     data class SeekPointSample(
         val timeUs: Long,
         val byteOffset: Long,
+    )
+
+    private data class EbmlVint(
+        val value: Long,
+        val length: Int,
+        val isUnknownSize: Boolean,
     )
 
     class BoundedSeekIndex {
@@ -40,6 +61,13 @@ internal object CuelessMkvSeekPolicy {
                 pointsByTime.remove(first)
             }
         }
+
+        @Synchronized
+        internal fun size(): Int = pointsByTime.size
+
+        @Synchronized
+        internal fun recordedTimeUsForOffset(byteOffset: Long): Long? =
+            pointsByTime.entries.firstOrNull { it.value == byteOffset }?.key
 
         @Synchronized
         fun estimateByteOffset(
@@ -86,6 +114,159 @@ internal object CuelessMkvSeekPolicy {
         }
         return -1
     }
+
+    /**
+     * Parses the Matroska `Info` (`0x1549A966`) element's `TimecodeScale` (`0x2AD7B1`) child in
+     * nanoseconds from [buf], or returns `null` if absent or malformed.
+     */
+    fun parseInfoTimecodeScaleNs(buf: ByteArray, length: Int = buf.size): Long? {
+        val safeLen = length.coerceIn(0, buf.size)
+        val limit = safeLen - 4
+        var infoOffset = -1
+        for (i in 0..limit) {
+            if (buf[i] == INFO_ID_0 &&
+                buf[i + 1] == INFO_ID_1 &&
+                buf[i + 2] == INFO_ID_2 &&
+                buf[i + 3] == INFO_ID_3
+            ) {
+                infoOffset = i
+                break
+            }
+        }
+        if (infoOffset < 0) return null
+        val sizeVint = readDataSizeVint(buf, infoOffset + 4, safeLen) ?: return null
+        val childrenStart = infoOffset + 4 + sizeVint.length
+        val infoEnd = if (sizeVint.isUnknownSize) {
+            safeLen
+        } else {
+            minOf(safeLen.toLong(), childrenStart.toLong() + sizeVint.value).toInt()
+        }
+        var cursor = childrenStart
+        var childrenScanned = 0
+        while (cursor < infoEnd && childrenScanned < MAX_INFO_CHILDREN_TO_SCAN) {
+            val idVint = readElementIdVint(buf, cursor, infoEnd) ?: break
+            val childSize = readDataSizeVint(buf, cursor + idVint.length, infoEnd) ?: break
+            if (childSize.isUnknownSize) break
+            val payloadStart = cursor + idVint.length + childSize.length
+            val payloadEndLong = payloadStart.toLong() + childSize.value
+            if (payloadEndLong > infoEnd.toLong()) break
+            if (idVint.value.toInt() == EBML_ID_TIMECODE_SCALE) {
+                val scale = readUnsignedInt(buf, payloadStart, childSize.value.toInt())
+                return scale?.takeIf { it > 0L }
+            }
+            cursor = payloadEndLong.toInt()
+            childrenScanned++
+        }
+        return null
+    }
+
+    /**
+     * Parses a Matroska Cluster starting at [clusterOffset] (`1F 43 B6 75`), reading its EBML size
+     * VINT and immediate header child `0xE7` (Cluster Timecode), and converts the raw timecode to
+     * microseconds using [timecodeScaleNs] (default `1_000_000` ns = 1 ms).
+     *
+     * Returns `null` if the marker, size VINT, or `0xE7` Timecode child cannot be validly parsed.
+     */
+    fun parseClusterTimecodeUs(
+        buf: ByteArray,
+        clusterOffset: Int,
+        length: Int = buf.size,
+        timecodeScaleNs: Long = DEFAULT_TIMECODE_SCALE_NS,
+    ): Long? {
+        val safeLen = length.coerceIn(0, buf.size)
+        if (clusterOffset < 0 || clusterOffset + 5 > safeLen || timecodeScaleNs <= 0L) return null
+        if (buf[clusterOffset] != CLUSTER_ID_0 ||
+            buf[clusterOffset + 1] != CLUSTER_ID_1 ||
+            buf[clusterOffset + 2] != CLUSTER_ID_2 ||
+            buf[clusterOffset + 3] != CLUSTER_ID_3
+        ) {
+            return null
+        }
+        val clusterSize = readDataSizeVint(buf, clusterOffset + 4, safeLen) ?: return null
+        val childrenStart = clusterOffset + 4 + clusterSize.length
+        val clusterEnd = if (clusterSize.isUnknownSize) {
+            safeLen
+        } else {
+            minOf(safeLen.toLong(), childrenStart.toLong() + clusterSize.value).toInt()
+        }
+
+        var cursor = childrenStart
+        var childrenScanned = 0
+        while (cursor < clusterEnd && childrenScanned < MAX_HEADER_CHILDREN_TO_SCAN) {
+            val idVint = readElementIdVint(buf, cursor, clusterEnd) ?: return null
+            val idInt = idVint.value.toInt()
+            if (idInt == EBML_ID_SIMPLE_BLOCK || idInt == EBML_ID_BLOCK_GROUP) {
+                return null
+            }
+            val childSize = readDataSizeVint(buf, cursor + idVint.length, clusterEnd) ?: return null
+            if (childSize.isUnknownSize) return null
+            val payloadStart = cursor + idVint.length + childSize.length
+            val payloadEndLong = payloadStart.toLong() + childSize.value
+            if (payloadEndLong > clusterEnd.toLong()) return null
+
+            if (idInt == EBML_ID_CLUSTER_TIMECODE) {
+                val rawTimecode = readUnsignedInt(buf, payloadStart, childSize.value.toInt()) ?: return null
+                return scaleTimecodeToUs(rawTimecode, timecodeScaleNs)
+            }
+            cursor = payloadEndLong.toInt()
+            childrenScanned++
+        }
+        return null
+    }
+
+    internal fun scaleTimecodeToUs(rawTimecode: Long, timecodeScaleNs: Long): Long? {
+        if (rawTimecode < 0L || timecodeScaleNs <= 0L) return null
+        if (rawTimecode == 0L) return 0L
+        if (timecodeScaleNs == DEFAULT_TIMECODE_SCALE_NS) {
+            return if (rawTimecode <= Long.MAX_VALUE / 1_000L) rawTimecode * 1_000L else null
+        }
+        if (rawTimecode <= Long.MAX_VALUE / timecodeScaleNs) {
+            return (rawTimecode * timecodeScaleNs) / 1_000L
+        }
+        val scaled = BigInteger.valueOf(rawTimecode)
+            .multiply(BigInteger.valueOf(timecodeScaleNs))
+            .divide(BigInteger.valueOf(1_000L))
+        return if (scaled <= BigInteger.valueOf(Long.MAX_VALUE)) scaled.toLong() else null
+    }
+
+    private fun readElementIdVint(buf: ByteArray, offset: Int, limit: Int): EbmlVint? {
+        if (offset >= limit) return null
+        val first = buf[offset].toInt() and 0xFF
+        if (first == 0) return null
+        val len = Integer.numberOfLeadingZeros(first) - 23
+        if (len !in 1..4 || offset + len > limit) return null
+        var value = first.toLong()
+        for (i in 1 until len) {
+            value = (value shl 8) or (buf[offset + i].toLong() and 0xFFL)
+        }
+        return EbmlVint(value = value, length = len, isUnknownSize = false)
+    }
+
+    private fun readDataSizeVint(buf: ByteArray, offset: Int, limit: Int): EbmlVint? {
+        if (offset >= limit) return null
+        val first = buf[offset].toInt() and 0xFF
+        if (first == 0) return null
+        val len = Integer.numberOfLeadingZeros(first) - 23
+        if (len !in 1..8 || offset + len > limit) return null
+        val mask = 0xFF ushr len
+        var value = (first and mask).toLong()
+        for (i in 1 until len) {
+            value = (value shl 8) or (buf[offset + i].toLong() and 0xFFL)
+        }
+        val unknownSentinel = (1L shl (7 * len)) - 1L
+        return EbmlVint(value = value, length = len, isUnknownSize = value == unknownSentinel)
+    }
+
+    private fun readUnsignedInt(buf: ByteArray, offset: Int, byteLength: Int): Long? {
+        if (byteLength < 0 || byteLength > 8 || offset + byteLength > buf.size) return null
+        if (byteLength == 0) return 0L
+        if (byteLength == 8 && (buf[offset].toInt() and 0x80) != 0) return null
+        var value = 0L
+        for (i in 0 until byteLength) {
+            value = (value shl 8) or (buf[offset + i].toLong() and 0xFFL)
+        }
+        return value
+    }
 }
 
 /**
@@ -104,6 +285,8 @@ internal class CuelessMkvExtractor(
     private var hasNativeSeekMap = false
     private var pendingAlignPosition = -1L
     private var pendingSeekTimeUs = 0L
+    private var timecodeScaleNs = CuelessMkvSeekPolicy.DEFAULT_TIMECODE_SCALE_NS
+    private var timecodeScaleProbed = false
     private var scanScratch: ByteArray? = null
 
     override fun sniff(input: ExtractorInput): Boolean = delegate.sniff(input)
@@ -143,12 +326,17 @@ internal class CuelessMkvExtractor(
         val len = input.length
         if (len > 0L) totalLength = len
 
+        if (!timecodeScaleProbed && input.position == 0L) {
+            timecodeScaleProbed = true
+            probeTimecodeScale(input)
+        }
+
         if (!hasNativeSeekMap && pendingAlignPosition > 0L && input.position == pendingAlignPosition) {
-            val alignedOffset = findClusterNear(input)
+            val match = findClusterNear(input)
             pendingAlignPosition = -1L
-            if (alignedOffset > input.position) {
-                delegate.seek(alignedOffset, pendingSeekTimeUs)
-                seekPosition.position = alignedOffset
+            if (match != null && match.offset > input.position) {
+                delegate.seek(match.offset, match.timeUs ?: pendingSeekTimeUs)
+                seekPosition.position = match.offset
                 return Extractor.RESULT_SEEK
             }
         }
@@ -160,11 +348,39 @@ internal class CuelessMkvExtractor(
         delegate.release()
     }
 
-    private fun findClusterNear(input: ExtractorInput): Long {
+    private data class ClusterMatch(
+        val offset: Long,
+        val timeUs: Long?,
+    )
+
+    private fun probeTimecodeScale(input: ExtractorInput) {
+        val len = input.length
+        val available = if (len > 0L) len.coerceAtMost(INFO_PROBE_BYTES.toLong()).toInt() else INFO_PROBE_BYTES
+        if (available < 16) return
+        val scratch = scanScratch ?: ByteArray(SCAN_CHUNK_BYTES).also { scanScratch = it }
+        val probeLen = available.coerceAtMost(scratch.size)
+        input.resetPeekPosition()
+        try {
+            val ok = try {
+                input.peekFully(scratch, 0, probeLen, true)
+            } catch (_: java.io.EOFException) {
+                false
+            }
+            if (ok) {
+                CuelessMkvSeekPolicy.parseInfoTimecodeScaleNs(scratch, probeLen)?.let { scale ->
+                    timecodeScaleNs = scale
+                }
+            }
+        } finally {
+            runCatching { input.resetPeekPosition() }
+        }
+    }
+
+    private fun findClusterNear(input: ExtractorInput): ClusterMatch? {
         val len = input.length
         val startPos = input.position
         val available = if (len > 0L) (len - startPos).coerceIn(0L, MAX_SCAN_BYTES.toLong()).toInt() else SCAN_CHUNK_BYTES
-        if (available < 8) return startPos
+        if (available < 8) return null
         val scratch = scanScratch ?: ByteArray(SCAN_CHUNK_BYTES).also { scanScratch = it }
         input.resetPeekPosition()
         try {
@@ -183,8 +399,19 @@ internal class CuelessMkvExtractor(
                 val found = CuelessMkvSeekPolicy.findClusterMarkerIndex(scratch, windowLen)
                 if (found >= 0) {
                     val matchOffset = startPos + (scanned - carry) + found
-                    seekIndex.recordCluster(pendingSeekTimeUs, matchOffset)
-                    return matchOffset
+                    val actualTimeUs = parseClusterTimecodeFromWindow(
+                        input = input,
+                        scratch = scratch,
+                        found = found,
+                        windowLen = windowLen,
+                        remainingAfterWindow = (available - (scanned + toRead)).coerceAtLeast(0),
+                    )
+                    // Only record verified EBML 0xE7 Cluster timestamps; never poison the index
+                    // with the guessed pendingSeekTimeUs when 0xE7 cannot be parsed.
+                    if (actualTimeUs != null) {
+                        seekIndex.recordCluster(actualTimeUs, matchOffset)
+                    }
+                    return ClusterMatch(offset = matchOffset, timeUs = actualTimeUs)
                 }
                 carry = 3.coerceAtMost(windowLen)
                 System.arraycopy(scratch, windowLen - carry, scratch, 0, carry)
@@ -193,7 +420,39 @@ internal class CuelessMkvExtractor(
         } finally {
             runCatching { input.resetPeekPosition() }
         }
-        return startPos
+        return null
+    }
+
+    private fun parseClusterTimecodeFromWindow(
+        input: ExtractorInput,
+        scratch: ByteArray,
+        found: Int,
+        windowLen: Int,
+        remainingAfterWindow: Int,
+    ): Long? {
+        val bytesInWindow = windowLen - found
+        if (bytesInWindow >= CLUSTER_HEADER_PEEK_BYTES || remainingAfterWindow <= 0) {
+            return CuelessMkvSeekPolicy.parseClusterTimecodeUs(
+                buf = scratch,
+                clusterOffset = found,
+                length = windowLen,
+                timecodeScaleNs = timecodeScaleNs,
+            )
+        }
+        val extraNeeded = minOf(CLUSTER_HEADER_PEEK_BYTES - bytesInWindow, remainingAfterWindow)
+        val headerBuf = ByteArray(bytesInWindow + extraNeeded)
+        System.arraycopy(scratch, found, headerBuf, 0, bytesInWindow)
+        val extraRead = try {
+            if (input.peekFully(headerBuf, bytesInWindow, extraNeeded, true)) extraNeeded else 0
+        } catch (_: java.io.EOFException) {
+            0
+        }
+        return CuelessMkvSeekPolicy.parseClusterTimecodeUs(
+            buf = headerBuf,
+            clusterOffset = 0,
+            length = bytesInWindow + extraRead,
+            timecodeScaleNs = timecodeScaleNs,
+        )
     }
 
     private inner class CuelessSeekMap : SeekMap {
@@ -216,6 +475,8 @@ internal class CuelessMkvExtractor(
     companion object {
         private const val SCAN_CHUNK_BYTES = 64 * 1024
         private const val MAX_SCAN_BYTES = 2 * 1024 * 1024
+        private const val INFO_PROBE_BYTES = 16 * 1024
+        private const val CLUSTER_HEADER_PEEK_BYTES = 64
         private const val DEFAULT_HEADER_SKIP_BYTES = 4_096L
     }
 }

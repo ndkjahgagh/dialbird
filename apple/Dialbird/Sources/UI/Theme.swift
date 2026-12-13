@@ -4,12 +4,23 @@ import CoreImage
 import DialbirdCore
 
 /// Shared GPU-backed Core Image context to avoid per-render allocations (e.g. QR code rendering).
-enum DialbirdSharedCIContext {
-    static let shared = CIContext()
+final class DialbirdSharedCIContext: @unchecked Sendable {
+    private static let holder = DialbirdSharedCIContext()
+    private let context = CIContext()
+
+    private init() {}
+
+    static var shared: CIContext {
+        holder.context
+    }
+
+    static func createCGImage(_ image: CIImage, from rect: CGRect) -> CGImage? {
+        holder.context.createCGImage(image, from: rect)
+    }
 }
 
 struct DialbirdTheme {
-    static let sharedCIContext: CIContext = DialbirdSharedCIContext.shared
+    static var sharedCIContext: CIContext { DialbirdSharedCIContext.shared }
     let tokens: DialbirdPaletteTokenSet
     let isTv: Bool
 
@@ -40,9 +51,34 @@ struct DialbirdTheme {
     var overlayTextMuted: Color { Self.color(tokens.overlayTextMuted) }
     var overlayBorder: Color { Self.color(tokens.overlayBorder) }
 
-    private static let fontLock = NSLock()
-    private static var fontAvailabilityCache: [String: Bool] = [:]
-    private static var fontCache: [String: Font] = [:]
+    private final class FontCacheStore: @unchecked Sendable {
+        private let lock = NSLock()
+        private var availabilityCache: [String: Bool] = [:]
+        private var fontCache: [String: Font] = [:]
+
+        func resolveFont(familyName: String, weightTag: String, size: CGFloat, weight: Font.Weight) -> Font {
+            let cacheKey = "\(familyName)|\(weightTag)|\(size)"
+            lock.lock()
+            defer { lock.unlock() }
+            if let cached = fontCache[cacheKey] {
+                return cached
+            }
+            let available: Bool
+            if let cachedAvail = availabilityCache[familyName] {
+                available = cachedAvail
+            } else {
+                available = (UIFont(name: familyName, size: 14) != nil)
+                availabilityCache[familyName] = available
+            }
+            let resolved = available
+                ? Font.custom(familyName, size: size)
+                : Font.system(size: size, weight: weight, design: .default)
+            fontCache[cacheKey] = resolved
+            return resolved
+        }
+    }
+
+    private static let fontStore = FontCacheStore()
 
     static func resolve(
         mode: AppThemeMode,
@@ -128,25 +164,12 @@ struct DialbirdTheme {
             familyName = "IBMPlexSans-Regular"
             weightTag = "regular"
         }
-        let cacheKey = "\(familyName)|\(weightTag)|\(size)"
-        fontLock.lock()
-        if let cached = fontCache[cacheKey] {
-            fontLock.unlock()
-            return cached
-        }
-        let available: Bool
-        if let cachedAvail = fontAvailabilityCache[familyName] {
-            available = cachedAvail
-        } else {
-            available = (UIFont(name: familyName, size: 14) != nil)
-            fontAvailabilityCache[familyName] = available
-        }
-        let resolved = available
-            ? Font.custom(familyName, size: size)
-            : Font.system(size: size, weight: weight, design: .default)
-        fontCache[cacheKey] = resolved
-        fontLock.unlock()
-        return resolved
+        return fontStore.resolveFont(
+            familyName: familyName,
+            weightTag: weightTag,
+            size: size,
+            weight: weight
+        )
     }
 }
 
@@ -307,7 +330,7 @@ struct DialbirdPill: View {
 /// Thread-safe origin-scoped Plex artwork token store so `DialbirdAsyncImage` attaches `X-Plex-Token`
 /// strictly to the active Plex server origin without embedding tokens in image URLs, and purges cached
 /// images/epochs on Home user switch or lock.
-final class ApplePlexArtworkAuthStore {
+final class ApplePlexArtworkAuthStore: @unchecked Sendable {
     static let shared = ApplePlexArtworkAuthStore()
     private let lock = NSLock()
     private var allowedOrigin: String = ""

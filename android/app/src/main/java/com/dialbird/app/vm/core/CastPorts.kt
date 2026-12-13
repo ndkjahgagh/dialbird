@@ -10,6 +10,7 @@ import com.dialbird.app.cast.CastSessionUiState
 import com.dialbird.app.cast.CastTargetRef
 import com.dialbird.app.cast.DialbirdCastController
 import kotlinx.coroutines.flow.StateFlow
+import java.security.MessageDigest
 
 /**
  * The Cast SDK surface that the cast session controller and the VM player core use. Production is
@@ -31,6 +32,7 @@ interface CastDevice {
     fun isRemoteMediaIdle(): Boolean
     fun isAwaitingResumeHydration(): Boolean
     fun currentSessionId(): String?
+    fun currentDeviceId(): String? = null
     fun initializeIfAllowed(isTvDevice: Boolean)
     fun hasActiveRemoteMedia(): Boolean
     fun load(payload: CastMediaPayload): Boolean
@@ -76,6 +78,7 @@ class DialbirdCastDevice(private val controller: DialbirdCastController) : CastD
     override fun isRemoteMediaIdle(): Boolean = controller.isRemoteMediaIdle()
     override fun isAwaitingResumeHydration(): Boolean = controller.isAwaitingResumeHydration()
     override fun currentSessionId(): String? = controller.currentSessionId()
+    override fun currentDeviceId(): String? = controller.currentDeviceId()
     override fun initializeIfAllowed(isTvDevice: Boolean) = controller.initializeIfAllowed(isTvDevice)
     override fun hasActiveRemoteMedia(): Boolean = controller.hasActiveRemoteMedia()
     override fun load(payload: CastMediaPayload): Boolean = controller.load(payload)
@@ -102,12 +105,8 @@ interface CastPrefs {
     fun clearLastCastRef()
     /** One edit: put the ref JSON and the session id, then apply(). */
     fun putLastCastRef(json: String, sessionId: String)
-    fun isCastWarningAcknowledged(): Boolean
-    fun acknowledgeCastWarning()
-    fun isCastWarningAcknowledged(scopeKey: String): Boolean = isCastWarningAcknowledged()
-    fun acknowledgeCastWarning(scopeKey: String) {
-        acknowledgeCastWarning()
-    }
+    fun isCastWarningAcknowledged(scopeKey: String): Boolean
+    fun acknowledgeCastWarning(scopeKey: String)
 }
 
 class SharedPrefsCastPrefs(private val prefs: SharedPreferences) : CastPrefs {
@@ -122,24 +121,27 @@ class SharedPrefsCastPrefs(private val prefs: SharedPreferences) : CastPrefs {
         editor.putString(KEY_LAST_CAST_SESSION_ID, sessionId)
         editor.apply()
     }
-    override fun isCastWarningAcknowledged(): Boolean =
-        prefs.getBoolean("cast_credential_warning_ack", false)
-    override fun acknowledgeCastWarning() {
-        prefs.edit().putBoolean("cast_credential_warning_ack", true).apply()
-    }
     override fun isCastWarningAcknowledged(scopeKey: String): Boolean {
-        val clean = scopeKey.trim()
-        if (clean.isEmpty()) return false
-        return prefs.getBoolean("cast_credential_warning_ack_v2_${clean.hashCode()}", false)
+        val key = scopePrefKey(scopeKey) ?: return false
+        return prefs.getBoolean(key, false)
     }
     override fun acknowledgeCastWarning(scopeKey: String) {
-        val clean = scopeKey.trim()
-        if (clean.isEmpty()) return
-        prefs.edit().putBoolean("cast_credential_warning_ack_v2_${clean.hashCode()}", true).apply()
+        val key = scopePrefKey(scopeKey) ?: return
+        prefs.edit().putBoolean(key, true).apply()
     }
 
     companion object {
         const val KEY_LAST_CAST_REF_JSON = "last_cast_target_ref_json"
         const val KEY_LAST_CAST_SESSION_ID = "last_cast_session_id"
+        internal const val KEY_WARNING_ACK_PREFIX = "cast_credential_warning_ack_v3_"
+
+        internal fun scopePrefKey(scopeKey: String): String? {
+            val clean = scopeKey.trim()
+            if (clean.isEmpty()) return null
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(clean.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            return "$KEY_WARNING_ACK_PREFIX$digest"
+        }
     }
 }

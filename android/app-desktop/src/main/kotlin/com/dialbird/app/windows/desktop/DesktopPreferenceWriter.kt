@@ -8,42 +8,69 @@ import java.util.logging.Logger
 
 /** Serializes disk writes from desktop controls and coalesces repeated changes to the same key. */
 internal class DesktopPreferenceWriter : AutoCloseable {
+    private data class PendingWrite(
+        val future: ScheduledFuture<*>,
+        val action: () -> Unit,
+    )
+
     private val executor = ScheduledThreadPoolExecutor(1) { task ->
         Thread(task, "dialbird-desktop-preferences").apply { isDaemon = true }
     }.apply { removeOnCancelPolicy = true }
-    private val pending = mutableMapOf<String, ScheduledFuture<*>>()
+    private val pending = LinkedHashMap<String, PendingWrite>()
+    private var closed = false
 
     @Synchronized
     fun queue(key: String, delayMs: Long = 0, write: () -> Unit) {
-        if (executor.isShutdown) return
-        pending.remove(key)?.cancel(false)
-        lateinit var scheduled: ScheduledFuture<*>
-        scheduled = executor.schedule({
-            try {
-                write()
-            } catch (e: Exception) {
-                Logger.getLogger(javaClass.name).log(Level.WARNING, "Desktop preference write failed", e)
-            } finally {
-                synchronized(this@DesktopPreferenceWriter) {
-                    if (pending[key] === scheduled) {
-                        pending.remove(key)
-                    }
+        if (closed || executor.isShutdown) return
+        pending.remove(key)?.future?.cancel(false)
+        lateinit var entry: PendingWrite
+        val future = executor.schedule({
+            val shouldRun = synchronized(this@DesktopPreferenceWriter) {
+                if (pending[key] === entry) {
+                    pending.remove(key)
+                    true
+                } else {
+                    false
                 }
             }
-        }, delayMs, TimeUnit.MILLISECONDS)
-        pending[key] = scheduled
+            if (shouldRun) {
+                executeWriteSafely(write)
+            }
+        }, delayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+        entry = PendingWrite(future, write)
+        pending[key] = entry
     }
 
-    /** Called off the event thread during shutdown. Already scheduled writes finish in order. */
+    /**
+     * Called off the event thread during shutdown. Cancels any pending debounce timers and flushes
+     * queued writes immediately in order instead of waiting for their scheduled delays to elapse.
+     */
     override fun close() {
+        val toFlush: List<() -> Unit>
         synchronized(this) {
-            executor.shutdown()
+            if (closed) return
+            closed = true
+            toFlush = pending.values.mapNotNull { entry ->
+                if (entry.future.cancel(false)) entry.action else null
+            }
             pending.clear()
+            for (action in toFlush) {
+                executor.execute { executeWriteSafely(action) }
+            }
+            executor.shutdown()
         }
         try {
             executor.awaitTermination(10, TimeUnit.SECONDS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
+        }
+    }
+
+    private fun executeWriteSafely(write: () -> Unit) {
+        try {
+            write()
+        } catch (e: Exception) {
+            Logger.getLogger(javaClass.name).log(Level.WARNING, "Desktop preference write failed", e)
         }
     }
 }

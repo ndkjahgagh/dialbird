@@ -36,6 +36,44 @@ object ProviderEvents {
         now: Long,
     ): List<GameEventItem> {
         val result = linkedMapOf<Pair<String, Long>, GameEventItem>()
+        val feedComparator = compareBy<GameFeedOption> { it.rankTier }
+            .thenByDescending { it.fpsTier }
+            .thenByDescending { it.heightPx }
+            .thenBy { it.title }
+
+        fun mergeInto(
+            existing: GameEventItem,
+            feed: GameFeedOption,
+            channel: ChannelEntity,
+            guide: EpgProgramEntity?,
+            isLiveNow: Boolean,
+            completed: Boolean,
+            catchup: Boolean,
+        ): GameEventItem {
+            val mergedFeeds = if (existing.feeds.any { it.channelId == feed.channelId }) {
+                existing.feeds.map { cur ->
+                    if (cur.channelId == feed.channelId && feed.rankTier < cur.rankTier) feed else cur
+                }
+            } else {
+                existing.feeds + feed
+            }.sortedWith(feedComparator)
+            val bestPrimary = mergedFeeds.firstOrNull()?.channelId ?: existing.primaryChannelId
+            val useNewCatchup = catchup && guide != null && (
+                existing.catchupProgram == null ||
+                    guide.endEpochSec > existing.catchupProgram.endEpochSec ||
+                    (guide.endEpochSec == existing.catchupProgram.endEpochSec && existing.catchupChannelId == null)
+                )
+            return existing.copy(
+                statusDetail = if (guide != null && existing.statusDetail == "Provider listing") "" else existing.statusDetail,
+                isLive = existing.isLive || isLiveNow,
+                isCompleted = if (existing.isLive || isLiveNow) false else (existing.isCompleted && completed),
+                feeds = mergedFeeds,
+                primaryChannelId = bestPrimary,
+                catchupChannelId = if (useNewCatchup) channel.channelId else existing.catchupChannelId,
+                catchupProgram = if (useNewCatchup) guide else existing.catchupProgram,
+            )
+        }
+
         fun add(channel: ChannelEntity, title: String, guide: EpgProgramEntity?) {
             val name = title.replace(prefix, "").replace(quality, "").trim()
             if (!SmartChannelMapper.isNamedProviderEvent(name)) return
@@ -43,7 +81,9 @@ object ProviderEvents {
             val completed = guide != null && guide.endEpochSec <= now
             val catchup = guide != null && completed && StreamUrlResolver.isCatchupAvailable(channel, guide, now)
             if (completed && !catchup) return
-            val key = SmartChannelMapper.normalizeSearchBlob(name) to start
+            val isLiveNow = guide != null && now in start until guide.endEpochSec
+            val normName = SmartChannelMapper.normalizeSearchBlob(name)
+            val key = normName to start
             val feed = GameFeedOption(
                 channel.channelId, channel.sourceId, channel.title, channel.rawGroup,
                 channel.bucket, channel.callSign, channel.network,
@@ -52,21 +92,45 @@ object ProviderEvents {
                 if (guide != null) 1 else 2,
                 fpsTier = channel.fpsTier, heightPx = channel.heightPx, hasCatchup = channel.hasCatchup,
             )
+            // Non-EPG channel listing: fold into an existing live/upcoming EPG card for the same event instead of duplicating.
+            if (guide == null) {
+                val epgKey = result.entries
+                    .filter { (k, item) -> k.first == normName && k.second > 0L && !item.isCompleted }
+                    .minWithOrNull(compareByDescending<Map.Entry<Pair<String, Long>, GameEventItem>> { it.value.isLive }.thenBy { it.key.second })
+                    ?.key
+                if (epgKey != null) {
+                    val target = result.getValue(epgKey)
+                    result[epgKey] = mergeInto(target, feed, channel, null, false, false, false)
+                    return
+                }
+            }
             val existing = result[key]
             if (existing != null) {
-                if (existing.feeds.none { it.channelId == channel.channelId }) {
-                    result[key] = existing.copy(feeds = existing.feeds + feed)
-                }
+                result[key] = mergeInto(existing, feed, channel, guide, isLiveNow, completed, catchup)
                 return
             }
-            result[key] = GameEventItem(
+            var created = GameEventItem(
                 gameId = "provider-${deterministicUuid(key.first + "|" + start)}",
                 league = "provider", leagueLabel = "Provider event", title = name, shortTitle = name,
                 startTs = start, statusDetail = if (guide == null) "Provider listing" else "",
-                isLive = guide != null && now in start until guide.endEpochSec, isCompleted = completed,
+                isLive = isLiveNow, isCompleted = completed,
                 feeds = listOf(feed), primaryChannelId = channel.channelId,
                 catchupChannelId = channel.channelId.takeIf { catchup }, catchupProgram = guide.takeIf { catchup },
             )
+            // If an unscheduled (non-EPG) placeholder card was already created for this same event,
+            // fold its feeds into the live/upcoming EPG card so we never emit duplicate cards.
+            if (guide != null && !completed) {
+                val placeholder = result.remove(normName to 0L)
+                if (placeholder != null) {
+                    val combined = (created.feeds + placeholder.feeds.filter { pf -> created.feeds.none { it.channelId == pf.channelId } })
+                        .sortedWith(feedComparator)
+                    created = created.copy(
+                        feeds = combined,
+                        primaryChannelId = combined.firstOrNull()?.channelId ?: created.primaryChannelId,
+                    )
+                }
+            }
+            result[key] = created
         }
         channels.filter(::candidate).forEach { channel ->
             val guide = programs[channel.channelId].orEmpty().filter { it.endEpochSec > it.startEpochSec }

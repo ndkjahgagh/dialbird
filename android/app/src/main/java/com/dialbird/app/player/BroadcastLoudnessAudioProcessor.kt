@@ -38,7 +38,13 @@ internal object BroadcastLoudnessDsp {
         val attackCoeff: Float,
         val releaseCoeff: Float,
         val lpAlpha: Float,
-    )
+    ) {
+        val invCeiling: Double = 1.0 / ceilingLinear.toDouble()
+        val oneMinusAttackCoeff: Float = 1f - attackCoeff
+        val oneMinusReleaseCoeff: Float = 1f - releaseCoeff
+        val compressionActive: Boolean =
+            mode != BroadcastLoudnessMode.OFF && params.compressionRatio > 1.0f
+    }
 
     data class ProcessorState(
         var envelope: Float = 0f,
@@ -56,6 +62,8 @@ internal object BroadcastLoudnessDsp {
     }
 
     const val MAX_CHANNELS = 8
+    private const val INV_PCM16_SCALE = 32_768f
+    private const val PCM16_MAX_SCALE = 32_767f
 
     private val PARAMS_OFF = ProfileParams(1.0f, 1.0f, 1.0f, 0f, 1.0f)
     private val PARAMS_STANDARD = ProfileParams(
@@ -188,10 +196,7 @@ internal object BroadcastLoudnessDsp {
         state.envelope = coeff * state.envelope + (1f - coeff) * peak
 
         val env = state.envelope.coerceAtLeast(1e-5f)
-        val compGain = if (cfg.mode != BroadcastLoudnessMode.OFF &&
-            env > params.thresholdLinear &&
-            params.compressionRatio > 1.0f
-        ) {
+        val compGain = if (cfg.compressionActive && env > params.thresholdLinear) {
             val targetEnv = params.thresholdLinear + (env - params.thresholdLinear) / params.compressionRatio
             (targetEnv / env).coerceIn(0.15f, 1.0f)
         } else {
@@ -199,15 +204,16 @@ internal object BroadcastLoudnessDsp {
         }
         val totalGain = params.makeupLinear * compGain * cfg.userGainLinear
         val ceiling = cfg.ceilingLinear
-        val invCeiling = 1.0 / ceiling.toDouble()
+        val invCeiling = cfg.invCeiling
         val lpAlpha = cfg.lpAlpha
         val speechLift = params.speechLiftGain
+        val lpPrev = state.lpPrev
         for (c in 0 until ch) {
             var x = samples[c]
             if (speechLift > 0f) {
                 // Gentle 280 Hz high-pass presence delta boosts dialogue intelligibility on TV speakers.
-                val low = state.lpPrev[c] + lpAlpha * (x - state.lpPrev[c])
-                state.lpPrev[c] = low
+                val low = lpPrev[c] + lpAlpha * (x - lpPrev[c])
+                lpPrev[c] = low
                 x += (x - low) * speechLift
             }
             val boosted = x * totalGain
@@ -216,6 +222,169 @@ internal object BroadcastLoudnessDsp {
             samples[c] = limited.coerceIn(-1.0f, 1.0f)
         }
         return totalGain
+    }
+
+    /**
+     * Bulk in-place PCM-16 block processor over [samples]`[0 until frameCount * channelCount]`.
+     * Bit-accurate with [processFrameCompiled] while eliminating per-frame function calls, scratch
+     * copies, and scalar `ByteBuffer` round-trips on ExoPlayer's audio thread.
+     *
+     * Returns the sum of per-frame linear gains across the processed frames.
+     */
+    internal fun processPcm16BlockCompiled(
+        samples: ShortArray,
+        frameCount: Int,
+        channelCount: Int,
+        cfg: CompiledDspConfig,
+        state: ProcessorState,
+    ): Double {
+        val ch = channelCount.coerceIn(1, MAX_CHANNELS)
+        val params = cfg.params
+        val makeupLinear = params.makeupLinear
+        val thresholdLinear = params.thresholdLinear
+        val compressionRatio = params.compressionRatio
+        val compressionActive = cfg.compressionActive
+        val userGainLinear = cfg.userGainLinear
+        val ceiling = cfg.ceilingLinear
+        val invCeiling = cfg.invCeiling
+        val attackCoeff = cfg.attackCoeff
+        val oneMinusAttack = cfg.oneMinusAttackCoeff
+        val releaseCoeff = cfg.releaseCoeff
+        val oneMinusRelease = cfg.oneMinusReleaseCoeff
+        val lpAlpha = cfg.lpAlpha
+        val speechLift = params.speechLiftGain
+        val hasSpeechLift = speechLift > 0f
+        val lpPrev = state.lpPrev
+
+        var envelope = state.envelope
+        var gainLinearSum = 0.0
+        var base = 0
+        for (f in 0 until frameCount) {
+            var peak = 0f
+            for (c in 0 until ch) {
+                val v = abs(samples[base + c].toFloat() / INV_PCM16_SCALE)
+                if (v > peak) peak = v
+            }
+            envelope = if (peak > envelope) {
+                attackCoeff * envelope + oneMinusAttack * peak
+            } else {
+                releaseCoeff * envelope + oneMinusRelease * peak
+            }
+            val env = if (envelope < 1e-5f) 1e-5f else envelope
+            val compGain = if (compressionActive && env > thresholdLinear) {
+                val targetEnv = thresholdLinear + (env - thresholdLinear) / compressionRatio
+                val ratio = targetEnv / env
+                if (ratio < 0.15f) 0.15f else if (ratio > 1.0f) 1.0f else ratio
+            } else {
+                1.0f
+            }
+            val totalGain = makeupLinear * compGain * userGainLinear
+            gainLinearSum += totalGain
+
+            if (hasSpeechLift) {
+                for (c in 0 until ch) {
+                    var x = samples[base + c].toFloat() / INV_PCM16_SCALE
+                    val prev = lpPrev[c]
+                    val low = prev + lpAlpha * (x - prev)
+                    lpPrev[c] = low
+                    x += (x - low) * speechLift
+                    val limited = (ceiling * tanh((x * totalGain).toDouble() * invCeiling).toFloat())
+                        .coerceIn(-1.0f, 1.0f)
+                    samples[base + c] = (limited * PCM16_MAX_SCALE).roundToInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        .toShort()
+                }
+            } else {
+                for (c in 0 until ch) {
+                    val x = samples[base + c].toFloat() / INV_PCM16_SCALE
+                    val limited = (ceiling * tanh((x * totalGain).toDouble() * invCeiling).toFloat())
+                        .coerceIn(-1.0f, 1.0f)
+                    samples[base + c] = (limited * PCM16_MAX_SCALE).roundToInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        .toShort()
+                }
+            }
+            base += ch
+        }
+        state.envelope = envelope
+        return gainLinearSum
+    }
+
+    /**
+     * Bulk in-place PCM-Float32 block processor over [samples]`[0 until frameCount * channelCount]`.
+     * Bit-accurate with [processFrameCompiled]. Returns the sum of per-frame linear gains.
+     */
+    internal fun processPcmFloatBlockCompiled(
+        samples: FloatArray,
+        frameCount: Int,
+        channelCount: Int,
+        cfg: CompiledDspConfig,
+        state: ProcessorState,
+    ): Double {
+        val ch = channelCount.coerceIn(1, MAX_CHANNELS)
+        val params = cfg.params
+        val makeupLinear = params.makeupLinear
+        val thresholdLinear = params.thresholdLinear
+        val compressionRatio = params.compressionRatio
+        val compressionActive = cfg.compressionActive
+        val userGainLinear = cfg.userGainLinear
+        val ceiling = cfg.ceilingLinear
+        val invCeiling = cfg.invCeiling
+        val attackCoeff = cfg.attackCoeff
+        val oneMinusAttack = cfg.oneMinusAttackCoeff
+        val releaseCoeff = cfg.releaseCoeff
+        val oneMinusRelease = cfg.oneMinusReleaseCoeff
+        val lpAlpha = cfg.lpAlpha
+        val speechLift = params.speechLiftGain
+        val hasSpeechLift = speechLift > 0f
+        val lpPrev = state.lpPrev
+
+        var envelope = state.envelope
+        var gainLinearSum = 0.0
+        var base = 0
+        for (f in 0 until frameCount) {
+            var peak = 0f
+            for (c in 0 until ch) {
+                val v = abs(samples[base + c])
+                if (v > peak) peak = v
+            }
+            envelope = if (peak > envelope) {
+                attackCoeff * envelope + oneMinusAttack * peak
+            } else {
+                releaseCoeff * envelope + oneMinusRelease * peak
+            }
+            val env = if (envelope < 1e-5f) 1e-5f else envelope
+            val compGain = if (compressionActive && env > thresholdLinear) {
+                val targetEnv = thresholdLinear + (env - thresholdLinear) / compressionRatio
+                val ratio = targetEnv / env
+                if (ratio < 0.15f) 0.15f else if (ratio > 1.0f) 1.0f else ratio
+            } else {
+                1.0f
+            }
+            val totalGain = makeupLinear * compGain * userGainLinear
+            gainLinearSum += totalGain
+
+            if (hasSpeechLift) {
+                for (c in 0 until ch) {
+                    var x = samples[base + c]
+                    val prev = lpPrev[c]
+                    val low = prev + lpAlpha * (x - prev)
+                    lpPrev[c] = low
+                    x += (x - low) * speechLift
+                    samples[base + c] = (ceiling * tanh((x * totalGain).toDouble() * invCeiling).toFloat())
+                        .coerceIn(-1.0f, 1.0f)
+                }
+            } else {
+                for (c in 0 until ch) {
+                    val x = samples[base + c]
+                    samples[base + c] = (ceiling * tanh((x * totalGain).toDouble() * invCeiling).toFloat())
+                        .coerceIn(-1.0f, 1.0f)
+                }
+            }
+            base += ch
+        }
+        state.envelope = envelope
+        return gainLinearSum
     }
 }
 
@@ -235,11 +404,12 @@ internal class BroadcastLoudnessAudioProcessor(
     private var activeSampleRate = 48_000
     private var activeFrameBytes = 4
     private var configuredPcm = false
-    private val frameScratch = FloatArray(BroadcastLoudnessDsp.MAX_CHANNELS)
     private val dspState = BroadcastLoudnessDsp.ProcessorState()
     private val pendingBytes = ByteArray(BroadcastLoudnessDsp.MAX_CHANNELS * 4)
     private var pendingLen = 0
     private val pendingFrameBuf = ByteBuffer.wrap(pendingBytes)
+    private val shortBlock = ShortArray(BLOCK_FRAMES * BroadcastLoudnessDsp.MAX_CHANNELS)
+    private val floatBlock = FloatArray(BLOCK_FRAMES * BroadcastLoudnessDsp.MAX_CHANNELS)
 
     @Volatile
     var measuredAppliedGainDb: Float = 0f
@@ -342,11 +512,11 @@ internal class BroadcastLoudnessAudioProcessor(
             pendingFrameBuf.order(order)
             pendingFrameBuf.clear()
             pendingFrameBuf.limit(frameBytes)
-            gainLinearSum += processSingleFrame(pendingFrameBuf, out, ch, isFloat, cfg)
+            gainLinearSum += processContiguousFrames(pendingFrameBuf, out, 1, ch, isFloat, cfg)
         }
         val directFrames = inputBuffer.remaining() / frameBytes
-        for (f in 0 until directFrames) {
-            gainLinearSum += processSingleFrame(inputBuffer, out, ch, isFloat, cfg)
+        if (directFrames > 0) {
+            gainLinearSum += processContiguousFrames(inputBuffer, out, directFrames, ch, isFloat, cfg)
         }
         val tail = inputBuffer.remaining()
         if (tail > 0) {
@@ -361,35 +531,61 @@ internal class BroadcastLoudnessAudioProcessor(
         out.flip()
     }
 
-    private fun processSingleFrame(
+    private fun processContiguousFrames(
         src: ByteBuffer,
         dst: ByteBuffer,
+        frameCount: Int,
         ch: Int,
         isFloat: Boolean,
         cfg: BroadcastLoudnessDsp.CompiledDspConfig,
-    ): Float {
+    ): Double {
+        var gainLinearSum = 0.0
+        var framesRemaining = frameCount
         if (isFloat) {
-            for (c in 0 until ch) {
-                frameScratch[c] = src.getFloat()
+            val srcFloats = src.asFloatBuffer()
+            val dstFloats = dst.asFloatBuffer()
+            while (framesRemaining > 0) {
+                val batchFrames = minOf(framesRemaining, BLOCK_FRAMES)
+                val sampleCount = batchFrames * ch
+                srcFloats.get(floatBlock, 0, sampleCount)
+                gainLinearSum += BroadcastLoudnessDsp.processPcmFloatBlockCompiled(
+                    samples = floatBlock,
+                    frameCount = batchFrames,
+                    channelCount = ch,
+                    cfg = cfg,
+                    state = dspState,
+                )
+                dstFloats.put(floatBlock, 0, sampleCount)
+                framesRemaining -= batchFrames
             }
+            val consumedBytes = frameCount * ch * 4
+            src.position(src.position() + consumedBytes)
+            dst.position(dst.position() + consumedBytes)
         } else {
-            for (c in 0 until ch) {
-                frameScratch[c] = src.getShort().toFloat() / 32_768f
+            val srcShorts = src.asShortBuffer()
+            val dstShorts = dst.asShortBuffer()
+            while (framesRemaining > 0) {
+                val batchFrames = minOf(framesRemaining, BLOCK_FRAMES)
+                val sampleCount = batchFrames * ch
+                srcShorts.get(shortBlock, 0, sampleCount)
+                gainLinearSum += BroadcastLoudnessDsp.processPcm16BlockCompiled(
+                    samples = shortBlock,
+                    frameCount = batchFrames,
+                    channelCount = ch,
+                    cfg = cfg,
+                    state = dspState,
+                )
+                dstShorts.put(shortBlock, 0, sampleCount)
+                framesRemaining -= batchFrames
             }
+            val consumedBytes = frameCount * ch * 2
+            src.position(src.position() + consumedBytes)
+            dst.position(dst.position() + consumedBytes)
         }
-        val totalGain = BroadcastLoudnessDsp.processFrameCompiled(frameScratch, ch, cfg, dspState)
-        if (isFloat) {
-            for (c in 0 until ch) {
-                dst.putFloat(frameScratch[c].coerceIn(-1.0f, 1.0f))
-            }
-        } else {
-            for (c in 0 until ch) {
-                val pcm = (frameScratch[c] * 32_767f).roundToInt()
-                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                    .toShort()
-                dst.putShort(pcm)
-            }
-        }
-        return totalGain
+        return gainLinearSum
+    }
+
+    companion object {
+        private const val BLOCK_FRAMES = 256
     }
 }

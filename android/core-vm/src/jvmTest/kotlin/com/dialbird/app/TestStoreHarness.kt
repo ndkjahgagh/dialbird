@@ -1,0 +1,337 @@
+package com.dialbird.app
+
+import com.dialbird.app.data.config.InMemoryPreferencesStore
+import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.data.config.ResolvedPlaybackRequest
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.player.BroadcastLoudnessMode
+import com.dialbird.app.player.PlayerEngineConfig
+import com.dialbird.app.player.StreamDiagnosticsSnapshot
+import com.dialbird.app.player.TrackType
+import com.dialbird.app.player.VideoAspectMode
+import com.dialbird.app.player.VideoDecoderMode
+import com.dialbird.app.player.api.PlaybackEngine
+import com.dialbird.app.player.api.PlaybackEngineListener
+import com.dialbird.app.player.api.PlayerSlotHandle
+import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.api.SlotPlaybackConfig
+import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.vm.core.CastBridge
+import com.dialbird.app.vm.core.CastStoreOps
+import com.dialbird.app.vm.core.DvrPlatform
+import com.dialbird.app.vm.core.JvmDvrPlatform
+import com.dialbird.app.vm.core.LanPlatform
+import com.dialbird.app.vm.core.StorePlatformHost
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Shared canonical [PlaybackEngine] test double with monotonic `prepGen`, configurable slot
+ * position/duration, recorded `open(...)` / `applyLiveSettings(...)` / `seekTo(...)` calls,
+ * and deterministic listener dispatch for `core-vm` store regression tests.
+ */
+internal class StoreTestPlaybackEngine : PlaybackEngine {
+    data class OpenCall(
+        val slotId: Int,
+        val request: ResolvedPlaybackRequest,
+        val config: SlotPlaybackConfig,
+    )
+
+    data class LiveSettingsCall(
+        val slotId: Int,
+        val config: PlayerEngineConfig,
+        val aspectMode: VideoAspectMode,
+    )
+
+    private val prepGenCounter = AtomicLong(0L)
+    private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
+    override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
+
+    val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
+    val openCalls = CopyOnWriteArrayList<OpenCall>()
+    val liveSettingsCalls = CopyOnWriteArrayList<LiveSettingsCall>()
+    val seekCalls = CopyOnWriteArrayList<Pair<Int, Long>>()
+    val audioGainCalls = CopyOnWriteArrayList<Pair<Int, Int>>()
+
+    val slotPositions = ConcurrentHashMap<Int, Long>()
+    val slotDurations = ConcurrentHashMap<Int, Long>()
+    @Volatile var supportsSoftwareDecoderFlag: Boolean = true
+    @Volatile var autoEmitReadyOnOpen: Boolean = false
+
+    private val handles = ConcurrentHashMap<Int, FakeSlotHandle>()
+
+    override fun acquireSlot(slotId: Int): PlayerSlotHandle =
+        handles.computeIfAbsent(slotId) { FakeSlotHandle(slotId) }
+
+    override fun releaseSlot(slotId: Int) {
+        handles.remove(slotId)
+        _slots.update { it - slotId }
+        listeners.forEach { it.onPoolChanged() }
+    }
+
+    override fun supportsSoftwareVideoDecoder(): Boolean = supportsSoftwareDecoderFlag
+    override fun recommendedMaxMultiViewSlots(): Int = 4
+
+    override fun applyLiveSettings(slotId: Int, config: PlayerEngineConfig, aspectMode: VideoAspectMode) {
+        liveSettingsCalls.add(LiveSettingsCall(slotId, config, aspectMode))
+    }
+
+    override fun addListener(listener: PlaybackEngineListener) {
+        if (listener !in listeners) listeners.add(listener)
+    }
+
+    override fun removeListener(listener: PlaybackEngineListener) {
+        listeners.remove(listener)
+    }
+
+    fun emitStreamEnded(slotId: Int) {
+        _slots.update { map ->
+            val cur = map[slotId] ?: return@update map
+            map + (slotId to cur.copy(status = SlotPlaybackStatus.ENDED, isPlaying = false))
+        }
+        listeners.forEach { it.onStreamEnded(slotId) }
+    }
+
+    fun emitStatus(slotId: Int, status: SlotPlaybackStatus, isPlaying: Boolean = status == SlotPlaybackStatus.READY) {
+        _slots.update { map ->
+            val cur = map[slotId] ?: return@update map
+            map + (slotId to cur.copy(status = status, isPlaying = isPlaying, isBuffering = status == SlotPlaybackStatus.BUFFERING))
+        }
+        listeners.forEach { it.onPlaybackStatusChanged(slotId, status) }
+    }
+
+    fun seedSlotState(state: PlayerSlotState) {
+        handles.computeIfAbsent(state.slotId) { FakeSlotHandle(state.slotId) }
+        _slots.update { it + (state.slotId to state) }
+    }
+
+    private inner class FakeSlotHandle(private val slotId: Int) : PlayerSlotHandle {
+        override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
+            val gen = prepGenCounter.incrementAndGet()
+            openCalls.add(OpenCall(slotId, request, config))
+            val initialStatus = if (autoEmitReadyOnOpen) SlotPlaybackStatus.READY else SlotPlaybackStatus.BUFFERING
+            _slots.update { map ->
+                map + (slotId to PlayerSlotState(
+                    slotId = slotId,
+                    channelId = config.channelId,
+                    isLive = config.isLive,
+                    isMultiView = config.isMultiView,
+                    format = config.forcedFormat,
+                    status = initialStatus,
+                    playWhenReady = config.playWhenReady,
+                    isPlaying = autoEmitReadyOnOpen && config.playWhenReady,
+                    isBuffering = !autoEmitReadyOnOpen,
+                    firstFrameRendered = autoEmitReadyOnOpen,
+                    prepGen = gen,
+                    currentStreamUrl = request.url,
+                    preferExtensionAudio = config.preferExtensionAudio,
+                    hasMediaItem = true,
+                    audioGainPercent = config.engineConfig.audioGainPercent,
+                ))
+            }
+            val startPos = config.startPositionMs
+            if (startPos != null && startPos >= 0L) {
+                slotPositions[slotId] = startPos
+            }
+            listeners.forEach { it.onPlaybackStatusChanged(slotId, initialStatus) }
+        }
+
+        override fun play() {
+            _slots.update { map ->
+                val cur = map[slotId] ?: return@update map
+                map + (slotId to cur.copy(playWhenReady = true, isPlaying = true))
+            }
+            listeners.forEach { it.onPlayWhenReadyChanged(slotId, true) }
+        }
+
+        override fun pause() {
+            _slots.update { map ->
+                val cur = map[slotId] ?: return@update map
+                map + (slotId to cur.copy(playWhenReady = false, isPlaying = false))
+            }
+            listeners.forEach { it.onPlayWhenReadyChanged(slotId, false) }
+        }
+
+        override fun seekTo(positionMs: Long) {
+            slotPositions[slotId] = positionMs
+            seekCalls.add(slotId to positionMs)
+        }
+
+        override fun stop() {
+            _slots.update { map ->
+                val cur = map[slotId] ?: return@update map
+                map + (slotId to cur.copy(status = SlotPlaybackStatus.IDLE, isPlaying = false, playWhenReady = false))
+            }
+        }
+
+        override fun setVolume(volume: Float) = Unit
+        override fun setPlaybackSpeed(speed: Float) = Unit
+        override fun setAudioDelayMs(delayMs: Long) = Unit
+        override fun setLoudnessMode(mode: BroadcastLoudnessMode) = Unit
+        override fun setAudioGainPercent(percent: Int) {
+            audioGainCalls.add(slotId to percent)
+            _slots.update { map ->
+                val cur = map[slotId] ?: return@update map
+                map + (slotId to cur.copy(audioGainPercent = percent))
+            }
+        }
+        override fun selectTrack(type: TrackType, trackId: String?) = Unit
+        override fun setVideoDecoderOverride(mode: VideoDecoderMode?) = Unit
+        override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot(
+            videoWidth = 0,
+            videoHeight = 0,
+            frameRate = 0f,
+            videoMime = "",
+            videoCodec = "",
+            videoBitrateKbps = 0,
+            bitrateEstimated = false,
+            audioMime = "",
+            audioChannels = 0,
+            audioSampleRateHz = 0,
+            bufferedDurationMs = 0L,
+            droppedFrames = 0,
+            decoderMode = "",
+            isLive = false,
+            playbackSpeed = 1f,
+        )
+        override fun currentPositionMs(): Long? = slotPositions[slotId]
+        override fun durationMs(): Long? = slotDurations[slotId]
+    }
+}
+
+internal class ControllableStorePlatformHost(
+    var nowMs: Long = 1_796_500_000_000L,
+    var elapsedMs: Long = 50_000L,
+    var currentBootCount: Int = 10,
+) : StorePlatformHost {
+    @Volatile var biometricKeyDeletedCount: Int = 0
+    @Volatile var flushPlatformStoresCount: Int = 0
+    override fun currentTimeMs(): Long = nowMs
+    override fun elapsedRealtimeMs(): Long = elapsedMs
+    override fun bootCount(): Int = currentBootCount
+    override fun deleteBiometricKey() {
+        biometricKeyDeletedCount++
+    }
+    override fun flushPlatformStores() {
+        flushPlatformStoresCount++
+    }
+}
+
+internal suspend fun awaitCondition(
+    timeoutMs: Long = 3_000L,
+    pollMs: Long = 15L,
+    predicate: suspend () -> Boolean,
+): Boolean {
+    val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+    while (System.nanoTime() < deadline) {
+        if (predicate()) return true
+        delay(pollMs)
+    }
+    return predicate()
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun runIsolatedStoreTest(
+    prefs: InMemoryPreferencesStore = InMemoryPreferencesStore(),
+    secrets: InMemorySecretStore = InMemorySecretStore(),
+    platform: ControllableStorePlatformHost = ControllableStorePlatformHost(),
+    dvrPlatform: DvrPlatform? = null,
+    lanPlatform: LanPlatform? = null,
+    castBridgeFactory: (CastStoreOps) -> CastBridge = { CastBridge.NoOp },
+    autoStartStartupLoads: Boolean = false,
+    runCustomSeedBootstrap: (suspend () -> CustomSeedBootstrapResult)? = null,
+    initialCustomSeedPresent: Boolean = false,
+    block: suspend (
+        store: DialbirdStore,
+        db: DialbirdDatabase,
+        engine: StoreTestPlaybackEngine,
+        prefs: InMemoryPreferencesStore,
+        secrets: InMemorySecretStore,
+        platform: ControllableStorePlatformHost,
+    ) -> Unit,
+): Unit = runBlocking {
+    val mainExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dialbird-test-main").apply { isDaemon = true }
+    }
+    val mainDisp = mainExecutor.asCoroutineDispatcher()
+    var tempDir: File? = null
+    var db: DialbirdDatabase? = null
+    var scope: CoroutineScope? = null
+    var store: DialbirdStore? = null
+    try {
+        Dispatchers.setMain(mainDisp)
+        val createdDir = Files.createTempDirectory("dialbird-v355-store-").toFile().also { tempDir = it }
+        val openedDb = DialbirdDatabase.buildJvmDatabase(File(createdDir, "test.db")).also { db = it }
+        val activeScope = CoroutineScope(SupervisorJob() + mainDisp).also { scope = it }
+        val engine = StoreTestPlaybackEngine()
+        val offlineHttp = IptvHttpClient(
+            okhttp3.OkHttpClient.Builder()
+                .addInterceptor { throw java.io.IOException("Offline unit test client") }
+                .build(),
+        )
+        val createdStore = DialbirdStore(
+            parentScope = activeScope,
+            prefs = prefs,
+            parental = ParentalControls(
+                prefs = prefs,
+                elapsed = platform::elapsedRealtimeMs,
+                wall = platform::currentTimeMs,
+                bootCount = platform::bootCount,
+            ),
+            secretStore = secrets,
+            dbProvider = { openedDb },
+            playbackEngine = engine,
+            storePlatform = platform,
+            dvrPlatform = dvrPlatform ?: JvmDvrPlatform(prefs),
+            lanPlatform = lanPlatform,
+            httpClient = offlineHttp,
+            castBridgeFactory = castBridgeFactory,
+            ioDispatcher = Dispatchers.IO,
+            defaultDispatcher = Dispatchers.Default,
+            mainImmediate = mainDisp,
+            autoStartStartupLoads = autoStartStartupLoads,
+            initialCustomSeedPresent = initialCustomSeedPresent,
+            runCustomSeedBootstrap = runCustomSeedBootstrap,
+        ).also { store = it }
+        withContext(mainDisp) {
+            if (!autoStartStartupLoads && runCustomSeedBootstrap == null) {
+                createdStore.onForegroundStart()
+            }
+            block(createdStore, openedDb, engine, prefs, secrets, platform)
+        }
+    } finally {
+        runCatching {
+            withContext(NonCancellable) {
+                withContext(mainDisp) { store?.onCleared() }
+                scope?.coroutineContext?.get(Job)?.cancelAndJoin()
+            }
+        }
+        runCatching { db?.close() }
+        runCatching { tempDir?.deleteRecursively() }
+        Dispatchers.resetMain()
+        mainExecutor.shutdownNow()
+    }
+}

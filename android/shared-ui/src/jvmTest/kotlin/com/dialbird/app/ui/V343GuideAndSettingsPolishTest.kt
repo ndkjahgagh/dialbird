@@ -84,11 +84,11 @@ class V343GuideAndSettingsPolishTest {
         assertTrue(showTunneledPlaybackToggle(sdkInt = 34, isTvDevice = false, tunneledPlayback = true))
     }
 
-    /** D-39: save-dialog outcomes distinguish cancellation from failure. */
+    /** D-39 / P0-04: save-dialog outcomes distinguish cancellation and unavailable picker from failure. */
     @Test
-    fun saveOutcomeHasDistinctCancelledState() {
+    fun saveOutcomeHasDistinctCancelledAndUnavailableStates() {
         assertEquals(
-            listOf("SAVED", "FAILED", "CANCELLED"),
+            listOf("SAVED", "FAILED", "CANCELLED", "UNAVAILABLE"),
             DocumentSaveOutcome.entries.map { it.name },
         )
     }

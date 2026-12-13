@@ -487,12 +487,14 @@ struct RecordingsView: View {
 
     private func openSavedRecordingAsync(_ rec: Recording, requireChasePlayReady: Bool) {
         let store = model.store
+        let storeBox = UncheckedSendable(value: store)
+        let recBox = UncheckedSendable(value: rec)
         let requestedProfileId = model.uiState.activeProfile.id
         openRecordingTask?.cancel()
         openRecordingTask = Task { @MainActor in
             let (ready, uris) = await Task.detached(priority: .userInitiated) {
-                let isReady = !requireChasePlayReady || store.canChasePlayRecording(item: rec)
-                let resolved = isReady ? store.resolveRecordingPlaybackUriStrings(item: rec) : []
+                let isReady = !requireChasePlayReady || storeBox.value.canChasePlayRecording(item: recBox.value)
+                let resolved = isReady ? storeBox.value.resolveRecordingPlaybackUriStrings(item: recBox.value) : []
                 return (isReady, resolved)
             }.value
             guard !Task.isCancelled else { return }

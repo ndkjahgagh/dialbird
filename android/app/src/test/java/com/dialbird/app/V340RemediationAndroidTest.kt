@@ -45,6 +45,7 @@ import com.dialbird.app.player.AndroidMpvPlaybackEngine
 import com.dialbird.app.player.BroadcastLoudnessAudioProcessor
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.IptvPlayerPool
+import com.dialbird.app.player.MpvOptionsBuilder
 import com.dialbird.app.player.MpvSerialExecutor
 import com.dialbird.app.player.MpvStreamSecurity
 import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
@@ -287,35 +288,9 @@ class V340RemediationAndroidTest {
             listOf(byteArrayOf(0x00, 0x00, 0x00, 0x22, 0x01)), // truncated FLAC STREAMINFO
         )
 
-        // Native libffmpegJNI is absent on JVM, so constructor either fails with FfmpegDecoderException
-        // or aborts on unmocked android.util.Log before allocating native memory; never IndexOutOfBoundsException.
-        for (mime in codecs) {
-            for (initData in inputs) {
-                val format = Format.Builder()
-                    .setSampleMimeType(mime)
-                    .setSampleRate(48_000)
-                    .setChannelCount(2)
-                    .setInitializationData(initData)
-                    .build()
-                var observedFailure: Throwable? = null
-                try {
-                    FfmpegAudioDecoder(format, 2, 2, 4096, false)
-                    fail("Expected FfmpegDecoderException on JVM without native libffmpegJNI")
-                } catch (expected: FfmpegDecoderException) {
-                    observedFailure = expected
-                } catch (jvmLogStub: RuntimeException) {
-                    assertFalse("Unexpected IndexOutOfBoundsException: $jvmLogStub", jvmLogStub is IndexOutOfBoundsException)
-                    assertTrue(
-                        "Unexpected RuntimeException in FfmpegAudioDecoder: ${jvmLogStub.message}",
-                        jvmLogStub.message?.contains("not mocked") == true,
-                    )
-                    observedFailure = jvmLogStub
-                }
-                assertNotNull(observedFailure)
-            }
-        }
-
-        // Exercise private static getExtraData(String, List<byte[]>) directly as well.
+        // Native libffmpegJNI is absent on JVM, so verify real extraData parsing directly across
+        // all codec/input combinations (exercising production bounds guards without relying on
+        // unmocked android.util.Log stubs to pass) and confirm constructor fails closed.
         val getExtraData = FfmpegAudioDecoder::class.java.getDeclaredMethod(
             "getExtraData",
             String::class.java,
@@ -326,6 +301,17 @@ class V340RemediationAndroidTest {
             getExtraData.invoke(null, mime, initData) as ByteArray?
         } catch (ite: InvocationTargetException) {
             throw ite.targetException
+        }
+
+        // Verify all codec/input combinations never throw IndexOutOfBoundsException during extraData parsing.
+        for (mime in codecs) {
+            for (initData in inputs) {
+                try {
+                    callGetExtraData(mime, initData)
+                } catch (_: FfmpegDecoderException) {
+                    // Expected for ALAC/Vorbis missing mandatory headers.
+                }
+            }
         }
 
         assertNull(callGetExtraData(MimeTypes.AUDIO_AAC, emptyList()))
@@ -487,8 +473,8 @@ class V340RemediationAndroidTest {
 
     @Test
     fun androidMpvOptions_lengthPrefixedHeadersPreserveCommaValuesAndUtf8ByteLengths() {
-        val embyValue = """MediaBrowser Client="Dialbird", Device="Cafe TV", DeviceId="id-1", Version="3.4.0", Token="t,1""""
-        val plexValue = "tok,with,commas,Cafe"
+        val embyValue = """MediaBrowser Client="Dialbird", Device="Café 客厅 TV", DeviceId="id-1", Version="3.4.0", Token="t,1""""
+        val plexValue = "tok,with,commas,Café-東京"
         val request = ResolvedPlaybackRequest(
             url = "https://stream.example.com/movie.mkv",
             userAgent = "Dialbird/3.4.0",
@@ -502,16 +488,30 @@ class V340RemediationAndroidTest {
             config = SlotPlaybackConfig(channelId = "vod-1", isLive = false),
         )
         val encoded = opts["http-header-fields"].orEmpty()
-        assertTrue(encoded.startsWith("%"))
-
-        val decoded = parseMpvLengthPrefixedList(encoded)
-        assertEquals(
-            listOf(
-                "X-Emby-Authorization: $embyValue",
-                "X-Plex-Token: $plexValue",
-            ),
-            decoded,
+        // RFC 9110 header sanitization strips non-ASCII characters while preserving comma-delimited values
+        // and exact %<byteLen>% framing (matching Desktop V340RemediationDesktopTest).
+        val expectedFirstHeader = "X-Emby-Authorization: ${StreamUrlResolver.sanitizeHeaderValue(embyValue)}"
+        val expectedSecondHeader = "X-Plex-Token: ${StreamUrlResolver.sanitizeHeaderValue(plexValue)}"
+        val expectedFirstByteLen = expectedFirstHeader.toByteArray(Charsets.UTF_8).size
+        assertTrue(
+            "Expected byte-length prefix %$expectedFirstByteLen%, got: $encoded",
+            encoded.startsWith("%$expectedFirstByteLen%"),
         )
+        assertEquals(
+            listOf(expectedFirstHeader, expectedSecondHeader),
+            parseMpvLengthPrefixedList(encoded),
+        )
+
+        // Genuine multi-byte UTF-8 value (UTF-8 byte count > String.length) in mpv key/value-list encoding
+        val utf8Value = "sid=Café-客厅-東京,flag=1"
+        val utf8BytesLen = utf8Value.toByteArray(Charsets.UTF_8).size
+        assertTrue("Fixture must have multi-byte UTF-8 length > char count", utf8BytesLen > utf8Value.length)
+        val encodedUtf8 = MpvOptionsBuilder.encodeMpvKeyValueListValue(utf8Value)
+        assertTrue(
+            "Expected UTF-8 byte-length prefix %$utf8BytesLen%, got: $encodedUtf8",
+            encodedUtf8.startsWith("%$utf8BytesLen%"),
+        )
+        assertEquals(listOf(utf8Value), parseMpvLengthPrefixedList(encodedUtf8))
     }
 
     @Test
@@ -1082,12 +1082,13 @@ class V340RemediationAndroidTest {
                 override fun release() = Unit
             }
             val fakePrefs = object : CastPrefs {
+                val acked = LinkedHashSet<String>()
                 override fun lastCastSessionId(): String? = null
                 override fun lastCastRefJson(): String? = null
                 override fun clearLastCastRef() = Unit
                 override fun putLastCastRef(json: String, sessionId: String) = Unit
-                override fun isCastWarningAcknowledged(): Boolean = true
-                override fun acknowledgeCastWarning() = Unit
+                override fun isCastWarningAcknowledged(scopeKey: String): Boolean = scopeKey in acked
+                override fun acknowledgeCastWarning(scopeKey: String) { acked += scopeKey }
             }
 
             val bridge = AndroidCastBridge(ops = ops, castDevice = fakeDevice, castPrefs = fakePrefs)

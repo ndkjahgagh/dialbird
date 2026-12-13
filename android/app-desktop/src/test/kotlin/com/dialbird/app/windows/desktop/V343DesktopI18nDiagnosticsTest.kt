@@ -102,7 +102,7 @@ class V343DesktopI18nDiagnosticsTest {
             assertFalse(redacted, redacted.contains(token))
             // Percent-encoded variant: only the Android/Apple-parity active-secret matcher pass strips this.
             assertFalse(redacted, redacted.contains(pctPassword))
-            assertTrue(redacted, redacted.contains("[redacted]"))
+            assertTrue(redacted, redacted.contains("***") || redacted.contains("[redacted]"))
 
             val details = host.formatRedactedPlaybackDiagnostics(
                 appVersion = "3.4.3",

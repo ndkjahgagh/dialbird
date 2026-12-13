@@ -15,6 +15,7 @@ import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.ThemeQualifier
 import org.jetbrains.compose.resources.getPluralString
 import org.jetbrains.compose.resources.getString
+import java.lang.reflect.Constructor
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -338,58 +339,133 @@ class ComposeResourceStrings(
     private val languageTagProvider: () -> String = { "" },
 ) : Strings {
 
-    private val zeroArgCache = ConcurrentHashMap<Pair<String, VmStringKey>, String>()
+    private val templateCache = ConcurrentHashMap<Pair<String, StringResource>, String>()
+    private val pluralTemplateCache = ConcurrentHashMap<Triple<String, PluralStringResource, Int>, String>()
 
     fun environmentForCurrentLocale(): Pair<String, ResourceEnvironment> {
-        val rawTag = languageTagProvider().ifBlank { Locale.getDefault().toLanguageTag() }
-        val normalized = DialbirdLocales.resolveSupportedLocale(rawTag).tag
+        val normalized = currentNormalizedTag()
         return normalized to environmentForTag(normalized)
     }
 
-    /** Pre-warms zero-argument [VmStringKey] values off-lock for [languageTag]. */
+    private fun currentNormalizedTag(): String {
+        val rawTag = languageTagProvider().ifBlank { Locale.getDefault().toLanguageTag() }
+        return DialbirdLocales.resolveSupportedLocale(rawTag).tag
+    }
+
+    /** Pre-warms raw string and plural templates off-lock for [languageTag]. */
     suspend fun prewarm(languageTag: String = "") {
         val normalized = DialbirdLocales.resolveSupportedLocale(languageTag).tag
-        val env = environmentForTag(normalized)
+        val env = environmentOrNullForTag(normalized)
         for (key in VmStringKey.entries) {
-            val cacheKey = normalized to key
-            if (zeroArgCache.containsKey(cacheKey)) continue
-            val resolved = getString(env, key.toComposeResource())
-            zeroArgCache.putIfAbsent(cacheKey, resolved)
+            val res = key.toComposeResource()
+            val cacheKey = normalized to res
+            if (templateCache.containsKey(cacheKey)) continue
+            val resolved = fetchStringTemplate(env, res)
+            templateCache.putIfAbsent(cacheKey, resolved)
+        }
+        val sampleCounts = if (normalized == "ar") intArrayOf(0, 1, 2, 3, 11, 100) else intArrayOf(0, 1, 5)
+        val pluralResources = buildList {
+            for (key in VmPluralKey.entries) add(key.toComposeResource())
+            add(Res.plurals.recordings_err_device_limit_plural)
+        }
+        for (res in pluralResources) {
+            for (count in sampleCounts) {
+                val bucket = ComposeTemplateFormatter.pluralBucketFor(normalized, count)
+                val cacheKey = Triple(normalized, res, bucket)
+                if (pluralTemplateCache.containsKey(cacheKey)) continue
+                val resolved = fetchPluralTemplate(env, res, count)
+                pluralTemplateCache.putIfAbsent(cacheKey, resolved)
+            }
         }
     }
 
     override fun str(key: VmStringKey, vararg args: Any): String {
-        val (tag, env) = environmentForCurrentLocale()
-        val res = key.toComposeResource()
-        if (args.isEmpty()) {
-            val cacheKey = tag to key
-            zeroArgCache[cacheKey]?.let { return it }
-            // Resolve off-lock so ConcurrentHashMap bin locks never span runBlocking.
-            val resolved = runBlocking { getString(env, res) }
-            return zeroArgCache.putIfAbsent(cacheKey, resolved) ?: resolved
+        val tag = currentNormalizedTag()
+        val env = environmentOrNullForTag(tag)
+        if (key == VmStringKey.RECORDINGS_ERR_DEVICE_LIMIT) {
+            val limit = (args.firstOrNull() as? Number)?.toInt()
+                ?: args.firstOrNull()?.toString()?.toIntOrNull()
+            if (limit != null) {
+                return resolvePlural(tag, env, Res.plurals.recordings_err_device_limit_plural, limit, arrayOf(limit))
+            }
         }
-        return runBlocking { getString(env, res, *args) }
+        val res = key.toComposeResource()
+        val cacheKey = tag to res
+        val template = templateCache[cacheKey] ?: run {
+            // Resolve off-lock so ConcurrentHashMap bin locks never span runBlocking.
+            val resolved = runBlocking { fetchStringTemplate(env, res) }
+            templateCache.putIfAbsent(cacheKey, resolved) ?: resolved
+        }
+        if (args.isEmpty()) return template
+        ComposeTemplateFormatter.formatIfSimple(template, args)?.let { return it }
+        return runBlocking {
+            if (env != null) getString(env, res, *args) else getString(res, *args)
+        }
     }
 
     override fun quantity(key: VmPluralKey, count: Int, vararg args: Any): String {
-        val (_, env) = environmentForCurrentLocale()
+        val tag = currentNormalizedTag()
+        val env = environmentOrNullForTag(tag)
         val res = key.toComposeResource()
         val effectiveArgs: Array<out Any> = if (args.isEmpty()) arrayOf(count) else args
-        return runBlocking { getPluralString(env, res, count, *effectiveArgs) }
+        return resolvePlural(tag, env, res, count, effectiveArgs)
+    }
+
+    private fun resolvePlural(
+        tag: String,
+        env: ResourceEnvironment?,
+        res: PluralStringResource,
+        count: Int,
+        effectiveArgs: Array<out Any>,
+    ): String {
+        val bucket = ComposeTemplateFormatter.pluralBucketFor(tag, count)
+        val cacheKey = Triple(tag, res, bucket)
+        val template = pluralTemplateCache[cacheKey] ?: run {
+            val resolved = runBlocking { fetchPluralTemplate(env, res, count) }
+            pluralTemplateCache.putIfAbsent(cacheKey, resolved) ?: resolved
+        }
+        ComposeTemplateFormatter.formatIfSimple(template, effectiveArgs)?.let { return it }
+        return runBlocking {
+            if (env != null) getPluralString(env, res, count, *effectiveArgs) else getPluralString(res, count, *effectiveArgs)
+        }
     }
 
     companion object {
         private val envCache = ConcurrentHashMap<String, ResourceEnvironment>()
 
         @OptIn(InternalResourceApi::class)
-        private val resourceEnvCtor by lazy {
-            ResourceEnvironment::class.java.getDeclaredConstructor(
-                LanguageQualifier::class.java,
-                RegionQualifier::class.java,
-                ThemeQualifier::class.java,
-                DensityQualifier::class.java,
-            ).apply { isAccessible = true }
+        private val resourceEnvCtor: Constructor<ResourceEnvironment>? by lazy {
+            runCatching {
+                ResourceEnvironment::class.java.getDeclaredConstructor(
+                    LanguageQualifier::class.java,
+                    RegionQualifier::class.java,
+                    ThemeQualifier::class.java,
+                    DensityQualifier::class.java,
+                ).apply { isAccessible = true }
+            }.getOrNull()
         }
+
+        private val systemEnvMethod by lazy {
+            runCatching {
+                Class.forName("org.jetbrains.compose.resources.ResourceEnvironmentKt")
+                    .getMethod("getSystemResourceEnvironment")
+            }.getOrNull()
+        }
+
+        @OptIn(InternalResourceApi::class)
+        internal fun newEnvironmentOrNull(
+            language: LanguageQualifier,
+            region: RegionQualifier,
+            theme: ThemeQualifier,
+            density: DensityQualifier,
+        ): ResourceEnvironment? = runCatching {
+            resourceEnvCtor?.newInstance(language, region, theme, density)
+        }.getOrNull()
+
+        @OptIn(InternalResourceApi::class)
+        internal fun fallbackSystemEnvironmentOrNull(): ResourceEnvironment? = runCatching {
+            systemEnvMethod?.invoke(null) as? ResourceEnvironment
+        }.getOrNull()
 
         @OptIn(InternalResourceApi::class)
         internal fun newEnvironment(
@@ -397,20 +473,66 @@ class ComposeResourceStrings(
             region: RegionQualifier,
             theme: ThemeQualifier,
             density: DensityQualifier,
-        ): ResourceEnvironment = resourceEnvCtor.newInstance(language, region, theme, density)
+        ): ResourceEnvironment =
+            newEnvironmentOrNull(language, region, theme, density)
+                ?: fallbackSystemEnvironmentOrNull()
+                ?: throw IllegalStateException("Unable to construct Compose ResourceEnvironment")
 
         @OptIn(InternalResourceApi::class)
-        fun environmentForTag(normalizedTag: String): ResourceEnvironment {
+        internal fun environmentOrNullForTag(normalizedTag: String): ResourceEnvironment? {
             val tag = DialbirdLocales.resolveSupportedLocale(normalizedTag).tag
-            return envCache.computeIfAbsent(tag) { key ->
-                val targetLocale = DialbirdLocales.resolveLocaleForTag(key)
-                resourceEnvCtor.newInstance(
-                    LanguageQualifier(targetLocale.language),
-                    RegionQualifier(targetLocale.country),
-                    ThemeQualifier.DARK,
-                    DensityQualifier.MDPI,
-                )
+            envCache[tag]?.let { return it }
+            val targetLocale = DialbirdLocales.resolveLocaleForTag(tag)
+            val created = newEnvironmentOrNull(
+                LanguageQualifier(targetLocale.language),
+                RegionQualifier(targetLocale.country),
+                ThemeQualifier.DARK,
+                DensityQualifier.MDPI,
+            ) ?: return fallbackSystemEnvironmentOrNull()
+            return envCache.putIfAbsent(tag, created) ?: created
+        }
+
+        @OptIn(InternalResourceApi::class)
+        fun environmentForTag(normalizedTag: String): ResourceEnvironment =
+            environmentOrNullForTag(normalizedTag)
+                ?: throw IllegalStateException("Unable to resolve Compose ResourceEnvironment for '$normalizedTag'")
+
+        internal suspend fun fetchStringTemplate(env: ResourceEnvironment?, res: StringResource): String =
+            if (env != null) getString(env, res) else getString(res)
+
+        internal suspend fun fetchPluralTemplate(
+            env: ResourceEnvironment?,
+            res: PluralStringResource,
+            count: Int,
+        ): String = if (env != null) getPluralString(env, res, count) else getPluralString(res, count)
+    }
+}
+
+internal object ComposeTemplateFormatter {
+    private val SIMPLE_SPEC_RE = Regex("""%(\d+)\$[sd]""")
+    private val ANY_PRINTF_RE = Regex("""%(?:\d+\$)?[#0\-+,]*\d*(?:\.\d+)?[a-zA-Z%]""")
+
+    fun formatIfSimple(template: String, args: Array<out Any>): String? {
+        if (args.isEmpty()) return template
+        val matches = ANY_PRINTF_RE.findAll(template).toList()
+        if (matches.isEmpty()) return template
+        if (matches.any { !SIMPLE_SPEC_RE.matches(it.value) }) return null
+        return SIMPLE_SPEC_RE.replace(template) { match ->
+            val idx = match.groupValues[1].toIntOrNull()?.minus(1) ?: return@replace match.value
+            if (idx in args.indices) args[idx].toString() else match.value
+        }
+    }
+
+    fun pluralBucketFor(normalizedTag: String, count: Int): Int {
+        val abs = if (count == Int.MIN_VALUE) Int.MAX_VALUE else kotlin.math.abs(count)
+        if (abs <= 2) return abs
+        return when (normalizedTag) {
+            "ar" -> when (abs % 100) {
+                in 3..10 -> 3
+                in 11..99 -> 11
+                else -> 100
             }
+            else -> if (abs >= 1_000_000 && abs % 1_000_000 == 0) 1_000_000 else 5
         }
     }
 }

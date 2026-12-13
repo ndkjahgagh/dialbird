@@ -52,13 +52,20 @@ class Media3TileOutputTest {
     }
 
     @Test
-    fun successfulWritesDoNotPrimeAnAudioFlushAfterAGap() {
+    fun successfulWritesAndBatchedAc3HalIntervalsDoNotTriggerPrematureAudioStall() {
         val detector = AudioTrackStallDetector()
-        fun write(time: Long, blocked: Boolean) = detector.observe(123, true, blocked, time)
-        assertEquals(AudioTrackStallDetector.Action.NONE, write(0, true))
-        assertEquals(AudioTrackStallDetector.Action.NONE, write(100, false))
-        assertEquals(AudioTrackStallDetector.Action.NONE, write(313, true))
-        assertEquals(AudioTrackStallDetector.Action.NONE, write(510, true))
-        assertEquals(AudioTrackStallDetector.Action.FLUSH_REPRIME, write(526, true))
+        fun write(time: Long, blocked: Boolean, head: Int = 123) = detector.observe(head, true, blocked, time)
+        // P0-07: Normal 213 ms MT9689 AC-3 HAL batching under full-buffer backpressure must NOT trip stall recovery.
+        assertEquals(AudioTrackStallDetector.Action.NONE, write(0, true, head = 123))
+        assertEquals(AudioTrackStallDetector.Action.NONE, write(213, true, head = 123))
+        assertEquals(AudioTrackStallDetector.Action.NONE, write(526, true, head = 123))
+        assertEquals(AudioTrackStallDetector.Action.NONE, write(1_499, true, head = 123))
+        // Sustained stall > 1,500 ms triggers first escalation.
+        assertEquals(AudioTrackStallDetector.Action.FLUSH_REPRIME, write(1_501, true, head = 123))
+        // V-NEW-2: AudioTrack recreation inside audioTrackProvider must NOT clear escalation state.
+        detector.onAudioTrackRecreated()
+        assertEquals(AudioTrackStallDetector.Action.NONE, write(1_600, true, head = 0))
+        assertEquals(AudioTrackStallDetector.Action.NONE, write(3_050, true, head = 0))
+        assertEquals(AudioTrackStallDetector.Action.RECREATE_OR_LPCM_FALLBACK, write(3_101, true, head = 0))
     }
 }

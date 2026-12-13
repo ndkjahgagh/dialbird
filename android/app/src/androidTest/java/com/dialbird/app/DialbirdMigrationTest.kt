@@ -1,9 +1,11 @@
 package com.dialbird.app
 
+import androidx.room.Room
 import androidx.room.testing.MigrationTestHelper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dialbird.app.data.db.DialbirdDatabase
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -402,21 +404,135 @@ class DialbirdMigrationTest {
     }
 
     @Test
-    fun migrate11To12_preservesGuideAndMarksUnknownOwnership() {
+    fun migrate11To12_preservesGuideAndMarksUnknownOwnershipAcrossSources() {
         val name = "dialbird_migration_v11_v12_test.db"
         helper.createDatabase(name, 11).use { db ->
             db.execSQL(
                 "INSERT INTO epg_programs (sourceId,tvgIdLower,startEpochSec,endEpochSec,title,subtitle," +
                     "description,category,isLive,isNew,iconUrl,normBlob,isSpecificMatchup) " +
-                    "VALUES ('s','channel',100,200,'Preserved','','','',0,0,'','',0)",
+                    "VALUES ('src_a','espn.us',100,200,'Preserved A','','','',0,0,'','',0)," +
+                    "('src_b','espn.us',100,200,'Preserved B','','','',0,0,'','',0)",
             )
         }
         helper.runMigrationsAndValidate(name, 12, true, DialbirdDatabase.MIGRATION_11_12).use { db ->
-            db.query("SELECT title,feedKey FROM epg_programs").use { cursor ->
+            db.query("SELECT sourceId, title, feedKey FROM epg_programs ORDER BY sourceId").use { cursor ->
                 assertTrue(cursor.moveToFirst())
-                assertEquals("Preserved", cursor.getString(0))
-                assertEquals(0L, cursor.getLong(1))
+                assertEquals("src_a", cursor.getString(0))
+                assertEquals("Preserved A", cursor.getString(1))
+                assertEquals(0L, cursor.getLong(2))
+                assertTrue(cursor.moveToNext())
+                assertEquals("src_b", cursor.getString(0))
+                assertEquals("Preserved B", cursor.getString(1))
+                assertEquals(0L, cursor.getLong(2))
             }
+            // Verify distinct feedKeys coexist on the same (sourceId, tvgIdLower, startEpochSec) after v12 index update.
+            db.execSQL(
+                "INSERT INTO epg_programs (sourceId,tvgIdLower,startEpochSec,endEpochSec,title,subtitle," +
+                    "description,category,isLive,isNew,iconUrl,normBlob,isSpecificMatchup,feedKey) " +
+                    "VALUES ('src_a','espn.us',100,200,'Feed 1','','','',0,0,'','',0,101)," +
+                    "('src_a','espn.us',100,200,'Feed 2','','','',0,0,'','',0,202)",
+            )
+            db.query("SELECT COUNT(*) FROM epg_programs WHERE sourceId='src_a' AND tvgIdLower='espn.us'").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(3, c.getInt(0))
+            }
+        }
+    }
+
+    @Test
+    fun migrateAll_1To12_endToEndWithRuntimeRoomOpenAndEpgFtsTriggers() {
+        val dbName = "dialbird_migration_v1_to_v12_e2e.db"
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        context.deleteDatabase(dbName)
+        try {
+            helper.createDatabase(dbName, 1).use { db ->
+                db.execSQL(
+                    """
+                    INSERT INTO playlist_sources (
+                        id, name, sourceType, classificationMode, priority, maxConnections,
+                        includeUnmatchedGroups, includeSportsReplayVod, userAgent, epgOffsetMinutes,
+                        enabled, lastSyncEpochSec, lastSyncChannelCount, lastSyncEpgCount,
+                        lastSyncError, accountExpiryEpochSec, playlistEtag, playlistLastModified,
+                        epgEtag, epgLastModified, serverTimezone
+                    ) VALUES (
+                        'src_e2e', 'E2E M3U', 'M3U_PLAYLIST', 'RAW_PROVIDER_SMART_FILTER', 0, 2,
+                        0, 0, 'Dialbird/3.5', 0,
+                        1, 1700000000, 12, 50,
+                        '', NULL, '', '',
+                        '', '', 'UTC'
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO epg_programs (
+                        sourceId, tvgIdLower, startEpochSec, endEpochSec, title,
+                        subtitle, description, category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup
+                    ) VALUES (
+                        'src_e2e', 'bbc.uk', 1700000000, 1700003600, 'World Cup Final',
+                        'Live', 'Match coverage', 'Sports', 1, 1, '', 'world cup final', 1
+                    )
+                    """.trimIndent(),
+                )
+            }
+
+            helper.runMigrationsAndValidate(
+                dbName,
+                12,
+                true,
+                *DialbirdDatabase.ALL_MIGRATIONS,
+            ).use { migrated ->
+                DialbirdDatabase.applyPerformancePragmasAndScopedFtsTriggers(migrated, -8000)
+                migrated.query("SELECT id, name FROM playlist_sources WHERE id = 'src_e2e'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("E2E M3U", c.getString(1))
+                }
+                migrated.query(
+                    "SELECT e.title, e.feedKey FROM epg_programs e WHERE e.id IN (SELECT docid FROM epg_programs_fts WHERE epg_programs_fts MATCH 'world*')",
+                ).use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("World Cup Final", c.getString(0))
+                    assertEquals(0L, c.getLong(1))
+                }
+            }
+
+            // Open the fully migrated v12 database with Room.databaseBuilder to verify runtime schema compatibility & FTS triggers.
+            val roomDb = Room.databaseBuilder(context, DialbirdDatabase::class.java, dbName)
+                .addMigrations(*DialbirdDatabase.ALL_MIGRATIONS)
+                .build()
+            try {
+                runBlocking {
+                    val sources = roomDb.playlistSourceDao().getAll()
+                    assertTrue(sources.any { it.id == "src_e2e" })
+                    val defaultProfile = roomDb.userProfileDao().getById("default")
+                    assertEquals("default", defaultProfile?.id)
+                    // Insert a new v12 EPG row and verify FTS index triggers index it cleanly.
+                    roomDb.epgProgramDao().insertBatch(
+                        listOf(
+                            com.dialbird.app.data.db.EpgProgramEntity(
+                                sourceId = "src_e2e",
+                                tvgIdLower = "bbc.uk",
+                                startEpochSec = 1700003600L,
+                                endEpochSec = 1700007200L,
+                                title = "Postgame Analysis",
+                                normBlob = "postgame analysis",
+                                feedKey = 77L,
+                            ),
+                        ),
+                    )
+                    val ftsHits = roomDb.epgProgramDao().searchProgramsForAutoDvrFts(
+                        ftsQuery = "postgame*",
+                        windowStartSec = 1700000000L,
+                        windowEndSec = 1700010000L,
+                        limit = 10,
+                    )
+                    assertTrue("Expected FTS trigger to index newly inserted v12 EPG row", ftsHits.any { it.title == "Postgame Analysis" && it.feedKey == 77L })
+                }
+            } finally {
+                roomDb.close()
+            }
+        } finally {
+            context.deleteDatabase(dbName)
         }
     }
 

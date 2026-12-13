@@ -1,10 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="guide_saved_searches">عمليات البحث المحفوظة</string>
     <string name="guide_search_name">اسم البحث</string>
     <string name="guide_search_update">تحديث البحث</string>
     <string name="guide_search_category">فئة البرنامج (اختياري)</string>
     <string name="guide_search_any_time">أي وقت</string>
-    <string name="guide_search_weeknights">الاثنين إلى الجمعة من ٦ مساءً</string>
+    <string name="guide_search_weeknights">الاثنين إلى الجمعة من 6 مساءً</string>
     <string name="guide_search_weekends">السبت والأحد</string>
     <string name="guide_search_skip_dvr">إخفاء البرامج المسجلة والمجدولة للتسجيل</string>
     <string name="guide_search_info">اختر بحثًا لتشغيله. حفظ البحث لا يجدول أي تسجيل.</string>

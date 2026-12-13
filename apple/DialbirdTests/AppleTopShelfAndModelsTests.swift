@@ -1,0 +1,460 @@
+import XCTest
+import Security
+import DialbirdCore
+@testable import Dialbird
+
+final class AppleTopShelfAndModelsTests: XCTestCase {
+
+    override func setUp() {
+        super.setUp()
+        AppleCryptoBridge.shared.register()
+        AppleSmbClient.shared.register()
+        ApplePinnedHttpBridge.shared.register(provider: ApplePinnedHttpProvider.shared)
+    }
+
+
+    func testTopShelfDeepLinkEscaping() throws {
+        // Channel ID containing colons inside catchup key must survive intact.
+        let catchupUrl = try XCTUnwrap(TopShelfDeepLink.deepLinkUrl(forItemKey: "catchup:src1:ch:42:1700000000"))
+        let comps = try XCTUnwrap(URLComponents(url: catchupUrl, resolvingAgainstBaseURL: false))
+        let query = Dictionary(uniqueKeysWithValues: (comps.queryItems ?? []).compactMap { item in item.value.map { (item.name, $0) } })
+        XCTAssertEqual(catchupUrl.host, "catchup")
+        XCTAssertEqual(query["channelId"], "src1:ch:42")
+        XCTAssertEqual(query["startSec"], "1700000000")
+
+        // Slashes in IDs must be percent-encoded so URL path routing stays single-segment.
+        let chUrl = try XCTUnwrap(TopShelfDeepLink.channelDeepLinkUrl(channelId: "group/ch1"))
+        XCTAssertEqual(chUrl.absoluteString, "dialbird://channel/group%2Fch1")
+
+        let recUrl = try XCTUnwrap(TopShelfDeepLink.deepLinkUrl(forItemKey: "recording:nas/rec1"))
+        XCTAssertEqual(recUrl.absoluteString, "dialbird://recording/nas%2Frec1")
+
+        let repUrl = try XCTUnwrap(TopShelfDeepLink.deepLinkUrl(forItemKey: "replay:league/rep1"))
+        XCTAssertEqual(repUrl.absoluteString, "dialbird://replay/league%2Frep1")
+    }
+
+    func testPaletteTokensAndUserAgentPresets() throws {
+        let tokens = DialbirdPaletteTokens.shared
+        XCTAssertFalse(tokens.HybridTvDaylight.isDark)
+        XCTAssertTrue(tokens.HybridTvOled.isDark)
+        XCTAssertFalse(tokens.ClubhouseLight.isDark)
+        XCTAssertTrue(tokens.BroadcastOledDark.isDark)
+
+        let themeLight = DialbirdTheme.resolve(
+            mode: .light,
+            systemScheme: .dark,
+            lightStartMin: 420,
+            darkStartMin: 1200,
+            isTv: true
+        )
+        XCTAssertFalse(themeLight.isDark)
+
+        let presets = UserAgentPresets.shared.PRESETS
+        XCTAssertGreaterThanOrEqual(presets.count, 3)
+        XCTAssertTrue(presets.contains { $0.label == "TiviMate" })
+    }
+
+    func testLanBridgeQrMatrixGeneration() throws {
+        let matrix = AppleLanBridge.shared.generateQrMatrix(url: "https://192.168.1.50:8443", sizePx: 128)
+        XCTAssertNotNil(matrix)
+        if let matrix {
+            XCTAssertGreaterThan(matrix.width, 0)
+            XCTAssertEqual(matrix.width, matrix.height)
+            XCTAssertEqual(Int(matrix.bits.size), Int(matrix.width * matrix.height))
+        }
+    }
+
+    func testContainerAndCountryExcludeModeLifecycle() throws {
+        let tmpDb = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dialbird_test_\(UUID().uuidString).db")
+            .path
+        defer { try? FileManager.default.removeItem(atPath: tmpDb) }
+
+        let engine = ApplePlaybackEngine()
+        let keychain = AppleKeychainStore(service: "com.dialbird.test.\(UUID().uuidString)")
+        let strings = AppleStringsBridge()
+
+        let container = DialbirdAppleContainer(
+            dbPath: tmpDb,
+            playbackEngine: engine,
+            isTvDevice: false,
+            appVersion: "3.5.4",
+            supportsPip: true,
+            deviceModelName: "iPhoneTest",
+            keychainStore: keychain,
+            dvrDelegate: nil,
+            lanBridgeDelegate: AppleLanBridge.shared,
+            preferencesSuiteName: nil,
+            strings: AppleStringsBridgeFactory.shared.create(delegate: strings),
+            sportsBundleJsonLoader: { nil },
+            onLocaleChanged: { _ in KotlinUnit() },
+            onClearJellyfinArtworkCache: { KotlinUnit() },
+            onClearPlexArtworkCache: { KotlinUnit() },
+            onLocalPlaybackActive: { _ in KotlinUnit() },
+            platformDownloadsDir: nil,
+            vodDownloadPlatformHost: nil
+        )
+        defer { container.dispose() }
+
+        container.store.setCountryFilterMode(mode: .excludeSelected)
+        container.store.toggleAllowedCountry(code: "UK")
+
+        let slot = engine.acquireSlot(slotId: 0)
+        XCTAssertTrue(slot.ownsCapacityLease())
+        XCTAssertGreaterThanOrEqual(engine.recommendedMaxMultiViewSlots(), 2)
+        engine.releaseSlot(slotId: 0)
+    }
+
+    /// C08: Kotlin exceptions from @Throws suspend APIs must surface as Swift errors (not abort the process).
+    @MainActor
+
+    func testRestoreBadBackupJsonThrowsSwiftErrorInsteadOfTerminating() async throws {
+        let tmpDb = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dialbird_test_\(UUID().uuidString).db")
+            .path
+        defer { try? FileManager.default.removeItem(atPath: tmpDb) }
+
+        let strings = AppleStringsBridge()
+        let container = DialbirdAppleContainer(
+            dbPath: tmpDb,
+            playbackEngine: ApplePlaybackEngine(),
+            isTvDevice: false,
+            appVersion: "3.5.4",
+            supportsPip: true,
+            deviceModelName: "iPhoneTest",
+            keychainStore: AppleKeychainStore(service: "com.dialbird.test.\(UUID().uuidString)"),
+            dvrDelegate: nil,
+            lanBridgeDelegate: AppleLanBridge.shared,
+            preferencesSuiteName: nil,
+            strings: AppleStringsBridgeFactory.shared.create(delegate: strings),
+            sportsBundleJsonLoader: { nil },
+            onLocaleChanged: { _ in KotlinUnit() },
+            onClearJellyfinArtworkCache: { KotlinUnit() },
+            onClearPlexArtworkCache: { KotlinUnit() },
+            onLocalPlaybackActive: { _ in KotlinUnit() },
+            platformDownloadsDir: nil,
+            vodDownloadPlatformHost: nil
+        )
+        defer { container.dispose() }
+
+        var restoreError: Error?
+        do {
+            _ = try await container.store.importBackupJson(
+                rawJson: "{ this is not a dialbird backup",
+                passphrase: nil,
+                allowPlaintextCredentials: false
+            )
+        } catch {
+            restoreError = error
+        }
+        XCTAssertNotNil(restoreError)
+
+        var exportError: Error?
+        do {
+            _ = try await container.store.exportBackupJson(includeCredentials: true, passphrase: nil)
+        } catch {
+            exportError = error
+        }
+        XCTAssertNotNil(exportError)
+    }
+
+    func testKidsProfileIsolationAndPinGate() throws {
+        let pinHash = ProfileController.Companion.shared.hashPin(pin: "2468")
+        XCTAssertTrue(ProfileController.Companion.shared.verifyPinHash(pin: "2468", encodedHash: pinHash))
+        XCTAssertFalse(ProfileController.Companion.shared.verifyPinHash(pin: "0000", encodedHash: pinHash))
+
+        let kidsProfile = AppleModelBuilders.shared.makeUserProfile(
+            id: "prof-kids",
+            name: "Little Bird",
+            avatarColor: "#F472B6",
+            isKidsProfile: true,
+            pinHash: "",
+            allowedGroupsJson: "[\"Kids\"]",
+            countryFilterJson: "[\"US\"]"
+        )
+        let kidsChannel = ChannelEntity(
+            channelId: "ch-kids",
+            sourceId: "src-1",
+            streamRef: "https://cdn.example.com/kids.m3u8",
+            tvgId: "",
+            tvgIdLower: "",
+            tvgName: "",
+            title: "US Cartoons HD",
+            rawGroup: "Kids",
+            bucket: "Kids",
+            visibility: "visible",
+            channelNumber: nil,
+            logoUrl: "",
+            callSign: "",
+            network: "",
+            canonicalKey: "",
+            secondaryNetworkKey: "",
+            fpsTier: 1,
+            heightPx: 720,
+            hasCatchup: false,
+            catchupType: "",
+            catchupDays: 0,
+            catchupSource: "",
+            streamUserAgent: "",
+            streamReferer: "",
+            normBlob: "us cartoons hd",
+            paddedBlob: " us cartoons hd ",
+            sortOrder: 0,
+            drmScheme: "",
+            drmLicenseRef: "",
+            tvgShiftMinutes: 0,
+            catchupCorrectionMinutes: 0,
+            streamHeadersRef: ""
+        )
+        let sportsChannel = ChannelEntity(
+            channelId: "ch-sports",
+            sourceId: "src-1",
+            streamRef: "https://cdn.example.com/sports.m3u8",
+            tvgId: "",
+            tvgIdLower: "",
+            tvgName: "",
+            title: "US Sports Live",
+            rawGroup: "Sports",
+            bucket: "Sports",
+            visibility: "visible",
+            channelNumber: nil,
+            logoUrl: "",
+            callSign: "",
+            network: "",
+            canonicalKey: "",
+            secondaryNetworkKey: "",
+            fpsTier: 1,
+            heightPx: 1080,
+            hasCatchup: false,
+            catchupType: "",
+            catchupDays: 0,
+            catchupSource: "",
+            streamUserAgent: "",
+            streamReferer: "",
+            normBlob: "us sports live",
+            paddedBlob: " us sports live ",
+            sortOrder: 1,
+            drmScheme: "",
+            drmLicenseRef: "",
+            tvgShiftMinutes: 0,
+            catchupCorrectionMinutes: 0,
+            streamHeadersRef: ""
+        )
+
+        XCTAssertTrue(ProfileController.Companion.shared.allowsChannel(channel: kidsChannel, profile: kidsProfile, customGroup: nil, sourceType: nil))
+        XCTAssertFalse(ProfileController.Companion.shared.allowsChannel(channel: sportsChannel, profile: kidsProfile, customGroup: nil, sourceType: nil))
+        XCTAssertTrue(ProfileController.Companion.shared.allowsVodCategory(categoryName: "Kids", profile: kidsProfile))
+        XCTAssertFalse(ProfileController.Companion.shared.allowsVodCategory(categoryName: "Action", profile: kidsProfile))
+    }
+
+    func testEnabledAppModulesRoutingAndOnboardingSteps() throws {
+        let plexOnly = EnabledAppModules(
+            iptvLive: false,
+            sportsHub: false,
+            dvrRecordings: false,
+            iptvVod: false,
+            plex: true,
+            jellyfin: false,
+            pinPlexRail: false
+        )
+        XCTAssertTrue(plexOnly.isPlexOnly)
+        XCTAssertTrue(plexOnly.hasAnyVod)
+        XCTAssertFalse(plexOnly.effectiveSports)
+        XCTAssertFalse(plexOnly.effectiveDvr)
+        XCTAssertTrue(AppleOnboardingPlanner.hasPrimaryModule(plexOnly))
+        XCTAssertEqual(
+            AppleOnboardingPlanner.resolveSteps(modules: plexOnly),
+            [.welcomeLanguage, .modules, .plexSignIn, .ready]
+        )
+
+        // Satellite-only selection without a primary module must be rejected by onboarding planner.
+        let satelliteOnly = EnabledAppModules(
+            iptvLive: false,
+            sportsHub: true,
+            dvrRecordings: true,
+            iptvVod: false,
+            plex: false,
+            jellyfin: false,
+            pinPlexRail: false
+        )
+        XCTAssertFalse(AppleOnboardingPlanner.hasPrimaryModule(satelliteOnly))
+
+        let plexNav = AppleNavPolicy.visibleSections(modules: plexOnly, showOnDemandTab: true)
+        XCTAssertEqual(plexNav.map(\.section), [.home, .vodLibrary, .settings])
+        XCTAssertEqual(plexNav.first(where: { $0.section == .vodLibrary })?.titleKey, "plex_label")
+
+        let hybrid = EnabledAppModules(
+            iptvLive: true,
+            sportsHub: true,
+            dvrRecordings: true,
+            iptvVod: true,
+            plex: true,
+            jellyfin: false,
+            pinPlexRail: true
+        )
+        let hybridNav = AppleNavPolicy.visibleSections(modules: hybrid, showOnDemandTab: true)
+        XCTAssertTrue(hybridNav.contains(where: { $0.section == .tvGuide }))
+        XCTAssertTrue(hybridNav.contains(where: { $0.section == .sports }))
+        XCTAssertTrue(hybridNav.contains(where: { $0.section == .recordings }))
+        XCTAssertTrue(hybridNav.contains(where: { $0.section == .multiView }))
+        XCTAssertEqual(hybridNav.first(where: { $0.section == .vodLibrary })?.titleKey, "plex_label")
+
+        let hybridNoMultiView = AppleNavPolicy.visibleSections(
+            modules: hybrid,
+            showOnDemandTab: true,
+            isMultiViewSupported: false
+        )
+        XCTAssertFalse(hybridNoMultiView.contains(where: { $0.section == .multiView }))
+    }
+
+    func testWave7TopShelfSportsGatingAndDeepLinks() throws {
+        let suite = "group.com.dialbird.test.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let sampleGames = [
+            TopShelfSportsEntry(
+                gameId: "nba_1",
+                title: "BOS vs LAL",
+                leagueLabel: "NBA",
+                statusDetail: "Q4 2:10",
+                channelId: "espn:hd",
+                artworkUrl: nil
+            )
+        ]
+
+        TopShelfSportsStore.sync(sportsEnabled: true, parentalRestricted: false, games: sampleGames, suiteName: suite)
+        let loaded = try XCTUnwrap(TopShelfSportsStore.load(from: defaults))
+        XCTAssertTrue(loaded.sportsEnabled)
+        XCTAssertEqual(loaded.liveGames.count, 1)
+
+        // Disabling sports module or enabling parental restrictions wipes Top Shelf sports entries.
+        TopShelfSportsStore.sync(sportsEnabled: false, parentalRestricted: false, games: sampleGames, suiteName: suite)
+        let gatedOff = try XCTUnwrap(TopShelfSportsStore.load(from: defaults))
+        XCTAssertFalse(gatedOff.sportsEnabled)
+        XCTAssertTrue(gatedOff.liveGames.isEmpty)
+
+        let sportUrl = try XCTUnwrap(TopShelfDeepLink.sportsGameDeepLinkUrl(gameId: "nba_1", channelId: "espn:hd"))
+        XCTAssertTrue(sportUrl.absoluteString.hasPrefix("dialbird://channel/"))
+        XCTAssertTrue(sportUrl.absoluteString.contains("gameId=nba_1"))
+    }
+
+    func testCountryFilterConfigEncodeParsePreservesModeAndIncludeUntagged() throws {
+        let cfg = CountryFilterConfig(
+            allowedCountries: Set(["US", "CA"]),
+            includeUntagged: false,
+            mode: .excludeSelected
+        )
+        let raw = try XCTUnwrap(ProfileController.Companion.shared.encodeCountryFilter(filter: cfg))
+        let parsed = try XCTUnwrap(ProfileController.Companion.shared.parseCountryFilter(rawJson: raw))
+        XCTAssertEqual(parsed.allowedCountries, Set(["US", "CA"]))
+        XCTAssertFalse(parsed.includeUntagged)
+        XCTAssertEqual(parsed.mode, .excludeSelected)
+    }
+
+    func testBundledLicensesChunkingAndRecordingMediaSourceDetection() throws {
+        let inventoryJson = #"{"notices":["Apache-2.0.txt","THIRD-PARTY-NOTICES.txt","LGPL-2.1.txt"]}"#
+        let orderedFiles = LicensesSheet.resolvedLicenseFileNames(inventoryJson: inventoryJson)
+        XCTAssertEqual(
+            orderedFiles,
+            ["THIRD-PARTY-NOTICES.txt", "NATIVE-SOURCE-OFFER.txt", "Apache-2.0.txt", "LGPL-2.1.txt"]
+        )
+        let fallbackFiles = LicensesSheet.resolvedLicenseFileNames(inventoryJson: "invalid-json")
+        XCTAssertEqual(fallbackFiles.first, "THIRD-PARTY-NOTICES.txt")
+        XCTAssertTrue(fallbackFiles.contains("LGPL-3.0-GPL-reference.txt"))
+
+        let sampleLines = (1...45).map { idx in
+            idx % 10 == 0 ? "" : "License line \(idx) with copyright and attribution clause."
+        }
+        let sampleText = sampleLines.joined(separator: "\r\n")
+        let chunks = LicensesSheet.chunkLicenseText(sampleText, maxLinesPerChunk: 12, maxCharsPerChunk: 600)
+        XCTAssertGreaterThan(chunks.count, 3)
+        for chunk in chunks {
+            XCTAssertLessThanOrEqual(chunk.components(separatedBy: "\n").count, 12)
+            XCTAssertLessThanOrEqual(chunk.count, 600)
+        }
+        let expectedNonBlank = sampleLines.filter { !$0.isEmpty }
+        let actualNonBlank = chunks
+            .flatMap { $0.components(separatedBy: "\n") }
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        XCTAssertEqual(actualNonBlank, expectedNonBlank)
+
+        let entries = LicensesSheet.loadBundledLicenseEntries { asset in
+            switch asset {
+            case "Licenses/APPLE-NATIVE-INVENTORY.json":
+                return inventoryJson
+            case "Licenses/THIRD-PARTY-NOTICES.txt":
+                return "AMSMB2 (MIT/LGPL)\n\nMPVKit (LGPL)"
+            case "Licenses/Apache-2.0.txt":
+                return sampleText
+            default:
+                return ""
+            }
+        }
+        XCTAssertEqual(entries.map(\.file), ["THIRD-PARTY-NOTICES.txt", "Apache-2.0.txt"])
+        XCTAssertGreaterThan(entries[1].chunks.count, 1)
+
+        func makeRecording(
+            safDocumentUri: String? = nil,
+            smbRelativePath: String? = nil,
+            originDevice: String? = "iPhone"
+        ) -> Recording {
+            Recording(
+                id: "rec-1",
+                channelId: "ch-1",
+                sourceId: "src-1",
+                channelTitle: "News",
+                groupKey: "grp",
+                feedKey: "feed",
+                title: "Tonight",
+                startMs: 1_000,
+                endMs: 2_000,
+                status: Recording.Companion.shared.COMPLETE,
+                detail: "",
+                safDocumentUri: safDocumentUri,
+                prePaddingMinutes: 0,
+                postPaddingMinutes: 0,
+                detailCode: nil,
+                smbRelativePath: smbRelativePath,
+                adMarkersJson: nil,
+                failoverCount: 0,
+                originDevice: originDevice,
+                smbTargetId: nil
+            )
+        }
+
+        XCTAssertFalse(RecordingsView.hasPlayableMediaSource(makeRecording(), hasPairedCompanion: false))
+        XCTAssertTrue(RecordingsView.hasPlayableMediaSource(makeRecording(safDocumentUri: "file:///recordings/a.ts"), hasPairedCompanion: false))
+        XCTAssertTrue(RecordingsView.hasPlayableMediaSource(makeRecording(smbRelativePath: "DialbirdDVR/a.ts"), hasPairedCompanion: false))
+        XCTAssertTrue(RecordingsView.hasPlayableMediaSource(makeRecording(originDevice: "Windows Companion"), hasPairedCompanion: false))
+        XCTAssertTrue(RecordingsView.hasPlayableMediaSource(makeRecording(), hasPairedCompanion: true))
+        XCTAssertTrue(
+            RecordingsView.hasPlayableMediaSource(
+                makeRecording(),
+                hasPairedCompanion: true,
+                isCompanionReplayLocked: false
+            )
+        )
+        XCTAssertFalse(
+            RecordingsView.hasPlayableMediaSource(
+                makeRecording(),
+                hasPairedCompanion: true,
+                isCompanionReplayLocked: true
+            )
+        )
+        XCTAssertFalse(
+            RecordingsView.hasPlayableMediaSource(
+                makeRecording(originDevice: "Windows Companion"),
+                hasPairedCompanion: true,
+                isCompanionReplayLocked: true
+            )
+        )
+        XCTAssertTrue(
+            RecordingsView.hasPlayableMediaSource(
+                makeRecording(smbRelativePath: "DialbirdDVR/a.ts"),
+                hasPairedCompanion: true,
+                isCompanionReplayLocked: true
+            )
+        )
+    }
+}

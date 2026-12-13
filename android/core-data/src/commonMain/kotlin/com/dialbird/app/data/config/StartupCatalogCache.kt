@@ -20,6 +20,7 @@ import kotlinx.atomicfu.locks.synchronized
 import kotlinx.datetime.Clock
 import okio.FileSystem
 import okio.Path
+import okio.Path.Companion.toPath
 
 @Serializable
 data class CachedSourceSummary(
@@ -137,12 +138,15 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
         encodeDefaults = false
     }
 
+    private fun tempPathFor(file: Path): Path =
+        file.parent?.resolve("$FILE_NAME.tmp") ?: "${file.name}.tmp".toPath()
+
     private fun deleteFilesLocked(
         file: Path,
         fs: FileSystem = platformFileSystem(),
         requireSuccess: Boolean = false,
     ) {
-        for (path in listOfNotNull(file, file.parent?.resolve("$FILE_NAME.tmp"))) {
+        for (path in listOf(file, tempPathFor(file))) {
             val result = runCatching { fs.delete(path) }
             if (requireSuccess) result.getOrThrow()
         }
@@ -408,7 +412,7 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
             deleteFilesLocked(target, fs)
             return false to StartupCacheStats()
         }
-        val tmp = (target.parent ?: target).resolve("$FILE_NAME.tmp")
+        val tmp = tempPathFor(target)
         return try {
             val candidates = sequenceOf(
                 snapshot,
@@ -441,7 +445,9 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
                 savedAtEpochSec = chosen.savedAtEpochSec,
             )
             true to savedStats
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
+            // P2-29: Purge stale previous-profile cache file on failed write instead of leaving stale data intact.
+            deleteFilesLocked(target, fs)
             false to StartupCacheStats()
         } finally {
             runCatching { fs.delete(tmp) }

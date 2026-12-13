@@ -25,6 +25,7 @@ import com.dialbird.app.sports.PrimaryActionKind
 import com.dialbird.app.ui.theme.AppThemeMode
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.StringResource
+import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
 import java.util.TimeZone
@@ -143,19 +144,23 @@ object DialbirdStringMappers {
         botLabel: String,
         midLabel: String,
         quarterPrefix: String,
+        quarterFormat: String = "$quarterPrefix%1\$s",
+        otFormat: String = "%1\$s$otLabel",
     ): String {
         if (raw.isBlank()) return ""
+        fun formatQuarter(num: String): String = quarterFormat.replace("%1\$s", num)
+        fun formatOt(num: String): String = if (num.isEmpty()) otLabel else otFormat.replace("%1\$s", num)
         var s = raw.replace("•", "·").trim()
         s = ESPN_HALFTIME_RE.replace(s, Regex.escapeReplacement(halftimeLabel))
         s = ESPN_END_OF_RE.replace(s, Regex.escapeReplacement(endOfLabel))
         s = ESPN_DELAYED_RE.replace(s, Regex.escapeReplacement(delayedLabel))
         s = ESPN_FINAL_OT_RE.replace(s) { m ->
-            val otNum = m.groupValues[1].uppercase(Locale.US).replace("OT", otLabel)
-            "$finalLabel/$otNum"
+            val otNum = m.groupValues[1].uppercase(Locale.US).removeSuffix("OT")
+            "$finalLabel/${formatOt(otNum)}"
         }
         s = ESPN_FINAL_RE.replace(s, Regex.escapeReplacement(finalLabel))
-        s = ESPN_OT_RE.replace(s) { m -> "${m.groupValues[1]}$otLabel" }
-        s = ESPN_QUARTER_RE.replace(s) { m -> "$quarterPrefix${m.groupValues[1]}" }
+        s = ESPN_OT_RE.replace(s) { m -> formatOt(m.groupValues[1]) }
+        s = ESPN_QUARTER_RE.replace(s) { m -> formatQuarter(m.groupValues[1]) }
         s = ESPN_TOP_RE.replace(s, Regex.escapeReplacement(topLabel))
         s = ESPN_BOT_RE.replace(s, Regex.escapeReplacement(botLabel))
         s = ESPN_MID_RE.replace(s, Regex.escapeReplacement(midLabel))
@@ -174,6 +179,8 @@ object DialbirdStringMappers {
         botLabel = stringResource(Res.string.sports_espn_bot),
         midLabel = stringResource(Res.string.sports_espn_mid),
         quarterPrefix = stringResource(Res.string.sports_espn_quarter_prefix),
+        quarterFormat = stringResource(Res.string.sports_espn_quarter_fmt),
+        otFormat = stringResource(Res.string.sports_espn_ot_fmt),
     )
 
     fun primaryActionLabelRes(kind: PrimaryActionKind): StringResource = when (kind) {
@@ -312,21 +319,22 @@ object DialbirdStringMappers {
     @Composable
     fun localizedRecordingDetail(item: Recording): String = when (item.detailCode) {
         RecordingDetailCodes.AFTER_BOOT -> stringResource(Res.string.recordings_detail_after_boot)
-        RecordingDetailCodes.STOPPED_BY_USER -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_stopped_by_user) }
-        RecordingDetailCodes.STORAGE_FALLBACK -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_storage_fallback) }
-        RecordingDetailCodes.STREAM_ERROR -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_stream_error) }
-        RecordingDetailCodes.NO_SPACE -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_no_space) }
+        RecordingDetailCodes.STOPPED_BY_USER -> stringResource(Res.string.recordings_detail_stopped_by_user)
+        RecordingDetailCodes.STORAGE_FALLBACK -> stringResource(Res.string.recordings_detail_storage_fallback)
+        RecordingDetailCodes.STREAM_ERROR -> stringResource(Res.string.recordings_detail_stream_error)
+        RecordingDetailCodes.NO_SPACE -> stringResource(Res.string.recordings_detail_no_space)
         RecordingDetailCodes.COMPLETED -> item.detail
-        RecordingDetailCodes.PARTIAL -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_partial) }
+        RecordingDetailCodes.PARTIAL -> stringResource(Res.string.recordings_detail_partial)
         RecordingDetailCodes.SCHEDULED, RecordingDetailCodes.ACTIVE -> item.detail
         RecordingDetailCodes.ANDROID_LIMIT -> stringResource(Res.string.recordings_detail_android_limit)
-        RecordingDetailCodes.MISSED_WINDOW -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_missed_window) }
-        RecordingDetailCodes.INTERRUPTED -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_interrupted) }
-        RecordingDetailCodes.INTERRUPTED_RESUMED -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_interrupted_resumed) }
-        RecordingDetailCodes.SOURCE_DISABLED -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_source_disabled) }
-        RecordingDetailCodes.PROTECTED_STREAM -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_protected_stream) }
-        RecordingDetailCodes.FAILOVER_RECOVERED -> item.detail.ifBlank {
-            stringResource(Res.string.recordings_detail_failover_recovered, item.failoverCount.coerceAtLeast(1))
+        RecordingDetailCodes.MISSED_WINDOW -> stringResource(Res.string.recordings_detail_missed_window)
+        RecordingDetailCodes.INTERRUPTED -> stringResource(Res.string.recordings_detail_interrupted)
+        RecordingDetailCodes.INTERRUPTED_RESUMED -> stringResource(Res.string.recordings_detail_interrupted_resumed)
+        RecordingDetailCodes.SOURCE_DISABLED -> stringResource(Res.string.recordings_detail_source_disabled)
+        RecordingDetailCodes.PROTECTED_STREAM -> stringResource(Res.string.recordings_detail_protected_stream)
+        RecordingDetailCodes.FAILOVER_RECOVERED -> {
+            val count = item.failoverCount.coerceAtLeast(1)
+            pluralStringResource(Res.plurals.recordings_detail_failover_recovered_plural, count, count)
         }
         else -> item.detail
     }

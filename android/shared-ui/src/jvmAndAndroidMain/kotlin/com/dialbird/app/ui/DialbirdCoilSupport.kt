@@ -20,14 +20,22 @@ object IgnoreCacheHeadersStrategy : CacheStrategy {
         cacheResponse: NetworkResponse,
         networkRequest: NetworkRequest,
         options: Options,
-    ): CacheStrategy.ReadResult = CacheStrategy.ReadResult(cacheResponse)
+    ): CacheStrategy.ReadResult = if (cacheResponse.code in 200..299) {
+        CacheStrategy.ReadResult(cacheResponse)
+    } else {
+        CacheStrategy.ReadResult(networkRequest)
+    }
 
     override suspend fun write(
         cacheResponse: NetworkResponse?,
         networkRequest: NetworkRequest,
         networkResponse: NetworkResponse,
         options: Options,
-    ): CacheStrategy.WriteResult = CacheStrategy.WriteResult(networkResponse)
+    ): CacheStrategy.WriteResult = if (networkResponse.code in 200..299) {
+        CacheStrategy.WriteResult(networkResponse)
+    } else {
+        CacheStrategy.WriteResult.DISABLED
+    }
 }
 
 @OptIn(ExperimentalCoilApi::class)

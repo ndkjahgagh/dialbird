@@ -1,0 +1,604 @@
+package com.dialbird.app.ui.player
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import com.dialbird.app.ui.theme.LocalReimagined
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil3.ImageLoader
+import com.dialbird.app.ActivePlaybackState
+import com.dialbird.app.DialbirdStore
+import com.dialbird.app.JellyfinTrickplayTileSpec
+import com.dialbird.app.i18n.LocaleFormatters
+import com.dialbird.app.jellyfin.JellyfinMediaSegment
+import com.dialbird.app.jellyfin.MediaSegmentType
+import com.dialbird.app.ui.collectAsStateMultiplatform
+import com.dialbird.app.ui.dialbirdIsCanceled
+import com.dialbird.app.ui.dialbirdRepeatCount
+import com.dialbird.app.ui.isConfirmKey
+import com.dialbird.app.ui.isDpadLeftKey
+import com.dialbird.app.ui.isDpadRightKey
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdMetadataTag
+import com.dialbird.app.ui.theme.TabularTextStyle
+import com.dialbird.shared.ui.generated.resources.Res
+import com.dialbird.shared.ui.generated.resources.a11y_playback_timeline_slider
+import com.dialbird.shared.ui.generated.resources.common_cancel
+import com.dialbird.shared.ui.generated.resources.common_catchup
+import com.dialbird.shared.ui.generated.resources.common_live
+import com.dialbird.shared.ui.generated.resources.common_replay
+import com.dialbird.shared.ui.generated.resources.jellyfin_badge_direct
+import com.dialbird.shared.ui.generated.resources.jellyfin_badge_hls
+import com.dialbird.shared.ui.generated.resources.player_jump_to_live
+import com.dialbird.shared.ui.generated.resources.player_skip_credits
+import com.dialbird.shared.ui.generated.resources.player_skip_intro
+import com.dialbird.shared.ui.generated.resources.plex_label
+import com.dialbird.shared.ui.generated.resources.plex_route_offline
+import com.dialbird.shared.ui.generated.resources.vod_badge_short
+import com.dialbird.shared.ui.generated.resources.vod_play_now
+import com.dialbird.shared.ui.generated.resources.vod_up_next_catchup_in
+import com.dialbird.shared.ui.generated.resources.vod_up_next_in
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import org.jetbrains.compose.resources.stringResource
+
+@Composable
+internal fun PlayerLiveStatusTag(
+    sp: ActivePlaybackState,
+    progressState: PlayerProgressState,
+    isRtl: Boolean,
+) {
+    when {
+        sp.isPlexPlayback -> DialbirdMetadataTag(
+            "${stringResource(Res.string.plex_label)} · ${formatPlexPlayMethodLabel(sp.activePlexPlayMethod, sp.isOfflinePlayback)}",
+            if (sp.activePlexPlayMethod.equals("TRANSCODE", ignoreCase = true)) PlayerAccent else PlayerLiveGreen,
+        )
+        sp.isOfflinePlayback -> DialbirdMetadataTag(stringResource(Res.string.plex_route_offline), PlayerAccent)
+        sp.isJellyfinPlayback -> DialbirdMetadataTag(
+            stringResource(if (sp.isJellyfinTranscoding) Res.string.jellyfin_badge_hls else Res.string.jellyfin_badge_direct),
+            if (sp.isJellyfinTranscoding) PlayerAccent else PlayerLiveGreen,
+        )
+        sp.isIptvVodPlayback -> DialbirdMetadataTag(stringResource(Res.string.vod_badge_short), PlayerAccent)
+        sp.isReplayPlayback -> DialbirdMetadataTag(stringResource(Res.string.common_replay), PlayerAccent)
+        sp.isCatchupPlayback -> DialbirdMetadataTag(stringResource(Res.string.common_catchup), PlayerLiveGreen)
+        progressState.liveBehindMs >= 4_000L -> DialbirdMetadataTag(
+            "-${LocaleFormatters.formatDuration(progressState.liveBehindMs, isRtl = isRtl)}",
+            PlayerAccent,
+        )
+        sp.isLiveStream -> DialbirdMetadataTag(stringResource(Res.string.common_live), PlayerLiveGreen)
+        else -> DialbirdMetadataTag(stringResource(Res.string.vod_badge_short), PlayerAccent)
+    }
+}
+
+@Composable
+internal fun PlayerJumpToLivePill(
+    progressState: PlayerProgressState,
+    onJumpToLive: () -> Unit,
+) {
+    if (progressState.liveBehindMs >= 4_000L) {
+        DialbirdActionPill(
+            label = stringResource(Res.string.player_jump_to_live),
+            selected = true,
+            accentTint = PlayerLiveGreen,
+            onClick = onJumpToLive,
+        )
+    }
+}
+
+@Composable
+internal fun PlayerTimelineSection(
+    activeChannelId: String,
+    isTvDevice: Boolean,
+    isLiveStream: Boolean,
+    isSeekable: Boolean,
+    liveTimeshiftSec: Int,
+    progressState: PlayerProgressState,
+    isRtl: Boolean,
+    tvTimelineFocusRequester: FocusRequester,
+    playPauseFocusRequester: FocusRequester,
+    seekMinus15Label: String,
+    seekPlus15Label: String,
+    trickplaySpecProvider: (Long) -> JellyfinTrickplayTileSpec? = { null },
+    trickplayImageLoader: ImageLoader? = null,
+    trickplayCacheScope: String = "",
+    onSeekTo: (Long) -> Unit,
+    onSeekRelative: (Long, String) -> Unit,
+    onInteraction: () -> Unit,
+) {
+    val haptics = LocalHapticFeedback.current
+    val durationMs = progressState.durationMs
+    val canScrubVod = !isLiveStream && durationMs > 0L
+    val canScrubLiveTimeshift = isTvDevice && isLiveStream && liveTimeshiftSec > 0 && isSeekable
+    if (canScrubVod) {
+        val positionMs = progressState.positionMs
+        val liveFraction = (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        val timelineA11y = stringResource(Res.string.a11y_playback_timeline_slider)
+        var scrubFraction by remember(activeChannelId) { mutableStateOf<Float?>(null) }
+        val displayFraction = scrubFraction ?: liveFraction
+        val displayPosMs = if (scrubFraction != null) {
+            (displayFraction * durationMs.toFloat()).toLong().coerceIn(0L, durationMs)
+        } else {
+            positionMs
+        }
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (scrubFraction != null) {
+                    val trickSpec = trickplaySpecProvider(displayPosMs)
+                    Column(
+                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (trickSpec != null && trickplayImageLoader != null) {
+                            JellyfinTrickplayTilePreview(
+                                tileSpec = trickSpec,
+                                imageLoader = trickplayImageLoader,
+                                sessionCacheScope = trickplayCacheScope,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(PlayerScrubBadgeShape)
+                                .background(Color(0xE00A110E))
+                                .border(1.dp, playerControlAccent, PlayerScrubBadgeShape)
+                                .padding(horizontal = 10.dp, vertical = 3.dp),
+                        ) {
+                            Text(
+                                text = LocaleFormatters.formatDuration(displayPosMs, isRtl = isRtl),
+                                color = PlayerWhite,
+                                style = TabularTextStyle,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                }
+                if (!isTvDevice) {
+                    // UI-P0-06: Interactive Material 3 Slider for direct touch scrubbing on phones/tablets.
+                    Slider(
+                        value = displayFraction,
+                        onValueChange = { next ->
+                            if (scrubFraction == null) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                            scrubFraction = next.coerceIn(0f, 1f)
+                            onInteraction()
+                        },
+                        onValueChangeFinished = {
+                            val finalFrac = scrubFraction ?: return@Slider
+                            scrubFraction = null
+                            val targetMs = (finalFrac * durationMs.toFloat()).toLong().coerceIn(0L, durationMs)
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSeekTo(targetMs)
+                        },
+                        valueRange = 0f..1f,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .semantics { contentDescription = timelineA11y },
+                        colors = SliderDefaults.colors(
+                            thumbColor = playerControlAccent,
+                            activeTrackColor = playerControlAccent,
+                            inactiveTrackColor = Color(0x44FFFFFF),
+                        ),
+                    )
+                } else {
+                    TvFocusableScrubBar(
+                        fraction = displayFraction,
+                        idleFillColor = playerControlAccent,
+                        timelineA11y = timelineA11y,
+                        tvTimelineFocusRequester = tvTimelineFocusRequester,
+                        playPauseFocusRequester = playPauseFocusRequester,
+                        onSeekLeft = { onSeekRelative(-15_000L, seekMinus15Label) },
+                        onSeekRight = { onSeekRelative(15_000L, seekPlus15Label) },
+                        onSetFraction = { targetFrac ->
+                            val targetMs = (targetFrac.coerceIn(0f, 1f) * durationMs.toFloat()).toLong()
+                            onSeekTo(targetMs)
+                        },
+                    )
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(
+                        text = LocaleFormatters.formatDuration(displayPosMs, isRtl = isRtl),
+                        color = PlayerTextMuted,
+                        style = TabularTextStyle,
+                        fontSize = 11.sp,
+                    )
+                    Text(
+                        text = LocaleFormatters.formatDuration(durationMs, isRtl = isRtl),
+                        color = PlayerTextMuted,
+                        style = TabularTextStyle,
+                        fontSize = 11.sp,
+                    )
+                }
+            }
+        }
+    } else if (canScrubLiveTimeshift) {
+        val maxWindowMs = (liveTimeshiftSec.coerceAtLeast(1) * 1_000L)
+        val liveBehindMs = progressState.liveBehindMs
+        val liveEdgeFraction = (1f - liveBehindMs.toFloat() / maxWindowMs.toFloat()).coerceIn(0f, 1f)
+        val timelineA11y = stringResource(Res.string.a11y_playback_timeline_slider)
+        val windowLabel = "-${LocaleFormatters.formatDuration(maxWindowMs, isRtl = isRtl)}"
+        val edgeLabel = if (liveBehindMs >= 4_000L) {
+            "-${LocaleFormatters.formatDuration(liveBehindMs, isRtl = isRtl)}"
+        } else {
+            stringResource(Res.string.common_live)
+        }
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                TvFocusableScrubBar(
+                    fraction = liveEdgeFraction,
+                    idleFillColor = if (LocalReimagined.current) playerControlAccent else PlayerLiveGreen,
+                    timelineA11y = timelineA11y,
+                    tvTimelineFocusRequester = tvTimelineFocusRequester,
+                    playPauseFocusRequester = playPauseFocusRequester,
+                    onSeekLeft = { onSeekRelative(-15_000L, seekMinus15Label) },
+                    onSeekRight = { onSeekRelative(15_000L, seekPlus15Label) },
+                    onSetFraction = null,
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(
+                        text = windowLabel,
+                        color = PlayerTextSubtle,
+                        style = TabularTextStyle,
+                        fontSize = 11.sp,
+                    )
+                    Text(
+                        text = edgeLabel,
+                        color = if (liveBehindMs >= 4_000L) playerControlAccent else PlayerLiveGreen,
+                        style = TabularTextStyle,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvFocusableScrubBar(
+    fraction: Float,
+    idleFillColor: Color,
+    timelineA11y: String,
+    tvTimelineFocusRequester: FocusRequester,
+    playPauseFocusRequester: FocusRequester,
+    onSeekLeft: () -> Unit,
+    onSeekRight: () -> Unit,
+    onSetFraction: ((Float) -> Unit)?,
+) {
+    var timelineFocused by remember { mutableStateOf(false) }
+    val modern = LocalReimagined.current
+    val focusColor = if (modern) Color.White else PlayerFocusRing
+    val clamped = fraction.coerceIn(0f, 1f)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(28.dp)
+            .focusRequester(tvTimelineFocusRequester)
+            .focusProperties { down = playPauseFocusRequester }
+            .onFocusChanged { timelineFocused = it.hasFocus }
+            .focusable()
+            .onKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown) return@onKeyEvent false
+                when {
+                    ev.isDpadLeftKey() -> {
+                        onSeekLeft()
+                        true
+                    }
+                    ev.isDpadRightKey() -> {
+                        onSeekRight()
+                        true
+                    }
+                    else -> false
+                }
+            }
+            .semantics {
+                contentDescription = timelineA11y
+                progressBarRangeInfo = ProgressBarRangeInfo(clamped, 0f..1f)
+                if (onSetFraction != null) {
+                    setProgress { targetFrac ->
+                        onSetFraction(targetFrac)
+                        true
+                    }
+                }
+            }
+            .drawWithCache {
+                val trackH = if (timelineFocused) 7.dp.toPx() else 4.5.dp.toPx()
+                val thumbR = if (timelineFocused) 7.5.dp.toPx() else 5.dp.toPx()
+                val focusSw = 2.dp.toPx()
+                val focusStroke = Stroke(width = focusSw)
+                val focusHalf = focusSw / 2f
+                val focusCr = CornerRadius(6.dp.toPx())
+                val focusOrigin = Offset(focusHalf, focusHalf)
+                val focusSize = Size((size.width - focusSw).coerceAtLeast(0f), (size.height - focusSw).coerceAtLeast(0f))
+                val padX = thumbR + 4.dp.toPx()
+                val trackW = (size.width - padX * 2f).coerceAtLeast(1f)
+                val cy = size.height / 2f
+                val trackTop = cy - trackH / 2f
+                val trackCr = CornerRadius(trackH / 2f, trackH / 2f)
+                val activeFill = if (timelineFocused && !modern) PlayerFocusRing else idleFillColor
+                val thumbHalo = Color(0xCC070B09)
+                val trackBg = Color(0x48FFFFFF)
+                onDrawBehind {
+                    if (timelineFocused) {
+                        drawRoundRect(focusColor, focusOrigin, focusSize, focusCr, style = focusStroke)
+                    }
+                    drawRoundRect(trackBg, Offset(padX, trackTop), Size(trackW, trackH), trackCr)
+                    val filledW = (trackW * clamped).coerceAtLeast(0f)
+                    if (filledW > 0f) {
+                        drawRoundRect(activeFill, Offset(padX, trackTop), Size(filledW, trackH), trackCr)
+                    }
+                    val thumbCenter = Offset(padX + filledW, cy)
+                    drawCircle(thumbHalo, radius = thumbR + 2.dp.toPx(), center = thumbCenter)
+                    drawCircle(if (timelineFocused) PlayerWhite else activeFill, radius = thumbR, center = thumbCenter)
+                }
+            },
+    )
+}
+
+@Composable
+internal fun PlayerUpNextCountdownCard(
+    visible: Boolean,
+    isCatchup: Boolean,
+    countdownSecFlow: StateFlow<Int>,
+    nextTitle: String,
+    playNowFocus: FocusRequester,
+    onPlayNow: () -> Unit,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val countdownSec by countdownSecFlow.collectAsStateMultiplatform()
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(min = 240.dp, max = 360.dp)
+                .clip(PlayerHudCardShape)
+                .background(Color(0xF0080D0B))
+                .border(1.5.dp, PlayerLiveGreen, PlayerHudCardShape)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .focusGroup(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(
+                    if (isCatchup) Res.string.vod_up_next_catchup_in else Res.string.vod_up_next_in,
+                    countdownSec,
+                ),
+                color = PlayerLiveGreen,
+                style = TabularTextStyle,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = nextTitle,
+                color = PlayerWhite,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.vod_play_now),
+                    selected = true,
+                    accentTint = PlayerLiveGreen,
+                    focusRequester = playNowFocus,
+                    onClick = onPlayNow,
+                )
+                DialbirdActionPill(
+                    label = stringResource(Res.string.common_cancel),
+                    onClick = onCancel,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PlayerSkipSegmentHost(
+    sp: ActivePlaybackState,
+    progressState: PlayerProgressState,
+    viewModel: DialbirdStore,
+    touchLocked: Boolean,
+    hasModalOpen: Boolean,
+    isInPictureInPictureMode: Boolean,
+    effectiveRecoveryVisible: Boolean,
+    showUpNextCard: Boolean,
+    showOsd: Boolean,
+    isTvDevice: Boolean,
+    localOsdInteractive: Boolean,
+    restoreSurfaceFocus: FocusRequester?,
+    onBumpOsdTimer: () -> Unit,
+    onSkipFocusChanged: (Boolean) -> Unit = {},
+    onSeekPerformed: () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    val activeSkipSeg = if (sp.supportsSkipSegments && !touchLocked && !hasModalOpen &&
+        !isInPictureInPictureMode && !effectiveRecoveryVisible && !showUpNextCard
+    ) {
+        sp.activeSkipSegment(progressState.positionMs)
+    } else {
+        null
+    }
+    PlayerSkipSegmentOverlay(
+        segment = activeSkipSeg,
+        showOsd = showOsd,
+        isTvDevice = isTvDevice,
+        localOsdInteractive = localOsdInteractive,
+        restoreSurfaceFocus = restoreSurfaceFocus,
+        onSkipSegment = {
+            onBumpOsdTimer()
+            onSeekPerformed()
+            val seg = activeSkipSeg
+            if (sp.isPlexPlayback && seg != null) {
+                viewModel.seekToSinglePlayer(seg.endMs.coerceAtLeast(progressState.positionMs))
+            } else {
+                viewModel.skipActiveMediaSegment()
+            }
+        },
+        modifier = modifier,
+        onFocusChanged = onSkipFocusChanged,
+    )
+}
+
+@Composable
+internal fun PlayerSkipSegmentOverlay(
+    segment: JellyfinMediaSegment?,
+    showOsd: Boolean,
+    isTvDevice: Boolean,
+    localOsdInteractive: Boolean,
+    restoreSurfaceFocus: FocusRequester?,
+    onSkipSegment: () -> Unit,
+    modifier: Modifier = Modifier,
+    onFocusChanged: (Boolean) -> Unit = {},
+) {
+    var autoHiddenId by remember { mutableStateOf<String?>(null) }
+    var focused by remember { mutableStateOf(false) }
+    val skipFocus = remember { FocusRequester() }
+    val latestOnFocusChanged by rememberUpdatedState(onFocusChanged)
+
+    LaunchedEffect(segment?.id, showOsd) {
+        if (segment != null) {
+            autoHiddenId = null
+        }
+    }
+    LaunchedEffect(segment?.id, focused, showOsd) {
+        if (segment != null && !focused && !showOsd) {
+            delay(12_000L)
+            if (!focused) {
+                autoHiddenId = segment.id
+            }
+        }
+    }
+
+    val visible = segment != null && segment.id != autoHiddenId
+    LaunchedEffect(visible) {
+        if (!visible && focused) {
+            focused = false
+            latestOnFocusChanged(false)
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            if (focused) {
+                focused = false
+                latestOnFocusChanged(false)
+            }
+        }
+    }
+
+    val canAutoFocus = visible && isTvDevice && !localOsdInteractive
+    var wasAutoFocusable by remember { mutableStateOf(false) }
+    var wasVisible by remember { mutableStateOf(false) }
+    LaunchedEffect(visible, canAutoFocus, isTvDevice, localOsdInteractive) {
+        if (canAutoFocus && !wasAutoFocusable) {
+            delay(50L)
+            runCatching { skipFocus.requestFocus() }
+        } else if (!visible && wasVisible && isTvDevice && !localOsdInteractive) {
+            runCatching { restoreSurfaceFocus?.requestFocus() }
+        }
+        wasAutoFocusable = canAutoFocus
+        wasVisible = visible
+    }
+
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = modifier,
+    ) {
+        val seg = segment ?: return@AnimatedVisibility
+        val label = stringResource(
+            if (seg.type == MediaSegmentType.OUTRO) Res.string.player_skip_credits else Res.string.player_skip_intro,
+        )
+        val confirmArmed = remember(seg.id) { BooleanArray(1) }
+        DialbirdActionPill(
+            label = label,
+            selected = true,
+            accentTint = PlayerAccent,
+            modifier = Modifier.onKeyEvent { ev ->
+                if (!isConfirmKey(ev.key)) return@onKeyEvent false
+                when (ev.type) {
+                    KeyEventType.KeyDown -> {
+                        if (ev.dialbirdRepeatCount == 0) confirmArmed[0] = true
+                        true
+                    }
+                    KeyEventType.KeyUp -> {
+                        val fire = confirmArmed[0] && !ev.dialbirdIsCanceled
+                        confirmArmed[0] = false
+                        if (fire) onSkipSegment()
+                        true
+                    }
+                    else -> false
+                }
+            },
+            focusRequester = skipFocus,
+            onPillFocusChanged = { nowFocused ->
+                focused = nowFocused
+                if (!nowFocused) confirmArmed[0] = false
+                latestOnFocusChanged(nowFocused)
+            },
+            onClick = onSkipSegment,
+        )
+    }
+}

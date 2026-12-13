@@ -27,11 +27,20 @@ import com.dialbird.shared.ui.generated.resources.common_open_file
 import com.dialbird.shared.ui.generated.resources.common_save
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.stringResource
 import java.io.File
+import java.io.FilenameFilter
+import java.nio.file.Files
+import java.nio.file.attribute.AclEntry
+import java.nio.file.attribute.AclEntryPermission
+import java.nio.file.attribute.AclEntryType
+import java.nio.file.attribute.AclFileAttributeView
+import java.nio.file.attribute.PosixFilePermissions
 
 val LocalDesktopPrimaryWindow = androidx.compose.runtime.staticCompositionLocalOf<java.awt.Window?> { null }
 
@@ -71,6 +80,7 @@ private class JvmBackRegistry {
 
     fun dispatchBack(): Boolean {
         val target = stack.lastOrNull { it.enabled } ?: return false
+        resetJvmBackKeyRepeatState()
         target.onBack()
         return true
     }
@@ -94,6 +104,9 @@ actual fun PlatformBackHandler(enabled: Boolean, onBack: () -> Unit) {
 @Composable
 actual fun ProvidePlatformBackHost(content: @Composable () -> Unit) {
     val registry = remember { JvmBackRegistry() }
+    DisposableEffect(registry) {
+        onDispose { resetJvmKeyRepeatState() }
+    }
     CompositionLocalProvider(LocalJvmBackRegistry provides registry) {
         content()
     }
@@ -106,6 +119,7 @@ actual fun Modifier.dialbirdPlatformBackDispatch(): Modifier = composed {
     } else {
         var backArmed by remember { mutableStateOf(false) }
         onPreviewKeyEvent { ev ->
+            observeJvmKeyUp(ev)
             if (!ev.isBackOrEscapeKey()) return@onPreviewKeyEvent false
             val repeatCount = ev.dialbirdRepeatCount
             when (ev.type) {
@@ -210,8 +224,51 @@ actual fun PlatformRepeatWhileStarted(
     block: suspend () -> Unit,
 ) {
     val latestBlock by rememberUpdatedState(block)
-    LaunchedEffect(key1, key2, key3) {
-        latestBlock()
+    val window = LocalDesktopPrimaryWindow.current
+    val startedFlow = remember(window) {
+        val initiallyActive = when (window) {
+            is java.awt.Frame -> (window.extendedState and java.awt.Frame.ICONIFIED) == 0
+            else -> true
+        }
+        MutableStateFlow(initiallyActive)
+    }
+    DisposableEffect(window, startedFlow) {
+        if (window == null) {
+            startedFlow.value = true
+            return@DisposableEffect onDispose { }
+        }
+        val listener = object : java.awt.event.WindowAdapter() {
+            override fun windowOpened(event: java.awt.event.WindowEvent) {
+                startedFlow.value = true
+            }
+
+            override fun windowDeiconified(event: java.awt.event.WindowEvent) {
+                startedFlow.value = true
+            }
+
+            override fun windowIconified(event: java.awt.event.WindowEvent) {
+                startedFlow.value = false
+            }
+
+            override fun windowClosing(event: java.awt.event.WindowEvent) {
+                startedFlow.value = false
+            }
+
+            override fun windowClosed(event: java.awt.event.WindowEvent) {
+                startedFlow.value = false
+            }
+        }
+        window.addWindowListener(listener)
+        onDispose {
+            window.removeWindowListener(listener)
+        }
+    }
+    LaunchedEffect(startedFlow, key1, key2, key3) {
+        startedFlow.collectLatest { isStarted ->
+            if (isStarted) {
+                latestBlock()
+            }
+        }
     }
 }
 
@@ -230,17 +287,104 @@ internal fun desktopOsLabel(osName: String?, osVersion: String?, javaVersion: St
     return if (jvm != null) "$os (JVM $jvm)" else os
 }
 
+internal fun mimeTypesToAllowedExtensions(mimeTypes: Array<String>): Set<String>? {
+    if (mimeTypes.isEmpty()) return null
+    val exts = LinkedHashSet<String>()
+    for (raw in mimeTypes) {
+        val mime = raw.trim().lowercase()
+        if (mime.isEmpty() || mime == "*/*" || mime == "application/octet-stream") return null
+        when (mime) {
+            "application/json", "text/json" -> exts.add(".json")
+            "audio/x-mpegurl", "application/vnd.apple.mpegurl", "audio/mpegurl", "application/x-mpegurl" -> {
+                exts.add(".m3u")
+                exts.add(".m3u8")
+            }
+            "text/plain" -> {
+                exts.add(".txt")
+                exts.add(".m3u")
+                exts.add(".m3u8")
+                exts.add(".json")
+            }
+            "application/xml", "text/xml" -> {
+                exts.add(".xml")
+                exts.add(".xmltv")
+            }
+            "application/gzip", "application/x-gzip" -> exts.add(".gz")
+            "application/x-xz" -> exts.add(".xz")
+            else -> if (mime.startsWith("text/")) {
+                exts.add(".txt")
+            } else {
+                return null
+            }
+        }
+    }
+    return exts.takeIf { it.isNotEmpty() }
+}
+
+internal fun writeOwnerOnlyTextFile(target: File, content: String) {
+    val path = target.toPath()
+    target.writeText(content, Charsets.UTF_8)
+    runCatching {
+        Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"))
+    }.onFailure {
+        runCatching {
+            val aclView = Files.getFileAttributeView(path, AclFileAttributeView::class.java)
+            if (aclView != null) {
+                val owner = Files.getOwner(path)
+                val ownerEntry = AclEntry.newBuilder()
+                    .setType(AclEntryType.ALLOW)
+                    .setPrincipal(owner)
+                    .setPermissions(
+                        AclEntryPermission.READ_DATA,
+                        AclEntryPermission.WRITE_DATA,
+                        AclEntryPermission.APPEND_DATA,
+                        AclEntryPermission.READ_NAMED_ATTRS,
+                        AclEntryPermission.WRITE_NAMED_ATTRS,
+                        AclEntryPermission.READ_ATTRIBUTES,
+                        AclEntryPermission.WRITE_ATTRIBUTES,
+                        AclEntryPermission.DELETE,
+                        AclEntryPermission.READ_ACL,
+                        AclEntryPermission.WRITE_ACL,
+                        AclEntryPermission.SYNCHRONIZE,
+                    )
+                    .build()
+                aclView.acl = listOf(ownerEntry)
+            }
+        }
+        runCatching {
+            target.setReadable(false, false)
+            target.setWritable(false, false)
+            target.setReadable(true, true)
+            target.setWritable(true, true)
+        }
+    }
+}
+
 private suspend fun chooseDocument(
     window: java.awt.Window?,
     suggestedName: String?,
     title: String,
+    mimeTypes: Array<String> = emptyArray(),
 ): File? = withContext(Dispatchers.Main) {
     if (java.awt.GraphicsEnvironment.isHeadless()) return@withContext null
     val save = suggestedName != null
-    val dialog = java.awt.FileDialog(window as? java.awt.Frame, title,
-        if (save) java.awt.FileDialog.SAVE else java.awt.FileDialog.LOAD)
+    val mode = if (save) java.awt.FileDialog.SAVE else java.awt.FileDialog.LOAD
+    val dialog = when (window) {
+        is java.awt.Frame -> java.awt.FileDialog(window, title, mode)
+        is java.awt.Dialog -> java.awt.FileDialog(window, title, mode)
+        else -> java.awt.FileDialog(null as java.awt.Frame?, title, mode)
+    }
     try {
         dialog.file = suggestedName
+        if (!save) {
+            val allowedExts = mimeTypesToAllowedExtensions(mimeTypes)
+            if (allowedExts != null) {
+                dialog.filenameFilter = FilenameFilter { _, name ->
+                    val lower = name.lowercase()
+                    allowedExts.any { lower.endsWith(it) }
+                }
+            }
+        }
         dialog.isVisible = true
         dialog.file?.let { File(dialog.directory, it) }
     } finally {
@@ -256,21 +400,29 @@ actual fun rememberPlatformSaveTextDocumentLauncher(
     val latestOnResult by rememberUpdatedState(onResult)
     val window = LocalDesktopPrimaryWindow.current
     val latestTitle by rememberUpdatedState(stringResource(Res.string.common_save))
+    val inFlight = remember { mutableStateOf(false) }
     return remember(window, scope) {
         { suggestedFileName: String, content: String ->
-            scope.launch {
-                val target = chooseDocument(window, suggestedFileName, latestTitle)
-                if (target == null) {
-                    // D-39: a dismissed file dialog is a cancellation, not a write failure.
-                    latestOnResult(DocumentSaveOutcome.CANCELLED)
-                } else {
-                    val ok = withContext(Dispatchers.IO) {
-                        runCatching {
-                            target.writeText(content, Charsets.UTF_8)
-                            true
-                        }.getOrDefault(false)
+            if (!inFlight.value) {
+                inFlight.value = true
+                scope.launch {
+                    try {
+                        val target = chooseDocument(window, suggestedFileName, latestTitle)
+                        if (target == null) {
+                            // D-39: a dismissed file dialog is a cancellation, not a write failure.
+                            latestOnResult(DocumentSaveOutcome.CANCELLED)
+                        } else {
+                            val ok = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    writeOwnerOnlyTextFile(target, content)
+                                    true
+                                }.getOrDefault(false)
+                            }
+                            latestOnResult(if (ok) DocumentSaveOutcome.SAVED else DocumentSaveOutcome.FAILED)
+                        }
+                    } finally {
+                        inFlight.value = false
                     }
-                    latestOnResult(if (ok) DocumentSaveOutcome.SAVED else DocumentSaveOutcome.FAILED)
                 }
             }
         }
@@ -282,16 +434,27 @@ actual fun rememberPlatformOpenTextDocumentLauncher(
     maxBytes: Int,
     onResult: (String?) -> Unit,
 ): (mimeTypes: Array<String>) -> Unit {
+    val latestOnResult by rememberUpdatedState(onResult)
+    return rememberPlatformOpenTextDocumentResultLauncher(maxBytes) { result ->
+        latestOnResult(result.content)
+    }
+}
+
+@Composable
+actual fun rememberPlatformOpenTextDocumentResultLauncher(
+    maxBytes: Int,
+    onResult: (DocumentOpenResult) -> Unit,
+): (mimeTypes: Array<String>) -> Unit {
     val scope = rememberCoroutineScope()
     val latestOnResult by rememberUpdatedState(onResult)
     val window = LocalDesktopPrimaryWindow.current
     val latestTitle by rememberUpdatedState(stringResource(Res.string.common_open_file))
     return remember(window, scope, maxBytes) {
-        { _: Array<String> ->
+        { mimeTypes: Array<String> ->
             scope.launch {
-                val target = chooseDocument(window, null, latestTitle)
+                val target = chooseDocument(window, null, latestTitle, mimeTypes)
                 if (target == null) {
-                    latestOnResult(null)
+                    latestOnResult(DocumentOpenResult(DocumentOpenOutcome.CANCELLED, null))
                 } else {
                     val text = withContext(Dispatchers.IO) {
                         runCatching {
@@ -302,7 +465,11 @@ actual fun rememberPlatformOpenTextDocumentLauncher(
                             }
                         }.getOrNull()
                     }
-                    latestOnResult(text)
+                    if (text != null) {
+                        latestOnResult(DocumentOpenResult(DocumentOpenOutcome.LOADED, text))
+                    } else {
+                        latestOnResult(DocumentOpenResult(DocumentOpenOutcome.FAILED, null))
+                    }
                 }
             }
         }
@@ -318,9 +485,9 @@ actual fun rememberPlatformOpenDocumentUriLauncher(
     val window = LocalDesktopPrimaryWindow.current
     val latestTitle by rememberUpdatedState(stringResource(Res.string.common_open_file))
     return remember(window, scope) {
-        { _: Array<String> ->
+        { mimeTypes: Array<String> ->
             scope.launch {
-                val target = chooseDocument(window, null, latestTitle)
+                val target = chooseDocument(window, null, latestTitle, mimeTypes)
                 if (target == null) {
                     latestOnResult(null)
                 } else {

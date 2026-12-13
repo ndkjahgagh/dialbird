@@ -19,15 +19,14 @@ credential_guard:
   image: alpine:3.20
   script:
     - apk add --no-cache git python3
-    - python3 android/scripts/ci_guards.py credentials
+    - python3 -B android/scripts/ci_guards.py credentials
 
 lgpl_and_locale_guard:
   stage: guard
   image: python:3.12-slim
   script:
-    - python3 android/scripts/ci_guards.py static
-    - python3 -B android/scripts/test_publish_armv7_generation.py
-    - python3 -B android/scripts/test_linux_native_closure.py
+    - python3 -B android/scripts/ci_guards.py static
+    - python3 -B -m unittest discover -s android/scripts -p 'test_*.py'
     - python3 -B -m unittest discover -s windows/scripts -p 'test_verify_windows_lgpl_release.py'
     - python3 -B windows/scripts/verify_windows_lgpl_release.py --verify-local --allow-missing-dll
 
@@ -77,8 +76,8 @@ gradle_verify:
         :app:compileDebugAndroidTestKotlin \
         :app:minifyReleaseWithR8
     - cd ..
-    - python3 android/scripts/ci_guards.py post-build
-    - python3 android/scripts/verify-release-media.py android/app/libs/libmpv-lgpl-0.41.0-3.aar android/app/build/outputs/apk/debug/*.apk
+    - python3 -B android/scripts/ci_guards.py post-build
+    - python3 -B android/scripts/verify-release-media.py android/app/libs/libmpv-lgpl-0.41.0-3.aar android/app/build/outputs/apk/debug/*.apk
   artifacts:
     when: always
     expire_in: 14 days
@@ -262,9 +261,8 @@ desktop_linux_package:
   stage: package
   image: eclipse-temurin:17-jdk-jammy
   rules:
+    # Fail-closed enforcement on release tags (`VP1-OPS-10`); manual only for ad-hoc web runs.
     - if: $CI_COMMIT_TAG =~ /^v/
-      when: manual
-      allow_failure: true
     - if: $CI_PIPELINE_SOURCE == "web"
       when: manual
       allow_failure: true
@@ -354,9 +352,8 @@ desktop_linux_rpm_fedora:
     - job: desktop_linux_package
       artifacts: true
   rules:
+    # Fail-closed enforcement on release tags (`VP1-OPS-10`); manual only for ad-hoc web runs.
     - if: $CI_COMMIT_TAG =~ /^v/
-      when: manual
-      allow_failure: true
     - if: $CI_PIPELINE_SOURCE == "web"
       when: manual
       allow_failure: true
@@ -429,8 +426,8 @@ apple_self_hosted_macos:
     - cd ../apple && xcodegen generate
     - xcodebuild -version
     - |
-      eval "$(python3 - <<'PY'
-      import json, subprocess, sys
+      SIM_IDS="$(python3 -B - <<'PY'
+      import json, re, subprocess, sys
       raw = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"])
       devices = json.loads(raw).get("devices", {})
       ios_id = ""
@@ -444,12 +441,17 @@ apple_self_hosted_macos:
                   ios_id = dev["udid"]
               if "tvOS" in runtime and "Apple TV" in name and not tvos_id:
                   tvos_id = dev["udid"]
-      if not ios_id or not tvos_id:
-          sys.exit("Missing iOS or tvOS simulator runtime on self-hosted macOS runner")
-      print(f"IOS_SIM_ID={ios_id}")
-      print(f"TVOS_SIM_ID={tvos_id}")
+      uuid_re = re.compile(r"^[0-9A-Fa-f-]{8,64}$")
+      if not ios_id or not tvos_id or not uuid_re.fullmatch(ios_id) or not uuid_re.fullmatch(tvos_id):
+          sys.exit("Missing or invalid iOS/tvOS simulator UDID on self-hosted macOS runner")
+      print(f"{ios_id}\t{tvos_id}")
       PY
       )"
+      IFS=$'\t' read -r IOS_SIM_ID TVOS_SIM_ID <<< "$SIM_IDS"
+      if [ -z "$IOS_SIM_ID" ] || [ -z "$TVOS_SIM_ID" ]; then
+        echo "ERROR: Failed to resolve simulator UDIDs"
+        exit 1
+      fi
       xcodebuild test -project Dialbird.xcodeproj -scheme Dialbird-iOS -sdk iphonesimulator -destination "platform=iOS Simulator,id=${IOS_SIM_ID}" CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO
       xcodebuild test -project Dialbird.xcodeproj -scheme Dialbird-tvOS -sdk appletvsimulator -destination "platform=tvOS Simulator,id=${TVOS_SIM_ID}" CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO
 
@@ -466,18 +468,43 @@ gitlab_release:
     - job: apple_static_verify
     - job: apple_self_hosted_macos
     - job: desktop_linux_package
-      optional: true
       artifacts: true
+    - job: desktop_linux_rpm_fedora
   script:
     - |
+      set -eu
+      mkdir -p release-artifacts
+      deb_file="$(find android/app-desktop/build/compose/binaries/main/deb -maxdepth 2 -name '*.deb' 2>/dev/null | head -n 1 || true)"
+      rpm_file="$(find android/app-desktop/build/compose/binaries/main/rpm -maxdepth 2 -name '*.rpm' 2>/dev/null | head -n 1 || true)"
+      if [ -z "$deb_file" ] || [ -z "$rpm_file" ]; then
+        echo "ERROR: Verified Linux .deb and .rpm packages are required for tag release ${CI_COMMIT_TAG}"
+        exit 1
+      fi
+      cp "$deb_file" release-artifacts/
+      cp "$rpm_file" release-artifacts/
+      if [ -d "android/app-desktop/build/compose/binaries/main/app" ]; then
+        tar -czf "release-artifacts/Dialbird-${CI_COMMIT_TAG}-Linux-x64.tar.gz" -C android/app-desktop/build/compose/binaries/main/app .
+      fi
+      (cd release-artifacts && sha256sum * > SHA256SUMS.txt)
+      cat release-artifacts/SHA256SUMS.txt
       echo "Publishing GitLab release ${CI_COMMIT_TAG} at ${CI_PROJECT_URL}/-/releases"
+  artifacts:
+    expire_in: 90 days
+    paths:
+      - release-artifacts/
   release:
     tag_name: "$CI_COMMIT_TAG"
     name: "Dialbird ${CI_COMMIT_TAG}"
     description: |
-      Dialbird ${CI_COMMIT_TAG} passed the Gradle, Apple static, native iOS and tvOS simulator, LGPL, locale, and credential checks on GitLab CI. Linux packages are available on provisioned runners.
+      Dialbird ${CI_COMMIT_TAG} passed Gradle, Apple static, native iOS/tvOS simulator, Linux .deb/.rpm closure + Fedora install verification, LGPL, 7-locale parity, and credential checks on GitLab CI.
       Releases page: https://gitlab.com/dialbird-app/dialbird/-/releases
     assets:
       links:
-        - name: "CI Verification Artifacts (Debug APK, Test & Lint Reports)"
+        - name: "Verified Linux Desktop Packages (.deb, .rpm, .tar.gz) & SHA256SUMS.txt"
+          url: "${CI_PROJECT_URL}/-/jobs/artifacts/${CI_COMMIT_TAG}/browse/release-artifacts?job=gitlab_release"
+        - name: "SHA256SUMS.txt"
+          url: "${CI_PROJECT_URL}/-/jobs/artifacts/${CI_COMMIT_TAG}/raw/release-artifacts/SHA256SUMS.txt?job=gitlab_release"
+        - name: "Gradle Verification Reports (Test, Lint & Debug APK)"
           url: "${CI_PROJECT_URL}/-/jobs/artifacts/${CI_COMMIT_TAG}/browse?job=gradle_verify"
+        - name: "LGPL Native Notices & Inventories"
+          url: "${CI_PROJECT_URL}/-/tree/${CI_COMMIT_TAG}/android/app-desktop/src/main/resources/licenses"

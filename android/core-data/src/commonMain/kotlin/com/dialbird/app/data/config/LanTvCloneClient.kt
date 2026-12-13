@@ -61,6 +61,7 @@ object LanTvCloneClient : LanTvCloneClientBase() {
     const val DISCOVERY_QUERY = "DIALBIRD_CLONE_DISCOVER_V1"
     const val DISCOVERY_REPLY_PREFIX = "DIALBIRD_CLONE_HERE_V1|"
     const val MIN_FINGERPRINT_HEX_CHARS = 32
+    const val FULL_SHA256_HEX_CHARS = 64
 
     /** Hex length of the visual Security Code from [formatVisualVerificationCode] (80 bits). */
     const val SAS_HEX_CHARS = 20
@@ -88,7 +89,8 @@ object LanTvCloneClient : LanTvCloneClientBase() {
      */
     fun formatVisualVerificationCode(certSha256ColonHex: String): String {
         val norm = normalizeFingerprintHex(certSha256ColonHex)
-        if (norm.length < MIN_FINGERPRINT_HEX_CHARS) return ""
+        // P2-28: Require exact 64-hex (256-bit) SHA-256 fingerprint so 128-bit prefixes never diverge from full certs.
+        if (norm.length != FULL_SHA256_HEX_CHARS) return ""
         val digest = PlatformCrypto.sha256("DIALBIRD_SAS_V1:$norm".encodeToByteArray())
         return buildString(20) {
             for (i in 0 until 10) {

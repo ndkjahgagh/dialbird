@@ -35,6 +35,11 @@ class SavedGuideSearches internal constructor(
     private val prefs: PreferencesStore,
     private val state: () -> MainUiState,
 ) {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        coerceInputValues = true
+    }
+
     fun allowed(owner: String): Boolean = state().let {
         owner.isNotBlank() && it.activeProfile.id == owner && !it.isProfileSelectionRequired &&
             !it.isProfilePickerVisible && !it.isMutationRestricted && !it.effectiveParentRules.restricted
@@ -42,28 +47,40 @@ class SavedGuideSearches internal constructor(
 
     private fun key(owner: String) = "guide_searches_v1_$owner"
 
+    private fun SavedGuideSearch.normalized(): SavedGuideSearch =
+        copy(name = name.trim(), query = query.trim(), category = category.trim())
+
+    private fun sameAs(a: SavedGuideSearch, b: SavedGuideSearch): Boolean =
+        a.name.trim().equals(b.name.trim(), ignoreCase = true) &&
+            a.query.trim().equals(b.query.trim(), ignoreCase = true) &&
+            a.category.trim().equals(b.category.trim(), ignoreCase = true) &&
+            a.time == b.time &&
+            a.excludeRecorded == b.excludeRecorded
+
     fun list(owner: String): List<SavedGuideSearch> {
         if (!allowed(owner)) return emptyList()
         val raw = prefs.getString(key(owner)) ?: return emptyList()
-        return runCatching { Json.decodeFromString<List<SavedGuideSearch>>(raw) }.getOrDefault(emptyList())
-            .filter { it.valid() }.distinctBy { it.name.lowercase() }.take(MAX_COUNT)
+        return runCatching { json.decodeFromString<List<SavedGuideSearch>>(raw) }.getOrDefault(emptyList())
+            .filter { it.valid() }.distinctBy { it.name.trim().lowercase() }.take(MAX_COUNT)
     }
 
     fun save(owner: String, search: SavedGuideSearch): Boolean {
         if (!allowed(owner) || !search.valid()) return false
-        val clean = search.copy(name = search.name.trim(), query = search.query.trim(), category = search.category.trim())
-        val next = listOf(clean) + list(owner).filterNot { it.name.equals(clean.name, ignoreCase = true) }
+        val clean = search.normalized()
+        val next = listOf(clean) + list(owner).filterNot { it.name.trim().equals(clean.name, ignoreCase = true) }
         if (next.size > MAX_COUNT) return false
-        return prefs.edit { putString(key(owner), Json.encodeToString(next)) }
+        return prefs.edit { putString(key(owner), json.encodeToString(next)) }
     }
 
     fun remove(owner: String, search: SavedGuideSearch): Boolean {
         if (!allowed(owner)) return false
         val current = list(owner)
-        if (search !in current) return false
-        val next = current - search
+        val next = current.filterNot { existing ->
+            existing == search || sameAs(existing, search)
+        }
+        if (next.size == current.size) return false
         return prefs.edit {
-            if (next.isEmpty()) remove(key(owner)) else putString(key(owner), Json.encodeToString(next))
+            if (next.isEmpty()) remove(key(owner)) else putString(key(owner), json.encodeToString(next))
         }
     }
 
@@ -77,14 +94,47 @@ internal class GuideProgramFilter(
     localAllowed: (Recording) -> Boolean = { true },
     serverAllowed: (DispatcharrServerRecording) -> Boolean = { true },
 ) {
-    private val recordings = if (search.excludeRecorded) state.recordings.filter {
-        (it.status == Recording.SCHEDULED || it.status == Recording.ACTIVE ||
-            it.status == Recording.COMPLETE || it.status == Recording.PARTIAL) && localAllowed(it)
-    } else emptyList()
-    private val server = if (search.excludeRecorded) state.dispatcharrRecordings.filter {
-        (it.status == DispatcharrRecordingStatus.SCHEDULED || it.status == DispatcharrRecordingStatus.RECORDING ||
-            it.status == DispatcharrRecordingStatus.COMPLETED) && serverAllowed(it)
-    } else emptyList()
+    private val recordingsByChannelId: Map<String, List<Recording>>
+    private val recordingsByFeedKey: Map<String, List<Recording>>
+    private val serverBySourceAndChannelName: Map<Pair<String, String>, List<DispatcharrServerRecording>>
+
+    init {
+        if (search.excludeRecorded) {
+            val activeLocal = state.recordings.filter {
+                (it.status == Recording.SCHEDULED || it.status == Recording.ACTIVE ||
+                    it.status == Recording.COMPLETE || it.status == Recording.PARTIAL) && localAllowed(it)
+            }
+            val byCh = HashMap<String, MutableList<Recording>>()
+            val byFeed = HashMap<String, MutableList<Recording>>()
+            for (rec in activeLocal) {
+                if (rec.channelId.isNotBlank()) {
+                    byCh.getOrPut(rec.channelId) { ArrayList(2) }.add(rec)
+                }
+                if (rec.feedKey.isNotBlank()) {
+                    byFeed.getOrPut(rec.feedKey) { ArrayList(2) }.add(rec)
+                }
+            }
+            recordingsByChannelId = byCh
+            recordingsByFeedKey = byFeed
+
+            val activeServer = state.dispatcharrRecordings.filter {
+                (it.status == DispatcharrRecordingStatus.SCHEDULED || it.status == DispatcharrRecordingStatus.RECORDING ||
+                    it.status == DispatcharrRecordingStatus.COMPLETED) && serverAllowed(it)
+            }
+            val byServer = HashMap<Pair<String, String>, MutableList<DispatcharrServerRecording>>()
+            for (rec in activeServer) {
+                val normName = rec.channelName.trim().lowercase()
+                if (normName.isNotEmpty()) {
+                    byServer.getOrPut(rec.sourceId to normName) { ArrayList(2) }.add(rec)
+                }
+            }
+            serverBySourceAndChannelName = byServer
+        } else {
+            recordingsByChannelId = emptyMap()
+            recordingsByFeedKey = emptyMap()
+            serverBySourceAndChannelName = emptyMap()
+        }
+    }
 
     fun accepts(channel: ChannelEntity, program: EpgProgramEntity): Boolean {
         if (!program.category.contains(search.category, ignoreCase = true)) return false
@@ -98,15 +148,24 @@ internal class GuideProgramFilter(
         if (!search.excludeRecorded) return true
         // Ignore padding that just overlaps the neighbouring programme.
         val middle = program.startEpochSec + (program.endEpochSec - program.startEpochSec) / 2
-        if (recordings.any { rec ->
-                (rec.channelId == channel.channelId || (rec.feedKey.isNotBlank() && rec.feedKey == channel.canonicalKey)) &&
-                    middle * 1000L in rec.startMs until rec.endMs
-            }) return false
-        return server.none { rec ->
-            rec.sourceId == channel.sourceId && rec.channelName.isNotBlank() &&
-                rec.channelName.equals(channel.title, ignoreCase = true) &&
-                middle in rec.startEpochSec until rec.endEpochSec
+        val middleMs = middle * 1000L
+        if (recordingsByChannelId[channel.channelId].orEmpty().any { rec -> middleMs in rec.startMs until rec.endMs }) {
+            return false
         }
+        if (channel.canonicalKey.isNotBlank() &&
+            recordingsByFeedKey[channel.canonicalKey].orEmpty().any { rec -> middleMs in rec.startMs until rec.endMs }
+        ) {
+            return false
+        }
+        val normTitle = channel.title.trim().lowercase()
+        if (normTitle.isNotEmpty() &&
+            serverBySourceAndChannelName[channel.sourceId to normTitle].orEmpty().any { rec ->
+                middle in rec.startEpochSec until rec.endEpochSec
+            }
+        ) {
+            return false
+        }
+        return true
     }
 
     fun airingKey(hit: EpgSearchResult): Triple<String, Long, String> = Triple(

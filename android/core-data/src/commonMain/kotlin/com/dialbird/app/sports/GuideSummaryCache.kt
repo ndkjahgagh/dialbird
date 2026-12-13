@@ -4,9 +4,12 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 
 /** Keeps only the current and next programme for each channel between bounded Room reads. */
 class GuideSummaryCache(private val channels: List<ChannelEntity>) {
+    private val lock = SynchronizedObject()
     private val initialCap = ((channels.size * 4) / 3 + 1).coerceAtLeast(16)
     private val refreshTimes = HashMap<String, Long>(initialCap)
     private val summaries = HashMap<String, List<EpgProgramEntity>>(initialCap)
@@ -17,38 +20,57 @@ class GuideSummaryCache(private val channels: List<ChannelEntity>) {
     fun refresh(
         now: Long,
         load: (List<ChannelEntity>, Long, Long) -> Map<String, List<EpgProgramEntity>>,
-    ): Map<String, List<EpgProgramEntity>>? {
+    ): Map<String, List<EpgProgramEntity>>? = synchronized(lock) {
         val clockMovedBack = now < lastClock
-        lastClock = now
-        if (!clockMovedBack && now < nextRefresh) return null
+        if (!clockMovedBack && now < nextRefresh) {
+            lastClock = now
+            return@synchronized null
+        }
 
         val due = channels.filter { clockMovedBack || (refreshTimes[it.channelId] ?: Long.MIN_VALUE) <= now }
-        var changed = !emittedOnce
+        val stagedSummaries = HashMap<String, List<EpgProgramEntity>?>(due.size)
+        val stagedRefreshTimes = HashMap<String, Long>(due.size)
         for (batch in due.chunked(96)) {
             val rows = load(batch, now, now + SEARCH_HORIZON)
             for (channel in batch) {
                 val (current, next) = EpgSelectionPolicy.selectCurrentAndNext(rows[channel.channelId].orEmpty(), now)
                 if (current == null && next == null) {
-                    if (summaries.remove(channel.channelId) != null) changed = true
+                    stagedSummaries[channel.channelId] = null
                 } else {
-                    val nextList = listOfNotNull(
-                        current?.let { if (it.description.isEmpty() && it.normBlob.isEmpty()) it else it.copy(description = "", normBlob = "") },
-                        next?.let { if (it.description.isEmpty() && it.normBlob.isEmpty()) it else it.copy(description = "", normBlob = "") },
+                    stagedSummaries[channel.channelId] = listOfNotNull(
+                        current?.let(::stripForSummary),
+                        next?.let(::stripForSummary),
                     )
-                    if (summaries.put(channel.channelId, nextList) != nextList) changed = true
                 }
                 // During a gap, refill when the first future programme starts. For an empty
                 // guide, periodically check for rows entering the rolling search horizon.
                 val boundary = current?.endEpochSec ?: next?.startEpochSec ?: Long.MAX_VALUE
-                refreshTimes[channel.channelId] = if (next == null) minOf(now + 3600L, boundary) else boundary
+                stagedRefreshTimes[channel.channelId] = if (next == null) minOf(now + 3600L, boundary) else boundary
             }
         }
+
+        // Commit staged batch results atomically only after every load() batch succeeded.
+        var changed = !emittedOnce
+        for ((channelId, nextList) in stagedSummaries) {
+            if (nextList == null) {
+                if (summaries.remove(channelId) != null) changed = true
+            } else {
+                if (summaries.put(channelId, nextList) != nextList) changed = true
+            }
+        }
+        refreshTimes.putAll(stagedRefreshTimes)
+        lastClock = now
         nextRefresh = refreshTimes.values.minOrNull() ?: Long.MAX_VALUE
         emittedOnce = true
-        return if (changed) summaries.toMap() else null
+        if (changed) summaries.toMap() else null
     }
 
-    fun delayMillis(now: Long): Long = (nextRefresh - now).coerceIn(1L, 60L) * 1000L
+    fun delayMillis(now: Long): Long = synchronized(lock) {
+        val target = nextRefresh
+        if (target <= now) return@synchronized 1_000L
+        if (now <= 0L && target > Long.MAX_VALUE + now) return@synchronized 60_000L
+        (target - now).coerceIn(1L, 60L) * 1000L
+    }
 
     companion object {
         const val SEARCH_HORIZON = 18 * 3600L

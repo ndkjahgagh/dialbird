@@ -5,6 +5,7 @@ import com.dialbird.app.data.desktop.detectDesktopOs
 import com.sun.jna.Function
 import com.sun.jna.Memory
 import com.sun.jna.NativeLibrary
+import com.sun.jna.Platform
 import com.sun.jna.Pointer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -13,8 +14,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Cross-OS offscreen OpenGL context + FBO + double-buffered PBO readback abstraction
  * for `libmpv`'s `MPV_RENDER_API_TYPE_OPENGL` pipeline:
- * - Windows: [Win32GlContext] (WGL hidden HWND)
- * - Linux: [LinuxEglGlContext] (EGL offscreen pbuffer)
+ * - Windows: [Win32GlContext] (WGL message-only hidden HWND)
+ * - Linux: [LinuxEglGlContext] (EGL surfaceless Mesa / offscreen pbuffer)
  * - macOS: [MacOsCglGlContext] (CGL offscreen context)
  *
  * Returns `null` from [createOffscreen] when OpenGL/FBO/PBO is unavailable (e.g. headless VM/CI),
@@ -41,6 +42,8 @@ interface DesktopGlContext : AutoCloseable {
     ): Boolean
 
     companion object {
+        const val GL_NO_ERROR = 0
+        const val GL_OUT_OF_MEMORY = 0x0505
         const val GL_TEXTURE_2D = 0x0DE1
         const val GL_UNSIGNED_BYTE = 0x1401
         const val GL_RGBA = 0x1908
@@ -57,6 +60,9 @@ interface DesktopGlContext : AutoCloseable {
         const val GL_MAP_READ_BIT = 0x0001
         const val GL_PACK_ALIGNMENT = 0x0D05
 
+        internal fun glCallingConvention(isWindows: Boolean = Platform.isWindows()): Int =
+            if (isWindows) Function.ALT_CONVENTION else Function.C_CONVENTION
+
         fun createOffscreen(
             sharedContext: Pointer? = null,
             os: DesktopOs = detectDesktopOs(),
@@ -69,52 +75,179 @@ interface DesktopGlContext : AutoCloseable {
 }
 
 /**
- * Shared OpenGL FBO + double-buffered PBO readback pipeline used by [Win32GlContext],
- * [LinuxEglGlContext], and [MacOsCglGlContext]. Must only be invoked on the owning slot
- * render thread while the associated GL context is current.
+ * Low-level OpenGL function table used by [GlFboPboPipeline], enabling both native JNA bindings
+ * (with platform-correct calling convention) and deterministic unit testing of GL error paths and
+ * double-buffered PBO priming.
  */
-internal class GlFboPboPipeline(
+internal interface GlPipelineBindings {
+    val isComplete: Boolean
+    fun getError(): Int
+    fun genTextures(count: Int, outIds: Memory)
+    fun deleteTextures(count: Int, ids: Memory)
+    fun bindTexture(target: Int, texId: Int)
+    fun texParameteri(target: Int, pname: Int, param: Int)
+    fun texImage2D(target: Int, level: Int, internalFormat: Int, width: Int, height: Int, border: Int, format: Int, type: Int, pixels: Pointer?)
+    fun pixelStorei(pname: Int, param: Int)
+    fun readPixels(x: Int, y: Int, width: Int, height: Int, format: Int, type: Int, pixels: Pointer?)
+    fun genFramebuffers(count: Int, outIds: Memory)
+    fun bindFramebuffer(target: Int, fboId: Int)
+    fun framebufferTexture2D(target: Int, attachment: Int, texTarget: Int, texId: Int, level: Int)
+    fun checkFramebufferStatus(target: Int): Int
+    fun deleteFramebuffers(count: Int, ids: Memory)
+    fun genBuffers(count: Int, outIds: Memory)
+    fun deleteBuffers(count: Int, ids: Memory)
+    fun bindBuffer(target: Int, bufferId: Int)
+    fun bufferData(target: Int, size: Long, data: Pointer?, usage: Int)
+    fun mapBufferRange(target: Int, offset: Long, length: Long, access: Int): Pointer?
+    fun unmapBuffer(target: Int)
+}
+
+internal class JnaGlPipelineBindings(
     private val glLib: NativeLibrary,
     private val procResolver: (String) -> Pointer?,
-    private val makeCurrentFn: () -> Boolean,
-) {
+    private val callConv: Int = DesktopGlContext.glCallingConvention(),
+) : GlPipelineBindings {
     private fun resolveFn(name: String): Function? {
         val ptr = runCatching { procResolver(name) }.getOrNull()
         val addr = ptr?.let { Pointer.nativeValue(it) } ?: 0L
         if (addr > 3L || addr < -1L) {
-            return Function.getFunction(ptr)
+            return Function.getFunction(ptr, callConv)
         }
-        return runCatching { glLib.getFunction(name) }.getOrNull()
+        return runCatching { glLib.getFunction(name, callConv) }.getOrNull()
     }
 
-    private val glGenTextures = resolveFn("glGenTextures")
-    private val glDeleteTextures = resolveFn("glDeleteTextures")
-    private val glBindTexture = resolveFn("glBindTexture")
-    private val glTexParameteri = resolveFn("glTexParameteri")
-    private val glTexImage2D = resolveFn("glTexImage2D")
-    private val glPixelStorei = resolveFn("glPixelStorei")
-    private val glReadPixels = resolveFn("glReadPixels")
+    private val glGetErrorFn = resolveFn("glGetError")
+    private val glGenTexturesFn = resolveFn("glGenTextures")
+    private val glDeleteTexturesFn = resolveFn("glDeleteTextures")
+    private val glBindTextureFn = resolveFn("glBindTexture")
+    private val glTexParameteriFn = resolveFn("glTexParameteri")
+    private val glTexImage2DFn = resolveFn("glTexImage2D")
+    private val glPixelStoreiFn = resolveFn("glPixelStorei")
+    private val glReadPixelsFn = resolveFn("glReadPixels")
 
-    private val glGenFramebuffers = resolveFn("glGenFramebuffers")
-    private val glBindFramebuffer = resolveFn("glBindFramebuffer")
-    private val glFramebufferTexture2D = resolveFn("glFramebufferTexture2D")
-    private val glCheckFramebufferStatus = resolveFn("glCheckFramebufferStatus")
-    private val glDeleteFramebuffers = resolveFn("glDeleteFramebuffers")
+    private val glGenFramebuffersFn = resolveFn("glGenFramebuffers")
+    private val glBindFramebufferFn = resolveFn("glBindFramebuffer")
+    private val glFramebufferTexture2DFn = resolveFn("glFramebufferTexture2D")
+    private val glCheckFramebufferStatusFn = resolveFn("glCheckFramebufferStatus")
+    private val glDeleteFramebuffersFn = resolveFn("glDeleteFramebuffers")
 
-    private val glGenBuffers = resolveFn("glGenBuffers")
-    private val glDeleteBuffers = resolveFn("glDeleteBuffers")
-    private val glBindBuffer = resolveFn("glBindBuffer")
-    private val glBufferData = resolveFn("glBufferData")
-    private val glMapBufferRange = resolveFn("glMapBufferRange")
-    private val glUnmapBuffer = resolveFn("glUnmapBuffer")
+    private val glGenBuffersFn = resolveFn("glGenBuffers")
+    private val glDeleteBuffersFn = resolveFn("glDeleteBuffers")
+    private val glBindBufferFn = resolveFn("glBindBuffer")
+    private val glBufferDataFn = resolveFn("glBufferData")
+    private val glMapBufferRangeFn = resolveFn("glMapBufferRange")
+    private val glUnmapBufferFn = resolveFn("glUnmapBuffer")
 
-    val isReady: Boolean = listOf(
-        glGenTextures, glDeleteTextures, glBindTexture, glTexParameteri, glTexImage2D,
-        glPixelStorei, glReadPixels, glGenFramebuffers, glBindFramebuffer,
-        glFramebufferTexture2D, glCheckFramebufferStatus, glDeleteFramebuffers,
-        glGenBuffers, glDeleteBuffers, glBindBuffer,
-        glBufferData, glMapBufferRange, glUnmapBuffer,
+    override val isComplete: Boolean = listOf(
+        glGetErrorFn, glGenTexturesFn, glDeleteTexturesFn, glBindTextureFn, glTexParameteriFn,
+        glTexImage2DFn, glPixelStoreiFn, glReadPixelsFn, glGenFramebuffersFn, glBindFramebufferFn,
+        glFramebufferTexture2DFn, glCheckFramebufferStatusFn, glDeleteFramebuffersFn,
+        glGenBuffersFn, glDeleteBuffersFn, glBindBufferFn,
+        glBufferDataFn, glMapBufferRangeFn, glUnmapBufferFn,
     ).all { it != null }
+
+    override fun getError(): Int = glGetErrorFn?.invokeInt(emptyArray()) ?: DesktopGlContext.GL_NO_ERROR
+
+    override fun genTextures(count: Int, outIds: Memory) {
+        glGenTexturesFn!!.invoke(arrayOf(count, outIds))
+    }
+
+    override fun deleteTextures(count: Int, ids: Memory) {
+        glDeleteTexturesFn?.invoke(arrayOf(count, ids))
+    }
+
+    override fun bindTexture(target: Int, texId: Int) {
+        glBindTextureFn!!.invoke(arrayOf(target, texId))
+    }
+
+    override fun texParameteri(target: Int, pname: Int, param: Int) {
+        glTexParameteriFn!!.invoke(arrayOf(target, pname, param))
+    }
+
+    override fun texImage2D(
+        target: Int,
+        level: Int,
+        internalFormat: Int,
+        width: Int,
+        height: Int,
+        border: Int,
+        format: Int,
+        type: Int,
+        pixels: Pointer?,
+    ) {
+        glTexImage2DFn!!.invoke(arrayOf<Any?>(target, level, internalFormat, width, height, border, format, type, pixels))
+    }
+
+    override fun pixelStorei(pname: Int, param: Int) {
+        glPixelStoreiFn!!.invoke(arrayOf(pname, param))
+    }
+
+    override fun readPixels(x: Int, y: Int, width: Int, height: Int, format: Int, type: Int, pixels: Pointer?) {
+        glReadPixelsFn!!.invoke(arrayOf<Any?>(x, y, width, height, format, type, pixels))
+    }
+
+    override fun genFramebuffers(count: Int, outIds: Memory) {
+        glGenFramebuffersFn!!.invoke(arrayOf(count, outIds))
+    }
+
+    override fun bindFramebuffer(target: Int, fboId: Int) {
+        glBindFramebufferFn!!.invoke(arrayOf(target, fboId))
+    }
+
+    override fun framebufferTexture2D(target: Int, attachment: Int, texTarget: Int, texId: Int, level: Int) {
+        glFramebufferTexture2DFn!!.invoke(arrayOf(target, attachment, texTarget, texId, level))
+    }
+
+    override fun checkFramebufferStatus(target: Int): Int =
+        glCheckFramebufferStatusFn!!.invokeInt(arrayOf(target))
+
+    override fun deleteFramebuffers(count: Int, ids: Memory) {
+        glDeleteFramebuffersFn?.invoke(arrayOf(count, ids))
+    }
+
+    override fun genBuffers(count: Int, outIds: Memory) {
+        glGenBuffersFn!!.invoke(arrayOf(count, outIds))
+    }
+
+    override fun deleteBuffers(count: Int, ids: Memory) {
+        glDeleteBuffersFn?.invoke(arrayOf(count, ids))
+    }
+
+    override fun bindBuffer(target: Int, bufferId: Int) {
+        glBindBufferFn!!.invoke(arrayOf(target, bufferId))
+    }
+
+    override fun bufferData(target: Int, size: Long, data: Pointer?, usage: Int) {
+        glBufferDataFn!!.invoke(arrayOf<Any?>(target, size, data, usage))
+    }
+
+    override fun mapBufferRange(target: Int, offset: Long, length: Long, access: Int): Pointer? =
+        glMapBufferRangeFn!!.invokePointer(arrayOf<Any?>(target, offset, length, access))
+
+    override fun unmapBuffer(target: Int) {
+        glUnmapBufferFn!!.invoke(arrayOf(target))
+    }
+}
+
+/**
+ * Shared OpenGL FBO + double-buffered PBO readback pipeline used by [Win32GlContext],
+ * [LinuxEglGlContext], and [MacOsCglGlContext]. Must only be invoked on the owning slot
+ * render thread while the associated GL context is current.
+ */
+internal class GlFboPboPipeline internal constructor(
+    private val gl: GlPipelineBindings,
+    private val makeCurrentFn: () -> Boolean,
+) {
+    constructor(
+        glLib: NativeLibrary,
+        procResolver: (String) -> Pointer?,
+        makeCurrentFn: () -> Boolean,
+    ) : this(
+        gl = JnaGlPipelineBindings(glLib, procResolver),
+        makeCurrentFn = makeCurrentFn,
+    )
+
+    val isReady: Boolean = gl.isComplete
 
     private var fboId = 0
     private var texId = 0
@@ -122,6 +255,7 @@ internal class GlFboPboPipeline(
     private var width = 0
     private var height = 0
     private var writeIndex = 0
+    private var hasEmittedInitialFrame = false
     private var hasPrimedReadback = false
     private val idScratch = Memory(8)
     private val dstBufCache = HashMap<Long, Pair<Long, ByteBuffer>>(8)
@@ -142,66 +276,100 @@ internal class GlFboPboPipeline(
         forceImmediateNextFrame.set(true)
     }
 
+    private fun drainGlErrors(): Int {
+        var firstError = DesktopGlContext.GL_NO_ERROR
+        for (i in 0 until MAX_GL_ERROR_DRAIN_ITERS) {
+            val err = runCatching { gl.getError() }.getOrDefault(DesktopGlContext.GL_NO_ERROR)
+            if (err == DesktopGlContext.GL_NO_ERROR) break
+            if (firstError == DesktopGlContext.GL_NO_ERROR) {
+                firstError = err
+            }
+        }
+        return firstError
+    }
+
     fun ensureSize(w: Int, h: Int): Boolean {
         if (!isReady || !makeCurrentFn() || w <= 0 || h <= 0) return false
+        val byteSize = w.toLong() * h.toLong() * 4L
+        if (byteSize <= 0L || byteSize > Int.MAX_VALUE.toLong()) return false
         if (w == width && h == height && fboId != 0) return true
         releaseTargets()
 
-        idScratch.clear()
-        glGenTextures!!.invoke(arrayOf(1, idScratch))
-        texId = idScratch.getInt(0)
-        glBindTexture!!.invoke(arrayOf(DesktopGlContext.GL_TEXTURE_2D, texId))
-        glTexParameteri!!.invoke(arrayOf(DesktopGlContext.GL_TEXTURE_2D, DesktopGlContext.GL_TEXTURE_MIN_FILTER, DesktopGlContext.GL_LINEAR))
-        glTexParameteri.invoke(arrayOf(DesktopGlContext.GL_TEXTURE_2D, DesktopGlContext.GL_TEXTURE_MAG_FILTER, DesktopGlContext.GL_LINEAR))
-        glTexImage2D!!.invoke(
-            arrayOf<Any?>(
-                DesktopGlContext.GL_TEXTURE_2D,
-                0,
-                DesktopGlContext.GL_RGBA8,
-                w,
-                h,
-                0,
-                DesktopGlContext.GL_BGRA,
-                DesktopGlContext.GL_UNSIGNED_BYTE,
-                null,
-            ),
-        )
-        glBindTexture.invoke(arrayOf(DesktopGlContext.GL_TEXTURE_2D, 0))
+        // Clear any stale GL errors left by libmpv before validating our allocations.
+        drainGlErrors()
 
         idScratch.clear()
-        glGenFramebuffers!!.invoke(arrayOf(1, idScratch))
-        fboId = idScratch.getInt(0)
-        glBindFramebuffer!!.invoke(arrayOf(DesktopGlContext.GL_FRAMEBUFFER, fboId))
-        glFramebufferTexture2D!!.invoke(
-            arrayOf(
-                DesktopGlContext.GL_FRAMEBUFFER,
-                DesktopGlContext.GL_COLOR_ATTACHMENT0,
-                DesktopGlContext.GL_TEXTURE_2D,
-                texId,
-                0,
-            ),
+        gl.genTextures(1, idScratch)
+        texId = idScratch.getInt(0)
+        if (texId == 0) {
+            releaseTargets()
+            return false
+        }
+        gl.bindTexture(DesktopGlContext.GL_TEXTURE_2D, texId)
+        gl.texParameteri(DesktopGlContext.GL_TEXTURE_2D, DesktopGlContext.GL_TEXTURE_MIN_FILTER, DesktopGlContext.GL_LINEAR)
+        gl.texParameteri(DesktopGlContext.GL_TEXTURE_2D, DesktopGlContext.GL_TEXTURE_MAG_FILTER, DesktopGlContext.GL_LINEAR)
+        gl.texImage2D(
+            DesktopGlContext.GL_TEXTURE_2D,
+            0,
+            DesktopGlContext.GL_RGBA8,
+            w,
+            h,
+            0,
+            DesktopGlContext.GL_BGRA,
+            DesktopGlContext.GL_UNSIGNED_BYTE,
+            null,
         )
-        val status = glCheckFramebufferStatus!!.invokeInt(arrayOf(DesktopGlContext.GL_FRAMEBUFFER))
-        glBindFramebuffer.invoke(arrayOf(DesktopGlContext.GL_FRAMEBUFFER, 0))
-        if (status != DesktopGlContext.GL_FRAMEBUFFER_COMPLETE) {
+        gl.bindTexture(DesktopGlContext.GL_TEXTURE_2D, 0)
+        if (drainGlErrors() != DesktopGlContext.GL_NO_ERROR) {
             releaseTargets()
             return false
         }
 
         idScratch.clear()
-        glGenBuffers!!.invoke(arrayOf(2, idScratch))
+        gl.genFramebuffers(1, idScratch)
+        fboId = idScratch.getInt(0)
+        if (fboId == 0) {
+            releaseTargets()
+            return false
+        }
+        gl.bindFramebuffer(DesktopGlContext.GL_FRAMEBUFFER, fboId)
+        gl.framebufferTexture2D(
+            DesktopGlContext.GL_FRAMEBUFFER,
+            DesktopGlContext.GL_COLOR_ATTACHMENT0,
+            DesktopGlContext.GL_TEXTURE_2D,
+            texId,
+            0,
+        )
+        val status = gl.checkFramebufferStatus(DesktopGlContext.GL_FRAMEBUFFER)
+        gl.bindFramebuffer(DesktopGlContext.GL_FRAMEBUFFER, 0)
+        if (status != DesktopGlContext.GL_FRAMEBUFFER_COMPLETE || drainGlErrors() != DesktopGlContext.GL_NO_ERROR) {
+            releaseTargets()
+            return false
+        }
+
+        idScratch.clear()
+        gl.genBuffers(2, idScratch)
         pboIds[0] = idScratch.getInt(0)
         pboIds[1] = idScratch.getInt(4)
-        val byteSize = w.toLong() * h.toLong() * 4L
-        for (pbo in pboIds) {
-            glBindBuffer!!.invoke(arrayOf(DesktopGlContext.GL_PIXEL_PACK_BUFFER, pbo))
-            glBufferData!!.invoke(arrayOf<Any?>(DesktopGlContext.GL_PIXEL_PACK_BUFFER, byteSize, null, DesktopGlContext.GL_STREAM_READ))
+        if (pboIds[0] == 0 || pboIds[1] == 0) {
+            releaseTargets()
+            return false
         }
-        glBindBuffer!!.invoke(arrayOf(DesktopGlContext.GL_PIXEL_PACK_BUFFER, 0))
+        for (pbo in pboIds) {
+            gl.bindBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER, pbo)
+            gl.bufferData(DesktopGlContext.GL_PIXEL_PACK_BUFFER, byteSize, null, DesktopGlContext.GL_STREAM_READ)
+            if (drainGlErrors() != DesktopGlContext.GL_NO_ERROR) {
+                gl.bindBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER, 0)
+                releaseTargets()
+                return false
+            }
+        }
+        gl.bindBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER, 0)
 
         width = w
         height = h
         writeIndex = 0
+        hasEmittedInitialFrame = false
         hasPrimedReadback = false
         return true
     }
@@ -215,10 +383,10 @@ internal class GlFboPboPipeline(
         if (!isReady || !makeCurrentFn()) return false
         if (!ensureSize(w, h)) return false
 
-        glBindFramebuffer!!.invoke(arrayOf(DesktopGlContext.GL_FRAMEBUFFER, fboId))
+        gl.bindFramebuffer(DesktopGlContext.GL_FRAMEBUFFER, fboId)
         val rendered = renderIntoFbo(fboId)
         if (!rendered) {
-            glBindFramebuffer.invoke(arrayOf(DesktopGlContext.GL_FRAMEBUFFER, 0))
+            gl.bindFramebuffer(DesktopGlContext.GL_FRAMEBUFFER, 0)
             return false
         }
 
@@ -226,31 +394,53 @@ internal class GlFboPboPipeline(
         val currentPbo = pboIds[writeIndex]
         val prevPbo = pboIds[1 - writeIndex]
 
-        glPixelStorei!!.invoke(arrayOf(DesktopGlContext.GL_PACK_ALIGNMENT, 4))
-        glBindBuffer!!.invoke(arrayOf(DesktopGlContext.GL_PIXEL_PACK_BUFFER, currentPbo))
-        glReadPixels!!.invoke(
-            arrayOf<Any?>(0, 0, w, h, DesktopGlContext.GL_BGRA, DesktopGlContext.GL_UNSIGNED_BYTE, null),
-        )
-        glBindFramebuffer.invoke(arrayOf(DesktopGlContext.GL_FRAMEBUFFER, 0))
+        gl.pixelStorei(DesktopGlContext.GL_PACK_ALIGNMENT, 4)
+        gl.bindBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER, currentPbo)
+        gl.readPixels(0, 0, w, h, DesktopGlContext.GL_BGRA, DesktopGlContext.GL_UNSIGNED_BYTE, null)
+        gl.bindFramebuffer(DesktopGlContext.GL_FRAMEBUFFER, 0)
 
-        // Drain currentPbo immediately when paused, on explicit paused-seek/step flush, or on frame 0 after resize.
         val forced = forceImmediateNextFrame.getAndSet(false)
-        val immediate = immediateReadbackMode || forced || !hasPrimedReadback
-        val readPbo = selectReadPbo(
-            currentPbo = currentPbo,
-            prevPbo = prevPbo,
+        val immediate = immediateReadbackMode || forced
+        val action = decideReadbackAction(
+            hasEmittedInitialFrame = hasEmittedInitialFrame,
             hasPrimedReadback = hasPrimedReadback,
             immediate = immediate,
         )
-        hasPrimedReadback = !immediateReadbackMode
-        writeIndex = 1 - writeIndex
+        when (action) {
+            ReadbackAction.PRIME_ONLY_SKIP_READ -> {
+                // Frame 0 (or an immediate seek/pause frame) already drained the previous PBO;
+                // currentPbo now holds a fresh unread frame for the next async double-buffered tick.
+                gl.bindBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER, 0)
+                hasPrimedReadback = true
+                writeIndex = 1 - writeIndex
+                return false
+            }
+            ReadbackAction.READ_CURRENT_IMMEDIATE -> {
+                hasEmittedInitialFrame = true
+                // currentPbo is drained right now, so no unread frame remains queued in the PBO ring.
+                hasPrimedReadback = false
+                writeIndex = 1 - writeIndex
+                return mapAndCopyPbo(currentPbo, dstNativePtr, byteSize)
+            }
+            ReadbackAction.READ_PREV_ASYNC -> {
+                // prevPbo holds an unread frame from the previous tick; currentPbo is now primed for the next tick.
+                hasPrimedReadback = true
+                writeIndex = 1 - writeIndex
+                return mapAndCopyPbo(prevPbo, dstNativePtr, byteSize)
+            }
+        }
+    }
 
-        glBindBuffer.invoke(arrayOf(DesktopGlContext.GL_PIXEL_PACK_BUFFER, readPbo))
-        val mapped = glMapBufferRange!!.invokePointer(
-            arrayOf<Any?>(DesktopGlContext.GL_PIXEL_PACK_BUFFER, 0L, byteSize, DesktopGlContext.GL_MAP_READ_BIT),
+    private fun mapAndCopyPbo(readPbo: Int, dstNativePtr: Pointer, byteSize: Long): Boolean {
+        gl.bindBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER, readPbo)
+        val mapped = gl.mapBufferRange(
+            DesktopGlContext.GL_PIXEL_PACK_BUFFER,
+            0L,
+            byteSize,
+            DesktopGlContext.GL_MAP_READ_BIT,
         )
         if (mapped == null) {
-            glBindBuffer.invoke(arrayOf(DesktopGlContext.GL_PIXEL_PACK_BUFFER, 0))
+            gl.bindBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER, 0)
             return false
         }
         try {
@@ -259,8 +449,8 @@ internal class GlFboPboPipeline(
             dstBuf.clear()
             dstBuf.put(srcBuf)
         } finally {
-            glUnmapBuffer!!.invoke(arrayOf(DesktopGlContext.GL_PIXEL_PACK_BUFFER))
-            glBindBuffer.invoke(arrayOf(DesktopGlContext.GL_PIXEL_PACK_BUFFER, 0))
+            gl.unmapBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER)
+            gl.bindBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER, 0)
         }
         return true
     }
@@ -284,26 +474,45 @@ internal class GlFboPboPipeline(
         if (pboIds[0] != 0 || pboIds[1] != 0) {
             idScratch.setInt(0, pboIds[0])
             idScratch.setInt(4, pboIds[1])
-            runCatching { glDeleteBuffers?.invoke(arrayOf(2, idScratch)) }
+            runCatching { gl.deleteBuffers(2, idScratch) }
             pboIds[0] = 0
             pboIds[1] = 0
         }
         if (fboId != 0) {
             idScratch.setInt(0, fboId)
-            runCatching { glDeleteFramebuffers?.invoke(arrayOf(1, idScratch)) }
+            runCatching { gl.deleteFramebuffers(1, idScratch) }
             fboId = 0
         }
         if (texId != 0) {
             idScratch.setInt(0, texId)
-            runCatching { glDeleteTextures?.invoke(arrayOf(1, idScratch)) }
+            runCatching { gl.deleteTextures(1, idScratch) }
             texId = 0
         }
         width = 0
         height = 0
+        hasEmittedInitialFrame = false
         hasPrimedReadback = false
     }
 
     companion object {
+        private const val MAX_GL_ERROR_DRAIN_ITERS = 16
+
+        internal enum class ReadbackAction {
+            READ_CURRENT_IMMEDIATE,
+            PRIME_ONLY_SKIP_READ,
+            READ_PREV_ASYNC,
+        }
+
+        internal fun decideReadbackAction(
+            hasEmittedInitialFrame: Boolean,
+            hasPrimedReadback: Boolean,
+            immediate: Boolean,
+        ): ReadbackAction = when {
+            immediate || !hasEmittedInitialFrame -> ReadbackAction.READ_CURRENT_IMMEDIATE
+            !hasPrimedReadback -> ReadbackAction.PRIME_ONLY_SKIP_READ
+            else -> ReadbackAction.READ_PREV_ASYNC
+        }
+
         internal fun selectReadPbo(
             currentPbo: Int,
             prevPbo: Int,

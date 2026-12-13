@@ -2,6 +2,7 @@ package com.dialbird.app.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -112,6 +113,10 @@ actual fun PlatformDialogWindowEffect(
             if (window != null) {
                 if (secure) {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+                if (immersiveBars) {
+                    WindowCompat.getInsetsController(window, window.decorView)
+                        .show(WindowInsetsCompat.Type.systemBars())
                 }
                 if (currentKeepScreenOn) {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -270,6 +275,7 @@ actual fun rememberPlatformSaveTextDocumentLauncher(
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val pendingTempName = rememberSaveable { mutableStateOf<String?>(null) }
+    val inFlight = remember { mutableStateOf(false) }
     LaunchedEffect(ctx.cacheDir) {
         val retained = pendingTempName.value
         withContext(Dispatchers.IO) { sweepStaleBackupExports(ctx.cacheDir, retained) }
@@ -298,49 +304,69 @@ actual fun rememberPlatformSaveTextDocumentLauncher(
                     runCatching { stagedFile?.delete() }
                 }
             }
+            inFlight.value = false
             latestOnResult(outcome)
         }
     }
     return remember(launcher) {
         { suggestedFileName: String, content: String ->
-            val priorName = pendingTempName.value
-            pendingTempName.value = null
-            scope.launch {
-                val nextName = withContext(Dispatchers.IO) {
-                    if (!priorName.isNullOrBlank()) {
-                        runCatching { File(ctx.cacheDir, priorName).delete() }
-                    }
-                    runCatching {
-                        val tmp = try {
-                            java.nio.file.Files.createTempFile(
-                                ctx.cacheDir.toPath(),
-                                "dialbird_export_",
-                                ".tmp",
-                                java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
-                                    java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"),
-                                ),
-                            ).toFile()
-                        } catch (_: UnsupportedOperationException) {
-                            java.nio.file.Files.createTempFile(
-                                ctx.cacheDir.toPath(),
-                                "dialbird_export_",
-                                ".tmp",
-                            ).toFile().apply {
-                                setReadable(false, false)
-                                setWritable(false, false)
-                                setReadable(true, true)
-                                setWritable(true, true)
-                            }
+            if (!inFlight.value) {
+                inFlight.value = true
+                val priorName = pendingTempName.value
+                pendingTempName.value = null
+                scope.launch {
+                    val nextName = withContext(Dispatchers.IO) {
+                        if (!priorName.isNullOrBlank()) {
+                            runCatching { File(ctx.cacheDir, priorName).delete() }
                         }
-                        tmp.writeText(content, Charsets.UTF_8)
-                        tmp.name
-                    }.getOrNull()
-                }
-                if (nextName == null) {
-                    latestOnResult(DocumentSaveOutcome.FAILED)
-                } else {
-                    pendingTempName.value = nextName
-                    launcher.launch(suggestedFileName)
+                        runCatching {
+                            val tmp = try {
+                                java.nio.file.Files.createTempFile(
+                                    ctx.cacheDir.toPath(),
+                                    "dialbird_export_",
+                                    ".tmp",
+                                    java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                                        java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"),
+                                    ),
+                                ).toFile()
+                            } catch (_: UnsupportedOperationException) {
+                                java.nio.file.Files.createTempFile(
+                                    ctx.cacheDir.toPath(),
+                                    "dialbird_export_",
+                                    ".tmp",
+                                ).toFile().apply {
+                                    setReadable(false, false)
+                                    setWritable(false, false)
+                                    setReadable(true, true)
+                                    setWritable(true, true)
+                                }
+                            }
+                            tmp.writeText(content, Charsets.UTF_8)
+                            tmp.name
+                        }.getOrNull()
+                    }
+                    if (nextName == null) {
+                        inFlight.value = false
+                        latestOnResult(DocumentSaveOutcome.FAILED)
+                    } else {
+                        pendingTempName.value = nextName
+                        val launchResult = runCatching { launcher.launch(suggestedFileName) }
+                        if (launchResult.isFailure) {
+                            val err = launchResult.exceptionOrNull()
+                            pendingTempName.value = null
+                            withContext(Dispatchers.IO) {
+                                runCatching { File(ctx.cacheDir, nextName).delete() }
+                            }
+                            inFlight.value = false
+                            latestOnResult(
+                                if (err is ActivityNotFoundException) {
+                                    DocumentSaveOutcome.UNAVAILABLE
+                                } else {
+                                    DocumentSaveOutcome.FAILED
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -352,12 +378,23 @@ actual fun rememberPlatformOpenTextDocumentLauncher(
     maxBytes: Int,
     onResult: (String?) -> Unit,
 ): (mimeTypes: Array<String>) -> Unit {
+    val latestOnResult by rememberUpdatedState(onResult)
+    return rememberPlatformOpenTextDocumentResultLauncher(maxBytes) { result ->
+        latestOnResult(result.content)
+    }
+}
+
+@Composable
+actual fun rememberPlatformOpenTextDocumentResultLauncher(
+    maxBytes: Int,
+    onResult: (DocumentOpenResult) -> Unit,
+): (mimeTypes: Array<String>) -> Unit {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val latestOnResult by rememberUpdatedState(onResult)
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) {
-            latestOnResult(null)
+            latestOnResult(DocumentOpenResult(DocumentOpenOutcome.CANCELLED, null))
             return@rememberLauncherForActivityResult
         }
         scope.launch {
@@ -379,11 +416,28 @@ actual fun rememberPlatformOpenTextDocumentLauncher(
                     ctx.contentResolver.openInputStream(uri)?.use { it.readBoundedDocumentText(maxBytes) }
                 }.getOrNull()
             }
-            latestOnResult(content)
+            if (content != null) {
+                latestOnResult(DocumentOpenResult(DocumentOpenOutcome.LOADED, content))
+            } else {
+                latestOnResult(DocumentOpenResult(DocumentOpenOutcome.FAILED, null))
+            }
         }
     }
     return remember(launcher) {
-        { mimeTypes: Array<String> -> launcher.launch(mimeTypes) }
+        { mimeTypes: Array<String> ->
+            runCatching { launcher.launch(mimeTypes) }.onFailure { err ->
+                latestOnResult(
+                    DocumentOpenResult(
+                        outcome = if (err is ActivityNotFoundException) {
+                            DocumentOpenOutcome.UNAVAILABLE
+                        } else {
+                            DocumentOpenOutcome.FAILED
+                        },
+                        content = null,
+                    ),
+                )
+            }
+        }
     }
 }
 
@@ -396,7 +450,11 @@ actual fun rememberPlatformOpenDocumentUriLauncher(
         latestOnResult(uri?.toString())
     }
     return remember(launcher) {
-        { mimeTypes: Array<String> -> launcher.launch(mimeTypes) }
+        { mimeTypes: Array<String> ->
+            runCatching { launcher.launch(mimeTypes) }.onFailure {
+                latestOnResult(null)
+            }
+        }
     }
 }
 

@@ -1,7 +1,6 @@
 package com.dialbird.app.data.ingest
 
 import okio.BufferedSource
-import okio.EOFException
 
 internal expect fun platformResolveSingleByteCharsetTable(charsetName: String): CharArray?
 
@@ -41,9 +40,7 @@ internal object XmlCharsetSniffer {
             return resolveFallbackOrUtf8(fallbackCharsetName)
         }
         val buf = ByteArray(n)
-        for (i in 0 until n) {
-            buf[i] = source.buffer[i.toLong()]
-        }
+        source.peek().readFully(buf)
         fun u(i: Int): Int = buf[i].toInt() and 0xFF
 
         // 1. BOM checks (4-byte before 2-byte)
@@ -139,10 +136,15 @@ internal class StreamingXmlCharReader(
     private val source: BufferedSource,
     private val encoding: XmlDecodedEncoding,
 ) {
+    private val rawBuf = ByteArray(8192)
+    private var rawPos = 0
+    private var rawLen = 0
+    private var rawEof = false
+
     private val charBuf = CharArray(8192)
     private var bufPos = 0
     private var bufLen = 0
-    private val pushback = IntArray(64)
+    private var pushback = IntArray(64)
     private var pushLen = 0
     private var atStart = true
 
@@ -160,9 +162,13 @@ internal class StreamingXmlCharReader(
 
     fun pushBack(ch: Int) {
         if (ch < 0) return
-        if (pushLen < pushback.size) {
-            pushback[pushLen++] = ch
+        if (pushLen >= pushback.size) {
+            if (pushback.size >= MAX_PUSHBACK) {
+                throw okio.IOException("XML pushback buffer overflow")
+            }
+            pushback = pushback.copyOf(minOf(pushback.size * 2, MAX_PUSHBACK))
         }
+        pushback[pushLen++] = ch
     }
 
     fun pushBackChars(chars: IntArray, count: Int) {
@@ -181,98 +187,192 @@ internal class StreamingXmlCharReader(
         return charBuf[bufPos++].code
     }
 
+    private fun ensureRawBytes(minBytes: Int): Boolean {
+        if (rawLen - rawPos >= minBytes) return true
+        if (rawEof) return false
+        val rem = rawLen - rawPos
+        if (rawPos > 0) {
+            if (rem > 0) rawBuf.copyInto(rawBuf, destinationOffset = 0, startIndex = rawPos, endIndex = rawLen)
+            rawPos = 0
+            rawLen = rem
+        }
+        while (rawLen < minBytes) {
+            val n = source.read(rawBuf, rawLen, rawBuf.size - rawLen)
+            if (n < 0) {
+                rawEof = true
+                return false
+            }
+            if (n == 0) continue
+            rawLen += n
+        }
+        return true
+    }
+
     private fun refill(): Boolean {
         bufPos = 0
         bufLen = 0
-        if (!source.request(1)) return false
+        if (rawPos >= rawLen && !ensureRawBytes(1)) return false
         when (encoding) {
             XmlDecodedEncoding.Utf8 -> {
                 while (bufLen < charBuf.size - 1) {
-                    val buf = source.buffer
-                    if (buf.size == 0L && !source.request(1)) break
-                    val avail = source.buffer.size
-                    if (avail == 0L) break
-                    val b0 = source.buffer[0].toInt() and 0xFF
-                    if (b0 < 0x80) {
-                        val maxRun = minOf(avail, (charBuf.size - bufLen).toLong()).toInt()
-                        var run = 0
-                        while (run < maxRun && (source.buffer[run.toLong()].toInt() and 0xFF) < 0x80) {
-                            charBuf[bufLen + run] = (source.buffer[run.toLong()].toInt() and 0xFF).toChar()
-                            run++
+                    if (rawPos >= rawLen) {
+                        if (bufLen > 0) break
+                        if (!ensureRawBytes(1)) break
+                    }
+                    // Fast contiguous ASCII loop directly on rawBuf (zero Okio Buffer.get walks)
+                    while (rawPos < rawLen && bufLen < charBuf.size - 1) {
+                        val b = rawBuf[rawPos].toInt()
+                        if (b < 0) break
+                        charBuf[bufLen++] = b.toChar()
+                        rawPos++
+                    }
+                    if (rawPos >= rawLen || bufLen >= charBuf.size - 1) continue
+                    val b0 = rawBuf[rawPos].toInt() and 0xFF
+                    val expectedLen = when {
+                        (b0 and 0xE0) == 0xC0 -> 2
+                        (b0 and 0xF0) == 0xE0 -> 3
+                        (b0 and 0xF8) == 0xF0 -> 4
+                        else -> 0
+                    }
+                    if (expectedLen == 0) {
+                        rawPos++
+                        appendCodePointToBuf(0xFFFD)
+                        continue
+                    }
+                    if (rawLen - rawPos < expectedLen) {
+                        if (bufLen > 0) break
+                        if (!ensureRawBytes(expectedLen)) {
+                            // EOF mid-sequence: consume lead + any continuation bytes and emit U+FFFD
+                            rawPos++
+                            while (rawPos < rawLen && ((rawBuf[rawPos].toInt() and 0xC0) == 0x80)) {
+                                rawPos++
+                            }
+                            appendCodePointToBuf(0xFFFD)
+                            continue
                         }
-                        source.skip(run.toLong())
-                        bufLen += run
-                    } else {
-                        val cp = try {
-                            source.readUtf8CodePoint()
-                        } catch (_: EOFException) {
-                            val skipN = minOf(source.buffer.size, 4L)
-                            if (skipN > 0L) source.skip(skipN)
-                            0xFFFD
+                    }
+                    val b1 = rawBuf[rawPos + 1].toInt() and 0xFF
+                    if ((b1 and 0xC0) != 0x80) {
+                        rawPos++
+                        appendCodePointToBuf(0xFFFD)
+                        continue
+                    }
+                    when (expectedLen) {
+                        2 -> {
+                            rawPos += 2
+                            val cp = ((b0 and 0x1F) shl 6) or (b1 and 0x3F)
+                            appendCodePointToBuf(if (cp >= 0x80) cp else 0xFFFD)
                         }
-                        appendCodePointToBuf(cp)
+                        3 -> {
+                            val b2 = rawBuf[rawPos + 2].toInt() and 0xFF
+                            if ((b2 and 0xC0) != 0x80) {
+                                rawPos += 2
+                                appendCodePointToBuf(0xFFFD)
+                            } else {
+                                rawPos += 3
+                                val cp = ((b0 and 0x0F) shl 12) or ((b1 and 0x3F) shl 6) or (b2 and 0x3F)
+                                appendCodePointToBuf(if (cp >= 0x800 && cp !in 0xD800..0xDFFF) cp else 0xFFFD)
+                            }
+                        }
+                        4 -> {
+                            val b2 = rawBuf[rawPos + 2].toInt() and 0xFF
+                            if ((b2 and 0xC0) != 0x80) {
+                                rawPos += 2
+                                appendCodePointToBuf(0xFFFD)
+                            } else {
+                                val b3 = rawBuf[rawPos + 3].toInt() and 0xFF
+                                if ((b3 and 0xC0) != 0x80) {
+                                    rawPos += 3
+                                    appendCodePointToBuf(0xFFFD)
+                                } else {
+                                    rawPos += 4
+                                    val cp = ((b0 and 0x07) shl 18) or ((b1 and 0x3F) shl 12) or ((b2 and 0x3F) shl 6) or (b3 and 0x3F)
+                                    appendCodePointToBuf(if (cp in 0x10000..0x10FFFF) cp else 0xFFFD)
+                                }
+                            }
+                        }
                     }
                 }
             }
             is XmlDecodedEncoding.SingleByte -> {
                 val table = encoding.table
-                val toRead = minOf(source.buffer.size.takeIf { it > 0 } ?: 1L, charBuf.size.toLong()).toInt()
-                var i = 0
-                while (i < toRead && source.request(1)) {
-                    val b = source.readByte().toInt() and 0xFF
-                    charBuf[bufLen++] = table[b]
-                    i++
+                while (rawPos < rawLen && bufLen < charBuf.size) {
+                    charBuf[bufLen++] = table[rawBuf[rawPos++].toInt() and 0xFF]
                 }
             }
             XmlDecodedEncoding.Utf16Be -> {
-                while (bufLen < charBuf.size - 1 && source.request(2)) {
-                    val hi = source.readByte().toInt() and 0xFF
-                    val lo = source.readByte().toInt() and 0xFF
+                while (bufLen < charBuf.size - 1) {
+                    if (rawLen - rawPos < 2) {
+                        if (bufLen > 0) break
+                        if (!ensureRawBytes(2)) {
+                            consumeTrailingIncompleteUnit()
+                            break
+                        }
+                    }
+                    val hi = rawBuf[rawPos++].toInt() and 0xFF
+                    val lo = rawBuf[rawPos++].toInt() and 0xFF
                     charBuf[bufLen++] = ((hi shl 8) or lo).toChar()
                 }
-                consumeTrailingIncompleteUnit(2L)
             }
             XmlDecodedEncoding.Utf16Le -> {
-                while (bufLen < charBuf.size - 1 && source.request(2)) {
-                    val lo = source.readByte().toInt() and 0xFF
-                    val hi = source.readByte().toInt() and 0xFF
+                while (bufLen < charBuf.size - 1) {
+                    if (rawLen - rawPos < 2) {
+                        if (bufLen > 0) break
+                        if (!ensureRawBytes(2)) {
+                            consumeTrailingIncompleteUnit()
+                            break
+                        }
+                    }
+                    val lo = rawBuf[rawPos++].toInt() and 0xFF
+                    val hi = rawBuf[rawPos++].toInt() and 0xFF
                     charBuf[bufLen++] = ((hi shl 8) or lo).toChar()
                 }
-                consumeTrailingIncompleteUnit(2L)
             }
             XmlDecodedEncoding.Utf32Be -> {
-                while (bufLen < charBuf.size - 1 && source.request(4)) {
-                    val b0 = source.readByte().toInt() and 0xFF
-                    val b1 = source.readByte().toInt() and 0xFF
-                    val b2 = source.readByte().toInt() and 0xFF
-                    val b3 = source.readByte().toInt() and 0xFF
+                while (bufLen < charBuf.size - 1) {
+                    if (rawLen - rawPos < 4) {
+                        if (bufLen > 0) break
+                        if (!ensureRawBytes(4)) {
+                            consumeTrailingIncompleteUnit()
+                            break
+                        }
+                    }
+                    val b0 = rawBuf[rawPos++].toInt() and 0xFF
+                    val b1 = rawBuf[rawPos++].toInt() and 0xFF
+                    val b2 = rawBuf[rawPos++].toInt() and 0xFF
+                    val b3 = rawBuf[rawPos++].toInt() and 0xFF
                     appendCodePointToBuf((b0 shl 24) or (b1 shl 16) or (b2 shl 8) or b3)
                 }
-                consumeTrailingIncompleteUnit(4L)
             }
             XmlDecodedEncoding.Utf32Le -> {
-                while (bufLen < charBuf.size - 1 && source.request(4)) {
-                    val b0 = source.readByte().toInt() and 0xFF
-                    val b1 = source.readByte().toInt() and 0xFF
-                    val b2 = source.readByte().toInt() and 0xFF
-                    val b3 = source.readByte().toInt() and 0xFF
+                while (bufLen < charBuf.size - 1) {
+                    if (rawLen - rawPos < 4) {
+                        if (bufLen > 0) break
+                        if (!ensureRawBytes(4)) {
+                            consumeTrailingIncompleteUnit()
+                            break
+                        }
+                    }
+                    val b0 = rawBuf[rawPos++].toInt() and 0xFF
+                    val b1 = rawBuf[rawPos++].toInt() and 0xFF
+                    val b2 = rawBuf[rawPos++].toInt() and 0xFF
+                    val b3 = rawBuf[rawPos++].toInt() and 0xFF
                     appendCodePointToBuf((b3 shl 24) or (b2 shl 16) or (b1 shl 8) or b0)
                 }
-                consumeTrailingIncompleteUnit(4L)
             }
         }
         return bufLen > 0
     }
 
-    private fun consumeTrailingIncompleteUnit(unitBytes: Long) {
-        if (bufLen < charBuf.size - 1 && !source.request(unitBytes) && source.buffer.size in 1L until unitBytes) {
-            source.skip(source.buffer.size)
+    private fun consumeTrailingIncompleteUnit() {
+        if (bufLen < charBuf.size - 1 && rawLen > rawPos) {
+            rawPos = rawLen
             appendCodePointToBuf(0xFFFD)
         }
     }
 
     private fun appendCodePointToBuf(cp: Int) {
-        if (cp in 0..0xFFFF) {
+        if (cp in 0..0xFFFF && cp !in 0xD800..0xDFFF) {
             charBuf[bufLen++] = cp.toChar()
         } else if (cp in 0x10000..0x10FFFF) {
             val off = cp - 0x10000
@@ -287,6 +387,10 @@ internal class StreamingXmlCharReader(
         if (c < 0x20) return c == 0x09 || c == 0x0A || c == 0x0D
         if (c == 0xFFFE || c == 0xFFFF) return false
         return true
+    }
+
+    private companion object {
+        private const val MAX_PUSHBACK = 4096
     }
 }
 
@@ -312,7 +416,7 @@ internal class PureXmltvPullParser(
 ) {
     private val nameSb = StringBuilder(32)
     private val attrNameSb = StringBuilder(32)
-    private val attrValSb = StringBuilder(128)
+    private var attrValSb = StringBuilder(128)
     private val textSb = StringBuilder(256)
     private val entityLookahead = IntArray(32)
     private val elementStack = ArrayList<String>(16)
@@ -320,6 +424,9 @@ internal class PureXmltvPullParser(
 
     companion object {
         private const val MAX_ELEMENT_DEPTH = 256
+        internal const val MAX_NAME_CHARS = 256
+        internal const val MAX_ATTR_VALUE_CHARS = 8_192
+        private const val ATTR_SB_SHRINK_THRESHOLD = 1_024
     }
 
     fun parse(callbacks: XmltvPullCallbacks) {
@@ -397,6 +504,9 @@ internal class PureXmltvPullParser(
                 break
             }
             if (!isXmlWhitespace(c)) {
+                if (nameSb.length >= MAX_NAME_CHARS) {
+                    throw okio.IOException("Malformed XMLTV: end tag name exceeds $MAX_NAME_CHARS characters")
+                }
                 nameSb.append(asciiLowerChar(c.toChar()))
             }
         }
@@ -422,6 +532,9 @@ internal class PureXmltvPullParser(
             c = reader.nextChar()
         }
         while (c >= 0 && !isXmlWhitespace(c) && c != '>'.code && c != '/'.code) {
+            if (nameSb.length >= MAX_NAME_CHARS) {
+                throw okio.IOException("Malformed XMLTV: start tag name exceeds $MAX_NAME_CHARS characters")
+            }
             nameSb.append(asciiLowerChar(c.toChar()))
             c = reader.nextChar()
         }
@@ -462,6 +575,9 @@ internal class PureXmltvPullParser(
             // Attribute name
             attrNameSb.setLength(0)
             while (c >= 0 && !isXmlWhitespace(c) && c != '='.code && c != '>'.code && c != '/'.code) {
+                if (attrNameSb.length >= MAX_NAME_CHARS) {
+                    throw okio.IOException("Malformed XMLTV: attribute name exceeds $MAX_NAME_CHARS characters")
+                }
                 attrNameSb.append(asciiLowerChar(c.toChar()))
                 c = reader.nextChar()
             }
@@ -481,14 +597,21 @@ internal class PureXmltvPullParser(
                     "episode-num" -> attrName == "system"
                     else -> false
                 }
-                attrValSb.setLength(0)
+                if (attrValSb.length > ATTR_SB_SHRINK_THRESHOLD) {
+                    attrValSb = StringBuilder(128)
+                } else {
+                    attrValSb.setLength(0)
+                }
                 if (c == '"'.code || c == '\''.code) {
                     val quote = c
                     c = reader.nextChar()
                     while (c >= 0 && c != quote) {
-                        if (wantThisAttr) {
+                        if (wantThisAttr && attrValSb.length < MAX_ATTR_VALUE_CHARS) {
                             if (c == '&'.code) {
                                 appendResolvedEntityOrLiteralAmp(attrValSb)
+                                if (attrValSb.length > MAX_ATTR_VALUE_CHARS) {
+                                    attrValSb.setLength(MAX_ATTR_VALUE_CHARS)
+                                }
                             } else {
                                 attrValSb.append(c.toChar())
                             }
@@ -501,12 +624,19 @@ internal class PureXmltvPullParser(
                     c = reader.nextChar()
                 } else {
                     while (c >= 0 && !isXmlWhitespace(c) && c != '>'.code && c != '/'.code) {
-                        if (wantThisAttr) attrValSb.append(c.toChar())
+                        if (wantThisAttr && attrValSb.length < MAX_ATTR_VALUE_CHARS) {
+                            attrValSb.append(c.toChar())
+                        }
                         c = reader.nextChar()
                     }
                 }
                 if (wantThisAttr) {
                     val v = attrValSb.toString()
+                    if (attrValSb.length > ATTR_SB_SHRINK_THRESHOLD) {
+                        attrValSb = StringBuilder(128)
+                    } else {
+                        attrValSb.setLength(0)
+                    }
                     when (attrName) {
                         "id" -> if (attrId == null) attrId = v
                         "channel" -> if (attrChannel == null) attrChannel = v
@@ -590,6 +720,30 @@ internal class PureXmltvPullParser(
                 if (cur == quote) quote = 0
             } else {
                 when (cur) {
+                    '<'.code -> {
+                        if (bracketDepth > 0) {
+                            val n1 = reader.nextChar()
+                            if (n1 == '!'.code) {
+                                val n2 = reader.nextChar()
+                                if (n2 == '-'.code) {
+                                    val n3 = reader.nextChar()
+                                    if (n3 == '-'.code) {
+                                        skipComment()
+                                        cur = reader.nextChar()
+                                        continue
+                                    }
+                                    reader.pushBack(n3)
+                                }
+                                reader.pushBack(n2)
+                            } else if (n1 == '?'.code) {
+                                skipProcessingInstruction()
+                                cur = reader.nextChar()
+                                continue
+                            } else {
+                                reader.pushBack(n1)
+                            }
+                        }
+                    }
                     '"'.code, '\''.code -> quote = cur
                     '['.code -> bracketDepth++
                     ']'.code -> if (bracketDepth > 0) bracketDepth--
@@ -716,7 +870,7 @@ internal class PureXmltvPullParser(
                 val cp = parseNumericEntity(entityLookahead, bodyLen)
                 if (cp != null) {
                     if (isLegalNumericCodepoint(cp)) {
-                        appendCodePoint(out, cp)
+                        appendUtf16CodePoint(out, cp)
                     }
                     // Illegal numeric character ref is dropped silently (matches SanitizingXmlReader)
                     return
@@ -747,16 +901,6 @@ internal class PureXmltvPullParser(
     private fun isLegalNumericCodepoint(cp: Int): Boolean =
         cp == 0x09 || cp == 0x0A || cp == 0x0D ||
             cp in 0x20..0xD7FF || cp in 0xE000..0xFFFD || cp in 0x10000..0x10FFFF
-
-    private fun appendCodePoint(out: StringBuilder, cp: Int) {
-        if (cp <= 0xFFFF) {
-            out.append(cp.toChar())
-        } else {
-            val off = cp - 0x10000
-            out.append(((off ushr 10) + 0xD800).toChar())
-            out.append(((off and 0x3FF) + 0xDC00).toChar())
-        }
-    }
 
     private fun isXmlWhitespace(c: Int): Boolean =
         c == ' '.code || c == '\t'.code || c == '\n'.code || c == '\r'.code

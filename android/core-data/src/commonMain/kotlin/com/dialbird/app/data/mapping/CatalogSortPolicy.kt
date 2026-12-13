@@ -42,19 +42,22 @@ object CatalogSortPolicy {
         countryFilter: CountryFilterConfig = CountryFilterConfig(),
         titleOptimizer: TitleOptimizerConfig = TitleOptimizerConfig(),
         sourceTypeBySourceId: Map<String, String> = emptyMap(),
+        sourcePriorityById: Map<String, Int> = emptyMap(),
     ): Pair<List<ChannelEntity>, List<String>> {
         if (allEnabled.isEmpty()) return emptyList<ChannelEntity>() to emptyList()
         val sortable = ArrayList<SortableChannel>(allEnabled.size)
         val defaultOrder = Int.MAX_VALUE / 2
         val countryActive = countryFilter.isActive
         val compiledTitleOptimizer = if (titleOptimizer.enabled) TitleOptimizer.compile(titleOptimizer) else null
+        val foldedBucketCache = HashMap<String, String>(64)
+        fun foldBucket(raw: String): String = foldedBucketCache.getOrPut(raw) {
+            SmartChannelMapper.normalizeProviderText(raw).uppercase()
+        }
         val foldedGroupPrefs = HashMap<String, GroupPrefEntity>(groupPrefs.size)
         for ((k, v) in groupPrefs) {
-            val fk = SmartChannelMapper.normalizeProviderText(k).uppercase(); if (fk !in foldedGroupPrefs) foldedGroupPrefs[fk] = v
+            val fk = foldBucket(k); if (fk !in foldedGroupPrefs) foldedGroupPrefs[fk] = v
         }
-        val foldedHiddenGroups = hiddenGroups.mapTo(HashSet(hiddenGroups.size)) {
-            SmartChannelMapper.normalizeProviderText(it).uppercase()
-        }
+        val foldedHiddenGroups = hiddenGroups.mapTo(HashSet(hiddenGroups.size)) { foldBucket(it) }
         val standbyByCanonKey = HashMap<String, MutableList<ChannelEntity>>()
         val representedCanonKeys = HashSet<String>()
         val fallbackCanonKeys = LinkedHashSet<String>()
@@ -71,7 +74,7 @@ object CatalogSortPolicy {
             }
             val effectiveBucket = customGrp ?: ch.bucket
             val hidden = effectiveBucket in hiddenGroups ||
-                SmartChannelMapper.normalizeProviderText(effectiveBucket).uppercase() in foldedHiddenGroups
+                (foldedHiddenGroups.isNotEmpty() && foldBucket(effectiveBucket) in foldedHiddenGroups)
             if (hidden) {
                 if (ch.visibility == "visible" && ch.canonicalKey.isNotEmpty()) fallbackCanonKeys.add(ch.canonicalKey)
                 return null
@@ -93,7 +96,7 @@ object CatalogSortPolicy {
                 ch
             }
             val groupOrder = (groupPrefs[effectiveBucket]
-                ?: foldedGroupPrefs[SmartChannelMapper.normalizeProviderText(effectiveBucket).uppercase()])
+                ?: if (foldedGroupPrefs.isNotEmpty()) foldedGroupPrefs[foldBucket(effectiveBucket)] else null)
                 ?.sortOrder ?: defaultOrder
             val rawCustomOrder = pref?.customSortOrder ?: 0
             val customOrder = if (rawCustomOrder != 0) rawCustomOrder else defaultOrder
@@ -114,15 +117,34 @@ object CatalogSortPolicy {
             if (ch.canonicalKey.isNotEmpty()) representedCanonKeys.add(ch.canonicalKey)
         }
 
-        // P1-SYNC-02: If a visible winner was filtered out by user hide/country mask, promote the best eligible standby peer.
-        for (canonKey in fallbackCanonKeys) {
-            if (canonKey in representedCanonKeys) continue
-            val peers = standbyByCanonKey[canonKey] ?: continue
-            for (peer in peers) {
-                val built = tryBuildSortable(peer) ?: continue
-                sortable.add(built)
-                representedCanonKeys.add(canonKey)
-                break
+        // P1-SYNC-02 / P2-31: If a visible winner was filtered out by user hide/country mask,
+        // promote the highest-ranked eligible standby peer (source priority -> quality -> order).
+        if (fallbackCanonKeys.isNotEmpty()) {
+            val standbyRank = compareBy<ChannelEntity>(
+                { sourcePriorityById[it.sourceId] ?: 100 },
+                { -it.fpsTier },
+                { -it.heightPx },
+                { it.channelNumber ?: Int.MAX_VALUE },
+                { it.sortOrder },
+                { it.title.uppercase() },
+            )
+            for (canonKey in fallbackCanonKeys) {
+                if (canonKey in representedCanonKeys) continue
+                val peers = standbyByCanonKey[canonKey] ?: continue
+                var bestPeer: ChannelEntity? = null
+                var bestBuilt: SortableChannel? = null
+                for (peer in peers) {
+                    val built = tryBuildSortable(peer) ?: continue
+                    val currentBest = bestPeer
+                    if (currentBest == null || standbyRank.compare(peer, currentBest) < 0) {
+                        bestPeer = peer
+                        bestBuilt = built
+                    }
+                }
+                if (bestBuilt != null) {
+                    sortable.add(bestBuilt)
+                    representedCanonKeys.add(canonKey)
+                }
             }
         }
 

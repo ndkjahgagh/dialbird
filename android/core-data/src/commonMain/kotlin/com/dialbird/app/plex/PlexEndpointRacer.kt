@@ -4,9 +4,11 @@ import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
+import com.dialbird.app.recording.SmbRecordingStorage
 import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -51,24 +53,88 @@ class PlexEndpointRacer(
         sampleServerFilePath: String? = null,
     ): PlexEndpointProbeResult? {
         val expectedMachineId = config.serverMachineId.trim()
-        val candidates = listOf(
-            Triple(config.lanBaseUrls, PlexRouteTier.LAN_HTTP, LAN_HTTP_TIMEOUT_MS),
-            Triple(config.tailscaleBaseUrls, PlexRouteTier.TAILSCALE, TAILSCALE_TIMEOUT_MS),
-            Triple(config.wanBaseUrls, PlexRouteTier.WAN, WAN_TIMEOUT_MS),
-        ).filter { (urls) -> urls.any { it.isNotBlank() } }
-        if (candidates.isEmpty()) return null
+        val lanUrls = config.lanBaseUrls.filter { it.isNotBlank() }
+        val tsUrls = config.tailscaleBaseUrls.filter { it.isNotBlank() }
+        val wanUrls = config.wanBaseUrls.filter { it.isNotBlank() }
+        if (lanUrls.isEmpty() && tsUrls.isEmpty() && wanUrls.isEmpty()) return null
         val fastest = coroutineScope {
             val result = CompletableDeferred<PlexEndpointProbeResult?>()
-            val remaining = atomic(candidates.size)
-            val jobs = candidates.mapIndexed { index, (urls, tier, deadline) ->
-                launch {
-                    delay(index * 200L)
-                    val match = raceTier(urls, tier, deadline, expectedMachineId, token)
-                    if (match != null) result.complete(match)
-                    else if (remaining.decrementAndGet() == 0) result.complete(null)
+            val lanDeferred = if (lanUrls.isNotEmpty()) {
+                async { raceTier(lanUrls, PlexRouteTier.LAN_HTTP, LAN_HTTP_TIMEOUT_MS, expectedMachineId, token) }
+            } else {
+                null
+            }
+            val tsDeferred = if (tsUrls.isNotEmpty()) {
+                async {
+                    if (lanDeferred != null) delay(200L)
+                    raceTier(tsUrls, PlexRouteTier.TAILSCALE, TAILSCALE_TIMEOUT_MS, expectedMachineId, token)
+                }
+            } else {
+                null
+            }
+            val wanDeferred = if (wanUrls.isNotEmpty()) {
+                async {
+                    val staggerMs = (if (lanDeferred != null) 200L else 0L) + (if (tsDeferred != null) 200L else 0L)
+                    if (staggerMs > 0L) delay(staggerMs)
+                    raceTier(wanUrls, PlexRouteTier.WAN, WAN_TIMEOUT_MS, expectedMachineId, token)
+                }
+            } else {
+                null
+            }
+            val activeDeferreds = listOfNotNull(lanDeferred, tsDeferred, wanDeferred)
+            val remaining = atomic(activeDeferreds.size)
+            val watchers = buildList {
+                lanDeferred?.let { lan ->
+                    add(
+                        launch {
+                            val match = lan.await()
+                            if (match != null) result.complete(match)
+                            else if (remaining.decrementAndGet() == 0) result.complete(null)
+                        },
+                    )
+                }
+                tsDeferred?.let { ts ->
+                    add(
+                        launch {
+                            val match = ts.await()
+                            if (match != null) {
+                                // Prioritize LAN whenever LAN completes within its 800ms window.
+                                val lanWinner = lanDeferred?.await()
+                                result.complete(lanWinner ?: match)
+                            } else if (remaining.decrementAndGet() == 0) {
+                                result.complete(null)
+                            }
+                        },
+                    )
+                }
+                wanDeferred?.let { wan ->
+                    add(
+                        launch {
+                            val match = wan.await()
+                            if (match != null) {
+                                // Prioritize LAN over WAN whenever LAN completes within its 800ms window.
+                                val lanWinner = lanDeferred?.await()
+                                if (lanWinner != null) {
+                                    result.complete(lanWinner)
+                                } else {
+                                    val tsAlreadyWon = tsDeferred?.takeIf { it.isCompleted }?.let {
+                                        runCatching { it.getCompleted() }.getOrNull()
+                                    }
+                                    result.complete(tsAlreadyWon ?: match)
+                                }
+                            } else if (remaining.decrementAndGet() == 0) {
+                                result.complete(null)
+                            }
+                        },
+                    )
                 }
             }
-            try { result.await() } finally { jobs.forEach { it.cancel() } }
+            try {
+                result.await()
+            } finally {
+                watchers.forEach { it.cancel() }
+                activeDeferreds.forEach { it.cancel() }
+            }
         } ?: return null
         return if (fastest.tier == PlexRouteTier.LAN_HTTP) {
             maybeUpgradeToSmb(config, fastest, sampleServerFilePath)
@@ -169,16 +235,20 @@ class PlexEndpointRacer(
             val bestMapping = config.smbPathMappings
                 .mapNotNull { m ->
                     val prefix = normalizePath(m.serverPathPrefix).trimEnd('/')
-                    val share = m.smbShare.trim().trim('/', '\\')
-                    if (prefix.isEmpty() || share.isEmpty()) return@mapNotNull null
-                    val matches = normFile == prefix || normFile.startsWith("$prefix/")
-                    if (!matches) null else (m to prefix)
+                    val share = SmbRecordingStorage.sanitizeShareName(m.smbShare)
+                        ?.takeIf { s -> s.none { it.isWhitespace() } }
+                        ?: return@mapNotNull null
+                    if (prefix.isEmpty()) return@mapNotNull null
+                    val ignoreCase = isWindowsDrivePath(prefix)
+                    val matches = normFile.equals(prefix, ignoreCase = ignoreCase) ||
+                        normFile.startsWith("$prefix/", ignoreCase = ignoreCase)
+                    if (!matches) null else Triple(m, prefix, share)
                 }
-                .maxByOrNull { (_, prefix) -> prefix.length }
+                .maxByOrNull { (_, prefix, _) -> prefix.length }
                 ?: return null
 
-            val (mapping, prefix) = bestMapping
-            val suffix = normFile.removePrefix(prefix).trimStart('/')
+            val (mapping, prefix, cleanShare) = bestMapping
+            val suffix = normFile.substring(prefix.length).trimStart('/')
             val subdir = normalizePath(mapping.smbSubdir).trim('/')
             val relParts = listOf(subdir, suffix)
                 .filter { it.isNotEmpty() }
@@ -187,7 +257,6 @@ class PlexEndpointRacer(
                 .filter { it.isNotEmpty() }
             if (relParts.isEmpty() || relParts.any { it == "." || it == ".." }) return null
             val relPath = relParts.joinToString("/")
-            val cleanShare = mapping.smbShare.trim().trim('/', '\\')
             return ResolvedPlexSmbTarget(
                 host = rawHost,
                 share = cleanShare,
@@ -195,6 +264,9 @@ class PlexEndpointRacer(
                 plexSmbUri = "plexsmb://$cleanShare/$relPath",
             )
         }
+
+        private fun isWindowsDrivePath(normalizedPath: String): Boolean =
+            normalizedPath.length >= 2 && normalizedPath[0].isLetter() && normalizedPath[1] == ':'
 
         private fun normalizePath(raw: String): String =
             raw.trim().replace('\\', '/').replace(Regex("/+"), "/")

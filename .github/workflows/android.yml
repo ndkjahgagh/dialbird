@@ -50,16 +50,15 @@ jobs:
       # assembleRelease/bundleRelease/packageRelease/sign* tasks, none of which run here.
       - name: Credential leak guard
         working-directory: .
-        run: python3 android/scripts/ci_guards.py credentials
+        run: python3 -B android/scripts/ci_guards.py credentials
 
       - name: Static LGPL license & 7-locale parity guard
         working-directory: .
-        run: python3 android/scripts/ci_guards.py static
+        run: python3 -B android/scripts/ci_guards.py static
 
-      - name: Native packaging regressions
-        run: |
-          python3 -B scripts/test_publish_armv7_generation.py
-          python3 -B scripts/test_linux_native_closure.py
+      - name: Native packaging & CI guard regressions
+        working-directory: .
+        run: python3 -B -m unittest discover -s android/scripts -p 'test_*.py'
 
       - name: Windows LGPL native inventory & release verifier
         working-directory: .
@@ -89,8 +88,8 @@ jobs:
       - name: Post-build native ELF GPL-marker & APK packaging scan
         working-directory: .
         run: |
-          python3 android/scripts/ci_guards.py post-build
-          python3 android/scripts/verify-release-media.py android/app/libs/libmpv-lgpl-0.41.0-3.aar android/app/build/outputs/apk/debug/*.apk
+          python3 -B android/scripts/ci_guards.py post-build
+          python3 -B android/scripts/verify-release-media.py android/app/libs/libmpv-lgpl-0.41.0-3.aar android/app/build/outputs/apk/debug/*.apk
 
       - name: Upload test and lint reports
         if: failure()
@@ -122,6 +121,24 @@ jobs:
         shell: powershell
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/Test-PublishVerifiedRelease.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Windows LGPL verifier & libmpv-2.dll check
+        working-directory: .
+        run: |
+          python -B -m unittest discover -s windows/scripts -p 'test_verify_windows_lgpl_release.py'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dllPath = if (-not [string]::IsNullOrWhiteSpace($env:DIALBIRD_WINDOWS_MPV_DLL)) {
+            $env:DIALBIRD_WINDOWS_MPV_DLL
+          } else {
+            Join-Path (Get-Location).Path "windows\.tools\mpv-lgpl\libmpv-2.dll"
+          }
+          if ((Test-Path -LiteralPath $dllPath -PathType Leaf) -or ($env:REQUIRE_WINDOWS_MPV_DLL -eq "true")) {
+            python -B windows/scripts/verify_windows_lgpl_release.py --verify-local --dll $dllPath
+          } else {
+            Write-Host "Notice: libmpv-2.dll not provisioned on this runner ($dllPath); running inventory/notices verification with --allow-missing-dll."
+            python -B windows/scripts/verify_windows_lgpl_release.py --verify-local --allow-missing-dll
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Set up JDK 17
@@ -252,7 +269,7 @@ jobs:
 
       - name: Verify non-empty instrumentation test results
         working-directory: .
-        run: python3 android/scripts/ci_guards.py android-test-results
+        run: python3 -B android/scripts/ci_guards.py android-test-results
 
       - name: Stop Android emulator
         if: always()

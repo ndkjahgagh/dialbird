@@ -111,7 +111,12 @@ android {
 
 dependencies {
     constraints {
-        for (configName in listOf("implementation", "jvmAndAndroidMainImplementation", "jvmMainImplementation")) {
+        for (configName in listOf(
+            "implementation",
+            "jvmAndAndroidMainImplementation",
+            "androidMainImplementation",
+            "jvmMainImplementation",
+        )) {
             add(configName, "org.bouncycastle:bcprov-jdk18on:1.80") {
                 because("G-L2: pin current BouncyCastle JCA provider for SMBJ")
             }

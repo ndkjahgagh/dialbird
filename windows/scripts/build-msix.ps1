@@ -9,6 +9,7 @@ param(
     [switch]$CreateTempSelfSignedCert,
     [switch]$KeepTempCert,
     [switch]$SkipGradleStage,
+    [switch]$SkipStaticGuards,
     [switch]$RunWack,
     [string]$ReleaseSourceMaterialsZip = "",
     [string]$ReleaseSourceMaterialsSha256 = "",
@@ -348,17 +349,31 @@ foreach ($licName in $requiredLicenses) {
 if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
     throw "Invalid MSIX Version '$Version' (expected A.B.C.D)"
 }
-$escapedPublisher = [System.Security.SecurityElement]::Escape($Publisher)
-$escapedVersion = [System.Security.SecurityElement]::Escape($Version)
-$manifestTemplate = Get-Content (Join-Path $windowsDir "packaging\AppxManifest.xml") -Raw -Encoding UTF8
-$manifestWithPublisher = $manifestTemplate.Replace('Publisher="CN=DialbirdDev"', "Publisher=`"$escapedPublisher`"")
-$manifestRendered = ([regex]'(\s)Version="\d+\.\d+\.\d+\.\d+"').Replace(
-    $manifestWithPublisher,
-    "`$1Version=`"$escapedVersion`"",
-    1
-)
+$manifestSrcPath = Join-Path $windowsDir "packaging\AppxManifest.xml"
+[xml]$manifestXml = Get-Content -LiteralPath $manifestSrcPath -Raw -Encoding UTF8
+$nsMgr = New-Object System.Xml.XmlNamespaceManager($manifestXml.NameTable)
+$nsMgr.AddNamespace("appx", "http://schemas.microsoft.com/appx/manifest/foundation/windows10")
+$identityNode = $manifestXml.SelectSingleNode("/appx:Package/appx:Identity", $nsMgr)
+if ($null -eq $identityNode) {
+    throw "REFUSING TO PACKAGE: Missing <Identity> element in $manifestSrcPath"
+}
+$identityNode.SetAttribute("Publisher", $Publisher)
+$identityNode.SetAttribute("Version", $Version)
+if ($identityNode.GetAttribute("Publisher") -ne $Publisher -or $identityNode.GetAttribute("Version") -ne $Version) {
+    throw "REFUSING TO PACKAGE: Failed to update <Identity> Publisher/Version in staged AppxManifest.xml"
+}
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-[System.IO.File]::WriteAllText((Join-Path $msixLayout "AppxManifest.xml"), $manifestRendered, $utf8NoBom)
+$manifestOutPath = Join-Path $msixLayout "AppxManifest.xml"
+$xmlWriterSettings = New-Object System.Xml.XmlWriterSettings
+$xmlWriterSettings.Encoding = $utf8NoBom
+$xmlWriterSettings.Indent = $true
+$xmlWriterSettings.NewLineChars = "`n"
+$xmlWriter = [System.Xml.XmlWriter]::Create($manifestOutPath, $xmlWriterSettings)
+try {
+    $manifestXml.Save($xmlWriter)
+} finally {
+    $xmlWriter.Dispose()
+}
 
 $assetsSrc = Join-Path $windowsDir "packaging\Assets"
 $assetsDst = Join-Path $msixLayout "Assets"
@@ -369,54 +384,63 @@ $verifyWindowsLgplPy = Join-Path $scriptDir "verify_windows_lgpl_release.py"
 $stagedInventoryPath = Join-Path $dstLicenses "WINDOWS-NATIVE-INVENTORY.json"
 $stagedNoticesPath = Join-Path $dstLicenses "THIRD-PARTY-NOTICES.txt"
 $appVersionShort = $Version -replace '^(\d+\.\d+\.\d+)\.\d+$', '$1'
-if ($RequireReleaseSourceMaterials -and -not $hasAllReleaseSourceParams) {
-    throw "REFUSING TO PACKAGE: -RequireReleaseSourceMaterials requires non-empty -ReleaseSourceMaterialsZip, -ReleaseSourceMaterialsSha256, and -ReleaseSourceUrl."
+# Fail closed: Python 3 is always required so LGPL & release media verifiers are never skipped (VP0-11).
+$pythonExe = Get-ReleasePython
+if (-not $SkipStaticGuards) {
+    Write-Host "Running static LGPL, version-drift & 7-locale parity guard..."
+    $ciGuardsPy = Join-Path $androidDir "scripts\ci_guards.py"
+    Push-Location $repoRoot
+    try {
+        $staticGuardResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList @("-B", $ciGuardsPy, "static")
+    } finally {
+        Pop-Location
+    }
+    if ($staticGuardResult.ExitCode -ne 0) {
+        $detail = if ($staticGuardResult.Output) { ": $($staticGuardResult.Output)" } else { "" }
+        throw "ci_guards.py static failed before packaging (exit $($staticGuardResult.ExitCode))$detail"
+    }
+    if ($staticGuardResult.Output) {
+        Write-Host $staticGuardResult.Output
+    }
 }
-$pythonExe = if ($hasAllReleaseSourceParams -or $RequireReleaseSourceMaterials) {
-    Get-ReleasePython
-} else {
-    Get-ReleasePython -AllowMissing
+Write-Host "Running Windows LGPL preflight verifier on staged MSIX layout..."
+$lgplLocalArgs = @(
+    "-B", $verifyWindowsLgplPy,
+    "--verify-local",
+    "--inventory", $stagedInventoryPath,
+    "--notices", $stagedNoticesPath,
+    "--dll", $libmpvDll
+)
+$lgplLocalResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList $lgplLocalArgs
+if ($lgplLocalResult.ExitCode -ne 0) {
+    $detail = if ($lgplLocalResult.Output) { ": $($lgplLocalResult.Output)" } else { "" }
+    throw "verify_windows_lgpl_release.py --verify-local failed on staged layout (exit $($lgplLocalResult.ExitCode))$detail"
 }
-if ($pythonExe) {
-    Write-Host "Running Windows LGPL preflight verifier on staged MSIX layout..."
-    $lgplLocalArgs = @(
+if ($lgplLocalResult.Output) {
+    Write-Host $lgplLocalResult.Output
+}
+if ($hasAllReleaseSourceParams) {
+    Write-Host "Verifying Windows LGPL companion source materials & staging WINDOWS-NATIVE-SOURCE-OFFER.txt..."
+    $lgplMaterialsArgs = @(
         "-B", $verifyWindowsLgplPy,
-        "--verify-local",
+        "--verify-materials", $materialsFullPath,
         "--inventory", $stagedInventoryPath,
         "--notices", $stagedNoticesPath,
-        "--dll", $libmpvDll
+        "--expected-sha256", $ReleaseSourceMaterialsSha256.Trim(),
+        "--source-url", $ReleaseSourceUrl.Trim(),
+        "--app-version", $appVersionShort,
+        "--write-offer", $dstOfferPath
     )
-    $lgplLocalResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList $lgplLocalArgs
-    if ($lgplLocalResult.ExitCode -ne 0) {
-        $detail = if ($lgplLocalResult.Output) { ": $($lgplLocalResult.Output)" } else { "" }
-        throw "verify_windows_lgpl_release.py --verify-local failed on staged layout (exit $($lgplLocalResult.ExitCode))$detail"
+    $lgplMaterialsResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList $lgplMaterialsArgs
+    if ($lgplMaterialsResult.ExitCode -ne 0) {
+        $detail = if ($lgplMaterialsResult.Output) { ": $($lgplMaterialsResult.Output)" } else { "" }
+        throw "verify_windows_lgpl_release.py --verify-materials failed before MakeAppx (exit $($lgplMaterialsResult.ExitCode))$detail"
     }
-    if ($lgplLocalResult.Output) {
-        Write-Host $lgplLocalResult.Output
+    if (-not (Test-Path -LiteralPath $dstOfferPath -PathType Leaf) -or (Get-Item -LiteralPath $dstOfferPath).Length -le 0) {
+        throw "REFUSING TO PACKAGE: Expected $dstOfferPath was not created before MakeAppx."
     }
-    if ($hasAllReleaseSourceParams) {
-        Write-Host "Verifying Windows LGPL companion source materials & staging WINDOWS-NATIVE-SOURCE-OFFER.txt..."
-        $lgplMaterialsArgs = @(
-            "-B", $verifyWindowsLgplPy,
-            "--verify-materials", $materialsFullPath,
-            "--inventory", $stagedInventoryPath,
-            "--notices", $stagedNoticesPath,
-            "--expected-sha256", $ReleaseSourceMaterialsSha256.Trim(),
-            "--source-url", $ReleaseSourceUrl.Trim(),
-            "--app-version", $appVersionShort,
-            "--write-offer", $dstOfferPath
-        )
-        $lgplMaterialsResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList $lgplMaterialsArgs
-        if ($lgplMaterialsResult.ExitCode -ne 0) {
-            $detail = if ($lgplMaterialsResult.Output) { ": $($lgplMaterialsResult.Output)" } else { "" }
-            throw "verify_windows_lgpl_release.py --verify-materials failed before MakeAppx (exit $($lgplMaterialsResult.ExitCode))$detail"
-        }
-        if (-not (Test-Path -LiteralPath $dstOfferPath -PathType Leaf) -or (Get-Item -LiteralPath $dstOfferPath).Length -le 0) {
-            throw "REFUSING TO PACKAGE: Expected $dstOfferPath was not created before MakeAppx."
-        }
-        if ($lgplMaterialsResult.Output) {
-            Write-Host $lgplMaterialsResult.Output
-        }
+    if ($lgplMaterialsResult.Output) {
+        Write-Host $lgplMaterialsResult.Output
     }
 }
 
@@ -430,6 +454,7 @@ $txId = [System.Guid]::NewGuid().ToString("N")
 $stagedMsixPath = Join-Path $buildDir "DialbirdDesktop.staged.$txId.msix"
 $promoteTempPath = Join-Path $outputParent ".DialbirdDesktop.$txId.tmp.msix"
 $tempCertCreated = $null
+$transientImportedThumbprint = $null
 
 try {
     Write-Host "Packing staged MSIX with MakeAppx.exe -> $stagedMsixPath"
@@ -441,31 +466,44 @@ try {
         throw "MakeAppx produced missing or empty MSIX at $stagedMsixPath"
     }
 
-    $activePfx = $CertPfxPath
-    $activePass = $CertPassword
-    if ([string]::IsNullOrWhiteSpace($activePfx) -and $CreateTempSelfSignedCert) {
+    # Sign via Cert:\CurrentUser\My thumbprint (/sha1) instead of passing PFX passwords via signtool /p CLI (VP2-OPS-12).
+    $signThumbprint = $null
+    if ([string]::IsNullOrWhiteSpace($CertPfxPath) -and $CreateTempSelfSignedCert) {
         $tempCert = New-SelfSignedCertificate -Type Custom -Subject $Publisher `
             -KeyUsage DigitalSignature -FriendlyName "Dialbird Temporary Dev Cert" `
             -CertStoreLocation "Cert:\CurrentUser\My" `
             -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
         $tempCertCreated = $tempCert
-        $activePass = "dialbird-temp-dev"
-        $secPwd = ConvertTo-SecureString -String $activePass -Force -AsPlainText
-        $activePfx = Join-Path $buildDir "temp-dev-cert.pfx"
-        Export-PfxCertificate -Cert $tempCert -FilePath $activePfx -Password $secPwd | Out-Null
+        $signThumbprint = $tempCert.Thumbprint
+    } elseif (-not [string]::IsNullOrWhiteSpace($CertPfxPath)) {
+        if (-not (Test-Path -LiteralPath $CertPfxPath -PathType Leaf)) {
+            throw "Signing PFX certificate not found: $CertPfxPath"
+        }
+        $existingThumbprints = @(Get-ChildItem "Cert:\CurrentUser\My" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Thumbprint)
+        $importParams = @{
+            FilePath          = $CertPfxPath
+            CertStoreLocation = "Cert:\CurrentUser\My"
+        }
+        if (-not [string]::IsNullOrEmpty($CertPassword)) {
+            $importParams["Password"] = ConvertTo-SecureString -String $CertPassword -Force -AsPlainText
+        }
+        $importedCerts = @(Import-PfxCertificate @importParams)
+        $signingCert = $importedCerts | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+        if ($null -eq $signingCert) {
+            throw "Imported PFX certificate did not contain a private key: $CertPfxPath"
+        }
+        $signThumbprint = $signingCert.Thumbprint
+        if ($signThumbprint -notin $existingThumbprints) {
+            $transientImportedThumbprint = $signThumbprint
+        }
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($activePfx)) {
+    if (-not [string]::IsNullOrWhiteSpace($signThumbprint)) {
         if (-not $signToolExe) {
             throw "SignTool.exe not found to sign $stagedMsixPath"
         }
-        Write-Host "Signing staged MSIX with SignTool.exe..."
-        $signArgs = @("sign", "/fd", "SHA256", "/f", $activePfx)
-        if (-not [string]::IsNullOrEmpty($activePass)) {
-            $signArgs += @("/p", $activePass)
-        }
-        $signArgs += $stagedMsixPath
-        & $signToolExe @signArgs
+        Write-Host "Signing staged MSIX with SignTool.exe using certificate thumbprint $signThumbprint..."
+        & $signToolExe sign /fd SHA256 /s My /sha1 $signThumbprint $stagedMsixPath
         if ($LASTEXITCODE -ne 0) {
             throw "SignTool failed ($LASTEXITCODE)"
         }
@@ -515,42 +553,40 @@ try {
     Write-Host "Running pre-promotion recursive media, nested-JAR, license & locale verification on staged MSIX..."
     Test-ReleaseArchiveMedia -Packages @($promoteTempPath)
 
-    if ($pythonExe) {
-        $verifyPy = Join-Path $androidDir "scripts\verify-release-media.py"
-        $verifyResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList @($verifyPy, $promoteTempPath)
-        if ($verifyResult.ExitCode -ne 0) {
-            $detail = if ($verifyResult.Output) { ": $($verifyResult.Output)" } else { "" }
-            throw "verify-release-media.py failed on staged MSIX (exit $($verifyResult.ExitCode))$detail"
-        }
-        if ($verifyResult.Output) {
-            Write-Host $verifyResult.Output
-        }
+    $verifyPy = Join-Path $androidDir "scripts\verify-release-media.py"
+    $verifyResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList @("-B", $verifyPy, $promoteTempPath)
+    if ($verifyResult.ExitCode -ne 0) {
+        $detail = if ($verifyResult.Output) { ": $($verifyResult.Output)" } else { "" }
+        throw "verify-release-media.py failed on staged MSIX (exit $($verifyResult.ExitCode))$detail"
+    }
+    if ($verifyResult.Output) {
+        Write-Host $verifyResult.Output
+    }
 
-        $msixLgplArgs = @(
-            "-B", $verifyWindowsLgplPy,
-            "--verify-local",
-            "--inventory", $stagedInventoryPath,
-            "--notices", $stagedNoticesPath,
-            "--dll", $libmpvDll,
-            "--msix", $promoteTempPath
+    $msixLgplArgs = @(
+        "-B", $verifyWindowsLgplPy,
+        "--verify-local",
+        "--inventory", $stagedInventoryPath,
+        "--notices", $stagedNoticesPath,
+        "--dll", $libmpvDll,
+        "--msix", $promoteTempPath
+    )
+    if ($hasAllReleaseSourceParams) {
+        $msixLgplArgs += @(
+            "--verify-materials", $materialsFullPath,
+            "--expected-sha256", $ReleaseSourceMaterialsSha256.Trim(),
+            "--source-url", $ReleaseSourceUrl.Trim(),
+            "--app-version", $appVersionShort,
+            "--require-msix-offer"
         )
-        if ($hasAllReleaseSourceParams) {
-            $msixLgplArgs += @(
-                "--verify-materials", $materialsFullPath,
-                "--expected-sha256", $ReleaseSourceMaterialsSha256.Trim(),
-                "--source-url", $ReleaseSourceUrl.Trim(),
-                "--app-version", $appVersionShort,
-                "--require-msix-offer"
-            )
-        }
-        $msixLgplResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList $msixLgplArgs
-        if ($msixLgplResult.ExitCode -ne 0) {
-            $detail = if ($msixLgplResult.Output) { ": $($msixLgplResult.Output)" } else { "" }
-            throw "verify_windows_lgpl_release.py failed on signed MSIX (exit $($msixLgplResult.ExitCode))$detail"
-        }
-        if ($msixLgplResult.Output) {
-            Write-Host $msixLgplResult.Output
-        }
+    }
+    $msixLgplResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList $msixLgplArgs
+    if ($msixLgplResult.ExitCode -ne 0) {
+        $detail = if ($msixLgplResult.Output) { ": $($msixLgplResult.Output)" } else { "" }
+        throw "verify_windows_lgpl_release.py failed on signed MSIX (exit $($msixLgplResult.ExitCode))$detail"
+    }
+    if ($msixLgplResult.Output) {
+        Write-Host $msixLgplResult.Output
     }
 
     $publishLock = Enter-ReleasePublishLock -Directory (Split-Path -Parent $outputFullPath)
@@ -604,8 +640,9 @@ try {
 } finally {
     if ($tempCertCreated -and -not $KeepTempCert) {
         Remove-Item "Cert:\CurrentUser\My\$($tempCertCreated.Thumbprint)" -Force -ErrorAction SilentlyContinue
-        $tmpPfx = Join-Path $buildDir "temp-dev-cert.pfx"
-        if (Test-Path $tmpPfx) { Remove-Item $tmpPfx -Force -ErrorAction SilentlyContinue }
+    }
+    if ($transientImportedThumbprint) {
+        Remove-Item "Cert:\CurrentUser\My\$transientImportedThumbprint" -Force -ErrorAction SilentlyContinue
     }
     if (Test-Path -LiteralPath $promoteTempPath) {
         Remove-Item -LiteralPath $promoteTempPath -Force -ErrorAction SilentlyContinue

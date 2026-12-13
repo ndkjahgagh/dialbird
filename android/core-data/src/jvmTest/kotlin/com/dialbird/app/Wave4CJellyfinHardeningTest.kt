@@ -13,21 +13,18 @@ import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinNetworkRoute
 import com.dialbird.app.jellyfin.JellyfinPlayMethod
 import com.dialbird.app.jellyfin.MediaSegmentType
+import com.dialbird.app.jellyfin.ReceivedUdpDiscoveryPacket
+import com.dialbird.app.jellyfin.collectDiscoveredJellyfinServers
+import com.dialbird.app.jellyfin.isAllowedLanUdpReplySourceBytes
+import com.dialbird.app.jellyfin.isAllowedLanUdpTargetBytes
 import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.vod.VodDownloadManager
 import java.io.File
-import java.net.DatagramPacket
-import java.net.DatagramSocket
 import java.net.InetAddress
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicReference
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -142,6 +139,7 @@ class Wave4CJellyfinHardeningTest {
     fun playbackPlanDistinguishesDirectPlayDirectStreamAndTranscodeAndReportsPlayMethod() = runTest {
         val capturedReports = CopyOnWriteArrayList<Pair<String, String>>()
         val playbackInfoCalls = CopyOnWriteArrayList<String>()
+        val activeEncodingsDeletes = CopyOnWriteArrayList<String>()
         var nextPlaybackInfoJson = ""
 
         val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
@@ -175,13 +173,16 @@ class Wave4CJellyfinHardeningTest {
                             .body(ByteArray(0).toResponseBody(null))
                             .build()
                     }
-                    path.endsWith("/Videos/ActiveEncodings") -> Response.Builder()
-                        .request(req)
-                        .protocol(Protocol.HTTP_1_1)
-                        .code(204)
-                        .message("No Content")
-                        .body(ByteArray(0).toResponseBody(null))
-                        .build()
+                    path.endsWith("/Videos/ActiveEncodings") -> {
+                        activeEncodingsDeletes.add("${req.method} ${req.url}")
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(204)
+                            .message("No Content")
+                            .body(ByteArray(0).toResponseBody(null))
+                            .build()
+                    }
                     else -> Response.Builder()
                         .request(req)
                         .protocol(Protocol.HTTP_1_1)
@@ -250,9 +251,13 @@ class Wave4CJellyfinHardeningTest {
         assertEquals("DirectStream", stopJson["PlayMethod"]?.jsonPrimitive?.contentOrNull)
         assertNull(stopJson["IsPaused"])
         assertNull(stopJson["CanSeek"])
+        assertEquals(1, activeEncodingsDeletes.size)
+        assertTrue(activeEncodingsDeletes.single().startsWith("DELETE "))
+        assertTrue("playSessionId=ps-ds" in activeEncodingsDeletes.single())
 
         // 2. DirectPlay & Transcode PlayMethod reporting
         capturedReports.clear()
+        activeEncodingsDeletes.clear()
         val dpPlan = dsPlan.copy(
             playSessionId = "ps-dp",
             supportsDirectPlay = true,
@@ -261,8 +266,10 @@ class Wave4CJellyfinHardeningTest {
         )
         client.reportPlaybackStoppedAsync(cfg, dpPlan, positionMs = 90_000L, isTranscoding = false)
         assertEquals("DirectPlay", json.parseToJsonElement(capturedReports.single().second).jsonObject["PlayMethod"]?.jsonPrimitive?.contentOrNull)
+        assertTrue(activeEncodingsDeletes.isEmpty())
 
         capturedReports.clear()
+        activeEncodingsDeletes.clear()
         val trPlan = dsPlan.copy(
             playSessionId = "ps-tr",
             supportsDirectPlay = false,
@@ -271,6 +278,9 @@ class Wave4CJellyfinHardeningTest {
         )
         client.reportPlaybackStoppedAsync(cfg, trPlan, positionMs = 45_000L, isTranscoding = true)
         assertEquals("Transcode", json.parseToJsonElement(capturedReports.single().second).jsonObject["PlayMethod"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(1, activeEncodingsDeletes.size)
+        assertTrue(activeEncodingsDeletes.single().startsWith("DELETE "))
+        assertTrue("playSessionId=ps-tr" in activeEncodingsDeletes.single())
     }
 
     @Test
@@ -644,54 +654,82 @@ class Wave4CJellyfinHardeningTest {
 
     @Test
     fun udp7359DiscoveryReceivesServerJsonAndRespectsBoundedTimeoutAndLocalVsWanBitrateSplit() = runTest {
-        val responderSocket = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
-        val boundPort = responderSocket.localPort
-        val receivedProbe = AtomicReference("")
-        val responderJob = launch(Dispatchers.IO) {
-            try {
-                responderSocket.soTimeout = 2_000
-                val buf = ByteArray(1024)
-                val pkt = DatagramPacket(buf, buf.size)
-                responderSocket.receive(pkt)
-                receivedProbe.set(String(pkt.data, pkt.offset, pkt.length, Charsets.UTF_8))
-                val reply = """{"Address":"http://192.168.1.77:8096","Id":"srv-77","Name":"Home Jellyfin"}""".toByteArray(Charsets.UTF_8)
-                responderSocket.send(DatagramPacket(reply, reply.size, pkt.address, pkt.port))
-            } catch (ce: kotlinx.coroutines.CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-            } finally {
-                runCatching { responderSocket.close() }
-            }
-        }
+        assertEquals("who is JellyfinServer?", JellyfinClient.DISCOVERY_MESSAGE)
 
-        val discovered = try {
-            val found = JellyfinClient.discoverServersAsync(
-                timeoutMs = 1_000L,
-                port = boundPort,
-                targetAddresses = listOf("127.0.0.1"),
-            )
-            responderJob.join()
-            found
-        } finally {
-            runCatching { responderSocket.close() }
-            withContext(NonCancellable) { responderJob.cancelAndJoin() }
-        }
-        assertEquals(JellyfinClient.DISCOVERY_MESSAGE, receivedProbe.get())
+        // Target & reply source IP filtering: allow LAN/broadcast targets, reject loopback/public/metadata
+        assertTrue(isAllowedLanUdpTargetBytes(InetAddress.getByName("192.168.1.77").address))
+        assertTrue(isAllowedLanUdpTargetBytes(InetAddress.getByName("255.255.255.255").address))
+        assertFalse(isAllowedLanUdpTargetBytes(InetAddress.getByName("127.0.0.1").address))
+        assertFalse(isAllowedLanUdpTargetBytes(InetAddress.getByName("203.0.113.5").address))
+        assertFalse(isAllowedLanUdpTargetBytes(InetAddress.getByName("169.254.169.254").address))
+
+        assertTrue(isAllowedLanUdpReplySourceBytes(InetAddress.getByName("192.168.1.77").address))
+        assertFalse(isAllowedLanUdpReplySourceBytes(InetAddress.getByName("255.255.255.255").address))
+        assertFalse(isAllowedLanUdpReplySourceBytes(InetAddress.getByName("127.0.0.1").address))
+        assertFalse(isAllowedLanUdpReplySourceBytes(InetAddress.getByName("203.0.113.5").address))
+        assertFalse(isAllowedLanUdpReplySourceBytes(InetAddress.getByName("169.254.169.254").address))
+
+        // Deterministic collector: filters spoofed public/loopback/metadata sources, parses LAN reply, honors monotonic timeout
+        val packets = ArrayDeque(
+            listOf(
+                ReceivedUdpDiscoveryPacket(
+                    sourceAddressBytes = InetAddress.getByName("203.0.113.5").address,
+                    sourceHost = "203.0.113.5",
+                    payload = """{"Address":"http://192.168.1.99:8096","Id":"spoof-pub","Name":"Spoofed"}""",
+                ),
+                ReceivedUdpDiscoveryPacket(
+                    sourceAddressBytes = InetAddress.getByName("127.0.0.1").address,
+                    sourceHost = "127.0.0.1",
+                    payload = """{"Address":"http://192.168.1.98:8096","Id":"spoof-lo","Name":"Loopback"}""",
+                ),
+                ReceivedUdpDiscoveryPacket(
+                    sourceAddressBytes = InetAddress.getByName("192.168.1.77").address,
+                    sourceHost = "192.168.1.77",
+                    payload = """{"Address":"http://192.168.1.77:8096","Id":"srv-77","Name":"Home Jellyfin"}""",
+                ),
+            ),
+        )
+        var fakeNowNs = 10_000_000_000L
+        val discovered = collectDiscoveredJellyfinServers(
+            timeoutMs = 1_000L,
+            nanoTime = { fakeNowNs },
+            receiveNext = { sliceMs ->
+                if (packets.isNotEmpty()) {
+                    packets.removeFirst()
+                } else {
+                    fakeNowNs += sliceMs * 1_000_000L
+                    null
+                }
+            },
+        )
         assertEquals(1, discovered.size)
         assertEquals("http://192.168.1.77:8096", discovered.single().address)
         assertEquals("srv-77", discovered.single().id)
         assertEquals("Home Jellyfin", discovered.single().name)
 
-        // Bounded timeout when nothing responds
-        val unusedSocket = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
-        val emptyPort = unusedSocket.localPort
-        unusedSocket.close()
-        val none = JellyfinClient.discoverServersAsync(
-            timeoutMs = 150L,
-            port = emptyPort,
-            targetAddresses = listOf("127.0.0.1"),
+        // Flood protection: collector caps unique replies at 64 entries
+        var floodIdx = 0
+        val capped = collectDiscoveredJellyfinServers(
+            timeoutMs = 1_000L,
+            nanoTime = { 1_000_000_000L },
+            receiveNext = {
+                val i = floodIdx++
+                ReceivedUdpDiscoveryPacket(
+                    sourceAddressBytes = InetAddress.getByName("192.168.1.77").address,
+                    sourceHost = "192.168.1.77",
+                    payload = """{"Address":"http://192.168.1.77:${8000 + i}","Id":"srv-$i","Name":"Flood $i"}""",
+                )
+            },
         )
-        assertTrue(none.isEmpty())
+        assertEquals(64, capped.size)
+
+        // Public/loopback/metadata-only targets short-circuit immediately without sending any UDP probe
+        val blockedTargets = JellyfinClient.discoverServersAsync(
+            timeoutMs = 150L,
+            port = 7359,
+            targetAddresses = listOf("127.0.0.1", "203.0.113.5", "169.254.169.254"),
+        )
+        assertTrue(blockedTargets.isEmpty())
 
         // Local vs WAN bitrate resolution
         assertEquals(JellyfinNetworkRoute.LOCAL_LAN, JellyfinClient.resolveNetworkRoute("http://192.168.1.77:8096", isLocalTransport = true))

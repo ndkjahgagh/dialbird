@@ -112,6 +112,16 @@ object DesktopDvrAgentLauncher {
             return startMatches == true
         }
         if (image == AGENT_IMAGE_NAME || image == "$AGENT_IMAGE_NAME.exe") return true
+        // Linux packages without a sibling agent launch the desktop binary in agent mode.
+        // Require both PID ownership and the actual CLI mode so a GUI or recording worker
+        // cannot suppress daemon startup.
+        if (LinuxSystemdScheduler.DESKTOP_LAUNCHER_NAMES.any { it.equals(image, ignoreCase = true) }) {
+            if (startMatches != true) return false
+            val args = info.arguments().orElse(null) ?: return false
+            if (args.firstOrNull() != "--dvr-agent") return false
+            return DvrAgentRunner.parseCliArgs(args.copyOfRange(1, args.size))?.mode ==
+                DvrAgentRunner.AgentCliMode.DAEMON
+        }
         if (image in JAVA_IMAGE_NAMES) {
             val args = info.arguments().orElse(null)?.takeIf { it.isNotEmpty() }
                 ?: return startMatches == true
@@ -211,13 +221,35 @@ object DesktopDvrAgentLauncher {
 
     internal const val LAUNCH_LOG_LIMIT_BYTES = 256L * 1024L
 
+    internal fun sanitizeChildEnvironment(
+        env: MutableMap<String, String>,
+        paths: WindowsPlatformPaths,
+        isLinux: Boolean = com.sun.jna.Platform.isLinux(),
+    ) {
+        // LNX-02: jpackage sets _JPACKAGE_LAUNCHER in the parent GUI process; inheriting it alongside
+        // the parent app's /lib/app entry on LD_LIBRARY_PATH causes sibling native launchers to pass
+        // application options (like --data-dir) straight to the JVM and abort before main().
+        env.remove("_JPACKAGE_LAUNCHER")
+        env[com.dialbird.app.data.desktop.DesktopPlatformPaths.ENV_DATA_DIR] = paths.rootDir.absolutePath
+        if (isLinux) {
+            val rawLd = env["LD_LIBRARY_PATH"]
+            if (!rawLd.isNullOrBlank()) {
+                val filtered = rawLd.split(':')
+                    .filter { seg -> seg.isNotBlank() && !seg.trimEnd('/').endsWith("/lib/app") }
+                    .joinToString(":")
+                if (filtered.isEmpty()) env.remove("LD_LIBRARY_PATH") else env["LD_LIBRARY_PATH"] = filtered
+            }
+        }
+    }
+
     private fun startDetached(cmd: List<String>, logFile: File, paths: WindowsPlatformPaths): Boolean = runCatching {
         paths.ensureDirectories()
         rollLaunchLogIfLarge(logFile)
-        val proc = ProcessBuilder(cmd)
+        val pb = ProcessBuilder(cmd)
             .redirectErrorStream(true)
             .redirectOutput(ProcessBuilder.Redirect.appendTo(logFile))
-            .start()
+        sanitizeChildEnvironment(pb.environment(), paths)
+        val proc = pb.start()
         runCatching { proc.outputStream.close() }
         val exitedEarly = proc.waitFor(50L, TimeUnit.MILLISECONDS)
         !exitedEarly || proc.exitValue() == 0

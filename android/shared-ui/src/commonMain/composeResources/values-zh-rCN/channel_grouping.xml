@@ -1,3 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="feed_group_manage">合并或拆分信号源</string>
     <string name="feed_group_merged_status">已手动合并</string>

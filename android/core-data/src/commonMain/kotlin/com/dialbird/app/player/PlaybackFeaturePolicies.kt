@@ -31,7 +31,8 @@ object UpNextPlaybackPolicy {
         isCatchupAvailable: (EpgProgramEntity) -> Boolean,
     ): EpgProgramEntity? {
         if (channelPrograms.isEmpty()) return null
-        val minStartSec = current.startEpochSec + 1L
+        // P1-47: Require start >= current.endEpochSec (prevents overlapping duplicate segments & Long.MAX_VALUE overflow).
+        val minStartSec = current.endEpochSec
         return channelPrograms.asSequence()
             .filter { cand ->
                 cand.startEpochSec >= minStartSec &&
@@ -39,8 +40,7 @@ object UpNextPlaybackPolicy {
                     cand.endEpochSec <= nowEpochSec &&
                     isCatchupAvailable(cand)
             }
-            .sortedBy { it.startEpochSec }
-            .firstOrNull()
+            .minByOrNull { it.startEpochSec }
     }
 }
 
@@ -53,14 +53,16 @@ object ChannelQualityPeerPolicy {
     private val UHD_RE = Regex("""\b(?:4K|UHD|2160P)\b""", RegexOption.IGNORE_CASE)
     private val FHD_RE = Regex("""\b(?:FHD|FULL\s*HD|1080[PI]?)\b""", RegexOption.IGNORE_CASE)
     private val HD_RE = Regex("""\b(?:HD|720P)\b""", RegexOption.IGNORE_CASE)
-    private val SD_RE = Regex("""\b(?:SD|480P|576P|360P)\b""", RegexOption.IGNORE_CASE)
-    private val FPS60_RE = Regex("""\b(?:50|60|59\.94)\s*FPS\b""", RegexOption.IGNORE_CASE)
+    private val SD_RE = Regex("""\b(?:SD|480[PI]?|576[PI]?|360P)\b""", RegexOption.IGNORE_CASE)
+    private val FPS_HIGH_RE = Regex("""\b(50|60|59\.94)\s*FPS\b""", RegexOption.IGNORE_CASE)
 
     fun estimateHeightPx(
         title: String,
         verifiedHeight: Int = 0,
+        channelHeightPx: Int = 0,
     ): Int {
         if (verifiedHeight > 0) return verifiedHeight
+        if (channelHeightPx > 0) return channelHeightPx
         return when {
             UHD_RE.containsMatchIn(title) -> 2160
             FHD_RE.containsMatchIn(title) -> 1080
@@ -74,17 +76,21 @@ object ChannelQualityPeerPolicy {
         title: String,
         verifiedHeight: Int = 0,
         verifiedFps: Int = 0,
+        channelHeightPx: Int = 0,
+        channelFpsTier: Int = 0,
     ): String {
-        val h = estimateHeightPx(title, verifiedHeight)
+        val h = estimateHeightPx(title, verifiedHeight, channelHeightPx)
         val resTag = when {
             h >= 2000 -> "4K"
             h >= 1000 -> "FHD"
             h >= 700 -> "HD"
             else -> "SD"
         }
+        val titleFpsMatch = FPS_HIGH_RE.find(title)?.groupValues?.getOrNull(1)
         val fps = when {
             verifiedFps >= 48 -> "${verifiedFps}fps"
-            FPS60_RE.containsMatchIn(title) -> "60fps"
+            titleFpsMatch != null -> "${if (titleFpsMatch == "59.94") "60" else titleFpsMatch}fps"
+            channelFpsTier >= 2 -> "60fps"
             else -> ""
         }
         return if (fps.isNotEmpty()) "$resTag · $fps" else resTag
@@ -128,8 +134,13 @@ object ChannelQualityPeerPolicy {
         val normCurTitle = ParentalGate.normalizeTitleForMatch(current.title)
         val options = candidates.values.map { ch ->
             val vStat = verifiedStats[ch.channelId]
-            val h = estimateHeightPx(ch.title, vStat?.height ?: 0)
-            val fps = if ((vStat?.fps ?: 0) >= 48 || FPS60_RE.containsMatchIn(ch.title)) 0 else 1
+            val h = estimateHeightPx(ch.title, vStat?.height ?: 0, ch.heightPx)
+            // Unified higher-is-better fpsTier semantics matching ChannelEntity.fpsTier & MultiViewBudgetPolicy (P3-5).
+            val fps = when {
+                (vStat?.fps ?: 0) >= 48 || FPS_HIGH_RE.containsMatchIn(ch.title) -> 2
+                ch.fpsTier > 0 -> ch.fpsTier
+                else -> 1
+            }
             val tierPair = healthTiers[ch.channelId]
             val hTier = tierPair?.first ?: 0
             val rank = when {
@@ -138,15 +149,21 @@ object ChannelQualityPeerPolicy {
                 ParentalGate.normalizeTitleForMatch(ch.title) == normCurTitle -> 2
                 else -> 3
             }
-            val qLabel = inferQualityLabel(ch.title, vStat?.height ?: 0, vStat?.fps ?: 0)
+            val qLabel = inferQualityLabel(
+                title = ch.title,
+                verifiedHeight = vStat?.height ?: 0,
+                verifiedFps = vStat?.fps ?: 0,
+                channelHeightPx = ch.heightPx,
+                channelFpsTier = ch.fpsTier,
+            )
             GameFeedOption(
                 channelId = ch.channelId,
                 sourceId = ch.sourceId,
                 title = ch.title,
                 group = ch.rawGroup,
                 bucket = ch.bucket,
-                callSign = "",
-                network = "",
+                callSign = ch.callSign,
+                network = ch.network,
                 carriageConfidence = "",
                 badge = qLabel,
                 rankTier = rank,
@@ -159,7 +176,7 @@ object ChannelQualityPeerPolicy {
             compareBy<GameFeedOption>(
                 { it.healthTier },
                 { -it.heightPx },
-                { it.fpsTier },
+                { -it.fpsTier },
                 { it.rankTier },
                 { it.title.lowercase() },
             ),

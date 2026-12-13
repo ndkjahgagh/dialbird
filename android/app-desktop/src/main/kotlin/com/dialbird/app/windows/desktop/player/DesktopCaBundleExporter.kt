@@ -14,24 +14,83 @@ import java.security.MessageDigest
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.Base64
+import java.util.Collections
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Level
 import java.util.logging.Logger
+import javax.naming.ldap.LdapName
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
 /**
  * Exports trusted Desktop OS CA root certificates into a pure X.509 PEM bundle (`tls-ca-file`)
  * for `libmpv` / FFmpeg TLS verification across Windows (`Windows-ROOT`), macOS (System Roots /
- * Keychain), and Linux (`/etc/ssl/certs` + JVM [X509TrustManager]).
+ * trust-settings-verified Keychain CAs), and Linux (`SSL_CERT_FILE` / distro bundles / `SSL_CERT_DIR`
+ * + JVM [X509TrustManager]).
  *
- * Strictly fails CLOSED on export or validation errors rather than disabling `tls-verify`.
+ * Strictly enforces CA basic constraints (`basicConstraints >= 0`), certificate validity dates
+ * (`checkValidity`), and macOS Deny / Never Trust trust-settings exclusions across all OSes, and
+ * fails CLOSED on export or validation errors rather than disabling `tls-verify`.
  */
 internal object DesktopCaBundleExporter {
     private const val MAX_PEM_BYTES = 16 * 1024 * 1024
+    private const val MAX_SINGLE_CERT_FILE_BYTES = 256_000L
+    private const val MAX_DIR_CERT_FILES = 512
+    private const val MAX_CUSTOM_DIR_CERT_FILES = 128
+    private const val MAX_CACHED_BUNDLES = 16
     private const val PROCESS_TIMEOUT_SEC = 10L
     private val log: Logger = Logger.getLogger("com.dialbird.app.tls")
     private val PEM_BLOCK_RE = Regex("""-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----""", RegexOption.DOT_MATCHES_ALL)
+    private val MAC_CERT_HEADER_RE = Regex("""^Cert\s+\d+\s*:\s*(.+)$""")
+    private val MAC_HEX_FINGERPRINT_RE = Regex("""^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$""")
+
+    private val DEFAULT_LINUX_BUNDLE_PATHS = listOf(
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+    )
+    private val DEFAULT_LINUX_CUSTOM_CERT_DIRS = listOf(
+        "/usr/local/share/ca-certificates",
+    )
+
+    private data class BundleFileStamp(
+        val canonicalPath: String,
+        val length: Long,
+        val lastModified: Long,
+    )
+
+    private data class CachedValidatedBundle(
+        val stamp: BundleFileStamp,
+        val certs: List<X509Certificate>,
+    )
+
+    private data class ExportCacheKey(
+        val canonicalPath: String,
+        val os: DesktopOs,
+    )
+
+    private data class CachedExportResult(
+        val stamp: BundleFileStamp,
+        val result: ExportResult,
+    )
+
+    private val validatedBundleCache = ConcurrentHashMap<String, CachedValidatedBundle>()
+    private val exportedBundleCache = ConcurrentHashMap<ExportCacheKey, CachedExportResult>()
+
+    internal val validationParseCountForTest = AtomicInteger(0)
+    internal val exportCountForTest = AtomicInteger(0)
+
+    internal fun clearCachesForTest() {
+        validatedBundleCache.clear()
+        exportedBundleCache.clear()
+        validationParseCountForTest.set(0)
+        exportCountForTest.set(0)
+    }
 
     data class ExportResult(
         val pemFile: File,
@@ -39,27 +98,111 @@ internal object DesktopCaBundleExporter {
         val sha256Fingerprint: String,
     )
 
+    internal data class MacOsTrustPolicy(
+        val deniedSubjectNames: Set<String> = emptySet(),
+        val deniedFingerprints: Set<String> = emptySet(),
+        val explicitSslTrustedSubjectNames: Set<String> = emptySet(),
+        val explicitSslTrustedFingerprints: Set<String> = emptySet(),
+    ) {
+        fun isDenied(cert: X509Certificate): Boolean {
+            val fps = certificateFingerprints(cert)
+            if (fps.any { it in deniedFingerprints }) return true
+            val labels = certificateSubjectLabels(cert)
+            return labels.any { it in deniedSubjectNames }
+        }
+
+        fun hasExplicitSslRootTrust(cert: X509Certificate): Boolean {
+            if (isDenied(cert)) return false
+            val fps = certificateFingerprints(cert)
+            if (fps.any { it in explicitSslTrustedFingerprints }) return true
+            val labels = certificateSubjectLabels(cert)
+            return labels.any { it in explicitSslTrustedSubjectNames }
+        }
+    }
+
     fun exportDefaultCaBundle(
         targetFile: File,
         os: DesktopOs = detectDesktopOs(),
-    ): ExportResult = exportCaBundlePem(
-        targetFile = targetFile,
+    ): ExportResult {
+        val canonPath = canonicalPathOf(targetFile)
+        val cacheKey = ExportCacheKey(canonPath, os)
+        if (targetFile.isFile) {
+            val currentStamp = fileStampOf(targetFile, canonPath)
+            val cached = exportedBundleCache[cacheKey]
+            if (cached != null && cached.stamp == currentStamp) {
+                return cached.result
+            }
+        }
+        val result = exportCaBundlePem(
+            targetFile = targetFile,
+            os = os,
+        )
+        if (targetFile.isFile) {
+            val newStamp = fileStampOf(targetFile, canonPath)
+            if (exportedBundleCache.size >= MAX_CACHED_BUNDLES) {
+                exportedBundleCache.clear()
+            }
+            exportedBundleCache[cacheKey] = CachedExportResult(newStamp, result)
+        }
+        return result
+    }
+
+    private val defaultMacKeychainCertsProvider: () -> List<X509Certificate> = ::loadMacKeychainCerts
+    private val defaultLinuxCaCertsProvider: () -> List<X509Certificate> = ::loadDefaultLinuxCaCerts
+
+    /**
+     * Loads and validates OS-managed CA root certificates for [os] (excluding non-CA leaf certs,
+     * expired/not-yet-valid certs, and macOS explicitly denied/untrusted Keychain entries).
+     * Shared by [exportCaBundlePem] and [ProxyTrustStore] so OkHttp trusts validated OS CAs on
+     * Linux and macOS as well as Windows.
+     */
+    internal fun loadValidatedOsCertificates(
+        os: DesktopOs = detectDesktopOs(),
+    ): List<X509Certificate> = loadValidatedOsCertificatesWithProviders(
         os = os,
+        windowsRootCertsProvider = ::loadWindowsRootCerts,
+        macKeychainCertsProvider = defaultMacKeychainCertsProvider,
+        linuxCaCertsProvider = defaultLinuxCaCertsProvider,
     )
+
+    internal fun loadValidatedOsCertificatesWithProviders(
+        os: DesktopOs,
+        windowsRootCertsProvider: () -> List<X509Certificate>,
+        macKeychainCertsProvider: () -> List<X509Certificate>,
+        linuxCaCertsProvider: () -> List<X509Certificate>,
+        now: Date = Date(),
+    ): List<X509Certificate> {
+        val raw = when (os) {
+            DesktopOs.WINDOWS -> windowsRootCertsProvider()
+            DesktopOs.MACOS -> macKeychainCertsProvider()
+            DesktopOs.LINUX -> linuxCaCertsProvider()
+        }
+        return filterAndDeduplicateCaCertificates(raw, now = now)
+    }
 
     internal fun exportCaBundlePem(
         targetFile: File,
         os: DesktopOs = detectDesktopOs(),
         trustManagerCertsProvider: () -> List<X509Certificate> = ::loadDefaultTrustManagerCerts,
         windowsRootCertsProvider: () -> List<X509Certificate> = ::loadWindowsRootCerts,
-        macKeychainCertsProvider: () -> List<X509Certificate> = ::loadMacKeychainCerts,
-        linuxCaCertsProvider: () -> List<X509Certificate> = ::loadLinuxCaCerts,
+        macKeychainCertsProvider: () -> List<X509Certificate> = defaultMacKeychainCertsProvider,
+        linuxCaCertsProvider: () -> List<X509Certificate> = defaultLinuxCaCertsProvider,
     ): ExportResult {
+        exportCountForTest.incrementAndGet()
+        val macPolicyForDeny = if (os == DesktopOs.MACOS && macKeychainCertsProvider === defaultMacKeychainCertsProvider) {
+            loadMacOsTrustPolicy()
+        } else {
+            null
+        }
         val collected = ArrayList<X509Certificate>()
         collected.addAll(trustManagerCertsProvider())
         val osCerts = when (os) {
             DesktopOs.WINDOWS -> windowsRootCertsProvider()
-            DesktopOs.MACOS -> macKeychainCertsProvider()
+            DesktopOs.MACOS -> if (macPolicyForDeny != null) {
+                loadMacKeychainCertsWithPolicy(macPolicyForDeny)
+            } else {
+                macKeychainCertsProvider()
+            }
             DesktopOs.LINUX -> linuxCaCertsProvider()
         }
         if (osCerts.isEmpty()) {
@@ -68,17 +211,16 @@ internal object DesktopCaBundleExporter {
         }
         collected.addAll(osCerts)
 
-        val uniqueCerts = deduplicateAndValidate(collected)
+        val uniqueCerts = deduplicateAndValidate(
+            certs = collected,
+            deniedFingerprints = macPolicyForDeny?.deniedFingerprints.orEmpty(),
+            deniedSubjectNames = macPolicyForDeny?.deniedSubjectNames.orEmpty(),
+        )
         if (uniqueCerts.isEmpty()) {
             throw IllegalStateException("No valid trusted OS CA certificates available to export for $os")
         }
 
         val pemText = formatPurePemBundle(uniqueCerts)
-        val parsedBack = parseAndValidatePurePem(pemText)
-        if (parsedBack.isEmpty()) {
-            throw IllegalStateException("Generated CA PEM bundle failed pure PEM validation")
-        }
-
         val parent = targetFile.parentFile ?: File(".")
         if (!parent.exists() && !parent.mkdirs() && !parent.isDirectory) {
             throw IllegalStateException("Unable to create CA bundle parent directory: $parent")
@@ -105,6 +247,10 @@ internal object DesktopCaBundleExporter {
             throw IllegalStateException("Failed to write CA bundle PEM to $targetFile", t)
         }
 
+        // Invalidate any stale entry for this path before validating the freshly written file once,
+        // which also populates the memoized cache for subsequent reads.
+        val canonPath = canonicalPathOf(targetFile)
+        validatedBundleCache.remove(canonPath)
         val verified = validatePemBundleFile(targetFile)
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(pemText.toByteArray(StandardCharsets.US_ASCII))
@@ -124,8 +270,20 @@ internal object DesktopCaBundleExporter {
         if (len <= 0L || len > MAX_PEM_BYTES) {
             throw IllegalStateException("CA PEM bundle size out of bounds ($len bytes): $file")
         }
+        val canonPath = canonicalPathOf(file)
+        val stamp = BundleFileStamp(canonPath, len, file.lastModified())
+        val cached = validatedBundleCache[canonPath]
+        if (cached != null && cached.stamp == stamp) {
+            return cached.certs
+        }
+        validationParseCountForTest.incrementAndGet()
         val text = file.readText(StandardCharsets.US_ASCII)
-        return parseAndValidatePurePem(text)
+        val parsed = Collections.unmodifiableList(parseAndValidatePurePem(text))
+        if (validatedBundleCache.size >= MAX_CACHED_BUNDLES) {
+            validatedBundleCache.clear()
+        }
+        validatedBundleCache[canonPath] = CachedValidatedBundle(stamp, parsed)
+        return parsed
     }
 
     internal fun parseAndValidatePurePem(pemText: String): List<X509Certificate> {
@@ -182,9 +340,32 @@ internal object DesktopCaBundleExporter {
         }
     }
 
-    private fun deduplicateAndValidate(certs: List<X509Certificate>): List<X509Certificate> {
+    /**
+     * Deduplicates and strictly validates candidate CA root certificates across ALL OSes:
+     * - Must re-parse cleanly as X.509 DER.
+     * - Must carry CA `basicConstraints >= 0` (excludes non-CA leaf certificates).
+     * - Must pass `checkValidity(now)` (excludes expired and not-yet-valid certificates).
+     * - Must not match any explicitly denied fingerprint or subject label (macOS Deny / Never Trust).
+     */
+    internal fun filterAndDeduplicateCaCertificates(
+        certs: List<X509Certificate>,
+        now: Date = Date(),
+        deniedFingerprints: Set<String> = emptySet(),
+        deniedSubjectNames: Set<String> = emptySet(),
+    ): List<X509Certificate> {
         val cf = CertificateFactory.getInstance("X.509")
-        val digest = MessageDigest.getInstance("SHA-256")
+        val sha256Digest = MessageDigest.getInstance("SHA-256")
+        val sha1Digest = if (deniedFingerprints.isNotEmpty()) MessageDigest.getInstance("SHA-1") else null
+        val normalizedDeniedFps = if (deniedFingerprints.isEmpty()) {
+            emptySet()
+        } else {
+            deniedFingerprints.map { it.replace(":", "").replace(" ", "").trim().lowercase(Locale.ROOT) }.toSet()
+        }
+        val normalizedDeniedSubjects = if (deniedSubjectNames.isEmpty()) {
+            emptySet()
+        } else {
+            deniedSubjectNames.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }.toSet()
+        }
         val seen = HashSet<String>()
         val out = ArrayList<X509Certificate>(certs.size)
         for (cert in certs) {
@@ -193,12 +374,231 @@ internal object DesktopCaBundleExporter {
             val verified = runCatching {
                 cf.generateCertificate(ByteArrayInputStream(encoded)) as X509Certificate
             }.getOrNull() ?: continue
-            val fp = digest.digest(encoded).joinToString("") { "%02x".format(it) }
-            if (seen.add(fp)) {
+            // Reject non-CA leaf certificates (basicConstraints == -1).
+            if (verified.basicConstraints < 0) continue
+            // Reject expired and not-yet-valid certificates.
+            if (runCatching { verified.checkValidity(now) }.isFailure) continue
+            val fp256 = hexDigest(sha256Digest, encoded)
+            if (normalizedDeniedFps.isNotEmpty()) {
+                if (fp256 in normalizedDeniedFps) continue
+                val fp1 = sha1Digest?.let { hexDigest(it, encoded) }
+                if (fp1 != null && fp1 in normalizedDeniedFps) continue
+            }
+            if (normalizedDeniedSubjects.isNotEmpty()) {
+                val labels = certificateSubjectLabels(verified)
+                if (labels.any { it in normalizedDeniedSubjects }) continue
+            }
+            if (seen.add(fp256)) {
                 out.add(verified)
             }
         }
         return out
+    }
+
+    internal fun deduplicateAndValidate(
+        certs: List<X509Certificate>,
+        now: Date = Date(),
+        deniedFingerprints: Set<String> = emptySet(),
+        deniedSubjectNames: Set<String> = emptySet(),
+    ): List<X509Certificate> = filterAndDeduplicateCaCertificates(
+        certs = certs,
+        now = now,
+        deniedFingerprints = deniedFingerprints,
+        deniedSubjectNames = deniedSubjectNames,
+    )
+
+    /**
+     * Parses `security dump-trust-settings` (user domain) and `security dump-trust-settings -d`
+     * (admin domain) text outputs into a [MacOsTrustPolicy].
+     *
+     * Any certificate marked `kSecTrustSettingsResultDeny`, `CSSM_TP_ACTION_DENY`, `Deny`, or
+     * `Never Trust` (globally or for SSL/X.509) is placed in the deny set. Only certificates with
+     * explicit general SSL/root trust (`kSecTrustSettingsResultTrustRoot`,
+     * `kSecTrustSettingsResultTrustAsRoot`, or unrestricted `Number of trust settings : 0` without
+     * a single-host `Policy String`) are placed in the explicit SSL trust set.
+     */
+    internal fun parseMacOsTrustSettings(
+        userDump: String?,
+        adminDump: String?,
+    ): MacOsTrustPolicy {
+        val deniedNames = LinkedHashSet<String>()
+        val deniedFps = LinkedHashSet<String>()
+        val trustedNames = LinkedHashSet<String>()
+        val trustedFps = LinkedHashSet<String>()
+
+        fun parseSingleDump(rawDump: String?) {
+            if (rawDump.isNullOrBlank()) return
+            var currentLabel: String? = null
+            val currentFps = LinkedHashSet<String>()
+            var declaredCount: Int? = null
+            var inSetting = false
+            var settingPolicyOid: String? = null
+            var settingPolicyString: String? = null
+            var settingResult: String? = null
+            var certHasDeny = false
+            var certHasExplicitSslTrust = false
+
+            fun finalizeSetting() {
+                if (!inSetting) return
+                val policyAllowed = settingPolicyOid == null || isSslOrBasicX509Policy(settingPolicyOid!!)
+                val res = settingResult
+                if (policyAllowed && res != null) {
+                    if (isMacDenyTrustResult(res)) {
+                        certHasDeny = true
+                    } else if (settingPolicyString.isNullOrBlank() && isMacTrustRootResult(res)) {
+                        certHasExplicitSslTrust = true
+                    }
+                }
+                inSetting = false
+                settingPolicyOid = null
+                settingPolicyString = null
+                settingResult = null
+            }
+
+            fun finalizeCert() {
+                finalizeSetting()
+                val label = currentLabel?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+                if (label != null || currentFps.isNotEmpty()) {
+                    // Per macOS SecTrustSettings docs, "Number of trust settings : 0" in user/admin domain
+                    // denotes unrestricted "Always Trust" for that certificate.
+                    val effectiveTrusted = !certHasDeny && (certHasExplicitSslTrust || declaredCount == 0)
+                    if (certHasDeny) {
+                        if (label != null) deniedNames.add(label)
+                        deniedFps.addAll(currentFps)
+                    } else if (effectiveTrusted) {
+                        if (label != null) trustedNames.add(label)
+                        trustedFps.addAll(currentFps)
+                    }
+                }
+                currentLabel = null
+                currentFps.clear()
+                declaredCount = null
+                certHasDeny = false
+                certHasExplicitSslTrust = false
+            }
+
+            for (rawLine in rawDump.replace("\r\n", "\n").replace('\r', '\n').split('\n')) {
+                val trimmed = rawLine.trim()
+                if (trimmed.isEmpty()) continue
+                val certMatch = MAC_CERT_HEADER_RE.matchEntire(trimmed)
+                if (certMatch != null) {
+                    finalizeCert()
+                    currentLabel = certMatch.groupValues[1].trim()
+                    continue
+                }
+                if (currentLabel == null && currentFps.isEmpty()) continue
+
+                if (trimmed.startsWith("Trust Setting ", ignoreCase = true) && trimmed.endsWith(":")) {
+                    finalizeSetting()
+                    inSetting = true
+                    continue
+                }
+                val colonIdx = trimmed.indexOf(':')
+                if (colonIdx <= 0) continue
+                val key = trimmed.substring(0, colonIdx).trim().lowercase(Locale.ROOT)
+                val value = trimmed.substring(colonIdx + 1).trim()
+                when {
+                    key == "number of trust settings" -> {
+                        declaredCount = value.toIntOrNull()
+                    }
+                    key == "sha-256" || key == "sha256" || key == "sha-256 hash" ||
+                        key == "sha-1" || key == "sha1" || key == "sha-1 hash" -> {
+                        val cleanHex = value.replace(":", "").replace(" ", "").lowercase(Locale.ROOT)
+                        if (MAC_HEX_FINGERPRINT_RE.matches(cleanHex)) {
+                            currentFps.add(cleanHex)
+                        }
+                    }
+                    inSetting && key == "policy oid" -> {
+                        settingPolicyOid = value
+                    }
+                    inSetting && key == "policy string" -> {
+                        settingPolicyString = value
+                    }
+                    inSetting && (key == "trust settings result" || key == "result") -> {
+                        settingResult = value
+                    }
+                }
+            }
+            finalizeCert()
+        }
+
+        parseSingleDump(adminDump)
+        parseSingleDump(userDump)
+
+        // Deny ALWAYS wins across user and admin domains (fail-closed).
+        trustedNames.removeAll(deniedNames)
+        trustedFps.removeAll(deniedFps)
+
+        return MacOsTrustPolicy(
+            deniedSubjectNames = deniedNames,
+            deniedFingerprints = deniedFps,
+            explicitSslTrustedSubjectNames = trustedNames,
+            explicitSslTrustedFingerprints = trustedFps,
+        )
+    }
+
+    /**
+     * Filters macOS Keychain certificates using [trustPolicy]:
+     * - [systemRootCerts] (from Apple's `SystemRootCertificates.keychain`) are kept unless denied.
+     * - [systemKeychainCerts] (from `/Library/Keychains/System.keychain` and `KeychainStore`) are
+     *   accepted ONLY when [trustPolicy.hasExplicitSslRootTrust] is true (never blindly trusted).
+     * - All surviving certificates pass [filterAndDeduplicateCaCertificates] (`basicConstraints >= 0`
+     *   and `checkValidity(now)`).
+     */
+    internal fun filterMacOsKeychainCertificates(
+        systemRootCerts: List<X509Certificate>,
+        systemKeychainCerts: List<X509Certificate>,
+        trustPolicy: MacOsTrustPolicy,
+        now: Date = Date(),
+    ): List<X509Certificate> {
+        val accepted = ArrayList<X509Certificate>(systemRootCerts.size + systemKeychainCerts.size)
+        for (cert in systemRootCerts) {
+            if (!trustPolicy.isDenied(cert)) {
+                accepted.add(cert)
+            }
+        }
+        for (cert in systemKeychainCerts) {
+            if (trustPolicy.hasExplicitSslRootTrust(cert)) {
+                accepted.add(cert)
+            }
+        }
+        return filterAndDeduplicateCaCertificates(
+            certs = accepted,
+            now = now,
+            deniedFingerprints = trustPolicy.deniedFingerprints,
+            deniedSubjectNames = trustPolicy.deniedSubjectNames,
+        )
+    }
+
+    private fun isSslOrBasicX509Policy(rawPolicyOid: String): Boolean {
+        val norm = rawPolicyOid.trim().lowercase(Locale.ROOT)
+        return norm == "ssl" ||
+            norm == "applessl" ||
+            norm == "apple ssl" ||
+            norm == "basic x.509" ||
+            norm == "x509basic" ||
+            norm == "1.2.840.113635.100.1.3" ||
+            norm == "1.2.840.113635.100.1.2"
+    }
+
+    private fun isMacDenyTrustResult(rawResult: String): Boolean {
+        val norm = rawResult.trim().lowercase(Locale.ROOT)
+        return "deny" in norm ||
+            "never trust" in norm ||
+            norm == "ksectrustsettingsresultdeny" ||
+            norm == "cssm_tp_action_deny" ||
+            norm == "3"
+    }
+
+    private fun isMacTrustRootResult(rawResult: String): Boolean {
+        val norm = rawResult.trim().lowercase(Locale.ROOT)
+        return norm == "ksectrustsettingsresulttrustroot" ||
+            norm == "ksectrustsettingsresulttrustasroot" ||
+            norm == "trust root" ||
+            norm == "trust as root" ||
+            norm == "always trust" ||
+            norm == "1" ||
+            norm == "2"
     }
 
     private fun loadDefaultTrustManagerCerts(): List<X509Certificate> = runCatching {
@@ -215,51 +615,115 @@ internal object DesktopCaBundleExporter {
     /** SunMSCAPI `Windows-ROOT` (module `jdk.crypto.mscapi`); failures are logged by [DesktopSystemTrust]. */
     private fun loadWindowsRootCerts(): List<X509Certificate> = DesktopSystemTrust.loadWindowsRootCertificates()
 
-    private fun loadMacKeychainCerts(): List<X509Certificate> {
-        val out = ArrayList<X509Certificate>()
-        out.addAll(loadKeyStoreCerts("KeychainStore"))
-        val keychains = listOf(
-            "/System/Library/Keychains/SystemRootCertificates.keychain",
-            "/Library/Keychains/System.keychain",
+    private fun loadMacOsTrustPolicy(): MacOsTrustPolicy {
+        val userDump = runBoundedCommand(listOf("/usr/bin/security", "dump-trust-settings"))
+        val adminDump = runBoundedCommand(listOf("/usr/bin/security", "dump-trust-settings", "-d"))
+        return parseMacOsTrustSettings(userDump = userDump, adminDump = adminDump)
+    }
+
+    private fun loadMacKeychainCerts(): List<X509Certificate> =
+        loadMacKeychainCertsWithPolicy(loadMacOsTrustPolicy())
+
+    private fun loadMacKeychainCertsWithPolicy(trustPolicy: MacOsTrustPolicy): List<X509Certificate> {
+        val systemRootCerts = ArrayList<X509Certificate>()
+        val systemRootFile = File("/System/Library/Keychains/SystemRootCertificates.keychain")
+        if (systemRootFile.isFile) {
+            val pem = runBoundedCommand(
+                listOf("/usr/bin/security", "find-certificate", "-a", "-p", systemRootFile.path),
+            )
+            if (pem != null) {
+                systemRootCerts.addAll(extractPemCertificatesLenient(pem))
+            }
+        }
+
+        val systemKeychainCerts = ArrayList<X509Certificate>()
+        systemKeychainCerts.addAll(loadKeyStoreCerts("KeychainStore"))
+        val systemKeychainFile = File("/Library/Keychains/System.keychain")
+        if (systemKeychainFile.isFile) {
+            val pem = runBoundedCommand(
+                listOf("/usr/bin/security", "find-certificate", "-a", "-p", systemKeychainFile.path),
+            )
+            if (pem != null) {
+                systemKeychainCerts.addAll(extractPemCertificatesLenient(pem))
+            }
+        }
+        return filterMacOsKeychainCertificates(
+            systemRootCerts = systemRootCerts,
+            systemKeychainCerts = systemKeychainCerts,
+            trustPolicy = trustPolicy,
         )
-        for (kc in keychains) {
-            val file = File(kc)
-            if (!file.isFile) continue
-            val pem = runBoundedCommand(listOf("/usr/bin/security", "find-certificate", "-a", "-p", kc))
-                ?: continue
-            out.addAll(extractPemCertificatesLenient(pem))
+    }
+
+    private fun loadDefaultLinuxCaCerts(): List<X509Certificate> = loadLinuxCaCerts()
+
+    internal fun loadLinuxCaCerts(
+        sslCertFileEnv: String? = System.getenv("SSL_CERT_FILE"),
+        sslCertDirEnv: String? = System.getenv("SSL_CERT_DIR"),
+        distroBundlePaths: List<String> = DEFAULT_LINUX_BUNDLE_PATHS,
+        customCertDirs: List<String> = DEFAULT_LINUX_CUSTOM_CERT_DIRS,
+        fallbackCertsDir: String = "/etc/ssl/certs",
+    ): List<X509Certificate> {
+        val out = ArrayList<X509Certificate>()
+        var loadedPrimaryBundle = false
+
+        val envFile = sslCertFileEnv?.trim()?.takeIf { it.isNotEmpty() }?.let(::File)
+        if (envFile != null && envFile.isFile && envFile.length() in 1L..MAX_PEM_BYTES) {
+            val text = runCatching { envFile.readText(StandardCharsets.US_ASCII) }.getOrNull()
+            if (text != null) {
+                val parsed = extractPemCertificatesLenient(text)
+                if (parsed.isNotEmpty()) {
+                    out.addAll(parsed)
+                    loadedPrimaryBundle = true
+                }
+            }
+        }
+
+        // Stop after the first valid distro bundle instead of redundantly parsing all 4 aliases.
+        if (!loadedPrimaryBundle) {
+            for (path in distroBundlePaths) {
+                val file = File(path)
+                if (!file.isFile || file.length() !in 1L..MAX_PEM_BYTES) continue
+                val text = runCatching { file.readText(StandardCharsets.US_ASCII) }.getOrNull() ?: continue
+                val parsed = extractPemCertificatesLenient(text)
+                if (parsed.isNotEmpty()) {
+                    out.addAll(parsed)
+                    loadedPrimaryBundle = true
+                    break
+                }
+            }
+        }
+
+        // Honor SSL_CERT_DIR (one or more directories separated by File.pathSeparatorChar).
+        val envDirs = sslCertDirEnv?.trim()?.takeIf { it.isNotEmpty() }
+            ?.split(File.pathSeparatorChar)
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            .orEmpty()
+        for (dirPath in envDirs) {
+            readCertsFromDirectory(File(dirPath), MAX_DIR_CERT_FILES, out)
+        }
+
+        // Also pick up local custom CA certificates if present.
+        for (customDir in customCertDirs) {
+            readCertsFromDirectory(File(customDir), MAX_CUSTOM_DIR_CERT_FILES, out)
+        }
+
+        if (out.isEmpty()) {
+            readCertsFromDirectory(File(fallbackCertsDir), MAX_DIR_CERT_FILES, out)
         }
         return out
     }
 
-    private fun loadLinuxCaCerts(): List<X509Certificate> {
-        val out = ArrayList<X509Certificate>()
-        val bundlePaths = listOf(
-            "/etc/ssl/certs/ca-certificates.crt",
-            "/etc/pki/tls/certs/ca-bundle.crt",
-            "/etc/ssl/ca-bundle.pem",
-            "/etc/ssl/cert.pem",
-        )
-        for (path in bundlePaths) {
-            val file = File(path)
-            if (!file.isFile || file.length() > MAX_PEM_BYTES) continue
-            val text = runCatching { file.readText(StandardCharsets.US_ASCII) }.getOrNull() ?: continue
-            out.addAll(extractPemCertificatesLenient(text))
-        }
-        if (out.isEmpty()) {
-            val certsDir = File("/etc/ssl/certs")
-            if (certsDir.isDirectory) {
-                certsDir.listFiles { f ->
-                    f.isFile && (f.name.endsWith(".pem", ignoreCase = true) || f.name.endsWith(".crt", ignoreCase = true))
-                }?.take(512)?.forEach { f ->
-                    if (f.length() in 1L..256_000L) {
-                        val text = runCatching { f.readText(StandardCharsets.US_ASCII) }.getOrNull()
-                        if (text != null) out.addAll(extractPemCertificatesLenient(text))
-                    }
-                }
+    private fun readCertsFromDirectory(dir: File, maxFiles: Int, target: MutableList<X509Certificate>) {
+        if (!dir.isDirectory) return
+        dir.listFiles { f ->
+            f.isFile && (f.name.endsWith(".pem", ignoreCase = true) || f.name.endsWith(".crt", ignoreCase = true))
+        }?.sortedBy { it.name }?.take(maxFiles)?.forEach { f ->
+            if (f.length() in 1L..MAX_SINGLE_CERT_FILE_BYTES) {
+                val text = runCatching { f.readText(StandardCharsets.US_ASCII) }.getOrNull()
+                if (text != null) target.addAll(extractPemCertificatesLenient(text))
             }
         }
-        return out
     }
 
     private fun loadKeyStoreCerts(type: String): List<X509Certificate> = runCatching {
@@ -290,6 +754,50 @@ internal object DesktopCaBundleExporter {
         }
         return out
     }
+
+    private fun certificateFingerprints(cert: X509Certificate): List<String> {
+        val encoded = runCatching { cert.encoded }.getOrNull() ?: return emptyList()
+        val sha256 = hexDigest(MessageDigest.getInstance("SHA-256"), encoded)
+        val sha1 = hexDigest(MessageDigest.getInstance("SHA-1"), encoded)
+        return listOf(sha256, sha1)
+    }
+
+    internal fun certificateSubjectLabels(cert: X509Certificate): Set<String> {
+        val out = LinkedHashSet<String>()
+        val dn = runCatching { cert.subjectX500Principal.name }.getOrNull()?.trim().orEmpty()
+        if (dn.isNotEmpty()) {
+            out.add(dn.lowercase(Locale.ROOT))
+            runCatching {
+                val ldap = LdapName(dn)
+                var foundCn = false
+                for (rdn in ldap.rdns) {
+                    val value = rdn.value?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                    if (rdn.type.equals("CN", ignoreCase = true)) {
+                        out.add(value.lowercase(Locale.ROOT))
+                        foundCn = true
+                    }
+                }
+                if (!foundCn) {
+                    for (rdn in ldap.rdns) {
+                        val value = rdn.value?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                        if (rdn.type.equals("O", ignoreCase = true) || rdn.type.equals("OU", ignoreCase = true)) {
+                            out.add(value.lowercase(Locale.ROOT))
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun hexDigest(md: MessageDigest, bytes: ByteArray): String =
+        md.digest(bytes).joinToString("") { "%02x".format(it) }
+
+    private fun canonicalPathOf(file: File): String =
+        runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+
+    private fun fileStampOf(file: File, canonicalPath: String = canonicalPathOf(file)): BundleFileStamp =
+        BundleFileStamp(canonicalPath = canonicalPath, length = file.length(), lastModified = file.lastModified())
 
     private fun runBoundedCommand(cmd: List<String>): String? = runCatching {
         val proc = ProcessBuilder(cmd).redirectErrorStream(false).start()

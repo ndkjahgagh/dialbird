@@ -52,6 +52,7 @@ import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.SyncPrefs
 import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.VmAtomicLong
 import com.dialbird.app.vm.core.vmCurrentTimeMs
 import com.dialbird.app.vm.core.vmIoDispatcher
 import kotlinx.coroutines.CoroutineDispatcher
@@ -140,6 +141,8 @@ class SourceSyncController(
     /** Foreground-only watcher that follows Dispatcharr edits (see [startDispatcharrWatcherIfNeeded]). */
     private var dispatcharrWatchJob: Job? = null
     private var dispatcharrCheckFailing = false
+    private val startupCacheMutex = Mutex()
+    private val startupCacheGen = VmAtomicLong(0L)
     private var startupCacheSaveJob: Job? = null
     private var activeSyncCount = 0
     private val prefJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -171,6 +174,7 @@ class SourceSyncController(
         syncJob = null
         dispatcharrWatchJob?.cancel()
         dispatcharrWatchJob = null
+        startupCacheGen.incrementAndGet()
         startupCacheSaveJob?.cancel()
         startupCacheSaveJob = null
     }
@@ -181,6 +185,7 @@ class SourceSyncController(
         syncJob = null
         dispatcharrWatchJob?.cancel()
         dispatcharrWatchJob = null
+        startupCacheGen.incrementAndGet()
         startupCacheSaveJob?.cancel()
         startupCacheSaveJob = null
         scope.cancel()
@@ -218,6 +223,8 @@ class SourceSyncController(
                 smbDvrConfig = secretStore.getSmbDvrConfig(),
                 jellyfinConfig = secretStore.getJellyfinConfig(),
                 plexConfig = secretStore.getPlexConfig(),
+                userSyncConfig = secretStore.getUserSyncConfig(),
+                tmdbConfig = secretStore.getTmdbConfig(),
             )
         }
     }
@@ -1175,27 +1182,51 @@ class SourceSyncController(
         }
     }
 
+    private fun isStartupCacheDisallowed(st: com.dialbird.app.MainUiState): Boolean {
+        val profileCacheDisallowed = st.activeProfile.isKidsProfile ||
+            !st.channelGrouping.isEmpty ||
+            !st.activeProfile.allowedGroupsJson.isNullOrBlank() ||
+            !st.activeProfile.countryFilterJson.isNullOrBlank()
+        return !st.enabledModules.iptvLive ||
+            st.parent.enabled ||
+            st.effectiveParentRules.restricted ||
+            profileCacheDisallowed ||
+            !st.startupCatalogCacheEnabled ||
+            st.sources.isEmpty()
+    }
+
     fun clearStartupCatalogCache() {
-        if (ui.value.isMutationRestricted) {
+        if (ControllerAccessPolicy.isMutationBlocked(ui.value)) {
             host.openSettings()
             return
         }
-        startupCacheSaveJob?.cancel()
+        startupCacheGen.incrementAndGet()
+        val priorSave = startupCacheSaveJob
+        startupCacheSaveJob = null
+        priorSave?.cancel()
         scope.launch(ioDispatcher) {
-            platform.clearStartupCache()
-            withContext(mainImmediate) {
-                ui.update { it.copy(startupCacheStats = StartupCacheStats()) }
-                showToast(str(VmStringKey.SETTINGS_STARTUP_CACHE_CLEARED))
+            startupCacheMutex.withLock {
+                if (ControllerAccessPolicy.isMutationBlocked(ui.value)) return@withLock
+                platform.clearStartupCache()
+                withContext(mainImmediate) {
+                    ui.update { it.copy(startupCacheStats = StartupCacheStats()) }
+                    showToast(str(VmStringKey.SETTINGS_STARTUP_CACHE_CLEARED))
+                }
             }
         }
     }
 
     fun clearStartupCacheSilently() {
-        startupCacheSaveJob?.cancel()
+        startupCacheGen.incrementAndGet()
+        val priorSave = startupCacheSaveJob
+        startupCacheSaveJob = null
+        priorSave?.cancel()
         scope.launch(ioDispatcher) {
-            platform.clearStartupCache()
-            withContext(mainImmediate) {
-                ui.update { it.copy(startupCacheStats = StartupCacheStats()) }
+            startupCacheMutex.withLock {
+                platform.clearStartupCache()
+                withContext(mainImmediate) {
+                    ui.update { it.copy(startupCacheStats = StartupCacheStats()) }
+                }
             }
         }
     }
@@ -1205,41 +1236,53 @@ class SourceSyncController(
             clearStartupCacheSilently()
             return
         }
+        val myGen = startupCacheGen.incrementAndGet()
         startupCacheSaveJob?.cancel()
         startupCacheSaveJob = scope.launch(ioDispatcher) {
             delay(1_500L)
-            val st = ui.value
-            // PAR-01: the D-17 locked placeholder is a Kids-rules stand-in, not a Kids profile: keep (never clear or
-            // overwrite) the restored profile's cache until its PIN is verified.
-            if (st.isProfileSelectionRequired) return@launch
-            val profileCacheDisallowed = st.activeProfile.isKidsProfile ||
-                !st.channelGrouping.isEmpty ||
-                !st.activeProfile.allowedGroupsJson.isNullOrBlank() ||
-                !st.activeProfile.countryFilterJson.isNullOrBlank()
-            if (st.parent.enabled || profileCacheDisallowed || !st.startupCatalogCacheEnabled || st.sources.isEmpty()) {
-                platform.clearStartupCache()
-                withContext(mainImmediate) {
-                    ui.update { it.copy(startupCacheStats = StartupCacheStats()) }
+            startupCacheMutex.withLock {
+                if (!isActive || startupCacheGen.get() != myGen) return@withLock
+                val st = ui.value
+                // PAR-01: the D-17 locked placeholder is a Kids-rules stand-in, not a Kids profile: keep (never clear or
+                // overwrite) the restored profile's cache until its PIN is verified.
+                if (st.isProfileSelectionRequired) return@withLock
+                if (isStartupCacheDisallowed(st)) {
+                    platform.clearStartupCache()
+                    withContext(mainImmediate) {
+                        ui.update { it.copy(startupCacheStats = StartupCacheStats()) }
+                    }
+                    return@withLock
                 }
-                return@launch
-            }
-            if (!st.hasLoadedCatalog || host.catalogGen() == 0L) return@launch
-            val snapshot = StartupCatalogCache.buildSnapshot(
-                sources = st.sources,
-                visibleChannels = st.visibleChannels,
-                buckets = st.buckets,
-                favoriteOrderIds = st.favoriteOrderIds,
-                recentChannelIds = st.recentChannelIds,
-                epgByChannelId = st.epgByChannelId,
-                profileId = st.activeProfile.id,
-            )
-            val (_, stats) = if (platform is SuspendStartupCatalogWriter) {
-                platform.persistStartupCache(snapshot)
-            } else {
-                platform.saveStartupCacheWithStats(snapshot)
-            }
-            withContext(mainImmediate) {
-                ui.update { it.copy(startupCacheStats = stats) }
+                if (!st.hasLoadedCatalog || host.catalogGen() == 0L) return@withLock
+                val snapshot = StartupCatalogCache.buildSnapshot(
+                    sources = st.sources,
+                    visibleChannels = st.visibleChannels,
+                    buckets = st.buckets,
+                    favoriteOrderIds = st.favoriteOrderIds,
+                    recentChannelIds = st.recentChannelIds,
+                    epgByChannelId = st.epgByChannelId,
+                    profileId = st.activeProfile.id,
+                )
+                // Re-check generation and parental/profile restrictions immediately before touching disk.
+                val latest = ui.value
+                if (!isActive || startupCacheGen.get() != myGen || latest.isProfileSelectionRequired) return@withLock
+                if (isStartupCacheDisallowed(latest)) {
+                    platform.clearStartupCache()
+                    withContext(mainImmediate) {
+                        ui.update { it.copy(startupCacheStats = StartupCacheStats()) }
+                    }
+                    return@withLock
+                }
+                val (_, stats) = if (platform is SuspendStartupCatalogWriter) {
+                    platform.persistStartupCache(snapshot)
+                } else {
+                    platform.saveStartupCacheWithStats(snapshot)
+                }
+                withContext(mainImmediate) {
+                    if (startupCacheGen.get() == myGen) {
+                        ui.update { it.copy(startupCacheStats = stats) }
+                    }
+                }
             }
         }
     }
@@ -1260,7 +1303,14 @@ class SourceSyncController(
         dispatcharrWatchJob = scope.launch {
             delay(DispatcharrRefreshPolicy.FIRST_CHECK_DELAY_MS)
             while (isActive) {
-                if (hasEnabledDispatcharrSource() && syncJob?.isActive != true && !ui.value.parent.restricted) {
+                val st = ui.value
+                if (st.enabledModules.iptvLive &&
+                    host.isHostForeground() &&
+                    hasEnabledDispatcharrSource() &&
+                    syncJob?.isActive != true &&
+                    !st.effectiveParentRules.restricted &&
+                    !st.isProfileSelectionRequired
+                ) {
                     runDispatcharrChangeCheck()
                 }
                 delay(DispatcharrRefreshPolicy.FOREGROUND_CHECK_INTERVAL_MS)
@@ -1275,9 +1325,12 @@ class SourceSyncController(
                     globalDefaultUserAgent = ui.value.defaultUserAgent,
                     marketPrefs = host.buildUserMarketPrefs(),
                     isBusy = {
+                        val cur = ui.value
                         platform.isPlaybackActiveOrRecent() ||
                             platform.hasRunningRecordings() ||
-                            ui.value.cast.isConnectingOrConnected
+                            cur.cast.isConnectingOrConnected ||
+                            cur.effectiveParentRules.restricted ||
+                            cur.isProfileSelectionRequired
                     },
                 )
             }

@@ -23,7 +23,10 @@ data class ExternalSubtitleConfig(
     val isForced: Boolean = false,
     val isHearingImpaired: Boolean = false,
     val streamId: Long? = null,
-)
+) {
+    override fun toString(): String =
+        "ExternalSubtitleConfig(mimeType=$mimeType, language=$language, label=$label, isDefault=$isDefault, isForced=$isForced, isHearingImpaired=$isHearingImpaired, streamId=$streamId, hasUrl=${url.isNotBlank()})"
+}
 
 data class SlotPlaybackConfig(
     val channelId: String = "",
@@ -46,8 +49,9 @@ data class SlotPlaybackConfig(
     /** Disable built-in captions too, before the first frame of the new item. */
     val subtitlesDisabled: Boolean = false,
 ) {
+    /** Default subtitles come first so first-default-wins players (Media3/AVPlayer) pick the right track. */
     val activeSubtitles: List<ExternalSubtitleConfig>
-        get() = if (subtitlesDisabled) emptyList() else externalSubtitles.sortedBy { it.isDefault }
+        get() = if (subtitlesDisabled) emptyList() else externalSubtitles.sortedByDescending { it.isDefault }
 
     // A persistent mpv instance keeps sid=no across files unless reset on the next fresh open.
     val mpvSubtitleSelection: String?
@@ -56,6 +60,9 @@ data class SlotPlaybackConfig(
             preserveTrackOverrides -> null
             else -> "auto"
         }
+
+    override fun toString(): String =
+        "SlotPlaybackConfig(channelId=$channelId, isLive=$isLive, isMultiView=$isMultiView, forcedFormat=$forcedFormat, playWhenReady=$playWhenReady, externalSubtitlesCount=${externalSubtitles.size}, subtitlesDisabled=$subtitlesDisabled)"
 }
 
 enum class SlotPlaybackStatus {
@@ -184,7 +191,10 @@ interface PlaybackEngine {
 
     /** Optional measured payload at this event. Do not infer bytes from elapsed time or encoded bitrate. */
     fun mediaBytesRead(slotId: Int, prepGen: Long): Long? = null
-    fun hasActivePlayback(): Boolean = slots.value.values.any { it.isPlaying || it.playWhenReady }
+    fun hasActivePlayback(): Boolean = slots.value.values.any {
+        (it.status == SlotPlaybackStatus.BUFFERING || it.status == SlotPlaybackStatus.READY) &&
+            (it.isPlaying || it.playWhenReady)
+    }
     fun supportsSoftwareVideoOrAudioDecoding(): Boolean = supportsSoftwareVideoDecoder()
     fun supportsJellyfinFfmpegAudio(): Boolean = false
     fun setBackgroundAudioOnly(enabled: Boolean) {}
@@ -223,6 +233,7 @@ interface PlayerSlotHandle {
     fun setVideoDecoderOverride(mode: VideoDecoderMode?)
     fun snapshotDiagnostics(): StreamDiagnosticsSnapshot
 
+    /** Engines that support retaining queued items when [clearItems] is false should override this method. */
     fun stop(clearItems: Boolean) = stop()
     fun setPlayWhenReady(playWhenReady: Boolean) {
         if (playWhenReady) play() else pause()
@@ -232,11 +243,11 @@ interface PlayerSlotHandle {
     fun bufferedPositionMs(): Long = 0L
     fun currentLiveOffsetMs(): Long? = null
     fun liveBehindOffsetMs(): Long = 0L
-    fun jumpToLiveEdge(): Boolean = true
+    fun jumpToLiveEdge(): Boolean = false
     fun resetRetryFlags() {}
     fun markFormatFlipAttempted() {}
     fun markAudioExtensionRetryAttempted() {}
     fun markCodecRetryAttempted() {}
     fun markJellyfinTranscodeFallbackAttempted() {}
-    fun ownsCapacityLease(): Boolean = true
+    fun ownsCapacityLease(): Boolean = false
 }

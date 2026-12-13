@@ -248,4 +248,45 @@ class CrossProcessRecordingInvalidatorTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun selfNudgeRefreshesDataVersionWithoutTriggeringFollowUpRescan() = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-xproc-self-").toFile()
+        val dbFile = dir.resolve("dialbird.db")
+        val gui = DialbirdDatabase.buildJvmDatabase(dbFile)
+        val agent = DialbirdDatabase.buildJvmDatabase(dbFile)
+        val invalidator = CrossProcessRecordingInvalidator(gui, dbFile, pollIntervalMs = 60_000L)
+        try {
+            gui.recordingDao().insert(recording("rec-self"))
+            assertFalse(invalidator.pollOnce(), "baseline")
+            assertEquals(1, agent.recordingDao().transitionWithCode("rec-self", Recording.SCHEDULED, Recording.ACTIVE))
+            assertTrue(invalidator.pollOnce(), "external change detected and nudged")
+            // Immediately following poll should see updated data_version from post-nudge refresh and return false.
+            assertFalse(invalidator.pollOnce(), "self-nudge must update cached data_version and not trigger a second nudge")
+        } finally {
+            invalidator.close()
+            gui.close()
+            agent.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun startAfterCloseReturnsImmediatelyCompletedJob() = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-xproc-closed-").toFile()
+        val dbFile = dir.resolve("dialbird.db")
+        val gui = DialbirdDatabase.buildJvmDatabase(dbFile)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val invalidator = CrossProcessRecordingInvalidator(gui, dbFile, pollIntervalMs = 10L)
+        try {
+            invalidator.close()
+            val job = invalidator.start(scope)
+            assertTrue(job.isCompleted, "start() after close() must not launch a live polling loop")
+            assertFalse(invalidator.pollOnce(), "pollOnce() after close() must return false")
+        } finally {
+            scope.cancel()
+            gui.close()
+            dir.deleteRecursively()
+        }
+    }
 }

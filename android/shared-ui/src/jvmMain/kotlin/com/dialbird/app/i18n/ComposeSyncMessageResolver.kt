@@ -9,6 +9,7 @@ import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.getPluralString
 import org.jetbrains.compose.resources.getString
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /** Compose resource for each [SyncStringKey] (plural keys map to [toComposePluralResource] instead). */
 fun SyncStringKey.toComposeResource(): StringResource? = when (this) {
@@ -57,18 +58,31 @@ class ComposeSyncMessageResolver(
     private val languageTagProvider: () -> String = { "" },
 ) : SyncMessageResolver {
 
-    private fun environment() = ComposeResourceStrings.environmentForTag(
+    private val templateCache = ConcurrentHashMap<Pair<String, StringResource>, String>()
+    private val pluralTemplateCache = ConcurrentHashMap<Triple<String, PluralStringResource, Int>, String>()
+
+    private fun currentTag(): String =
         DialbirdLocales.resolveSupportedLocale(
             languageTagProvider().ifBlank { Locale.getDefault().toLanguageTag() },
-        ).tag,
-    )
+        ).tag
 
     override fun resolveString(key: SyncStringKey, fallback: String, vararg args: Any): String {
         val res = key.toComposeResource()
             ?: return resolvePlural(key, args.firstOrNull() as? Int ?: 0, fallback, *args)
+        val tag = currentTag()
         return runCatching {
-            runBlocking {
-                if (args.isEmpty()) getString(environment(), res) else getString(environment(), res, *args)
+            val env = ComposeResourceStrings.environmentOrNullForTag(tag)
+            val cacheKey = tag to res
+            val template = templateCache[cacheKey] ?: run {
+                val resolved = runBlocking { ComposeResourceStrings.fetchStringTemplate(env, res) }
+                templateCache.putIfAbsent(cacheKey, resolved) ?: resolved
+            }
+            if (args.isEmpty()) {
+                template
+            } else {
+                ComposeTemplateFormatter.formatIfSimple(template, args) ?: runBlocking {
+                    if (env != null) getString(env, res, *args) else getString(res, *args)
+                }
             }
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: fallback
     }
@@ -76,8 +90,18 @@ class ComposeSyncMessageResolver(
     override fun resolvePlural(key: SyncStringKey, count: Int, fallback: String, vararg args: Any): String {
         val res = key.toComposePluralResource() ?: return resolveString(key, fallback, *args)
         val effectiveArgs: Array<out Any> = if (args.isEmpty()) arrayOf(count) else args
+        val tag = currentTag()
         return runCatching {
-            runBlocking { getPluralString(environment(), res, count, *effectiveArgs) }
+            val env = ComposeResourceStrings.environmentOrNullForTag(tag)
+            val bucket = ComposeTemplateFormatter.pluralBucketFor(tag, count)
+            val cacheKey = Triple(tag, res, bucket)
+            val template = pluralTemplateCache[cacheKey] ?: run {
+                val resolved = runBlocking { ComposeResourceStrings.fetchPluralTemplate(env, res, count) }
+                pluralTemplateCache.putIfAbsent(cacheKey, resolved) ?: resolved
+            }
+            ComposeTemplateFormatter.formatIfSimple(template, effectiveArgs) ?: runBlocking {
+                if (env != null) getPluralString(env, res, count, *effectiveArgs) else getPluralString(res, count, *effectiveArgs)
+            }
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: fallback
     }
 }

@@ -55,7 +55,9 @@ internal fun parseXtreamSetup(text: String): XtreamSetup? {
         if (url.fragment != null) return null
         val backup = label.startsWith("backup ")
         if (url.encodedQuery != null || label.startsWith("m3u")) {
-            if (backup || !url.encodedPath.endsWith("/get.php", ignoreCase = true)) return null
+            val isXtreamCredEndpoint = url.encodedPath.endsWith("/get.php", ignoreCase = true) ||
+                url.encodedPath.endsWith("/player_api.php", ignoreCase = true)
+            if (backup || !isXtreamCredEndpoint) return null
             usernames += url.queryParameterValues("username").singleOrNull() ?: return null
             passwords += url.queryParameterValues("password").singleOrNull() ?: return null
         }
@@ -75,4 +77,53 @@ internal fun parseXtreamSetup(text: String): XtreamSetup? {
     if (backups.size > 1 || username != username.trim() || username.isBlank() || password.isBlank()) return null
     if (username.any { it.isISOControl() } || password.any { it.isISOControl() }) return null
     return XtreamSetup(server, username, password, backups.singleOrNull()?.takeUnless { it == server }.orEmpty())
+}
+
+internal fun parseXtreamMirrorInputs(raw: String): List<String> =
+    StreamUrlResolver.parseXtreamEditorFallbackUrls(raw)
+        .asSequence()
+        .map { StreamUrlResolver.normalizeXtreamBaseUrl(it) }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .toList()
+
+internal fun formatXtreamMirrorInputs(
+    backupUrl: String,
+    fallbackUrls: List<String>,
+): String = buildList {
+    add(backupUrl)
+    addAll(fallbackUrls)
+}
+    .asSequence()
+    .map { StreamUrlResolver.normalizeXtreamBaseUrl(it) }
+    .filter { it.isNotEmpty() }
+    .distinct()
+    .joinToString(", ")
+
+internal fun resolveCleanXtreamMirrorsForSave(
+    rawMirrors: String,
+    primaryBaseUrl: String,
+): List<String> {
+    val cleanPrimary = StreamUrlResolver.normalizeXtreamBaseUrl(primaryBaseUrl)
+    return parseXtreamMirrorInputs(rawMirrors)
+        .filter { it != cleanPrimary }
+        .distinct()
+}
+
+internal fun shouldAutoClearUneditedXtreamMirrors(
+    hasExistingSource: Boolean,
+    xtreamMirrorsEditedByUser: Boolean,
+    savedPrimaryUrl: String,
+    savedUsername: String,
+    savedPassword: String,
+    nextPrimaryUrl: String,
+    nextUsername: String,
+    nextPassword: String,
+): Boolean {
+    if (!hasExistingSource || xtreamMirrorsEditedByUser) return false
+    val prevPrimary = StreamUrlResolver.normalizeXtreamBaseUrl(savedPrimaryUrl)
+    val nextPrimary = StreamUrlResolver.normalizeXtreamBaseUrl(nextPrimaryUrl)
+    return nextPrimary != prevPrimary ||
+        nextUsername.trim() != savedUsername.trim() ||
+        nextPassword != savedPassword
 }

@@ -7,9 +7,12 @@ package com.dialbird.app.player
 object PremiumFormatFormatter {
 
     private val dvProfileRegex = Regex(
-        """(?:dv(?:he|h1|av|a1)|dav1)\.(\d{2})|\bp(?:rofile)?[\s._-]*(\d{1,2})(?:\.\d+)?\b""",
+        """(?:dv(?:he|h1|av|a1)|dav1)\.(\d{2})|\bp(?:rofile)?[\s._-]*(\d{1,2})(?:\.(\d+))?\b|\b(\d{1,2})\.(\d+)\b""",
         RegexOption.IGNORE_CASE,
     )
+
+    private val dtsMaTokenRegex = Regex("""(?:^|[\s._/-])ma(?:$|[\s._/-])""", RegexOption.IGNORE_CASE)
+    private val dtsHraTokenRegex = Regex("""(?:^|[\s._/-])hra(?:$|[\s._/-])""", RegexOption.IGNORE_CASE)
 
     fun formatVideoHdrLabel(
         hdrFormat: String,
@@ -28,11 +31,8 @@ object PremiumFormatFormatter {
             upper.startsWith("DAV1")
 
         if (isDolbyVision) {
-            val profile = if (dolbyVisionProfile > 0) {
-                dolbyVisionProfile
-            } else {
-                extractDvProfile(clean)
-            }
+            val (parsedProfile, parsedSubProfile) = extractDvProfile(clean)
+            val profile = if (dolbyVisionProfile > 0) dolbyVisionProfile else parsedProfile
             return when (profile) {
                 7 -> {
                     val modeUpper = doviConversionMode.trim().uppercase()
@@ -42,7 +42,13 @@ object PremiumFormatFormatter {
                         else -> "Dolby Vision P7"
                     }
                 }
-                8 -> "Dolby Vision P8.1"
+                8 -> when {
+                    parsedSubProfile != null -> "Dolby Vision P8.$parsedSubProfile"
+                    "HLG" in upper || "ARIB-STD-B67" in upper -> "Dolby Vision P8.4"
+                    "SDR" in upper -> "Dolby Vision P8.2"
+                    "HDR10" in upper || "PQ" in upper || "SMPTE2084" in upper -> "Dolby Vision P8.1"
+                    else -> "Dolby Vision P8"
+                }
                 in 1..99 -> "Dolby Vision P$profile"
                 else -> "Dolby Vision"
             }
@@ -75,10 +81,27 @@ object PremiumFormatFormatter {
             "eac3" in codec || "e-ac3" in codec || "ec-3" in codec
         val isAc4 = "ac4" in mime || "ac-4" in mime || "ac4" in codec || "ac-4" in codec
         val hasAtmos = "atmos" in obj || "joc" in obj || isEac3Joc
+        val isDtsHd = "vnd.dts.hd" in mime || "dts-hd" in mime || "dts_hd" in mime ||
+            "dts-hd" in codec || "dts_hd" in codec || "dtshd" in codec ||
+            "dts-hd" in obj || codec == "dtsl" || codec == "dtsh"
+        val isDtsHdMa = isDtsHd && (
+            "dtsl" in mime || "dtsl" in codec ||
+                "master" in codec || "master" in obj ||
+                "lossless" in codec || "lossless" in obj ||
+                dtsMaTokenRegex.containsMatchIn(codec) ||
+                dtsMaTokenRegex.containsMatchIn(obj)
+            )
+        val isDtsHdHra = isDtsHd && (
+            "dtsh" in mime || "dtsh" in codec ||
+                "high resolution" in codec || "high resolution" in obj ||
+                dtsHraTokenRegex.containsMatchIn(codec) ||
+                dtsHraTokenRegex.containsMatchIn(obj)
+            )
 
         return when {
             isTrueHd && hasAtmos -> "Dolby Atmos (TrueHD)"
             isEac3Joc || (isEac3 && hasAtmos) -> "Dolby Atmos (E-AC-3 JOC)"
+            isAc4 && hasAtmos -> "Dolby Atmos (AC-4)"
             isTrueHd -> "Dolby TrueHD"
             isEac3 -> "Dolby Digital Plus"
             "ac3" in mime || "ac-3" in mime || "ac3" in codec || "ac-3" in codec -> "Dolby Digital"
@@ -92,16 +115,18 @@ object PremiumFormatFormatter {
             "dtsx" in mime || "dts-x" in mime || "dtsx" in codec || "dts-x" in codec ||
                 "dts:x" in obj || "dtsx" in obj -> "DTS:X"
 
-            "vnd.dts.hd" in mime || "dts-hd" in mime || "dts_hd" in mime ||
-                "dts-hd" in codec || "dts_hd" in codec || "dtshd" in codec ||
-                "dts-hd" in obj -> "DTS-HD MA"
+            isDtsHdMa -> "DTS-HD MA"
+            isDtsHdHra -> "DTS-HD HRA"
+            isDtsHd -> "DTS-HD"
 
             "dts" in mime || "dca" in mime || "dts" in codec || "dca" in codec -> "DTS"
 
             "iamf" in mime || "iamf" in codec || "iamf" in obj || "eclipsa" in obj -> "Eclipsa Audio (IAMF)"
-            "mha1" in mime || "mhm1" in mime || "mha1" in codec || "mhm1" in codec || "mpeg-h" in obj -> "MPEG-H 3D Audio"
+            "mha1" in mime || "mhm1" in mime || "mpegh" in mime || "mpeg-h" in mime ||
+                "mha1" in codec || "mhm1" in codec || "mpegh" in codec || "mpeg-h" in codec ||
+                "mpeg-h" in obj -> "MPEG-H 3D Audio"
 
-            "x-hx-aac" in mime || "x-he-aac" in mime || "xhe-aac" in mime || "usac" in mime ||
+            "x-hx-aac" in mime || "xhe-aac" in mime || "xhe_aac" in mime || "usac" in mime ||
                 "x-hx-aac" in codec || "xhe-aac" in codec || "xhe_aac" in codec || "usac" in codec -> "xHE-AAC"
 
             "mlp" in mime || codec == "mlp" -> "MLP"
@@ -114,10 +139,12 @@ object PremiumFormatFormatter {
             "x-ms-wma" in mime || "wma" in mime || "wma" in codec -> "WMA"
             "opus" in mime || "opus" in codec -> "Opus"
             "vorbis" in mime || "vorbis" in codec -> "Vorbis"
-            "aac" in mime || "mp4a" in mime || "aac" in codec || "mp4a" in codec -> "AAC"
+            "aac" in mime || "mp4a" in mime || "mpeg4-generic" in mime ||
+                "aac" in codec || "mp4a" in codec -> "AAC"
             "lpcm" in mime || "audio/raw" in mime || "pcm" in mime || "lpcm" in codec || "pcm" in codec -> "PCM"
             "mpeg-l2" in mime || codec == "mp2" -> "MP2"
-            "mpeg" in mime || codec == "mp3" -> "MP3"
+            mime == "audio/mpeg" || mime == "audio/mp3" || mime == "audio/x-mpeg" || mime == "audio/x-mp3" ||
+                "mpeg-l3" in mime || codec == "mp3" || codec == "mp3float" -> "MP3"
             else -> audioCodec.trim().ifBlank { audioMime.trim().substringAfter('/') }.uppercase()
         }
     }
@@ -188,10 +215,21 @@ object PremiumFormatFormatter {
         return aspectRatio in 1.88f..1.95f || aspectRatio in 1.40f..1.46f
     }
 
-    private fun extractDvProfile(raw: String): Int {
-        val match = dvProfileRegex.find(raw) ?: return 0
-        val token = match.groupValues.drop(1).firstOrNull { it.isNotEmpty() } ?: return 0
-        return token.toIntOrNull() ?: 0
+    private fun extractDvProfile(raw: String): Pair<Int, String?> {
+        val match = dvProfileRegex.find(raw) ?: return 0 to null
+        val codecProfile = match.groupValues[1].takeIf { it.isNotEmpty() }?.toIntOrNull()
+        if (codecProfile != null) return codecProfile to null
+        val labeledProfile = match.groupValues[2].takeIf { it.isNotEmpty() }?.toIntOrNull()
+        if (labeledProfile != null) {
+            val sub = match.groupValues[3].takeIf { it.isNotEmpty() }
+            return labeledProfile to sub
+        }
+        val bareProfile = match.groupValues[4].takeIf { it.isNotEmpty() }?.toIntOrNull()
+        if (bareProfile != null) {
+            val sub = match.groupValues[5].takeIf { it.isNotEmpty() }
+            return bareProfile to sub
+        }
+        return 0 to null
     }
 
     private fun formatResolutionPill(width: Int, height: Int): String? = when {

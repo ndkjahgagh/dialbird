@@ -6,8 +6,11 @@ import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.recording.Recording
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Policy snapshot for a request delivered outside the unlocked application UI. */
 class ExternalProfilePolicy private constructor(
@@ -15,18 +18,56 @@ class ExternalProfilePolicy private constructor(
     private val profile: UserProfileEntity?,
     val rules: ParentRules,
 ) {
+    private data class CatalogSnapshot(
+        val chById: Map<String, ChannelEntity>,
+        val prefsById: Map<String, ChannelPrefEntity>,
+        val sourcesById: Map<String, PlaylistSourceEntity>,
+        val byFeedKey: Map<String, List<ChannelEntity>>,
+        val byNormTitle: Map<String, List<ChannelEntity>>,
+    )
+
+    private val snapshotMutex = Mutex()
+    private var cachedSnapshot: CatalogSnapshot? = null
+
     val mutationRestricted: Boolean get() = profile == null || rules.restricted
     val canScheduleAllowedChannel: Boolean get() = profile != null && !profile.isKidsProfile
     val hasChannelRestrictions = mutationRestricted || profile == null ||
         ProfileController.parseAllowedGroups(profile.allowedGroupsJson).isNotEmpty() ||
         ProfileController.parseCountryFilter(profile.countryFilterJson)?.isActive == true
 
+    private suspend fun catalogSnapshot(): CatalogSnapshot {
+        cachedSnapshot?.let { return it }
+        return snapshotMutex.withLock {
+            cachedSnapshot?.let { return@withLock it }
+            val channels = db.channelDao().getAllEnabledChannels()
+            val chById = channels.associateBy { it.channelId }
+            val prefsById = db.channelPrefDao().getAll().associateBy { it.channelId }
+            val sourcesById = db.playlistSourceDao().getAll().associateBy { it.id }
+            val byFeedKey = HashMap<String, MutableList<ChannelEntity>>()
+            val byNormTitle = HashMap<String, MutableList<ChannelEntity>>()
+            for (ch in channels) {
+                val fk = ch.canonicalKey.trim()
+                if (fk.isNotEmpty()) byFeedKey.getOrPut(fk) { ArrayList(2) }.add(ch)
+                val nt = ParentalGate.normalizeTitleForMatch(ch.title)
+                if (nt.isNotEmpty()) byNormTitle.getOrPut(nt) { ArrayList(2) }.add(ch)
+            }
+            CatalogSnapshot(
+                chById = chById,
+                prefsById = prefsById,
+                sourcesById = sourcesById,
+                byFeedKey = byFeedKey,
+                byNormTitle = byNormTitle,
+            ).also { cachedSnapshot = it }
+        }
+    }
+
     suspend fun allowsChannel(channel: ChannelEntity?): Boolean {
         val current = profile ?: return false
         if (channel == null) return !hasChannelRestrictions
-        val pref = db.channelPrefDao().getById(channel.channelId)
-        val source = db.playlistSourceDao().getById(channel.sourceId)
-        return channel.visibility != "hidden" && pref?.hidden != true &&
+        val snap = cachedSnapshot
+        val pref = if (snap != null) snap.prefsById[channel.channelId] else db.channelPrefDao().getById(channel.channelId)
+        val source = if (snap != null) snap.sourcesById[channel.sourceId] else db.playlistSourceDao().getById(channel.sourceId)
+        return isAllowedVisibility(channel.visibility) && pref?.hidden != true &&
             ParentalGate.allowsChannel(channel, rules, pref?.customGroup) &&
             ProfileController.allowsChannel(channel, current, pref?.customGroup, source?.sourceType)
     }
@@ -37,15 +78,23 @@ class ExternalProfilePolicy private constructor(
      */
     fun allowsChannelSnapshot(channel: ChannelEntity, pref: ChannelPrefEntity?, sourceType: String?): Boolean {
         val current = profile ?: return false
-        return channel.visibility != "hidden" && pref?.hidden != true &&
+        return isAllowedVisibility(channel.visibility) && pref?.hidden != true &&
             ParentalGate.allowsChannel(channel, rules, pref?.customGroup) &&
             ProfileController.allowsChannel(channel, current, pref?.customGroup, sourceType)
     }
 
     suspend fun allowsRecording(channelId: String, title: String): Boolean {
         if (rules.restricted && rules.blockAdult && ParentalGate.isAdultCategory(title)) return false
-        val ch = channelId.trim().takeIf { it.isNotEmpty() }?.let { db.channelDao().getById(it) }
+        val ch = channelId.trim().takeIf { it.isNotEmpty() }?.let { id ->
+            cachedSnapshot?.chById?.get(id) ?: db.channelDao().getById(id)
+        }
         return allowsChannel(ch)
+    }
+
+    suspend fun filterRecordings(recordings: List<Recording>): List<Recording> {
+        if (recordings.isEmpty() || profile == null) return emptyList()
+        catalogSnapshot()
+        return recordings.filter { allowsRecording(it) }
     }
 
     suspend fun allowsRecording(rec: Recording): Boolean {
@@ -58,43 +107,37 @@ class ExternalProfilePolicy private constructor(
         ) {
             return false
         }
-        val channels = db.channelDao().getAllEnabledChannels()
-        val chById = channels.associateBy { it.channelId }
-        val prefsById = db.channelPrefDao().getAll().associateBy { it.channelId }
-        val byFeedKey = HashMap<String, MutableList<ChannelEntity>>()
-        val byNormTitle = HashMap<String, MutableList<ChannelEntity>>()
-        for (ch in channels) {
-            val fk = ch.canonicalKey.trim()
-            if (fk.isNotEmpty()) byFeedKey.getOrPut(fk) { ArrayList(2) }.add(ch)
-            val nt = ParentalGate.normalizeTitleForMatch(ch.title)
-            if (nt.isNotEmpty()) byNormTitle.getOrPut(nt) { ArrayList(2) }.add(ch)
-        }
-        if (!ParentalGate.allowsRecording(rec, chById, rules, prefsById, byFeedKey, byNormTitle)) {
+        val snap = catalogSnapshot()
+        if (!ParentalGate.allowsRecording(rec, snap.chById, rules, snap.prefsById, snap.byFeedKey, snap.byNormTitle)) {
             return false
         }
-        val direct = chById[rec.channelId]
+        val direct = snap.chById[rec.channelId]
         if (direct != null) {
-            val source = db.playlistSourceDao().getById(direct.sourceId)
-            return direct.visibility != "hidden" && prefsById[direct.channelId]?.hidden != true &&
-                ProfileController.allowsChannel(direct, current, prefsById[direct.channelId]?.customGroup, source?.sourceType)
+            val source = snap.sourcesById[direct.sourceId]
+            return isAllowedVisibility(direct.visibility) && snap.prefsById[direct.channelId]?.hidden != true &&
+                ProfileController.allowsChannel(direct, current, snap.prefsById[direct.channelId]?.customGroup, source?.sourceType)
         }
         if (rec.sourceId == Recording.NAS_SHARED_SOURCE_ID) {
             val matches = LinkedHashSet<ChannelEntity>()
             val fk = rec.feedKey.trim()
-            if (fk.isNotEmpty()) matches.addAll(byFeedKey[fk].orEmpty())
+            if (fk.isNotEmpty()) matches.addAll(snap.byFeedKey[fk].orEmpty())
             val nt = ParentalGate.normalizeTitleForMatch(rec.channelTitle)
-            if (nt.isNotEmpty()) matches.addAll(byNormTitle[nt].orEmpty())
+            if (nt.isNotEmpty()) matches.addAll(snap.byNormTitle[nt].orEmpty())
             if (matches.isEmpty()) return !hasChannelRestrictions
-            val sourcesById = db.playlistSourceDao().getAll().associateBy { it.id }
             return matches.all { ch ->
-                ch.visibility != "hidden" && prefsById[ch.channelId]?.hidden != true &&
-                    ProfileController.allowsChannel(ch, current, prefsById[ch.channelId]?.customGroup, sourcesById[ch.sourceId]?.sourceType)
+                isAllowedVisibility(ch.visibility) && snap.prefsById[ch.channelId]?.hidden != true &&
+                    ProfileController.allowsChannel(ch, current, snap.prefsById[ch.channelId]?.customGroup, snap.sourcesById[ch.sourceId]?.sourceType)
             }
         }
         return !hasChannelRestrictions
     }
 
     companion object {
+        private val ALLOWED_VISIBILITIES = setOf("visible", "standby")
+
+        private fun isAllowedVisibility(visibility: String): Boolean =
+            visibility in ALLOWED_VISIBILITIES
+
         suspend fun load(db: DialbirdDatabase, activeId: String?, parental: ParentalControls): ExternalProfilePolicy {
             val id = activeId?.trim()?.ifEmpty { null } ?: UserProfileEntity.DEFAULT_ID
             val profile = db.userProfileDao().getById(id)

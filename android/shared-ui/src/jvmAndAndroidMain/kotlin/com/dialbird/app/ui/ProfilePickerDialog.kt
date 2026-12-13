@@ -14,8 +14,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
@@ -34,9 +34,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEvent
-import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -87,12 +86,16 @@ internal val PROFILE_AVATAR_COLORS: List<String> = listOf(
     "#EC4899",
 )
 
-private val TV_PROFILE_PIN_ROWS = listOf(
-    listOf('1', '2', '3', '4', '5'),
-    listOf('6', '7', '8', '9', '0'),
-)
-
-private val PinBoxShape = RoundedCornerShape(10.dp)
+@Composable
+private fun profileAvatarColorLabel(hex: String): String = when (hex.uppercase(java.util.Locale.ROOT)) {
+    "#38BDF8" -> stringResource(Res.string.profile_color_sky)
+    "#F59E0B" -> stringResource(Res.string.profile_color_amber)
+    "#10B981" -> stringResource(Res.string.profile_color_emerald)
+    "#F43F5E" -> stringResource(Res.string.profile_color_rose)
+    "#A78BFA" -> stringResource(Res.string.profile_color_violet)
+    "#EC4899" -> stringResource(Res.string.profile_color_pink)
+    else -> hex
+}
 
 @Composable
 fun ProfileAvatarBadge(
@@ -107,12 +110,17 @@ fun ProfileAvatarBadge(
         if (trimmed.isEmpty()) {
             "D"
         } else {
-            val cp = trimmed.codePointAt(0)
-            val count = Character.charCount(cp)
-            val firstGrapheme = trimmed.substring(0, count)
-            if (Character.isLetter(cp)) firstGrapheme.uppercase(java.util.Locale.ROOT) else firstGrapheme
+            val firstGrapheme = takeGraphemes(trimmed, 1)
+            val cp = firstGrapheme.codePointAt(0)
+            if (firstGrapheme.length == Character.charCount(cp) && Character.isLetter(cp)) {
+                firstGrapheme.uppercase(java.util.Locale.ROOT)
+            } else {
+                firstGrapheme
+            }
         }
     }
+    val density = LocalDensity.current
+    val scaledFontSize = with(density) { (size * 0.42f).toSp() }
     Box(
         modifier = modifier
             .size(size)
@@ -124,7 +132,7 @@ fun ProfileAvatarBadge(
         Text(
             text = initial,
             color = bgColor,
-            fontSize = (size.value * 0.42f).sp,
+            fontSize = scaledFontSize,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
         )
@@ -298,8 +306,9 @@ fun ProfilePickerDialog(
                                 ProfileController.parseAllowedGroups(profile.allowedGroupsJson)
                             }
                             if (groups.isNotEmpty()) {
+                                val localizedGroups = groups.map { DialbirdStringMappers.localizedBucketLabel(it) }
                                 Text(
-                                    text = groups.joinToString(" · "),
+                                    text = localizedGroups.joinToString(" · "),
                                     color = DialbirdTextMuted,
                                     fontSize = 11.sp,
                                     maxLines = 1,
@@ -466,15 +475,12 @@ fun ProfilePinPromptDialog(
     var lockoutRemaining by remember { mutableStateOf<Int?>(null) }
     val scope = rememberCoroutineScope()
     val initialFocus = remember { FocusRequester() }
+    val submitFocus = remember { FocusRequester() }
     val incorrectPinText = stringResource(Res.string.parental_incorrect_pin)
     val lockedOut = (lockoutRemaining ?: 0) > 0
 
     fun focusPinEntry() {
-        try {
-            initialFocus.requestFocus()
-        } catch (_: IllegalStateException) {
-            // Entry not attached (dialog closing); nothing to focus.
-        }
+        initialFocus.requestFocusSafely()
     }
 
     // Move focus to the PIN entry of a new step (the first composition is handled by the dialog scaffold).
@@ -530,26 +536,27 @@ fun ProfilePinPromptDialog(
 
     // Trigger the request from an input event, never from recomposition or a restored value.
     fun editPin(next: String) {
-        if (busy || next == pin || next.length > maxDigits) return
+        if (busy || lockedOut || next == pin || next.length > maxDigits) return
         pin = next
         error = null
         if (autoSubmitOnComplete && next.length == maxDigits) submitNow()
     }
 
-    fun handlePinKey(ev: KeyEvent): Boolean {
-        val digit = ev.dialbirdDigitCharOrNull()
-        if (digit == null && !ev.isDeleteKey()) return false
-        val repeat = ev.dialbirdRepeatCount
-        if (!isTv) return digit != null && repeat > 0
-        if (ev.type == KeyEventType.KeyDown && repeat == 0 && !busy) {
-            editPin(if (digit != null) pin + digit else pin.dropLast(1))
-        }
-        return true
-    }
+    fun handlePinKey(ev: KeyEvent): Boolean = handleDialbirdPinKeyEvent(
+        ev = ev,
+        isTv = isTv,
+        enabled = !busy && !lockedOut,
+        blockNonTvDigitRepeats = autoSubmitOnComplete,
+        onDigit = { digit -> editPin(pin + digit) },
+        onBackspace = { editPin(pin.dropLast(1)) },
+    )
 
-    // The keypad is disabled while the request runs. Wait for the enabled keys to be mounted.
+    // The keypad is disabled while the request runs or locked out. Wait for the enabled keys to be mounted.
+    var wasLockedOut by remember(stepKey) { mutableStateOf(false) }
     LaunchedEffect(lockoutCheck, stepKey, lockedOut) {
-        if (lockoutCheck > 0 && !lockedOut && !busy && pin.isEmpty()) {
+        val unlockedFromLockout = wasLockedOut && !lockedOut
+        wasLockedOut = lockedOut
+        if ((lockoutCheck > 0 || unlockedFromLockout) && !lockedOut && !busy && pin.isEmpty()) {
             withFrameNanos { }
             focusPinEntry()
         }
@@ -576,6 +583,7 @@ fun ProfilePinPromptDialog(
                         selected = true,
                         accentTint = DialbirdGold,
                         enabled = !busy && !lockedOut && pin.length >= 4,
+                        focusRequester = submitFocus,
                         onClick = ::submitNow,
                     )
                 }
@@ -599,72 +607,26 @@ fun ProfilePinPromptDialog(
         ) {
             Text(subtitle, color = DialbirdTextMuted, fontSize = 13.sp)
             if (isTv) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(PinBoxShape)
-                        .background(DialbirdObsidian)
-                        .border(1.dp, if (error != null) DialbirdRose else DialbirdBorderSubtle, PinBoxShape)
-                        .padding(horizontal = 14.dp, vertical = 14.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    val slotCount = maxOf(4, pin.length)
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        for (i in 0 until slotCount) {
-                            val filled = i < pin.length
-                            Box(
-                                modifier = Modifier
-                                    .size(12.dp)
-                                    .clip(CircleShape)
-                                    .background(if (filled) DialbirdGold else DialbirdCardDivider),
-                            )
-                        }
-                    }
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TV_PROFILE_PIN_ROWS.forEachIndexed { rowIdx, rowDigits ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            rowDigits.forEachIndexed { colIdx, digit ->
-                                DialbirdActionPill(
-                                    label = digit.toString(),
-                                    enabled = !busy && pin.length < maxDigits,
-                                    focusRequester = if (rowIdx == 0 && colIdx == 0) initialFocus else null,
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    editPin(pin + digit)
-                                }
-                            }
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        DialbirdActionPill(
-                            label = "⌫",
-                            contentDescription = stringResource(Res.string.common_delete),
-                            enabled = !busy && pin.isNotEmpty(),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            editPin(pin.dropLast(1))
-                        }
-                        DialbirdActionPill(
-                            label = stringResource(Res.string.common_clear),
-                            enabled = !busy && pin.isNotEmpty(),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            editPin("")
-                        }
-                    }
-                }
+                DialbirdPinDotsDisplay(
+                    length = pin.length,
+                    isError = error != null,
+                    dotColor = DialbirdGold,
+                )
+                DialbirdTvPinKeypad(
+                    valueLength = pin.length,
+                    maxDigits = maxDigits,
+                    enabled = !busy && !lockedOut,
+                    initialFocus = initialFocus,
+                    fullFocusRequester = if (autoSubmitOnComplete) null else submitFocus,
+                    onDigit = { digit -> editPin(pin + digit) },
+                    onBackspace = { editPin(pin.dropLast(1)) },
+                    onClear = { editPin("") },
+                )
             } else {
                 ClubhouseTextField(
                     forceLtr = true,
                     value = pin,
-                    enabled = !busy,
+                    enabled = !busy && (!lockedOut || !autoSubmitOnComplete),
                     onValueChange = { input ->
                         input.normalizedPinOrNull(maxDigits)?.let { next ->
                             if (autoSubmitOnComplete) editPin(next) else {
@@ -676,9 +638,11 @@ fun ProfilePinPromptDialog(
                     label = { Text(stringResource(Res.string.parental_pin_label)) },
                     singleLine = true,
                     isError = error != null,
-                    errorMessage = error,
                     visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.NumberPassword,
+                        autoCorrectEnabled = false,
+                    ),
                     modifier = Modifier.fillMaxWidth().focusRequester(initialFocus),
                 )
             }
@@ -750,13 +714,21 @@ fun ProfileEditorDialog(
     val genericSaveErrMsg = stringResource(Res.string.recordings_status_failed)
     val turnsOffKids = existing != null && existing.isKidsProfile && !isKidsProfile
     // AND-6: clearing or growing a Kids profile's allowed groups / country filter is admin-gated like Kids-off.
-    val widensKidsScope = existing != null && ProfileController.widensKidsScope(
-        existing = existing,
-        allowedGroupsJson = if (selectedGroups.isEmpty()) null else Json.encodeToString(selectedGroups.sorted()),
-        countryFilterJson = ProfileController.encodeCountryFilter(initialCountryFilter.copy(allowedCountries = selectedCountries)),
-        clearAllowedGroups = selectedGroups.isEmpty(),
-        clearCountryFilter = selectedCountries.isEmpty(),
-    )
+    val encodedSelectedGroups = remember(selectedGroups) {
+        if (selectedGroups.isEmpty()) null else Json.encodeToString(selectedGroups.sorted())
+    }
+    val encodedSelectedCountries = remember(initialCountryFilter, selectedCountries) {
+        ProfileController.encodeCountryFilter(initialCountryFilter.copy(allowedCountries = selectedCountries))
+    }
+    val widensKidsScope = remember(existing, encodedSelectedGroups, encodedSelectedCountries, selectedGroups.isEmpty(), selectedCountries.isEmpty()) {
+        existing != null && ProfileController.widensKidsScope(
+            existing = existing,
+            allowedGroupsJson = encodedSelectedGroups,
+            countryFilterJson = encodedSelectedCountries,
+            clearAllowedGroups = selectedGroups.isEmpty(),
+            clearCountryFilter = selectedCountries.isEmpty(),
+        )
+    }
     val authRequired = if (existing == null) {
         ProfileController.ProfileManageAuth.NONE
     } else {
@@ -858,14 +830,27 @@ fun ProfileEditorDialog(
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(stringResource(Res.string.profiles_avatar_color_label), color = DialbirdTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    modifier = Modifier.selectableGroup(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     PROFILE_AVATAR_COLORS.forEach { hex ->
                         val chipColor = parseHexColor(hex, DialbirdGold)
+                        val colorLabel = profileAvatarColorLabel(hex)
                         DialbirdActionPill(
-                            label = hex,
+                            label = colorLabel,
                             selected = avatarColor.equals(hex, ignoreCase = true),
                             accentTint = chipColor,
                             selectable = true,
+                            leadingIcon = { _ ->
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(chipColor),
+                                )
+                            },
                             onClick = { avatarColor = hex },
                         )
                     }
@@ -894,7 +879,10 @@ fun ProfileEditorDialog(
                 singleLine = true,
                 forceLtr = true,
                 visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.NumberPassword,
+                    autoCorrectEnabled = false,
+                ),
                 modifier = Modifier.fillMaxWidth(),
             )
             if (existing != null && existing.pinHash.isNotBlank() && pinDraft.isEmpty()) {
@@ -919,7 +907,10 @@ fun ProfileEditorDialog(
                     singleLine = true,
                     forceLtr = true,
                     visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.NumberPassword,
+                        autoCorrectEnabled = false,
+                    ),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -975,7 +966,12 @@ fun ProfileEditorDialog(
             }
 
             error?.let { err ->
-                Text(err, color = DialbirdRose, fontSize = 13.sp)
+                Text(
+                    text = err,
+                    color = DialbirdRose,
+                    fontSize = 13.sp,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
             }
         }
     }

@@ -2,7 +2,6 @@ package com.dialbird.app.player
 
 import android.app.ActivityManager
 import android.content.Context
-import android.os.Build
 import java.io.File
 
 object DeviceProfile {
@@ -112,7 +111,11 @@ object DeviceProfile {
         maxCapBytes: Long,
         minFreeBytes: Long = 200L * MIB,
     ): Long = runCatching {
-        val usable = cacheDir.usableSpace
+        var existingDir: File? = cacheDir
+        while (existingDir != null && !existingDir.exists()) {
+            existingDir = existingDir.parentFile
+        }
+        val usable = (existingDir ?: cacheDir).usableSpace
         if (usable < minFreeBytes) return@runCatching 0L
         minOf(maxCapBytes, usable / 20L).coerceAtLeast(0L)
     }.getOrDefault(0L)
@@ -129,5 +132,5 @@ object DeviceProfile {
     }
 
     val isLowRamHint: Boolean
-        get() = Build.VERSION.SDK_INT >= 29 && cachedTier == DeviceMemoryTier.LOW
+        get() = cachedTier == DeviceMemoryTier.LOW
 }

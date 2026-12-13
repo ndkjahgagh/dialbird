@@ -120,10 +120,12 @@ object GuideHealthPolicy {
             relevantEntries.maxOfOrNull { maxOf(it.lastGuideAttemptEpochSec, it.lastGuideSuccessEpochSec) } ?: 0L,
             latestGuideSuccessSec,
         )
-        val totalMatchedKept = maxOf(
-            totalGuidePrograms,
-            relevantEntries.sumOf { it.programsKept.coerceAtLeast(0) },
-        )
+        val livePrograms = totalGuidePrograms.coerceAtLeast(0)
+        val totalMatchedKept = if (isSyncing) {
+            maxOf(livePrograms, relevantEntries.sumOf { it.programsKept.coerceAtLeast(0) })
+        } else {
+            livePrograms
+        }
 
         if (isSyncing) {
             return GuideHealthSummary(
@@ -196,7 +198,7 @@ object GuideHealthPolicy {
             )
         }
 
-        if (totalMatchedKept == 0 && !extraHasSuccess) {
+        if (totalMatchedKept == 0) {
             if (unmatchedSources.isNotEmpty()) {
                 return GuideHealthSummary(
                     status = GuideHealthStatus.NO_CHANNELS_MATCHED,
@@ -207,25 +209,37 @@ object GuideHealthPolicy {
                     shouldShowBanner = true,
                 )
             }
-            val allHaveEntries = enabledSources.all { entriesBySourceId.containsKey(it.id) }
-            val anyConfigured = enabledSources.any { entriesBySourceId[it.id]?.epgConfigured == true } ||
-                extraEpgSources.any { it.enabled }
-            val anyEmptyFeed = enabledSources.any { entriesBySourceId[it.id]?.emptyFeedReturned == true }
-            if (allHaveEntries && (!anyConfigured || anyEmptyFeed)) {
-                return GuideHealthSummary(
-                    status = GuideHealthStatus.NO_GUIDE_CONFIGURED,
-                    latestPlaylistSyncEpochSec = latestPlaylistSec,
-                    latestGuideSyncEpochSec = latestGuideAttemptSec,
-                    totalGuideProgramsKept = 0,
-                    shouldShowBanner = true,
-                )
+            if (!extraHasSuccess) {
+                val allHaveEntries = enabledSources.all { entriesBySourceId.containsKey(it.id) }
+                val anyConfigured = enabledSources.any { entriesBySourceId[it.id]?.epgConfigured == true } ||
+                    extraEpgSources.any { it.enabled }
+                val anyEmptyFeed = enabledSources.any { entriesBySourceId[it.id]?.emptyFeedReturned == true }
+                if (allHaveEntries && (!anyConfigured || anyEmptyFeed)) {
+                    return GuideHealthSummary(
+                        status = GuideHealthStatus.NO_GUIDE_CONFIGURED,
+                        latestPlaylistSyncEpochSec = latestPlaylistSec,
+                        latestGuideSyncEpochSec = latestGuideSuccessSec,
+                        totalGuideProgramsKept = 0,
+                        shouldShowBanner = true,
+                    )
+                }
+                if (!allHaveEntries && enabledSources.all { it.lastSyncEpochSec > 0L && it.lastSyncEpgCount == 0 }) {
+                    return GuideHealthSummary(
+                        status = GuideHealthStatus.NO_GUIDE_CONFIGURED,
+                        latestPlaylistSyncEpochSec = latestPlaylistSec,
+                        latestGuideSyncEpochSec = latestGuideSuccessSec,
+                        totalGuideProgramsKept = 0,
+                        shouldShowBanner = true,
+                    )
+                }
             }
-            if (!allHaveEntries && enabledSources.all { it.lastSyncEpochSec > 0L && it.lastSyncEpgCount == 0 }) {
+            if (latestGuideSuccessSec > 0L || extraHasSuccess) {
                 return GuideHealthSummary(
-                    status = GuideHealthStatus.NO_GUIDE_CONFIGURED,
+                    status = GuideHealthStatus.GUIDE_STALE,
                     latestPlaylistSyncEpochSec = latestPlaylistSec,
-                    latestGuideSyncEpochSec = latestGuideAttemptSec,
+                    latestGuideSyncEpochSec = latestGuideSuccessSec.takeIf { it > 0L } ?: latestGuideAttemptSec,
                     totalGuideProgramsKept = 0,
+                    affectedSourceNames = enabledSources.map { it.name },
                     shouldShowBanner = true,
                 )
             }
@@ -353,7 +367,7 @@ class GuideHealthStore(
         }
     }
 
-        private fun ensureLoadedLocked() {
+    private fun ensureLoadedLocked() {
         val p = storagePath
         if (p == null) {
             loaded = true
@@ -381,12 +395,13 @@ class GuideHealthStore(
         val p = storagePath ?: return
         runCatching {
             p.parent?.let { fileSystem.createDirectories(it) }
+            val encodedPayload = json.encodeToString(entries.values.toList())
             val tmp = p.parent?.resolve("${p.name}.tmp") ?: "${p.name}.tmp".toPath()
-            fileSystem.write(tmp) { writeUtf8(json.encodeToString(entries.values.toList())) }
+            fileSystem.write(tmp) { writeUtf8(encodedPayload) }
             runCatching {
                 fileSystem.atomicMove(tmp, p)
             }.onFailure {
-                fileSystem.write(p) { writeUtf8(fileSystem.read(tmp) { readUtf8() }) }
+                fileSystem.write(p) { writeUtf8(encodedPayload) }
                 runCatching { fileSystem.delete(tmp) }
             }
             val meta = fileSystem.metadataOrNull(p)

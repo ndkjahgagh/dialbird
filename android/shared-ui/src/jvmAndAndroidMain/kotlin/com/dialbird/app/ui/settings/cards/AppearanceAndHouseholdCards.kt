@@ -1,0 +1,679 @@
+package com.dialbird.app.ui.settings.cards
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.dialbird.app.DialbirdStore
+import com.dialbird.app.MainUiState
+import com.dialbird.app.OnboardingStepKind
+import com.dialbird.app.data.config.CommercialSkipMode
+import com.dialbird.app.data.config.CommercialSkipPolicy
+import com.dialbird.app.data.config.DvrPaddingPolicy
+import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.i18n.DialbirdLocales
+import com.dialbird.app.i18n.labelRes
+import com.dialbird.app.ui.PlatformSystemInfo
+import com.dialbird.app.ui.ProfileAvatarBadge
+import com.dialbird.app.ui.TvFocusRestoreScope
+import com.dialbird.app.ui.settings.BiometricParentalToggleRow
+import com.dialbird.app.ui.settings.LocalSettingRequesters
+import com.dialbird.app.ui.settings.OptionChipGroup
+import com.dialbird.app.ui.settings.SettingTarget
+import com.dialbird.app.ui.settings.SettingToggleRow
+import com.dialbird.app.ui.settings.SettingsCard
+import com.dialbird.app.ui.settings.SettingsCardId
+import com.dialbird.app.ui.settings.SettingsInsetShape
+import com.dialbird.app.ui.settings.settingTargetAnchor
+import com.dialbird.app.ui.theme.AppThemeMode
+import com.dialbird.app.ui.theme.DisplayPanel
+import com.dialbird.app.ui.theme.LocalAppearance
+import com.dialbird.app.ui.theme.LocalDialbirdColors
+import com.dialbird.app.ui.theme.LocalReimagined
+import com.dialbird.app.ui.theme.DialbirdAccentText
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdBorderSubtle
+import com.dialbird.app.ui.theme.DialbirdDrawerBlack
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdLiveGreen
+import com.dialbird.app.ui.theme.DialbirdMetadataTag
+import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.theme.formatMinuteOfDay
+import com.dialbird.app.vm.ParentalIdleRelockPolicy
+import com.dialbird.shared.ui.generated.resources.*
+import org.jetbrains.compose.resources.stringResource
+import java.util.Locale
+
+private val SETTINGS_COMMERCIAL_SKIP_MODES = listOf(
+    CommercialSkipMode.OFF to Res.string.common_off,
+    CommercialSkipMode.PROMPT to Res.string.settings_dvr_ad_skip_prompt,
+    CommercialSkipMode.AUTO_SKIP to Res.string.settings_dvr_ad_skip_auto,
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun AppearanceSettingsCard(
+    state: MainUiState,
+    viewModel: DialbirdStore,
+    activeLocale: Locale,
+    cardModifier: Modifier = Modifier,
+) {
+    SettingsCard(
+        title = stringResource(Res.string.settings_appearance_title),
+        subtitle = stringResource(Res.string.settings_appearance_subtitle),
+        modifier = cardModifier,
+    ) {
+        OptionChipGroup(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.Language],
+            modifier = Modifier.settingTargetAnchor(SettingTarget.Language),
+            title = stringResource(Res.string.common_language),
+            subtitle = stringResource(Res.string.settings_language_subtitle),
+        ) {
+            DialbirdActionPill(
+                label = stringResource(Res.string.common_system_default),
+                selected = state.appLanguageTag.isEmpty(),
+                accentTint = DialbirdGold,
+                selectable = true,
+                onClick = { viewModel.setAppLanguage(DialbirdLocales.SYSTEM_TAG) },
+            )
+            DialbirdLocales.SUPPORTED.forEach { loc ->
+                DialbirdActionPill(
+                    label = loc.endonym,
+                    selected = state.appLanguageTag == loc.tag,
+                    accentTint = DialbirdGold,
+                    selectable = true,
+                    onClick = { viewModel.setAppLanguage(loc.tag) },
+                )
+            }
+        }
+        val modern = LocalReimagined.current
+        LocalAppearance.current?.let { appearance ->
+            OptionChipGroup(title = stringResource(Res.string.re_ui_layout)) {
+                DialbirdActionPill(
+                    label = "Reimagined",
+                    selected = modern,
+                    selectable = true,
+                    accentTint = DialbirdGold,
+                    onClick = { appearance.chooseLayout(true) },
+                )
+                DialbirdActionPill(
+                    label = stringResource(Res.string.re_ui_classic),
+                    selected = !modern,
+                    selectable = true,
+                    accentTint = DialbirdGold,
+                    onClick = { appearance.chooseLayout(false) },
+                )
+            }
+            if (modern && state.themeMode != AppThemeMode.DARK_CHARCOAL) {
+                OptionChipGroup(title = stringResource(Res.string.re_ui_display)) {
+                    val autoResolved = appearance.panelFor(LocalDialbirdColors.current.isDark)
+                    DialbirdActionPill(
+                        label = "Auto (${autoResolved.name})",
+                        selected = appearance.panel == null,
+                        selectable = true,
+                        accentTint = DialbirdGold,
+                        onClick = { appearance.choosePanel(null) },
+                    )
+                    DisplayPanel.entries.forEach { panel ->
+                        DialbirdActionPill(
+                            label = panel.name,
+                            selected = appearance.panel == panel,
+                            selectable = true,
+                            accentTint = DialbirdGold,
+                            onClick = { appearance.choosePanel(panel) },
+                        )
+                    }
+                }
+            }
+        }
+        OptionChipGroup(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.Theme],
+            modifier = Modifier.settingTargetAnchor(SettingTarget.Theme),
+            title = stringResource(Res.string.settings_theme_mode),
+        ) {
+            AppThemeMode.entries.forEach { mode ->
+                DialbirdActionPill(
+                    label = stringResource(when {
+                        modern && mode == AppThemeMode.LIGHT -> Res.string.re_ui_light
+                        modern && mode == AppThemeMode.DARK_OLED -> Res.string.re_ui_dark
+                        state.isTvDevice && mode == AppThemeMode.LIGHT -> Res.string.theme_daylight_tv
+                        else -> mode.labelRes()
+                    }),
+                    selected = state.themeMode == mode,
+                    accentTint = DialbirdGold,
+                    selectable = true,
+                    onClick = { viewModel.setThemeMode(mode) },
+                )
+            }
+        }
+        if (state.themeMode == AppThemeMode.SCHEDULED) {
+            OptionChipGroup(
+                title = stringResource(Res.string.settings_light_mode_start, formatMinuteOfDay(state.themeLightStartMin, state.use24HourTime, activeLocale)),
+                subtitle = stringResource(Res.string.settings_light_mode_subtitle),
+                isRadioGroup = false,
+            ) {
+                DialbirdActionPill(stringResource(Res.string.settings_step_minus_1h)) { viewModel.setThemeLightStartMin(state.themeLightStartMin - 60) }
+                DialbirdActionPill(stringResource(Res.string.settings_step_minus_30m)) { viewModel.setThemeLightStartMin(state.themeLightStartMin - 30) }
+                DialbirdActionPill(stringResource(Res.string.settings_step_plus_30m)) { viewModel.setThemeLightStartMin(state.themeLightStartMin + 30) }
+                DialbirdActionPill(stringResource(Res.string.settings_step_plus_1h)) { viewModel.setThemeLightStartMin(state.themeLightStartMin + 60) }
+            }
+            OptionChipGroup(
+                title = stringResource(Res.string.settings_oled_dark_start, formatMinuteOfDay(state.themeDarkStartMin, state.use24HourTime, activeLocale)),
+                subtitle = stringResource(Res.string.settings_oled_dark_subtitle),
+                isRadioGroup = false,
+            ) {
+                DialbirdActionPill(stringResource(Res.string.settings_step_minus_1h)) { viewModel.setThemeDarkStartMin(state.themeDarkStartMin - 60) }
+                DialbirdActionPill(stringResource(Res.string.settings_step_minus_30m)) { viewModel.setThemeDarkStartMin(state.themeDarkStartMin - 30) }
+                DialbirdActionPill(stringResource(Res.string.settings_step_plus_30m)) { viewModel.setThemeDarkStartMin(state.themeDarkStartMin + 30) }
+                DialbirdActionPill(stringResource(Res.string.settings_step_plus_1h)) { viewModel.setThemeDarkStartMin(state.themeDarkStartMin + 60) }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun DvrSettingsCard(
+    state: MainUiState,
+    viewModel: DialbirdStore,
+    launchDvrFolderPicker: (((String?) -> Unit) -> Unit)?,
+    focusRestore: TvFocusRestoreScope,
+    cardModifier: Modifier = Modifier,
+    onMarkFocus: (key: String, card: SettingsCardId) -> Unit,
+    onOpenSmbDvrModal: () -> Unit,
+) {
+    val isExternal = !state.dvrSafTreeUri.isNullOrBlank()
+    SettingsCard(
+        title = stringResource(Res.string.settings_dvr_title),
+        subtitle = stringResource(Res.string.settings_dvr_subtitle),
+        modifier = cardModifier,
+    ) {
+        OptionChipGroup(
+            title = if (isExternal) {
+                stringResource(
+                    Res.string.settings_dvr_storage_external,
+                    state.dvrSafFolderLabel ?: stringResource(Res.string.settings_dvr_selected_folder_fallback),
+                )
+            } else {
+                stringResource(Res.string.settings_dvr_storage_internal)
+            },
+            subtitle = stringResource(if (isExternal) Res.string.settings_dvr_storage_external_sub else Res.string.settings_dvr_storage_internal_sub),
+            isRadioGroup = false,
+        ) {
+            DialbirdActionPill(
+                label = stringResource(Res.string.settings_dvr_choose_external),
+                selected = isExternal,
+                accentTint = DialbirdGold,
+                enabled = launchDvrFolderPicker != null,
+            ) {
+                launchDvrFolderPicker?.invoke {}
+            }
+            if (isExternal) {
+                DialbirdActionPill(stringResource(Res.string.settings_dvr_reset_internal)) {
+                    viewModel.setDvrSafTreeUri(null)
+                }
+            }
+        }
+        val smb = state.smbDvr
+        val smbActive = smb.enabled && smb.host.isNotBlank() && smb.share.isNotBlank()
+        val smbDisplayPath = remember(smb.host, smb.share, smb.subdir) {
+            val cleanSub = smb.subdir.trim().trim('\\', '/')
+            val unc = if (cleanSub.isNotEmpty()) "\\\\${smb.host}\\${smb.share}\\$cleanSub" else "\\\\${smb.host}\\${smb.share}"
+            "\u2066$unc\u2069"
+        }
+        OptionChipGroup(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.SmbDvr],
+            modifier = Modifier.settingTargetAnchor(SettingTarget.SmbDvr),
+            title = if (smbActive) {
+                stringResource(Res.string.settings_dvr_smb_status_on, smbDisplayPath)
+            } else {
+                stringResource(Res.string.settings_dvr_smb_status_off)
+            },
+            subtitle = stringResource(Res.string.settings_dvr_smb_subtitle),
+            isRadioGroup = false,
+        ) {
+            DialbirdActionPill(
+                label = stringResource(Res.string.settings_dvr_smb_configure),
+                selected = smbActive,
+                accentTint = DialbirdGold,
+                focusRequester = focusRestore.rememberRequester("smb_dvr"),
+            ) {
+                onMarkFocus("smb_dvr", SettingsCardId.DVR)
+                onOpenSmbDvrModal()
+            }
+            if (smbActive) {
+                DialbirdActionPill(
+                    label = stringResource(if (state.isSyncingNasLibrary) Res.string.common_syncing else Res.string.recordings_nas_sync_btn),
+                    enabled = !state.isSyncingNasLibrary,
+                ) {
+                    viewModel.syncSharedNasDvrLibrary()
+                }
+            }
+        }
+        OptionChipGroup(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.AdSkip],
+            modifier = Modifier.settingTargetAnchor(SettingTarget.AdSkip),
+            title = stringResource(Res.string.settings_dvr_ad_skip_title),
+            subtitle = stringResource(Res.string.settings_dvr_ad_skip_subtitle),
+        ) {
+            SETTINGS_COMMERCIAL_SKIP_MODES.forEach { (mode, lblRes) ->
+                DialbirdActionPill(
+                    label = stringResource(lblRes),
+                    selected = state.commercialSkipMode == mode,
+                    accentTint = DialbirdGold,
+                    selectable = true,
+                ) { viewModel.setCommercialSkipMode(mode) }
+            }
+        }
+        OptionChipGroup(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.AdJump],
+            modifier = Modifier.settingTargetAnchor(SettingTarget.AdJump),
+            title = stringResource(Res.string.settings_dvr_ad_jump_title),
+            subtitle = stringResource(Res.string.settings_dvr_ad_jump_subtitle),
+        ) {
+            CommercialSkipPolicy.JUMP_OPTIONS_SEC.forEach { sec ->
+                val lbl = if (sec < 60) {
+                    stringResource(Res.string.common_seconds_short, sec)
+                } else {
+                    stringResource(Res.string.common_minutes_short, sec / 60)
+                }
+                DialbirdActionPill(lbl, selected = state.commercialJumpSec == sec, accentTint = DialbirdGold, selectable = true) {
+                    viewModel.setCommercialJumpSeconds(sec)
+                }
+            }
+        }
+        OptionChipGroup(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.PrePad],
+            modifier = Modifier.settingTargetAnchor(SettingTarget.PrePad),
+            title = stringResource(Res.string.settings_dvr_pre_padding_title),
+            subtitle = stringResource(Res.string.settings_dvr_pre_padding_sub),
+        ) {
+            DvrPaddingPolicy.PRE_OPTIONS_MIN.forEach { mins ->
+                val lbl = stringResource(Res.string.common_minutes_short, mins)
+                DialbirdActionPill(lbl, selected = state.dvrPrePaddingMin == mins, accentTint = DialbirdGold, selectable = true) {
+                    viewModel.setDvrPadding(mins, state.dvrPostPaddingMin)
+                }
+            }
+        }
+        OptionChipGroup(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.PostPad],
+            modifier = Modifier.settingTargetAnchor(SettingTarget.PostPad),
+            title = stringResource(Res.string.settings_dvr_post_padding_title),
+            subtitle = stringResource(Res.string.settings_dvr_post_padding_sub),
+        ) {
+            DvrPaddingPolicy.POST_OPTIONS_MIN.forEach { mins ->
+                val lbl = if (mins == 0) stringResource(Res.string.common_minutes_short, 0) else stringResource(Res.string.common_minutes_plus_short, mins)
+                DialbirdActionPill(lbl, selected = state.dvrPostPaddingMin == mins, accentTint = DialbirdGold, selectable = true) {
+                    viewModel.setDvrPadding(state.dvrPrePaddingMin, mins)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ParentalSettingsCard(
+    state: MainUiState,
+    viewModel: DialbirdStore,
+    focusRestore: TvFocusRestoreScope,
+    cardModifier: Modifier = Modifier,
+    onMarkFocus: (key: String, card: SettingsCardId) -> Unit,
+    onOpenRestrictions: () -> Unit,
+    onConfirmDisablePin: () -> Unit,
+    onOpenPinDialog: () -> Unit,
+) {
+    val searchPinFocus = LocalSettingRequesters.current[SettingTarget.ParentalPin]
+    val hasDesktopRelockTarget = remember(state.parent.enabled, state.profiles) {
+        state.parent.enabled || state.profiles.any { it.isKidsProfile }
+    }
+    SettingsCard(
+        title = stringResource(Res.string.parental_card_title),
+        subtitle = stringResource(if (state.parent.enabled) Res.string.parental_card_unlocked_sub else Res.string.parental_card_disabled_sub),
+        modifier = cardModifier,
+    ) {
+        FlowRow(
+            modifier = Modifier
+                .then(if (searchPinFocus != null) Modifier.focusRequester(searchPinFocus).focusGroup() else Modifier)
+                .settingTargetAnchor(SettingTarget.ParentalPin),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (state.parent.enabled) {
+                DialbirdActionPill(
+                    stringResource(Res.string.parental_restricted_content),
+                    selected = true,
+                    focusRequester = focusRestore.rememberRequester("parent_restrictions"),
+                ) {
+                    onMarkFocus("parent_restrictions", SettingsCardId.PARENTAL)
+                    onOpenRestrictions()
+                }
+                DialbirdActionPill(stringResource(Res.string.parental_lock_now)) { viewModel.lockParentalControls() }
+                DialbirdActionPill(
+                    stringResource(Res.string.parental_turn_off_pin),
+                    accentTint = DialbirdRose,
+                    focusRequester = focusRestore.rememberRequester("parent_off"),
+                ) {
+                    onMarkFocus("parent_off", SettingsCardId.PARENTAL)
+                    onConfirmDisablePin()
+                }
+            } else {
+                DialbirdActionPill(
+                    stringResource(Res.string.parental_set_pin),
+                    focusRequester = focusRestore.rememberRequester("parent_set_pin"),
+                ) {
+                    onMarkFocus("parent_set_pin", SettingsCardId.PARENTAL)
+                    onOpenPinDialog()
+                }
+            }
+        }
+        if (PlatformSystemInfo.sdkInt > 0) {
+            BiometricParentalToggleRow(state = state, store = viewModel)
+        } else if (hasDesktopRelockTarget) {
+            // P2-15: Hide Desktop inactivity re-lock when no PIN or Kids profile exists.
+            OptionChipGroup(
+                title = stringResource(Res.string.settings_parental_idle_relock_title),
+                subtitle = stringResource(Res.string.settings_parental_idle_relock_sub),
+            ) {
+                ParentalIdleRelockPolicy.OPTIONS_MIN.forEach { mins ->
+                    val lbl = if (mins == ParentalIdleRelockPolicy.OFF) {
+                        stringResource(Res.string.common_off)
+                    } else {
+                        stringResource(Res.string.common_minutes_short, mins)
+                    }
+                    DialbirdActionPill(
+                        lbl,
+                        selected = state.parentalIdleRelockMinutes == mins,
+                        accentTint = DialbirdGold,
+                        selectable = true,
+                    ) {
+                        viewModel.setParentalIdleRelockMinutes(mins)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ProfilesSettingsCard(
+    state: MainUiState,
+    cardModifier: Modifier = Modifier,
+    onSwitchProfile: (UserProfileEntity) -> Unit,
+    onOpenProfilePicker: () -> Unit,
+    onAddProfile: () -> Unit,
+    onEditProfile: (UserProfileEntity) -> Unit,
+    onDeleteProfile: (UserProfileEntity) -> Unit,
+    onLockKidsSettings: () -> Unit,
+    focusRestore: TvFocusRestoreScope? = null,
+) {
+    val searchProfilesFocus = LocalSettingRequesters.current[SettingTarget.HouseholdProfiles]
+    SettingsCard(
+        title = stringResource(Res.string.profiles_card_title),
+        subtitle = stringResource(Res.string.profiles_card_subtitle),
+        modifier = cardModifier,
+    ) {
+        FlowRow(
+            modifier = Modifier
+                .then(if (searchProfilesFocus != null) Modifier.focusRequester(searchProfilesFocus).focusGroup() else Modifier)
+                .settingTargetAnchor(SettingTarget.HouseholdProfiles),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            DialbirdActionPill(
+                label = stringResource(Res.string.profiles_add_profile),
+                selected = true,
+                accentTint = DialbirdGold,
+                focusRequester = focusRestore?.rememberRequester("prof_add"),
+                onClick = {
+                    focusRestore?.mark("prof_add")
+                    onAddProfile()
+                },
+            )
+            if (state.profiles.size > 1) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.profiles_switch_btn),
+                    accentTint = DialbirdAccentText,
+                    focusRequester = focusRestore?.rememberRequester("prof_switch"),
+                    onClick = {
+                        focusRestore?.mark("prof_switch")
+                        onOpenProfilePicker()
+                    },
+                )
+            }
+            if (state.activeProfile.isKidsProfile && state.kidsSettingsUnlocked) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.profiles_lock_kids_settings),
+                    accentTint = DialbirdLiveGreen,
+                    onClick = onLockKidsSettings,
+                )
+            }
+        }
+        state.profiles.forEach { profile ->
+            val isActive = profile.id == state.activeProfile.id
+            val canDelete = profile.id != UserProfileEntity.DEFAULT_ID && !isActive
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(SettingsInsetShape)
+                    .background(DialbirdDrawerBlack)
+                    .border(0.75.dp, if (isActive) DialbirdGold.copy(alpha = 0.65f) else DialbirdBorderSubtle.copy(alpha = 0.45f), SettingsInsetShape)
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ProfileAvatarBadge(name = profile.name, avatarColorHex = profile.avatarColor, size = 34.dp)
+                    Text(
+                        text = profile.name,
+                        color = DialbirdWhite,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (profile.isKidsProfile) {
+                        DialbirdMetadataTag(stringResource(Res.string.profiles_kids_badge), DialbirdLiveGreen)
+                    }
+                    if (isActive) {
+                        DialbirdMetadataTag(stringResource(Res.string.profiles_active_badge), DialbirdGold)
+                    }
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (!isActive) {
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.profiles_switch_btn),
+                            accentTint = DialbirdLiveGreen,
+                            focusRequester = focusRestore?.rememberRequester("prof_switch_${profile.id}"),
+                            onClick = {
+                                focusRestore?.mark("prof_switch_${profile.id}")
+                                onSwitchProfile(profile)
+                            },
+                        )
+                    }
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.common_edit),
+                        accentTint = DialbirdGold,
+                        focusRequester = focusRestore?.rememberRequester("prof_edit_${profile.id}"),
+                        onClick = {
+                            focusRestore?.mark("prof_edit_${profile.id}")
+                            onEditProfile(profile)
+                        },
+                    )
+                    if (canDelete) {
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.common_delete),
+                            accentTint = DialbirdRose,
+                            focusRequester = focusRestore?.rememberRequester("prof_del_${profile.id}"),
+                            onClick = {
+                                focusRestore?.mark("prof_del_${profile.id}")
+                                onDeleteProfile(profile)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PersonalizationBackupSettingsCard(
+    state: MainUiState,
+    viewModel: DialbirdStore,
+    focusRestore: TvFocusRestoreScope,
+    cardModifier: Modifier = Modifier,
+    onMarkFocus: (key: String, card: SettingsCardId) -> Unit,
+    onOpenBackup: () -> Unit,
+    onOpenTvCloneShare: () -> Unit,
+    onOpenTvCloneImport: () -> Unit,
+) {
+    val enabledTeamsCount = remember(state.myTeamEntities) { state.myTeamEntities.count { it.enabled } }
+    val searchBackupFocus = LocalSettingRequesters.current[SettingTarget.BackupRestore]
+    val searchCloneFocus = LocalSettingRequesters.current[SettingTarget.TvClone]
+    SettingsCard(
+        title = stringResource(Res.string.settings_personalization_title),
+        subtitle = stringResource(Res.string.settings_personalization_subtitle),
+        modifier = cardModifier,
+    ) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (state.enabledModules.effectiveSports) {
+                DialbirdActionPill(stringResource(Res.string.settings_cities_markets_count, state.selectedMetros.size)) {
+                    viewModel.openOnboardingWizard(OnboardingStepKind.MARKETS)
+                }
+                DialbirdActionPill(stringResource(Res.string.settings_leagues_count, state.enabledLeagues.size)) {
+                    viewModel.openOnboardingWizard(OnboardingStepKind.LEAGUES)
+                }
+                DialbirdActionPill(stringResource(Res.string.settings_favorite_teams_count, enabledTeamsCount)) {
+                    viewModel.openOnboardingWizard(OnboardingStepKind.TEAMS)
+                }
+            }
+            DialbirdActionPill(stringResource(Res.string.settings_rerun_wizard)) {
+                viewModel.openOnboardingWizard(OnboardingStepKind.WELCOME)
+            }
+        }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            DialbirdActionPill(
+                stringResource(Res.string.settings_backup_restore_btn),
+                focusRequester = focusRestore.rememberRequester("backup"),
+                modifier = Modifier
+                    .then(if (searchBackupFocus != null) Modifier.focusRequester(searchBackupFocus) else Modifier)
+                    .settingTargetAnchor(SettingTarget.BackupRestore),
+            ) {
+                onMarkFocus("backup", SettingsCardId.PERSONALIZATION_BACKUP)
+                onOpenBackup()
+            }
+            DialbirdActionPill(
+                stringResource(Res.string.tv_clone_share_btn),
+                accentTint = DialbirdGold,
+                focusRequester = focusRestore.rememberRequester("clone_share"),
+                modifier = Modifier
+                    .then(if (searchCloneFocus != null) Modifier.focusRequester(searchCloneFocus) else Modifier)
+                    .settingTargetAnchor(SettingTarget.TvClone),
+            ) {
+                onMarkFocus("clone_share", SettingsCardId.PERSONALIZATION_BACKUP)
+                onOpenTvCloneShare()
+            }
+            DialbirdActionPill(
+                stringResource(Res.string.tv_clone_import_btn),
+                focusRequester = focusRestore.rememberRequester("clone_import"),
+            ) {
+                onMarkFocus("clone_import", SettingsCardId.PERSONALIZATION_BACKUP)
+                onOpenTvCloneImport()
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun HelpPrivacySettingsCard(
+    state: MainUiState,
+    viewModel: DialbirdStore,
+    focusRestore: TvFocusRestoreScope,
+    cardModifier: Modifier = Modifier,
+    onMarkFocus: (key: String, card: SettingsCardId) -> Unit,
+    onOpenFeedback: () -> Unit,
+    onOpenPrivacy: () -> Unit,
+    onOpenLicenses: () -> Unit,
+) {
+    val searchFeedbackFocus = LocalSettingRequesters.current[SettingTarget.Feedback]
+    val searchPrivacyFocus = LocalSettingRequesters.current[SettingTarget.PrivacyPolicy]
+    val searchLicensesFocus = LocalSettingRequesters.current[SettingTarget.OpenSourceLicenses]
+    SettingsCard(
+        title = stringResource(Res.string.settings_help_title),
+        subtitle = stringResource(Res.string.settings_help_subtitle),
+        modifier = cardModifier,
+    ) {
+        SettingToggleRow(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.Https],
+            modifier = Modifier.settingTargetAnchor(SettingTarget.Https),
+            title = stringResource(Res.string.settings_strict_https_title),
+            subtitle = stringResource(Res.string.settings_strict_https_subtitle),
+            checked = state.strictHttpsCredentials,
+            onCheckedChange = viewModel::setStrictHttpsCredentials,
+        )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            DialbirdActionPill(
+                stringResource(Res.string.common_send_feedback),
+                focusRequester = focusRestore.rememberRequester("feedback"),
+                modifier = Modifier
+                    .then(if (searchFeedbackFocus != null) Modifier.focusRequester(searchFeedbackFocus) else Modifier)
+                    .settingTargetAnchor(SettingTarget.Feedback),
+            ) {
+                onMarkFocus("feedback", SettingsCardId.HELP_PRIVACY)
+                onOpenFeedback()
+            }
+            DialbirdActionPill(
+                stringResource(Res.string.common_privacy_policy),
+                focusRequester = focusRestore.rememberRequester("privacy"),
+                modifier = Modifier
+                    .then(if (searchPrivacyFocus != null) Modifier.focusRequester(searchPrivacyFocus) else Modifier)
+                    .settingTargetAnchor(SettingTarget.PrivacyPolicy),
+            ) {
+                onMarkFocus("privacy", SettingsCardId.HELP_PRIVACY)
+                onOpenPrivacy()
+            }
+            DialbirdActionPill(
+                stringResource(Res.string.settings_licenses_title),
+                focusRequester = focusRestore.rememberRequester("licenses"),
+                modifier = Modifier
+                    .then(if (searchLicensesFocus != null) Modifier.focusRequester(searchLicensesFocus) else Modifier)
+                    .settingTargetAnchor(SettingTarget.OpenSourceLicenses),
+            ) {
+                onMarkFocus("licenses", SettingsCardId.HELP_PRIVACY)
+                onOpenLicenses()
+            }
+        }
+    }
+}

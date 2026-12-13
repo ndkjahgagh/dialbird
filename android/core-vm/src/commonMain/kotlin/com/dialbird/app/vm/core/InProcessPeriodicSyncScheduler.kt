@@ -32,7 +32,7 @@ class InProcessPeriodicSyncScheduler(
 ) {
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val lock = SynchronizedObject()
-    private var loopJob: Job? = null
+    @Volatile private var loopJob: Job? = null
 
     @Volatile var intervalHours: Int = BackgroundSyncPolicy.clampIntervalHours(12)
         private set
@@ -47,30 +47,36 @@ class InProcessPeriodicSyncScheduler(
     @Volatile var lastOutcome: PeriodicRefreshOutcome? = null
         private set
 
-    val isRunning: Boolean get() = loopJob?.isActive == true
+    val isRunning: Boolean
+        get() = synchronized(lock) { loopJob?.isActive == true }
 
     /** Mirrors [SourceSyncPlatform.schedulePeriodicSync]; [forceUpdate] re-checks staleness right away. */
     fun configure(intervalHours: Int, enabled: Boolean, forceUpdate: Boolean = false) {
-        this.intervalHours = BackgroundSyncPolicy.clampIntervalHours(intervalHours)
-        this.enabled = enabled
+        val clampedHours = BackgroundSyncPolicy.clampIntervalHours(intervalHours)
         synchronized(lock) {
+            this.intervalHours = clampedHours
+            this.enabled = enabled
             if (!enabled) {
                 loopJob?.cancel()
                 loopJob = null
                 deferredSinceMs = null
+                drainWakeLocked()
                 return
             }
             if (loopJob?.isActive == true) {
                 if (forceUpdate) wake.trySend(Unit)
                 return
             }
-            loopJob = scope.launch { runLoop() }
+            drainWakeLocked()
+            loopJob = scope.launch { runLoop(immediate = forceUpdate) }
         }
     }
 
     /** Re-check now (window restored, focus regained, system resumed from sleep). */
     fun nudge() {
-        if (enabled) wake.trySend(Unit)
+        synchronized(lock) {
+            if (enabled) wake.trySend(Unit)
+        }
     }
 
     fun stop() {
@@ -78,6 +84,14 @@ class InProcessPeriodicSyncScheduler(
             enabled = false
             loopJob?.cancel()
             loopJob = null
+            deferredSinceMs = null
+            drainWakeLocked()
+        }
+    }
+
+    private fun drainWakeLocked() {
+        while (wake.tryReceive().isSuccess) {
+            // Drain any stale conflated wake token across stop/restart boundaries.
         }
     }
 
@@ -105,10 +119,13 @@ class InProcessPeriodicSyncScheduler(
         return outcome
     }
 
-    private suspend fun runLoop() {
-        waitForNextCheck(initialDelayMs)
+    private suspend fun runLoop(immediate: Boolean = false) {
+        if (!immediate) {
+            waitForNextCheck(initialDelayMs)
+        }
         while (enabled) {
             checkOnce()
+            if (!enabled) break
             waitForNextCheck(checkIntervalMs)
         }
     }

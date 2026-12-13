@@ -9,6 +9,7 @@ import com.dialbird.app.data.net.PlatformTrust
 import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -119,18 +120,20 @@ class V343DesktopPackagingTrustTest {
         assertNull(DesktopSystemTrust.platformTlsTrust(isWindows = false))
         assertNull(DesktopSystemTrust.platformTlsTrust(isWindows = true, osTrustManagerProvider = { null }))
 
-        val osTm = FakeTm(accepts = true)
+        val osRoot = osOnlyRoot()
+        val osTm = FakeTm(accepts = true, issuer = osRoot)
         val trust = assertNotNull(
             DesktopSystemTrust.platformTlsTrust(
                 isWindows = true,
                 osTrustManagerProvider = { osTm },
                 defaultTrustManagerProvider = { jdkTm },
+                disallowedThumbprintsProvider = { emptySet() },
             ),
         )
         assertEquals("jvm+windows-root", trust.description)
-        assertEquals(jdkTm.acceptedIssuers.toSet(), trust.trustManager.acceptedIssuers.toSet())
+        assertEquals(jdkTm.acceptedIssuers.toSet() + osRoot, trust.trustManager.acceptedIssuers.toSet())
         // A root only the OS store trusts (TLS-inspection / enterprise CA): the JDK rejects it, the merge accepts it.
-        val chain = arrayOf(osOnlyRoot())
+        val chain = arrayOf(osRoot)
         assertFailsWith<CertificateException> { jdkTm.checkServerTrusted(chain, "ECDHE_ECDSA") }
         trust.trustManager.checkServerTrusted(chain, "ECDHE_ECDSA")
         assertEquals(1, osTm.serverChecks)
@@ -140,9 +143,42 @@ class V343DesktopPackagingTrustTest {
                 isWindows = true,
                 osTrustManagerProvider = { FakeTm(accepts = false) },
                 defaultTrustManagerProvider = { jdkTm },
+                disallowedThumbprintsProvider = { emptySet() },
             ),
         )
         assertFailsWith<CertificateException> { strict.trustManager.checkServerTrusted(chain, "ECDHE_ECDSA") }
+    }
+
+    @Test
+    fun windowsDisallowedThumbprintsRejectTrustedChainsAndFilterIssuers() {
+        val osRoot = osOnlyRoot()
+        val thumbprint = DesktopSystemTrust.certSha256Hex(osRoot)
+        val jdkAccepting = FakeTm(accepts = true, issuer = osRoot)
+        val osAccepting = FakeTm(accepts = true, issuer = osRoot)
+        val trust = assertNotNull(
+            DesktopSystemTrust.platformTlsTrust(
+                isWindows = true,
+                osTrustManagerProvider = { osAccepting },
+                defaultTrustManagerProvider = { jdkAccepting },
+                disallowedThumbprintsProvider = { setOf(thumbprint) },
+            ),
+        )
+        assertFalse(osRoot in trust.trustManager.acceptedIssuers.toSet(), "disallowed root must be excluded from acceptedIssuers")
+        assertFailsWith<CertificateException> {
+            trust.trustManager.checkServerTrusted(arrayOf(osRoot), "ECDHE_ECDSA")
+        }
+        assertEquals(0, jdkAccepting.serverChecks, "disallowed chain must fail before delegating")
+    }
+
+    @Test
+    fun compositeTrustRejectsNonExtendedDelegateWhenEndpointIdentificationEnabled() {
+        val plainAccepting = FakeTm(accepts = true)
+        val composite = CompositeX509TrustManager(listOf(plainAccepting))
+        val engine = SSLContext.getDefault().createSSLEngine("example.invalid", 443)
+        engine.sslParameters = engine.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
+        assertFailsWith<CertificateException> {
+            composite.checkServerTrusted(arrayOf(osOnlyRoot()), "ECDHE_ECDSA", engine)
+        }
     }
 
     @Test

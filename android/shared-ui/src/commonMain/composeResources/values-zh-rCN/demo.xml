@@ -1,9 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="demo_try">试用演示</string>
     <string name="demo_title">Dialbird 演示</string>
     <string name="demo_info">打开示例节目指南，离线播放短片。设置和观看历史记录将保持不变。</string>
     <string name="demo_source">示例来源 · 1 个频道</string>
-    <string name="demo_channel">01   Dialbird 自然</string>
+    <string name="demo_channel">01 · Dialbird 自然</string>
     <string name="demo_summary">夕阳西下，飞鸟掠过山间湖面。</string>
     <string name="demo_clip">湖畔日落</string>
     <string name="demo_error">无法播放示例短片。</string>

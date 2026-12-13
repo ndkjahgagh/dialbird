@@ -4,14 +4,18 @@ import android.content.Context
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.cache.SimpleCache
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Asynchronously sweeps any leftover legacy timeshift cache or session ring directories off Main.
+ * Asynchronously sweeps any leftover legacy timeshift cache or session ring directories off Main
+ * onto [Dispatchers.IO].
  */
 @UnstableApi
 object LiveTimeshiftCache {
@@ -19,17 +23,34 @@ object LiveTimeshiftCache {
     private const val LEGACY_SESSION_DIR_NAME = "dialbird_timeshift_sessions"
     private val lock = Any()
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val cleaned = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val cleaned = AtomicBoolean(false)
 
+    /**
+     * Dispatches one-time legacy timeshift directory + orphan ring-file cleanup unconditionally
+     * onto [Dispatchers.IO] so caller/Main startup is never blocked by flash I/O.
+     */
     fun releaseAndClear(context: Context) {
         if (cleaned.get()) return
         val appContext = context.applicationContext
-        cleanupScope.launch {
+        cleanupScope.launch(Dispatchers.IO) {
             synchronized(lock) {
                 if (cleaned.compareAndSet(false, true)) {
                     releaseLegacyDirLocked(appContext)
                 }
             }
+        }
+    }
+
+    /**
+     * Asynchronously sweeps orphaned `timeshift_*.bin` ring files under [cacheRoot] on
+     * [dispatcher] (defaulting to [Dispatchers.IO]).
+     */
+    internal fun sweepOrphanSessionFilesAsync(
+        cacheRoot: File,
+        dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ): Job = CoroutineScope(SupervisorJob() + dispatcher).launch {
+        synchronized(lock) {
+            sweepOrphanSessionFiles(cacheRoot)
         }
     }
 

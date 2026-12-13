@@ -24,6 +24,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okio.IOException
+import kotlin.concurrent.Volatile
 import kotlin.math.abs
 
 /** Pure permission/status parser for Dispatcharr `/api/accounts/users/me/` and recording payloads. */
@@ -40,7 +41,7 @@ object DispatcharrDvrPermissionPolicy {
             userLevel == 10 && "custom_properties" in root -> DispatcharrDvrPrivilege.MANAGE
             userLevel == 1 && "custom_properties" in root -> {
                 val properties = root["custom_properties"] as? JsonObject
-                when (properties?.stringOrNull("dvr_access")) {
+                when (properties?.stringOrNull("dvr_access")?.trim()?.lowercase()) {
                     "manage" -> DispatcharrDvrPrivilege.MANAGE
                     "none" -> DispatcharrDvrPrivilege.NONE
                     else -> DispatcharrDvrPrivilege.VIEW
@@ -99,56 +100,110 @@ object DispatcharrDvrPermissionPolicy {
 
 /** Matches Dialbird Dispatcharr channels back to Dispatcharr REST integer channel IDs. */
 object DispatcharrChannelMatcher {
+    /** Pre-indexed server channel lookup avoiding O(N*M) SHA-256 recomputation across sweeps. */
+    class Index internal constructor(
+        private val sourceId: String,
+        serverChannels: List<DispatcharrServerChannel>,
+    ) {
+        private val byDeterministicId = HashMap<String, Int>(serverChannels.size * 2)
+        private val byId = HashMap<Int, Int>(serverChannels.size)
+        private val byUuidLower = HashMap<String, Int>(serverChannels.size)
+        private val byNumAndName = HashMap<Pair<String, String>, Int>(serverChannels.size)
+        private val byTvgLower = HashMap<String, Int>(serverChannels.size)
+        private val uniqueByNum = HashMap<String, Int?>(serverChannels.size)
+        private val uniqueByName = HashMap<String, Int?>(serverChannels.size)
+
+        init {
+            for (srv in serverChannels) {
+                val uuid = srv.uuid.trim().lowercase()
+                if (sourceId.isNotBlank()) {
+                    if (uuid.isNotEmpty()) {
+                        val detUuid = SmartChannelMapper.makeDeterministicChannelId(sourceId, "dsp:$uuid")
+                        if (detUuid !in byDeterministicId) byDeterministicId[detUuid] = srv.id
+                    }
+                    val detXc = SmartChannelMapper.makeDeterministicChannelId(sourceId, "dsp:xc:${srv.id}")
+                    if (detXc !in byDeterministicId) byDeterministicId[detXc] = srv.id
+                }
+                if (srv.id !in byId) byId[srv.id] = srv.id
+                if (uuid.isNotEmpty() && uuid !in byUuidLower) byUuidLower[uuid] = srv.id
+                val num = srv.channelNumber.trim()
+                val name = srv.name.trim().lowercase()
+                if (num.isNotEmpty() && name.isNotEmpty()) {
+                    val pair = num to name
+                    if (pair !in byNumAndName) byNumAndName[pair] = srv.id
+                }
+                val tvg = srv.tvgId.trim().lowercase()
+                if (tvg.isNotEmpty() && tvg !in byTvgLower) byTvgLower[tvg] = srv.id
+                if (num.isNotEmpty()) {
+                    uniqueByNum[num] = if (num in uniqueByNum) null else srv.id
+                }
+                if (name.isNotEmpty()) {
+                    uniqueByName[name] = if (name in uniqueByName) null else srv.id
+                }
+            }
+        }
+
+        fun resolve(channel: ChannelEntity): Int? {
+            if (byId.isEmpty()) return null
+            if (channel.channelId.isNotBlank() && channel.sourceId.isNotBlank() && channel.sourceId == sourceId) {
+                byDeterministicId[channel.channelId]?.let { return it }
+            }
+            val key = DispatcharrUrls.channelKeyFromStreamUrl(channel.streamRef)
+            if (!key.isNullOrBlank()) {
+                if (key.startsWith("xc:")) {
+                    val numericId = key.removePrefix("xc:").toIntOrNull()
+                    if (numericId != null) byId[numericId]?.let { return it }
+                } else {
+                    byUuidLower[key.lowercase()]?.let { return it }
+                }
+            }
+            val normTitle = channel.title.trim().lowercase()
+            val normTvg = channel.tvgId.trim().lowercase()
+            val normNum = channel.channelNumber?.toString()?.trim().orEmpty()
+
+            if (normNum.isNotEmpty() && normTitle.isNotEmpty()) {
+                byNumAndName[normNum to normTitle]?.let { return it }
+            }
+            if (normTvg.isNotEmpty()) {
+                byTvgLower[normTvg]?.let { return it }
+            }
+            if (normNum.isNotEmpty()) {
+                uniqueByNum[normNum]?.let { return it }
+            }
+            if (normTitle.isNotEmpty()) {
+                uniqueByName[normTitle]?.let { return it }
+            }
+            return null
+        }
+    }
+
+    private class CachedIndex(
+        val sourceId: String,
+        val snapshot: List<DispatcharrServerChannel>,
+        val index: Index,
+    )
+
+    @Volatile
+    private var lastCachedIndex: CachedIndex? = null
+
+    fun buildIndex(sourceId: String, serverChannels: List<DispatcharrServerChannel>): Index =
+        Index(sourceId, serverChannels)
+
     fun resolveServerChannelId(
         channel: ChannelEntity,
         serverChannels: List<DispatcharrServerChannel>,
     ): Int? {
         if (serverChannels.isEmpty()) return null
-        if (channel.channelId.isNotBlank() && channel.sourceId.isNotBlank()) {
-            for (srv in serverChannels) {
-                val uuid = srv.uuid.trim().lowercase()
-                if (uuid.isNotEmpty() &&
-                    SmartChannelMapper.makeDeterministicChannelId(channel.sourceId, "dsp:$uuid") == channel.channelId
-                ) {
-                    return srv.id
-                }
-                if (SmartChannelMapper.makeDeterministicChannelId(channel.sourceId, "dsp:xc:${srv.id}") == channel.channelId) {
-                    return srv.id
-                }
-            }
+        val srcId = channel.sourceId
+        val cached = lastCachedIndex
+        val index = if (cached != null && cached.sourceId == srcId && cached.snapshot == serverChannels) {
+            cached.index
+        } else {
+            val built = Index(srcId, serverChannels)
+            lastCachedIndex = CachedIndex(srcId, serverChannels.toList(), built)
+            built
         }
-        val key = DispatcharrUrls.channelKeyFromStreamUrl(channel.streamRef)
-        if (!key.isNullOrBlank()) {
-            if (key.startsWith("xc:")) {
-                val numericId = key.removePrefix("xc:").toIntOrNull()
-                if (numericId != null) {
-                    serverChannels.firstOrNull { it.id == numericId }?.let { return it.id }
-                }
-            } else {
-                serverChannels.firstOrNull { it.uuid.equals(key, ignoreCase = true) }?.let { return it.id }
-            }
-        }
-        val normTitle = channel.title.trim().lowercase()
-        val normTvg = channel.tvgId.trim().lowercase()
-        val normNum = channel.channelNumber?.toString()?.trim().orEmpty()
-
-        if (normNum.isNotEmpty() && normTitle.isNotEmpty()) {
-            serverChannels.firstOrNull {
-                it.channelNumber.trim() == normNum && it.name.trim().lowercase() == normTitle
-            }?.let { return it.id }
-        }
-        if (normTvg.isNotEmpty()) {
-            serverChannels.firstOrNull { it.tvgId.trim().lowercase() == normTvg }?.let { return it.id }
-        }
-        if (normNum.isNotEmpty()) {
-            val numberMatches = serverChannels.filter { it.channelNumber.trim() == normNum }
-            if (numberMatches.size == 1) return numberMatches.first().id
-        }
-        if (normTitle.isNotEmpty()) {
-            val nameMatches = serverChannels.filter { it.name.trim().lowercase() == normTitle }
-            if (nameMatches.size == 1) return nameMatches.first().id
-        }
-        return null
+        return index.resolve(channel)
     }
 }
 
@@ -185,9 +240,14 @@ object DispatcharrDvrReconciler {
 class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) {
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true; isLenient = true }
 
+    private class TokenSession(initialToken: String) {
+        var activeToken: String = initialToken.trim()
+    }
+
     companion object {
         private const val MAX_JSON_BYTES: Long = 2L * 1024L * 1024L
         private const val TIMEOUT_MS: Long = 15_000L
+        private const val MAX_PAGINATION_PAGES: Int = 200
         private const val JSON_MEDIA_TYPE = "application/json; charset=utf-8"
         private val ISO_FLEX_RE = Regex(
             """^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:([zZ])|([+-])(\d{2}):?(\d{2}))?$""",
@@ -241,20 +301,28 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             playbackUrl: String,
             secrets: SourceSecrets,
         ): Map<String, String> {
-            val rawTok = secrets.dispatcharrApiToken.trim()
-            if (rawTok.isEmpty()) return emptyMap()
+            val authHeader = formatAuthHeaderValue(secrets.dispatcharrApiToken)
+            if (authHeader.isEmpty()) return emptyMap()
             if (!DispatcharrUrls.isExactTokenOrigin(cfg.baseUrl, playbackUrl)) return emptyMap()
-            return mapOf("Authorization" to formatAuthHeaderValue(rawTok))
+            val parsed = playbackUrl.trim().toParsedHttpUrlOrNull() ?: return emptyMap()
+            if (StreamUrlResolver.isStrictHttpsCredentialsEnabled() &&
+                !parsed.isHttps &&
+                !StreamUrlResolver.isLoopbackHttpUrl(parsed)
+            ) {
+                return emptyMap()
+            }
+            return mapOf("Authorization" to authHeader)
         }
 
         fun formatAuthHeaderValue(rawToken: String): String {
-            val trimmed = rawToken.trim()
-            return if (trimmed.startsWith("Bearer ", ignoreCase = true) ||
-                trimmed.startsWith("Token ", ignoreCase = true)
+            val clean = StreamUrlResolver.sanitizeHeaderValue(rawToken)
+            if (clean.isEmpty()) return ""
+            return if (clean.startsWith("Bearer ", ignoreCase = true) ||
+                clean.startsWith("Token ", ignoreCase = true)
             ) {
-                trimmed
+                clean
             } else {
-                "Bearer $trimmed"
+                "Bearer $clean"
             }
         }
     }
@@ -325,11 +393,30 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         sourceName: String = "",
         userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
         onTokenRefreshed: suspend (String) -> Unit = {},
+    ): List<DispatcharrServerRecording> = listRecordingsWithSession(
+        cfg = cfg,
+        secrets = secrets,
+        tokenSession = TokenSession(secrets.dispatcharrApiToken),
+        sourceId = sourceId,
+        sourceName = sourceName,
+        userAgent = userAgent,
+        onTokenRefreshed = onTokenRefreshed,
+    )
+
+    private suspend fun listRecordingsWithSession(
+        cfg: DispatcharrConfig,
+        secrets: SourceSecrets,
+        tokenSession: TokenSession,
+        sourceId: String,
+        sourceName: String,
+        userAgent: String,
+        onTokenRefreshed: suspend (String) -> Unit,
     ): List<DispatcharrServerRecording> {
         val out = ArrayList<DispatcharrServerRecording>()
         fetchPaginatedPages(
             cfg = cfg,
             secrets = secrets,
+            tokenSession = tokenSession,
             initialUrl = DispatcharrUrls.recordingsApiUrl(cfg),
             userAgent = userAgent,
             onTokenRefreshed = onTokenRefreshed,
@@ -345,12 +432,13 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         initialUrl: String,
         userAgent: String,
         onTokenRefreshed: suspend (String) -> Unit,
+        tokenSession: TokenSession = TokenSession(secrets.dispatcharrApiToken),
         onPageBody: (String) -> Unit,
     ) {
         var nextUrl: String? = initialUrl
         val seen = HashSet<String>(4)
         var page = 0
-        while (nextUrl != null && page < 20) {
+        while (nextUrl != null && page < MAX_PAGINATION_PAGES) {
             val cur = nextUrl
             if (!seen.add(cur)) break
             page++
@@ -362,6 +450,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
                 jsonBody = null,
                 userAgent = userAgent,
                 onTokenRefreshed = onTokenRefreshed,
+                tokenSession = tokenSession,
             )
             onPageBody(body)
             val obj = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
@@ -371,8 +460,9 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             } else {
                 null
             }
-            nextUrl = if (resolvedNext != null && DispatcharrUrls.isExactTokenOrigin(cfg.baseUrl, resolvedNext)) {
-                resolvedNext
+            val upgradedNext = resolvedNext?.let { DispatcharrUrls.upgradeToBaseScheme(cfg, it) }
+            nextUrl = if (upgradedNext != null && DispatcharrUrls.isExactTokenOrigin(cfg.baseUrl, upgradedNext)) {
+                upgradedNext
             } else {
                 null
             }
@@ -392,8 +482,9 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         onTokenRefreshed: suspend (String) -> Unit = {},
     ): DispatcharrServerRecording {
         val safeEnd = maxOf(endEpochSec, startEpochSec + 60L)
+        val tokenSession = TokenSession(secrets.dispatcharrApiToken)
         suspend fun findExisting(): DispatcharrServerRecording? {
-            val current = listRecordings(cfg, secrets, sourceId, sourceName, userAgent, onTokenRefreshed)
+            val current = listRecordingsWithSession(cfg, secrets, tokenSession, sourceId, sourceName, userAgent, onTokenRefreshed)
             return DispatcharrDvrReconciler.findMatchingActiveRecording(
                 existing = current,
                 channelId = channelId,
@@ -432,6 +523,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
                 jsonBody = payload,
                 userAgent = userAgent,
                 onTokenRefreshed = onTokenRefreshed,
+                tokenSession = tokenSession,
             )
             val obj = runCatching { json.parseToJsonElement(respBody) as? JsonObject }.getOrNull()
             val created = obj?.let { parseRecordingObject(cfg, it, sourceId = sourceId, sourceName = sourceName) }
@@ -492,12 +584,14 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         jsonBody: String?,
         userAgent: String,
         onTokenRefreshed: suspend (String) -> Unit,
+        tokenSession: TokenSession = TokenSession(secrets.dispatcharrApiToken),
     ): String {
-        var token = secrets.dispatcharrApiToken.trim()
+        var token = tokenSession.activeToken
         val hasLogin = secrets.dispatcharrApiUsername.trim().isNotEmpty() &&
             secrets.dispatcharrApiPassword.trim().isNotEmpty()
         if (token.isEmpty() && hasLogin) {
             token = loginJwt(cfg, secrets.dispatcharrApiUsername.trim(), secrets.dispatcharrApiPassword.trim(), userAgent)
+            tokenSession.activeToken = token
             onTokenRefreshed(token)
         }
         if (token.isEmpty()) throw DispatcharrHttpException(401)
@@ -506,6 +600,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         } catch (e: DispatcharrHttpException) {
             if (e.code != 401 || !hasLogin) throw e
             val freshToken = loginJwt(cfg, secrets.dispatcharrApiUsername.trim(), secrets.dispatcharrApiPassword.trim(), userAgent)
+            tokenSession.activeToken = freshToken
             onTokenRefreshed(freshToken)
             return executeRaw(cfg, url, method, jsonBody, freshToken, userAgent)
         }
@@ -524,7 +619,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             !parsedEndpoint.isHttps &&
             !StreamUrlResolver.isLoopbackHttpUrl(parsedEndpoint)
         ) {
-            throw IOException("HTTPS required for Dispatcharr login credentials")
+            throw CredentialTransportException(downgraded = false)
         }
         val bodyJson = buildJsonObject {
             put("username", username)
@@ -560,7 +655,8 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         val hdrs = LinkedHashMap<String, String>().apply {
             put("Accept", "application/json")
             if (!bearerToken.isNullOrBlank() && DispatcharrUrls.isExactTokenOrigin(cfg.baseUrl, url)) {
-                put("Authorization", formatAuthHeaderValue(bearerToken))
+                val auth = formatAuthHeaderValue(bearerToken)
+                if (auth.isNotEmpty()) put("Authorization", auth)
             }
         }
         val methodUpper = method.uppercase()
@@ -658,11 +754,20 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             ?: ""
         val rawFile = obj.stringOrNull("file_url") ?: customProps?.stringOrNull("file_url")
         val fileEndpoint = DispatcharrUrls.recordingFileUrl(cfg, id)
+        val bytesWritten = customProps?.longOrNull("bytes_written")
+        val hasExplicitFileUrl = !rawFile.isNullOrBlank()
         val resolvedFileUrl = when {
-            status == DispatcharrRecordingStatus.STOPPED && (customProps?.longOrNull("bytes_written") ?: 0L) <= 0L -> ""
+            status == DispatcharrRecordingStatus.STOPPED &&
+                ((bytesWritten != null && bytesWritten <= 0L) || (!hasExplicitFileUrl && bytesWritten == null)) -> ""
             rawFile == "/api/channels/recordings/$id/hls/index.m3u8" ->
                 DispatcharrUrls.recordingDetailUrl(cfg, id) + "hls/index.m3u8"
-            !rawFile.isNullOrBlank() && DispatcharrUrls.isExactTokenOrigin(cfg.baseUrl, rawFile) -> rawFile
+            !rawFile.isNullOrBlank() -> {
+                val upgraded = DispatcharrUrls.upgradeToBaseScheme(cfg, rawFile)
+                val basePath = cfg.baseUrl.toParsedHttpUrlOrNull()?.encodedPath?.trimEnd('/').orEmpty()
+                val upgradedPath = upgraded.toParsedHttpUrlOrNull()?.encodedPath.orEmpty()
+                val insideBasePath = basePath.isEmpty() || upgradedPath == basePath || upgradedPath.startsWith("$basePath/")
+                if (DispatcharrUrls.isExactTokenOrigin(cfg.baseUrl, upgraded) && insideBasePath) upgraded else fileEndpoint
+            }
             else -> fileEndpoint
         }
         return DispatcharrServerRecording(

@@ -1,6 +1,8 @@
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Paths
+import java.security.MessageDigest
+import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
@@ -100,52 +102,113 @@ fun resolveCachedMpvFile(os: org.gradle.internal.os.OperatingSystem = org.gradle
 fun resolveCachedMpvDir(os: org.gradle.internal.os.OperatingSystem = org.gradle.internal.os.OperatingSystem.current()): File? =
     resolveCachedMpvFile(os)?.parentFile
 
-fun findGplMarkersInBinary(file: File): List<String> {
-    val markers = listOf(
-        "libx264",
-        "x264_encoder_open",
-        "libx265",
-        "x265_encoder_open",
-        "This build of mpv is licensed under the GPL",
-        "--enable-gpl",
-        "--enable-nonfree",
-        "-Dgpl=true",
-    ).map { it to it.toByteArray(Charsets.US_ASCII) }
-    val maxLen = markers.maxOf { it.second.size }
-    val found = LinkedHashSet<String>()
-    val chunkSize = 64 * 1024
-    val buf = ByteArray(chunkSize + maxLen)
-    var carry = 0
-    file.inputStream().buffered().use { inp ->
-        while (true) {
-            val read = inp.read(buf, carry, chunkSize)
-            if (read <= 0) break
-            val total = carry + read
-            for ((label, needle) in markers) {
-                if (label in found || total < needle.size) continue
-                val limit = total - needle.size
-                for (i in 0..limit) {
-                    var matched = true
-                    for (j in needle.indices) {
-                        if (buf[i + j] != needle[j]) {
-                            matched = false
-                            break
-                        }
-                    }
-                    if (matched) {
-                        found.add(label)
-                        break
-                    }
+// -----------------------------------------------------------------------------
+// Native libmpv discovery & single-pass Aho-Corasick LGPL binary scanner
+// -----------------------------------------------------------------------------
+
+val forbiddenGplMarkers = listOf(
+    "libx264",
+    "x264_encoder_open",
+    "libx265",
+    "x265_encoder_open",
+    "This build of mpv is licensed under the GPL",
+    "--enable-gpl",
+    "--enable-nonfree",
+    "-Dgpl=true",
+)
+
+class SinglePassGplMarkerScanner(private val patterns: List<String>) {
+    private val lowerByte = IntArray(256) { b -> if (b in 'A'.code..'Z'.code) b + 32 else b }
+    private val transitions: IntArray
+    private val outputMasks: IntArray
+
+    init {
+        val nextList = ArrayList<IntArray>()
+        val failList = ArrayList<Int>()
+        val outList = ArrayList<Int>()
+        fun newNode(): Int {
+            val id = nextList.size
+            nextList.add(IntArray(256) { -1 })
+            failList.add(0)
+            outList.add(0)
+            return id
+        }
+        newNode()
+        patterns.forEachIndexed { idx, pattern ->
+            var node = 0
+            for (raw in pattern.toByteArray(Charsets.US_ASCII)) {
+                val b = lowerByte[raw.toInt() and 0xFF]
+                var nxt = nextList[node][b]
+                if (nxt == -1) {
+                    nxt = newNode()
+                    nextList[node][b] = nxt
+                }
+                node = nxt
+            }
+            outList[node] = outList[node] or (1 shl idx)
+        }
+        val queue = ArrayDeque<Int>()
+        for (c in 0 until 256) {
+            val child = nextList[0][c]
+            if (child != -1) {
+                failList[child] = 0
+                queue.add(child)
+            } else {
+                nextList[0][c] = 0
+            }
+        }
+        while (queue.isNotEmpty()) {
+            val u = queue.removeFirst()
+            val failU = failList[u]
+            for (c in 0 until 256) {
+                val v = nextList[u][c]
+                if (v != -1) {
+                    val failV = nextList[failU][c]
+                    failList[v] = failV
+                    outList[v] = outList[v] or outList[failV]
+                    queue.add(v)
+                } else {
+                    nextList[u][c] = nextList[failU][c]
                 }
             }
-            if (found.size == markers.size) break
-            val nextCarry = minOf(maxLen - 1, total)
-            System.arraycopy(buf, total - nextCarry, buf, 0, nextCarry)
-            carry = nextCarry
         }
+        val flat = IntArray(nextList.size * 256)
+        for (i in nextList.indices) {
+            System.arraycopy(nextList[i], 0, flat, i * 256, 256)
+        }
+        transitions = flat
+        outputMasks = outList.toIntArray()
     }
-    return found.toList()
+
+    fun scan(file: File): List<String> {
+        val buf = ByteArray(256 * 1024)
+        var state = 0
+        var foundMask = 0
+        val fullMask = (1 shl patterns.size) - 1
+        file.inputStream().use { inp ->
+            while (true) {
+                val read = inp.read(buf)
+                if (read <= 0) break
+                var s = state
+                var mask = foundMask
+                for (i in 0 until read) {
+                    val b = lowerByte[buf[i].toInt() and 0xFF]
+                    s = transitions[(s shl 8) or b]
+                    val out = outputMasks[s]
+                    if (out != 0) mask = mask or out
+                }
+                state = s
+                foundMask = mask
+                if (foundMask == fullMask) break
+            }
+        }
+        return patterns.indices.filter { (foundMask and (1 shl it)) != 0 }.map { patterns[it] }
+    }
 }
+
+val gplMarkerScanner by lazy { SinglePassGplMarkerScanner(forbiddenGplMarkers) }
+
+fun findGplMarkersInBinary(file: File): List<String> = gplMarkerScanner.scan(file)
 
 fun resolveCachedTestMediaDir(): File? = repoRootDir?.let { root ->
     listOf(
@@ -157,7 +220,7 @@ fun resolveCachedTestMediaDir(): File? = repoRootDir?.let { root ->
 compose.desktop {
     application {
         mainClass = "com.dialbird.app.windows.desktop.DesktopMainKt"
-        jvmArgs("-Xmx1536m")
+        jvmArgs("-Xmx1536m", "-Dfile.encoding=UTF-8")
         if (org.gradle.internal.os.OperatingSystem.current().isWindows) {
             // Enable the Java Access Bridge (jdk.accessibility) so screen readers can reach the Compose UI
             // without the user running `jabswitch -enable`. Windows only: the provider does not exist elsewhere.
@@ -215,6 +278,7 @@ compose.desktop {
             }
             linux {
                 packageName = "dialbird-desktop"
+                iconFile.set(project.file("src/main/packaging/DialbirdDesktop.png"))
             }
         }
     }
@@ -258,15 +322,176 @@ val verifyDesktopBundledAssets by tasks.registering {
     }
 }
 
-val requiredDesktopLicenseFiles = listOf(
+// -----------------------------------------------------------------------------
+// Licenses, native inventory staging & dependency closure helpers
+// -----------------------------------------------------------------------------
+
+val desktopPackageVersion: String = providers.gradleProperty("dialbirdVersionName").get().trim()
+
+val commonDesktopLicenseFiles = listOf(
     "THIRD-PARTY-NOTICES.txt",
-    "WINDOWS-NATIVE-INVENTORY.json",
     "Apache-2.0.txt",
     "LGPL-2.1.txt",
     "LGPL-3.0.txt",
     "LGPL-3.0-GPL-reference.txt",
     "OFL-IBM-Plex-Sans.txt",
 )
+val windowsNativeInventoryFileName = "WINDOWS-NATIVE-INVENTORY.json"
+val linuxNativeInventoryFileName = "LINUX-NATIVE-INVENTORY.json"
+val requiredDesktopLicenseFiles = commonDesktopLicenseFiles + windowsNativeInventoryFileName
+
+fun computeFileSha256Hex(file: File): String {
+    val md = MessageDigest.getInstance("SHA-256")
+    val buf = ByteArray(64 * 1024)
+    file.inputStream().use { inp ->
+        while (true) {
+            val n = inp.read(buf)
+            if (n <= 0) break
+            md.update(buf, 0, n)
+        }
+    }
+    return md.digest().joinToString("") { "%02x".format(it) }
+}
+
+fun jsonStringLiteral(value: String): String = buildString(value.length + 2) {
+    append('"')
+    for (ch in value) {
+        when (ch) {
+            '\\' -> append("\\\\")
+            '"' -> append("\\\"")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            '\t' -> append("\\t")
+            else -> if (ch.code < 0x20) append("\\u%04x".format(ch.code)) else append(ch)
+        }
+    }
+    append('"')
+}
+
+fun generateLinuxNativeInventoryJson(
+    stagedDir: File,
+    outputFile: File,
+    packageVersion: String,
+) {
+    val sonameRegex = Regex("""\(SONAME\).*?\[([^\]]+)]""")
+    val stagedSoFiles = stagedDir.listFiles { f ->
+        f.isFile && f.name.contains(".so") && !Files.isSymbolicLink(f.toPath())
+    }?.sortedBy { it.name }.orEmpty()
+    val arch = System.getProperty("os.arch")?.trim()?.ifEmpty { "x86_64" } ?: "x86_64"
+    val noticesJson = commonDesktopLicenseFiles.sorted().joinToString(",\n") { "    ${jsonStringLiteral(it)}" }
+    val libsJson = stagedSoFiles.joinToString(",\n") { libFile ->
+        val readelfLines = runBoundedToolOutput(listOf("readelf", "-d", libFile.absolutePath))
+        val soname = readelfLines?.firstNotNullOfOrNull { sonameRegex.find(it)?.groupValues?.get(1) } ?: libFile.name
+        val sha256 = computeFileSha256Hex(libFile)
+        buildString {
+            append("    {\n")
+            append("      \"filename\": ").append(jsonStringLiteral(libFile.name)).append(",\n")
+            append("      \"soname\": ").append(jsonStringLiteral(soname)).append(",\n")
+            append("      \"size_bytes\": ").append(libFile.length()).append(",\n")
+            append("      \"sha256\": ").append(jsonStringLiteral(sha256)).append("\n")
+            append("    }")
+        }
+    }
+    val json = buildString {
+        append("{\n")
+        append("  \"release_channel_url\": \"https://gitlab.com/dialbird-app/dialbird/-/releases\",\n")
+        append("  \"package_version\": ").append(jsonStringLiteral(packageVersion)).append(",\n")
+        append("  \"platform\": \"linux\",\n")
+        append("  \"arch\": ").append(jsonStringLiteral(arch)).append(",\n")
+        append("  \"companion_source_archive_pattern\": \"DialbirdDesktop-{version}-linux-").append(arch).append("-lgpl-sources.tar.gz\",\n")
+        append("  \"notices\": [\n").append(noticesJson).append("\n  ],\n")
+        append("  \"native_libraries\": [\n").append(libsJson).append("\n  ]\n")
+        append("}\n")
+    }
+    outputFile.parentFile?.mkdirs()
+    outputFile.writeText(json, Charsets.UTF_8)
+}
+
+fun rewriteStagedNoticesForLinux(noticesFile: File) {
+    if (!noticesFile.isFile) return
+    val text = noticesFile.readText(Charsets.UTF_8)
+    val startMarker = "Windows libmpv-2.dll - exact versions and corresponding source"
+    val endMarker = "ISC License\n-----------"
+    val startIdx = text.indexOf(startMarker)
+    val endIdx = if (startIdx >= 0) text.indexOf(endMarker, startIdx) else -1
+    val linuxSection = """
+        Linux libmpv.so.2 - exact versions and corresponding source
+        -----------------------------------------------------------
+        The Linux package bundles LGPL builds of libmpv (libmpv.so.2), FFmpeg,
+        libplacebo, libass, and their non-base shared library closure alongside
+        the application in lib/app/resources/.
+
+        Corresponding source and dynamic library replacement (LGPLv2.1 Section 6(a) and
+        LGPLv3 Section 4(d)(1)):
+        - LINUX-NATIVE-INVENTORY.json (packaged alongside this file in licenses/)
+          records the exact SHA-256 digests and filenames for every bundled Linux
+          native shared library in this build.
+        - Corresponding source information and release artifacts are published on
+          https://gitlab.com/dialbird-app/dialbird/-/releases.
+        - Because libmpv.so.2 is loaded dynamically via JNA from lib/app/resources/ at runtime
+          (not statically linked into the application), users may inspect or replace
+          libmpv.so.2 with a modified ABI-compatible x86_64 LGPL build.
+
+
+    """.trimIndent()
+    var updated = if (startIdx >= 0 && endIdx > startIdx) {
+        text.substring(0, startIdx) + linuxSection + text.substring(endIdx)
+    } else {
+        text
+    }
+    updated = updated
+        .replace(
+            """  Exact versions and source locations: see "Windows libmpv-2.dll - exact versions
+  and corresponding source" below.""",
+            """  Exact Linux native library digests: see licenses/LINUX-NATIVE-INVENTORY.json
+  and "Linux libmpv.so.2 - exact versions and corresponding source" below.""",
+        )
+        .replace(
+            """  Exact Windows revision: see "Windows libmpv-2.dll - exact versions and
+  corresponding source" below.""",
+            """  Exact Linux native library digests: see licenses/LINUX-NATIVE-INVENTORY.json
+  and "Linux libmpv.so.2 - exact versions and corresponding source" below.""",
+        )
+    noticesFile.writeText(updated, Charsets.UTF_8)
+}
+
+fun verifyStagedOsLicenses(
+    stagedLicDir: File,
+    os: org.gradle.internal.os.OperatingSystem,
+    stageLabel: String,
+    includeCommonFiles: Boolean = true,
+) {
+    if (includeCommonFiles) {
+        for (req in commonDesktopLicenseFiles) {
+            val staged = File(stagedLicDir, req)
+            if (!staged.isFile || staged.length() <= 0L) {
+                throw GradleException("Missing or empty staged common license file in $stageLabel: ${staged.absolutePath}")
+            }
+        }
+    }
+    val winInv = File(stagedLicDir, windowsNativeInventoryFileName)
+    when {
+        os.isWindows -> {
+            if (!winInv.isFile || winInv.length() <= 0L) {
+                throw GradleException("Missing or empty $windowsNativeInventoryFileName in $stageLabel: ${winInv.absolutePath}")
+            }
+        }
+        os.isLinux -> {
+            if (winInv.exists()) {
+                throw GradleException("REFUSING TO PACKAGE: $windowsNativeInventoryFileName must not be staged for Linux in $stageLabel")
+            }
+            val linuxInv = File(stagedLicDir, linuxNativeInventoryFileName)
+            if (!linuxInv.isFile || linuxInv.length() <= 0L) {
+                throw GradleException("Missing or empty $linuxNativeInventoryFileName in $stageLabel: ${linuxInv.absolutePath}")
+            }
+        }
+        else -> {
+            if (winInv.exists()) {
+                throw GradleException("REFUSING TO PACKAGE: $windowsNativeInventoryFileName must not be staged for $os in $stageLabel")
+            }
+        }
+    }
+}
 
 fun isSharedSystemLibraryDir(dir: File?, os: org.gradle.internal.os.OperatingSystem): Boolean {
     if (dir == null) return false
@@ -595,7 +820,7 @@ fun finalizeStagedLinuxMpvDir(dir: File) {
 }
 
 val stagePackagedMpvResources by tasks.registering(Sync::class) {
-    dependsOn(verifyLgplMpvPreflight)
+    dependsOn(verifyLgplMpvPreflight, verifyDesktopLicenses)
     val os = org.gradle.internal.os.OperatingSystem.current()
     val osSubdir = when {
         os.isWindows -> "windows"
@@ -604,23 +829,52 @@ val stagePackagedMpvResources by tasks.registering(Sync::class) {
     }
     into(layout.buildDirectory.dir("desktop-app-resources/$osSubdir"))
     from(provider { packagedMpvLibraries(os) })
+    if (os.isWindows) {
+        from(file("src/main/resources/licenses/$windowsNativeInventoryFileName")) {
+            into("licenses")
+        }
+    }
     doLast {
+        val osLicDir = File(destinationDir, "licenses")
         if (os.isLinux) {
             finalizeStagedLinuxMpvDir(destinationDir)
+            generateLinuxNativeInventoryJson(
+                stagedDir = destinationDir,
+                outputFile = File(osLicDir, linuxNativeInventoryFileName),
+                packageVersion = desktopPackageVersion,
+            )
         }
+        verifyStagedOsLicenses(
+            stagedLicDir = osLicDir,
+            os = os,
+            stageLabel = "desktop-app-resources/$osSubdir/licenses",
+            includeCommonFiles = false,
+        )
     }
 }
 
 val stagePackagedLicenseResources by tasks.registering(Sync::class) {
     dependsOn(verifyDesktopLicenses)
     into(layout.buildDirectory.dir("desktop-app-resources/common/licenses"))
-    from(file("src/main/resources/licenses"))
+    from(file("src/main/resources/licenses")) {
+        include(commonDesktopLicenseFiles)
+        exclude(windowsNativeInventoryFileName)
+    }
     doLast {
-        for (req in requiredDesktopLicenseFiles) {
+        if (org.gradle.internal.os.OperatingSystem.current().isLinux) {
+            rewriteStagedNoticesForLinux(File(destinationDir, "THIRD-PARTY-NOTICES.txt"))
+        }
+        for (req in commonDesktopLicenseFiles) {
             val staged = File(destinationDir, req)
             if (!staged.isFile || staged.length() <= 0L) {
-                throw GradleException("Missing or empty staged license file in desktop-app-resources: ${staged.absolutePath}")
+                throw GradleException("Missing or empty staged license file in desktop-app-resources/common/licenses: ${staged.absolutePath}")
             }
+        }
+        val forbiddenWinInv = File(destinationDir, windowsNativeInventoryFileName)
+        if (forbiddenWinInv.exists()) {
+            throw GradleException(
+                "REFUSING TO PACKAGE: $windowsNativeInventoryFileName must not be staged in common/licenses: ${forbiddenWinInv.absolutePath}",
+            )
         }
     }
 }
@@ -631,21 +885,35 @@ val stageDesktopJpackageInput by tasks.registering(Sync::class) {
     from(tasks.named("jar"))
     from(configurations.runtimeClasspath)
     from(file("src/main/resources/licenses")) {
+        include(commonDesktopLicenseFiles)
+        exclude(windowsNativeInventoryFileName)
         into("licenses")
     }
     val os = org.gradle.internal.os.OperatingSystem.current()
-    if (!os.isWindows) from(provider { packagedMpvLibraries(os) })
+    if (os.isWindows) {
+        from(file("src/main/resources/licenses/$windowsNativeInventoryFileName")) {
+            into("licenses")
+        }
+    } else {
+        from(provider { packagedMpvLibraries(os) })
+    }
     doLast {
+        val stagedLicDir = File(destinationDir, "licenses")
         if (os.isLinux) {
             finalizeStagedLinuxMpvDir(destinationDir)
+            rewriteStagedNoticesForLinux(File(stagedLicDir, "THIRD-PARTY-NOTICES.txt"))
+            generateLinuxNativeInventoryJson(
+                stagedDir = destinationDir,
+                outputFile = File(stagedLicDir, linuxNativeInventoryFileName),
+                packageVersion = desktopPackageVersion,
+            )
         }
-        val stagedLicDir = File(destinationDir, "licenses")
-        for (req in requiredDesktopLicenseFiles) {
-            val staged = File(stagedLicDir, req)
-            if (!staged.isFile || staged.length() <= 0L) {
-                throw GradleException("Missing or empty staged license file in jpackage-input: ${staged.absolutePath}")
-            }
-        }
+        verifyStagedOsLicenses(
+            stagedLicDir = stagedLicDir,
+            os = os,
+            stageLabel = "jpackage-input/licenses",
+            includeCommonFiles = true,
+        )
     }
 }
 

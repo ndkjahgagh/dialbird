@@ -47,13 +47,16 @@ data class ChannelGrouping private constructor(private val links: Map<String, St
         sources: Set<String>,
     ): ChannelGrouping? {
         val id = edit.primaryId
-        val primary = byId[id] ?: return null
-        val peerId = when (edit) {
-            is Edit.Reset -> return if (!isManaged(id)) null else ChannelGrouping(
+        if (edit is Edit.Reset) {
+            return if (!isManaged(id)) null else ChannelGrouping(
                 links.filterNot { (peer, root) -> peer == id || root == id },
             )
+        }
+        val primary = byId[id] ?: return null
+        val peerId = when (edit) {
             is Edit.Merge -> edit.peerId
             is Edit.Split -> edit.peerId
+            is Edit.Reset -> return null
         }
         if (choice(primary, byId[peerId] ?: return null, sources) != edit) return null
         return ChannelGrouping(links + (peerId to if (edit is Edit.Split) peerId else id))
@@ -70,6 +73,13 @@ data class ChannelGrouping private constructor(private val links: Map<String, St
         val present = channels.asSequence()
             .filter { isManaged(it.channelId) && eligible(it, enabled) }
             .associateBy { it.channelId }
+        val priority = sources.associate { it.id to it.priority }
+        val rank = compareBy<ChannelEntity>(
+            { priority[it.sourceId] ?: Int.MAX_VALUE },
+            { -it.fpsTier },
+            { -it.heightPx },
+            { it.channelId },
+        )
         val owner = mutableMapOf<String, String>()
         val primaryByKey = mutableMapOf<String, String>()
         val affectedKeys = mutableSetOf<String>()
@@ -81,7 +91,11 @@ data class ChannelGrouping private constructor(private val links: Map<String, St
             owner[root] = root
             if (member.canonicalKey.isNotBlank()) affectedKeys.add(member.canonicalKey)
             if (id != root && primary.canonicalKey.isNotBlank()) {
-                primaryByKey[primary.canonicalKey] = root
+                val existingRoot = primaryByKey[primary.canonicalKey]
+                val existingPrimary = existingRoot?.let { present[it] }
+                if (existingPrimary == null || rank.compare(primary, existingPrimary) < 0) {
+                    primaryByKey[primary.canonicalKey] = root
+                }
                 affectedKeys.add(primary.canonicalKey)
             }
         }
@@ -91,9 +105,6 @@ data class ChannelGrouping private constructor(private val links: Map<String, St
         // promoted winner after provider priority changed. Preserve curated rows.
         val represented = mutableSetOf<String>()
         val replacement = mutableMapOf<String, ChannelEntity>()
-        val priority = sources.associate { it.id to it.priority }
-        val rank = compareBy<ChannelEntity>({ priority[it.sourceId] ?: Int.MAX_VALUE },
-            { -it.fpsTier }, { -it.heightPx }, { it.channelId })
         for (row in channels) {
             val key = row.canonicalKey
             if (key !in affectedKeys || row.channelId in owner || !eligible(row, enabled)) continue

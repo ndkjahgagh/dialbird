@@ -326,16 +326,18 @@ fun ChannelListPreviewSection(
         isReorderMode = isReorderMode,
         isCastActive = state.cast.isConnectingOrConnected,
     )
+    // UI-SH-P2-03: Avoid subscribing to playbackEngine.slots when preview banner is inactive/hidden.
+    if (!canShowPreview || previewableChannels.isEmpty() || (!pinPermanently && state.guidePreviewChannelId == null)) {
+        return
+    }
     val slotsMap by viewModel.playbackEngine.slots.collectAsStateMultiplatform()
     val slot0 = slotsMap[0]
-    val previewHasSlot = canShowPreview && state.guidePreviewChannelId != null && slot0 != null
+    val previewHasSlot = state.guidePreviewChannelId != null && slot0 != null
     val previewRenderedChannelId = slot0?.channelId?.takeIf {
         slot0.status != SlotPlaybackStatus.ERROR && slot0.firstFrameRendered
     }
 
-    val shouldShowBanner = previewableChannels.isNotEmpty() &&
-        canShowPreview &&
-        (pinPermanently || previewHasSlot || state.guidePreviewChannelId != null)
+    val shouldShowBanner = pinPermanently || previewHasSlot || state.guidePreviewChannelId != null
     if (!shouldShowBanner) return
 
     val bannerChannel = remember(
@@ -578,7 +580,7 @@ private fun ChannelListPreviewBanner(
                     onClick = onToggleFavorite,
                 )
             }
-            if (!autoPreviewEnabled && guidePreviewChannelId != null) {
+            if (guidePreviewChannelId != null) {
                 DialbirdActionPill(
                     label = "✕",
                     maxLines = 1,

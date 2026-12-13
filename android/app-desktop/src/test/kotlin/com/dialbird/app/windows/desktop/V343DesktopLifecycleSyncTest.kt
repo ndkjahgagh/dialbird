@@ -230,4 +230,87 @@ class V343DesktopLifecycleSyncTest {
         field.isAccessible = true
         return field.get(this) as T
     }
+
+    @Test
+    fun timeZoneRefresherParsesJdkMappingsAndDoesNotClearGlobalPropertyDuringRefresh() {
+        val sampleLines = listOf(
+            "# OpenJDK Windows tzmappings sample",
+            "Eastern Standard Time:001:America/New_York:",
+            "Eastern Standard Time:CA:America/Toronto:",
+            "Pacific Standard Time:001:America/Los_Angeles:",
+        )
+        assertEquals(
+            "America/Toronto",
+            DesktopTimeZoneRefresher.parseJdkTzMappings(sampleLines, "Eastern Standard Time", "CA"),
+        )
+        assertEquals(
+            "America/New_York",
+            DesktopTimeZoneRefresher.parseJdkTzMappings(sampleLines, "Eastern Standard Time", "US"),
+        )
+
+        val original = TimeZone.getDefault()
+        val originalProp = System.getProperty("user.timezone")
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("America/Chicago"))
+            System.setProperty("user.timezone", "America/Chicago")
+            val observedPropDuringDetect = mutableListOf<String?>()
+            val changed = DesktopTimeZoneRefresher.refresh {
+                // VP2-DSK-06: user.timezone must never be blanked globally during detection.
+                observedPropDuringDetect += System.getProperty("user.timezone")
+                "America/New_York"
+            }
+            assertTrue(changed)
+            assertEquals(listOf("America/Chicago"), observedPropDuringDetect)
+            assertEquals("America/New_York", TimeZone.getDefault().id)
+        } finally {
+            TimeZone.setDefault(original)
+            if (originalProp != null) System.setProperty("user.timezone", originalProp) else System.clearProperty("user.timezone")
+        }
+    }
+
+    @Test
+    fun desktopReminderAlarmsDispatchesAsynchronouslyWhenScopeProvided() {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val received = java.util.concurrent.atomic.AtomicReference<Pair<String, String>?>(null)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val alarms = DesktopReminderAlarms(
+                parental = ParentalControls(InMemoryPreferencesStore()),
+                languageTagProvider = { "en" },
+                notifier = { caption, body, _ ->
+                    received.set(caption to body)
+                    latch.countDown()
+                    true
+                },
+                notificationScope = scope,
+            )
+            alarms.postNotificationNow(
+                ReminderEntity(
+                    reminderId = "async-1",
+                    title = "Kickoff",
+                    subtitle = "",
+                    channelId = "ch-1",
+                    triggerEpochSec = 10L,
+                ),
+            )
+            assertTrue("async reminder notification must complete", latch.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals("Kickoff", received.get()?.first)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun preferenceWriterCloseFlushesDebouncedWritesImmediatelyWithoutWaitingForDelay() {
+        val writer = DesktopPreferenceWriter()
+        val written = java.util.concurrent.atomic.AtomicInteger(0)
+        val startNs = System.nanoTime()
+        writer.queue("vol", delayMs = 60_000L) {
+            written.set(77)
+        }
+        writer.close()
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        assertEquals("VP2-DSK-09: debounced write must flush on close()", 77, written.get())
+        assertTrue("close() must flush immediately instead of waiting 60s (took ${elapsedMs}ms)", elapsedMs < 5_000L)
+    }
 }

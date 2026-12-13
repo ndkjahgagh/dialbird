@@ -1,0 +1,1001 @@
+import XCTest
+import Security
+import DialbirdCore
+@testable import Dialbird
+
+final class ApplePlaybackAndFormatTests: XCTestCase {
+
+    override func setUp() {
+        super.setUp()
+        AppleCryptoBridge.shared.register()
+        AppleSmbClient.shared.register()
+        ApplePinnedHttpBridge.shared.register(provider: ApplePinnedHttpProvider.shared)
+    }
+
+
+    func testMpvLogHttpDiagnosticsExtraction() throws {
+        let p456 = ApplePlayerSlotHandle.extractMpvHttpDiagnostics(from: "[ffmpeg] HTTP error 456 ")
+        XCTAssertEqual(p456.status, 456)
+
+        let p429 = ApplePlayerSlotHandle.extractMpvHttpDiagnostics(from: "[ffmpeg] Server returned 429 Too Many Requests")
+        XCTAssertEqual(p429.status, 429)
+
+        let ra = ApplePlayerSlotHandle.extractMpvHttpDiagnostics(from: "Retry-After: 45")
+        XCTAssertEqual(ra.retryAfter, "45")
+
+        let ignored = ApplePlayerSlotHandle.extractMpvHttpDiagnostics(from: "Stream track 403kbps audio")
+        XCTAssertNil(ignored.status)
+    }
+
+    func testAudioGainClampingAndEngineBackendSelection() throws {
+        XCTAssertEqual(PlaybackConstants.shared.clampAudioGainPercent(percent: 50), 100)
+        XCTAssertEqual(PlaybackConstants.shared.clampAudioGainPercent(percent: 100), 100)
+        XCTAssertEqual(PlaybackConstants.shared.clampAudioGainPercent(percent: 165), 165)
+        XCTAssertEqual(PlaybackConstants.shared.clampAudioGainPercent(percent: 275), 200)
+
+        // libmpv scales volume 0..200% and mutes cleanly at 0.0 baseVolume.
+        XCTAssertEqual(ApplePlayerSlotHandle.computeMpvVolumePercent(baseVolume: 1.0, audioGainPercent: 175), 175.0, accuracy: 0.01)
+        XCTAssertEqual(ApplePlayerSlotHandle.computeMpvVolumePercent(baseVolume: 1.0, audioGainPercent: 250), 200.0, accuracy: 0.01)
+        XCTAssertEqual(ApplePlayerSlotHandle.computeMpvVolumePercent(baseVolume: 0.0, audioGainPercent: 180), 0.0, accuracy: 0.01)
+
+        // AVPlayer volume scales within 0..1 cleanly.
+        XCTAssertEqual(ApplePlayerSlotHandle.computeAvPlayerVolume(baseVolume: 0.5, audioGainPercent: 150), 0.75, accuracy: 0.001)
+        XCTAssertEqual(ApplePlayerSlotHandle.computeAvPlayerVolume(baseVolume: 1.0, audioGainPercent: 200), 1.0, accuracy: 0.001)
+
+        // Engine backend selection honors AUTO, PRIMARY, and COMPATIBILITY.
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.resolveBackendName(
+                forUrlString: "https://cdn.example.com/live/stream.m3u8",
+                preference: .auto,
+                hasLibmpv: true
+            ),
+            "AVPlayer"
+        )
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.resolveBackendName(
+                forUrlString: "https://cdn.example.com/live/stream.m3u8",
+                preference: .compatibility,
+                hasLibmpv: true
+            ),
+            "libmpv"
+        )
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.resolveBackendName(
+                forUrlString: "https://cdn.example.com/live/stream.ts",
+                preference: .primary,
+                hasLibmpv: true
+            ),
+            "AVPlayer"
+        )
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.resolveBackendName(
+                forUrlString: "https://cdn.example.com/live/stream.ts",
+                preference: .auto,
+                hasLibmpv: false
+            ),
+            "AVPlayer"
+        )
+
+        let engine = ApplePlaybackEngine()
+        let cfg = PlayerEngineConfig(
+            liveBufferProfile: .normal,
+            audioOutputMode: .auto,
+            videoDecoderMode: .hardware,
+            abrPolicy: .autoAbr,
+            tunneledPlayback: false,
+            stereoDownmix: false,
+            afrMode: .seamlessOnly,
+            audioSyncOffsetMs: 0,
+            multiViewTileCount: 1,
+            liveBackBufferMs: 0,
+            liveTimeshiftSec: 0,
+            broadcastLoudnessMode: .off,
+            audioGainPercent: 160,
+            playbackEnginePreference: .compatibility,
+            doviProfile7Mode: DoviProfile7Mode.companion.fromString(raw: "CONVERT_TO_8_1"),
+            pgsHdrBrightnessPercent: 70,
+            useLibassForAss: true,
+            forceTrueHdPassthrough: false,
+            plexAudioPassthroughCodecs: PlayerEngineConfig.Companion.shared.DEFAULT_PLEX_PASSTHROUGH_CODECS,
+            plexSubtitlePolicy: .clientSideNeverBurn
+        )
+        let slotCfg = AppleModelBuilders.shared.makeRecordingPlaybackConfig(
+            recordingId: "rec-gain-test",
+            startPositionMs: nil,
+            engineConfig: cfg,
+            aspectMode: .fit
+        )
+        engine.initOrUpdateSlotOpening(slotId: 0, config: slotCfg, streamUrl: "https://cdn.example.com/live/1.ts")
+        engine.updateSlotEngineBackend(slotId: 0, backendName: "libmpv")
+        XCTAssertEqual(engine.slotState(slotId: 0)?.audioGainPercent, 160)
+        XCTAssertEqual(engine.slotState(slotId: 0)?.activeEngineBackend, "libmpv")
+
+        let handle = engine.acquireSlot(slotId: 0)
+        handle.setAudioGainPercent(percent: 240)
+        XCTAssertEqual(engine.slotState(slotId: 0)?.audioGainPercent, 200)
+        handle.setAudioGainPercent(percent: 40)
+        XCTAssertEqual(engine.slotState(slotId: 0)?.audioGainPercent, 100)
+        engine.releaseSlot(slotId: 0)
+    }
+
+    func testManualCatchupWindowResolutionAndDiagnosticsRedaction() throws {
+        let nowSec: Int64 = 1_700_000_000
+        let src = AppleModelBuilders.shared.makePlaylistSource(
+            id: "src-cu",
+            name: "Catchup Demo",
+            sourceType: SourceType.xtream.name,
+            classificationMode: ClassificationMode.rawProviderSmartFilter.name,
+            priority: 0,
+            maxConnections: 2,
+            includeUnmatchedGroups: false,
+            includeSportsReplayVod: false,
+            userAgent: "",
+            epgOffsetMinutes: 0,
+            enabled: true,
+            includedGroupsJson: nil
+        )
+        let secrets = AppleModelBuilders.shared.makeSourceSecrets(
+            playlistUrl: "",
+            epgUrl: "",
+            xtreamBaseUrl: "https://iptv.example.com",
+            xtreamBackupBaseUrl: "",
+            xtreamUsername: "demoUserCu",
+            xtreamPassword: "demoPassCuSecret",
+            portalUrl: "",
+            portalMac: "",
+            portalUser: "",
+            portalPassword: "",
+            hdhomerunHost: "",
+            dispatcharrUrl: "",
+            dispatcharrProfile: "",
+            dispatcharrApiUsername: "",
+            dispatcharrApiPassword: "",
+            dispatcharrApiToken: ""
+        )
+        let ch = ChannelEntity(
+            channelId: "ch-cu-1",
+            sourceId: "src-cu",
+            streamRef: "xtream:live:4455",
+            tvgId: "news.us",
+            tvgIdLower: "news.us",
+            tvgName: "News HD",
+            title: "News HD",
+            rawGroup: "News",
+            bucket: "News",
+            visibility: "visible",
+            channelNumber: nil,
+            logoUrl: "",
+            callSign: "",
+            network: "",
+            canonicalKey: "",
+            secondaryNetworkKey: "",
+            fpsTier: 1,
+            heightPx: 1080,
+            hasCatchup: true,
+            catchupType: "xc",
+            catchupDays: 7,
+            catchupSource: "",
+            streamUserAgent: "",
+            streamReferer: "",
+            normBlob: "news hd",
+            paddedBlob: " news hd ",
+            sortOrder: 0,
+            drmScheme: "",
+            drmLicenseRef: "",
+            tvgShiftMinutes: 0,
+            catchupCorrectionMinutes: 0,
+            streamHeadersRef: ""
+        )
+
+        let resolved = StreamUrlResolver.shared.resolveManualArchivePlayback(
+            channel: ch,
+            source: src,
+            secrets: secrets,
+            startEpochSec: nowSec - 3600,
+            durationMinutes: 90,
+            globalDefaultUserAgent: StreamUrlResolver.shared.DEFAULT_USER_AGENT,
+            nowEpochSec: nowSec,
+            useBackupDns: false,
+            catchupOffsetMinutes: 0,
+            catchupId: "",
+            catchupCorrectionMinutes: nil
+        )
+        XCTAssertNotNil(resolved)
+        XCTAssertTrue(resolved?.url.contains("iptv.example.com") == true)
+        XCTAssertTrue(resolved?.url.contains("90") == true)
+
+        // Diagnostics redaction removes host credentials from sample output
+        let rawDiag = "GET https://iptv.example.com/timeshift/demoUserCu/demoPassCuSecret/90/2023-11-14:20-13/4455.ts Authorization: Bearer token123"
+        let cleanDiag = PlaybackDiagnosticsClipboardFormatter.shared.scrubEndpointsAndCredentials(raw: rawDiag)
+        XCTAssertFalse(cleanDiag.contains("demoUserCu"))
+        XCTAssertFalse(cleanDiag.contains("demoPassCuSecret"))
+        XCTAssertFalse(cleanDiag.contains("iptv.example.com"))
+    }
+
+    func testJellyfinMediaSegmentsWindowMatching() throws {
+        let intro = JellyfinMediaSegment(id: "seg-intro", type: .intro, startMs: 10_000, endMs: 45_000)
+        let commercial = JellyfinMediaSegment(id: "seg-ad", type: .commercial, startMs: 50_000, endMs: 65_000)
+        let outro = JellyfinMediaSegment(id: "seg-outro", type: .outro, startMs: 120_000, endMs: 150_000)
+
+        let playbackState = ActivePlaybackState(
+            isSinglePlayerOpen: true,
+            title: "Episode 1",
+            subtitle: "Example Show",
+            activeChannelId: "jf-ep-1",
+            activeSourceId: "jellyfin",
+            isLiveStream: false,
+            isSeekable: true,
+            isCatchupPlayback: false,
+            isReplayPlayback: false,
+            isPaused: false,
+            isBuffering: false,
+            stallDetected: false,
+            errorMessage: nil,
+            errorCode: .none,
+            isDecoderFailure: false,
+            lastFailureHttpCode: nil,
+            playbackSpeed: 1.0,
+            canStartOverCurrentProgram: false,
+            feedOptions: [],
+            activeFeedIndex: 0,
+            gameId: nil,
+            decodedWidth: 1920,
+            decodedHeight: 1080,
+            decodedFps: 24,
+            decodedFpsFloat: 24.0,
+            displayAspectRatio: 16.0 / 9.0,
+            aspectMode: .fit,
+            audioTracks: [],
+            subtitleTracks: [],
+            currentProgramTitle: "",
+            currentProgramStartSec: 0,
+            currentProgramEndSec: 0,
+            nextProgramTitle: "",
+            videoDecoderOverride: nil,
+            isJellyfinPlayback: true,
+            isJellyfinTranscoding: false,
+            isIptvVodPlayback: false,
+            isPlexPlayback: false,
+            activePlexPlayMethod: "",
+            activePlexRouteTier: "",
+            activePlexAudioDecision: "",
+            activePlexVideoDecision: "",
+            hasNextEpisode: false,
+            nextEpisodeTitle: "",
+            upNextCountdownSec: 0,
+            upNextIsCatchup: false,
+            audioGainPercent: 100,
+            activeEngineBackend: "AVPlayer",
+            activeMediaSegments: [intro, commercial, outro],
+            isOfflinePlayback: false,
+            streamVariants: [],
+            activeStreamVariantId: nil,
+            adjacentEpisodes: [],
+            activeEpisodeId: "",
+            activeIntroDbSegments: [],
+            jellyfinChapters: [],
+            jellyfinTrickplay: nil
+        )
+
+        XCTAssertNil(playbackState.activeSkipSegment(positionMs: 9_999))
+        XCTAssertEqual(playbackState.activeSkipSegment(positionMs: 10_000)?.id, "seg-intro")
+        XCTAssertEqual(playbackState.activeSkipSegment(positionMs: 44_999)?.type, .intro)
+        XCTAssertNil(playbackState.activeSkipSegment(positionMs: 45_000))
+        XCTAssertNil(playbackState.activeSkipSegment(positionMs: 55_000))
+        XCTAssertEqual(playbackState.activeSkipSegment(positionMs: 120_000)?.type, .outro)
+        XCTAssertNil(playbackState.activeSkipSegment(positionMs: 150_000))
+    }
+
+    func testAppleMpvOptionBuilderVoGpuNextVerifyHostAndDtsX() throws {
+        let engineCfg = PlayerEngineConfig(
+            liveBufferProfile: .normal,
+            audioOutputMode: .auto,
+            videoDecoderMode: .hardware,
+            abrPolicy: .autoAbr,
+            tunneledPlayback: false,
+            stereoDownmix: false,
+            afrMode: .seamlessOnly,
+            audioSyncOffsetMs: 0,
+            multiViewTileCount: 1,
+            liveBackBufferMs: 0,
+            liveTimeshiftSec: 0,
+            broadcastLoudnessMode: .off,
+            audioGainPercent: 100,
+            playbackEnginePreference: .auto,
+            doviProfile7Mode: DoviProfile7Mode.companion.fromString(raw: "CONVERT_TO_8_1"),
+            pgsHdrBrightnessPercent: 70,
+            useLibassForAss: true,
+            forceTrueHdPassthrough: false,
+            plexAudioPassthroughCodecs: PlayerEngineConfig.Companion.shared.DEFAULT_PLEX_PASSTHROUGH_CODECS,
+            plexSubtitlePolicy: .clientSideNeverBurn
+        )
+
+        let plexDirectUrl = try XCTUnwrap(URL(string: "https://192-168-1-20.xyz.plex.direct:32400/library/parts/1/file.mkv"))
+        let handheldProfile = AppleMpvOptionBuilder.build(
+            url: plexDirectUrl,
+            engineConfig: engineCfg,
+            isHdmiOutput: false,
+            isMultiView: false,
+            startPositionMs: 12_500
+        )
+        XCTAssertEqual(handheldProfile.vo, "gpu-next")
+        XCTAssertEqual(handheldProfile.widLayerKind, .metalLayer)
+        XCTAssertEqual(handheldProfile.options["vo"], "gpu-next")
+        XCTAssertEqual(handheldProfile.options["gpu-api"], "vulkan")
+        XCTAssertEqual(handheldProfile.options["gpu-context"], "moltenvk")
+        XCTAssertEqual(handheldProfile.options["hwdec"], "videotoolbox")
+        XCTAssertEqual(handheldProfile.options["load-unsafe-playlists"], "no")
+        XCTAssertEqual(handheldProfile.options["input-default-bindings"], "no")
+        XCTAssertEqual(handheldProfile.options["target-colorspace-hint"], "yes")
+        XCTAssertEqual(handheldProfile.options["sub-ass"], "yes")
+        XCTAssertEqual(handheldProfile.options["ad-lavc-downmix"], "no")
+        XCTAssertEqual(handheldProfile.options["audio-spdif"], "")
+        XCTAssertTrue(handheldProfile.avoidsPlexDtsXFlacTrap)
+        XCTAssertEqual(handheldProfile.options["demuxer-mkv-probe-start-time"], "no")
+        XCTAssertEqual(handheldProfile.options["tls-verify"], "yes")
+        XCTAssertEqual(handheldProfile.options["stream-lavf-o"], "verifyhost=192-168-1-20.xyz.plex.direct")
+        XCTAssertNil(handheldProfile.options["avfoundation-spatialize"])
+        XCTAssertEqual(handheldProfile.options["sub-color"], "0.70/0.70/0.70/1.00")
+        XCTAssertEqual(handheldProfile.options["start"], "12.500")
+
+        // HDMI output on tvOS/iOS must preserve multichannel 7.1 LPCM and configure HDR10 peak computation.
+        let hdmiCfg = PlayerEngineConfig(
+            liveBufferProfile: .normal,
+            audioOutputMode: .auto,
+            videoDecoderMode: .hardware,
+            abrPolicy: .autoAbr,
+            tunneledPlayback: false,
+            stereoDownmix: false,
+            afrMode: .seamlessOnly,
+            audioSyncOffsetMs: 0,
+            multiViewTileCount: 1,
+            liveBackBufferMs: 0,
+            liveTimeshiftSec: 0,
+            broadcastLoudnessMode: .off,
+            audioGainPercent: 100,
+            playbackEnginePreference: .auto,
+            doviProfile7Mode: .forceHdr10,
+            pgsHdrBrightnessPercent: 100,
+            useLibassForAss: true,
+            forceTrueHdPassthrough: false,
+            plexAudioPassthroughCodecs: PlayerEngineConfig.Companion.shared.DEFAULT_PLEX_PASSTHROUGH_CODECS,
+            plexSubtitlePolicy: .clientSideNeverBurn
+        )
+        let hdmiProfile = AppleMpvOptionBuilder.build(
+            url: plexDirectUrl,
+            engineConfig: hdmiCfg,
+            isHdmiOutput: true,
+            isMultiView: false
+        )
+        XCTAssertTrue(hdmiProfile.preservesHdmiMultichannel)
+        XCTAssertEqual(hdmiProfile.options["vo"], "gpu-next")
+        XCTAssertEqual(hdmiProfile.options["gpu-api"], "vulkan")
+        XCTAssertEqual(hdmiProfile.options["gpu-context"], "moltenvk")
+        XCTAssertEqual(hdmiProfile.options["audio-channels"], "7.1,5.1,stereo")
+        XCTAssertEqual(hdmiProfile.options["hdr-compute-peak"], "yes")
+        XCTAssertEqual(hdmiProfile.options["tone-mapping"], "auto")
+        XCTAssertNil(hdmiProfile.options["sub-color"])
+
+        // MultiView tiles also stay on Metal/gpu-next with MoltenVK.
+        let mvProfile = AppleMpvOptionBuilder.build(
+            url: plexDirectUrl,
+            engineConfig: engineCfg,
+            isHdmiOutput: false,
+            isMultiView: true
+        )
+        XCTAssertEqual(mvProfile.vo, "gpu-next")
+        XCTAssertEqual(mvProfile.widLayerKind, .metalLayer)
+        XCTAssertEqual(mvProfile.options["gpu-context"], "moltenvk")
+
+        XCTAssertEqual(
+            AppleMpvOptionBuilder.audioPathSummary(channels: 8, isHdmi: true, codec: "dca"),
+            "AVFoundation LPCM 7.1 (HDMI)"
+        )
+        XCTAssertEqual(
+            AppleMpvOptionBuilder.audioPathSummary(channels: 8, isHdmi: true, codec: "eac3_joc"),
+            "E-AC-3 Atmos MAT (7.1)"
+        )
+    }
+
+    func testAppleVodDownloadManagerPlexFilenamesMarkersAndSidecars() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dialbird_plex_dl_test_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let mgr = AppleVodDownloadManager(customDirectoryURL: tmpDir)
+        XCTAssertEqual(
+            AppleVodDownloadManager.plexDownloadFileName(downloadId: "plex:rk100", mode: .original, containerExt: "mkv"),
+            "plex:rk100_original.mkv"
+        )
+        XCTAssertEqual(
+            AppleVodDownloadManager.plexDownloadFileName(
+                downloadId: "../evil",
+                mode: PlexDownloadMode.companion.fromString(raw: "TRANSCODED_1080P_8M"),
+                containerExt: "mkv"
+            ),
+            "__evil_transcoded_1080p_8m.mp4"
+        )
+
+        let markers = [
+            PlexMarker(id: 1, type: "intro", startTimeOffsetMs: 5_000, endTimeOffsetMs: 42_000, final: false),
+            PlexMarker(id: 2, type: "commercial", startTimeOffsetMs: 600_000, endTimeOffsetMs: 630_000, final: false),
+            PlexMarker(id: 3, type: "credits", startTimeOffsetMs: 2_400_000, endTimeOffsetMs: 2_520_000, final: true),
+        ]
+        let markerUrl = try mgr.savePlexMarkers(downloadId: "plex_dl_1", markers: markers)
+        XCTAssertTrue(markerUrl.path.hasPrefix(tmpDir.standardizedFileURL.path))
+        let loadedMarkers = mgr.loadPlexMarkers(downloadId: "plex_dl_1")
+        XCTAssertEqual(loadedMarkers.count, 3)
+        XCTAssertEqual(loadedMarkers[0].type, "intro")
+        XCTAssertEqual(loadedMarkers[2].final, true)
+
+        let sidecars = [
+            PlexExternalSubtitle(
+                streamId: 99,
+                language: "English",
+                languageCode: "eng",
+                displayTitle: "English (SRT)",
+                codec: "srt",
+                url: "https://plex.example.com/sub.srt",
+                isDefault: true,
+                isForced: false,
+                isHearingImpaired: false
+            )
+        ]
+        _ = try mgr.savePlexSubtitleSidecarsManifest(downloadId: "plex_dl_1", sidecars: sidecars)
+        let loadedSidecars = mgr.loadPlexSubtitleSidecarsManifest(downloadId: "plex_dl_1")
+        XCTAssertEqual(loadedSidecars.count, 1)
+        XCTAssertEqual(loadedSidecars[0].streamId, 99)
+        XCTAssertEqual(loadedSidecars[0].displayTitle, "English (SRT)")
+    }
+
+    func testAppleStreamSecuritySchemeAllowlist() throws {
+        let allowed = [
+            "http://192.168.1.50:8080/live/stream.ts",
+            "https://192-168-1-20.xyz.plex.direct:32400/library/parts/1/file.mkv",
+            "HTTPS://cdn.example.com/vod/movie.mp4",
+            "smb://nas.local/media/movie.mkv",
+            "file:///var/mobile/Containers/Data/Application/test/movie.mp4",
+            "udp://@239.1.1.1:5000",
+            "rtp://239.1.1.2:5004",
+            "rtsp://camera.local:554/stream1",
+            "rtmp://ingest.example.com/live/key",
+            "srt://relay.example.com:9000?mode=caller"
+        ]
+        for raw in allowed {
+            XCTAssertTrue(AppleStreamSecurity.isAllowedPlaybackURLString(raw), "Expected allowed scheme for \(raw)")
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertTrue(AppleStreamSecurity.isAllowedPlaybackURL(url), "Expected allowed URL for \(raw)")
+        }
+
+        let blocked = [
+            "",
+            "   ",
+            "/relative/path/without/scheme.ts",
+            "lua://require('os').execute('id')",
+            "memory://#EXTM3U",
+            "app://internal/action",
+            "avfilter://lavfi=testsrc",
+            "javascript:alert(1)",
+            "edl://http://example.com/a.ts",
+            "mf://*.png",
+            "fd://0",
+            "data:text/plain;base64,SGVsbG8=",
+            "https://example.com/stream.ts\r\nX-Injected: 1",
+            "https://example.com/stream.ts\nEvil: true"
+        ]
+        for raw in blocked {
+            XCTAssertFalse(AppleStreamSecurity.isAllowedPlaybackURLString(raw), "Expected blocked URL for \(raw)")
+        }
+    }
+
+    func testAppleOriginBoundRedirectHeaderStrippingAndUpstreamAuth() throws {
+        let initialUrl = try XCTUnwrap(URL(string: "https://media.example.com/library/parts/1/file.mkv"))
+        let sameOriginDefaultPortUrl = try XCTUnwrap(URL(string: "https://MEDIA.EXAMPLE.COM.:443/cdn/segment1.ts"))
+        let crossHostUrl = try XCTUnwrap(URL(string: "https://cdn.other-domain.net/cdn/segment1.ts"))
+        let crossPortUrl = try XCTUnwrap(URL(string: "https://media.example.com:32400/cdn/segment1.ts"))
+        let crossSchemeUrl = try XCTUnwrap(URL(string: "http://media.example.com/cdn/segment1.ts"))
+
+        XCTAssertTrue(AppleStreamSecurity.isSameOrigin(initialUrl, sameOriginDefaultPortUrl))
+        XCTAssertFalse(AppleStreamSecurity.isSameOrigin(initialUrl, crossHostUrl))
+        XCTAssertFalse(AppleStreamSecurity.isSameOrigin(initialUrl, crossPortUrl))
+        XCTAssertFalse(AppleStreamSecurity.isSameOrigin(initialUrl, crossSchemeUrl))
+
+        let httpUrl = try XCTUnwrap(URL(string: "http://iptv.local/live/1.ts"))
+        let httpDefaultPortUrl = try XCTUnwrap(URL(string: "http://iptv.local:80/live/2.ts"))
+        XCTAssertTrue(AppleStreamSecurity.isSameOrigin(httpUrl, httpDefaultPortUrl))
+
+        let initialOrigin = try XCTUnwrap(AppleStreamSecurity.NormalizedOrigin(url: initialUrl))
+        let headers: [String: String] = [
+            "Authorization": "Bearer super-secret-jwt",
+            "X-Plex-Token": "plex-secret-token",
+            "X-Emby-Token": "emby-secret-token",
+            "X-Custom-Auth": "custom-secret-value",
+            "User-Agent": "Dialbird/3.5.4"
+        ]
+        let customAuthSet: Set<String> = ["X-Custom-Auth"]
+
+        // Auth headers attach ONLY when target matches initial origin.
+        let sameOriginReq = AppleStreamSecurity.buildUpstreamRequest(
+            targetUrl: sameOriginDefaultPortUrl,
+            initialOrigin: initialOrigin,
+            initialHeaders: headers,
+            customAuthHeaderNames: customAuthSet,
+            rangeHeader: "bytes=0-1023"
+        )
+        XCTAssertEqual(sameOriginReq.value(forHTTPHeaderField: "Authorization"), "Bearer super-secret-jwt")
+        XCTAssertEqual(sameOriginReq.value(forHTTPHeaderField: "X-Plex-Token"), "plex-secret-token")
+        XCTAssertEqual(sameOriginReq.value(forHTTPHeaderField: "X-Emby-Token"), "emby-secret-token")
+        XCTAssertEqual(sameOriginReq.value(forHTTPHeaderField: "X-Custom-Auth"), "custom-secret-value")
+        XCTAssertEqual(sameOriginReq.value(forHTTPHeaderField: "User-Agent"), "Dialbird/3.5.4")
+        XCTAssertEqual(sameOriginReq.value(forHTTPHeaderField: "Range"), "bytes=0-1023")
+
+        let crossOriginUpstreamReq = AppleStreamSecurity.buildUpstreamRequest(
+            targetUrl: crossHostUrl,
+            initialOrigin: initialOrigin,
+            initialHeaders: headers,
+            customAuthHeaderNames: customAuthSet
+        )
+        XCTAssertNil(crossOriginUpstreamReq.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertNil(crossOriginUpstreamReq.value(forHTTPHeaderField: "X-Plex-Token"))
+        XCTAssertNil(crossOriginUpstreamReq.value(forHTTPHeaderField: "X-Emby-Token"))
+        XCTAssertNil(crossOriginUpstreamReq.value(forHTTPHeaderField: "X-Custom-Auth"))
+        XCTAssertEqual(crossOriginUpstreamReq.value(forHTTPHeaderField: "User-Agent"), "Dialbird/3.5.4")
+
+        // Exercise URLSessionTaskDelegate redirect handler directly.
+        let delegate = AppleOriginBoundRedirectDelegate()
+        let task = URLSession.shared.dataTask(with: sameOriginReq)
+        defer { task.cancel() }
+        delegate.registerTaskPolicy(
+            taskIdentifier: task.taskIdentifier,
+            initialOrigin: initialOrigin,
+            customAuthHeaderNames: customAuthSet
+        )
+
+        let redirectResponse = try XCTUnwrap(
+            HTTPURLResponse(url: initialUrl, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: nil)
+        )
+
+        // 1. Same-origin redirect preserves all credentials.
+        var sameRedirectReq = URLRequest(url: sameOriginDefaultPortUrl)
+        for (k, v) in headers { sameRedirectReq.setValue(v, forHTTPHeaderField: k) }
+        let sameExp = expectation(description: "Same-origin redirect")
+        var sameResult: URLRequest?
+        delegate.urlSession(
+            URLSession.shared,
+            task: task,
+            willPerformHTTPRedirection: redirectResponse,
+            newRequest: sameRedirectReq
+        ) { req in
+            sameResult = req
+            sameExp.fulfill()
+        }
+        wait(for: [sameExp], timeout: 2.0)
+        XCTAssertEqual(sameResult?.value(forHTTPHeaderField: "Authorization"), "Bearer super-secret-jwt")
+        XCTAssertEqual(sameResult?.value(forHTTPHeaderField: "X-Plex-Token"), "plex-secret-token")
+        XCTAssertEqual(sameResult?.value(forHTTPHeaderField: "X-Emby-Token"), "emby-secret-token")
+        XCTAssertEqual(sameResult?.value(forHTTPHeaderField: "X-Custom-Auth"), "custom-secret-value")
+
+        // 2. Cross-origin redirects (host, port, scheme) strip all auth headers while keeping User-Agent.
+        for target in [crossHostUrl, crossPortUrl, crossSchemeUrl] {
+            var crossRedirectReq = URLRequest(url: target)
+            for (k, v) in headers { crossRedirectReq.setValue(v, forHTTPHeaderField: k) }
+            let crossExp = expectation(description: "Cross-origin redirect \(target.absoluteString)")
+            var crossResult: URLRequest?
+            delegate.urlSession(
+                URLSession.shared,
+                task: task,
+                willPerformHTTPRedirection: redirectResponse,
+                newRequest: crossRedirectReq
+            ) { req in
+                crossResult = req
+                crossExp.fulfill()
+            }
+            wait(for: [crossExp], timeout: 2.0)
+            XCTAssertNotNil(crossResult)
+            XCTAssertNil(crossResult?.value(forHTTPHeaderField: "Authorization"))
+            XCTAssertNil(crossResult?.value(forHTTPHeaderField: "X-Plex-Token"))
+            XCTAssertNil(crossResult?.value(forHTTPHeaderField: "X-Emby-Token"))
+            XCTAssertNil(crossResult?.value(forHTTPHeaderField: "X-Custom-Auth"))
+            XCTAssertEqual(crossResult?.value(forHTTPHeaderField: "User-Agent"), "Dialbird/3.5.4")
+        }
+
+        // 3. Redirect to non-HTTP(S) scheme is rejected outright.
+        let unsafeRedirectReq = URLRequest(url: try XCTUnwrap(URL(string: "file:///etc/passwd")))
+        let unsafeExp = expectation(description: "Unsafe redirect scheme blocked")
+        var unsafeResult: URLRequest? = unsafeRedirectReq
+        delegate.urlSession(
+            URLSession.shared,
+            task: task,
+            willPerformHTTPRedirection: redirectResponse,
+            newRequest: unsafeRedirectReq
+        ) { req in
+            unsafeResult = req
+            unsafeExp.fulfill()
+        }
+        wait(for: [unsafeExp], timeout: 2.0)
+        XCTAssertNil(unsafeResult)
+    }
+
+    func testAppleMpvLifecycleCoordinatorSerializedTeardownAndDrain() throws {
+        let coordinator = AppleMpvLifecycleCoordinator(labelSuffix: "test.\(UUID().uuidString)")
+        let fakeHandle = try XCTUnwrap(OpaquePointer(bitPattern: 0x1001))
+        let fakeRenderCtx = try XCTUnwrap(OpaquePointer(bitPattern: 0x2002))
+
+        let eventsLock = NSLock()
+        var events: [String] = []
+        let record: (String) -> Void = { label in
+            eventsLock.lock()
+            events.append(label)
+            eventsLock.unlock()
+        }
+
+        let inFlightStarted = DispatchSemaphore(value: 0)
+        let releaseInFlight = DispatchSemaphore(value: 0)
+        let eventLoopStarted = DispatchSemaphore(value: 0)
+        let allowEventLoopExit = DispatchSemaphore(value: 0)
+
+        let gen = coordinator.attach(
+            resources: AppleMpvLifecycleCoordinator.AttachedResources(
+                handle: fakeHandle,
+                renderContext: fakeRenderCtx,
+                wakeupHandle: { _ in
+                    record("wakeup")
+                    allowEventLoopExit.signal()
+                },
+                freeRenderContext: { ctx in
+                    XCTAssertEqual(ctx, fakeRenderCtx)
+                    record("free_render_context")
+                },
+                destroyHandle: { handle in
+                    XCTAssertEqual(handle, fakeHandle)
+                    record("terminate_destroy")
+                }
+            )
+        )
+        XCTAssertTrue(coordinator.isActive)
+
+        coordinator.runEventLoop(generation: gen) { handle, shouldContinue in
+            XCTAssertEqual(handle, fakeHandle)
+            record("event_loop_start")
+            eventLoopStarted.signal()
+            _ = allowEventLoopExit.wait(timeout: .now() + 2.0)
+            while shouldContinue() {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            record("event_loop_exit")
+        }
+        XCTAssertEqual(eventLoopStarted.wait(timeout: .now() + 2.0), .success)
+
+        // Hold an in-flight render/property callback open while teardown begins.
+        let renderFinished = expectation(description: "In-flight render callback completes before teardown")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ran = coordinator.withActiveRenderContext { ctx -> Bool in
+                XCTAssertEqual(ctx, fakeRenderCtx)
+                record("render_callback_start")
+                inFlightStarted.signal()
+                _ = releaseInFlight.wait(timeout: .now() + 2.0)
+                record("render_callback_end")
+                return true
+            }
+            XCTAssertEqual(ran, true)
+            renderFinished.fulfill()
+        }
+        XCTAssertEqual(inFlightStarted.wait(timeout: .now() + 2.0), .success)
+
+        let teardownCompleted = expectation(description: "Serialized teardown waits for drain and finishes in order")
+        DispatchQueue.global(qos: .userInitiated).async {
+            coordinator.teardown(waitForCompletion: true)
+            teardownCompleted.fulfill()
+        }
+
+        // Wait briefly for state to flip to tearingDown, then verify new property/command accesses are rejected.
+        let deadline = Date().addingTimeInterval(2.0)
+        while coordinator.currentState == .active && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        XCTAssertNotEqual(coordinator.currentState, .active)
+        let postTeardownAccess = coordinator.withActiveHandle { _ in 123 }
+        XCTAssertNil(postTeardownAccess)
+        let postTeardownRender = coordinator.withActiveRenderContext { _ in 456 }
+        XCTAssertNil(postTeardownRender)
+
+        // Unblock the in-flight render callback; teardown must now drain event loop -> free_render_context -> terminate_destroy.
+        releaseInFlight.signal()
+        wait(for: [renderFinished, teardownCompleted], timeout: 3.0)
+        XCTAssertEqual(coordinator.currentState, .idle)
+
+        // Second teardown must be an idempotent no-op (never double-frees).
+        coordinator.teardown(waitForCompletion: true)
+
+        eventsLock.lock()
+        let snapshot = events
+        eventsLock.unlock()
+
+        let renderEndIdx = try XCTUnwrap(snapshot.firstIndex(of: "render_callback_end"))
+        let loopExitIdx = try XCTUnwrap(snapshot.firstIndex(of: "event_loop_exit"))
+        let freeCtxIdx = try XCTUnwrap(snapshot.firstIndex(of: "free_render_context"))
+        let destroyIdx = try XCTUnwrap(snapshot.firstIndex(of: "terminate_destroy"))
+
+        XCTAssertLessThan(renderEndIdx, freeCtxIdx)
+        XCTAssertLessThan(loopExitIdx, freeCtxIdx)
+        XCTAssertLessThan(freeCtxIdx, destroyIdx)
+        XCTAssertEqual(snapshot.filter { $0 == "free_render_context" }.count, 1)
+        XCTAssertEqual(snapshot.filter { $0 == "terminate_destroy" }.count, 1)
+    }
+
+    func testWave7MpvCacheSubUseMarginsPerTitleOffsetAndTsFmp4Parity() throws {
+        let cfg = PlayerEngineConfig(
+            liveBufferProfile: .large,
+            audioOutputMode: .auto,
+            videoDecoderMode: .hardware,
+            abrPolicy: .autoAbr,
+            tunneledPlayback: false,
+            stereoDownmix: false,
+            afrMode: .seamlessOnly,
+            audioSyncOffsetMs: 0,
+            multiViewTileCount: 1,
+            liveBackBufferMs: 0,
+            liveTimeshiftSec: 90,
+            broadcastLoudnessMode: .off,
+            audioGainPercent: 100,
+            playbackEnginePreference: .auto,
+            doviProfile7Mode: DoviProfile7Mode.companion.fromString(raw: "CONVERT_TO_8_1"),
+            pgsHdrBrightnessPercent: 70,
+            useLibassForAss: true,
+            forceTrueHdPassthrough: false,
+            plexAudioPassthroughCodecs: PlayerEngineConfig.Companion.shared.DEFAULT_PLEX_PASSTHROUGH_CODECS,
+            plexSubtitlePolicy: .clientSideNeverBurn
+        )
+        let tsUrl = try XCTUnwrap(URL(string: "https://cdn.example.com/live/channel1.ts?format=fmp4"))
+        XCTAssertTrue(AppleMpvOptionBuilder.isTsOrFmp4Stream(url: tsUrl))
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.resolveBackendName(forUrlString: tsUrl.absoluteString, preference: .auto, hasLibmpv: true),
+            "libmpv"
+        )
+
+        let profile = AppleMpvOptionBuilder.build(
+            url: tsUrl,
+            engineConfig: cfg,
+            isHdmiOutput: false,
+            isMultiView: false,
+            subUseMargins: true
+        )
+        XCTAssertEqual(profile.options["sub-use-margins"], "yes")
+        XCTAssertEqual(profile.options["cache"], "yes")
+        XCTAssertEqual(profile.options["cache-secs"], "90")
+        XCTAssertEqual(profile.options["demuxer-lavf-analyzeduration"], "1.2")
+        XCTAssertEqual(profile.options["demuxer-lavf-probesize"], "1048576")
+        XCTAssertNotNil(profile.options["demuxer-max-back-bytes"])
+
+        let engine = ApplePlaybackEngine()
+        engine.setSubUseMargins(true)
+        XCTAssertTrue(engine.subUseMargins)
+        engine.setPerTitleSubtitleOffsetMs(1500, titleScope: "movie:a")
+        XCTAssertEqual(engine.effectiveSubtitleOffsetMs(forTitleScope: "movie:a"), 1500)
+        engine.setPerTitleSubtitleOffsetMs(0, titleScope: "movie:b")
+        XCTAssertEqual(engine.effectiveSubtitleOffsetMs(forTitleScope: "movie:a"), 1500)
+        XCTAssertEqual(engine.effectiveSubtitleOffsetMs(forTitleScope: "movie:b"), 0)
+    }
+
+    func testWave7StreamFormatClassifierAndPremiumFormatBadges() {
+        let dvAtmosImax = AppleStreamFormatClassifier.classify(
+            colormatrix: "dolbyvision",
+            primaries: "bt.2020",
+            gamma: "smpte2084",
+            videoCodec: "hevc dvhe.07.06",
+            audioCodec: "truehd",
+            audioCodecDesc: "TrueHD Atmos",
+            audioTrackTitle: "English Dolby Atmos",
+            audioChannels: 8,
+            mediaTitle: "Dune (IMAX Enhanced)",
+            aspectRatio: 1.90,
+            width: 3840,
+            height: 2160,
+            fps: 23.976,
+            doviConversionMode: "CONVERT_TO_8_1",
+            revision: 1
+        )
+        XCTAssertEqual(dvAtmosImax.hdrFormat, "Dolby Vision")
+        XCTAssertEqual(dvAtmosImax.dolbyVisionProfile, 7)
+        XCTAssertEqual(dvAtmosImax.videoFriendlyLabel, "Dolby Vision P7\u{2192}8.1")
+        XCTAssertEqual(dvAtmosImax.audioFriendlyLabel, "Dolby Atmos (TrueHD)")
+        XCTAssertTrue(dvAtmosImax.badgePills.contains("4K"))
+        XCTAssertTrue(dvAtmosImax.badgePills.contains("Dolby Atmos"))
+
+        let dtsImax = AppleStreamFormatClassifier.classify(
+            gamma: "smpte2084",
+            videoCodec: "hevc",
+            audioCodec: "dtsx-p2",
+            audioCodecDesc: "DTS:X P2",
+            audioChannels: 8,
+            mediaTitle: "Guardians IMAX",
+            aspectRatio: 1.90,
+            width: 3840,
+            height: 2160,
+            fps: 23.976,
+            revision: 2
+        )
+        XCTAssertTrue(dtsImax.isImaxEnhanced)
+        XCTAssertTrue(dtsImax.badgePills.contains("IMAX Enhanced"))
+        XCTAssertTrue(dtsImax.badgePills.contains("HDR10"))
+    }
+
+    func testLocalTransportProxyTargetEncodingAndHlsPlaylistRewrite() throws {
+        let target = try XCTUnwrap(URL(string: "https://cdn.example.com/live/sub/master.m3u8?token=abc"))
+        let encoded = AppleOriginBoundAuthProxy.encodeProxyTarget(target)
+        let decoded = try XCTUnwrap(AppleOriginBoundAuthProxy.decodeProxyTarget(encoded))
+        XCTAssertEqual(decoded.absoluteString, target.absoluteString)
+
+        let playlistUrl = try XCTUnwrap(URL(string: "https://origin.example.com/hls/live.m3u8"))
+        let playlist = """
+        #EXTM3U
+        #EXT-X-KEY:METHOD=AES-128,URI="keys/stream.key"
+        seg1.ts
+        https://cdn.example.org/hls/seg2.ts
+        http://127.0.0.1:8080/internal.ts
+        file:///etc/passwd
+        """
+        let rewritten = AppleOriginBoundAuthProxy.rewriteHlsPlaylist(playlist, playlistUrl: playlistUrl) { resolved in
+            URL(string: "http://127.0.0.1:50000/sec/route/u/\(AppleOriginBoundAuthProxy.encodeProxyTarget(resolved))/item")
+        }
+        XCTAssertTrue(rewritten.contains(#"URI="http://127.0.0.1:50000/sec/route/u/"#))
+        XCTAssertTrue(rewritten.contains("http://127.0.0.1:50000/sec/route/u/\(AppleOriginBoundAuthProxy.encodeProxyTarget(URL(string: "https://origin.example.com/hls/seg1.ts")!))/item"))
+        XCTAssertTrue(rewritten.contains("http://127.0.0.1:50000/sec/route/u/\(AppleOriginBoundAuthProxy.encodeProxyTarget(URL(string: "https://cdn.example.org/hls/seg2.ts")!))/item"))
+        XCTAssertFalse(rewritten.contains("127.0.0.1:8080"))
+        XCTAssertFalse(rewritten.contains("/etc/passwd"))
+        XCTAssertTrue(rewritten.contains("#EXT-X-COMMENT:blocked-unsafe-uri"))
+    }
+
+    func testVodTransportGateEpgOffsetClampAvGainAndGuideProgramFilter() throws {
+        // D56: Unmetered LAN download gate fails closed on expensive/constrained/cellular paths.
+        XCTAssertTrue(AppleVodDownloadManager.evaluateUnmeteredLanTransport(isSatisfied: true, usesWifiOrEthernet: true, isExpensive: false, isConstrained: false))
+        XCTAssertFalse(AppleVodDownloadManager.evaluateUnmeteredLanTransport(isSatisfied: false, usesWifiOrEthernet: true, isExpensive: false, isConstrained: false))
+        XCTAssertFalse(AppleVodDownloadManager.evaluateUnmeteredLanTransport(isSatisfied: true, usesWifiOrEthernet: false, isExpensive: false, isConstrained: false))
+        XCTAssertFalse(AppleVodDownloadManager.evaluateUnmeteredLanTransport(isSatisfied: true, usesWifiOrEthernet: true, isExpensive: true, isConstrained: false))
+        XCTAssertFalse(AppleVodDownloadManager.evaluateUnmeteredLanTransport(isSatisfied: true, usesWifiOrEthernet: true, isExpensive: false, isConstrained: true))
+
+        // D60: Single AVPlayer gain stage without stacked AVAudioMix.
+        XCTAssertEqual(ApplePlayerSlotHandle.computeAvPlayerVolume(baseVolume: 0.5, audioGainPercent: 100), 0.5, accuracy: 0.001)
+        XCTAssertEqual(ApplePlayerSlotHandle.computeAvPlayerVolume(baseVolume: 0.5, audioGainPercent: 200), 1.0, accuracy: 0.001)
+        XCTAssertEqual(ApplePlayerSlotHandle.computeAvPlayerVolume(baseVolume: 0.0, audioGainPercent: 200), 0.0, accuracy: 0.001)
+
+        // D55: Large integer EPG offset clamps cleanly instead of overflowing Int32.
+        XCTAssertEqual(SourcesManagerSheet.parseClampedEpgOffsetMinutes("9999999999"), 720)
+        XCTAssertEqual(SourcesManagerSheet.parseClampedEpgOffsetMinutes("-9999999999"), -720)
+        XCTAssertEqual(SourcesManagerSheet.parseClampedEpgOffsetMinutes("90"), 90)
+        XCTAssertEqual(SourcesManagerSheet.parseClampedEpgOffsetMinutes("not-a-number"), 0)
+
+        // D51: Guide filter eligibility honors customGroup override and catchup/favorite toggles.
+        let ch = ChannelEntity(
+            channelId: "ch-sports-custom",
+            sourceId: "src-1",
+            streamRef: "xtream:live:1",
+            tvgId: "sp.us",
+            tvgIdLower: "sp.us",
+            tvgName: "Channel 1",
+            title: "Channel 1",
+            rawGroup: "General",
+            bucket: "General",
+            visibility: "visible",
+            channelNumber: nil,
+            logoUrl: "",
+            callSign: "",
+            network: "",
+            canonicalKey: "",
+            secondaryNetworkKey: "",
+            fpsTier: 1,
+            heightPx: 1080,
+            hasCatchup: true,
+            catchupType: "xc",
+            catchupDays: 7,
+            catchupSource: "",
+            streamUserAgent: "",
+            streamReferer: "",
+            normBlob: "",
+            paddedBlob: " ",
+            sortOrder: 0,
+            drmScheme: "",
+            drmLicenseRef: "",
+            tvgShiftMinutes: 0,
+            catchupCorrectionMinutes: 0,
+            streamHeadersRef: ""
+        )
+        let pref = ChannelPrefEntity(
+            channelId: ch.channelId,
+            hidden: false,
+            customEpgTvgId: "",
+            epgOffsetMinutes: 0,
+            preferredVideoDecoder: "AUTO",
+            preferredAudioMode: "AUTO",
+            audioOffsetMs: 0,
+            customSortOrder: 0,
+            customTitle: "My Sports Feed",
+            customGroup: "Sports",
+            backupChannelId: nil,
+            preferredEngine: "AUTO",
+            audioGainPercent: 100
+        )
+        XCTAssertTrue(
+            LiveGuideView.isChannelEligibleForGuideFilters(
+                ch,
+                activeSection: .tvGuide,
+                favoriteChannelIds: Set([ch.channelId]),
+                tvGuideFavoritesOnly: true,
+                tvGuideReplaysOnly: true,
+                selectedBucket: "Sports",
+                channelPrefs: [ch.channelId: pref]
+            )
+        )
+        XCTAssertFalse(
+            LiveGuideView.isChannelEligibleForGuideFilters(
+                ch,
+                activeSection: .tvGuide,
+                favoriteChannelIds: Set<String>(),
+                tvGuideFavoritesOnly: true,
+                tvGuideReplaysOnly: false,
+                selectedBucket: "Sports",
+                channelPrefs: [ch.channelId: pref]
+            )
+        )
+    }
+
+    func testMultiViewBudgetMaxTilesForLayout() {
+        let fourTileBudget = MultiViewBudget(
+            sourceConnectionSum: 4,
+            deviceDecoderCap: 4,
+            maxConcurrentTiles: 4,
+            isMultiViewSupported: true,
+            allowedLayouts: ["2-split", "2x2", "1+3"],
+            accountBySource: [:]
+        )
+        XCTAssertEqual(fourTileBudget.maxTilesForLayout(layout: "TWO_SIDE_BY_SIDE"), 2)
+        XCTAssertEqual(fourTileBudget.maxTilesForLayout(layout: "PIP"), 2)
+        XCTAssertEqual(fourTileBudget.maxTilesForLayout(layout: "2x2"), 4)
+    }
+
+    func testApplePlaybackEngineDecoderOverrideAndOpenGenerationHelpers() throws {
+        // Clearing a per-stream override (override == nil) must restore the configured defaultMode (including .software).
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.effectiveVideoDecoderMode(override: nil, defaultMode: .software),
+            .software
+        )
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.effectiveVideoDecoderMode(override: nil, defaultMode: .hardware),
+            .hardware
+        )
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.effectiveVideoDecoderMode(override: nil, defaultMode: nil),
+            .hardware
+        )
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.effectiveVideoDecoderMode(override: .software, defaultMode: .hardware),
+            .software
+        )
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.effectiveVideoDecoderMode(override: .hardware, defaultMode: .software),
+            .hardware
+        )
+
+        let engine = ApplePlaybackEngine()
+        let rawSlot = engine.acquireSlot(slotId: 0)
+        defer { engine.releaseSlot(slotId: 0) }
+        let slot = try XCTUnwrap(rawSlot as? ApplePlayerSlotHandle)
+
+        // Initial idle state reports inactive backends and monotonic openGeneration across stop() calls.
+        XCTAssertFalse(engine.isMpvBackendActive(slotId: 0))
+        XCTAssertFalse(engine.isPictureInPictureActive(slotId: 0))
+
+        let gen0 = slot.currentOpenGeneration()
+        slot.stop()
+        let gen1 = slot.currentOpenGeneration()
+        slot.stop()
+        let gen2 = slot.currentOpenGeneration()
+        XCTAssertGreaterThan(gen1, gen0)
+        XCTAssertGreaterThan(gen2, gen1)
+
+        // Setting/clearing per-slot decoder override and volume must execute safely without crashing on idle slots.
+        slot.setVideoDecoderOverride(mode: .software)
+        slot.setVideoDecoderOverride(mode: nil)
+        engine.setSlotVolume(0.45, slotId: 0)
+    }
+}

@@ -402,51 +402,53 @@ class V330AndroidFeaturesTest {
         val collectJob = launch(dispatcher) {
             dual.errors.collect { emittedFlowErrors.add(it) }
         }
-        dual.addListener(object : PlaybackEngineListener {
-            override fun onSlotError(slotId: Int, event: SlotErrorEvent) {
-                forwardedErrors.add(event)
-            }
-        })
+        try {
+            dual.addListener(object : PlaybackEngineListener {
+                override fun onSlotError(slotId: Int, event: SlotErrorEvent) {
+                    forwardedErrors.add(event)
+                }
+            })
 
-        val req = ResolvedPlaybackRequest(
-            url = "https://stream.example.com/vod/movie.mkv",
-            userAgent = "Dialbird/3.4",
-            preferredEngine = PlaybackEnginePreference.AUTO,
-        )
-        val cfg = SlotPlaybackConfig(
-            channelId = "vod_1",
-            isLive = false,
-            engineConfig = PlayerEngineConfig(audioGainPercent = 160),
-        )
-        val handle = dual.acquireSlot(0)
-        handle.open(req, cfg)
-        assertEquals(1, fakeMedia3.openedCount)
-        assertEquals(0, fakeMpv.openedCount)
-        assertEquals("Media3", dual.slots.value[0]?.activeEngineBackend)
+            val req = ResolvedPlaybackRequest(
+                url = "https://stream.example.com/vod/movie.mkv",
+                userAgent = "Dialbird/3.4",
+                preferredEngine = PlaybackEnginePreference.AUTO,
+            )
+            val cfg = SlotPlaybackConfig(
+                channelId = "vod_1",
+                isLive = false,
+                engineConfig = PlayerEngineConfig(audioGainPercent = 160),
+            )
+            val handle = dual.acquireSlot(0)
+            handle.open(req, cfg)
+            assertEquals(1, fakeMedia3.openedCount)
+            assertEquals(0, fakeMpv.openedCount)
+            assertEquals("Media3", dual.slots.value[0]?.activeEngineBackend)
 
-        handle.setAudioGainPercent(185)
-        fakeMedia3.simulatedPositionMs = 42_000L
+            handle.setAudioGainPercent(185)
+            fakeMedia3.simulatedPositionMs = 42_000L
 
-        // Media3 hits a non-HTTP decoder failure -> Dual engine suppresses forwarding, releases Media3, opens libmpv once
-        fakeMedia3.emitSlotError(0, SlotErrorEvent(isDecoderFailure = true, localizedMessage = "codec init failed"))
+            // Media3 hits a non-HTTP decoder failure -> Dual engine suppresses forwarding, releases Media3, opens libmpv once
+            fakeMedia3.emitSlotError(0, SlotErrorEvent(isDecoderFailure = true, localizedMessage = "codec init failed"))
 
-        assertTrue(forwardedErrors.isEmpty())
-        assertTrue(emittedFlowErrors.isEmpty())
-        assertFalse(fakeMedia3.hasSlot(0))
-        assertEquals(1, fakeMpv.openedCount)
-        assertEquals(42_000L, fakeMpv.lastOpenedConfig?.startPositionMs)
-        assertEquals(185, fakeMpv.lastOpenedConfig?.engineConfig?.audioGainPercent)
-        assertEquals("libmpv", dual.slots.value[0]?.activeEngineBackend)
+            assertTrue(forwardedErrors.isEmpty())
+            assertTrue(emittedFlowErrors.isEmpty())
+            assertFalse(fakeMedia3.hasSlot(0))
+            assertEquals(1, fakeMpv.openedCount)
+            assertEquals(42_000L, fakeMpv.lastOpenedConfig?.startPositionMs)
+            assertEquals(185, fakeMpv.lastOpenedConfig?.engineConfig?.audioGainPercent)
+            assertEquals("libmpv", dual.slots.value[0]?.activeEngineBackend)
 
-        // If libmpv subsequently errors, error IS forwarded to listener and errors Flow
-        val mpvErr = SlotErrorEvent(errorCode = PlaybackErrorCode.UNAVAILABLE, localizedMessage = "mpv failed")
-        fakeMpv.emitSlotError(0, mpvErr)
-        assertEquals(1, forwardedErrors.size)
-        assertEquals(1, emittedFlowErrors.size)
-        assertEquals("mpv failed", forwardedErrors.single().localizedMessage)
-
-        collectJob.cancel()
-        dual.detach()
+            // If libmpv subsequently errors, error IS forwarded to listener and errors Flow
+            val mpvErr = SlotErrorEvent(errorCode = PlaybackErrorCode.UNAVAILABLE, localizedMessage = "mpv failed")
+            fakeMpv.emitSlotError(0, mpvErr)
+            assertEquals(1, forwardedErrors.size)
+            assertEquals(1, emittedFlowErrors.size)
+            assertEquals("mpv failed", forwardedErrors.single().localizedMessage)
+        } finally {
+            collectJob.cancel()
+            dual.detach()
+        }
     }
 
     @Test
@@ -455,33 +457,35 @@ class V330AndroidFeaturesTest {
         val fakeMedia3 = FakeBackendEngine("Media3")
         val fakeMpv = FakeBackendEngine("libmpv")
         val dual = AndroidDualPlaybackEngine(fakeMedia3, fakeMpv, mainImmediate = dispatcher)
-        val forwardedErrors = CopyOnWriteArrayList<SlotErrorEvent>()
-        dual.addListener(object : PlaybackEngineListener {
-            override fun onSlotError(slotId: Int, event: SlotErrorEvent) {
-                forwardedErrors.add(event)
-            }
-        })
+        try {
+            val forwardedErrors = CopyOnWriteArrayList<SlotErrorEvent>()
+            dual.addListener(object : PlaybackEngineListener {
+                override fun onSlotError(slotId: Int, event: SlotErrorEvent) {
+                    forwardedErrors.add(event)
+                }
+            })
 
-        val drmReq = ResolvedPlaybackRequest(
-            url = "https://cdn.example.com/manifest.mpd",
-            userAgent = "Dialbird/3.4",
-            drmConfig = DrmPlaybackConfig(
-                scheme = DrmScheme.WIDEVINE,
-                licenseUrl = "https://drm.example.com/widevine",
-            ),
-            preferredEngine = PlaybackEnginePreference.COMPATIBILITY,
-        )
-        val cfg = SlotPlaybackConfig(channelId = "drm_1", isLive = true)
-        dual.acquireSlot(0).open(drmReq, cfg)
-        assertEquals(1, fakeMedia3.openedCount)
-        assertEquals(0, fakeMpv.openedCount)
+            val drmReq = ResolvedPlaybackRequest(
+                url = "https://cdn.example.com/manifest.mpd",
+                userAgent = "Dialbird/3.4",
+                drmConfig = DrmPlaybackConfig(
+                    scheme = DrmScheme.WIDEVINE,
+                    licenseUrl = "https://drm.example.com/widevine",
+                ),
+                preferredEngine = PlaybackEnginePreference.COMPATIBILITY,
+            )
+            val cfg = SlotPlaybackConfig(channelId = "drm_1", isLive = true)
+            dual.acquireSlot(0).open(drmReq, cfg)
+            assertEquals(1, fakeMedia3.openedCount)
+            assertEquals(0, fakeMpv.openedCount)
 
-        fakeMedia3.emitSlotError(0, SlotErrorEvent(isDecoderFailure = true, httpStatusCode = 403))
-        assertEquals(0, fakeMpv.openedCount)
-        assertEquals(1, forwardedErrors.size)
-        assertEquals(403, forwardedErrors.single().httpStatusCode)
-
-        dual.detach()
+            fakeMedia3.emitSlotError(0, SlotErrorEvent(isDecoderFailure = true, httpStatusCode = 403))
+            assertEquals(0, fakeMpv.openedCount)
+            assertEquals(1, forwardedErrors.size)
+            assertEquals(403, forwardedErrors.single().httpStatusCode)
+        } finally {
+            dual.detach()
+        }
     }
 
     private class FakeBackendEngine(

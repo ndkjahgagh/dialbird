@@ -1,6 +1,5 @@
 package com.dialbird.app.data.net
 
-import io.ktor.http.Url
 import io.ktor.http.decodeURLPart
 import io.ktor.http.decodeURLQueryComponent
 import io.ktor.http.encodeURLPathPart
@@ -59,6 +58,9 @@ class ParsedHttpUrl private constructor(
         if (trimmed.isEmpty()) return this
         if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
             return parseOrNull(trimmed)
+        }
+        if (URI_SCHEME_RE.containsMatchIn(trimmed)) {
+            return null
         }
         if (trimmed.startsWith("//")) {
             return parseOrNull("$scheme:$trimmed")
@@ -132,9 +134,9 @@ class ParsedHttpUrl private constructor(
                     '#' !in clean &&
                     '@' !in clean &&
                     '\\' !in clean &&
-                    clean.none { it.isWhitespace() || it.code < 0x20 }
+                    clean.none { it.isWhitespace() || it.code < 0x20 || it.code > 0x7E }
                 )) { "invalid host" }
-            host = canonicalV6 ?: clean.lowercase()
+            host = canonicalV6 ?: canonicalizeHostLiteral(clean.lowercase())
         }
 
         fun port(p: Int): Builder = apply {
@@ -181,13 +183,11 @@ class ParsedHttpUrl private constructor(
         }
 
         private fun pushPathSegment(segment: String, alreadyEncoded: Boolean) {
-            if (segment == ".") return
-            if (segment == "..") {
-                if (encodedPathSegments.isNotEmpty() && !(encodedPathSegments.size == 1 && encodedPathSegments[0].isEmpty())) {
-                    encodedPathSegments.removeAt(encodedPathSegments.lastIndex)
-                } else if (encodedPathSegments.isNotEmpty()) {
-                    encodedPathSegments[encodedPathSegments.lastIndex] = ""
-                }
+            val isDot = segment == "." || (alreadyEncoded && isDotSegment(segment))
+            if (isDot) return
+            val isDotDot = segment == ".." || (alreadyEncoded && isDotDotSegment(segment))
+            if (isDotDot) {
+                popPathSegment()
                 return
             }
             val enc = if (alreadyEncoded) segment else encodeOkHttpPathSegment(segment)
@@ -195,6 +195,19 @@ class ParsedHttpUrl private constructor(
                 encodedPathSegments[encodedPathSegments.lastIndex] = enc
             } else {
                 encodedPathSegments.add(enc)
+            }
+        }
+
+        private fun popPathSegment() {
+            if (encodedPathSegments.isEmpty()) {
+                encodedPathSegments.add("")
+                return
+            }
+            val removed = encodedPathSegments.removeAt(encodedPathSegments.lastIndex)
+            if (removed.isEmpty() && encodedPathSegments.isNotEmpty()) {
+                encodedPathSegments[encodedPathSegments.lastIndex] = ""
+            } else {
+                encodedPathSegments.add("")
             }
         }
 
@@ -265,6 +278,74 @@ class ParsedHttpUrl private constructor(
     }
 
     companion object {
+        private val URI_SCHEME_RE = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
+        private const val PARSED_USERINFO_DISALLOWED = " \"<>@[]^`{}|/\\?#:"
+
+        private fun isHexChar(c: Char): Boolean =
+            c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F'
+
+        private fun hasMalformedPercentEscape(raw: String): Boolean {
+            var i = 0
+            while (i < raw.length) {
+                if (raw[i] == '%') {
+                    if (i + 2 >= raw.length || !isHexChar(raw[i + 1]) || !isHexChar(raw[i + 2])) {
+                        return true
+                    }
+                    i += 3
+                } else {
+                    i++
+                }
+            }
+            return false
+        }
+
+        private fun isDotSegment(seg: String): Boolean =
+            seg == "." || seg.equals("%2e", ignoreCase = true)
+
+        private fun isDotDotSegment(seg: String): Boolean =
+            seg == ".." ||
+                seg.equals("%2e.", ignoreCase = true) ||
+                seg.equals(".%2e", ignoreCase = true) ||
+                seg.equals("%2e%2e", ignoreCase = true)
+
+        private fun canonicalizeHostLiteral(lowerHost: String): String {
+            val v4Candidate = if (lowerHost.endsWith('.') && !lowerHost.endsWith("..")) {
+                lowerHost.dropLast(1)
+            } else {
+                lowerHost
+            }
+            val v4Bytes = DialbirdIpUtils.parseFlexibleIpv4Literal(v4Candidate)
+            return if (v4Bytes != null) DialbirdIpUtils.canonicalizeIpv4Bytes(v4Bytes) else lowerHost
+        }
+
+        private fun encodeParsedUserInfoPart(raw: String): String {
+            if (raw.isEmpty()) return ""
+            val hex = "0123456789ABCDEF"
+            val out = StringBuilder(raw.length)
+            var i = 0
+            while (i < raw.length) {
+                val ch = raw[i]
+                if (ch == '%' && i + 2 < raw.length && isHexChar(raw[i + 1]) && isHexChar(raw[i + 2])) {
+                    out.append(ch).append(raw[i + 1]).append(raw[i + 2])
+                    i += 3
+                    continue
+                }
+                val code = ch.code
+                val allowed = code in 0x21..0x7E && ch != '%' && ch !in PARSED_USERINFO_DISALLOWED
+                if (allowed) {
+                    out.append(ch)
+                } else {
+                    val bytes = ch.toString().encodeToByteArray()
+                    for (byte in bytes) {
+                        val b = byte.toInt() and 0xFF
+                        out.append('%').append(hex[b ushr 4]).append(hex[b and 0x0F])
+                    }
+                }
+                i++
+            }
+            return out.toString()
+        }
+
         private fun safeDecodeUrlPart(raw: String): String =
             runCatching { raw.decodeURLPart() }.getOrDefault(raw)
 
@@ -375,10 +456,10 @@ class ParsedHttpUrl private constructor(
             val (encUser, encPass) = if (userInfo.isNotEmpty()) {
                 val colon = userInfo.indexOf(':')
                 if (colon >= 0) {
-                    userInfo.substring(0, colon).encodePercentIfNeeded() to
-                        userInfo.substring(colon + 1).encodePercentIfNeeded()
+                    encodeParsedUserInfoPart(userInfo.substring(0, colon)) to
+                        encodeParsedUserInfoPart(userInfo.substring(colon + 1))
                 } else {
-                    userInfo.encodePercentIfNeeded() to ""
+                    encodeParsedUserInfoPart(userInfo) to ""
                 }
             } else {
                 "" to ""
@@ -403,20 +484,22 @@ class ParsedHttpUrl private constructor(
                 if ('%' in hostPort) return null
                 val firstColon = hostPort.indexOf(':')
                 val lastColon = hostPort.lastIndexOf(':')
-                if (firstColon >= 0) {
+                val rawHostLower = if (firstColon >= 0) {
                     if (firstColon != lastColon || firstColon == 0) return null
                     val p = hostPort.substring(lastColon + 1).toIntOrNull() ?: return null
                     if (p !in 1..65535) return null
                     port = p
-                    hostStr = hostPort.substring(0, lastColon).lowercase()
+                    hostPort.substring(0, lastColon).lowercase()
                 } else {
-                    hostStr = hostPort.lowercase()
+                    hostPort.lowercase()
                 }
+                if (rawHostLower.isEmpty() || rawHostLower.any { it.isWhitespace() || it == '@' || it == '\\' || it.code < 0x20 || it.code > 0x7E }) {
+                    return null
+                }
+                hostStr = canonicalizeHostLiteral(rawHostLower)
             }
-            if (hostStr.isEmpty() || hostStr.any { it.isWhitespace() || it == '@' || it == '\\' }) return null
-            if (hostStr.any { it.code < 0x20 || it.code > 0x7E }) {
-                // Verify URL can be represented via Ktor if non-ASCII IDN / validate cleanly
-                runCatching { Url(trimmed) }.getOrNull() ?: return null
+            if (hostStr.isEmpty() || hostStr.any { it.isWhitespace() || it == '@' || it == '\\' || it.code < 0x20 || it.code > 0x7E }) {
+                return null
             }
 
             val rest = afterScheme.substring(pathStart)
@@ -427,15 +510,23 @@ class ParsedHttpUrl private constructor(
             val rawPath = if (qIdx >= 0) beforeHash.substring(0, qIdx) else beforeHash
             val rawQuery = if (qIdx >= 0) beforeHash.substring(qIdx + 1) else null
 
+            if (hasMalformedPercentEscape(rawPath)) return null
+            if (rawQuery != null && hasMalformedPercentEscape(rawQuery)) return null
+            if (rawFrag != null && hasMalformedPercentEscape(rawFrag)) return null
+
             val pathPart = rawPath.removePrefix("/")
             val outSegs = if (pathPart.isNotEmpty()) {
                 val resolvedSegs = mutableListOf<String>()
                 val rawSegs = pathPart.split('/')
-                for (s in rawSegs) {
-                    when (s) {
-                        "." -> Unit
-                        ".." -> {
+                for ((idx, s) in rawSegs.withIndex()) {
+                    val isLast = idx == rawSegs.lastIndex
+                    when {
+                        isDotSegment(s) -> {
+                            if (isLast) resolvedSegs.add("")
+                        }
+                        isDotDotSegment(s) -> {
                             if (resolvedSegs.isNotEmpty()) resolvedSegs.removeAt(resolvedSegs.lastIndex)
+                            if (isLast) resolvedSegs.add("")
                         }
                         else -> resolvedSegs.add(s)
                     }
@@ -458,9 +549,6 @@ class ParsedHttpUrl private constructor(
                 rawFrag = rawFrag,
             )
         }
-
-        private fun String.encodePercentIfNeeded(): String =
-            if (any { it == ' ' || it.code < 0x20 }) encodeURLPathPart() else this
 
         private fun buildFromSegments(
             scheme: String,

@@ -5,12 +5,12 @@ import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.MyTeamEntity
 import com.dialbird.app.data.db.runInWriteTransaction
-import com.dialbird.app.data.SynchronizedHashMap
 import com.dialbird.app.data.platformIoDispatcher
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-
 import kotlin.concurrent.Volatile
 
 class SportsConfigLoader(
@@ -30,6 +30,12 @@ class SportsConfigLoader(
     @Volatile
     private var loadProblemReported = false
 
+    @Volatile
+    private var cachedBundle: SportsConfigBundle? = null
+
+    @Volatile
+    private var cachedEffectiveDmaDirectory: Map<String, Map<String, List<String>>>? = null
+
     /**
      * Loads and caches the bundled sports/markets config. Never throws: a missing provider, a provider that
      * throws (for example a missing asset or classpath resource), a blank payload, a decode failure or a payload
@@ -37,7 +43,7 @@ class SportsConfigLoader(
      * through [onDecodeFailure], so a packaging regression is visible in platform logs instead of silent.
      */
     fun loadBundledConfig(): SportsConfigBundle {
-        sharedCachedBundle?.let { return it }
+        cachedBundle?.let { return it }
         val provider = rawConfigProvider
         if (provider == null) {
             reportLoadProblem(IllegalStateException("No bundled sports config provider is configured on this platform"))
@@ -63,7 +69,8 @@ class SportsConfigLoader(
             reportLoadProblem(IllegalStateException("Bundled sports config ($BUNDLED_CONFIG_FILE_NAME) has no regions or scoreboards"))
             return decoded
         }
-        sharedCachedBundle = decoded
+        cachedBundle = decoded
+        cachedEffectiveDmaDirectory = null
         return decoded
     }
 
@@ -77,9 +84,7 @@ class SportsConfigLoader(
         val bundle = withContext(platformIoDispatcher) { loadBundledConfig() }
         val dao = db.myTeamDao()
         val alreadySeeded = withContext(platformIoDispatcher) {
-            prefs != null &&
-                prefs.getInt(PREF_TEAMS_SEEDED_VERSION, 0) == seedVersion &&
-                dao.count() >= bundle.myTeams.size
+            prefs != null && prefs.getInt(PREF_TEAMS_SEEDED_VERSION, 0) >= seedVersion
         }
         if (alreadySeeded) return bundle
         withContext(platformIoDispatcher) {
@@ -102,57 +107,101 @@ class SportsConfigLoader(
     }
 
     fun buildEffectiveDmaDirectory(bundle: SportsConfigBundle): Map<String, Map<String, List<String>>> {
-        if (bundle === sharedCachedBundle) {
-            sharedEffectiveDmaDirectory?.let { return it }
+        if (bundle === cachedBundle) {
+            cachedEffectiveDmaDirectory?.let { return it }
         }
         val merged = LinkedHashMap<String, Map<String, List<String>>>()
-        merged.putAll(bundle.dmaDirectory)
-        for (m in bundle.regions) {
-            if (m.callSigns.isNotEmpty()) {
-                merged[m.key.uppercase()] = m.callSigns
+        for ((rawKey, callSigns) in bundle.dmaDirectory) {
+            val upperKey = rawKey.trim().uppercase()
+            if (upperKey.isNotEmpty()) {
+                merged[upperKey] = callSigns
             }
         }
-        if (bundle === sharedCachedBundle) {
-            sharedEffectiveDmaDirectory = merged
+        for (m in bundle.regions) {
+            val upperKey = m.key.trim().uppercase()
+            if (upperKey.isNotEmpty() && m.callSigns.isNotEmpty()) {
+                merged[upperKey] = m.callSigns
+            }
+        }
+        if (bundle === cachedBundle) {
+            cachedEffectiveDmaDirectory = merged
         }
         return merged
     }
 
-    fun entityToConfig(entity: MyTeamEntity): MyTeamConfig =
-        entityConfigCache.getOrPut(entity) {
-            MyTeamConfig(
-                key = entity.teamKey,
-                displayName = entity.displayName,
-                shortName = entity.shortName,
-                primaryColor = entity.primaryColor,
-                accentColor = entity.accentColor,
-                badgeCode = entity.badgeCode,
-                aliases = runCatching { json.decodeFromString<List<String>>(entity.aliasesJson) }.getOrDefault(emptyList()),
-                homeDmaCities = runCatching { json.decodeFromString<List<String>>(entity.homeDmaCitiesJson) }.getOrDefault(emptyList()),
-                homeDmaCallSigns = runCatching { json.decodeFromString<Map<String, List<String>>>(entity.homeDmaCallSignsJson) }.getOrDefault(emptyMap()),
-                rsnKeywords = runCatching { json.decodeFromString<List<String>>(entity.rsnKeywordsJson) }.getOrDefault(emptyList()),
-                leagues = runCatching { json.decodeFromString<List<TeamLeagueConfig>>(entity.leaguesJson) }.getOrDefault(emptyList()),
-            )
+    fun entityToConfig(entity: MyTeamEntity): MyTeamConfig {
+        val cacheKey = EntityConfigCacheKey(
+            teamKey = entity.teamKey,
+            displayName = entity.displayName,
+            shortName = entity.shortName,
+            primaryColor = entity.primaryColor,
+            accentColor = entity.accentColor,
+            badgeCode = entity.badgeCode,
+            aliasesJson = entity.aliasesJson,
+            homeDmaCitiesJson = entity.homeDmaCitiesJson,
+            homeDmaCallSignsJson = entity.homeDmaCallSignsJson,
+            rsnKeywordsJson = entity.rsnKeywordsJson,
+            leaguesJson = entity.leaguesJson,
+        )
+        synchronized(entityConfigCacheLock) {
+            entityConfigCache[cacheKey]?.let { return it }
         }
+        val parsed = MyTeamConfig(
+            key = entity.teamKey,
+            displayName = entity.displayName,
+            shortName = entity.shortName,
+            primaryColor = entity.primaryColor,
+            accentColor = entity.accentColor,
+            badgeCode = entity.badgeCode,
+            aliases = runCatching { json.decodeFromString<List<String>>(entity.aliasesJson) }.getOrDefault(emptyList()),
+            homeDmaCities = runCatching { json.decodeFromString<List<String>>(entity.homeDmaCitiesJson) }.getOrDefault(emptyList()),
+            homeDmaCallSigns = runCatching { json.decodeFromString<Map<String, List<String>>>(entity.homeDmaCallSignsJson) }.getOrDefault(emptyMap()),
+            rsnKeywords = runCatching { json.decodeFromString<List<String>>(entity.rsnKeywordsJson) }.getOrDefault(emptyList()),
+            leagues = runCatching { json.decodeFromString<List<TeamLeagueConfig>>(entity.leaguesJson) }.getOrDefault(emptyList()),
+        )
+        synchronized(entityConfigCacheLock) {
+            if (cacheKey !in entityConfigCache && entityConfigCache.size >= MAX_ENTITY_CONFIG_CACHE_ENTRIES) {
+                val oldest = entityConfigCache.keys.firstOrNull()
+                if (oldest != null) entityConfigCache.remove(oldest)
+            }
+            entityConfigCache[cacheKey] = parsed
+        }
+        return parsed
+    }
+
+    private data class EntityConfigCacheKey(
+        val teamKey: String,
+        val displayName: String,
+        val shortName: String,
+        val primaryColor: String,
+        val accentColor: String,
+        val badgeCode: String,
+        val aliasesJson: String,
+        val homeDmaCitiesJson: String,
+        val homeDmaCallSignsJson: String,
+        val rsnKeywordsJson: String,
+        val leaguesJson: String,
+    )
 
     companion object {
         private const val PREF_TEAMS_SEEDED_VERSION = "sports_teams_seeded_version"
+        internal const val MAX_ENTITY_CONFIG_CACHE_ENTRIES = 512
 
         /** File name of the bundled config: an Android asset, an Apple bundle resource and, on desktop, `/dialbird/<name>` on the classpath. */
         const val BUNDLED_CONFIG_FILE_NAME = "default_sports_config.json"
 
-        @Volatile
-        private var sharedCachedBundle: SportsConfigBundle? = null
+        private val entityConfigCacheLock = SynchronizedObject()
+        private val entityConfigCache = LinkedHashMap<EntityConfigCacheKey, MyTeamConfig>(64)
 
-        @Volatile
-        private var sharedEffectiveDmaDirectory: Map<String, Map<String, List<String>>>? = null
+        internal fun entityConfigCacheSizeForTests(): Int = synchronized(entityConfigCacheLock) {
+            entityConfigCache.size
+        }
 
-        private val entityConfigCache = SynchronizedHashMap<MyTeamEntity, MyTeamConfig>()
-
-        /** Test-only: drops the process-wide bundle cache so loader edge cases can be exercised in isolation. */
+        /** Test-only: drops shared parsed entity caches so loader edge cases can be exercised in isolation. */
         internal fun resetSharedCacheForTests() {
-            sharedCachedBundle = null
-            sharedEffectiveDmaDirectory = null
+            synchronized(entityConfigCacheLock) {
+                entityConfigCache.clear()
+            }
         }
     }
 

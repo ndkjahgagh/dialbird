@@ -55,6 +55,36 @@ class PlexDiscoveryDeviceTest {
     }
 
     @Test
+    fun invalidDirectoryCannotConfirmAControllerOrHideANormalServer() = runBlocking {
+        val resources = """[
+            {"name":"Main","product":"Plex Media Server","owned":true,"provides":"server",
+             "clientIdentifier":"main","accessToken":"main-token",
+             "connections":[{"uri":"https://main.example.org:32400","local":false}]},
+            {"name":"Secondary","product":"Plex Media Server","owned":true,"provides":"controller",
+             "clientIdentifier":"other","accessToken":"scoped",
+             "connections":[{"uri":"https://other.example.org:32400","local":false}]}
+        ]"""
+        val partial = """<MediaContainer><Server owned="1" machineIdentifier="other"/>"""
+        for (directory in listOf(partial, "<!DOCTYPE MediaContainer>$partial</MediaContainer>")) {
+            val paths = CopyOnWriteArrayList<String>()
+            val http = OkHttpClient.Builder().addInterceptor { chain ->
+                val req = chain.request()
+                val path = req.url.encodedPath
+                paths.add(path)
+                val body = when (path) {
+                    "/api/v2/resources" -> resources.toResponseBody("application/json".toMediaType())
+                    "/pms/servers.xml" -> directory.toResponseBody("application/xml".toMediaType())
+                    else -> throw IOException("Unexpected discovery request")
+                }
+                Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK").body(body).build()
+            }.build()
+            val servers = PlexClient(IptvHttpClient(http)).fetchResources("account", "device")
+            assertEquals(listOf("main"), servers.map { it.clientIdentifier })
+            assertEquals(listOf("/api/v2/resources", "/pms/servers.xml"), paths.toList())
+        }
+    }
+
+    @Test
     fun ownedControllerIsConfirmedByAndroidXmlParserAndTokenlessIdentity() = runBlocking {
         val base = "https://203-0-113-20.abc.plex.direct:32400"
         val requests = CopyOnWriteArrayList<Request>()

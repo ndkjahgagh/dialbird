@@ -12,7 +12,15 @@ private class FallbackAndroidArtworkHost(
     private val appContext: Context,
 ) : PlatformArtworkHost {
     override fun defaultImageLoader(): ImageLoader = SingletonImageLoader.get(appContext)
-    override fun getOrCreateJellyfinImageLoader(allowedOrigin: HttpUrl?): ImageLoader? = null
+    override fun getOrCreateJellyfinImageLoader(allowedOrigin: HttpUrl?): ImageLoader? {
+        if (allowedOrigin != null) {
+            PlatformLogging.warn(
+                "FallbackAndroidArtwork",
+                "LocalPlatformArtworkHost not provided; Jellyfin origin-pinned ImageLoader unavailable.",
+            )
+        }
+        return null
+    }
 }
 
 @Composable

@@ -1,84 +1,157 @@
 package com.dialbird.app.ui.settings
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
 
-/** Stable row IDs. Index only resource labels and aliases, never field contents or values. */
-internal enum class SettingTarget(val card: Int, val label: StringResource, val aliases: String = "") {
-    PlexModule(0, Res.string.onboarding_modules_plex_title),
-    LiveModule(0, Res.string.onboarding_modules_iptv_live_title),
-    DvrModule(0, Res.string.onboarding_modules_dvr_title, "dvr recordings"),
-    JellyfinModule(0, Res.string.onboarding_modules_jellyfin_title),
-    VodModule(0, Res.string.onboarding_modules_iptv_vod_title),
-    Launch(3, Res.string.settings_sync_on_launch_title, "refresh"),
-    Language(4, Res.string.common_language, "locale"),
-    Theme(4, Res.string.settings_theme_mode, "appearance light dark"),
-    AdSkip(5, Res.string.settings_dvr_ad_skip_title, "dvr commercial"),
-    AdJump(5, Res.string.settings_dvr_ad_jump_title, "dvr commercial"),
-    PrePad(5, Res.string.settings_dvr_pre_padding_title, "dvr recording start"),
-    PostPad(5, Res.string.settings_dvr_post_padding_title, "dvr recording end"),
-    Https(10, Res.string.settings_strict_https_title),
-    Refresh(11, Res.string.settings_afr_title, "refresh rate"),
-    Delay(11, Res.string.settings_afr_delay_title),
-    Buffer(11, Res.string.settings_live_buffer_title),
-    Timeshift(11, Res.string.settings_timeshift_title, "time shift pause rewind"),
-    Decode(11, Res.string.settings_decoder_title, "hardware acceleration"),
-    Bitrate(11, Res.string.settings_abr_title, "adaptive bitrate"),
-    Autoplay(11, Res.string.settings_auto_play_next_title),
-    Stats(11, Res.string.player_stats_for_nerds, "diagnostics"),
-    Badges(11, Res.string.player_format_badges_title, "hdr audio premium"),
-    Margins(11, Res.string.player_sub_use_margins_title, "captions"),
-    SimpleTv(11, Res.string.settings_simple_tv_title),
-    Rewind(11, Res.string.settings_rewind_on_resume_title),
-    Watched(11, Res.string.settings_watched_threshold_title),
-    Controls(11, Res.string.settings_controls_subtitles_title, "remote keys captions"),
-    Output(12, Res.string.settings_audio_output_mode, "passthrough audio"),
-    Stereo(12, Res.string.settings_stereo_downmix_title),
-    Loudness(12, Res.string.player_loudness_title, "normalize volume"),
-    AudioLanguage(12, Res.string.settings_preferred_vod_audio_title),
-    CaptionLanguage(12, Res.string.settings_preferred_vod_subtitle_title, "captions"),
-    Optimize(13, Res.string.settings_title_optimizer_title),
-    Preview(14, Res.string.settings_preview_in_guide_title),
-    Clock(14, Res.string.settings_corner_clock_title),
-    Zap(14, Res.string.settings_invert_zap_title),
-    TimeFormat(14, Res.string.settings_use_24h_title),
-    TimeZone(14, Res.string.settings_use_device_tz_title, "timezone"),
-    Resume(14, Res.string.settings_auto_resume_title),
-    Offline(14, Res.string.settings_show_offline_title),
-    Scaling(14, Res.string.settings_mv_smart_scaling_title, "multiview"),
-    Vod(15, Res.string.settings_iptv_vod_title),
-    Mode(16, Res.string.settings_plex_play_mode_title, "plex direct play"),
-    Cap(16, Res.string.settings_plex_remote_cap_title, "plex bandwidth"),
-    Qsv(16, Res.string.settings_plex_qsv_cap_title, "plex transcode"),
-    DolbyVision(16, Res.string.settings_av_dovi_title, "hdr dolby vision"),
-    Passthrough(16, Res.string.settings_av_earc_codecs_title, "passthrough atmos dts earc"),
-    TrueHd(16, Res.string.settings_av_force_truehd_title, "lossless"),
-    Ass(16, Res.string.settings_av_libass_title, "captions"),
-    Captions(16, Res.string.settings_av_subtitle_policy_title, "captions subtitles");
+/**
+ * Typed Settings grid card identifiers in canonical render order.
+ * Replaces fragile hardcoded integer indices (`0..18`) across anchor rail and Settings Search (P3-05).
+ */
+internal enum class SettingsCardId(val gridKey: String) {
+    MODULES("card_modules"),
+    SOURCES("card_sources"),
+    EXTRA_EPG("card_extra_epg"),
+    BG_SYNC("card_bg_sync"),
+    APPEARANCE("card_appearance"),
+    DVR("card_dvr"),
+    PARENTAL("card_parental"),
+    PROFILES("card_profiles"),
+    PERSONALIZATION_BACKUP("card_personalization_backup"),
+    USER_SYNC("card_user_sync"),
+    HELP_PRIVACY("card_help_privacy"),
+    PLAYBACK("card_playback"),
+    AUDIO("card_audio"),
+    CHANNEL_FILTERS("card_channel_filters"),
+    GUIDE_MV("card_guide_mv"),
+    ON_DEMAND("card_on_demand"),
+    PLEX_AV("card_plex_av"),
+    NETWORK_DIAGNOSTICS("card_network_diagnostics"),
+    HIDDEN_CHANNELS("card_hidden_channels");
 
-    fun available(modules: EnabledAppModules, passthrough: Boolean = false): Boolean = when {
+    val gridIndex: Int get() = ordinal
+}
+
+/** Stable row IDs. Index only resource labels and aliases, never field contents or values. */
+internal enum class SettingTarget(
+    val cardId: SettingsCardId,
+    val label: StringResource,
+    val aliases: String = "",
+) {
+    PlexModule(SettingsCardId.MODULES, Res.string.onboarding_modules_plex_title),
+    LiveModule(SettingsCardId.MODULES, Res.string.onboarding_modules_iptv_live_title),
+    DvrModule(SettingsCardId.MODULES, Res.string.onboarding_modules_dvr_title, "dvr recordings"),
+    JellyfinModule(SettingsCardId.MODULES, Res.string.onboarding_modules_jellyfin_title),
+    VodModule(SettingsCardId.MODULES, Res.string.onboarding_modules_iptv_vod_title),
+    BgSync(SettingsCardId.BG_SYNC, Res.string.settings_bg_sync_enable_title, "background refresh sync"),
+    Launch(SettingsCardId.BG_SYNC, Res.string.settings_sync_on_launch_title, "refresh"),
+    StartupCache(SettingsCardId.BG_SYNC, Res.string.settings_startup_cache_title, "cache snapshot startup"),
+    Language(SettingsCardId.APPEARANCE, Res.string.common_language, "locale"),
+    Theme(SettingsCardId.APPEARANCE, Res.string.settings_theme_mode, "appearance light dark"),
+    SmbDvr(SettingsCardId.DVR, Res.string.settings_dvr_smb_dialog_title, "smb nas storage recording"),
+    AdSkip(SettingsCardId.DVR, Res.string.settings_dvr_ad_skip_title, "dvr commercial"),
+    AdJump(SettingsCardId.DVR, Res.string.settings_dvr_ad_jump_title, "dvr commercial"),
+    PrePad(SettingsCardId.DVR, Res.string.settings_dvr_pre_padding_title, "dvr recording start"),
+    PostPad(SettingsCardId.DVR, Res.string.settings_dvr_post_padding_title, "dvr recording end"),
+    ParentalPin(SettingsCardId.PARENTAL, Res.string.parental_card_title, "pin lock kids restrictions"),
+    HouseholdProfiles(SettingsCardId.PROFILES, Res.string.profiles_card_title, "profiles kids accounts"),
+    BackupRestore(SettingsCardId.PERSONALIZATION_BACKUP, Res.string.settings_backup_restore_btn, "backup restore export import"),
+    TvClone(SettingsCardId.PERSONALIZATION_BACKUP, Res.string.tv_clone_share_btn, "clone copy transfer tv"),
+    UserSync(SettingsCardId.USER_SYNC, Res.string.settings_user_sync_title, "sync webdav smb encrypted"),
+    Https(SettingsCardId.HELP_PRIVACY, Res.string.settings_strict_https_title),
+    Feedback(SettingsCardId.HELP_PRIVACY, Res.string.common_send_feedback, "bug report support"),
+    PrivacyPolicy(SettingsCardId.HELP_PRIVACY, Res.string.common_privacy_policy, "privacy legal"),
+    OpenSourceLicenses(SettingsCardId.HELP_PRIVACY, Res.string.settings_licenses_title, "licenses notices oss"),
+    EngineDefault(SettingsCardId.PLAYBACK, Res.string.settings_engine_default_title, "media3 mpv engine player"),
+    Refresh(SettingsCardId.PLAYBACK, Res.string.settings_afr_title, "refresh rate"),
+    Delay(SettingsCardId.PLAYBACK, Res.string.settings_afr_delay_title),
+    Buffer(SettingsCardId.PLAYBACK, Res.string.settings_live_buffer_title),
+    Timeshift(SettingsCardId.PLAYBACK, Res.string.settings_timeshift_title, "time shift pause rewind"),
+    Decode(SettingsCardId.PLAYBACK, Res.string.settings_decoder_title, "hardware acceleration"),
+    Bitrate(SettingsCardId.PLAYBACK, Res.string.settings_abr_title, "adaptive bitrate"),
+    Autoplay(SettingsCardId.PLAYBACK, Res.string.settings_auto_play_next_title),
+    Stats(SettingsCardId.PLAYBACK, Res.string.player_stats_for_nerds, "diagnostics"),
+    Badges(SettingsCardId.PLAYBACK, Res.string.player_format_badges_title, "hdr audio premium"),
+    Margins(SettingsCardId.PLAYBACK, Res.string.player_sub_use_margins_title, "captions"),
+    SimpleTv(SettingsCardId.PLAYBACK, Res.string.settings_simple_tv_title),
+    Rewind(SettingsCardId.PLAYBACK, Res.string.settings_rewind_on_resume_title),
+    Watched(SettingsCardId.PLAYBACK, Res.string.settings_watched_threshold_title),
+    ScoreAlerts(SettingsCardId.PLAYBACK, Res.string.settings_score_alerts_title, "sports score notifications"),
+    Controls(SettingsCardId.PLAYBACK, Res.string.settings_controls_subtitles_title, "remote keys captions"),
+    Output(SettingsCardId.AUDIO, Res.string.settings_audio_output_mode, "passthrough audio"),
+    Stereo(SettingsCardId.AUDIO, Res.string.settings_stereo_downmix_title),
+    Loudness(SettingsCardId.AUDIO, Res.string.player_loudness_title, "normalize volume"),
+    AudioLanguage(SettingsCardId.AUDIO, Res.string.settings_preferred_vod_audio_title),
+    CaptionLanguage(SettingsCardId.AUDIO, Res.string.settings_preferred_vod_subtitle_title, "captions"),
+    CountryFilter(SettingsCardId.CHANNEL_FILTERS, Res.string.settings_country_filter_title, "country region filter"),
+    Optimize(SettingsCardId.CHANNEL_FILTERS, Res.string.settings_title_optimizer_title),
+    Preview(SettingsCardId.GUIDE_MV, Res.string.settings_preview_in_guide_title, "auto preview hover"),
+    Clock(SettingsCardId.GUIDE_MV, Res.string.settings_corner_clock_title),
+    Zap(SettingsCardId.GUIDE_MV, Res.string.settings_invert_zap_title),
+    TimeFormat(SettingsCardId.GUIDE_MV, Res.string.settings_use_24h_title),
+    TimeZone(SettingsCardId.GUIDE_MV, Res.string.settings_use_device_tz_title, "timezone"),
+    Resume(SettingsCardId.GUIDE_MV, Res.string.settings_auto_resume_title),
+    Offline(SettingsCardId.GUIDE_MV, Res.string.settings_show_offline_title),
+    Scaling(SettingsCardId.GUIDE_MV, Res.string.settings_mv_smart_scaling_title, "multiview"),
+    Vod(SettingsCardId.ON_DEMAND, Res.string.settings_iptv_vod_title),
+    JellyfinConnect(SettingsCardId.ON_DEMAND, Res.string.settings_jellyfin_dialog_title, "jellyfin server vod"),
+    IntroDb(SettingsCardId.ON_DEMAND, Res.string.settings_introdb_title, "skip intro credits"),
+    TmdbToken(SettingsCardId.ON_DEMAND, Res.string.settings_tmdb_title, "tmdb metadata posters"),
+    PlexSignIn(SettingsCardId.PLEX_AV, Res.string.settings_plex_sign_in_btn, "plex account login"),
+    PlexSmb(SettingsCardId.PLEX_AV, Res.string.settings_plex_smb_title, "plex smb nas direct path"),
+    Mode(SettingsCardId.PLEX_AV, Res.string.settings_plex_play_mode_title, "plex direct play"),
+    Cap(SettingsCardId.PLEX_AV, Res.string.settings_plex_remote_cap_title, "plex bandwidth"),
+    Qsv(SettingsCardId.PLEX_AV, Res.string.settings_plex_qsv_cap_title, "plex transcode"),
+    DolbyVision(SettingsCardId.PLEX_AV, Res.string.settings_av_dovi_title, "hdr dolby vision"),
+    Passthrough(SettingsCardId.PLEX_AV, Res.string.settings_av_earc_codecs_title, "passthrough atmos dts earc"),
+    TrueHd(SettingsCardId.PLEX_AV, Res.string.settings_av_force_truehd_title, "lossless"),
+    Ass(SettingsCardId.PLEX_AV, Res.string.settings_av_libass_title, "captions"),
+    Captions(SettingsCardId.PLEX_AV, Res.string.settings_av_subtitle_policy_title, "captions subtitles"),
+    DnsOverHttps(SettingsCardId.NETWORK_DIAGNOSTICS, Res.string.settings_doh_title, "dns doh cloudflare quad9"),
+    SpeedTest(SettingsCardId.NETWORK_DIAGNOSTICS, Res.string.settings_speed_test_title, "speed test network diagnostics");
+
+    /** Backwards-compatible grid index derived strictly from [cardId]. */
+    val card: Int get() = cardId.gridIndex
+
+    fun available(
+        modules: EnabledAppModules,
+        passthrough: Boolean = false,
+        isAndroidPlatform: Boolean = true,
+    ): Boolean = when {
         this == Loudness -> !passthrough
         this == DvrModule -> modules.iptvLive
-        card == 5 -> modules.effectiveDvr
-        card == 14 || this == Timeshift || this == Buffer -> modules.iptvLive
-        this == Mode || this == Cap || this == Qsv -> modules.plex
+        this == EngineDefault || this == DolbyVision || this == TrueHd -> isAndroidPlatform
+        cardId == SettingsCardId.DVR -> modules.effectiveDvr
+        this == Preview || this == Zap || this == Resume || this == Offline || this == Scaling ||
+            this == Timeshift || this == Buffer -> modules.iptvLive
+        this == Mode || this == Cap || this == Qsv || this == PlexSignIn || this == PlexSmb -> modules.plex
+        this == JellyfinConnect -> modules.jellyfin
         this == Vod -> modules.iptvVod
+        // Global time/clock preferences remain visible even when IPTV Live is disabled (P1-11).
         else -> true
     }
 
@@ -90,6 +163,12 @@ internal enum class SettingTarget(val card: Int, val label: StringResource, val 
 
 internal val LocalSettingRequesters = staticCompositionLocalOf<Map<SettingTarget, FocusRequester>> { emptyMap() }
 
+@OptIn(ExperimentalFoundationApi::class)
+internal val LocalSettingBringIntoViewRequesters =
+    staticCompositionLocalOf<Map<SettingTarget, BringIntoViewRequester>> { emptyMap() }
+
+internal val LocalHighlightedSettingTarget = staticCompositionLocalOf<SettingTarget?> { null }
+
 @Composable
 internal fun SettingsSearchDialog(
     modules: EnabledAppModules,
@@ -99,6 +178,7 @@ internal fun SettingsSearchDialog(
     onQuery: (String) -> Unit,
     onSelect: (SettingTarget) -> Unit,
     onDismiss: () -> Unit,
+    isAndroidPlatform: Boolean = true,
 ) {
     val field = remember { FocusRequester() }
     val title = stringResource(Res.string.settings_search_controls)
@@ -116,12 +196,26 @@ internal fun SettingsSearchDialog(
         )
         val results = mutableListOf<Pair<SettingTarget, String>>()
         for (target in SettingTarget.entries) {
-            if (!target.available(modules, passthrough)) continue
+            if (!target.available(modules, passthrough, isAndroidPlatform)) continue
             val label = stringResource(target.label)
             if (target.matches(label, query)) results.add(target to label)
         }
-        if (unavailable) Text(stringResource(Res.string.settings_target_unavailable))
-        else if (results.isEmpty()) Text(stringResource(Res.string.settings_no_results))
+        if (unavailable) {
+            Text(
+                text = stringResource(Res.string.settings_target_unavailable),
+                color = DialbirdRose,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        } else if (results.isEmpty()) {
+            Text(
+                text = stringResource(Res.string.settings_no_results),
+                color = DialbirdTextMuted,
+                fontSize = 13.sp,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
         LazyColumn(Modifier.heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             items(results, key = { it.first.name }) { (target, text) ->
                 DialbirdActionPill(label = text, modifier = Modifier.fillMaxWidth()) { onSelect(target) }

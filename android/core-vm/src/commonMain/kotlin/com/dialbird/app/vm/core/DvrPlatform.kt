@@ -7,16 +7,31 @@ import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingRemoveResult
 import com.dialbird.app.recording.ScheduledWindowTrim
 import com.dialbird.app.recording.SmbTestResult
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 
+@Serializable
 data class PendingNasManifestRemoval(
     val targetId: String,
     val subdir: String,
     val recordingId: String,
 ) {
-    fun encode(): String = "$targetId|$subdir|$recordingId"
+    fun encode(): String = JSON.encodeToString(serializer(), this)
 
     companion object {
+        private val JSON = Json {
+            ignoreUnknownKeys = true
+            coerceInputValues = true
+        }
+
         fun decode(raw: String): PendingNasManifestRemoval? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            if (trimmed.startsWith("{")) {
+                return runCatching { JSON.decodeFromString(serializer(), trimmed) }
+                    .getOrNull()
+                    ?.takeIf { it.targetId.isNotEmpty() && it.recordingId.isNotEmpty() }
+            }
             val first = raw.indexOf('|')
             val last = raw.lastIndexOf('|')
             if (first <= 0 || last <= first) return null

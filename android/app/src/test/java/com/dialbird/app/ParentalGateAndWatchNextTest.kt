@@ -95,12 +95,34 @@ class ParentalGateAndWatchNextTest {
         )
         assertFalse(ParentalGate.allowsRecording(blankGroupNasRec, chMap, lockedRules))
 
-        val allowedNasRec = unknownLocalRec.copy(
-            id = "rec_nas_ok",
+        // Unmatched shared NAS recording (cannot be resolved to any local channel) MUST fail closed
+        // under restricted parental controls (P0-02 / P0-15).
+        val unmatchedNasRec = unknownLocalRec.copy(
+            id = "rec_nas_unmatched",
             sourceId = Recording.NAS_SHARED_SOURCE_ID,
             groupKey = "US News",
         )
+        assertFalse(ParentalGate.allowsRecording(unmatchedNasRec, chMap, lockedRules))
+
+        // Shared NAS recording matching an allowed local channel by feedKey/title is permitted.
+        val allowedNasRec = unknownLocalRec.copy(
+            id = "rec_nas_ok",
+            sourceId = Recording.NAS_SHARED_SOURCE_ID,
+            channelTitle = allowedChannel.title,
+            groupKey = allowedChannel.bucket,
+            feedKey = allowedChannel.canonicalKey,
+        )
         assertTrue(ParentalGate.allowsRecording(allowedNasRec, chMap, lockedRules))
+
+        // Shared NAS recording matching a restricted feed channel must remain blocked even if groupKey looks safe.
+        val spoofedGroupBlockedFeedNasRec = unknownLocalRec.copy(
+            id = "rec_nas_blocked_feed",
+            sourceId = Recording.NAS_SHARED_SOURCE_ID,
+            channelTitle = blockedFeedChannel.title,
+            groupKey = "US News",
+            feedKey = blockedFeedChannel.canonicalKey,
+        )
+        assertFalse(ParentalGate.allowsRecording(spoofedGroupBlockedFeedNasRec, chMap, lockedRules))
     }
 
     @Test

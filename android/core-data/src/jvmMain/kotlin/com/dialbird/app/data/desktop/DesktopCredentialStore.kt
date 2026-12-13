@@ -47,15 +47,6 @@ class DesktopCredentialStore internal constructor(
     constructor(paths: DesktopPlatformPaths) : this(secretsFile = paths.secretsFile, os = paths.os, keyProviderOverride = null)
 
     @Serializable
-    private data class VaultEnvelope(
-        val version: Int = 1,
-        val algorithm: String? = null,
-        val ivBase64: String? = null,
-        val ciphertextBase64: String,
-        val scopedAccount: Boolean = false,
-    )
-
-    @Serializable
     private data class VaultPayload(
         val version: Int = 1,
         val sourceSecrets: Map<String, SourceSecrets> = emptyMap(),
@@ -145,56 +136,16 @@ class DesktopCredentialStore internal constructor(
 
     private fun readVaultLocked(): VaultPayload {
         if (!secretsFile.exists()) return VaultPayload()
-        val rawText = secretsFile.readText(Charsets.UTF_8)
-        if (rawText.isBlank()) {
-            throw IllegalStateException("Encrypted desktop credential file is empty/corrupted: $secretsFile")
-        }
-        val envelope = try {
-            json.decodeFromString(VaultEnvelope.serializer(), rawText)
-        } catch (e: Throwable) {
-            throw IllegalStateException("Encrypted desktop credential envelope is malformed", e)
-        }
-        val cipherBytes = try {
-            Base64.getDecoder().decode(envelope.ciphertextBase64)
-        } catch (e: Throwable) {
-            throw IllegalStateException("Encrypted desktop credential ciphertext is invalid Base64", e)
-        }
-        val plainBytes = when (envelope.version) {
-            1 -> {
-                if (os != DesktopOs.WINDOWS) {
-                    throw IllegalStateException("Windows DPAPI credential vault cannot be decrypted on ${os.name}")
-                }
-                WindowsDpapi.unprotect(cipherBytes, DPAPI_ENTROPY)
-            }
-            2 -> {
-                if (envelope.algorithm != ALG_AES_256_GCM) {
-                    throw IllegalStateException("Unsupported desktop vault algorithm: ${envelope.algorithm}")
-                }
-                val iv = try {
-                    Base64.getDecoder().decode(envelope.ivBase64 ?: "")
-                } catch (e: Throwable) {
-                    throw IllegalStateException("Invalid AES-GCM IV in desktop credential vault", e)
-                }
-                if (iv.size != 12 || cipherBytes.size < 16) {
-                    throw IllegalStateException("Malformed AES-GCM envelope in desktop credential vault")
-                }
-                val legacy = keyProviderOverride == null && !envelope.scopedAccount && isCustomVault(secretsFile, os)
-                val provider = if (legacy) legacyKeyProvider(secretsFile, os) else aesKeyProvider
-                val key = readOrFailClosedForExistingVault(secretsFile, provider)
-                try {
-                    PlatformCrypto.openAesGcm(key, iv, cipherBytes).also {
-                        if (legacy) aesKeyProvider.getOrCreateKey().fill(0)
-                    }
-                } catch (e: Throwable) {
-                    (aesKeyProvider as? CachingAesVaultKeyProvider)?.clearCache()
-                    invalidateCache()
-                    throw IllegalStateException("Failed to verify/decrypt AES-256-GCM desktop credential vault", e)
-                } finally {
-                    key.fill(0)
-                }
-            }
-            else -> throw IllegalStateException("Unsupported credential envelope version: ${envelope.version}")
-        }
+        val plainBytes = DesktopEncryptedVaultCodec.readDecryptedBytesLocked(
+            file = secretsFile,
+            os = os,
+            dpapiEntropy = DPAPI_ENTROPY,
+            vaultLabel = "desktop credential vault",
+            keyProvider = aesKeyProvider,
+            legacyKeyProviderFactory = { legacyKeyProvider(secretsFile, os) },
+            hasCustomKeyProvider = keyProviderOverride != null,
+            onDecryptFailure = { invalidateCache() },
+        )
         return try {
             json.decodeFromString(VaultPayload.serializer(), plainBytes.toString(Charsets.UTF_8))
         } catch (e: Throwable) {
@@ -204,31 +155,16 @@ class DesktopCredentialStore internal constructor(
 
     private fun writeVaultLocked(vault: VaultPayload) {
         val plainBytes = json.encodeToString(VaultPayload.serializer(), vault).toByteArray(Charsets.UTF_8)
-        val useDpapi = os == DesktopOs.WINDOWS && keyProviderOverride == null
-        val envelope = if (useDpapi) {
-            val cipherBytes = WindowsDpapi.protect(plainBytes, DPAPI_ENTROPY, DPAPI_DESCRIPTION)
-            VaultEnvelope(
-                version = 1,
-                ciphertextBase64 = Base64.getEncoder().encodeToString(cipherBytes),
-            )
-        } else {
-            val iv = PlatformCrypto.randomBytes(12)
-            val key = resolveKeyForVaultWrite(secretsFile, aesKeyProvider)
-            val cipherBytes = try {
-                PlatformCrypto.sealAesGcm(key, iv, plainBytes)
-            } finally {
-                key.fill(0)
-            }
-            VaultEnvelope(
-                version = 2,
-                scopedAccount = keyProviderOverride == null && isCustomVault(secretsFile, os),
-                algorithm = ALG_AES_256_GCM,
-                ivBase64 = Base64.getEncoder().encodeToString(iv),
-                ciphertextBase64 = Base64.getEncoder().encodeToString(cipherBytes),
-            )
-        }
-        WindowsDpapi.writeUtf8Atomic(secretsFile, json.encodeToString(VaultEnvelope.serializer(), envelope))
-        applyPosixOwnerOnlyPermissions(secretsFile)
+        DesktopEncryptedVaultCodec.writeEncryptedBytesLocked(
+            file = secretsFile,
+            plainBytes = plainBytes,
+            os = os,
+            useDpapi = os == DesktopOs.WINDOWS && keyProviderOverride == null,
+            dpapiEntropy = DPAPI_ENTROPY,
+            dpapiDescription = DPAPI_DESCRIPTION,
+            keyProvider = aesKeyProvider,
+            scopedAccount = keyProviderOverride == null && isCustomVault(secretsFile, os),
+        )
     }
 
     private fun <T> readVault(block: (VaultPayload) -> T): T {
@@ -459,16 +395,24 @@ class DesktopCredentialStore internal constructor(
             existing
         }
 
-        override fun createKeyOnFirstUse(): ByteArray = delegate.createKeyOnFirstUse()
+        override fun createKeyOnFirstUse(): ByteArray = synchronized(lock) {
+            cachedKey?.let { return it.copyOf() }
+            val created = delegate.createKeyOnFirstUse()
+            cachedKey = created.copyOf()
+            created
+        }
 
         fun clearCache() {
             synchronized(lock) {
                 cachedKey?.fill(0)
                 cachedKey = null
             }
+            (delegate as? CachingAesVaultKeyProvider)?.clearCache()
         }
 
-        override fun getOrCreateKey(): ByteArray = readExistingKey() ?: createKeyOnFirstUse()
+        override fun getOrCreateKey(): ByteArray = synchronized(lock) {
+            readExistingKey() ?: createKeyOnFirstUse()
+        }
     }
 
     internal class Local0600KeyFileProvider(private val keyFile: File) : AesVaultKeyProvider {
@@ -499,10 +443,10 @@ class DesktopCredentialStore internal constructor(
 
         internal fun lookupKey(): VaultKeyLookupResult {
             val res = commandRunner.run(
-                listOf("security", "find-generic-password", "-a", keychainAccount, "-s", KEYCHAIN_SERVICE, "-w"),
+                listOf(MACOS_SECURITY_BIN, "find-generic-password", "-a", keychainAccount, "-s", KEYCHAIN_SERVICE, "-w"),
             )
             if (res.spawnError != null || res.exitCode == 127) {
-                return VaultKeyLookupResult.ToolUnavailable("macOS Keychain CLI 'security' is unavailable", res.spawnError)
+                return VaultKeyLookupResult.ToolUnavailable("macOS Keychain CLI '$MACOS_SECURITY_BIN' is unavailable", res.spawnError)
             }
             if (res.timedOut) {
                 return VaultKeyLookupResult.Failure("macOS Keychain lookup timed out")
@@ -523,7 +467,7 @@ class DesktopCredentialStore internal constructor(
         }
 
         private fun storeInKeychainViaStdin(b64: String): VaultCommandResult {
-            // Pass secret via `security -i` stdin rather than `-w <b64>` argv to prevent `ps aux` leaks.
+            // Pass secret via `/usr/bin/security -i` stdin rather than `-w <b64>` argv to prevent `ps aux` leaks.
             // Omit -U so Keychain never silently overwrites an existing vault key.
             val cmdLine = buildString {
                 append("add-generic-password -a \"")
@@ -534,7 +478,22 @@ class DesktopCredentialStore internal constructor(
                 append(escapeSecurityArg(b64))
                 append("\"\n")
             }
-            return commandRunner.run(listOf("security", "-i"), stdinText = cmdLine)
+            return commandRunner.run(listOf(MACOS_SECURITY_BIN, "-i"), stdinText = cmdLine)
+        }
+
+        private fun isKeychainStoreSuccess(storeRes: VaultCommandResult): Boolean {
+            val hasErrorOutput = storeRes.stderr.contains("SecKeychain", ignoreCase = true) ||
+                storeRes.stderr.contains("errSec", ignoreCase = true) ||
+                storeRes.stderr.contains("error", ignoreCase = true)
+            return storeRes.exitCode == 0 && !storeRes.timedOut && storeRes.spawnError == null && !hasErrorOutput
+        }
+
+        private fun migrateFallbackKeyIfPossible(existingFallback: ByteArray) {
+            val b64 = Base64.getEncoder().encodeToString(existingFallback)
+            val storeRes = storeInKeychainViaStdin(b64)
+            if (isKeychainStoreSuccess(storeRes)) {
+                securelyDeleteFallbackKeyFile(fallbackKeyFile)
+            }
         }
 
         override fun readExistingKey(): ByteArray? = when (val lookup = lookupKey()) {
@@ -543,9 +502,8 @@ class DesktopCredentialStore internal constructor(
             is VaultKeyLookupResult.ToolUnavailable -> fallback.readExistingKey()
             is VaultKeyLookupResult.NotFound -> {
                 val existingFallback = fallback.readExistingKey() ?: return null
-                // Migrate legacy per-file fallback key into Keychain when available.
-                val b64 = Base64.getEncoder().encodeToString(existingFallback)
-                storeInKeychainViaStdin(b64)
+                // Migrate legacy per-file fallback key into Keychain when available and delete plaintext .key on success.
+                migrateFallbackKeyIfPossible(existingFallback)
                 existingFallback
             }
         }
@@ -556,8 +514,7 @@ class DesktopCredentialStore internal constructor(
             is VaultKeyLookupResult.ToolUnavailable -> fallback.createKeyOnFirstUse()
             is VaultKeyLookupResult.NotFound -> {
                 fallback.readExistingKey()?.let { existingFallback ->
-                    val b64 = Base64.getEncoder().encodeToString(existingFallback)
-                    storeInKeychainViaStdin(b64)
+                    migrateFallbackKeyIfPossible(existingFallback)
                     return existingFallback
                 }
                 val key = PlatformCrypto.randomBytes(32)
@@ -565,10 +522,7 @@ class DesktopCredentialStore internal constructor(
                 val storeRes = storeInKeychainViaStdin(b64)
                 val isDuplicate = storeRes.exitCode == MACOS_ERR_SEC_DUPLICATE_ITEM ||
                     storeRes.stderr.contains("already exists", ignoreCase = true)
-                val hasErrorOutput = storeRes.stderr.contains("SecKeychain", ignoreCase = true) ||
-                    storeRes.stderr.contains("errSec", ignoreCase = true) ||
-                    storeRes.stderr.contains("error", ignoreCase = true)
-                if (storeRes.exitCode == 0 && !isDuplicate && !hasErrorOutput) {
+                if (isKeychainStoreSuccess(storeRes) && !isDuplicate) {
                     key
                 } else if (isDuplicate) {
                     key.fill(0)
@@ -600,12 +554,15 @@ class DesktopCredentialStore internal constructor(
     ) : AesVaultKeyProvider {
         private val fallback = Local0600KeyFileProvider(fallbackKeyFile)
 
+        private fun secretToolExecutable(): String = resolveTrustedLinuxSecretToolPath()
+
         internal fun lookupKey(): VaultKeyLookupResult {
+            val bin = secretToolExecutable()
             val res = commandRunner.run(
-                listOf("secret-tool", "lookup", "service", KEYCHAIN_SERVICE, "account", keychainAccount),
+                listOf(bin, "lookup", "service", KEYCHAIN_SERVICE, "account", keychainAccount),
             )
             if (res.spawnError != null || res.exitCode == 127) {
-                return VaultKeyLookupResult.ToolUnavailable("Linux 'secret-tool' is unavailable", res.spawnError)
+                return VaultKeyLookupResult.ToolUnavailable("Linux '$bin' is unavailable", res.spawnError)
             }
             if (res.timedOut) {
                 return VaultKeyLookupResult.Failure("Linux Secret Service lookup timed out")
@@ -627,9 +584,16 @@ class DesktopCredentialStore internal constructor(
 
         private fun storeInSecretTool(b64: String): VaultCommandResult =
             commandRunner.run(
-                listOf("secret-tool", "store", "--label=Dialbird Credential Vault", "service", KEYCHAIN_SERVICE, "account", keychainAccount),
+                listOf(secretToolExecutable(), "store", "--label=Dialbird Credential Vault", "service", KEYCHAIN_SERVICE, "account", keychainAccount),
                 stdinText = b64,
             )
+
+        private fun migrateFallbackKeyIfPossible(existingFallback: ByteArray) {
+            val storeRes = storeInSecretTool(Base64.getEncoder().encodeToString(existingFallback))
+            if (storeRes.exitCode == 0 && !storeRes.timedOut && storeRes.spawnError == null) {
+                securelyDeleteFallbackKeyFile(fallbackKeyFile)
+            }
+        }
 
         override fun readExistingKey(): ByteArray? = when (val lookup = lookupKey()) {
             is VaultKeyLookupResult.Found -> lookup.key
@@ -637,8 +601,8 @@ class DesktopCredentialStore internal constructor(
             is VaultKeyLookupResult.ToolUnavailable -> fallback.readExistingKey()
             is VaultKeyLookupResult.NotFound -> {
                 val existingFallback = fallback.readExistingKey() ?: return null
-                // Migrate per-file fallback .key into Secret Service before any write can generate a new key.
-                storeInSecretTool(Base64.getEncoder().encodeToString(existingFallback))
+                // Migrate per-file fallback .key into Secret Service and wipe plaintext .key once stored.
+                migrateFallbackKeyIfPossible(existingFallback)
                 existingFallback
             }
         }
@@ -649,7 +613,7 @@ class DesktopCredentialStore internal constructor(
             is VaultKeyLookupResult.ToolUnavailable -> fallback.createKeyOnFirstUse()
             is VaultKeyLookupResult.NotFound -> {
                 fallback.readExistingKey()?.let { existingFallback ->
-                    storeInSecretTool(Base64.getEncoder().encodeToString(existingFallback))
+                    migrateFallbackKeyIfPossible(existingFallback)
                     return existingFallback
                 }
                 val key = PlatformCrypto.randomBytes(32)
@@ -674,6 +638,25 @@ class DesktopCredentialStore internal constructor(
     }
 
     private object ProcessVaultCommandRunner : VaultCommandRunner {
+        private const val COMMAND_TIMEOUT_SECONDS = 15L
+        private const val MAX_CAPTURED_BYTES = 64 * 1024
+
+        private fun readBounded(stream: java.io.InputStream): String {
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(1024)
+            var remaining = MAX_CAPTURED_BYTES
+            while (true) {
+                val n = stream.read(buf)
+                if (n < 0) break
+                if (remaining > 0) {
+                    val toCopy = minOf(n, remaining)
+                    out.write(buf, 0, toCopy)
+                    remaining -= toCopy
+                }
+            }
+            return out.toString(Charsets.UTF_8.name()).trim()
+        }
+
         override fun run(cmd: List<String>, stdinText: String?): VaultCommandResult {
             val proc = try {
                 ProcessBuilder(cmd).redirectErrorStream(false).start()
@@ -686,18 +669,31 @@ class DesktopCredentialStore internal constructor(
                     spawnError = e,
                 )
             }
+            var stdout = ""
+            var stderr = ""
+            val outReader = Thread {
+                stdout = runCatching { readBounded(proc.inputStream) }.getOrDefault("")
+            }.apply { isDaemon = true; name = "dialbird-vault-stdout" }
+            val errReader = Thread {
+                stderr = runCatching { readBounded(proc.errorStream) }.getOrDefault("")
+            }.apply { isDaemon = true; name = "dialbird-vault-stderr" }
             try {
+                // Drain stdout and stderr concurrently before waitFor() so full OS pipes can never deadlock.
+                outReader.start()
+                errReader.start()
                 if (stdinText != null) {
                     proc.outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(stdinText) }
                 } else {
                     runCatching { proc.outputStream.close() }
                 }
-                if (!proc.waitFor(4, TimeUnit.SECONDS)) {
+                if (!proc.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
                     proc.destroyForcibly()
+                    runCatching { outReader.join(500) }
+                    runCatching { errReader.join(500) }
                     return VaultCommandResult(exitCode = null, stdout = "", stderr = "", timedOut = true)
                 }
-                val stdout = runCatching { proc.inputStream.bufferedReader(Charsets.UTF_8).readText().trim() }.getOrDefault("")
-                val stderr = runCatching { proc.errorStream.bufferedReader(Charsets.UTF_8).readText().trim() }.getOrDefault("")
+                runCatching { outReader.join(2_000) }
+                runCatching { errReader.join(2_000) }
                 return VaultCommandResult(exitCode = proc.exitValue(), stdout = stdout, stderr = stderr)
             } finally {
                 if (proc.isAlive) proc.destroyForcibly()
@@ -710,11 +706,39 @@ class DesktopCredentialStore internal constructor(
     companion object {
         private val DPAPI_ENTROPY = "Dialbird.Windows.CredentialVault.DPAPI.v1".toByteArray(Charsets.UTF_8)
         private const val DPAPI_DESCRIPTION = "Dialbird Windows Credential Vault"
-        private const val ALG_AES_256_GCM = "AES-256-GCM"
         private const val KEYCHAIN_SERVICE = "com.dialbird.desktop.vault"
         private const val KEYCHAIN_ACCOUNT = "dialbird"
+        private const val MACOS_SECURITY_BIN = "/usr/bin/security"
+        private val LINUX_SECRET_TOOL_CANDIDATES = listOf(
+            "/usr/bin/secret-tool",
+            "/usr/local/bin/secret-tool",
+            "/bin/secret-tool",
+        )
         private const val MACOS_ERR_SEC_ITEM_NOT_FOUND = 44
         private const val MACOS_ERR_SEC_DUPLICATE_ITEM = 45
+
+        internal fun resolveTrustedLinuxSecretToolPath(): String =
+            LINUX_SECRET_TOOL_CANDIDATES.firstOrNull { path ->
+                val f = File(path)
+                f.isFile && f.canExecute()
+            } ?: LINUX_SECRET_TOOL_CANDIDATES.first()
+
+        internal fun securelyDeleteFallbackKeyFile(file: File) {
+            runCatching {
+                if (!file.isFile) return
+                val len = file.length().coerceIn(0L, 4096L).toInt()
+                if (len > 0) {
+                    java.nio.channels.FileChannel.open(
+                        file.toPath(),
+                        java.nio.file.StandardOpenOption.WRITE,
+                    ).use { ch ->
+                        ch.write(java.nio.ByteBuffer.wrap(ByteArray(len)))
+                        ch.force(true)
+                    }
+                }
+                Files.deleteIfExists(file.toPath())
+            }
+        }
 
         fun withLocalKeyFile(paths: DesktopPlatformPaths): DesktopCredentialStore =
             DesktopCredentialStore(paths.secretsFile, paths.os, Local0600KeyFileProvider(fallbackKey(paths.secretsFile)))

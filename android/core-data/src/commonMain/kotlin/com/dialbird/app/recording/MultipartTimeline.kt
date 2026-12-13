@@ -10,11 +10,9 @@ import okio.Path
 import okio.Path.Companion.toPath
 import okio.buffer
 import okio.use
-import kotlin.concurrent.Volatile
 
 /** Thread-safe multipart recording duration timeline shared across Android, Desktop, and Apple DVR playback. */
 class MultipartTimeline(initialPartCount: Int) {
-    @Volatile
     private var durationsMs = LongArray(initialPartCount.coerceAtLeast(1)) { -1L }
     private val lock = SynchronizedObject()
 
@@ -113,7 +111,7 @@ class MultipartTimeline(initialPartCount: Int) {
         for (i in durationsMs.indices) {
             val d = durationsMs[i]
             if (d <= 0L) {
-                return if (i == 0) 0 to rem else null
+                return if (i == 0 && (durationsMs.size == 1 || rem == 0L)) 0 to rem else null
             }
             if (rem < d || i == durationsMs.lastIndex) {
                 val maxPos = if (i == durationsMs.lastIndex) (d - 1_000L).coerceAtLeast(0L) else (d - 1L).coerceAtLeast(0L)
@@ -160,6 +158,23 @@ class MultipartTimeline(initialPartCount: Int) {
     companion object {
         private const val MAX_LOCAL_HLS_MANIFEST_BYTES = 4L * 1024L * 1024L
         private val EXTINF_RE = Regex("""^#EXTINF:([0-9]+(?:\.[0-9]+)?)""")
+        private val BANDWIDTH_RE = Regex("""BANDWIDTH=([0-9]+)""")
+
+        private fun resolveSafeLocalRelativePath(parentDir: Path, rawRef: String): Path? {
+            val clean = rawRef.substringBefore('?').substringBefore('#').trim()
+            if (clean.isEmpty() || "://" in clean || clean.startsWith("/") || clean.startsWith("\\")) {
+                return null
+            }
+            var resolved = parentDir
+            var hasSegment = false
+            for (seg in clean.split('/', '\\')) {
+                if (seg.isEmpty() || seg == ".") continue
+                if (seg == ".." || ':' in seg) return null
+                resolved = resolved.resolve(seg)
+                hasSegment = true
+            }
+            return if (hasSegment) resolved else null
+        }
 
         fun parseLocalHlsDurationMsPath(
             playlistPath: Path,
@@ -170,23 +185,42 @@ class MultipartTimeline(initialPartCount: Int) {
                 return@runCatching -1L
             }
             var isMaster = false
+            var awaitingVariantUri = false
+            var pendingBandwidth = 0L
+            var bestBandwidth = -1L
+            var bestVariantUri: String? = null
             var totalSec = 0.0
             fs.source(playlistPath).buffer().use { src ->
                 while (true) {
                     val rawLine = src.readUtf8Line() ?: break
                     val trimmed = rawLine.trim()
+                    if (trimmed.isEmpty()) continue
                     if (trimmed.startsWith("#EXT-X-STREAM-INF")) {
                         isMaster = true
-                        break
+                        awaitingVariantUri = true
+                        pendingBandwidth = BANDWIDTH_RE.find(trimmed)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                        continue
                     }
-                    val match = EXTINF_RE.find(trimmed)
-                    if (match != null) {
-                        totalSec += match.groupValues[1].toDoubleOrNull() ?: 0.0
+                    if (trimmed.startsWith("#")) {
+                        val match = EXTINF_RE.find(trimmed)
+                        if (match != null) {
+                            totalSec += match.groupValues[1].toDoubleOrNull() ?: 0.0
+                        }
+                        continue
+                    }
+                    if (awaitingVariantUri) {
+                        awaitingVariantUri = false
+                        if (bestVariantUri == null || pendingBandwidth > bestBandwidth) {
+                            bestBandwidth = pendingBandwidth
+                            bestVariantUri = trimmed
+                        }
                     }
                 }
             }
             if (isMaster) {
-                val sub = playlistPath.parent?.resolve("video.m3u8") ?: return@runCatching -1L
+                val parentDir = playlistPath.parent ?: return@runCatching -1L
+                val variantRef = bestVariantUri ?: return@runCatching -1L
+                val sub = resolveSafeLocalRelativePath(parentDir, variantRef) ?: return@runCatching -1L
                 val subMeta = fs.metadataOrNull(sub)
                 if (subMeta == null || !subMeta.isRegularFile || (subMeta.size ?: 0L) > MAX_LOCAL_HLS_MANIFEST_BYTES) {
                     return@runCatching -1L

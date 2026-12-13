@@ -1,0 +1,670 @@
+package com.dialbird.app.vm
+
+import com.dialbird.app.ActivePlaybackTarget
+import com.dialbird.app.MainUiState
+import com.dialbird.app.SmbDvrUiState
+import com.dialbird.app.data.config.CaptionStylePrefs
+import com.dialbird.app.data.config.CommercialSkipMode
+import com.dialbird.app.data.config.EnabledAppModules
+import com.dialbird.app.data.config.InMemoryPreferencesStore
+import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.ParentRules
+import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.data.config.SmbDvrConfig
+import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.config.TmdbConfig
+import com.dialbird.app.data.config.TmdbSecretStore
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ChannelPrefEntity
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.ingest.DispatcharrDvrClient
+import com.dialbird.app.data.ingest.DispatcharrDvrPrivilege
+import com.dialbird.app.data.ingest.DispatcharrRecordingStatus
+import com.dialbird.app.data.ingest.DispatcharrServerRecording
+import com.dialbird.app.data.ingest.DohProvider
+import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.jellyfin.JellyfinItem
+import com.dialbird.app.player.StreamDiagnosticsSnapshot
+import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.recording.Recording
+import com.dialbird.app.recording.RecordingRemoveResult
+import com.dialbird.app.recording.SmbTestResult
+import com.dialbird.app.vm.core.DvrPlatform
+import com.dialbird.app.vm.core.KeyTokenStrings
+import com.dialbird.app.vm.core.SmbDvrSecretStore
+import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.dvr.SmbDvrDelegate
+import com.dialbird.app.vod.VodCatalogItem
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import java.io.IOException
+import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/**
+ * Dedicated P0/P1/P2/P3 regression tests for [ExternalProfilePolicy], [DvrController],
+ * and [UxPersonalizationAndDiagnosticsController] using distinct Main/IO/Default threads.
+ */
+class DvrAndUxRemediationTest {
+
+    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
+        val flow = MutableStateFlow(initial)
+        override val value: MainUiState get() = flow.value
+        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
+    }
+
+    private class FakeDvrHost : DvrHost {
+        val raw = mutableMapOf<String, ChannelEntity>()
+        override fun openSettings() = Unit
+        override fun refreshActiveConfiguredSecrets() = Unit
+        override fun resolveAuthoritativeChannel(channel: ChannelEntity): ChannelEntity = raw[channel.channelId] ?: channel
+        override fun allowsChannelWithPrefs(
+            channel: ChannelEntity,
+            rules: ParentRules,
+            channelPrefs: Map<String, ChannelPrefEntity>,
+            profile: UserProfileEntity,
+        ): Boolean = true
+        override fun rawEnabledChannelsById(): Map<String, ChannelEntity> = raw
+        override fun enabledChannelsById(): Map<String, ChannelEntity> = raw
+        override fun rawChannelsByFeedKey(): Map<String, List<ChannelEntity>> = emptyMap()
+        override fun rawChannelsByNormTitle(): Map<String, List<ChannelEntity>> = emptyMap()
+    }
+
+    private class FakeDvrPlatform : DvrPlatform {
+        val scheduled = CopyOnWriteArrayList<Recording>()
+        var removeResult: RecordingRemoveResult = RecordingRemoveResult.Removed
+        override fun putDvrPadding(pre: Int, post: Int) = Unit
+        override fun putCommercialSkipMode(mode: CommercialSkipMode) = Unit
+        override fun putCommercialJumpSec(sec: Int) = Unit
+        override suspend fun scheduleRecording(item: Recording, prePaddingMinutes: Int, postPaddingMinutes: Int): Recording {
+            scheduled.add(item)
+            return item
+        }
+        override fun stopRecordingService(recordingId: String) = Unit
+        override suspend fun removeRecording(item: Recording, forceRemoveRowOnly: Boolean): RecordingRemoveResult = removeResult
+        override fun clearSafTreeUri() = Unit
+        override fun isSafTreeWritable(treeUri: String): Boolean = true
+        override fun persistSafTreeUri(treeUri: String): Boolean = true
+        override fun saveSafTreeUri(treeUri: String) = Unit
+        override fun describeConfiguredTree(): String? = "USB"
+        override fun resolvePlaybackUris(item: Recording): List<String> = emptyList()
+        override fun isChasePlayReady(item: Recording): Boolean = false
+        override fun testSmbConnection(config: SmbDvrConfig): SmbTestResult = SmbTestResult(ok = true, encrypted = true)
+    }
+
+    private class FakeSmbSecrets : SmbDvrSecretStore {
+        var cfg = SmbDvrConfig()
+        override fun getSmbDvrConfig(): SmbDvrConfig = cfg
+        override fun setSmbDvrConfig(config: SmbDvrConfig) { cfg = config }
+        override fun clearSmbDvrConfig() { cfg = SmbDvrConfig() }
+    }
+
+    private class FakeTmdbSecrets : TmdbSecretStore {
+        var cfg = TmdbConfig()
+        override fun getTmdbConfig(): TmdbConfig = cfg
+        override fun setTmdbConfig(config: TmdbConfig) { cfg = config }
+        override fun clearTmdbConfig() { cfg = TmdbConfig() }
+    }
+
+    private open class FakeUxHost : UxPersonalizationHost {
+        override val activeTarget: ActivePlaybackTarget? = null
+        override fun isHostForeground(): Boolean = true
+        override fun allowsChannelWithPrefs(
+            channel: ChannelEntity,
+            rules: ParentRules,
+            channelPrefs: Map<String, ChannelPrefEntity>,
+        ): Boolean = true
+        override fun resolveDisplayChannelTitle(channel: ChannelEntity, state: MainUiState): String = channel.title
+        override fun resolveAuthoritativeChannel(channel: ChannelEntity): ChannelEntity = channel
+        override suspend fun scheduleFollowedProgrammeRecording(
+            channel: ChannelEntity,
+            title: String,
+            startEpochSec: Long,
+            endEpochSec: Long,
+        ): Boolean = false
+        override fun canAccessRecording(recording: Recording): Boolean = true
+        override fun resolveVodCategoryName(item: VodCatalogItem, state: MainUiState): String = item.categoryName
+        override fun resolveJellyfinViewName(item: JellyfinItem, state: MainUiState): String = item.libraryViewName
+        override fun openPlexPlayback(item: PlexMediaItem, startOver: Boolean) = Unit
+        override fun openJellyfinPlayback(item: JellyfinItem, startOver: Boolean) = Unit
+        override fun openContinueWatchingItem(item: PlaybackProgressEntity, startOver: Boolean) = Unit
+        override fun captureCurrentDiagnostics(slotIndex: Int): StreamDiagnosticsSnapshot? = StreamDiagnosticsSnapshot.EMPTY
+        override fun getVodCaptionOffsetMs(scopeKey: String): Int? = null
+        override fun saveVodCaptionOffsetMs(scopeKey: String, offsetMs: Int) = Unit
+        override fun updateCaptionOffsetMs(offsetMs: Long) = Unit
+        override fun activeVodCaptionScopeKey(): String? = null
+        override fun readGlobalCaptionStyle(): CaptionStylePrefs = CaptionStylePrefs()
+    }
+
+    @Test
+    fun p1_02_p2_09_externalProfilePolicyBlocksHiddenPoolAndImportFallbackAndCachesSnapshot(): Unit = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-extpolicy-p1-02-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("test.db"))
+        try {
+            db.userProfileDao().upsert(UserProfileEntity(id = UserProfileEntity.DEFAULT_ID, name = "Default"))
+            db.playlistSourceDao().upsert(
+                PlaylistSourceEntity(
+                    id = "s1",
+                    name = "IPTV",
+                    sourceType = SourceType.M3U_PLAYLIST.name,
+                    classificationMode = "CURATED_PASSTHROUGH",
+                    enabled = true,
+                ),
+            )
+            val visCh = ChannelEntity(channelId = "c-vis", sourceId = "s1", streamRef = "https://example.invalid/v.ts", title = "Visible", visibility = "visible")
+            val standbyCh = ChannelEntity(channelId = "c-stby", sourceId = "s1", streamRef = "https://example.invalid/s.ts", title = "Standby", visibility = "standby")
+            val hiddenPoolCh = ChannelEntity(channelId = "c-hp", sourceId = "s1", streamRef = "https://example.invalid/hp.ts", title = "Hidden Pool", visibility = "hidden_pool")
+            val importFallbackCh = ChannelEntity(channelId = "c-if", sourceId = "s1", streamRef = "https://example.invalid/if.ts", title = "Import Fallback", visibility = "import_fallback")
+            db.channelDao().insertBatch(listOf(visCh, standbyCh, hiddenPoolCh, importFallbackCh))
+
+            val policy = ExternalProfilePolicy.load(db, UserProfileEntity.DEFAULT_ID, ParentalControls(InMemoryPreferencesStore()))
+            assertTrue(policy.allowsChannel(visCh))
+            assertTrue(policy.allowsChannel(standbyCh))
+            assertFalse(policy.allowsChannel(hiddenPoolCh), "hidden_pool must be blocked")
+            assertFalse(policy.allowsChannel(importFallbackCh), "import_fallback must be blocked")
+
+            assertTrue(policy.allowsChannelSnapshot(visCh, null, SourceType.M3U_PLAYLIST.name))
+            assertFalse(policy.allowsChannelSnapshot(hiddenPoolCh, null, SourceType.M3U_PLAYLIST.name))
+            assertFalse(policy.allowsChannelSnapshot(importFallbackCh, null, SourceType.M3U_PLAYLIST.name))
+
+            val visRec = Recording(id = "r1", channelId = "c-vis", sourceId = "s1", channelTitle = "Visible", groupKey = "News", feedKey = "vis", title = "News", startMs = 1L, endMs = 2L)
+            val hpRec = Recording(id = "r2", channelId = "c-hp", sourceId = "s1", channelTitle = "Hidden Pool", groupKey = "News", feedKey = "hp", title = "Hidden", startMs = 1L, endMs = 2L)
+            val ifRec = Recording(id = "r3", channelId = "c-if", sourceId = "s1", channelTitle = "Import Fallback", groupKey = "News", feedKey = "if", title = "Fallback", startMs = 1L, endMs = 2L)
+            val filtered = policy.filterRecordings(listOf(visRec, hpRec, ifRec))
+            assertEquals(listOf("r1"), filtered.map { it.id })
+        } finally {
+            runCatching { db.close() }
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p0_05_p1_03_p1_25_dvrControllerEnforcesGuardsAllProfileDeleteAndTransientPreservation(): Unit = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-dvr-remed-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("test.db"))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val ch = ChannelEntity(channelId = "ch-1", sourceId = "disp-1", streamRef = "https://example.invalid/ch1.ts", title = "News HD", bucket = "News")
+            val src = PlaylistSourceEntity(
+                id = "disp-1",
+                name = "Dispatcharr",
+                sourceType = SourceType.DISPATCHARR.name,
+                classificationMode = "CURATED_PASSTHROUGH",
+                enabled = true,
+            )
+            val failRefresh = AtomicBoolean(false)
+            val transientAttempted = AtomicBoolean(false)
+            val revokeListStatus = AtomicInteger(0)
+            val revokeAuthStatus = AtomicInteger(0)
+            val failOpenB = AtomicBoolean(false)
+            val http = OkHttpClient.Builder().addInterceptor { chain ->
+                val req = chain.request()
+                val path = req.url.encodedPath
+                val authStatus = revokeAuthStatus.get()
+                if (authStatus != 0 && path.endsWith("/api/accounts/users/me/")) {
+                    return@addInterceptor Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(authStatus)
+                        .message("Unauthorized")
+                        .body("{}".toResponseBody(null))
+                        .build()
+                }
+                if (failRefresh.get() && path.endsWith("/api/channels/recordings/")) {
+                    transientAttempted.set(true)
+                    throw IOException("Simulated transient timeout")
+                }
+                val listStatus = revokeListStatus.get()
+                if (listStatus != 0 && path.endsWith("/api/channels/recordings/")) {
+                    return@addInterceptor Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(listStatus)
+                        .message("Forbidden")
+                        .body("{}".toResponseBody(null))
+                        .build()
+                }
+                if (failOpenB.get() && path.endsWith("/api/channels/recordings/20/")) {
+                    return@addInterceptor Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(503)
+                        .message("Unavailable")
+                        .body("{}".toResponseBody(null))
+                        .build()
+                }
+                val body = when {
+                    path.endsWith("/api/accounts/users/me/") -> """{"user_level":10}"""
+                    path.endsWith("/api/channels/recordings/") -> """[
+                        {"id":10,"channel":1,"channel_name":"News HD","title":"Evening News","status":"completed","start_time":"2026-01-01T00:00:00Z","file_url":"https://server.invalid/10.ts"},
+                        {"id":20,"channel":1,"channel_name":"News HD","title":"Second News","status":"completed","start_time":"2026-01-01T01:00:00Z","file_url":"https://server.invalid/20.ts"}
+                    ]"""
+                    path.endsWith("/api/channels/recordings/10/") ->
+                        """{"id":10,"channel":1,"channel_name":"News HD","title":"Evening News","status":"completed","start_time":"2026-01-01T00:00:00Z","file_url":"https://server.invalid/10.ts"}"""
+                    else -> "{}"
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody(null))
+                    .build()
+            }.build()
+            val secrets = InMemorySecretStore().apply {
+                setSecrets("disp-1", SourceSecrets(dispatcharrUrl = "https://server.invalid", dispatcharrApiToken = "tok"))
+            }
+            val ui = FakeUi(
+                MainUiState(
+                    enabledModules = EnabledAppModules(iptvLive = true, dvrRecordings = true),
+                    sources = listOf(src),
+                    allEnabledChannels = listOf(ch),
+                ),
+            )
+            val platform = FakeDvrPlatform()
+            val host = FakeDvrHost().apply { raw[ch.channelId] = ch }
+            val controller = DvrController(
+                parent = scope,
+                ui = ui,
+                host = host,
+                platform = platform,
+                secretStore = FakeSmbSecrets(),
+                dbProvider = { db },
+                configMutex = Mutex(),
+                toasts = ToastController(scope, mainImmediate = Dispatchers.Default),
+                strings = KeyTokenStrings,
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = Dispatchers.Default,
+                sourceSecretProvider = secrets,
+                dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(http)),
+            )
+
+            // P0-05: DVR disabled, locked placeholder, and Kids mode fail fast on addRecording & scheduleDispatcharrRecording.
+            ui.update { it.copy(enabledModules = EnabledAppModules(iptvLive = true, dvrRecordings = false)) }
+            assertNotNull(controller.addRecording(ch, "Show", 10_000L, 20_000L))
+            assertNotNull(controller.scheduleDispatcharrRecording(ch, "Show", 10_000L, 20_000L))
+            ui.update {
+                it.copy(
+                    enabledModules = EnabledAppModules(iptvLive = true, dvrRecordings = true),
+                    activeProfile = ProfileController.lockedPlaceholderProfile(),
+                )
+            }
+            assertNotNull(controller.addRecording(ch, "Show", 10_000L, 20_000L))
+            assertNotNull(controller.scheduleDispatcharrRecording(ch, "Show", 10_000L, 20_000L))
+            assertTrue(platform.scheduled.isEmpty())
+
+            // P0-05: Adult-titled Dispatcharr recording hidden in Kids mode via canAccessDispatcharrRecording.
+            val adultTitledRec = DispatcharrServerRecording(
+                id = 99L,
+                channelId = 1,
+                channelName = "News HD",
+                title = "XXX Late Night",
+                status = DispatcharrRecordingStatus.COMPLETED,
+                fileUrl = "https://server.invalid/99.ts",
+                sourceId = "disp-1",
+            )
+            ui.update { it.copy(activeProfile = UserProfileEntity(id = "kid", name = "Kid", isKidsProfile = true)) }
+            assertFalse(controller.canAccessDispatcharrRecording(adultTitledRec))
+
+            // Restore unlocked adult profile.
+            ui.update { it.copy(activeProfile = UserProfileEntity(id = UserProfileEntity.DEFAULT_ID, name = "Default")) }
+
+            // P1-03: removeRecording deletes recording progress across ALL profiles, not just "default".
+            val recItem = Recording(id = "rec-del-1", channelId = ch.channelId, sourceId = "disp-1", channelTitle = ch.title, groupKey = "News", feedKey = "news", title = "News", startMs = 1L, endMs = 2L)
+            val progKey = PlaybackProgressEntity.buildKey("recording", recItem.id)
+            db.playbackProgressDao().upsert(
+                PlaybackProgressEntity(
+                    itemKey = progKey,
+                    itemType = "recording",
+                    itemId = recItem.id,
+                    title = "News",
+                    channelId = ch.channelId,
+                    positionMs = 15_000L,
+                    durationMs = 60_000L,
+                    updatedAtEpochMs = 100L,
+                    profileId = UserProfileEntity.DEFAULT_ID,
+                ),
+            )
+            db.playbackProgressDao().upsert(
+                PlaybackProgressEntity(
+                    itemKey = progKey,
+                    itemType = "recording",
+                    itemId = recItem.id,
+                    title = "News",
+                    channelId = ch.channelId,
+                    positionMs = 20_000L,
+                    durationMs = 60_000L,
+                    updatedAtEpochMs = 100L,
+                    profileId = "prof_other",
+                ),
+            )
+            controller.removeRecording(recItem)
+            withTimeout(5_000) {
+                while (db.playbackProgressDao().getByKey(progKey, "prof_other") != null) delay(10)
+            }
+            assertNull(db.playbackProgressDao().getByKey(progKey, UserProfileEntity.DEFAULT_ID))
+            assertNull(db.playbackProgressDao().getByKey(progKey, "prof_other"))
+
+            // P1-25: Transient network timeout during Dispatcharr refresh preserves prior recordings.
+            controller.refreshDispatcharrDvr(silent = true)
+            withTimeout(5_000) { while (ui.value.dispatcharrRecordings.size != 2 || ui.value.isSyncingDispatcharrDvr) delay(10) }
+            transientAttempted.set(false)
+            failRefresh.set(true)
+            controller.refreshDispatcharrDvr(silent = true)
+            withTimeout(5_000) { while (!transientAttempted.get() || ui.value.isSyncingDispatcharrDvr) delay(10) }
+            assertEquals(2, ui.value.dispatcharrRecordings.size, "transient error must preserve cached Dispatcharr recordings")
+
+            // P1-25: 403 on listRecordings (revoked permissions) MUST purge cached recordings and downgrade privilege to NONE.
+            failRefresh.set(false)
+            revokeListStatus.set(403)
+            controller.refreshDispatcharrDvr(silent = true)
+            withTimeout(5_000) { while (ui.value.dispatcharrRecordings.isNotEmpty() || ui.value.isSyncingDispatcharrDvr) delay(10) }
+            assertTrue(ui.value.dispatcharrRecordings.isEmpty(), "403 must purge stale cached Dispatcharr recordings")
+            assertEquals(DispatcharrDvrPrivilege.NONE, ui.value.dispatcharrDvrPrivilegesBySource["disp-1"])
+
+            // Restore recordings, then verify 401 on authenticateAndCheckCapability also purges cached recordings and sets NONE.
+            revokeListStatus.set(0)
+            controller.refreshDispatcharrDvr(silent = true)
+            withTimeout(5_000) { while (ui.value.dispatcharrRecordings.size != 2 || ui.value.isSyncingDispatcharrDvr) delay(10) }
+            revokeAuthStatus.set(401)
+            controller.refreshDispatcharrDvr(silent = true)
+            withTimeout(5_000) { while (ui.value.dispatcharrRecordings.isNotEmpty() || ui.value.isSyncingDispatcharrDvr) delay(10) }
+            assertTrue(ui.value.dispatcharrRecordings.isEmpty(), "401 must purge stale cached Dispatcharr recordings")
+            assertEquals(DispatcharrDvrPrivilege.NONE, ui.value.dispatcharrDvrPrivilegesBySource["disp-1"])
+
+            // Restore recordings before testing openDispatcharrPlayback isolation.
+            revokeAuthStatus.set(0)
+            controller.refreshDispatcharrDvr(silent = true)
+            withTimeout(5_000) { while (ui.value.dispatcharrRecordings.size != 2 || ui.value.isSyncingDispatcharrDvr) delay(10) }
+
+            // P1-25: Failed openDispatcharrPlayback(B) must NOT clobber active playback session A.
+            val recA = ui.value.dispatcharrRecordings.first { it.id == 10L }
+            val recB = ui.value.dispatcharrRecordings.first { it.id == 20L }
+            val sessionA = checkNotNull(controller.openDispatcharrPlayback(recA, UserProfileEntity.DEFAULT_ID, restart = false))
+            assertTrue(controller.isDispatcharrPlaybackCurrent(sessionA))
+            failOpenB.set(true)
+            assertNull(controller.openDispatcharrPlayback(recB, UserProfileEntity.DEFAULT_ID, restart = false))
+            assertTrue(controller.isDispatcharrPlaybackCurrent(sessionA), "failed open of B must not invalidate active session A")
+
+            // P1-25: shutdownForModuleDisabled clears Dispatcharr state cleanly.
+            controller.shutdownForModuleDisabled()
+            assertTrue(ui.value.dispatcharrRecordings.isEmpty())
+            assertFalse(controller.isDispatcharrPlaybackCurrent(sessionA))
+
+            // P3-07: SmbDvrDelegate password safety helper works standalone without DialbirdStore circular import.
+            val storedCfg = SmbDvrConfig(enabled = true, host = "192.168.1.5", share = "dvr", username = "u", password = "pw")
+            assertEquals(
+                "pw",
+                SmbDvrDelegate.resolveSmbPasswordSafely(storedCfg, "192.168.1.5", "dvr", "u", "", false, ""),
+            )
+            assertEquals(
+                "",
+                SmbDvrDelegate.resolveSmbPasswordSafely(storedCfg, "192.168.1.9", "dvr", "u", "", false, ""),
+            )
+            controller.onCleared()
+        } finally {
+            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
+            runCatching { db.close() }
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p0_06_p1_26_p2_11_uxControllerEnforcesGuardsOffMainFollowEvalTtfbAndPartialCancelReport(): Unit = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-ux-remed-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("test.db"))
+        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "test-ux-main") }
+        val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "test-ux-io") }
+        val defExec = Executors.newSingleThreadExecutor { r -> Thread(r, "test-ux-default") }
+        val mainDisp = mainExec.asCoroutineDispatcher()
+        val ioDisp = ioExec.asCoroutineDispatcher()
+        val defDisp = defExec.asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        try {
+            val fakeClockMs = AtomicLong(1_000L)
+            val httpCalls = CopyOnWriteArrayList<String>()
+            val capturedPolicies = CopyOnWriteArrayList<Pair<String, IptvHttpClient.OriginZonePolicy?>>()
+            val mockHttp = OkHttpClient.Builder().addInterceptor { chain ->
+                val req = chain.request()
+                httpCalls.add("${req.method} ${req.url}")
+                capturedPolicies.add("${req.method} ${req.url}" to req.tag(IptvHttpClient.OriginZonePolicy::class.java))
+                if (req.method == "HEAD") {
+                    fakeClockMs.addAndGet(15L) // Fast 15ms TTFB
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(ByteArray(0).toResponseBody(null))
+                        .build()
+                } else {
+                    fakeClockMs.addAndGet(500L) // 500ms body download
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(ByteArray(128 * 1024).toResponseBody(null))
+                        .build()
+                }
+            }.build()
+            val prefs = InMemoryPreferencesStore()
+            val secrets = InMemorySecretStore()
+            val ch = ChannelEntity(channelId = "ch-1", sourceId = "s1", streamRef = "https://example.invalid/live.ts", title = "Sports 1")
+            val ui = FakeUi(
+                MainUiState(
+                    enabledModules = EnabledAppModules(iptvLive = true, dvrRecordings = true),
+                    allEnabledChannels = listOf(ch),
+                    epgByChannelId = mapOf(
+                        "ch-1" to listOf(
+                            EpgProgramEntity(
+                                sourceId = "s1",
+                                tvgIdLower = "sp1",
+                                startEpochSec = 10_000L,
+                                endEpochSec = 14_000L,
+                                title = "Big Match",
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            val followScheduleThread = CopyOnWriteArrayList<String>()
+            var diagSnapshot = com.dialbird.app.player.StreamDiagnosticsSnapshot.EMPTY.copy(
+                videoBitrateKbps = 4_500,
+                bufferedDurationMs = 2_000L,
+                frameRate = 60f,
+            )
+            val host = object : FakeUxHost() {
+                override fun captureCurrentDiagnostics(slotIndex: Int) = diagSnapshot
+
+                override suspend fun scheduleFollowedProgrammeRecording(
+                    channel: ChannelEntity,
+                    title: String,
+                    startEpochSec: Long,
+                    endEpochSec: Long,
+                ): Boolean {
+                    followScheduleThread.add(Thread.currentThread().name)
+                    return false
+                }
+            }
+            val controller = UxPersonalizationAndDiagnosticsController(
+                parent = scope,
+                ui = ui,
+                prefs = prefs,
+                dbProvider = { db },
+                secretStore = secrets,
+                tmdbSecretStore = FakeTmdbSecrets(),
+                httpClient = IptvHttpClient(mockHttp),
+                host = host,
+                toasts = ToastController(scope, mainImmediate = mainDisp),
+                strings = KeyTokenStrings,
+                ioDispatcher = ioDisp,
+                mainImmediate = mainDisp,
+                nowMs = { 9_000_000L },
+                elapsedMs = { fakeClockMs.get() },
+                defaultDispatcher = defDisp,
+            )
+
+            // P0-06: Restricted/Kids/locked sessions cannot mutate UX/DoH/IntroDB/follow/speed test.
+            ui.update { it.copy(parent = ParentRules(enabled = true, unlocked = false)) }
+            controller.setShowFormatBadges(false)
+            controller.setSubUseMargins(true)
+            controller.setSimpleTvMode(true)
+            controller.setRewindOnResumeSec(15)
+            controller.setWatchedThresholdPercent(80)
+            controller.setDohSettings(true, DohProvider.GOOGLE)
+            controller.setIntroDbEnabled(true)
+            assertNull(controller.toggleFollowProgramme("Big Match", channelId = "ch-1", autoRecord = true))
+            controller.runNetworkSpeedTest("https://speed.example.invalid/test").join()
+            assertTrue(ui.value.showFormatBadges)
+            assertFalse(ui.value.subUseMargins)
+            assertFalse(ui.value.simpleTvMode)
+            assertEquals(0, ui.value.rewindOnResumeSec)
+            assertEquals(90, ui.value.watchedThresholdPercent)
+            assertFalse(ui.value.dohEnabled)
+            assertFalse(ui.value.introDbEnabled)
+            assertTrue(httpCalls.isEmpty(), "speed test must not issue HTTP calls while restricted")
+
+            // P0-06: Unlocking allows public speed test (with P2-11 HEAD TTFB latency != full download time)
+            // while still rejecting arbitrary unconfigured private-LAN URLs!
+            ui.update { it.copy(parent = ParentRules(enabled = false)) }
+            controller.runNetworkSpeedTest("http://192.168.1.1/admin", "Router").join()
+            assertTrue(httpCalls.isEmpty(), "unconfigured private-LAN speed test must be rejected")
+            assertNotNull(ui.value.speedTest.error)
+
+            controller.runNetworkSpeedTest("https://speed.example.invalid/1mb", "CDN").join()
+            val spd = ui.value.speedTest.lastResult
+            assertNotNull(spd)
+            assertEquals(15L, spd.latencyMs, "latencyMs must report HEAD TTFB (15ms), not full download duration (500ms)")
+            val publicPolicies = capturedPolicies.filter { it.first.contains("speed.example.invalid") }.map { it.second }
+            assertEquals(2, publicPolicies.size)
+            assertTrue(publicPolicies.all { it != null && !it.allowPrivateLan && !it.lanOnly && it.rootOriginHost == null })
+
+            // P0-06: IPv6 bare SMB host and bracketed HDHR host must be recognized without truncating at ':',
+            // attach pinned OriginZonePolicy(allowPrivateLan = true, lanOnly = true, rootOriginHost = parsedHost),
+            // and still reject unconfigured sibling IPv6 LAN hosts!
+            val hdhrSrc = PlaylistSourceEntity(
+                id = "hdhr-v6",
+                name = "HDHR IPv6",
+                sourceType = SourceType.HDHOMERUN.name,
+                classificationMode = "CURATED_PASSTHROUGH",
+                enabled = true,
+            )
+            secrets.setSecrets("hdhr-v6", SourceSecrets(hdhomerunHost = "[fd00::2]:8080"))
+            ui.update { cur ->
+                cur.copy(
+                    smbDvr = SmbDvrUiState(enabled = true, host = "fd00::1"),
+                    sources = cur.sources + hdhrSrc,
+                )
+            }
+            capturedPolicies.clear()
+            httpCalls.clear()
+            controller.runNetworkSpeedTest("http://[fd00::3]:8080/speed", "Unconfigured IPv6").join()
+            assertTrue(httpCalls.isEmpty(), "unconfigured sibling IPv6 LAN host must be rejected")
+            assertNotNull(ui.value.speedTest.error)
+
+            controller.runNetworkSpeedTest("http://[fd00::1]:8080/speed", "SMB IPv6").join()
+            val smbV6Policies = capturedPolicies.filter { it.first.contains("[fd00::1]") }.map { it.second }
+            assertEquals(2, smbV6Policies.size, "configured bare IPv6 SMB host must issue HEAD + GET")
+            assertTrue(
+                smbV6Policies.all { it != null && it.allowPrivateLan && it.lanOnly && it.rootOriginHost == "fd00::1" },
+                "configured LAN speed test must pin OriginZonePolicy to rootOriginHost=fd00::1: $smbV6Policies",
+            )
+
+            controller.runNetworkSpeedTest("http://[fd00::2]:8080/speed", "HDHR IPv6").join()
+            val hdhrV6Policies = capturedPolicies.filter { it.first.contains("[fd00::2]") }.map { it.second }
+            assertEquals(2, hdhrV6Policies.size, "configured bracketed IPv6 HDHR host must issue HEAD + GET")
+            assertTrue(
+                hdhrV6Policies.all { it != null && it.allowPrivateLan && it.lanOnly && it.rootOriginHost == "fd00::2" },
+                "configured LAN speed test must pin OriginZonePolicy to rootOriginHost=fd00::2: $hdhrV6Policies",
+            )
+
+            // P0-06: computeUnifiedContinueWatching fails closed on missing recording rows.
+            val orphanProg = PlaybackProgressEntity(
+                profileId = UserProfileEntity.DEFAULT_ID,
+                itemKey = PlaybackProgressEntity.buildKey("recording", "rec-missing"),
+                itemType = "recording",
+                itemId = "rec-missing",
+                title = "Hidden Recording",
+                channelId = "ch-1",
+                positionMs = 30_000L,
+                durationMs = 100_000L,
+                updatedAtEpochMs = 5_000L,
+            )
+            val cw = controller.computeUnifiedContinueWatching(
+                ui.value.copy(recordings = emptyList(), continueWatching = listOf(orphanProg)),
+            )
+            assertTrue(cw.isEmpty(), "orphaned recording progress must fail closed")
+
+            // P1-26: evaluateFollowedProgrammesAsync must run off the Main thread.
+            val rule = controller.toggleFollowProgramme("Big Match", channelId = "ch-1", autoRecord = true)
+            assertNotNull(rule)
+            withTimeout(5_000) {
+                while (ui.value.upcomingFollowedMatches.isEmpty()) delay(10)
+            }
+            assertTrue(followScheduleThread.isNotEmpty())
+            assertTrue(
+                followScheduleThread.none { it.startsWith("test-ux-main") },
+                "follow evaluation must never run on Main thread: $followScheduleThread",
+            )
+
+            // P1-26: cancelChannelDiagnostics30s preserves partial report with completed == false.
+            val diagJob = controller.runChannelDiagnostics30s("ch-1", durationSec = 20, sampleIntervalMs = 10L)
+            withTimeout(5_000) {
+                while (controller.channelDiagnostics30sFlow.value.samples.size < 2) delay(10)
+            }
+            controller.cancelChannelDiagnostics30s()
+            diagJob.join()
+            val cancelledReport = controller.channelDiagnostics30sFlow.value.report
+            assertNotNull(cancelledReport, "cancelling after >=1 sample must publish partial diagnostics report")
+            assertFalse(cancelledReport.completed, "cancelled diagnostics report must mark completed = false")
+            assertTrue(cancelledReport.durationSec >= 2)
+
+            // AND-03: Zero-sample idle playback must NEVER award 85/100.
+            diagSnapshot = com.dialbird.app.player.StreamDiagnosticsSnapshot.EMPTY
+            controller.runChannelDiagnostics30s("ch-1", durationSec = 2, sampleIntervalMs = 5L).join()
+            assertEquals(null, controller.channelDiagnostics30sFlow.value.report, "idle zero-sample check must not produce a score")
+            assertNotNull(controller.channelDiagnostics30sFlow.value.error, "idle zero-sample check must explain missing samples")
+
+            controller.onCleared()
+        } finally {
+            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
+            runCatching { db.close() }
+            mainExec.shutdownNow()
+            ioExec.shutdownNow()
+            defExec.shutdownNow()
+            dir.deleteRecursively()
+        }
+    }
+}

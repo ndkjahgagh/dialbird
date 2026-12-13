@@ -157,6 +157,21 @@ object CountryChannelFilter {
 
     private val VALID_ISO_2: Set<String> = setOf("AD", "AE", "AF", "AG", "AI", "AL", "AM", "AO", "AQ", "AR", "AS", "AT", "AU", "AW", "AX", "AZ", "BA", "BB", "BD", "BE", "BF", "BG", "BH", "BI", "BJ", "BL", "BM", "BN", "BO", "BQ", "BR", "BS", "BT", "BV", "BW", "BY", "BZ", "CA", "CC", "CD", "CF", "CG", "CH", "CI", "CK", "CL", "CM", "CN", "CO", "CR", "CU", "CV", "CW", "CX", "CY", "CZ", "DE", "DJ", "DK", "DM", "DO", "DZ", "EC", "EE", "EG", "EH", "ER", "ES", "ET", "FI", "FJ", "FK", "FM", "FO", "FR", "GA", "GB", "GD", "GE", "GF", "GG", "GH", "GI", "GL", "GM", "GN", "GP", "GQ", "GR", "GS", "GT", "GU", "GW", "GY", "HK", "HM", "HN", "HR", "HT", "HU", "ID", "IE", "IL", "IM", "IN", "IO", "IQ", "IR", "IS", "IT", "JE", "JM", "JO", "JP", "KE", "KG", "KH", "KI", "KM", "KN", "KP", "KR", "KW", "KY", "KZ", "LA", "LB", "LC", "LI", "LK", "LR", "LS", "LT", "LU", "LV", "LY", "MA", "MC", "MD", "ME", "MF", "MG", "MH", "MK", "ML", "MM", "MN", "MO", "MP", "MQ", "MR", "MS", "MT", "MU", "MV", "MW", "MX", "MY", "MZ", "NA", "NC", "NE", "NF", "NG", "NI", "NL", "NO", "NP", "NR", "NU", "NZ", "OM", "PA", "PE", "PF", "PG", "PH", "PK", "PL", "PM", "PN", "PR", "PS", "PT", "PW", "PY", "QA", "RE", "RO", "RS", "RU", "RW", "SA", "SB", "SC", "SD", "SE", "SG", "SH", "SI", "SJ", "SK", "SL", "SM", "SN", "SO", "SR", "SS", "ST", "SV", "SX", "SY", "SZ", "TC", "TD", "TF", "TG", "TH", "TJ", "TK", "TL", "TM", "TN", "TO", "TR", "TT", "TV", "TW", "TZ", "UA", "UG", "UM", "US", "UY", "UZ", "VA", "VC", "VE", "VG", "VI", "VN", "VU", "WF", "WS", "YE", "YT", "ZA", "ZM", "ZW", "UK")
 
+    // ISO-2 codes that collide heavily with generic broadcast/media tokens when used as prefixes or TLDs.
+    private val AMBIGUOUS_MEDIA_ISO_2: Set<String> = setOf("TV", "SD", "FM", "AM", "AI", "CC", "DJ", "LA")
+
+    private fun resolveDelimitedIsoCode(rawToken: String, upperToken: String): String? {
+        ISO_ALIAS_TO_CODE[upperToken]?.let { return it }
+        if (upperToken.length == 2 &&
+            upperToken in VALID_ISO_2 &&
+            upperToken !in AMBIGUOUS_MEDIA_ISO_2 &&
+            rawToken == upperToken
+        ) {
+            return upperToken
+        }
+        return null
+    }
+
     // Unambiguous codes safe to match even when separated only by a space (e.g. "US ESPN", "FR TF1").
     // Excludes common English/multilingual words like IN, IT, AT, BE, NO, DO, ME, MY, OR, AM, ID, IS, CH ("CH 7").
     private val SPACE_SAFE_PREFIX_CODES: Set<String> = setOf(
@@ -363,7 +378,9 @@ object CountryChannelFilter {
             suffix = suffix.dropLast(1)
         }
         if (suffix.length !in 2..3) return null
-        return ISO_ALIAS_TO_CODE[suffix.uppercase()]
+        val up = suffix.uppercase()
+        ISO_ALIAS_TO_CODE[up]?.let { return it }
+        return if (up.length == 2 && up in VALID_ISO_2 && up !in AMBIGUOUS_MEDIA_ISO_2) up else null
     }
 
     /**
@@ -396,9 +413,10 @@ object CountryChannelFilter {
             }
             val closeIdx = input.indexOf(closeChar, i + 1)
             if (closeIdx in (i + 2)..(i + 8)) {
-                val inner = input.substring(i + 1, closeIdx).trim().uppercase()
-                val token = inner.substringAfterLast('/').trim()
-                if (token in ISO_ALIAS_TO_CODE || token == "EN" || token == "ENG") {
+                val rawInner = input.substring(i + 1, closeIdx).trim()
+                val rawToken = rawInner.substringAfterLast('/').trim()
+                val token = rawToken.uppercase()
+                if (resolveDelimitedIsoCode(rawToken, token) != null || token == "EN" || token == "ENG") {
                     val rest = trimLeadingSeparators(input.substring(closeIdx + 1))
                     if (rest.isNotEmpty()) return rest
                 }
@@ -425,13 +443,13 @@ object CountryChannelFilter {
                 while (j < n && input[j].isLetter()) j++
                 val secondRaw = input.substring(nextPos + 1, j)
                 val second = secondRaw.uppercase()
-                if ((token == "EN" || token == "ENG" || token == "EU") && second in ISO_ALIAS_TO_CODE) {
+                if ((token == "EN" || token == "ENG" || token == "EU") && resolveDelimitedIsoCode(secondRaw, second) != null) {
                     rawToken = secondRaw
                     token = second
                     nextPos = j
                 }
             }
-            if (token in ISO_ALIAS_TO_CODE) {
+            if (resolveDelimitedIsoCode(rawToken, token) != null) {
                 var sepPos = nextPos
                 while (sepPos < n && input[sepPos] == ' ') sepPos++
                 val hasHardDelim = sepPos < n && input[sepPos] in HARD_DELIMITERS
@@ -511,14 +529,14 @@ object CountryChannelFilter {
             if (secondLen in 2..3) {
                 val secondRaw = text.substring(after + 1, j)
                 val second = secondRaw.uppercase()
-                if ((token == "EN" || token == "ENG" || token == "EU") && second in ISO_ALIAS_TO_CODE) {
+                if ((token == "EN" || token == "ENG" || token == "EU") && resolveDelimitedIsoCode(secondRaw, second) != null) {
                     rawToken = secondRaw
                     token = second
                     after = j
                 }
             }
         }
-        val mapped = ISO_ALIAS_TO_CODE[token] ?: return null
+        val mapped = resolveDelimitedIsoCode(rawToken, token) ?: return null
         if (after == n) {
             // Standalone country group name like "US" or "UK" or "FR"
             return if (isSpaceSafeToken(rawToken, token) || start > 0) mapped else null

@@ -67,22 +67,28 @@ internal actual fun platformFormatSportsDateTime(
     timeZoneId: String,
     localeTag: String,
 ): String {
-    val effectiveLocaleId = if (localeTag.isNotBlank()) {
-        localeTag.replace('-', '_') + "@numbers=latn"
+    val baseLocaleId = if (localeTag.isNotBlank()) {
+        localeTag.replace('-', '_')
     } else {
-        NSLocale.currentLocale.localeIdentifier + "@numbers=latn"
+        NSLocale.currentLocale.localeIdentifier
     }
+    val effectiveLocaleId = when {
+        baseLocaleId.contains("numbers=", ignoreCase = true) -> baseLocaleId
+        '@' in baseLocaleId -> "$baseLocaleId;numbers=latn"
+        else -> "$baseLocaleId@numbers=latn"
+    }
+    val effectiveTzId = timeZoneId.trim().ifEmpty { NSTimeZone.localTimeZone.name }
     val key = SportsFormatterKey(
         skeleton = skeleton,
         fallbackPattern = fallbackPattern,
-        timeZoneId = timeZoneId,
+        timeZoneId = effectiveTzId,
         localeId = effectiveLocaleId,
     )
     val formatter = sportsDateFormatters[key] ?: run {
         val nsLocale = NSLocale.localeWithLocaleIdentifier(effectiveLocaleId)
         val created = NSDateFormatter().apply {
             locale = nsLocale
-            timeZone = NSTimeZone.timeZoneWithName(timeZoneId) ?: NSTimeZone.localTimeZone
+            timeZone = NSTimeZone.timeZoneWithName(effectiveTzId) ?: NSTimeZone.localTimeZone
             dateFormat = NSDateFormatter.dateFormatFromTemplate(skeleton, 0UL, nsLocale) ?: fallbackPattern
         }
         if (sportsDateFormatters.size >= MAX_CACHED_SPORTS_FORMATTERS) {

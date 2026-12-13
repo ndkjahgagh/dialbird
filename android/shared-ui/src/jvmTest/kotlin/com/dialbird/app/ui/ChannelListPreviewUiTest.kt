@@ -23,118 +23,22 @@ import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.NavSection
-import com.dialbird.app.data.config.InMemoryPreferencesStore
-import com.dialbird.app.data.config.InMemorySecretStore
-import com.dialbird.app.data.config.ParentalControls
-import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.db.ChannelEntity
-import com.dialbird.app.data.db.ClassificationMode
-import com.dialbird.app.data.db.DialbirdDatabase
-import com.dialbird.app.data.db.FavoriteChannelEntity
-import com.dialbird.app.data.db.PlaylistSourceEntity
-import com.dialbird.app.data.db.SourceType
-import com.dialbird.app.player.BroadcastLoudnessMode
-import com.dialbird.app.player.StreamDiagnosticsSnapshot
-import com.dialbird.app.player.TrackType
-import com.dialbird.app.player.VideoDecoderMode
-import com.dialbird.app.player.api.PlaybackEngine
-import com.dialbird.app.player.api.PlaybackEngineListener
-import com.dialbird.app.player.api.PlayerSlotHandle
-import com.dialbird.app.player.api.PlayerSlotState
-import com.dialbird.app.player.api.SlotPlaybackConfig
-import com.dialbird.app.player.api.SlotPlaybackStatus
-import com.dialbird.app.sports.EspnFetchSnapshot
 import com.dialbird.app.ui.browse.AllChannelsScreen
 import com.dialbird.app.ui.browse.FavoritesScreen
 import com.dialbird.app.ui.guide.TvGuideScreen
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.HybridTvOledPalette
 import com.dialbird.app.ui.theme.LocalIsTvDevice
-import com.dialbird.app.vm.core.EspnFetcher
-import com.dialbird.app.vm.core.StorePlatformHost
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
-import kotlinx.coroutines.test.setMain
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.nio.file.Files
 import java.util.Locale
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.Executors
 
-@OptIn(ExperimentalTestApi::class, ExperimentalCoroutinesApi::class)
+@OptIn(ExperimentalTestApi::class)
 class ChannelListPreviewUiTest {
-
-    private class RecordingStubPlaybackEngine : PlaybackEngine {
-        val openedChannelIds = CopyOnWriteArrayList<String>()
-        private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
-        private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
-        override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
-
-        override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
-            override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
-                openedChannelIds.add(config.channelId)
-                _slots.update { cur ->
-                    cur + (
-                        slotId to PlayerSlotState(
-                            slotId = slotId,
-                            channelId = config.channelId,
-                            isLive = config.isLive,
-                            isMultiView = config.isMultiView,
-                            status = SlotPlaybackStatus.READY,
-                            playWhenReady = config.playWhenReady,
-                            isPlaying = config.playWhenReady,
-                            firstFrameRendered = true,
-                        )
-                        )
-                }
-            }
-
-            override fun play() {}
-            override fun pause() {}
-            override fun seekTo(positionMs: Long) {}
-            override fun stop() {}
-            override fun setVolume(volume: Float) {}
-            override fun setPlaybackSpeed(speed: Float) {}
-            override fun setAudioDelayMs(delayMs: Long) {}
-            override fun setLoudnessMode(mode: BroadcastLoudnessMode) {}
-            override fun selectTrack(type: TrackType, trackId: String?) {}
-            override fun setVideoDecoderOverride(mode: VideoDecoderMode?) {}
-            override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot.EMPTY
-        }
-
-        override fun releaseSlot(slotId: Int) {
-            _slots.update { it - slotId }
-        }
-
-        override fun supportsSoftwareVideoDecoder(): Boolean = false
-        override fun recommendedMaxMultiViewSlots(): Int = 2
-        override fun addListener(listener: PlaybackEngineListener) {
-            listeners.addIfAbsent(listener)
-        }
-
-        override fun removeListener(listener: PlaybackEngineListener) {
-            listeners.remove(listener)
-        }
-    }
 
     private fun withChannelListUiEnv(
         channels: List<ChannelEntity>,
@@ -145,89 +49,17 @@ class ChannelListPreviewUiTest {
             store: DialbirdStore,
             engine: RecordingStubPlaybackEngine,
         ) -> Unit,
-    ) {
-        val originalLocale = Locale.getDefault()
-        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-ch-preview-ui-main") }
-        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
-        var tempDir: java.io.File? = null
-        var db: DialbirdDatabase? = null
-        var parentScope: CoroutineScope? = null
-        var store: DialbirdStore? = null
-        try {
-            Locale.setDefault(Locale.ENGLISH)
-            Dispatchers.setMain(mainDispatcher)
-            val createdDir = Files.createTempDirectory("dialbird-ch-preview-ui-").toFile().also { tempDir = it }
-            val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db")).also { db = it }
-            val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
-            runBlocking {
-                openedDb.playlistSourceDao().upsert(
-                    PlaylistSourceEntity(
-                        id = "src-ui",
-                        name = "Main IPTV",
-                        sourceType = SourceType.M3U_PLAYLIST.name,
-                        classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
-                        maxConnections = 2,
-                        enabled = true,
-                    ),
-                )
-                openedDb.channelDao().insertBatch(channels)
-                favorites.forEachIndexed { idx, id ->
-                    openedDb.favoriteDao().upsert(
-                        FavoriteChannelEntity(
-                            channelId = id,
-                            addedEpochSec = 1_700_000_000L + idx,
-                            sortOrder = idx,
-                        ),
-                    )
-                }
-            }
-            val prefs = InMemoryPreferencesStore().apply {
-                edit(commit = true) {
-                    putBoolean("onboarding_completed", true)
-                }
-            }
-            val engine = RecordingStubPlaybackEngine()
-            val noOpEspn = EspnFetcher { _, _, _, _, _ ->
-                EspnFetchSnapshot(emptyMap(), emptyMap(), emptyList(), false, 0.0)
-            }
-            val createdStore = DialbirdStore(
-                parentScope = activeScope,
-                prefs = prefs,
-                parental = ParentalControls(prefs),
-                secretStore = InMemorySecretStore(),
-                dbProvider = { openedDb },
-                playbackEngine = engine,
-                storePlatform = object : StorePlatformHost {
-                    override fun isTvDevice(): Boolean = isTvDevice
-                },
-                espnFetcher = noOpEspn,
-                mainImmediate = mainDispatcher,
-            )
-            store = createdStore
-            runBlocking {
-                withTimeout(10_000) {
-                    createdStore.uiState.first { st ->
-                        st.hasLoadedCatalog && st.visibleChannels.size >= channels.size
-                    }
-                }
-            }
-            createdStore.onForegroundStart()
-            createdStore.selectSection(initialSection)
-            block(createdStore, engine)
-        } finally {
-            store?.onCleared()
-            runBlocking {
-                withContext(NonCancellable) {
-                    parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
-                }
-            }
-            runCatching { db?.close() }
-            Dispatchers.resetMain()
-            mainExecutor.shutdownNow()
-            tempDir?.deleteRecursively()
-            Locale.setDefault(originalLocale)
-        }
-    }
+    ) = withTestDialbirdStore(
+        channels = channels,
+        favorites = favorites,
+        isTvDevice = isTvDevice,
+        initialSection = initialSection,
+        startForeground = true,
+        markFirstFrameRendered = true,
+        threadName = "dialbird-ch-preview-ui-main",
+        tempDirPrefix = "dialbird-ch-preview-ui-",
+        block = block,
+    )
 
     @Test
     fun allChannelsFirstClickPreviewsAndSecondClickOpensFullscreen() = runComposeUiTest {

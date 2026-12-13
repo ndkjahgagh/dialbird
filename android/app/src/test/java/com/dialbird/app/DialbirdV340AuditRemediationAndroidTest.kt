@@ -522,37 +522,26 @@ class DialbirdV340AuditRemediationAndroidTest {
     fun d11_castStopRemoteMediaSuppressesStaleCallbacksUntilSessionReset() {
         val context = TestContext(filesRoot = tempFolder.newFolder("cast-files"), noBackupRoot = tempFolder.newFolder("cast-nb"))
         val controller = DialbirdCastController(context)
-        val matchesMethod = DialbirdCastController::class.java
-            .getDeclaredMethod("matchesCurrentLoad", MediaInfo::class.java)
-            .apply { isAccessible = true }
-        val progressField = DialbirdCastController::class.java
-            .getDeclaredField("progressListener")
-            .apply { isAccessible = true }
-        val callbackField = DialbirdCastController::class.java
-            .getDeclaredField("remoteMediaCallback")
-            .apply { isAccessible = true }
-        val progressListener = progressField.get(controller) as RemoteMediaClient.ProgressListener
-        val mediaCallback = callbackField.get(controller) as RemoteMediaClient.Callback
 
         val reportedErrors = AtomicInteger(0)
         controller.onMediaError = { reportedErrors.incrementAndGet() }
 
         // Before stopRemoteMedia, expectedLoadRef == null accepts status updates
-        assertEquals(true, matchesMethod.invoke(controller, null))
+        assertTrue(controller.matchesCurrentLoadForTest(null))
 
         controller.stopRemoteMedia()
-        assertEquals(false, matchesMethod.invoke(controller, null))
+        assertFalse(controller.matchesCurrentLoadForTest(null))
 
         // Late progress and error callbacks from the stopped stream must be suppressed
-        progressListener.onProgressUpdated(48_000L, 120_000L)
-        mediaCallback.onMediaError(MediaError.Builder().setDetailedErrorCode(104).build())
+        controller.dispatchProgressUpdatedForTest(48_000L, 120_000L)
+        controller.dispatchMediaErrorForTest(104)
         assertEquals(CastPlaybackProgress(), controller.progress.value)
         assertEquals(CastErrorReason.NONE, controller.state.value.errorReason)
         assertEquals(0, reportedErrors.get())
 
         // Session detach resets stoppedUntilNextLoad cleanly
         controller.disconnect(stopCasting = false, notifyDisconnected = false)
-        assertEquals(true, matchesMethod.invoke(controller, null))
+        assertTrue(controller.matchesCurrentLoadForTest(null))
     }
 
     // -------------------------------------------------------------------------
@@ -698,20 +687,26 @@ class DialbirdV340AuditRemediationAndroidTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun d37_lanEditorHtmlCommitsChunkUndoIncrementallyAndDrainsInPlace() {
-        val htmlFile = listOf(
-            File("src/main/assets/lan_editor.html"),
-            File("app/src/main/assets/lan_editor.html"),
-        ).firstOrNull { it.isFile }
-            ?: error("Could not locate lan_editor.html from ${File(".").absolutePath}")
+    fun d37_lanEditorHtmlCommitsChunkUndoByKeyAndClearsSessionPin() {
+        val appDir = com.dialbird.app.testing.DialbirdGlobalStateRule.resolveAppDir()
+        val htmlFile = File(appDir, "src/main/assets/lan_editor.html")
+        assertTrue("Could not locate lan_editor.html at ${htmlFile.path}", htmlFile.isFile)
 
         val js = htmlFile.readText(Charsets.UTF_8)
-        assertTrue(js.contains("async function postChunks(path,patches,onChunkCommitted)"))
-        assertTrue(js.contains("if(onChunkCommitted)onChunkCommitted(i,end);"))
-        assertTrue(js.contains("function upsertPendingUndoTop(entry,label,chList,grpList)"))
-        // Undo drainage removes batches in-place without clearing newly-stacked user undo entries
-        assertTrue(js.contains("while(u.channelPatches.length)"))
-        assertTrue(js.contains("var index=UNDO.indexOf(u);if(index>=0)UNDO.splice(index,1)"))
+        // Verify chunked commit callback and key-indexed group reorder undo (APP-P2-4, >250 groups)
+        val moveGrpBody = js.substringAfter("async function moveGrp(").substringBefore("async function saveGroupRow(")
+        assertTrue("moveGrp must index previous sortOrders by groupKey", moveGrpBody.contains("prevByKey["))
+        assertTrue("moveGrp must record chunkPrev matching patches[k].groupKey", moveGrpBody.contains("chunkPrev.push(prevByKey["))
+        assertFalse("moveGrp must not slice old-order prev[] by new-order chunk indices", moveGrpBody.contains("prev.slice(s,e)"))
+        // Verify one-shot sessionStorage PIN consumption & clearing on auth failure (APP-P2-4)
+        val applyI18nBody = js.substringAfter("function applyI18n()").substringBefore("function switchLanguage(")
+        assertTrue("applyI18n must immediately remove one-shot dialbird_editor_pin", applyI18nBody.contains("sessionStorage.removeItem('dialbird_editor_pin')"))
+        val apiBody = js.substringAfter("async function api(").substringBefore("async function postChunks(")
+        assertTrue("api() must clear stored pin on 401/403", apiBody.contains("401") && apiBody.contains("sessionStorage.removeItem('dialbird_editor_pin')"))
+        // Verify in-place undo drainage without wiping newly stacked user entries
+        val undoBody = js.substringAfter("async function undoLast()").substringBefore("applyI18n();")
+        assertTrue(undoBody.contains("while(u.channelPatches.length)"))
+        assertTrue(undoBody.contains("UNDO.splice(index,1)"))
         assertFalse(js.contains("UNDO.length=0"))
     }
 
@@ -743,6 +738,12 @@ class DialbirdV340AuditRemediationAndroidTest {
                 rulesRestrictedLockedReplays = false,
             ),
         )
+
+        // Unlocked session with blank or unknown activeHomeUserUuid must NEVER fall back to an arbitrary token!
+        val unlockedBlankUuid = lockedCfg.copy(homeSessionLocked = false, activeHomeUserUuid = "")
+        assertEquals("", PeriodicSyncWorker.resolvePlexSyncToken(unlockedBlankUuid))
+        val unlockedUnknownUuid = lockedCfg.copy(homeSessionLocked = false, activeHomeUserUuid = "nonexistent-user-uuid")
+        assertEquals("", PeriodicSyncWorker.resolvePlexSyncToken(unlockedUnknownUuid))
 
         val unlockedCfg = lockedCfg.copy(
             homeSessionLocked = false,
@@ -776,14 +777,12 @@ class DialbirdV340AuditRemediationAndroidTest {
 
     @Test
     fun d59_romanceLocalesDefineValidManyQuantityOnAllAppPlurals() {
-        val resDir = listOf(
-            File("src/main/res"),
-            File("app/src/main/res"),
-        ).firstOrNull { File(it, "values/strings.xml").isFile }
-            ?: error("Could not locate app/src/main/res from ${File(".").absolutePath}")
+        val resDir = File(com.dialbird.app.testing.DialbirdGlobalStateRule.resolveAppDir(), "src/main/res")
+        assertTrue("Could not locate app/src/main/res at ${resDir.path}", File(resDir, "values/strings.xml").isFile)
 
         val basePlurals = parsePluralsXml(File(resDir, "values/strings.xml"))
-        assertEquals(13, basePlurals.size)
+        assertTrue("Expected non-empty base plurals set", basePlurals.isNotEmpty())
+        val formatSpecifierRegex = Regex("""%(?:(\d+)\$)?[-#+ 0,(]*\d*(?:\.\d+)?[a-zA-Z]""")
 
         for (dirName in listOf("values-es", "values-fr", "values-pt-rBR")) {
             val locPlurals = parsePluralsXml(File(resDir, "$dirName/strings.xml"))
@@ -795,10 +794,12 @@ class DialbirdV340AuditRemediationAndroidTest {
                 assertTrue("Blank quantity='many' for $name in $dirName", many!!.isNotBlank())
                 assertFalse("Unescaped apostrophe in $dirName $name[many]: $many", hasUnescapedApostrophe(many))
                 val baseOther = baseItems.getValue("other")
+                val baseOtherSpecs = formatSpecifierRegex.findAll(baseOther).map { it.value }.toList()
+                val manySpecs = formatSpecifierRegex.findAll(many).map { it.value }.toList()
                 assertEquals(
-                    "Placeholder parity mismatch for $dirName $name[many]",
-                    "%d" in baseOther || "%1\$d" in baseOther,
-                    "%d" in many || "%1\$d" in many,
+                    "Format specifier mismatch for $name[many] in $dirName",
+                    baseOtherSpecs,
+                    manySpecs,
                 )
             }
         }

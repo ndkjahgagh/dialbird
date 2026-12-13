@@ -47,7 +47,7 @@ object PairingTls {
         val baseChain = identity.certificateChain
         val chain = if (bindAddress != null) {
             runCatching {
-                val baseCert = baseChain.first()
+                val baseCert = baseChain.firstOrNull() ?: error("Empty certificate chain")
                 arrayOf(
                     signSelfSignedIpSanCert(
                         privateKey = identity.privateKey,
@@ -107,7 +107,7 @@ object PairingTls {
         val baseChain = identity.certificateChain
         val chain = if (bindAddress != null) {
             runCatching {
-                val baseCert = baseChain.first()
+                val baseCert = baseChain.firstOrNull() ?: error("Empty certificate chain")
                 arrayOf(
                     signSelfSignedIpSanCert(
                         privateKey = identity.privateKey,

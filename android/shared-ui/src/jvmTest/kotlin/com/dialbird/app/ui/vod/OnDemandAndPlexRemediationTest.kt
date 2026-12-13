@@ -1,0 +1,1110 @@
+package com.dialbird.app.ui.vod
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.isFocusable
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
+import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.unit.dp
+import coil3.ImageLoader
+import coil3.PlatformContext
+import coil3.intercept.Interceptor
+import coil3.request.ErrorResult
+import coil3.request.ImageRequest
+import coil3.request.ImageResult
+import com.dialbird.app.ContinueWatchingSource
+import com.dialbird.app.DialbirdStore
+import com.dialbird.app.IptvVodUiState
+import com.dialbird.app.JellyfinUiState
+import com.dialbird.app.MainUiState
+import com.dialbird.app.PlexUiState
+import com.dialbird.app.UnifiedContinueWatchingItem
+import com.dialbird.app.data.config.InMemoryPreferencesStore
+import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.ParentRules
+import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.data.config.ResolvedPlaybackRequest
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.jellyfin.JellyfinItem
+import com.dialbird.app.player.BroadcastLoudnessMode
+import com.dialbird.app.player.StreamDiagnosticsSnapshot
+import com.dialbird.app.player.TrackType
+import com.dialbird.app.player.VideoDecoderMode
+import com.dialbird.app.player.api.PlaybackEngine
+import com.dialbird.app.player.api.PlaybackEngineListener
+import com.dialbird.app.player.api.PlayerSlotHandle
+import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.api.SlotPlaybackConfig
+import com.dialbird.app.plex.PlexLibrarySection
+import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.plex.PlexMediaPart
+import com.dialbird.app.plex.PlexMediaStream
+import com.dialbird.app.plex.PlexMediaVersion
+import com.dialbird.app.sports.EspnFetchSnapshot
+import com.dialbird.app.ui.LocalDialbirdPlatformUi
+import com.dialbird.app.ui.LocalPlatformArtworkHost
+import com.dialbird.app.ui.PlatformArtworkHost
+import com.dialbird.app.ui.PlatformUiBridge
+import com.dialbird.app.ui.ProvidePlatformBackHost
+import com.dialbird.app.ui.rememberSaveableTvFocusRestoreScope
+import com.dialbird.app.ui.resetJvmKeyRepeatState
+import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.DialbirdAppTheme
+import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.vm.core.EspnFetcher
+import com.dialbird.app.vm.core.JvmStorePlatformHost
+import com.dialbird.app.vod.VodCatalogItem
+import com.dialbird.app.vod.VodCategory
+import com.dialbird.app.vod.VodDetailInfo
+import com.dialbird.app.vod.VodEpisodeItem
+import com.dialbird.app.vod.VodKind
+import com.dialbird.shared.ui.generated.resources.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
+import org.jetbrains.compose.resources.getString
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import java.util.Locale
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+@OptIn(ExperimentalTestApi::class, ExperimentalComposeUiApi::class)
+class OnDemandAndPlexRemediationTest {
+
+    private val keyboardInputModeManager = object : InputModeManager {
+        override val inputMode: InputMode = InputMode.Keyboard
+        override fun requestInputMode(inputMode: InputMode): Boolean = true
+    }
+
+    private fun editableTextMatcher(): SemanticsMatcher =
+        SemanticsMatcher.keyIsDefined(SemanticsProperties.EditableText)
+
+    @After
+    fun clearKeys() {
+        resetJvmKeyRepeatState()
+    }
+
+    private class RecordingArtworkHost(
+        private val failWithDecodeError: Boolean = false,
+    ) : PlatformArtworkHost {
+        val requests = CopyOnWriteArrayList<ImageRequest>()
+        val evictedKeys = CopyOnWriteArrayList<String>()
+
+        private val loader: ImageLoader = ImageLoader.Builder(PlatformContext.INSTANCE)
+            .components {
+                add(
+                    object : Interceptor {
+                        override suspend fun intercept(chain: Interceptor.Chain): ImageResult {
+                            requests += chain.request
+                            val error = if (failWithDecodeError) {
+                                IllegalStateException("corrupt image")
+                            } else {
+                                RuntimeException("offline test stub")
+                            }
+                            return ErrorResult(image = null, request = chain.request, throwable = error)
+                        }
+                    },
+                )
+            }
+            .build()
+
+        override fun defaultImageLoader(): ImageLoader = loader
+
+        override fun getOrCreateJellyfinImageLoader(allowedOrigin: HttpUrl?): ImageLoader = loader
+
+        override fun evictJellyfinDiskCacheKeysAsync(keys: Collection<String>) {
+            evictedKeys.addAll(keys)
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun withTestStore(block: (DialbirdStore) -> Unit) {
+        val prevLocale = Locale.getDefault()
+        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-vod-remed-test") }
+        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        var tempDir: File? = null
+        var db: DialbirdDatabase? = null
+        var parentScope: CoroutineScope? = null
+        var store: DialbirdStore? = null
+        try {
+            Locale.setDefault(Locale.ENGLISH)
+            Dispatchers.setMain(mainDispatcher)
+            val createdDir = Files.createTempDirectory("dialbird-vod-remed-").toFile().also { tempDir = it }
+            val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db")).also { db = it }
+            val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
+            val prefs = InMemoryPreferencesStore().apply {
+                edit(commit = true) {
+                    putBoolean("onboarding_completed", true)
+                    putBoolean("sync_on_launch", false)
+                    putBoolean("bg_sync_enabled", false)
+                }
+            }
+            val noOpEspn = EspnFetcher { _, _, _, _, _ ->
+                EspnFetchSnapshot(
+                    scoreboardEventsByLeague = emptyMap(),
+                    teamSchedules = emptyMap(),
+                    allEvents = emptyList(),
+                    scoresStale = false,
+                    lastSuccessEpochSec = 0.0,
+                )
+            }
+            val noOpEngine = object : PlaybackEngine {
+                private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
+                private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
+                override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
+                override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
+                    override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) = Unit
+                    override fun play() = Unit
+                    override fun pause() = Unit
+                    override fun seekTo(positionMs: Long) = Unit
+                    override fun stop() = Unit
+                    override fun setVolume(volume: Float) = Unit
+                    override fun setPlaybackSpeed(speed: Float) = Unit
+                    override fun setAudioDelayMs(delayMs: Long) = Unit
+                    override fun setLoudnessMode(mode: BroadcastLoudnessMode) = Unit
+                    override fun selectTrack(type: TrackType, trackId: String?) = Unit
+                    override fun setVideoDecoderOverride(mode: VideoDecoderMode?) = Unit
+                    override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot.EMPTY
+                }
+                override fun releaseSlot(slotId: Int) = Unit
+                override fun supportsSoftwareVideoDecoder(): Boolean = false
+                override fun recommendedMaxMultiViewSlots(): Int = 2
+                override fun addListener(listener: PlaybackEngineListener) { listeners.addIfAbsent(listener) }
+                override fun removeListener(listener: PlaybackEngineListener) { listeners.remove(listener) }
+            }
+            val createdStore = DialbirdStore(
+                parentScope = activeScope,
+                prefs = prefs,
+                parental = ParentalControls(prefs),
+                secretStore = InMemorySecretStore(),
+                dbProvider = { openedDb },
+                playbackEngine = noOpEngine,
+                storePlatform = JvmStorePlatformHost(),
+                espnFetcher = noOpEspn,
+                mainImmediate = mainDispatcher,
+            )
+            store = createdStore
+            block(createdStore)
+        } finally {
+            store?.onCleared()
+            runBlocking {
+                withContext(NonCancellable) {
+                    parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                }
+            }
+            runCatching { db?.close() }
+            Dispatchers.resetMain()
+            mainExecutor.shutdownNow()
+            tempDir?.deleteRecursively()
+            Locale.setDefault(prevLocale)
+        }
+    }
+
+    private fun sampleDownload(
+        id: String,
+        status: String,
+        profileId: String = UserProfileEntity.DEFAULT_ID,
+        title: String = "Interstellar",
+        totalBytes: Long = 2_684_354_560L,
+        bytesDownloaded: Long = totalBytes,
+    ) = VodDownloadEntity(
+        downloadId = id,
+        profileId = profileId,
+        sourceId = "plex",
+        itemKind = "plex_movie",
+        itemId = "item-$id",
+        title = title,
+        subtitle = "2014",
+        streamRef = "https://plex.example.com/file.mkv",
+        localPath = "/tmp/$id.mkv",
+        bytesDownloaded = bytesDownloaded,
+        totalBytes = totalBytes,
+        status = status,
+    )
+
+    // ==================== P0-03: Filtered FocusRequester Guards & Container Focus ====================
+
+    @Test
+    fun jellyfinHomePersonFilterYieldingZeroResultsDoesNotCrashOnDpadDown() = withTestStore { store ->
+        runComposeUiTest {
+            val host = RecordingArtworkHost()
+            val movie = JellyfinItem(id = "jf-1", name = "Dune", type = "Movie", productionYear = 2021)
+            val state = MainUiState(
+                isTvDevice = true,
+                personFilterQuery = "NonExistentPerson",
+                tmdbMetadataByKey = emptyMap(),
+                jellyfin = JellyfinUiState(
+                    enabled = true,
+                    isConfigured = true,
+                    serverUrl = "https://jf.example.com",
+                    username = "alex",
+                    resumeItems = listOf(movie),
+                ),
+            )
+            val noItemsText = runBlocking { getString(Res.string.vod_no_items_found) }
+
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalInputModeManager provides keyboardInputModeManager,
+                    LocalPlatformArtworkHost provides host,
+                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                ) {
+                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                                JellyfinLibraryBody(
+                                    state = state,
+                                    viewModel = store,
+                                    defaultImageLoader = host.defaultImageLoader(),
+                                    imageLoader = host.getOrCreateJellyfinImageLoader(null),
+                                    retryGeneration = 0,
+                                    onRetryArtwork = {},
+                                    isPhoneCompact = false,
+                                    focusRestore = rememberSaveableTvFocusRestoreScope(),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithText(noItemsText).assertIsDisplayed()
+            val searchField = onNode(editableTextMatcher())
+            searchField.requestFocus()
+            waitForIdle()
+            // Must NOT throw IllegalStateException (unattached bodyContentEntryRequester).
+            searchField.performKeyInput { pressKey(Key.DirectionDown) }
+            waitForIdle()
+        }
+    }
+
+    @Test
+    fun jellyfinBrowseGridPersonFilterYieldingZeroResultsDoesNotCrashOnDpadDown() = withTestStore { store ->
+        runComposeUiTest {
+            val host = RecordingArtworkHost()
+            val movie = JellyfinItem(id = "jf-2", name = "Arrival", type = "Movie", productionYear = 2016)
+            val state = MainUiState(
+                isTvDevice = true,
+                personFilterQuery = "NonExistentPerson",
+                tmdbMetadataByKey = emptyMap(),
+                jellyfin = JellyfinUiState(
+                    enabled = true,
+                    isConfigured = true,
+                    serverUrl = "https://jf.example.com",
+                    username = "alex",
+                    selectedViewId = "view-movies",
+                    browseItems = listOf(movie),
+                ),
+            )
+            val noItemsText = runBlocking { getString(Res.string.vod_no_items_found) }
+
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalInputModeManager provides keyboardInputModeManager,
+                    LocalPlatformArtworkHost provides host,
+                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                ) {
+                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                                JellyfinLibraryBody(
+                                    state = state,
+                                    viewModel = store,
+                                    defaultImageLoader = host.defaultImageLoader(),
+                                    imageLoader = host.getOrCreateJellyfinImageLoader(null),
+                                    retryGeneration = 0,
+                                    onRetryArtwork = {},
+                                    isPhoneCompact = false,
+                                    focusRestore = rememberSaveableTvFocusRestoreScope(),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithText(noItemsText).assertIsDisplayed()
+            val searchField = onNode(editableTextMatcher())
+            searchField.requestFocus()
+            waitForIdle()
+            searchField.performKeyInput { pressKey(Key.DirectionDown) }
+            waitForIdle()
+        }
+    }
+
+    @Test
+    fun jellyfinHomeDpadDownTargetsUnifiedContinueWatchingShelfFirst() = withTestStore { store ->
+        runComposeUiTest {
+            val host = RecordingArtworkHost()
+            val ucwItem = UnifiedContinueWatchingItem(
+                key = "ucw-1",
+                source = ContinueWatchingSource.PLEX,
+                title = "Top Shelf Movie",
+                subtitle = "2024",
+                positionMs = 60_000L,
+                durationMs = 3_600_000L,
+                updatedAtEpochMs = 1_000L,
+                completionPercent = 20,
+            )
+            val jfMovie = JellyfinItem(id = "jf-3", name = "Lower Shelf Movie", type = "Movie", productionYear = 2023)
+            val state = MainUiState(
+                isTvDevice = true,
+                unifiedContinueWatching = listOf(ucwItem),
+                jellyfin = JellyfinUiState(
+                    enabled = true,
+                    isConfigured = true,
+                    serverUrl = "https://jf.example.com",
+                    username = "alex",
+                    resumeItems = listOf(jfMovie),
+                ),
+            )
+
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalInputModeManager provides keyboardInputModeManager,
+                    LocalPlatformArtworkHost provides host,
+                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                ) {
+                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                                JellyfinLibraryBody(
+                                    state = state,
+                                    viewModel = store,
+                                    defaultImageLoader = host.defaultImageLoader(),
+                                    imageLoader = host.getOrCreateJellyfinImageLoader(null),
+                                    retryGeneration = 0,
+                                    onRetryArtwork = {},
+                                    isPhoneCompact = false,
+                                    focusRestore = rememberSaveableTvFocusRestoreScope(),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+            val searchField = onNode(editableTextMatcher())
+            searchField.requestFocus()
+            waitForIdle()
+            searchField.performKeyInput { pressKey(Key.DirectionDown) }
+            waitForIdle()
+            onNode(hasText("Top Shelf Movie") and isFocusable()).assertIsFocused()
+        }
+    }
+
+    @Test
+    fun iptvVodPersonFilterYieldingZeroResultsDoesNotCrashOnDpadDown() = withTestStore { store ->
+        runComposeUiTest {
+            val host = RecordingArtworkHost()
+            val cat = VodCategory(id = "cat-1", name = "Sci-Fi", kind = VodKind.MOVIE)
+            val movie = VodCatalogItem(
+                id = "vod-1",
+                sourceId = "src-1",
+                kind = VodKind.MOVIE,
+                title = "Blade Runner",
+                categoryId = "cat-1",
+                categoryName = "Sci-Fi",
+                year = "1982",
+            )
+            val state = MainUiState(
+                isTvDevice = true,
+                iptvVodEnabled = true,
+                personFilterQuery = "NonExistentDirector",
+                tmdbMetadataByKey = emptyMap(),
+                iptvVod = IptvVodUiState(
+                    selectedSourceId = "src-1",
+                    selectedKind = VodKind.MOVIE,
+                    categories = listOf(cat),
+                    selectedCategoryId = "cat-1",
+                    items = listOf(movie),
+                ),
+            )
+            val noItemsText = runBlocking { getString(Res.string.vod_no_items_found) }
+
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalInputModeManager provides keyboardInputModeManager,
+                    LocalPlatformArtworkHost provides host,
+                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                ) {
+                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                                IptvVodLibraryBody(
+                                    state = state,
+                                    viewModel = store,
+                                    defaultImageLoader = host.defaultImageLoader(),
+                                    isPhoneCompact = false,
+                                    focusRestore = rememberSaveableTvFocusRestoreScope(),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithText(noItemsText).assertIsDisplayed()
+            val searchField = onNode(editableTextMatcher())
+            searchField.requestFocus()
+            waitForIdle()
+            searchField.performKeyInput { pressKey(Key.DirectionDown) }
+            waitForIdle()
+            val catChip = onNode(hasText("Sci-Fi") and isFocusable())
+            catChip.assertIsFocused()
+            // Pressing Down from category chip with 0 visible filtered grid items must NOT crash.
+            catChip.performKeyInput { pressKey(Key.DirectionDown) }
+            waitForIdle()
+        }
+    }
+
+    @Test
+    fun plexLibraryBodyContainerEntryFocusRequesterSurvivesRecyclingHomePill() = withTestStore { store ->
+        runComposeUiTest {
+            val host = RecordingArtworkHost()
+            val entryFocus = FocusRequester()
+            val sections = (1..20).map { idx ->
+                PlexLibrarySection(key = "sec-$idx", title = "Library Section $idx", type = "movie")
+            }
+            val state = MainUiState(
+                isTvDevice = true,
+                plex = PlexUiState(
+                    isConfigured = true,
+                    serverName = "Living Room Plex",
+                    serverMachineId = "machine-1",
+                    activeBaseUrl = "https://plex.example.com",
+                    homeUsersHydrated = true,
+                    sections = sections,
+                ),
+            )
+            val homeLabel = runBlocking { getString(Res.string.plex_tab_home) }
+
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalPlatformArtworkHost provides host,
+                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                ) {
+                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            Box(Modifier.size(width = 480.dp, height = 640.dp)) {
+                                PlexLibraryBody(
+                                    state = state,
+                                    viewModel = store,
+                                    imageLoader = host.defaultImageLoader(),
+                                    retryGeneration = 0,
+                                    isPhoneCompact = false,
+                                    focusRestore = rememberSaveableTvFocusRestoreScope(),
+                                    entryFocusRequester = entryFocus,
+                                    upFocusRequester = null,
+                                    navigationFocusRequester = null,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithText(homeLabel).assertIsDisplayed()
+            // Scroll the section LazyRow far right so plex_sec_home is recycled out of composition.
+            onAllNodes(hasScrollAction())[0].performScrollToNode(hasText("Library Section 20"))
+            waitForIdle()
+            onNodeWithText(homeLabel).assertDoesNotExist()
+            // Container-attached entryFocusRequester remains initialized and focusable without crashing.
+            val focused = runOnIdle { entryFocus.requestFocus() }
+            assertTrue(focused)
+            waitForIdle()
+        }
+    }
+
+    // ==================== UI-PB-P1-10: VodDownloadsBody Fail-Closed ====================
+
+    @Test
+    fun vodDownloadsBodyFailsClosedWhenStateIsNullOrMutationRestricted() = runComposeUiTest {
+        val prevLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.ENGLISH)
+            val host = RecordingArtworkHost()
+            val completed = sampleDownload("dl-1", VodDownloadEntity.STATUS_COMPLETED)
+            val paused = sampleDownload("dl-2", VodDownloadEntity.STATUS_PAUSED, title = "Dune Part Two")
+            val downloading = sampleDownload("dl-3", VodDownloadEntity.STATUS_DOWNLOADING, title = "Oppenheimer")
+
+            // Pure policy helpers fail closed when state == null or mutation restricted.
+            assertFalse(canMutateOfflineDownload(paused, null))
+            assertFalse(canDeleteOrPauseOfflineDownload(completed, null))
+            val lockedState = MainUiState(
+                parent = ParentRules(enabled = true, unlocked = false),
+                plex = PlexUiState(isConfigured = true),
+            )
+            assertTrue(lockedState.isMutationRestricted)
+            assertFalse(canMutateOfflineDownload(paused, lockedState))
+            assertFalse(canDeleteOrPauseOfflineDownload(completed, lockedState))
+            val adultState = MainUiState(
+                parent = ParentRules(enabled = false),
+                plex = PlexUiState(isConfigured = true),
+            )
+            assertTrue(canMutateOfflineDownload(paused, adultState))
+            assertTrue(canDeleteOrPauseOfflineDownload(completed, adultState))
+
+            val playOfflineLabel = runBlocking { getString(Res.string.vod_download_play_offline) }
+            val deleteLabel = runBlocking { getString(Res.string.common_delete) }
+            val pauseLabel = runBlocking { getString(Res.string.vod_download_pause) }
+            val resumeLabel = runBlocking { getString(Res.string.vod_download_resume) }
+
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides false,
+                    LocalPlatformArtworkHost provides host,
+                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                ) {
+                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.size(width = 800.dp, height = 720.dp)) {
+                            VodDownloadsBody(
+                                downloads = listOf(completed, paused, downloading),
+                                imageLoader = host.defaultImageLoader(),
+                                state = null,
+                                onPause = {},
+                                onResume = {},
+                                onPlayOffline = {},
+                                onDelete = {},
+                            )
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithText(playOfflineLabel).assertIsDisplayed()
+            onNodeWithText(deleteLabel).assertDoesNotExist()
+            onNodeWithText(pauseLabel).assertDoesNotExist()
+            onNodeWithText(resumeLabel).assertDoesNotExist()
+        } finally {
+            Locale.setDefault(prevLocale)
+        }
+    }
+
+    // ==================== UI-PB-P1-12: PlexFindSubtitles & PlexDetailDialog Cache Scope ====================
+
+    @Test
+    fun plexFindSubtitlesUsesActiveLocaleBlocksDismissWhileBusyFocusesConfirmAndPreservesOffersOnError() = runComposeUiTest {
+        val prevLocale = Locale.getDefault()
+        try {
+            // Host JVM default is ENGLISH, while active Dialbird theme locale is FRENCH -> expects "fra".
+            Locale.setDefault(Locale.ENGLISH)
+            val searchLabel = runBlocking { getString(Res.string.common_search) }
+            val closeLabel = runBlocking { getString(Res.string.common_close) }
+            val cancelLabel = runBlocking { getString(Res.string.common_cancel) }
+            val confirmLabel = runBlocking { getString(Res.string.common_confirm) }
+            val unavailableLabel = runBlocking { getString(Res.string.plex_sub_unavailable) }
+
+            val searchedLanguages = mutableListOf<String>()
+            val searchGate = CompletableDeferred<List<PlexSubtitleOption<String>>>()
+            val attachGate = CompletableDeferred<Pair<PlexMediaItem, Long>>()
+            var dismissCount = 0
+
+            val opt1 = PlexSubtitleOption(
+                payload = "sub-alpha",
+                stableKey = "k-alpha",
+                provider = "OpenSubtitles",
+                title = "Sub Alpha",
+                language = "fra",
+                codec = "srt",
+                forced = false,
+                hearingImpaired = false,
+            )
+            val opt2 = PlexSubtitleOption(
+                payload = "sub-beta",
+                stableKey = "k-beta",
+                provider = "OpenSubtitles",
+                title = "Sub Beta",
+                language = "fra",
+                codec = "srt",
+                forced = false,
+                hearingImpaired = false,
+            )
+
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                ) {
+                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.FRENCH) {
+                        ProvidePlatformBackHost {
+                            PlexSubtitleDialogCore(
+                                title = "Find subtitles",
+                                onSearch = { lang, _, _ ->
+                                    searchedLanguages += lang
+                                    searchGate.await()
+                                },
+                                onAttach = { attachGate.await() },
+                                onAdded = { _, _ -> },
+                                onDismiss = { dismissCount++ },
+                            )
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+
+            // Search uses active Dialbird locale ("fra") rather than Locale.getDefault() ("eng").
+            onNodeWithText(searchLabel).performClick()
+            waitForIdle()
+            assertEquals(listOf("fra"), searchedLanguages)
+            // While busy, dismiss is blocked: Close and Cancel are disabled.
+            onNodeWithText(closeLabel).assertIsNotEnabled()
+            onNodeWithText(cancelLabel).assertIsNotEnabled()
+            onNodeWithText(cancelLabel).performClick()
+            waitForIdle()
+            assertEquals(0, dismissCount)
+
+            searchGate.complete(listOf(opt1, opt2))
+            waitForIdle()
+            onNodeWithText("Sub Alpha", substring = true).assertIsDisplayed()
+            onNodeWithText("Sub Beta", substring = true).assertIsDisplayed()
+
+            // Entering confirmation view moves TV focus to Confirm button.
+            onNodeWithText("Sub Alpha", substring = true).performClick()
+            waitForIdle()
+            onNodeWithText(confirmLabel).assertIsFocused()
+
+            // Confirm starts in-flight mutation; busy blocks dismiss; failure preserves both offers.
+            onNodeWithText(confirmLabel).performClick()
+            waitForIdle()
+            onNodeWithText(closeLabel).assertIsNotEnabled()
+            onNodeWithText(cancelLabel).assertIsNotEnabled()
+            attachGate.completeExceptionally(IllegalStateException("Plex server timeout"))
+            waitForIdle()
+
+            onNodeWithText(unavailableLabel).assertIsDisplayed()
+            onNodeWithText("Sub Alpha", substring = true).assertIsDisplayed()
+            onNodeWithText("Sub Beta", substring = true).assertIsDisplayed()
+            assertEquals(0, dismissCount)
+        } finally {
+            Locale.setDefault(prevLocale)
+        }
+    }
+
+    @Test
+    fun plexFindSubtitlesStableKeysDeduplicateWithoutIndexSuffix() {
+        val items = listOf("a|srt", "b|srt", "a|srt")
+        val keyed = assignStableSubtitleKeys(items) { it }
+        assertEquals(listOf("a|srt", "b|srt", "a|srt#2"), keyed.map { it.first })
+        // Reordering unique items preserves each item's exact domain key.
+        val reordered = assignStableSubtitleKeys(listOf("b|srt", "a|srt")) { it }.toMap()
+        assertEquals("b|srt", reordered.keys.first())
+        assertTrue("a|srt" in reordered.keys)
+    }
+
+    @Test
+    fun plexDetailDialogScopesArtworkCacheKeyByProfileAndPreservesR3AutoSubtitlesDefault() = withTestStore { store ->
+        runComposeUiTest {
+            val host = RecordingArtworkHost()
+            val movie = PlexMediaItem(
+                ratingKey = "42",
+                key = "/library/metadata/42",
+                type = "movie",
+                title = "The Matrix",
+                thumb = "/library/metadata/42/thumb/1",
+                media = listOf(
+                    PlexMediaVersion(
+                        id = 1L,
+                        parts = listOf(
+                            PlexMediaPart(
+                                id = 10L,
+                                key = "/library/parts/10/file.mkv",
+                                streams = listOf(
+                                    PlexMediaStream(id = 100L, streamType = 3, codec = "srt", language = "English", languageCode = "eng"),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            val adultPlex = PlexUiState(
+                isConfigured = true,
+                serverName = "Home Plex",
+                serverMachineId = "srv-1",
+                activeBaseUrl = "https://plex.example.com",
+                activeHomeUserUuid = "owner-uuid",
+                artworkScope = "acct-scope",
+                artworkProfileId = "profile-adult",
+            )
+            val kidsPlex = adultPlex.copy(artworkProfileId = "profile-kids", activeHomeUserUuid = "kids-uuid")
+            val expectedKey = plexDetailArtworkCacheKey(adultPlex, movie)
+            assertTrue(expectedKey.startsWith("plex-art:v2:"))
+            assertNotEquals(expectedKey, plexDetailArtworkCacheKey(kidsPlex, movie))
+
+            val playCalls = mutableListOf<Pair<Long?, Boolean>>()
+            val playLabel = runBlocking { getString(Res.string.common_play) }
+            val autoLabel = runBlocking { getString(Res.string.common_auto) }
+
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides false,
+                    LocalPlatformArtworkHost provides host,
+                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                ) {
+                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            PlexDetailDialog(
+                                viewModel = store,
+                                item = movie,
+                                state = MainUiState(plex = adultPlex),
+                                imageLoader = host.defaultImageLoader(),
+                                retryGeneration = 0,
+                                onLoadChildren = {},
+                                onPlay = { _, _, _, _, _, _, subId, autoSubs ->
+                                    playCalls += (subId to autoSubs)
+                                },
+                                onDownload = { _, _ -> },
+                                onToggleSmartRule = { _, _ -> },
+                                onDismiss = {},
+                            )
+                        }
+                    }
+                }
+            }
+            waitUntil(timeoutMillis = 5_000) {
+                host.requests.any { it.data.toString().contains("plex.example.com") }
+            }
+            waitForIdle()
+            // Artwork request uses profile/home-user-scoped PlexOwnership cacheKey (never null).
+            val detailReq = host.requests.firstOrNull { it.data.toString().contains("plex.example.com") }
+            assertNotNull(detailReq)
+            assertEquals(expectedKey, detailReq!!.memoryCacheKey)
+            assertEquals(expectedKey, detailReq.diskCacheKey)
+
+            // R-3 invariant: default Play preserves saved preference (automaticSubtitles = false, selectedSubId = null);
+            // explicitly clicking "Auto" flips automaticSubtitles = true to reset saved preference.
+            onNodeWithText(playLabel).performClick()
+            waitForIdle()
+            assertEquals(listOf<Pair<Long?, Boolean>>(null to false), playCalls)
+
+            val autoNodes = onAllNodesWithText(autoLabel)
+            val autoCount = autoNodes.fetchSemanticsNodes().size
+            assertTrue(autoCount >= 2)
+            // First "Auto" is PlexPlaybackMode.AUTO; last "Auto" is the subtitle selector pill.
+            autoNodes[autoCount - 1].performClick()
+            waitForIdle()
+            onNodeWithText(playLabel).performClick()
+            waitForIdle()
+            assertEquals(listOf<Pair<Long?, Boolean>>(null to false, null to true), playCalls)
+        }
+    }
+
+    // ==================== UI-PB-P2-2: SHA-256 Profile-Scoped Key, Hoisted RETRY_EXTRA_KEY, Jellyfin-Only Eviction ====================
+
+    @Test
+    fun jellyfinCacheAccountKeyUsesSha256AndScopesByProfileId() {
+        val keyA = buildJellyfinCacheAccountKey("profile-a", "https://jf.example.com", "alice")
+        val keyB = buildJellyfinCacheAccountKey("profile-b", "https://jf.example.com", "alice")
+        assertEquals(64, keyA.length)
+        assertTrue(keyA.all { it in '0'..'9' || it in 'a'..'f' })
+        assertNotEquals(keyA, keyB)
+        // Length-prefixed payload prevents delimiter ambiguity.
+        assertNotEquals(
+            buildJellyfinCacheAccountKey("p", "a:b", "c"),
+            buildJellyfinCacheAccountKey("p", "a", "b:c"),
+        )
+    }
+
+    @Test
+    fun vodPosterArtworkEvictsJellyfinCacheOnlyForJellyfinDecodeFailuresAndUsesSharedRetryExtraKey() = runComposeUiTest {
+        val host = RecordingArtworkHost(failWithDecodeError = true)
+        val plexKey = "plex-art:v2:plex-hash"
+        val jfKey = "jf4:deadbeef:item1:Primary:280"
+        val terminalErrors = AtomicInteger(0)
+
+        setContent {
+            CompositionLocalProvider(
+                LocalPlatformArtworkHost provides host,
+                LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+            ) {
+                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    Row(Modifier.size(width = 240.dp, height = 160.dp)) {
+                        VodPosterArtwork(
+                            title = "Plex Movie",
+                            posterUrl = "https://plex.example.com/poster.jpg",
+                            imageLoader = host.defaultImageLoader(),
+                            decodeWidthPx = 240,
+                            decodeHeightPx = 360,
+                            cacheKey = plexKey,
+                            retryGeneration = 3,
+                            itemKey = "plex-1",
+                            onTerminalLoadResult = { _, success, _, _ ->
+                                if (!success) terminalErrors.incrementAndGet()
+                            },
+                            isJellyfinArtwork = false,
+                            modifier = Modifier.size(width = 100.dp, height = 150.dp),
+                        )
+                        VodPosterArtwork(
+                            title = "Jellyfin Movie",
+                            posterUrl = "https://jf.example.com/poster.jpg",
+                            imageLoader = host.getOrCreateJellyfinImageLoader(null),
+                            decodeWidthPx = 280,
+                            decodeHeightPx = 420,
+                            cacheKey = jfKey,
+                            retryGeneration = 3,
+                            itemKey = "jf-1",
+                            onTerminalLoadResult = { _, success, _, _ ->
+                                if (!success) terminalErrors.incrementAndGet()
+                            },
+                            isJellyfinArtwork = true,
+                            modifier = Modifier.size(width = 100.dp, height = 150.dp),
+                        )
+                    }
+                }
+            }
+        }
+        waitUntil(timeoutMillis = 5_000) {
+            host.requests.size >= 2 && terminalErrors.get() >= 2
+        }
+        waitForIdle()
+        assertTrue(host.requests.all { it.extras[RETRY_EXTRA_KEY] == 3 })
+        assertTrue(jfKey in host.evictedKeys)
+        assertFalse(plexKey in host.evictedKeys)
+    }
+
+    // ==================== UI-PB-P2-6: Delete Confirmation & Episode Start Over ====================
+
+    @Test
+    fun vodDownloadsBodyRequiresConfirmationDialogBeforeDeletingDownload() = runComposeUiTest {
+        val prevLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.ENGLISH)
+            val host = RecordingArtworkHost()
+            val dl = sampleDownload("dl-confirm", VodDownloadEntity.STATUS_COMPLETED, title = "Interstellar")
+            val deletedIds = mutableListOf<String>()
+            val deleteLabel = runBlocking { getString(Res.string.common_delete) }
+            val cancelLabel = runBlocking { getString(Res.string.common_cancel) }
+
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides false,
+                    LocalPlatformArtworkHost provides host,
+                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                ) {
+                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            Box(Modifier.size(width = 800.dp, height = 600.dp)) {
+                                VodDownloadsBody(
+                                    downloads = listOf(dl),
+                                    imageLoader = host.defaultImageLoader(),
+                                    state = MainUiState(parent = ParentRules(enabled = false)),
+                                    onPause = {},
+                                    onResume = {},
+                                    onPlayOffline = {},
+                                    onDelete = { deletedIds += it },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+
+            // First click opens confirmation dialog and does NOT delete immediately.
+            onNodeWithText(deleteLabel).performClick()
+            waitForIdle()
+            assertTrue(deletedIds.isEmpty())
+            onNode(hasText("2.50 GB", substring = true) and hasAnyAncestor(isDialog())).assertIsDisplayed()
+
+            // Canceling dismisses dialog without deleting.
+            onNode(hasText(cancelLabel) and hasAnyAncestor(isDialog())).performClick()
+            waitForIdle()
+            assertTrue(deletedIds.isEmpty())
+
+            // Re-opening and confirming deletes the download.
+            onNodeWithText(deleteLabel).performClick()
+            waitForIdle()
+            onNode(hasText(deleteLabel) and hasAnyAncestor(isDialog())).performClick()
+            waitForIdle()
+            assertEquals(listOf("dl-confirm"), deletedIds)
+        } finally {
+            Locale.setDefault(prevLocale)
+        }
+    }
+
+    @Test
+    fun jellyfinEpisodeCardExposesStartOverAlongsideResume() = runComposeUiTest {
+        val prevLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.ENGLISH)
+            val host = RecordingArtworkHost()
+            val startOverLabel = runBlocking { getString(Res.string.player_start_over) }
+            val resumeLabel = runBlocking { getString(Res.string.vod_resume) }
+
+            val jfSeries = JellyfinItem(id = "ser-1", name = "Severance", type = "Series")
+            val jfSeason = JellyfinItem(id = "sea-1", name = "Season 1", type = "Season")
+            val jfEpisode = JellyfinItem(
+                id = "ep-1",
+                name = "Good News About Hell",
+                type = "Episode",
+                seasonNumber = 1,
+                episodeNumber = 1,
+                runTimeTicks = 3_600_000L * 10_000L,
+                playbackPositionTicks = 600_000L * 10_000L,
+            )
+            val jfStartOverCalls = mutableListOf<Boolean>()
+
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides false,
+                    LocalPlatformArtworkHost provides host,
+                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                ) {
+                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            JellyfinDetailDialog(
+                                item = jfSeries,
+                                serverUrl = "https://jf.example.com",
+                                cacheAccountKey = "acct",
+                                imageLoader = host.getOrCreateJellyfinImageLoader(null),
+                                seasons = listOf(jfSeason),
+                                selectedSeasonId = "sea-1",
+                                episodes = listOf(jfEpisode),
+                                isLoading = false,
+                                onSelectSeason = {},
+                                onPlayItem = { _, _, _, startOver -> jfStartOverCalls += startOver },
+                                onDismiss = {},
+                            )
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+            assertTrue(onAllNodesWithText(resumeLabel).fetchSemanticsNodes().isNotEmpty())
+            onNodeWithText(startOverLabel).assertIsDisplayed().performClick()
+            waitForIdle()
+            assertEquals(listOf(true), jfStartOverCalls)
+        } finally {
+            Locale.setDefault(prevLocale)
+        }
+    }
+
+    @Test
+    fun iptvVodEpisodeCardExposesStartOverAlongsideResume() = runComposeUiTest {
+        val prevLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.ENGLISH)
+            val host = RecordingArtworkHost()
+            val startOverLabel = runBlocking { getString(Res.string.player_start_over) }
+            val resumeLabel = runBlocking { getString(Res.string.vod_resume) }
+
+            val vodSeriesItem = VodCatalogItem(
+                id = "vod-ser-1",
+                sourceId = "src-1",
+                kind = VodKind.SERIES,
+                title = "Andor",
+                categoryId = "cat-1",
+                categoryName = "Drama",
+            )
+            val vodEp = VodEpisodeItem(
+                id = "vod-ep-1",
+                seasonNumber = 1,
+                episodeNumber = 1,
+                title = "Kassa",
+                durationSec = 2400,
+            )
+            val vodDetail = VodDetailInfo(
+                item = vodSeriesItem,
+                seasons = mapOf(1 to listOf(vodEp)),
+            )
+            val vodProgress = mapOf(
+                PlaybackProgressEntity.buildKey("iptv_vod", "vod-ep-1") to PlaybackProgressEntity(
+                    itemKey = PlaybackProgressEntity.buildKey("iptv_vod", "vod-ep-1"),
+                    itemType = "iptv_vod",
+                    itemId = "vod-ep-1",
+                    title = "Kassa",
+                    positionMs = 120_000L,
+                    durationMs = 2_400_000L,
+                    updatedAtEpochMs = 1_000L,
+                ),
+            )
+            val vodStartOverCalls = mutableListOf<Boolean>()
+
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides false,
+                    LocalPlatformArtworkHost provides host,
+                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                ) {
+                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            IptvVodDetailDialog(
+                                detail = vodDetail,
+                                imageLoader = host.defaultImageLoader(),
+                                isLoading = false,
+                                progressByKey = vodProgress,
+                                onPlayMovie = {},
+                                onPlayEpisode = { _, _, _, startOver -> vodStartOverCalls += startOver },
+                                onDismiss = {},
+                            )
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+            assertTrue(onAllNodesWithText(resumeLabel).fetchSemanticsNodes().isNotEmpty())
+            onNodeWithText(startOverLabel).assertIsDisplayed().performClick()
+            waitForIdle()
+            assertEquals(listOf(true), vodStartOverCalls)
+        } finally {
+            Locale.setDefault(prevLocale)
+        }
+    }
+}

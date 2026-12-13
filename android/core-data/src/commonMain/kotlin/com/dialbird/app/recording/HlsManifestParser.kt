@@ -301,8 +301,15 @@ object HlsManifestParser {
         var protectionSchemes: String? = null
 
         var relativeDiscontinuitySeq = 0
+        val activeKeysByFormat = LinkedHashMap<String, HlsEncryptionKey>()
         var currentKey: HlsEncryptionKey? = null
         var currentInitSegment: HlsInitSegment? = null
+
+        fun refreshCurrentKeyAndProtection() {
+            currentKey = activeKeysByFormat["identity"] ?: activeKeysByFormat.values.firstOrNull()
+            val activeDrm = activeKeysByFormat.values.firstOrNull { isDrmProtectedKey(it) }
+            protectionSchemes = activeDrm?.let { it.keyFormat ?: it.method }
+        }
 
         var pendingDurationUs: Long? = null
         var pendingTitle = ""
@@ -359,10 +366,17 @@ object HlsManifestParser {
                 }
                 line.startsWith(TAG_KEY) -> {
                     val attrs = parseAttributes(line.removePrefix(TAG_KEY))
-                    val parsed = parseKeyAttributes(attrs, baseUri)
-                    currentKey = parsed
-                    if (parsed != null && isDrmProtectedKey(parsed)) {
-                        protectionSchemes = parsed.keyFormat ?: parsed.method
+                    val method = attrs["METHOD"]?.trim()?.uppercase().orEmpty()
+                    if (method == "NONE") {
+                        activeKeysByFormat.clear()
+                        refreshCurrentKeyAndProtection()
+                    } else {
+                        val parsed = parseKeyAttributes(attrs, baseUri)
+                        if (parsed != null) {
+                            val fmtKey = parsed.keyFormat?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "identity"
+                            activeKeysByFormat[fmtKey] = parsed
+                            refreshCurrentKeyAndProtection()
+                        }
                     }
                 }
                 line.startsWith(TAG_MAP) -> {
@@ -401,7 +415,7 @@ object HlsManifestParser {
                     // Other tags (#EXT-X-VERSION, #EXT-X-PART, #EXT-X-SERVER-CONTROL, etc.) or comments.
                 }
                 else -> {
-                    val durationUs = pendingDurationUs ?: 0L
+                    val durationUs = pendingDurationUs ?: continue
                     val resolvedUrl = resolveUri(baseUri, line)
                     val br = pendingByteRange
                     val byteRangeOffset: Long
@@ -548,21 +562,12 @@ object HlsManifestParser {
             val value: String
             if (raw[i] == '"') {
                 i++
-                val sb = StringBuilder()
-                while (i < n) {
-                    val c = raw[i]
-                    if (c == '\\' && i + 1 < n) {
-                        sb.append(raw[i + 1])
-                        i += 2
-                    } else if (c == '"') {
-                        i++
-                        break
-                    } else {
-                        sb.append(c)
-                        i++
-                    }
+                val startVal = i
+                while (i < n && raw[i] != '"') {
+                    i++
                 }
-                value = sb.toString()
+                value = raw.substring(startVal, i)
+                if (i < n && raw[i] == '"') i++
                 while (i < n && raw[i] != ',') i++
             } else {
                 val commaIdx = raw.indexOf(',', i)

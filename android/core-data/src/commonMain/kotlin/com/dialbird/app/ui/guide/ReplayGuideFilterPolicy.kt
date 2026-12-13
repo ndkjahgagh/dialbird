@@ -19,10 +19,12 @@ object ReplayGuideFilterPolicy {
         isCatchupAvailable: (ChannelEntity, EpgProgramEntity, Long) -> Boolean,
     ): ReplayFilterResult {
         if (channels.isEmpty()) return ReplayFilterResult(emptyList(), emptyMap())
+        val seenIds = HashSet<String>(channels.size)
         val keptChannels = ArrayList<ChannelEntity>()
         val keptPrograms = LinkedHashMap<String, List<EpgProgramEntity>>()
         for (ch in channels) {
             if (!ch.hasCatchup) continue
+            if (!seenIds.add(ch.channelId)) continue
             val eligible = programsByChannelId[ch.channelId]
                 .orEmpty()
                 .filter { prog -> isCatchupAvailable(ch, prog, nowEpochSec) }
@@ -48,9 +50,27 @@ object ReplayGuideFilterPolicy {
         minStep: Int,
         maxStep: Int,
     ): Int {
-        val diff = programStartSec - slotFloorSec
-        var q = diff / 1800L
-        if (diff < 0L && q * 1800L != diff) q--
-        return q.toInt().coerceIn(minStep, maxStep)
+        val lo = minOf(minStep, maxStep).toLong()
+        val hi = maxOf(minStep, maxStep).toLong()
+        // Compute floor division safely in Long space before clamping and converting to Int (P1-47).
+        val q = floorDivSafe(programStartSec, slotFloorSec, 1800L)
+        return q.coerceIn(lo, hi).toInt()
+    }
+
+    private fun floorDivSafe(a: Long, b: Long, divisor: Long): Long {
+        // Avoid Long overflow on (a - b) when epochs are extreme.
+        val qa = floorDiv(a, divisor)
+        val qb = floorDiv(b, divisor)
+        val ra = a - qa * divisor
+        val rb = b - qb * divisor
+        val remDiff = ra - rb
+        return (qa - qb) + if (remDiff < 0L) -1L else 0L
+    }
+
+    private fun floorDiv(x: Long, d: Long): Long {
+        var q = x / d
+        val r = x - q * d
+        if (r < 0L) q--
+        return q
     }
 }

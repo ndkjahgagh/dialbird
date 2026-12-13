@@ -1,0 +1,345 @@
+import SwiftUI
+import DialbirdCore
+
+struct JellyfinAuthSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var serverUrl = ""
+    @State private var username = ""
+    @State private var password = ""
+
+    var body: some View {
+        let jf = model.uiState.jellyfin
+        NavigationStack {
+            Form {
+                if jf.isConfigured {
+                    Text("\(jf.serverName) · \(jf.username)")
+                    Button(model.loc("settings_jellyfin_disconnect_btn"), role: .destructive) {
+                        model.store.disconnectJellyfin()
+                        dismiss()
+                    }
+                } else {
+                    TextField("http://jellyfin.local:8096", text: $serverUrl).autocorrectionDisabled()
+                    TextField(model.loc("source_field_username"), text: $username).autocorrectionDisabled()
+                    SecureField(model.loc("source_field_password"), text: $password)
+                    Button(model.loc("settings_jellyfin_get_code_btn")) {
+                        model.store.startJellyfinQuickConnect(rawServerUrl: serverUrl)
+                    }
+                    if !jf.quickConnectCode.isEmpty {
+                        Text("\(model.loc("settings_jellyfin_quick_connect_tab")): \(jf.quickConnectCode)").font(.headline)
+                    }
+                    Button(model.loc("settings_jellyfin_sign_in_btn")) {
+                        model.store.signInJellyfinWithPassword(rawServerUrl: serverUrl, username: username, password: password)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    if let err = jf.authError {
+                        Text(err).foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle(model.loc("jellyfin_label"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.loc("common_close")) { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+
+struct TmdbSettingsSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var tokenInput = ""
+
+    var body: some View {
+        let st = model.uiState
+        NavigationStack {
+            Form {
+                Section(model.loc("settings_tmdb_title")) {
+                    Text(model.loc("settings_tmdb_disclaimer"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    SecureField(
+                        st.tmdbConfigured ? model.loc("settings_tmdb_token_saved_hint") : model.loc("settings_tmdb_token_placeholder"),
+                        text: $tokenInput
+                    )
+                    Button(model.loc("common_save")) {
+                        model.setTmdbReadToken(tokenInput)
+                        dismiss()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if st.tmdbConfigured {
+                        Button(model.loc("settings_tmdb_clear_btn"), role: .destructive) {
+                            model.setTmdbReadToken("")
+                            tokenInput = ""
+                            dismiss()
+                        }
+                    }
+                }
+            }
+            .navigationTitle(model.loc("settings_tmdb_title"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.loc("common_close")) { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+
+struct PlexAuthSettingsSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    PlexQuickSignInCard(showManualSetupOption: true)
+                    if model.uiState.plex.isConfigured {
+                        HStack(spacing: 12) {
+                            Button(model.loc("plex_race_route_btn")) {
+                                model.racePlexEndpoints(forceRefresh: true)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            Button(model.loc("settings_plex_disconnect_btn"), role: .destructive) {
+                                model.disconnectPlex()
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                }
+                .padding(20)
+            }
+            .navigationTitle(model.loc("settings_plex_sign_in_btn"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.loc("common_close")) { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+
+struct PlexSmbSettingsSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var allowDirect = true
+    @State private var hostOverride = ""
+    @State private var username = ""
+    @State private var password = ""
+    @State private var domain = ""
+    @State private var allowUnencrypted = false
+    @State private var newPrefix = ""
+    @State private var newShare = ""
+    @State private var newSubdir = ""
+    @State private var testResultMessage = ""
+    @State private var testSucceeded = false
+    @State private var isTesting = false
+
+    var body: some View {
+        let plex = model.uiState.plex
+        NavigationStack {
+            Form {
+                Section(model.loc("settings_plex_smb_title")) {
+                    Toggle(model.loc("settings_plex_smb_allow_direct_title"), isOn: $allowDirect)
+                    TextField(model.loc("settings_plex_smb_host_label"), text: $hostOverride)
+                    TextField(model.loc("settings_plex_smb_username_label"), text: $username)
+                    SecureField(model.loc("settings_plex_smb_password_label"), text: $password)
+                    TextField(model.loc("settings_plex_smb_domain_label"), text: $domain)
+                    Toggle(model.loc("settings_plex_smb_fallback_title"), isOn: $allowUnencrypted)
+                }
+
+                Section(model.loc("settings_plex_smb_mappings_title", Int64(plex.smbMappings.count))) {
+                    ForEach(plex.smbMappings, id: \.id) { mapping in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(mapping.serverPathPrefix)
+                                    .font(DialbirdTheme.font(13, weight: .semibold))
+                                let subdirPart = mapping.smbSubdir.isEmpty ? "" : "/\(mapping.smbSubdir)"
+                                Text("smb://\(mapping.smbShare)\(subdirPart)")
+                                    .font(DialbirdTheme.font(12))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(role: .destructive) {
+                                let key = mapping.id.isEmpty ? mapping.serverPathPrefix : mapping.id
+                                model.removePlexSmbMapping(key)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                        }
+                    }
+
+                    TextField(model.loc("settings_plex_smb_prefix_label"), text: $newPrefix)
+                    TextField(model.loc("settings_plex_smb_share_label"), text: $newShare)
+                    TextField(model.loc("settings_plex_smb_subdir_label"), text: $newSubdir)
+                    Button(model.loc("settings_plex_smb_add_mapping_btn")) {
+                        let cleanPrefix = newPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleanShare = newShare.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleanSubdir = newSubdir.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !cleanPrefix.isEmpty, !cleanShare.isEmpty else { return }
+                        model.upsertPlexSmbMapping(
+                            PlexSmbPathMapping(
+                                serverPathPrefix: cleanPrefix,
+                                smbShare: cleanShare,
+                                smbSubdir: cleanSubdir,
+                                id: cleanPrefix
+                            )
+                        )
+                        newPrefix = ""
+                        newShare = ""
+                        newSubdir = ""
+                    }
+                    .disabled(
+                        newPrefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                        newShare.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                }
+
+                Section {
+                    Button {
+                        saveAndTestRoute(plex: plex)
+                    } label: {
+                        HStack {
+                            Text(model.loc("settings_plex_smb_save_btn"))
+                            if isTesting {
+                                Spacer()
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isTesting)
+
+                    if !testResultMessage.isEmpty {
+                        Text(testResultMessage)
+                            .font(DialbirdTheme.font(12, weight: .medium))
+                            .foregroundStyle(testSucceeded ? .green : .red)
+                    }
+                }
+            }
+            .navigationTitle(model.loc("settings_plex_smb_title"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.loc("common_close")) { dismiss() }
+                }
+            }
+            .onAppear {
+                allowDirect = plex.allowSmbDirectPath
+                hostOverride = plex.smbHostOverride
+                username = plex.smbUsername
+                domain = plex.smbDomain
+                allowUnencrypted = plex.smbAllowUnencryptedSmb2Fallback
+            }
+        }
+    }
+
+    private func saveAndTestRoute(plex: PlexUiState) {
+        model.updatePlexSmbCredentials(
+            allowSmbDirectPath: allowDirect,
+            smbHostOverride: hostOverride,
+            smbUsername: username,
+            smbPassword: password,
+            keepExistingPassword: password.isEmpty && plex.hasSmbPassword,
+            smbDomain: domain,
+            smbAllowUnencryptedSmb2Fallback: allowUnencrypted
+        )
+        password = ""
+        model.racePlexEndpoints(forceRefresh: true)
+
+        let shareToTest = newShare.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (plex.smbMappings.first?.smbShare ?? "")
+            : newShare.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !shareToTest.isEmpty else {
+            testSucceeded = true
+            testResultMessage = model.loc("common_saved")
+            return
+        }
+
+        let cfgBox = UncheckedSendable(value: model.store.plexSecretStore.getPlexConfig())
+        let activeBaseUrl = plex.activeBaseUrl
+        isTesting = true
+        Task { @MainActor in
+            let res = await Task.detached(priority: .userInitiated) {
+                AppleSmbClient.shared.testPlexSmbShare(
+                    plexConfig: cfgBox.value,
+                    activeBaseUrl: activeBaseUrl,
+                    shareName: shareToTest
+                )
+            }.value
+            isTesting = false
+            testSucceeded = res.ok
+            testResultMessage = res.detail
+        }
+    }
+}
+
+
+struct PlexHomeSwitchSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var pinChallengeUser: PlexHomeUser?
+
+    var body: some View {
+        let plex = model.uiState.plex
+        NavigationStack {
+            List {
+                Section(model.loc("plex_home_users_label")) {
+                    ForEach(plex.homeUsers, id: \.uuid) { user in
+                        Button {
+                            if user.protected {
+                                pinChallengeUser = user
+                            } else {
+                                Task {
+                                    let ok = await model.switchPlexHomeUser(userUuid: user.uuid, pin: nil)
+                                    if ok { dismiss() }
+                                }
+                            }
+                        } label: {
+                            HStack {
+                                Text(user.title)
+                                if user.protected {
+                                    Image(systemName: "lock.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if user.uuid == plex.activeHomeUserUuid {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(model.loc("settings_plex_switch_user_btn"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.loc("common_close")) { dismiss() }
+                }
+            }
+            .onAppear {
+                model.loadPlexHomeUsers()
+            }
+            .sheet(isPresented: Binding(
+                get: { pinChallengeUser != nil },
+                set: { if !$0 { pinChallengeUser = nil } }
+            )) {
+                if let user = pinChallengeUser {
+                    PlexHomePinSheet(user: user)
+                }
+            }
+        }
+    }
+}

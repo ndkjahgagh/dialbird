@@ -1,9 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="demo_try">Essayer</string>
     <string name="demo_title">Démo Dialbird</string>
     <string name="demo_info">Découvrez le guide et lancez une courte vidéo hors ligne. Vos réglages et votre historique restent inchangés.</string>
     <string name="demo_source">Source de démonstration · 1 chaîne</string>
-    <string name="demo_channel">01   Dialbird Nature</string>
+    <string name="demo_channel">01 · Dialbird Nature</string>
     <string name="demo_summary">Des oiseaux survolent un lac de montagne au coucher du soleil.</string>
     <string name="demo_clip">Crépuscule sur le lac</string>
     <string name="demo_error">Impossible de lire la vidéo de démonstration.</string>

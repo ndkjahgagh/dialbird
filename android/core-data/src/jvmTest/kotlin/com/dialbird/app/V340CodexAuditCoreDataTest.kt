@@ -189,8 +189,10 @@ class V340CodexAuditCoreDataTest {
             val result = repo.syncEpgOnlyEnabledSources()
             val actual = db.epgProgramDao().getProgramsForSourceChannelInWindow(src.id, "shared", start - 1, stop + 7_200)
             assertTrue(result.errorMessages.isNotEmpty())
+            // P1-39: Higher-priority refreshed feed supersedes overlapping legacy/lower-priority slot (eliminating
+            // duplicate coincident guide entries) while preserving non-overlapping rows from the failed feed.
             assertEquals(
-                setOf("Refreshed show", "Coincident show from failed feed", "Later show from failed feed"),
+                setOf("Refreshed show", "Later show from failed feed"),
                 actual.map { it.title }.toSet(),
             )
             assertEquals("New metadata", actual.single { it.title == "Refreshed show" }.description)
@@ -282,7 +284,7 @@ class V340CodexAuditCoreDataTest {
         }
     }
 
-    // D05 & D24: M3U failover resets rawCount/validators and persists provisional counts inside Pass 1 commit
+    // D05 & D24: M3U transient retry resets rawCount and persists provisional counts atomically even when Pass 2 EPG fails
     @Test
     fun d05AndD24ResetReadCountAndSaveProvisionalCountsAtomically() = runTest {
         val dir = Files.createTempDirectory("dialbird-d05").toFile()
@@ -298,33 +300,62 @@ class V340CodexAuditCoreDataTest {
                 classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
             )
             db.playlistSourceDao().upsert(src)
-            secretsStore.setSecrets(src.id, SourceSecrets(playlistUrl = "https://primary.example.com/list.m3u"))
+            secretsStore.setSecrets(
+                src.id,
+                SourceSecrets(
+                    playlistUrl = "https://primary.example.com/list.m3u",
+                    epgUrl = "https://primary.example.com/guide.xml",
+                ),
+            )
 
+            var playlistAttempts = 0
+            var epgAttempts = 0
             val repo = SyncRepository(
                 db = db,
                 secretProvider = secretsStore,
                 httpClient = testHttpClient { req ->
-                    okResponse(
-                        req,
-                        """
-                        #EXTM3U
-                        #EXTINF:-1 tvg-id="ch1" group-title="News",News One
-                        https://stream.example.com/live1.ts
-                        #EXTINF:-1 tvg-id="ch2" group-title="Sports",Sports One
-                        https://stream.example.com/live2.ts
-                        """.trimIndent(),
-                        headers = mapOf("ETag" to "\"v2\"", "Last-Modified" to "Tue, 08 Dec 2026 10:00:00 GMT"),
-                    )
+                    val path = req.url.encodedPath
+                    if (path.endsWith("/guide.xml")) {
+                        epgAttempts++
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(503)
+                            .message("Service Unavailable")
+                            .body("epg down".toResponseBody("text/plain".toMediaType()))
+                            .build()
+                    } else {
+                        playlistAttempts++
+                        if (playlistAttempts == 1) {
+                            throw java.io.EOFException("unexpected end of stream")
+                        }
+                        okResponse(
+                            req,
+                            """
+                            #EXTM3U
+                            #EXTINF:-1 tvg-id="ch1" group-title="News",News One
+                            https://stream.example.com/live1.ts
+                            #EXTINF:-1 tvg-id="ch2" group-title="Sports",Sports One
+                            https://stream.example.com/live2.ts
+                            """.trimIndent(),
+                            headers = mapOf("ETag" to "\"v2\"", "Last-Modified" to "Tue, 08 Dec 2026 10:00:00 GMT"),
+                        )
+                    }
                 },
                 guideHealthStore = healthStore,
             )
 
             val summary = repo.syncAllEnabledSources()
             assertEquals(1, summary.syncedSources)
+            assertTrue(playlistAttempts >= 2, "Expected transient retry after EOFException")
+            assertTrue(epgAttempts >= 1, "Expected Pass 2 EPG attempt")
+            assertTrue(summary.errorMessages.isNotEmpty(), "Expected Pass 2 EPG failure warning")
             val updated = db.playlistSourceDao().getById(src.id)!!
+            // rawCount must reset on retry (2, not accumulated) and provisional counts survive Pass 2 EPG error.
             assertEquals(2, updated.lastSyncReadCount)
             assertEquals(2, updated.lastSyncChannelCount)
             assertEquals("\"v2\"", updated.playlistEtag)
+            assertTrue(updated.lastSyncError.contains("503"))
         } finally {
             db.close()
             dir.deleteRecursively()

@@ -9,8 +9,10 @@ enum class AppThemeMode(val prefValue: String) {
     ;
 
     companion object {
-        fun fromPref(raw: String?, isTvDefault: Boolean): AppThemeMode =
-            entries.firstOrNull { it.prefValue.equals(raw, ignoreCase = true) }
+        fun fromPref(raw: String?, isTvDefault: Boolean): AppThemeMode {
+            val clean = raw?.trim()
+            return entries.firstOrNull { it.prefValue.equals(clean, ignoreCase = true) }
                 ?: if (isTvDefault) DARK_OLED else SYSTEM
+        }
     }
 }

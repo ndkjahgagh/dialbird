@@ -1,11 +1,15 @@
 package com.dialbird.app.vod
 
+import com.dialbird.app.data.BoundedLruCache
+import com.dialbird.app.data.ingest.HttpBufferedResponse
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.plex.PlexMarker
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -13,6 +17,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okio.Path
 
 /**
  * Backward-compatible metadata envelope stored inside existing Room v10
@@ -47,6 +52,24 @@ object OfflineDownloadMetadataCodec {
         ratingKnown: Boolean = true,
         serverIdentity: String = "",
         userIdentity: String = "",
+    ): String = encodeWithSerializer(
+        markersJsonOrEmpty = markersJsonOrEmpty,
+        markers = markers,
+        contentRating = contentRating,
+        ratingKnown = ratingKnown,
+        serverIdentity = serverIdentity,
+        userIdentity = userIdentity,
+        serializer = { json.encodeToString(it) },
+    )
+
+    internal fun encodeWithSerializer(
+        markersJsonOrEmpty: String = "[]",
+        markers: List<PlexMarker> = emptyList(),
+        contentRating: String = "",
+        ratingKnown: Boolean = true,
+        serverIdentity: String = "",
+        userIdentity: String = "",
+        serializer: (OfflineDownloadMetadataEnvelope) -> String = { json.encodeToString(it) },
     ): String {
         val resolvedMarkers = if (markers.isNotEmpty()) {
             markers
@@ -61,7 +84,8 @@ object OfflineDownloadMetadataCodec {
             serverIdentity = serverIdentity.trim(),
             userIdentity = userIdentity.trim(),
         )
-        return runCatching { json.encodeToString(envelope) }.getOrDefault("[]")
+        // Fail closed on serialization failure rather than silently wiping ratings/identity to "[]".
+        return serializer(envelope)
     }
 
     fun decode(rawJson: String?): OfflineDownloadMetadataEnvelope {
@@ -109,12 +133,19 @@ object OfflineDownloadMetadataCodec {
 }
 
 /**
- * Process-wide per-download mutex coordinator preventing foreground UI controllers and
- * WorkManager background sync workers (`A06`) from writing the same download artifacts concurrently.
+ * Process-wide per-download mutex, active-transfer control, and concurrent-quota coordinator
+ * preventing foreground UI controllers and WorkManager background sync workers (`A06`) from
+ * colliding on the same download artifacts or split-braining pause/cancel controls.
  */
 object ConcurrentDownloadCoordinator {
+    private class ActiveClaim(
+        var ownerJob: Job? = null,
+        val childLock: Mutex = Mutex(),
+        var active: Boolean = true,
+    )
+
     private class ClaimedKeysContext(
-        val keys: Set<String>,
+        val claims: Map<String, ActiveClaim>,
     ) : AbstractCoroutineContextElement(ClaimedKeysContext) {
         companion object Key : CoroutineContext.Key<ClaimedKeysContext>
     }
@@ -124,14 +155,112 @@ object ConcurrentDownloadCoordinator {
         var waiters: Int = 0,
     )
 
+    private class TransferControlState(
+        var activeJob: Job? = null,
+        var activeResponse: HttpBufferedResponse? = null,
+        var pauseRequested: Boolean = false,
+        var cancelRequested: Boolean = false,
+        var pendingPauseCallers: Int = 0,
+        var pendingCancelCallers: Int = 0,
+        var controlEpoch: Long = 0L,
+    )
+
+    private class QuotaTransferEntry(
+        val paths: Set<Path>,
+        var currentBytes: Long,
+    )
+
+    private class QuotaDirState(
+        var generation: Long = 0L,
+        val transfers: HashMap<String, QuotaTransferEntry> = HashMap(),
+    )
+
+    internal sealed class TransferRegistration {
+        data object Registered : TransferRegistration()
+        data class AlreadyActive(val existingJob: Job) : TransferRegistration()
+        data class Preempted(val cancelled: Boolean) : TransferRegistration()
+    }
+
+    internal data class ControlSignalHandle(
+        val jobToCancel: Job?,
+        val responseToClose: HttpBufferedResponse?,
+        val epoch: Long,
+    )
+
+    internal data class QuotaDirSnapshot(
+        val generation: Long,
+        val allActivePaths: Set<Path>,
+        val otherActiveBytes: Long,
+    )
+
+    private const val MAX_DESCENDANT_TRAVERSAL = 128
+    private const val MAX_CONTROL_EPOCH_HISTORY = 512
+
     private val mapLock = SynchronizedObject()
     private val entries = HashMap<String, MutexEntry>()
 
+    private val transferLock = SynchronizedObject()
+    private val activeTransfers = HashMap<String, TransferControlState>()
+    private val lastControlEpochByKey = BoundedLruCache<String, Long>(64, MAX_CONTROL_EPOCH_HISTORY)
+    private val lastControlWasCancelByKey = BoundedLruCache<String, Boolean>(64, MAX_CONTROL_EPOCH_HISTORY)
+    private var globalControlEpoch: Long = 0L
+
+    private val quotaLock = SynchronizedObject()
+    private val quotaDirs = HashMap<String, QuotaDirState>()
+
     suspend fun <T> withClaim(key: String, block: suspend () -> T): T {
-        val held = currentCoroutineContext()[ClaimedKeysContext]?.keys.orEmpty()
-        if (key in held) {
-            return block()
+        val held = currentCoroutineContext()[ClaimedKeysContext]?.claims.orEmpty()
+        val existingClaim = held[key]
+        if (existingClaim != null) {
+            val curJob = currentCoroutineContext()[Job]
+            val (stillActive, ownerJob) = synchronized(mapLock) {
+                existingClaim.active to existingClaim.ownerJob
+            }
+            if (stillActive) {
+                // Direct same-coroutine reentrancy: exact same Job instance.
+                if (curJob != null && curJob === ownerJob) {
+                    return block()
+                }
+                // Structured child coroutine (e.g. withContext(ioDispatcher), or sibling async/launch
+                // children inside the active claim): serialize on childLock so concurrent child
+                // coroutines cannot bypass mutual exclusion, while structured dispatcher switches
+                // never deadlock. External/escaped scopes (non-descendants) fall through to entry.mutex.
+                val isStructuredChild = when {
+                    ownerJob != null && curJob != null -> isDescendantJob(ownerJob, curJob)
+                    ownerJob == null && curJob == null -> true
+                    else -> false
+                }
+                if (isStructuredChild) {
+                    var ran = false
+                    var nestedResult: T? = null
+                    existingClaim.childLock.withLock {
+                        val activeUnderLock = synchronized(mapLock) { existingClaim.active }
+                        if (activeUnderLock) {
+                            val nestedClaim = ActiveClaim()
+                            try {
+                                nestedResult = withContext(ClaimedKeysContext(held + (key to nestedClaim))) {
+                                    synchronized(mapLock) {
+                                        nestedClaim.ownerJob = currentCoroutineContext()[Job]
+                                    }
+                                    block()
+                                }
+                                ran = true
+                            } finally {
+                                synchronized(mapLock) { nestedClaim.active = false }
+                                withContext(NonCancellable) {
+                                    nestedClaim.childLock.withLock {}
+                                }
+                            }
+                        }
+                    }
+                    if (ran) {
+                        @Suppress("UNCHECKED_CAST")
+                        return nestedResult as T
+                    }
+                }
+            }
         }
+
         val entry = synchronized(mapLock) {
             val e = entries.getOrPut(key) { MutexEntry() }
             e.waiters++
@@ -139,8 +268,19 @@ object ConcurrentDownloadCoordinator {
         }
         return try {
             entry.mutex.withLock {
-                withContext(ClaimedKeysContext(held + key)) {
-                    block()
+                val claim = ActiveClaim()
+                try {
+                    withContext(ClaimedKeysContext(held + (key to claim))) {
+                        synchronized(mapLock) {
+                            claim.ownerJob = currentCoroutineContext()[Job]
+                        }
+                        block()
+                    }
+                } finally {
+                    synchronized(mapLock) { claim.active = false }
+                    withContext(NonCancellable) {
+                        claim.childLock.withLock {}
+                    }
                 }
             }
         } finally {
@@ -152,4 +292,257 @@ object ConcurrentDownloadCoordinator {
             }
         }
     }
+
+    private fun isDescendantJob(ancestor: Job, candidate: Job): Boolean {
+        if (ancestor === candidate) return true
+        val queue = ArrayDeque<Job>()
+        queue.addLast(ancestor)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < MAX_DESCENDANT_TRAVERSAL) {
+            val current = queue.removeFirst()
+            visited++
+            for (child in current.children) {
+                if (child === candidate) return true
+                queue.addLast(child)
+            }
+        }
+        return false
+    }
+
+    internal fun currentControlEpoch(key: String): Long = synchronized(transferLock) {
+        activeTransfers[key]?.controlEpoch ?: lastControlEpochByKey[key] ?: 0L
+    }
+
+    internal fun tryRegisterActiveTransfer(
+        key: String,
+        job: Job?,
+        startEpoch: Long,
+    ): TransferRegistration = synchronized(transferLock) {
+        val state = activeTransfers[key]
+        val latestEpoch = state?.controlEpoch ?: lastControlEpochByKey[key] ?: 0L
+        val curJob = state?.activeJob
+        if (curJob != null && curJob !== job && !curJob.isCompleted) {
+            return@synchronized TransferRegistration.AlreadyActive(curJob)
+        }
+        if (state?.cancelRequested == true || (latestEpoch != startEpoch && lastControlWasCancelByKey[key] == true)) {
+            return@synchronized TransferRegistration.Preempted(cancelled = true)
+        }
+        if (state?.pauseRequested == true || latestEpoch != startEpoch) {
+            return@synchronized TransferRegistration.Preempted(cancelled = false)
+        }
+        val target = state ?: TransferControlState(controlEpoch = latestEpoch).also {
+            activeTransfers[key] = it
+        }
+        target.activeJob = job
+        TransferRegistration.Registered
+    }
+
+    internal fun attachActiveResponse(key: String, response: HttpBufferedResponse): Boolean =
+        synchronized(transferLock) {
+            val state = activeTransfers[key]
+            if (state == null || state.pauseRequested || state.cancelRequested) {
+                false
+            } else {
+                state.activeResponse = response
+                true
+            }
+        }
+
+    internal fun detachActiveResponseIfSame(key: String, response: HttpBufferedResponse) {
+        synchronized(transferLock) {
+            val state = activeTransfers[key] ?: return@synchronized
+            if (state.activeResponse === response) {
+                state.activeResponse = null
+            }
+        }
+    }
+
+    internal fun unregisterActiveTransfer(key: String, job: Job?) {
+        synchronized(transferLock) {
+            val state = activeTransfers[key] ?: return@synchronized
+            if (state.activeJob === job) {
+                state.activeJob = null
+                state.activeResponse = null
+                state.pauseRequested = state.pendingPauseCallers > 0
+                state.cancelRequested = state.pendingCancelCallers > 0
+                pruneTransferStateLocked(key, state)
+            }
+        }
+    }
+
+    internal fun requestPause(key: String): ControlSignalHandle = synchronized(transferLock) {
+        val nextEpoch = ++globalControlEpoch
+        lastControlEpochByKey[key] = nextEpoch
+        val state = activeTransfers.getOrPut(key) { TransferControlState(controlEpoch = nextEpoch) }
+        state.controlEpoch = nextEpoch
+        state.pauseRequested = true
+        state.pendingPauseCallers++
+        if (!state.cancelRequested) {
+            lastControlWasCancelByKey[key] = false
+        }
+        val resp = state.activeResponse
+        state.activeResponse = null
+        ControlSignalHandle(
+            jobToCancel = state.activeJob,
+            responseToClose = resp,
+            epoch = nextEpoch,
+        )
+    }
+
+    internal fun finishPauseRequest(key: String) {
+        synchronized(transferLock) {
+            val state = activeTransfers[key] ?: return@synchronized
+            if (state.pendingPauseCallers > 0) {
+                state.pendingPauseCallers--
+            }
+            if (state.activeJob == null && state.pendingPauseCallers == 0) {
+                state.pauseRequested = false
+                pruneTransferStateLocked(key, state)
+            }
+        }
+    }
+
+    internal fun requestCancel(key: String): ControlSignalHandle = synchronized(transferLock) {
+        val nextEpoch = ++globalControlEpoch
+        lastControlEpochByKey[key] = nextEpoch
+        lastControlWasCancelByKey[key] = true
+        val state = activeTransfers.getOrPut(key) { TransferControlState(controlEpoch = nextEpoch) }
+        state.controlEpoch = nextEpoch
+        state.cancelRequested = true
+        state.pendingCancelCallers++
+        val resp = state.activeResponse
+        state.activeResponse = null
+        ControlSignalHandle(
+            jobToCancel = state.activeJob,
+            responseToClose = resp,
+            epoch = nextEpoch,
+        )
+    }
+
+    internal fun finishCancelRequest(key: String) {
+        synchronized(transferLock) {
+            val state = activeTransfers[key] ?: return@synchronized
+            if (state.pendingCancelCallers > 0) {
+                state.pendingCancelCallers--
+            }
+            if (state.activeJob == null && state.pendingCancelCallers == 0) {
+                state.cancelRequested = false
+                pruneTransferStateLocked(key, state)
+            }
+        }
+    }
+
+    internal fun detachActiveResponseForPreemption(key: String): HttpBufferedResponse? =
+        synchronized(transferLock) {
+            val state = activeTransfers[key] ?: return@synchronized null
+            if (state.activeJob == null) return@synchronized null
+            val nextEpoch = ++globalControlEpoch
+            lastControlEpochByKey[key] = nextEpoch
+            if (!state.cancelRequested) {
+                lastControlWasCancelByKey[key] = false
+            }
+            state.controlEpoch = nextEpoch
+            state.pauseRequested = true
+            val resp = state.activeResponse
+            state.activeResponse = null
+            resp
+        }
+
+    internal fun isPauseRequested(key: String): Boolean = synchronized(transferLock) {
+        activeTransfers[key]?.pauseRequested == true
+    }
+
+    internal fun isCancelRequested(key: String): Boolean = synchronized(transferLock) {
+        activeTransfers[key]?.cancelRequested == true
+    }
+
+    internal fun isPauseOrCancelRequested(key: String): Boolean = synchronized(transferLock) {
+        val state = activeTransfers[key]
+        state != null && (state.pauseRequested || state.cancelRequested)
+    }
+
+    private fun pruneTransferStateLocked(key: String, state: TransferControlState) {
+        if (state.activeJob == null &&
+            state.activeResponse == null &&
+            !state.pauseRequested &&
+            !state.cancelRequested &&
+            state.pendingPauseCallers <= 0 &&
+            state.pendingCancelCallers <= 0
+        ) {
+            activeTransfers.remove(key)
+        }
+    }
+
+    internal fun registerActiveQuotaPaths(
+        dirKey: String,
+        transferKey: String,
+        paths: Set<Path>,
+        initialBytes: Long,
+    ) {
+        synchronized(quotaLock) {
+            val dirState = quotaDirs.getOrPut(dirKey) { QuotaDirState() }
+            dirState.transfers[transferKey] = QuotaTransferEntry(
+                paths = paths.mapTo(HashSet()) { it.normalized() },
+                currentBytes = initialBytes.coerceAtLeast(0L),
+            )
+            dirState.generation++
+        }
+    }
+
+    internal fun updateActiveQuotaBytes(
+        dirKey: String,
+        transferKey: String,
+        currentBytes: Long,
+    ) {
+        synchronized(quotaLock) {
+            quotaDirs[dirKey]?.transfers?.get(transferKey)?.currentBytes = currentBytes.coerceAtLeast(0L)
+        }
+    }
+
+    internal fun unregisterActiveQuota(dirKey: String, transferKey: String) {
+        synchronized(quotaLock) {
+            val dirState = quotaDirs[dirKey] ?: return@synchronized
+            if (dirState.transfers.remove(transferKey) != null) {
+                dirState.generation++
+            }
+            if (dirState.transfers.isEmpty()) {
+                quotaDirs.remove(dirKey)
+            }
+        }
+    }
+
+    internal fun quotaDirGeneration(dirKey: String): Long = synchronized(quotaLock) {
+        quotaDirs[dirKey]?.generation ?: 0L
+    }
+
+    internal fun quotaDirSnapshot(dirKey: String, excludeTransferKey: String): QuotaDirSnapshot =
+        synchronized(quotaLock) {
+            val dirState = quotaDirs[dirKey]
+                ?: return@synchronized QuotaDirSnapshot(0L, emptySet(), 0L)
+            val allPaths = HashSet<Path>()
+            var otherBytes = 0L
+            for ((tKey, entry) in dirState.transfers) {
+                allPaths.addAll(entry.paths)
+                if (tKey != excludeTransferKey) {
+                    otherBytes += entry.currentBytes.coerceAtLeast(0L)
+                }
+            }
+            QuotaDirSnapshot(
+                generation = dirState.generation,
+                allActivePaths = allPaths,
+                otherActiveBytes = otherBytes,
+            )
+        }
+
+    internal fun otherActiveBytes(dirKey: String, excludeTransferKey: String): Long =
+        synchronized(quotaLock) {
+            val dirState = quotaDirs[dirKey] ?: return@synchronized 0L
+            var sum = 0L
+            for ((tKey, entry) in dirState.transfers) {
+                if (tKey != excludeTransferKey) {
+                    sum += entry.currentBytes.coerceAtLeast(0L)
+                }
+            }
+            sum
+        }
 }

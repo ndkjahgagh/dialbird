@@ -8,7 +8,7 @@ import TVServices
 #endif
 
 /// Shared App Group Top Shelf snapshot model consumed by `DialbirdTopShelf`.
-struct TopShelfChannelEntry: Codable, Equatable {
+struct TopShelfChannelEntry: Codable, Equatable, Sendable {
     var channelId: String
     var title: String
     var programTitle: String
@@ -16,14 +16,14 @@ struct TopShelfChannelEntry: Codable, Equatable {
     var logoUrl: String? = nil
 }
 
-struct TopShelfResumeEntry: Codable, Equatable {
+struct TopShelfResumeEntry: Codable, Equatable, Sendable {
     var itemKey: String
     var title: String
     var progressFraction: Double
     var artworkUrl: String? = nil
 }
 
-struct TopShelfSnapshot: Codable, Equatable {
+struct TopShelfSnapshot: Codable, Equatable, Sendable {
     var parentalRestricted: Bool
     var favoriteChannels: [TopShelfChannelEntry]
     var continueWatching: [TopShelfResumeEntry]
@@ -31,7 +31,7 @@ struct TopShelfSnapshot: Codable, Equatable {
 }
 
 /// Swift-friendly channel-grouping choice avoiding direct SKIE nested-protocol type spellings in UI code.
-enum AppleChannelGroupingChoice: Equatable {
+enum AppleChannelGroupingChoice: Equatable, Sendable {
     case merge(primaryId: String, peerId: String)
     case split(primaryId: String, peerId: String)
 }
@@ -1228,14 +1228,16 @@ final class AppModel {
             }
         }
 
+        let favSnapshot = favEntries
+        let resumeSnapshot = resumeEntries
         topShelfPersistWork?.cancel()
         topShelfPersistWork = Task.detached(priority: .utility) {
             try? await Task.sleep(nanoseconds: 350_000_000)
             guard !Task.isCancelled else { return }
             let snapshot = TopShelfSnapshot(
                 parentalRestricted: restricted,
-                favoriteChannels: favEntries,
-                continueWatching: resumeEntries,
+                favoriteChannels: favSnapshot,
+                continueWatching: resumeSnapshot,
                 updatedAtEpochSec: Int64(Date().timeIntervalSince1970)
             )
             if let defaults = UserDefaults(suiteName: Self.appGroupId),

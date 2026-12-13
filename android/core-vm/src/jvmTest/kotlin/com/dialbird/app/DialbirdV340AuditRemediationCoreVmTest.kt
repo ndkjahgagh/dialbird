@@ -2229,18 +2229,27 @@ class DialbirdV340AuditRemediationCoreVmTest {
             assertFalse(store.isTargetAllowedByRules(plexTarget, ParentRules(), profile = kidsProfile))
 
             // 4. Jellyfin download enqueueing & Plex Smart Downloads inherit parent series rating
+            // (P0-05: locked Kids profile blocks download enqueueing until a parent unlocks Kids settings,
+            // while Kids profile's TV-PG rating ceiling remains enforced.)
             store.mutableUiState.update { cur ->
                 cur.copy(
                     jellyfin = cur.jellyfin.copy(selectedDetailItem = jfSeries),
                     plex = cur.plex.copy(detailItem = plexShow),
                 )
             }
+            val blockedLockedJfDlId = store.enqueueJellyfinDownload(
+                item = rawBlankJfEp,
+                streamUrl = "$jfBase/Videos/jf-ep-raw/stream.mp4",
+                allowPrivateLan = true,
+            )
+            assertEquals("", blockedLockedJfDlId, "Locked Kids profile must block offline download enqueueing (P0-05)")
+            store.mutableUiState.update { it.copy(kidsSettingsUnlocked = true) }
             val jfDlId = store.enqueueJellyfinDownload(
                 item = rawBlankJfEp,
                 streamUrl = "$jfBase/Videos/jf-ep-raw/stream.mp4",
                 allowPrivateLan = true,
             )
-            assertTrue(jfDlId.isNotBlank(), "Blank-rated Jellyfin episode of TV-PG series must enqueue for Kids profile")
+            assertTrue(jfDlId.isNotBlank(), "Blank-rated Jellyfin episode of TV-PG series must enqueue for unlocked Kids profile")
             val completedJfDl = withTimeout(5_000) {
                 var row: VodDownloadEntity? = null
                 while (row?.status != VodDownloadEntity.STATUS_COMPLETED) {
@@ -2284,6 +2293,7 @@ class DialbirdV340AuditRemediationCoreVmTest {
             assertNotNull(db.vodDownloadDao().findByItem("plex_episode", "102", kidsProfile.id))
             assertNull(db.vodDownloadDao().findByItem("plex_episode", "103", kidsProfile.id))
             assertNull(db.vodDownloadDao().findByItem("plex_episode", "202", kidsProfile.id))
+            store.mutableUiState.update { it.copy(kidsSettingsUnlocked = false) }
 
             // 5. IPTV VOD Continue Watching under rating ceiling checks resident VOD item/series rating and fails closed when unrated/absent
             val pgSeries = VodCatalogItem(

@@ -1,5 +1,6 @@
 package com.dialbird.app.player
 
+import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
@@ -19,20 +20,35 @@ object MultiViewBudgetPolicy {
                 aliases += "shared|$it"
             }
             if (source.sourceType == "STALKER" && secrets.portalMac.isNotBlank()) {
-                val host = secrets.portalUrl.toParsedHttpUrlOrNull()
-                if (host != null) aliases += "portal|${host.host}|${host.port}|${secrets.portalMac.uppercase()}"
+                val host = secrets.portalUrl.trim().toParsedHttpUrlOrNull()
+                if (host != null) {
+                    val normHost = host.host.trim().lowercase()
+                    val normMac = secrets.portalMac.trim().uppercase()
+                    aliases += "portal|$normHost|${host.port}|$normMac"
+                }
             }
             if (secrets.dispatcharrUrl.isNotBlank()) {
                 val url = secrets.dispatcharrUrl.trim().toParsedHttpUrlOrNull()
                 if (url != null) {
-                    val user = secrets.xtreamUsername.trim().takeIf { it.isNotEmpty() && secrets.xtreamPassword.isNotEmpty() } ?: "anon"
-                    aliases += "dispatcharr|${url.host.lowercase()}|${url.port}|$user"
+                    val user = secrets.xtreamUsername.trim()
+                        .takeIf { it.isNotEmpty() && secrets.xtreamPassword.isNotEmpty() }
+                        ?.lowercase()
+                        ?: "anon"
+                    aliases += "dispatcharr|${url.host.trim().lowercase()}|${url.port}|$user"
                 }
             }
-            for (raw in listOf(secrets.xtreamBaseUrl, secrets.xtreamBackupBaseUrl, secrets.playlistUrl)) {
-                val url = raw.toParsedHttpUrlOrNull() ?: continue
-                val user = secrets.xtreamUsername.ifBlank { url.queryParameter("username") ?: url.username }
-                if (user.isNotEmpty()) aliases += "account|${url.host}|${url.port}|$user"
+            val endpoints = listOf(
+                secrets.xtreamBaseUrl,
+                secrets.xtreamBackupBaseUrl,
+                secrets.playlistUrl,
+            ) + secrets.xtreamFallbackBaseUrls
+            for (raw in endpoints) {
+                val url = raw.trim().toParsedHttpUrlOrNull() ?: continue
+                val normHost = url.host.trim().lowercase()
+                val user = secrets.xtreamUsername.trim()
+                    .ifBlank { (url.queryParameter("username") ?: url.username).trim() }
+                    .lowercase()
+                if (user.isNotEmpty()) aliases += "account|$normHost|${url.port}|$user"
                 else aliases += "playlist|${url.newBuilder().fragment(null).build()}"
             }
             val members = mutableListOf(source.id)
@@ -114,7 +130,9 @@ object MultiViewBudgetPolicy {
         for ((acct, count) in reservedByAccount) {
             val safe = count.coerceAtLeast(0)
             if (safe > 0) {
-                used[acct] = (used[acct] ?: 0) + safe
+                // Normalize reserved account keys through `account()` so source-ID reservations map to shared accounts (P1-40).
+                val key = account(acct)
+                used[key] = (used[key] ?: 0) + safe
                 totalUsed += safe
             }
         }
@@ -128,21 +146,30 @@ object MultiViewBudgetPolicy {
         }
         val assigned = ArrayList<ChannelEntity>(maxTiles)
         val usedChannelIds = HashSet<String>()
+        val usedCanonicalKeys = HashSet<String>()
 
         for (req in requestedChannels) {
             if (assigned.size >= maxTiles) break
+            // Never fall through to peer fallback for duplicate requested channelIds or already-assigned broadcasts (P1-40).
+            if (req.channelId in usedChannelIds) continue
+            if (req.canonicalKey.isNotEmpty() && req.canonicalKey in usedCanonicalKeys) continue
+
             if (hasRoom(req.sourceId) && usedChannelIds.add(req.channelId)) {
+                if (req.canonicalKey.isNotEmpty()) usedCanonicalKeys.add(req.canonicalKey)
                 assigned.add(req)
                 reserve(req.sourceId)
                 continue
             }
             val peer = allEnabledChannels.firstOrNull { cand ->
                 cand.channelId !in usedChannelIds &&
+                    (cand.canonicalKey.isEmpty() || cand.canonicalKey !in usedCanonicalKeys) &&
                     hasRoom(cand.sourceId) &&
                     ((req.canonicalKey.isNotEmpty() && cand.canonicalKey == req.canonicalKey) ||
                         (req.secondaryNetworkKey.isNotEmpty() && cand.secondaryNetworkKey == req.secondaryNetworkKey))
             }
             if (peer != null && usedChannelIds.add(peer.channelId)) {
+                if (peer.canonicalKey.isNotEmpty()) usedCanonicalKeys.add(peer.canonicalKey)
+                if (req.canonicalKey.isNotEmpty()) usedCanonicalKeys.add(req.canonicalKey)
                 assigned.add(peer)
                 reserve(peer.sourceId)
             }
@@ -151,13 +178,13 @@ object MultiViewBudgetPolicy {
     }
 
     private val sports = Regex("""\b(?:sports?|sportsnet|eurosport\d*|espn\w*|bein|fs[12]|nfl|nba|wnba|nhl|mlb|mls|ufc|mma|pga|golf|tennis|cricket|football|soccer|rugby|boxing|racing|nascar|formula\s*(?:one|1)|motogp|f1|olympics?)\b""", RegexOption.IGNORE_CASE)
-    private val mature = Regex("""\b(?:adults?|xxx\w*|porn\w*|eroti\w*|playboy|hustler|penthouse|brazzers|sex\w*|after[\s-]*dark)\b|(?:^|\D)18\s*\+""", RegexOption.IGNORE_CASE)
 
     fun isEligibleSports(channel: ChannelEntity): Boolean {
         val metadata = SmartChannelMapper.normalizeProviderText(
-            "${channel.title} ${channel.rawGroup} ${channel.bucket} ${channel.network} ${channel.tvgName} ${channel.tvgId}"
+            "${channel.title} ${channel.rawGroup} ${channel.bucket} ${channel.network} ${channel.tvgName} ${channel.tvgId}",
         ).replace('_', ' ')
-        return !mature.containsMatchIn(metadata) && sports.containsMatchIn(metadata)
+        // Reuse ParentalGate.isAdultCategory (P3-2) so adult/NC-17/NSFW/TV-MA detection stays unified.
+        return !ParentalGate.isAdultCategory(metadata) && sports.containsMatchIn(metadata)
     }
 
     fun pickAutoFillSportsChannels(
@@ -167,12 +194,21 @@ object MultiViewBudgetPolicy {
         unhealthyIds: Set<String> = emptySet(),
         accountBySource: Map<String, String> = emptyMap(),
         peerPool: List<ChannelEntity> = emptyList(),
+        reservedByAccount: Map<String, Int> = emptyMap(),
     ): List<ChannelEntity> {
         val preferredOrder = listOf("US Sports", "Live Events", "Regional TV", "Local TV", "US Local TV")
         val eligibleVisible = channels
-            .filter { it.visibility == "visible" && it.channelId !in unhealthyIds && isEligibleSports(it) }
+            .filter {
+                it.visibility == "visible" &&
+                    it.sourceId in sourcesById &&
+                    it.channelId !in unhealthyIds &&
+                    isEligibleSports(it)
+            }
         val eligiblePeers = (eligibleVisible + peerPool.filter {
-            it.channelId !in unhealthyIds && it.sourceId in sourcesById && isEligibleSports(it)
+            (it.visibility == "visible" || it.visibility == "standby") &&
+                it.channelId !in unhealthyIds &&
+                it.sourceId in sourcesById &&
+                isEligibleSports(it)
         }).distinctBy { it.channelId }
         val hdPeerComparator = compareBy<ChannelEntity>(
             { if (it.heightPx in 1..1080) 0 else 1 },
@@ -195,7 +231,7 @@ object MultiViewBudgetPolicy {
                     { -it.heightPx.coerceAtMost(1080) },
                     { it.channelNumber ?: Int.MAX_VALUE },
                     { it.title },
-                )
+                ),
             )
         val seenCanonicalKeys = HashSet<String>()
         val pool = ArrayList<ChannelEntity>(rankedBase.size)
@@ -215,6 +251,7 @@ object MultiViewBudgetPolicy {
             sourcesById = sourcesById,
             maxTiles = maxTiles,
             accountBySource = accountBySource,
+            reservedByAccount = reservedByAccount,
         )
     }
 
@@ -228,6 +265,15 @@ object MultiViewBudgetPolicy {
         return coreInstances
     }
 
+    private val HERO_PRIMARY_LAYOUTS = setOf(
+        "1+3",
+        "2-SPLIT",
+        "1+1",
+        "TWO_SIDE_BY_SIDE",
+        "PIP",
+        "PICTURE_IN_PICTURE",
+    )
+
     fun computeTileVideoCap(
         layout: String,
         tileIndex: Int,
@@ -236,12 +282,14 @@ object MultiViewBudgetPolicy {
         memoryTier: DeviceMemoryTier,
         smartScalingEnabled: Boolean = true,
     ): MultiViewTileVideoCap {
+        // P1-40: Leave video uncapped (allowing 4K/60+) when smart scaling is disabled or single tile is active.
         if (!smartScalingEnabled || tileCount <= 1) {
-            return MultiViewTileVideoCap(1920, 1080, 60, Int.MAX_VALUE)
+            return MultiViewTileVideoCap(Int.MAX_VALUE, Int.MAX_VALUE, Int.MAX_VALUE, Int.MAX_VALUE)
         }
         val isFocused = tileIndex == focusedTileIndex
-        // For 1+3 and PiP, the controller supplies the large picture's actual player slot.
-        val isHeroPrimary = isFocused && (layout == "1+3" || layout == "2-split")
+        val normLayout = layout.trim().uppercase()
+        // For 1+3, 2-split/1+1, and PiP, the controller supplies the large picture's actual player slot.
+        val isHeroPrimary = isFocused && normLayout in HERO_PRIMARY_LAYOUTS
         return when {
             isHeroPrimary -> {
                 if (memoryTier == DeviceMemoryTier.LOW && tileCount >= 3) {
