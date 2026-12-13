@@ -120,6 +120,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.LocalPlatformContext
 import coil3.compose.rememberAsyncImagePainter
+import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.size.Precision
 import com.dialbird.shared.ui.generated.resources.*
@@ -250,6 +251,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
@@ -447,14 +449,18 @@ fun PlayerScreen(
     var trackPickerMode by remember { mutableStateOf<TrackPickerMode?>(null) }
     val osdKeepAlive = remember { Channel<Unit>(Channel.CONFLATED) }
     fun bumpOsdTimer() { osdKeepAlive.trySend(Unit) }
-    var channelNumberBuffer by remember { mutableStateOf("") }
     var lastTapSeekLabel by remember { mutableStateOf<String?>(null) }
     val progressState = remember(playbackSessionKey) { PlayerProgressState() }
     val gestureHudRequests = remember { Channel<Triple<Boolean, Int, Float>>(Channel.CONFLATED) }
     val isMobileTouch = !state.isTvDevice && PlatformSystemInfo.sdkInt > 0
     val artworkHost = rememberPlatformArtworkHost()
-    val trickplayImageLoader = remember(artworkHost, state.jellyfin.serverUrl, state.jellyfin.sessionRevision, sp.isJellyfinPlayback) {
-        if (sp.isJellyfinPlayback) {
+    val trickplayImageLoader = remember(
+        artworkHost, state.jellyfin.serverUrl, state.jellyfin.sessionRevision, sp.isJellyfinPlayback,
+        state.plex.sessionRevision, sp.isPlexPlayback,
+    ) {
+        if (sp.isPlexPlayback) {
+            artworkHost.defaultImageLoader()
+        } else if (sp.isJellyfinPlayback) {
             artworkHost.getOrCreateJellyfinImageLoader(viewModel.jellyfinServerHttpOrigin()) ?: artworkHost.defaultImageLoader()
         } else {
             null
@@ -611,9 +617,9 @@ fun PlayerScreen(
             val slotHandle = if (viewModel.playbackEngine.hasSlot(0)) viewModel.playbackEngine.acquireSlot(0) else null
             val currentPos = slotHandle?.currentPositionMs()
             if (currentPos != null) {
-                val safePos = currentPos.coerceAtLeast(0L)
+                val safePos = viewModel.playerTitlePosition(currentPos.coerceAtLeast(0L))
                 progressState.positionMs = safePos
-                progressState.durationMs = slotHandle.durationMs()?.takeIf { it > 0L } ?: 0L
+                progressState.durationMs = viewModel.playerTitleDuration(slotHandle.durationMs()?.takeIf { it > 0L } ?: 0L)
                 progressState.liveBehindMs = if (sp.isLiveStream && (state.liveTimeshiftSec > 0 || sp.isPaused)) {
                     viewModel.getLiveBehindOffsetMs()
                 } else {
@@ -682,13 +688,11 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(channelNumberBuffer) {
-        if (channelNumberBuffer.isNotEmpty()) {
-            delay(1_400L)
-            channelNumberBuffer.toIntOrNull()?.let { viewModel.jumpToChannelNumber(it) }
-            channelNumberBuffer = ""
-        }
-    }
+    val keypad = com.dialbird.app.ui.rememberChannelNumberInput(
+        viewModel, state.activeProfile.id, !hasModalOpen && !touchLocked && sp.isLiveStream, sp.activeChannelId,
+    )
+    val channelNumberBuffer = keypad.display
+    val noBackupMessage = stringResource(Res.string.err_no_backup_feed)
 
     LaunchedEffect(lastTapSeekLabel) {
         if (lastTapSeekLabel != null) {
@@ -719,6 +723,9 @@ fun PlayerScreen(
         when (effective) {
             RemoteKeyAction.DEFAULT, RemoteKeyAction.NONE -> Unit
             RemoteKeyAction.MINI_GUIDE -> if (sp.isLiveStream) showMiniGuide = true
+            RemoteKeyAction.ALTERNATE_FEEDS -> if (sp.isLiveStream) {
+                if (sp.feedOptions.size > 1) showBroadcastPicker = true else viewModel.showToast(noBackupMessage)
+            }
             RemoteKeyAction.RECENTS -> if (sp.isLiveStream) showRecentStrip = true
             RemoteKeyAction.AUDIO_CAPTIONS, RemoteKeyAction.AUDIO_TRACK -> {
                 viewModel.refreshTrackOptions(0)
@@ -768,6 +775,7 @@ fun PlayerScreen(
 
     fun handleBackOrEscape() {
         when {
+            keypad.active -> keypad.cancel()
             touchLocked -> { touchLocked = false; showOsd = true }
             feedbackOpen -> feedbackOpen = false
             showRecord -> showRecord = false
@@ -813,54 +821,41 @@ fun PlayerScreen(
     val hdrLabel = slotState?.hdrFormat?.ifBlank { "SDR" } ?: "SDR"
     val playerFormatIsHdr = !hdrLabel.equals("SDR", ignoreCase = true)
 
-    val streamLockKey = "${sp.activeChannelId}|${sp.activeEpisodeId}|${sp.title}"
+    val station = activeChannel?.takeIf {
+        !isCasting && sp.isLiveStream && sp.errorMessage == null && slotState?.isRadio == true &&
+            slotState.channelId == it.channelId && !slotState.firstFrameRendered
+    }
+    val streamLockKey = "$playbackSessionKey|${slotState?.prepGen}|${slotState?.activeEngineBackend}"
     var lockDiag by remember(streamLockKey) { mutableStateOf<StreamDiagnosticsSnapshot?>(null) }
     var showStreamLockPopup by remember(streamLockKey) { mutableStateOf(false) }
     var streamLockPopupShown by remember(streamLockKey) { mutableStateOf(false) }
-    val selectedAudioTrack = remember(sp.audioTracks, slotState?.audioTracks) {
-        sp.audioTracks.firstOrNull { it.isSelected } ?: slotState?.audioTracks?.firstOrNull { it.isSelected }
-    }
+    val selectedAudioTrack = slotState?.audioTracks?.firstOrNull { it.isSelected }
+    val needSnapshot = !isCasting && (state.showStatsForNerds ||
+        state.showFormatBadges && (showOsd || showStreamLockPopup || !streamLockPopupShown))
+    val outputReady = slotState?.firstFrameRendered == true || station != null
     LaunchedEffect(
-        streamLockKey,
-        slotState?.firstFrameRendered,
-        slotState?.hdrFormat,
-        slotState?.dolbyVisionProfile,
-        slotState?.audioObjectFormat,
-        slotState?.isImaxEnhanced,
-        sp.decodedWidth,
-        playerPoolRevision,
+        streamLockKey, selectedAudioTrack, outputReady, playerPoolRevision,
+        needSnapshot, state.showStatsForNerds, slotState?.status, slotState?.isPlaying,
     ) {
-        if (slotState?.firstFrameRendered == true || sp.decodedWidth > 0) {
+        lockDiag = null
+        if (!needSnapshot || (!outputReady && !state.showStatsForNerds)) return@LaunchedEffect
+        while (true) {
             lockDiag = viewModel.captureCurrentDiagnostics(0)
-            if (lockDiag?.audioMime.isNullOrBlank()) {
-                delay(350L)
-                lockDiag = viewModel.captureCurrentDiagnostics(0)
-            }
+            delay(1_000L)
         }
     }
-    val popupPills = remember(
-        lockDiag,
-        hdrLabel,
-        slotState?.dolbyVisionProfile,
-        slotState?.audioObjectFormat,
-        slotState?.isImaxEnhanced,
-        selectedAudioTrack,
-        sp.decodedWidth,
-        sp.decodedHeight,
-    ) {
-        val snap = lockDiag
-        val audioCodec = selectedAudioTrack?.rawLabel?.ifBlank { selectedAudioTrack.label }
-            ?: selectedAudioTrack?.label.orEmpty()
+    val popupPills = remember(lockDiag, selectedAudioTrack) {
+        val snap = lockDiag ?: return@remember emptyList<String>()
         PremiumFormatFormatter.buildPopupBadgePills(
-            hdrFormat = snap?.hdrFormat?.ifBlank { hdrLabel } ?: hdrLabel,
-            dolbyVisionProfile = snap?.dolbyVisionProfile?.takeIf { it > 0 } ?: (slotState?.dolbyVisionProfile ?: 0),
-            audioMime = snap?.audioMime?.takeIf { it.isNotBlank() } ?: selectedAudioTrack?.mimeType.orEmpty(),
-            audioCodec = audioCodec,
-            audioObjectFormat = snap?.audioObjectFormat?.ifBlank { slotState?.audioObjectFormat.orEmpty() }
-                ?: slotState?.audioObjectFormat.orEmpty(),
-            isImaxEnhanced = snap?.isImaxEnhanced == true || slotState?.isImaxEnhanced == true,
-            width = snap?.videoWidth?.takeIf { it > 0 } ?: sp.decodedWidth,
-            height = snap?.videoHeight?.takeIf { it > 0 } ?: sp.decodedHeight,
+            hdrFormat = snap.hdrFormat,
+            dolbyVisionProfile = snap.dolbyVisionProfile,
+            audioMime = snap.audioMime,
+            audioCodec = snap.audioMime.substringAfter('/'),
+            audioObjectFormat = snap.audioObjectFormat,
+            isImaxEnhanced = snap.isImaxEnhanced,
+            width = snap.videoWidth,
+            height = snap.videoHeight,
+            audioOutput = snap.audioOutput,
         )
     }
     LaunchedEffect(
@@ -872,7 +867,7 @@ fun PlayerScreen(
         popupPills,
     ) {
         if (state.showFormatBadges && !state.showStatsForNerds && !streamLockPopupShown &&
-            (slotState?.firstFrameRendered == true || sp.decodedWidth > 0) && popupPills.isNotEmpty()
+            outputReady && popupPills.isNotEmpty()
         ) {
             streamLockPopupShown = true
             showStreamLockPopup = true
@@ -966,6 +961,7 @@ fun PlayerScreen(
                     }
                     return@onPreviewKeyEvent false
                 }
+                if (sp.isLiveStream && keypad.handle(ev)) return@onPreviewKeyEvent true
                 if (ev.isEscapeKey()) {
                     if (isUp && !isCanceled) {
                         handleBackOrEscape()
@@ -983,10 +979,8 @@ fun PlayerScreen(
                 if (isDown) {
                     bumpOsdTimer()
 
-                    ev.dialbirdDigitCharOrNull()?.takeIf { !showMiniGuide }?.let { digit ->
-                        if (channelNumberBuffer.length < 4) {
-                            channelNumberBuffer += digit
-                        }
+                    if (!state.isTvDevice && sp.isLiveStream && ev.key == androidx.compose.ui.input.key.Key.F) {
+                        if (repeatCount == 0) executeRemoteAction(RemoteKeyAction.ALTERNATE_FEEDS, RemoteKeyAction.NONE)
                         return@onPreviewKeyEvent true
                     }
 
@@ -1330,13 +1324,13 @@ fun PlayerScreen(
                             return@detectHorizontalDragGestures
                         }
                         val slotHandle = if (viewModel.playbackEngine.hasSlot(0)) viewModel.playbackEngine.acquireSlot(0) else null
-                        val dur = slotHandle?.durationMs()?.takeIf { it > 0L } ?: progressState.durationMs
+                        val dur = viewModel.playerTitleDuration(slotHandle?.durationMs()?.takeIf { it > 0L } ?: progressState.durationMs)
                         if (dur <= 0L) {
                             horizontalGestureActive = false
                             return@detectHorizontalDragGestures
                         }
                         progressState.durationMs = dur
-                        basePosMs = (slotHandle?.currentPositionMs() ?: progressState.positionMs).coerceAtLeast(0L)
+                        basePosMs = (slotHandle?.currentPositionMs()?.let(viewModel::playerTitlePosition) ?: progressState.positionMs).coerceAtLeast(0L)
                         totalDragPx = 0f
                         horizontalSeekDeltaMs = 0L
                         horizontalSeekPreviewMs = null
@@ -1378,6 +1372,26 @@ fun PlayerScreen(
                 )
             },
         videoOverlays = {
+            if (station != null) {
+                Box(Modifier.fillMaxSize().background(Color(0xFF071511)), contentAlignment = Alignment.Center) {
+                    Row(
+                        Modifier.widthIn(max = 480.dp).padding(24.dp),
+                        horizontalArrangement = Arrangement.spacedBy(20.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ChannelBadgeOrLogo(station, size = if (state.isTvDevice) 96.dp else 64.dp)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            DialbirdMetadataTag(stringResource(Res.string.player_radio_station_badge), PlayerAccent)
+                            Text(station.title, color = PlayerWhite, fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            val title = sp.currentProgramTitle.ifBlank { sp.subtitle }
+                            if (title.isNotBlank() && title != station.title) {
+                                Text(title, color = PlayerTextMuted, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+            }
             val overlayDensity = LocalDensity.current
             val measuredBottomOsdDp = with(overlayDensity) { bottomOsdHeightPx.toDp() }
             val subBottomPadding = when {
@@ -1470,6 +1484,8 @@ fun PlayerScreen(
                 if (dragTargetMs != null && !touchLocked && !hasModalOpen) {
                     val trickSpec = if (sp.isJellyfinPlayback && sp.jellyfinTrickplay != null) {
                         viewModel.buildActiveJellyfinTrickplayTileSpec(dragTargetMs)
+                    } else if (sp.isPlexPlayback) {
+                        viewModel.buildActivePlexSeekPreview(dragTargetMs)
                     } else {
                         null
                     }
@@ -1530,21 +1546,12 @@ fun PlayerScreen(
 
                 // Stats for Nerds translucent HUD (isolated leaf so 1s polling never recomposes PlayerScreen)
                 if (!touchLocked && state.showStatsForNerds && !hasModalOpen) {
-                    val effectiveAudioMode = remember(sp.activeChannelId, state.channelPrefs, state.audioOutputMode) {
-                        state.channelPrefs[sp.activeChannelId]?.preferredAudioMode
-                            ?.takeIf { !it.equals("AUTO", ignoreCase = true) }
-                            ?.let { AudioOutputMode.fromString(it) }
-                            ?: state.audioOutputMode
-                    }
                     val statsAlignment = if (!isTabletopMode && showOsd) Alignment.CenterStart else Alignment.TopStart
                     StatsForNerdsOverlay(
-                        viewModel = viewModel,
+                        diag = lockDiag,
                         sp = sp,
-                        doviProfile7Mode = state.doviProfile7Mode,
                         pgsHdrBrightnessPercent = state.pgsHdrBrightnessPercent,
                         useLibassForAss = state.useLibassForAss,
-                        audioOutputMode = effectiveAudioMode,
-                        plexAudioPassthroughCodecs = state.plexAudioPassthroughCodecs,
                         playerPoolRevision = playerPoolRevision,
                         modifier = Modifier
                             .align(statsAlignment)
@@ -1835,6 +1842,8 @@ fun PlayerScreen(
                 else state.visibleChannels.filterNot { it.channelId != sp.activeChannelId && it.channelId in state.unhealthyChannelIds }
             }
             PlayerMiniGuide(
+                viewModel = viewModel,
+                previewOwner = state.activeProfile.id to state.effectiveParentRules,
                 allChannels = navChannels,
                 useSideDrawer = state.isTvDevice,
                 favoriteIds = state.favoriteChannelIds,
@@ -2069,24 +2078,20 @@ fun PlayerScreen(
                                     }
                                     DialbirdMetadataTag(stringResource(Res.string.player_buffer_badge, bufLabel), PlayerAccent)
                                 }
-                                val liveVerifiedBadge = remember(sp.decodedWidth, sp.decodedHeight, sp.decodedFps, hdrLabel, sp.activeChannelId, state.verifiedStreamStats) {
-                                    if (sp.decodedWidth > 0 && sp.decodedHeight > 0) {
-                                        VerifiedStreamStatsFormatter.formatBadge(
-                                            VerifiedStreamStats(
-                                                width = sp.decodedWidth,
-                                                height = sp.decodedHeight,
-                                                fps = sp.decodedFps,
-                                                hdrFormat = hdrLabel,
-                                                titleHash = 0,
-                                                observedAtMs = 0L,
-                                            )
-                                        )
-                                    } else {
-                                        state.verifiedStreamStats[sp.activeChannelId]
-                                            ?.let(VerifiedStreamStatsFormatter::formatBadge)
-                                    }
+                                val liveVerifiedBadge = lockDiag?.takeIf { it.videoWidth > 0 && it.videoHeight > 0 }?.let { snap ->
+                                    VerifiedStreamStatsFormatter.formatBadge(
+                                        VerifiedStreamStats(
+                                            width = snap.videoWidth,
+                                            height = snap.videoHeight,
+                                            fps = snap.frameRate.toInt(),
+                                            // The shared HDR pill below carries the current detected format.
+                                            hdrFormat = "SDR",
+                                            titleHash = 0,
+                                            observedAtMs = 0L,
+                                        ),
+                                    )
                                 }
-                                if (!liveVerifiedBadge.isNullOrBlank()) {
+                                if (state.showFormatBadges && station == null && outputReady && !liveVerifiedBadge.isNullOrBlank()) {
                                     DialbirdMetadataTag(liveVerifiedBadge, PlayerLiveGreen)
                                 }
                                 if (state.showFormatBadges && popupPills.isNotEmpty()) {
@@ -2102,7 +2107,7 @@ fun PlayerScreen(
                                         )
                                     }
                                 }
-                                if (sp.activeEngineBackend.isNotBlank()) {
+                                if (state.showFormatBadges && sp.activeEngineBackend.isNotBlank()) {
                                     DialbirdMetadataTag(
                                         stringResource(Res.string.player_engine_active_badge, sp.activeEngineBackend),
                                         PlayerAccent,
@@ -2210,6 +2215,8 @@ fun PlayerScreen(
                     trickplaySpecProvider = { posMs ->
                         if (sp.isJellyfinPlayback && sp.jellyfinTrickplay != null) {
                             viewModel.buildActiveJellyfinTrickplayTileSpec(posMs)
+                        } else if (sp.isPlexPlayback) {
+                            viewModel.buildActivePlexSeekPreview(posMs)
                         } else {
                             null
                         }
@@ -2562,6 +2569,18 @@ fun PlayerScreen(
             val hasChannelAudioOverride = chPref != null && chPref.audioOffsetMs != 0
             val effectiveAudioOffsetMs = (chPref?.audioOffsetMs?.takeIf { it != 0 } ?: state.audioSyncOffsetMs).coerceIn(-1000, 1000)
             TrackSelectionDialog(
+                findSubtitles = {
+                    val plex = viewModel.activeTarget as? com.dialbird.app.ActivePlaybackTarget.PlexItemTarget
+                    if (plex != null && !plex.plan.isOffline && !state.cast.isConnectingOrConnected &&
+                        viewModel.plexController.canFindSubtitles(plex.item)) {
+                        com.dialbird.app.ui.vod.PlexFindSubtitles(
+                            viewModel, plex.item, plex.plan.activePartId, state.plex.sessionRevision,
+                        ) { media, id ->
+                            viewModel.activateAddedPlexSubtitle(media, id, plex.plan.sessionIdentifier)
+                            trackPickerMode = null
+                        }
+                    }
+                },
                 mode = mode,
                 tracks = tracks,
                 audioOffsetMs = effectiveAudioOffsetMs,
@@ -2976,6 +2995,8 @@ private fun PlayPausePill(
 
 @Composable
 private fun PlayerMiniGuide(
+    viewModel: DialbirdStore,
+    previewOwner: Pair<String, com.dialbird.app.data.config.ParentRules>,
     allChannels: List<ChannelEntity>,
     useSideDrawer: Boolean,
     favoriteIds: Set<String>,
@@ -3018,6 +3039,26 @@ private fun PlayerMiniGuide(
     val activeLocale = rememberActiveDialbirdLocale()
     val nowSecState = rememberEpgNowBucketSecState(epgSummaryEpochSec)
     val nowPlayingA11y = stringResource(Res.string.a11y_now_playing)
+    // The global summary retains only one future programme. Read a small local window for
+    // the viewport without fetching guide data from a provider or responding to every key.
+    var previewRows by remember(previewOwner, groupChannels, epgSummaryEpochSec) {
+        mutableStateOf<Map<String, List<com.dialbird.app.data.db.EpgProgramEntity>>>(emptyMap())
+    }
+    LaunchedEffect(viewModel, previewOwner, groupChannels, epgSummaryEpochSec) {
+        androidx.compose.runtime.snapshotFlow { listState.firstVisibleItemIndex / 8 }.collectLatest { page ->
+            delay(160L)
+            val from = (page * 8).coerceAtMost(groupChannels.size)
+            val visible = groupChannels.subList(from, minOf(from + 24, groupChannels.size))
+            val now = nowSecState.value
+            previewRows = try {
+                viewModel.loadProgramsForWindow(visible, now, now + 18 * 3600L)
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                emptyMap()
+            }
+        }
+    }
 
     fun LazyListScope.groupFilters() {
         item(key = "mg_g_all", contentType = "mg_group") {
@@ -3131,13 +3172,15 @@ private fun PlayerMiniGuide(
                 if (groupChannels.isEmpty()) item(key = "mg_empty", contentType = "mg_empty") { Text(stringResource(Res.string.guide_no_group_channels_title), color = PlayerTextMuted, fontSize = 14.sp) }
                 itemsIndexed(groupChannels, key = { _, ch -> "mg_${ch.channelId}" }, contentType = { _, _ -> "mg_channel" }) { idx, ch ->
                     val isCurrent = ch.channelId == activeChannelId
-                    val chProgs = epgByChannelId[ch.channelId].orEmpty()
+                    val chProgs = previewRows[ch.channelId] ?: epgByChannelId[ch.channelId].orEmpty()
+                    var previewFocused by remember(ch.channelId) { mutableStateOf(false) }
                     val currentProg by remember(chProgs, nowSecState) {
                         derivedStateOf { EpgSelectionPolicy.selectCurrentAndNext(chProgs, nowSecState.value).first }
                     }
                     DialbirdDoubleRingCard(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .onFocusChanged { previewFocused = it.hasFocus }
                             .let { if (idx == activeIdx) it.focusRequester(focusReq) else it }
                             .then(if (useSideDrawer) Modifier.focusProperties {
                                 end = FocusRequester.Cancel
@@ -3203,6 +3246,23 @@ private fun PlayerMiniGuide(
                                                         )
                                                     }
                                                 },
+                                        )
+                                    }
+                                }
+                                // Touch and pointer users must be able to preview without tuning.
+                                if (previewFocused || !useSideDrawer) {
+                                    val upcoming = remember(chProgs, nowSecState.value, currentProg) {
+                                        miniGuideUpcoming(chProgs, currentProg?.endEpochSec ?: nowSecState.value)
+                                    }
+                                    if (upcoming.isEmpty()) {
+                                        Text(stringResource(Res.string.guide_schedule_unavailable), color = PlayerTextSubtle, fontSize = 11.sp)
+                                    }
+                                    for (program in upcoming) {
+                                        Text(
+                                            stringResource(Res.string.guide_next_program,
+                                                formatEpochClock(program.startEpochSec, activeTimeZone, use24Hour, activeLocale),
+                                                program.title),
+                                            color = PlayerTextSubtle, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                 }
@@ -4141,6 +4201,7 @@ private fun ChannelDiagnostics30sDialog(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TrackSelectionDialog(
+    findSubtitles: @Composable () -> Unit,
     mode: TrackPickerMode,
     tracks: List<MediaTrackOption>,
     audioOffsetMs: Int,
@@ -4179,6 +4240,7 @@ private fun TrackSelectionDialog(
                     if (noneSelected) DialbirdMetadataTag(stringResource(Res.string.common_active), com.dialbird.app.ui.theme.DialbirdLiveGreen)
                 }
             }
+            findSubtitles()
         }
         if (tracks.isEmpty()) {
             Text(
@@ -4206,8 +4268,16 @@ private fun TrackSelectionDialog(
                             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.Start),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            val forced = stringResource(Res.string.plex_track_forced)
+                            val trackLabel = buildList {
+                                add(opt.label)
+                                if (mode == TrackPickerMode.CAPTIONS) {
+                                    if (opt.isForced && !opt.label.contains(forced, ignoreCase = true)) add(forced)
+                                    if (opt.isHearingImpaired && !opt.label.contains("SDH", ignoreCase = true)) add("SDH")
+                                }
+                            }.joinToString(" · ")
                             Text(
-                                opt.label,
+                                trackLabel,
                                 color = com.dialbird.app.ui.theme.DialbirdWhite,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -5070,8 +5140,25 @@ private fun JellyfinTrickplayTilePreview(
         9f / 16f
     }
     val previewH = previewW * aspect.coerceIn(0.4f, 1.0f)
-    val req = remember(platformCtx, tileSpec.imageUrl) {
+    // Fast scrubs only display their timestamp. Disposing the old painter cancels
+    // outstanding requests. Plex previews stay out of shared memory and disk caches.
+    val privateFrame = tileSpec.sessionOnly
+    if (privateFrame) {
+        var ready by remember(tileSpec.imageUrl) { mutableStateOf(false) }
+        LaunchedEffect(tileSpec.imageUrl) {
+            delay(130L)
+            ready = true
+        }
+        if (!ready) return
+    }
+    val req = remember(platformCtx, tileSpec.imageUrl, privateFrame) {
         ImageRequest.Builder(platformCtx)
+            .apply {
+                if (privateFrame) {
+                    diskCachePolicy(CachePolicy.DISABLED)
+                    memoryCachePolicy(CachePolicy.DISABLED)
+                }
+            }
             .data(tileSpec.imageUrl)
             .precision(Precision.INEXACT)
             .configureSoftwareArgb8888()
@@ -5082,6 +5169,10 @@ private fun JellyfinTrickplayTilePreview(
         imageLoader = imageLoader,
         contentScale = ContentScale.FillBounds,
     )
+    if (privateFrame) {
+        val frame by painter.state.collectAsStateMultiplatform()
+        if (frame !is coil3.compose.AsyncImagePainter.State.Success) return
+    }
     Box(
         modifier = Modifier
             .size(previewW, previewH)

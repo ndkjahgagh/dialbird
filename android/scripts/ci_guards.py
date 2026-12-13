@@ -193,6 +193,52 @@ def format_signature(text: str) -> tuple[str, ...]:
     return tuple(sorted(PRINTF_SPECIFIER_RE.findall(text.replace("%%", ""))))
 
 
+def check_version_single_source(root: pathlib.Path) -> str | None:
+    """Every release-version consumer must follow android/gradle.properties (D-33 version drift guard)."""
+    props_path = root / "android/gradle.properties"
+    props = {}
+    for line in props_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            props[key.strip()] = value.strip()
+    name = props.get("dialbirdVersionName", "")
+    code = props.get("dialbirdVersionCode", "")
+    if not re.fullmatch(r"\d+\.\d+\.\d+", name) or not re.fullmatch(r"[1-9]\d*", code):
+        return f"{props_path}: dialbirdVersionName/dialbirdVersionCode missing or malformed ({name!r}, {code!r})"
+
+    expectations = [
+        ("apple/project.yml", r'MARKETING_VERSION:\s*"([^"]*)"', name),
+        ("apple/project.yml", r'CURRENT_PROJECT_VERSION:\s*"([^"]*)"', code),
+        ("windows/packaging/AppxManifest.xml", r'<Identity\b[^>]*?\sVersion="([^"]*)"', f"{name}.0"),
+    ]
+    for rel, pattern, expected in expectations:
+        text = (root / rel).read_text(encoding="utf-8")
+        match = re.search(pattern, text, re.DOTALL)
+        if not match or match.group(1) != expected:
+            found = match.group(1) if match else None
+            return f"Version drift in {rel}: expected {expected!r} (android/gradle.properties), found {found!r}"
+
+    for rel in ("apple/Dialbird/Sources/Core/AppModel.swift", "apple/Dialbird/Sources/UI/SettingsView.swift"):
+        text = (root / rel).read_text(encoding="utf-8")
+        for fallback in re.findall(r'CFBundleShortVersionString"\]\s*as\?\s*String\s*\?\?\s*"([^"]*)"', text):
+            if fallback != name:
+                return f"Version drift in {rel}: CFBundleShortVersionString fallback {fallback!r} != {name!r}"
+
+    hardcoded = re.compile(r'(?:const\s+val\s+\w*VERSION\w*|appVersionName\(\)\s*:\s*String|val\s+versionName\s*:\s*String)\s*=\s*"\d+\.\d+\.\d+"')
+    for kt in sorted((root / "android").rglob("*.kt")):
+        rel_parts = kt.relative_to(root).parts
+        if "build" in rel_parts or "test" in rel_parts or any(part.endswith("Test") for part in rel_parts):
+            continue
+        hit = hardcoded.search(kt.read_text(encoding="utf-8", errors="replace"))
+        if hit:
+            return f"Hard-coded app version in {kt}: {hit.group(0)!r}; use DialbirdBuildConstants.VERSION_NAME"
+
+    if f"## [{name}]" not in (root / "CHANGELOG.md").read_text(encoding="utf-8"):
+        return f"CHANGELOG.md has no [{name}] entry for dialbirdVersionName"
+    return None
+
+
 def cmd_static() -> int:
     root = pathlib.Path(".")
     gpl_files = []
@@ -305,6 +351,11 @@ def cmd_static() -> int:
                 if f"{android_ns}{attr}" in data_nodes[0].attrib:
                     print(f"{manifest_path}: <queries>/<intent> #{idx} uses forbidden <data android:{attr}> attribute")
                     return 1
+
+    version_error = check_version_single_source(root)
+    if version_error:
+        print(version_error)
+        return 1
 
     print("Static LGPL compliance & 7-locale parity guard passed.")
     return 0

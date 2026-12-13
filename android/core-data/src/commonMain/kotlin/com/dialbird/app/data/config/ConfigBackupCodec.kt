@@ -269,6 +269,17 @@ data class BackupPlaybackSettings(
     val jellyfinSkipMode: String = "PROMPT",
 )
 
+/**
+ * D-44: Parental Controls content limits (Block adult content, Maximum rating). The PIN, locked channels and
+ * locked groups are not part of a backup. Absent in pre-3.4.3 backups, which then leave the current limits alone.
+ */
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+data class BackupParentalContentLimits(
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val blockAdult: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val maxRating: String? = null,
+)
+
 @Serializable
 data class BackupProfileEntry(
     val id: String,
@@ -323,6 +334,7 @@ data class DialbirdBackupPayload(
     val uxSettings: SyncedUxSettings? = null,
     val vodWatchlist: List<VodWatchlistItem> = emptyList(),
     val followedProgrammes: List<FollowedProgrammeRule> = emptyList(),
+    val parentalContentLimits: BackupParentalContentLimits? = null,
 ) {
     /**
      * Resolves profile-scoped favorites when present, preserving non-default profile IDs
@@ -568,6 +580,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         uxSettings: SyncedUxSettings? = null,
         vodWatchlist: List<VodWatchlistItem> = emptyList(),
         followedProgrammes: List<FollowedProgrammeRule> = emptyList(),
+        parentalContentLimits: BackupParentalContentLimits? = null,
     ): String {
         val plain = exportJson(
             sources = sources,
@@ -592,6 +605,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             uxSettings = uxSettings,
             vodWatchlist = vodWatchlist,
             followedProgrammes = followedProgrammes,
+            parentalContentLimits = parentalContentLimits,
         )
         val envelope = encryptBackupJson(plain, passphrase)
         if (envelope.encodeToByteArray().size > MAX_BACKUP_BYTES) {
@@ -623,6 +637,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         uxSettings: SyncedUxSettings? = null,
         vodWatchlist: List<VodWatchlistItem> = emptyList(),
         followedProgrammes: List<FollowedProgrammeRule> = emptyList(),
+        parentalContentLimits: BackupParentalContentLimits? = null,
     ): String {
         val withSmb = when {
             smbDvrConfig != null -> settings.copy(
@@ -848,6 +863,9 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             uxSettings = uxSettings?.normalized(),
             vodWatchlist = vodWatchlist.filterNot { it.deleted },
             followedProgrammes = followedProgrammes.filterNot { it.deleted },
+            parentalContentLimits = parentalContentLimits?.let {
+                it.copy(maxRating = ParentalGate.normalizeMaxRatingChoice(it.maxRating))
+            },
         )
         val encoded = json.encodeToString(payload)
         if (encoded.encodeToByteArray().size > MAX_BACKUP_BYTES) {

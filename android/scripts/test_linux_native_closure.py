@@ -1,6 +1,6 @@
 import importlib.util
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import tempfile
 import unittest
@@ -283,6 +283,135 @@ class LinuxNativeClosureTest(unittest.TestCase):
         self.assertNotIn("libflac8", written_control["text"])
         self.assertNotIn("libpcre3", written_control["text"])
         self.assertIn(" Multiline description continuation must be preserved.", out_lines)
+
+
+    def test_rpm_requires_mirror_every_deb_host_package_as_soname_capability(self):
+        val = closure.rpm_requires_value("x86_64")
+        self.assertFalse(any(ch.isspace() for ch in val), f"Unexpected whitespace in --rpm-requires output: {val!r}")
+        entries = val.split(",")
+        for package in [*closure.HOST_ABI_PACKAGES, *closure.ADDITIONAL_DEB_DEPENDENCIES]:
+            if package in closure.RPM_SONAME_BY_PACKAGE:
+                self.assertIn(f"{closure.RPM_SONAME_BY_PACKAGE[package]}()(64bit)", entries)
+        self.assertIn("libc.so.6()(64bit)", entries)
+        self.assertIn("libXtst.so.6()(64bit)", entries)
+        self.assertIn("ca-certificates", entries)
+        self.assertIn("xdg-utils", entries)
+        self.assertFalse(any(name in entries for name in ("libc6", "libflac8", "libpcre3")))
+        self.assertEqual(closure.rpm_capability("libc.so.6", "armv7hl"), "libc.so.6")
+        self.assertTrue(set(closure.HOST_ABI_PACKAGES) <= set(closure.RPM_SONAME_BY_PACKAGE))
+
+    def test_verify_stage_checks_rpm_requires_capabilities(self):
+        ldd = {self.library: {"libc.so.6": self.hostlib}, self.companion: {"libc.so.6": self.hostlib}}
+        with patch.object(closure, "dependencies", side_effect=lambda lib: ldd[lib]):
+            with patch.object(closure, "direct_needed", side_effect=lambda lib: ["libc.so.6"]):
+                closure.verify_stage(self.stage, None, {"libc.so.6()(64bit)"}, "x86_64")
+                with self.assertRaisesRegex(ValueError, r"RPM Requires omits libc.so.6\(\)\(64bit\)"):
+                    closure.verify_stage(self.stage, None, {"glibc"}, "x86_64")
+
+    def test_build_rpm_spec_keeps_metadata_files_and_scriptlets_with_portable_requires(self):
+        spec = closure.build_rpm_spec(
+            header={"NAME": "dialbird", "VERSION": "3.4.3", "RELEASE": "1", "EPOCH": "", "SUMMARY": "Dialbird 100%",
+                    "LICENSE": "Proprietary", "VENDOR": "Dialbird", "URL": "", "GROUP": "", "PACKAGER": "",
+                    "ARCH": "x86_64"},
+            description="Desktop app",
+            prefixes=["/opt"],
+            provides=["dialbird", "dialbird = 3.4.3-1"],
+            requires=closure.rpm_requires_list("x86_64"),
+            scriptlets={"%post": ("/bin/sh", "xdg-desktop-menu install /opt/dialbird/lib/dialbird.desktop"),
+                        "%preun": ("/usr/bin/lua", "print(1)")},
+            files=[(0o40755, "root", "root", 0, "/opt/dialbird"),
+                   (0o100755, "root", "root", 0, "/opt/dialbird/bin/Dialbird"),
+                   (0o120777, "root", "root", 0, "/opt/dialbird/lib/libmpv.so"),
+                   (0o100644, "root", "root", closure.RPMFILE_CONFIG | closure.RPMFILE_NOREPLACE,
+                    "/opt/dialbird/lib/app/Dialbird.cfg")],
+            staging_dir=PurePosixPath("/tmp/payload"),
+        )
+        lines = spec.splitlines()
+        self.assertIn("AutoReqProv: no", lines)
+        self.assertIn("Summary: Dialbird 100%%", lines)
+        self.assertIn("Prefix: /opt", lines)
+        self.assertIn("Requires: libc.so.6()(64bit)", lines)
+        self.assertIn("Requires: xdg-utils", lines)
+        self.assertEqual(len([l for l in lines if l.startswith("Requires:")]), len(closure.rpm_requires_list("x86_64")))
+        self.assertIn('%dir %attr(0755,root,root) "/opt/dialbird"', lines)
+        self.assertIn('%attr(0755,root,root) "/opt/dialbird/bin/Dialbird"', lines)
+        self.assertIn('%attr(-,root,root) "/opt/dialbird/lib/libmpv.so"', lines)
+        self.assertIn('%config(noreplace) %attr(0644,root,root) "/opt/dialbird/lib/app/Dialbird.cfg"', lines)
+        self.assertIn("%post", lines)
+        self.assertIn("%preun -p /usr/bin/lua", lines)
+        self.assertIn('cp -a "/tmp/payload/." "%{buildroot}/"', lines)
+        self.assertIn("%global __os_install_post %{nil}", lines)
+        with self.assertRaisesRegex(ValueError, "Unsupported character"):
+            closure.build_rpm_spec({"NAME": "x", "VERSION": "1", "RELEASE": "1"}, "", [], [], [], {},
+                                   [(0o100644, "root", "root", 0, "/opt/x/a*b")], Path("/tmp/p"))
+
+    def test_normalize_rpm_dependencies_rebuilds_payload_with_portable_requires(self):
+        rpm_path = self.stage / "dialbird-3.4.3-1.x86_64.rpm"
+        rpm_path.write_bytes(b"original-rpm")
+        captured = {}
+        header_values = ["dialbird", "3.4.3", "1", "(none)", "Dialbird", "Proprietary", "Dialbird", "(none)",
+                         "(none)", "(none)", "x86_64"]
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd[:2] == ["rpm", "-qp"]:
+                fmt = cmd[cmd.index("--qf") + 1]
+                if fmt.startswith("%{NAME}"):
+                    out = "\x1f".join(header_values)
+                elif fmt == "%{DESCRIPTION}":
+                    out = "Dialbird Desktop"
+                elif "PREFIXES" in fmt:
+                    out = "/opt\n"
+                elif "PROVIDENEVRS" in fmt:
+                    out = "dialbird\ndialbird = 3.4.3-1\n"
+                elif fmt == "%{POSTIN}":
+                    out = "xdg-desktop-menu install /opt/dialbird/lib/dialbird-Dialbird.desktop"
+                elif fmt == "%{POSTINPROG}":
+                    out = "/bin/sh"
+                elif "FILEMODES" in fmt:
+                    out = "16877\troot\troot\t0\t/opt/dialbird\n33261\troot\troot\t0\t/opt/dialbird/bin/Dialbird\n"
+                else:
+                    out = "(none)"
+                return subprocess.CompletedProcess(cmd, 0, out, "")
+            if cmd[0] == "cpio":
+                self.assertIn("--no-absolute-filenames", cmd)
+                return subprocess.CompletedProcess(cmd, 0)
+            if cmd[0] == "rpmbuild":
+                spec_file = Path(cmd[-1])
+                captured["spec"] = spec_file.read_text(encoding="utf-8")
+                captured["cmd"] = cmd
+                rpmdir = Path(next(arg.split(" ", 1)[1] for arg in cmd if arg.startswith("_rpmdir ")))
+                rpmdir.mkdir(parents=True, exist_ok=True)
+                (rpmdir / "normalized.rpm").write_bytes(b"rebuilt-rpm")
+                return subprocess.CompletedProcess(cmd, 0)
+            raise AssertionError(f"Unexpected subprocess command: {cmd}")
+
+        class FakePopen:
+            def __init__(self, cmd, stdout=None):
+                assert cmd[0] == "rpm2cpio"
+                self.stdout = open(os.devnull, "rb")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.stdout.close()
+                return False
+
+            def wait(self, timeout=None):
+                return 0
+
+        with patch.object(closure.subprocess, "run", side_effect=fake_run):
+            with patch.object(closure.subprocess, "Popen", FakePopen):
+                closure.normalize_rpm_dependencies(rpm_path)
+
+        self.assertEqual(rpm_path.read_bytes(), b"rebuilt-rpm")
+        spec = captured["spec"]
+        self.assertIn("Requires: libc.so.6()(64bit)", spec)
+        self.assertIn("AutoReqProv: no", spec)
+        self.assertNotIn("Epoch:", spec)
+        self.assertIn("%post\nxdg-desktop-menu install", spec)
+        self.assertIn('%attr(0755,root,root) "/opt/dialbird/bin/Dialbird"', spec)
+        self.assertEqual(captured["cmd"][:5], ["rpmbuild", "-bb", "--quiet", "--target", "x86_64"])
 
 
 if __name__ == "__main__":

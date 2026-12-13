@@ -72,7 +72,11 @@ import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.rememberEpgNowBucketSecState
 import com.dialbird.app.ui.vod.JellyfinPosterCard
 import com.dialbird.app.ui.vod.PlexPosterCard
+import com.dialbird.app.ui.vod.PlexShelfKind
 import com.dialbird.app.ui.vod.VodPosterCardBase
+import com.dialbird.app.ui.vod.episodeCaption
+import com.dialbird.app.ui.vod.hasResumePosition
+import com.dialbird.app.ui.vod.plexHomeShelves
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.vm.core.jellyfinServerHttpOrigin
@@ -105,48 +109,11 @@ fun WatchNowHomeScreen(
     }
     val live = favorites.ifEmpty { available.take(12) }
 
-    val plexContinueItems = remember(showPlex, state.plex.hubs, state.effectiveParentRules, state.activeProfile) {
+    val plexShelves = remember(showPlex, state.plex.hubs, state.effectiveParentRules, state.activeProfile) {
         if (!showPlex) emptyList()
-        else {
-            state.plex.hubs
-                .filter { hub ->
-                    val id = hub.hubIdentifier.lowercase()
-                    val title = hub.title.lowercase()
-                    "continue" in id || "ondeck" in id || "inprogress" in id ||
-                        "continue" in title || "on deck" in title
-                }
-                .flatMap { it.items }
-                .ifEmpty {
-                    state.plex.hubs.flatMap { it.items }.filter { it.viewOffsetMs > 0L }
-                }
-                .filter {
-                    ParentalGate.allowsVodCategory(it.librarySectionTitle, state.effectiveParentRules, it.contentRating) &&
-                        ProfileController.allowsVodCategory(it.librarySectionTitle, state.activeProfile)
-                }
-                .distinctBy { it.ratingKey }
-                .take(12)
-        }
-    }
-    val plexRecentItems = remember(showPlex, state.plex.hubs, plexContinueItems, state.effectiveParentRules, state.activeProfile) {
-        if (!showPlex) emptyList()
-        else {
-            val continueKeys = plexContinueItems.mapTo(HashSet()) { it.ratingKey }
-            state.plex.hubs
-                .filter { hub ->
-                    val id = hub.hubIdentifier.lowercase()
-                    val title = hub.title.lowercase()
-                    "recent" in id || "recent" in title || "added" in id
-                }
-                .flatMap { it.items }
-                .ifEmpty {
-                    state.plex.hubs.flatMap { it.items }.filter { it.ratingKey !in continueKeys }
-                }
-                .filter {
-                    ParentalGate.allowsVodCategory(it.librarySectionTitle, state.effectiveParentRules, it.contentRating) &&
-                        ProfileController.allowsVodCategory(it.librarySectionTitle, state.activeProfile)
-                }
-                .distinctBy { it.ratingKey }
-                .take(12)
+        else plexHomeShelves(state.plex.hubs) {
+            ParentalGate.allowsVodCategory(it.librarySectionTitle, state.effectiveParentRules, it.contentRating) &&
+                ProfileController.allowsVodCategory(it.librarySectionTitle, state.activeProfile)
         }
     }
     val plexDownloads = remember(
@@ -164,7 +131,7 @@ fun WatchNowHomeScreen(
                 OfflineDownloadPolicy.canAccess(dl, state)
         }.take(12)
     }
-    val plexResume: PlexMediaItem? = plexContinueItems.firstOrNull()
+    val plexResume: PlexMediaItem? = plexShelves.firstOrNull { it.kind == PlexShelfKind.CONTINUE }?.items?.firstOrNull()
 
     val jellyfinItems = remember(showJellyfin, state.jellyfin.resumeItems, state.effectiveParentRules, state.activeProfile) {
         if (showJellyfin) {
@@ -203,7 +170,7 @@ fun WatchNowHomeScreen(
         if (showJellyfin && state.jellyfin.views.isEmpty()) viewModel.loadJellyfinHome()
     }
     LaunchedEffect(showPlex, state.plex.isConfigured, state.plex.sessionRevision) {
-        if (showPlex && state.plex.isConfigured && state.plex.hubs.isEmpty() && !state.plex.isLoadingHome) {
+        if (showPlex && state.plex.isConfigured && !state.plex.isLoadingHome) {
             viewModel.loadPlexHomeHubs(forceRefresh = false)
         }
     }
@@ -259,8 +226,7 @@ fun WatchNowHomeScreen(
         hasHero,
         showPlex,
         state.plex.isConfigured,
-        plexContinueItems,
-        plexRecentItems,
+        plexShelves,
         plexDownloads,
         showSports,
         state.games,
@@ -281,8 +247,7 @@ fun WatchNowHomeScreen(
             when {
                 hasHero -> "hero"
                 showPlex && !state.plex.isConfigured -> "home_plex_setup"
-                showPlex && plexContinueItems.isNotEmpty() -> "plex_cw:${plexContinueItems.first().ratingKey}"
-                showPlex && plexRecentItems.isNotEmpty() -> "plex_rec:${plexRecentItems.first().ratingKey}"
+                plexShelves.isNotEmpty() -> plexShelves.first().let { it.cardKey(it.items.first()) }
                 showPlex && plexDownloads.isNotEmpty() -> "plex_dl:${plexDownloads.first().downloadId}"
                 showIptv -> "guide"
                 showSports && state.games.isNotEmpty() -> "sports_nav"
@@ -377,9 +342,10 @@ fun WatchNowHomeScreen(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             items(smartContinueItems.take(12), key = { "simple_ucw:${it.key}" }) { item ->
+                                val episode = item.plexItem?.episodeCaption()
                                 VodPosterCardBase(
-                                    title = item.title,
-                                    subtitle = item.subtitle,
+                                    title = episode?.title ?: item.title,
+                                    subtitle = episode?.subtitle ?: item.subtitle,
                                     rating = "",
                                     posterUrl = item.posterUrl,
                                     imageLoader = if (item.source == ContinueWatchingSource.JELLYFIN) jfImageLoader ?: defaultImageLoader else defaultImageLoader,
@@ -503,11 +469,13 @@ fun WatchNowHomeScreen(
                     }
                 }
                 val heroImageLoader = if (plexResume != null) defaultImageLoader else jfImageLoader
+                val episode = plexResume?.episodeCaption()
                 CinemaHomeHero(
-                    title = plexResume?.title ?: resume?.name ?: localResume?.title
+                    title = episode?.title ?: plexResume?.title ?: resume?.name ?: localResume?.title
                         ?: featuredProgram?.title?.ifBlank { featuredChannel?.title.orEmpty() }
                         ?: featuredChannel?.title.orEmpty(),
                     subtitle = when {
+                        episode != null && episode.subtitle.isNotBlank() -> episode.subtitle
                         plexResume != null -> plexResume.grandparentTitle.ifBlank {
                             stringResource(Res.string.home_plex_continue_watching)
                         }
@@ -515,7 +483,13 @@ fun WatchNowHomeScreen(
                             resume?.seriesName?.takeIf { it.isNotBlank() } ?: stringResource(Res.string.vod_continue_watching)
                         else -> featuredChannel?.title.orEmpty()
                     },
-                    actionLabel = stringResource(if (!hasResume && featuredChannel != null) Res.string.guide_watch_live else Res.string.common_resume),
+                    actionLabel = stringResource(
+                        when {
+                            !hasResume && featuredChannel != null -> Res.string.guide_watch_live
+                            plexResume != null && !plexResume.hasResumePosition(state.watchedThresholdPercent) -> Res.string.common_play
+                            else -> Res.string.common_resume
+                        },
+                    ),
                     backdropUrl = heroBackdrop,
                     channel = if (hasResume) null else featuredChannel,
                     imageLoader = heroImageLoader,
@@ -549,46 +523,25 @@ fun WatchNowHomeScreen(
                     )
                 }
             }
-            if (plexContinueItems.isNotEmpty()) {
-                item(key = "home_plex_continue") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(plexShelves, key = { "home_${it.kind.key}" }) { shelf ->
+                val headingRes = when (shelf.kind) {
+                    PlexShelfKind.CONTINUE -> Res.string.home_plex_continue_watching
+                    PlexShelfKind.HISTORY -> Res.string.home_plex_watch_history
+                    PlexShelfKind.RECENT -> Res.string.home_plex_recently_added
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text(
-                            stringResource(Res.string.home_plex_continue_watching),
-                            Modifier.padding(horizontal = 4.dp).semantics { heading() },
+                            stringResource(headingRes),
+                            Modifier.weight(1f).semantics { heading() },
                             style = MaterialTheme.typography.titleLarge,
                             color = palette.textPrimary,
                         )
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            items(plexContinueItems, key = { "plex_cw:${it.ratingKey}" }) { item ->
-                                PlexPosterCard(
-                                    item = item,
-                                    plex = state.plex,
-                                    imageLoader = defaultImageLoader,
-                                    modifier = Modifier.width(136.dp).assignEntryFocusIfFirst("plex_cw:${item.ratingKey}"),
-                                    onClick = { viewModel.openPlexPlayback(item) },
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-            if (plexRecentItems.isNotEmpty()) {
-                item(key = "home_plex_recent") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                stringResource(Res.string.home_plex_recently_added),
-                                Modifier.weight(1f).semantics { heading() },
-                                style = MaterialTheme.typography.titleLarge,
-                                color = palette.textPrimary,
-                            )
+                        if (shelf.kind == PlexShelfKind.RECENT) {
                             DialbirdActionPill(
                                 label = stringResource(Res.string.home_plex_open_btn),
                                 accentTint = DialbirdGold,
@@ -599,23 +552,28 @@ fun WatchNowHomeScreen(
                                 },
                             )
                         }
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            items(plexRecentItems, key = { "plex_rec:${it.ratingKey}" }) { item ->
-                                PlexPosterCard(
-                                    item = item,
-                                    plex = state.plex,
-                                    imageLoader = defaultImageLoader,
-                                    modifier = Modifier.width(136.dp).assignEntryFocusIfFirst("plex_rec:${item.ratingKey}"),
-                                    onClick = {
+                    }
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        items(shelf.items, key = shelf::cardKey) { item ->
+                            PlexPosterCard(
+                                item = item,
+                                plex = state.plex,
+                                imageLoader = defaultImageLoader,
+                                modifier = Modifier.width(136.dp).assignEntryFocusIfFirst(shelf.cardKey(item)),
+                                seriesFirst = shelf.kind != PlexShelfKind.RECENT,
+                                onClick = {
+                                    if (shelf.kind == PlexShelfKind.CONTINUE) {
+                                        viewModel.openPlexPlayback(item)
+                                    } else {
                                         viewModel.selectOnDemandSource("plex")
                                         viewModel.selectSection(NavSection.VOD_LIBRARY)
                                         viewModel.openPlexItemDetail(item)
-                                    },
-                                )
-                            }
+                                    }
+                                },
+                            )
                         }
                     }
                 }
@@ -912,9 +870,10 @@ fun WatchNowHomeScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         items(smartContinueItems.take(15), key = { "ucw:${it.key}" }) { item ->
+                            val episode = item.plexItem?.episodeCaption()
                             VodPosterCardBase(
-                                title = item.title,
-                                subtitle = item.subtitle,
+                                title = episode?.title ?: item.title,
+                                subtitle = episode?.subtitle ?: item.subtitle,
                                 rating = "",
                                 posterUrl = item.posterUrl,
                                 imageLoader = if (item.source == ContinueWatchingSource.JELLYFIN) jfImageLoader ?: defaultImageLoader else defaultImageLoader,

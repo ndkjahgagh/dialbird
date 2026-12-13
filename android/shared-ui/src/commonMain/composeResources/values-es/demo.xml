@@ -1,0 +1,10 @@
+<resources>
+    <string name="demo_try">Probar demo</string>
+    <string name="demo_title">Demo de Dialbird</string>
+    <string name="demo_info">Abre la guía de muestra y reproduce un vídeo corto sin conexión. Tu configuración e historial no cambiarán.</string>
+    <string name="demo_source">Fuente de muestra · 1 canal</string>
+    <string name="demo_channel">01   Dialbird Naturaleza</string>
+    <string name="demo_summary">Unas aves planean sobre un lago de montaña al atardecer.</string>
+    <string name="demo_clip">Lago al atardecer</string>
+    <string name="demo_error">No se pudo reproducir el vídeo de muestra.</string>
+</resources>

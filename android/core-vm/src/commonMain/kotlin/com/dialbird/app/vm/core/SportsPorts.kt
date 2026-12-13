@@ -19,6 +19,21 @@ interface SportsPrefs {
     /** Atomic write of selected_regions + selected_metros. */
     fun putRegionsAndMetros(regions: Set<String>, metros: Set<String>)
     fun putEnabledLeagues(leagues: Set<String>)
+
+    /**
+     * One-time repair (3.4.3): builds without a sports bundle (Desktop <= 3.4.2) and their backups could persist an
+     * empty `enabled_leagues`, which silently disables every league. Removes such an empty value (so bootstrap
+     * defaults to all leagues) the first time it runs, then records that the repair ran. Returns true when it
+     * removed the pref. Call only once leagues are available. The default is a no-op for fakes, hosts without
+     * persistent prefs, and Android (which always had the bundle, so an empty value there is a deliberate Clear).
+     */
+    fun repairEmptyEnabledLeaguesOnce(): Boolean = false
+}
+
+/** Pref keys shared by the [SportsPrefs] implementations. */
+object SportsPrefKeys {
+    const val ENABLED_LEAGUES = "enabled_leagues"
+    const val EMPTY_LEAGUES_REPAIR_DONE = "enabled_leagues_empty_repair_v343_done"
 }
 
 /** Room access for the followed-teams table plus bundled-config team seeding. */

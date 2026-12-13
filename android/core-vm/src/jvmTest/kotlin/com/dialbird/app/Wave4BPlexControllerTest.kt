@@ -276,6 +276,23 @@ class Wave4BPlexControllerTest {
             assertTrue("mediaIndex=1" in retryPlan.primaryUrl)
             assertEquals(22L, retryPlan.selectedAudioStreamId)
             assertEquals(0L, retryPlan.selectedSubtitleStreamId)
+
+            // Local choices supersede the old explicit streams on retry without a PMS write.
+            recorded.clear()
+            controller.rememberLocalTrackChoice(202L, subtitles = false, streamId = 21L)
+            controller.rememberLocalTrackChoice(202L, subtitles = true, streamId = 23L)
+            val (_, localPlan) = controller.planPlayback(multiItem, part = null)
+            assertEquals(21L, localPlan.selectedAudioStreamId)
+            assertEquals(23L, localPlan.selectedSubtitleStreamId)
+            controller.rememberLocalTrackChoice(202L, subtitles = true, streamId = 0L)
+            val (_, offPlan) = controller.planPlayback(multiItem, part = null)
+            assertTrue(offPlan.clientSubtitlesDisabled)
+            assertEquals(21L, offPlan.selectedAudioStreamId)
+            controller.rememberLocalTrackChoice(202L, subtitles = false, streamId = null)
+            assertEquals(null, controller.selectedAudioStreamIdFor(202L))
+            assertEquals(0L, controller.selectedSubtitleStreamIdFor(202L))
+            assertEquals(null, controller.selectedSubtitleStreamIdFor(101L))
+            assertFalse(recorded.any { it.first == "PUT" })
         } finally {
             withContext(NonCancellable) {
                 controller.shutdownForModuleDisabled()

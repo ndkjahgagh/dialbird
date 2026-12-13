@@ -1,0 +1,9 @@
+<resources>
+    <string name="recordings_trash">Papelera</string>
+    <string name="recordings_move_to_trash">Mover a la papelera</string>
+    <string name="recordings_restore">Restaurar</string>
+    <string name="recordings_permanent_delete">Eliminar definitivamente</string>
+    <string name="recordings_trash_explanation">La papelera oculta las grabaciones de este perfil en este dispositivo. Los archivos siguen ocupando espacio. Puedes restaurarlos mientras el archivo y los datos de la grabación sigan en el dispositivo.</string>
+    <string name="recordings_trash_empty">La papelera está vacía.</string>
+    <string name="recordings_trash_error">No se pudo actualizar la papelera. Comprueba que la grabación esté guardada en este dispositivo e inténtalo de nuevo.</string>
+</resources>

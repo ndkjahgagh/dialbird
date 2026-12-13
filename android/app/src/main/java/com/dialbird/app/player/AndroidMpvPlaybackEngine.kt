@@ -66,10 +66,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
@@ -233,7 +231,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     private val attachedSurfaces = LinkedHashMap<Int, SurfaceView>()
     private val surfaceCallbacks = LinkedHashMap<Int, SurfaceHolder.Callback>()
     private val nextPrepGen = AtomicLong(1L)
-    private val trackJson = Json { ignoreUnknownKeys = true }
     private val engineRef = WeakReference(this)
 
     @Volatile
@@ -328,6 +325,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     private class MpvSlotHolder(
         val slotId: Int,
         val prepGen: Long,
+        val openToken: SlotLifecycleCoordinator.OpenToken,
+        val requiresLease: Boolean,
         val mpv: MPVLib,
         val nativeExecutor: MpvSerialExecutor,
         var channelId: String = "",
@@ -340,6 +339,13 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         var isBuffering: Boolean = false,
         var isSeekable: Boolean = false,
         var firstFrameRendered: Boolean = false,
+        var audioOnly: Boolean = false,
+        var radioConfirmed: Boolean = false,
+        val radioProgress: RadioProgress = RadioProgress(),
+        var audioOutput: AudioOutput? = null,
+        var playbackRestarted: Boolean = false,
+        var outputEpoch: Long = 0L,
+        val videoOutputGuard: VideoOutputGuard = VideoOutputGuard(timingProbe = true),
         var hasMediaItem: Boolean = false,
         var videoWidth: Int = 0,
         var videoHeight: Int = 0,
@@ -389,7 +395,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         @Volatile var released: Boolean = false,
         var attachedSurfaceView: SurfaceView? = null,
         var surfaceAttachedToMpv: Boolean = false,
-        var nativeSurfaceAttached: Boolean = false,
+        @Volatile var nativeSurfaceAttached: Boolean = false,
         var eventObserver: MPVLib.EventObserver? = null,
         var logObserver: MPVLib.LogObserver? = null,
         var audioTracks: List<MediaTrackOption> = emptyList(),
@@ -416,6 +422,13 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         val aoReloadAttempts: AtomicInteger = AtomicInteger(0),
     ) {
         fun isDisposedOrDestroying(): Boolean = released || nativeExecutor.isDisposedOrDestroying
+
+        fun interruptOutputObservation() {
+            audioOutput = null
+            radioProgress.sample(prepGen, "", false, null)
+            outputEpoch++
+            videoOutputGuard.suspendObservation()
+        }
     }
 
     override fun addListener(listener: PlaybackEngineListener) {
@@ -444,7 +457,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     }
 
     fun activeAudioPathLabel(slotId: Int): String = synchronized(stateLock) {
-        slotHolders[slotId]?.takeUnless { it.released }?.audioStage?.statsLabel ?: "AudioTrack"
+        slotHolders[slotId]?.takeIf { !it.released && it.isPlaying }?.audioOutput?.label ?: "—"
     }
 
     override fun acquireSlot(slotId: Int): PlayerSlotHandle = synchronized(stateLock) {
@@ -481,6 +494,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             val holders = synchronized(stateLock) { slotHolders.values.toList() }
             for (holder in holders) {
                 if (holder.isDisposedOrDestroying()) continue
+                holder.interruptOutputObservation()
                 val targetVo = holder.activeVo
                 holder.nativeExecutor.submit {
                     resolveForegroundRestoreVo(enabled, holder.nativeSurfaceAttached, targetVo)?.let { vo ->
@@ -827,6 +841,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     }
 
     private fun detachSurfaceFromHolder(holder: MpvSlotHolder, awaitDetach: Boolean = false) {
+        holder.interruptOutputObservation()
         val prevView = holder.attachedSurfaceView
         if (prevView != null && holder.lastAppliedSurfaceFrameRate > 0f) {
             resetSurfaceFrameRate(prevView.holder?.surface)
@@ -1129,8 +1144,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             metrics.snappedFps.roundToInt() != holder.videoFps ||
             metrics.hdrFormat != holder.hdrFormat ||
             metrics.dolbyVisionProfile != holder.dolbyVisionProfile ||
-            metrics.hdr10PlusPresent != holder.hdr10PlusPresent ||
-            !holder.firstFrameRendered
+            metrics.hdr10PlusPresent != holder.hdr10PlusPresent
         holder.videoWidth = metrics.width
         holder.videoHeight = metrics.height
         holder.videoFpsFloat = metrics.snappedFps
@@ -1160,10 +1174,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
 
         if (!changed) return false
 
-        val firstFrameNow = !holder.firstFrameRendered
-        if (firstFrameNow) {
-            holder.firstFrameRendered = true
-        }
         if (holder.status == SlotPlaybackStatus.BUFFERING && holder.isPlaying) {
             holder.status = SlotPlaybackStatus.READY
             holder.isBuffering = false
@@ -1180,9 +1190,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 holder.displayAspectRatio,
                 holder.hdrFormat,
             )
-        }
-        if (firstFrameNow && holder.streamUrl.isNotBlank()) {
-            listeners.forEach { it.onFirstVideoFrame(holder.slotId, holder.streamUrl) }
         }
         return true
     }
@@ -1234,6 +1241,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     }
 
     private data class ParsedTrackSnapshot(
+        val audioOnly: Boolean,
         val audioTracks: List<MediaTrackOption>,
         val subtitleTracks: List<MediaTrackOption>,
         val audioObjectFormat: String,
@@ -1241,8 +1249,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     )
 
     private fun parseTracksFromMpvNative(mpv: MPVLib, aspectRatio: Float = 0f): ParsedTrackSnapshot? {
-        val raw = runCatching { mpv.getPropertyString("track-list") }.getOrNull() ?: return null
-        val arr = runCatching { trackJson.parseToJsonElement(raw).jsonArray }.getOrNull() ?: return null
+        val arr = MpvTrackList.read { name -> runCatching { mpv.getPropertyString(name) }.getOrNull() }
+            ?: return null
         val audioOpts = ArrayList<MediaTrackOption>()
         val subOpts = ArrayList<MediaTrackOption>()
         var selectedAudioCodec = ""
@@ -1293,6 +1301,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                             mimeType = codec,
                             isDefault = isDefault,
                             trackId = id.toString(),
+                            streamIndex = obj["ff-index"]?.jsonPrimitive?.intOrNull,
                         ),
                     )
                 }
@@ -1309,6 +1318,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         mimeType = codec,
                         isDefault = isDefault,
                         trackId = id.toString(),
+                        isForced = obj["forced"]?.jsonPrimitive?.booleanOrNull == true,
+                        isHearingImpaired = obj["hearing-impaired"]?.jsonPrimitive?.booleanOrNull == true,
+                        isExternal = obj["external"]?.jsonPrimitive?.booleanOrNull == true,
+                        streamIndex = obj["ff-index"]?.jsonPrimitive?.intOrNull,
                     ),
                 )
             }
@@ -1326,6 +1339,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             aspectRatio = aspectRatio,
         )
         return ParsedTrackSnapshot(
+            audioOnly = MpvTrackList.audioOnly(arr),
             audioTracks = audioOpts,
             subtitleTracks = subOpts,
             audioObjectFormat = objFormat,
@@ -1341,7 +1355,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             runOnMain {
                 if (holder.isDisposedOrDestroying()) return@runOnMain
                 holder.audioTracks = parsed.audioTracks
-                holder.subtitleTracks = parsed.subtitleTracks
+                holder.audioOnly = parsed.audioOnly
+                if (!holder.audioOnly) holder.radioConfirmed = false
+                holder.audioOutput = null
+                holder.subtitleTracks = MpvTrackList.attachSidecarRoles(parsed.subtitleTracks, holder.validatedExternalSubtitles)
                 holder.audioObjectFormat = parsed.audioObjectFormat
                 holder.isImaxEnhanced = parsed.isImaxEnhanced
                 publishSlotState(holder)
@@ -1373,6 +1390,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         isBuffering = isBuffering,
         isSeekable = isSeekable,
         firstFrameRendered = firstFrameRendered,
+        isRadio = radioConfirmed && audioOnly && !firstFrameRendered,
         videoWidth = videoWidth,
         videoHeight = videoHeight,
         videoFps = videoFps,
@@ -1473,6 +1491,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 when (property) {
                     "pause" -> runOnMain {
                         if (holder.isDisposedOrDestroying()) return@runOnMain
+                        if (value) holder.interruptOutputObservation()
                         val wantPlay = !value
                         holder.playWhenReady = wantPlay
                         holder.isPlaying = wantPlay && !holder.isBuffering && holder.hasMediaItem
@@ -1492,6 +1511,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     }
                     "paused-for-cache" -> runOnMain {
                         if (holder.isDisposedOrDestroying()) return@runOnMain
+                        if (value) holder.interruptOutputObservation()
                         val wasBuffering = holder.isBuffering
                         if (value && !wasBuffering && holder.firstFrameRendered) {
                             holder.rebufferCount++
@@ -1556,6 +1576,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     if (holder.isDisposedOrDestroying()) return@runOnMain
                     when (eventId) {
                         MPVLib.MpvEvent.MPV_EVENT_START_FILE -> {
+                            holder.interruptOutputObservation()
+                            holder.playbackRestarted = false
+                            holder.firstFrameRendered = false
                             holder.eofReached = false
                             holder.stoppingIntentionally = false
                             holder.lastObservedHttpStatus = null
@@ -1565,6 +1588,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                             holder.lastObservedVfFps = 0.0
                             holder.cachedVideoCodec = ""
                             holder.cachedVideoBitrateKbps = 0
+                            holder.audioOnly = false
+                            holder.radioConfirmed = false
+                            holder.audioOutput = null
                             holder.cachedAudioCodec = ""
                             holder.cachedAudioCodecFull = ""
                             holder.cachedAudioChannels = 0
@@ -1677,7 +1703,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                                     if (holder.isDisposedOrDestroying()) return@runOnMain
                                     if (parsedTracks != null) {
                                         holder.audioTracks = parsedTracks.audioTracks
-                                        holder.subtitleTracks = parsedTracks.subtitleTracks
+                                        holder.audioOnly = parsedTracks.audioOnly
+                                        if (!holder.audioOnly) holder.radioConfirmed = false
+                                        holder.audioOutput = null
+                                        holder.subtitleTracks = MpvTrackList.attachSidecarRoles(parsedTracks.subtitleTracks, holder.validatedExternalSubtitles)
                                         holder.audioObjectFormat = parsedTracks.audioObjectFormat
                                         holder.isImaxEnhanced = parsedTracks.isImaxEnhanced
                                     }
@@ -1705,9 +1734,13 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                             refreshVideoMetricsAsync(holder)
                         }
                         MPVLib.MpvEvent.MPV_EVENT_AUDIO_RECONFIG -> {
+                            holder.audioOutput = null
+                            holder.outputEpoch++
                             refreshTracksAsync(holder, notifyListeners = true)
                         }
                         MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
+                            holder.interruptOutputObservation()
+                            holder.playbackRestarted = true
                             holder.isBuffering = false
                             holder.isPlaying = holder.playWhenReady && holder.hasMediaItem
                             if (holder.hasMediaItem) {
@@ -1875,13 +1908,112 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         holder.cachedDroppedFrames = holder.cachedFrameDropCount + holder.cachedDecoderFrameDropCount
     }
 
+    private fun isCurrentOutput(holder: MpvSlotHolder): Boolean =
+        !holder.isDisposedOrDestroying() && !holder.stoppingIntentionally && synchronized(stateLock) {
+            slotHolders[holder.slotId] === holder &&
+                lifecycleCoordinator.isOpenStillCurrent(holder.slotId, holder.openToken)
+        }
+
+    private fun canWatchOutput(holder: MpvSlotHolder): Boolean =
+        isCurrentOutput(holder) && !backgroundAudioOnly && holder.hasMediaItem && holder.playbackRestarted &&
+            holder.isPlaying && holder.playWhenReady && !holder.isBuffering && holder.status == SlotPlaybackStatus.READY &&
+            holder.videoWidth > 0 && holder.videoHeight > 0 && holder.surfaceAttachedToMpv &&
+            holder.nativeSurfaceAttached && holder.attachedSurfaceView?.holder?.surface?.isValid == true &&
+            (!holder.requiresLease || StreamCapacity.device.owns(holder))
+
+    /** Use the existing telemetry coroutine and serialized native executor, never the render thread. */
+    private suspend fun sampleAudioOutput(holder: MpvSlotHolder) {
+        if (!isCurrentOutput(holder) || !holder.playbackRestarted || holder.isBuffering) return
+        val epoch = holder.outputEpoch
+        val station = holder.isLive && holder.audioOnly && !holder.firstFrameRendered && !holder.radioConfirmed
+        val sample = holder.nativeExecutor.executeSuspend {
+            val mpv = holder.mpv
+            if (mpv.getPropertyString("current-ao").let { it.isNullOrBlank() || it == "null" } || mpv.getPropertyBoolean("seeking") == true) {
+                return@executeSuspend null
+            }
+            val output = AudioOutput.mpv(
+                mpv.getPropertyString("audio-out-params/format"),
+                mpv.getPropertyInt("audio-out-params/channel-count"),
+                mpv.getPropertyInt("audio-out-params/samplerate"),
+            )
+            output to if (station) mpv.getPropertyDouble("audio-pts") else null
+        }
+        if (epoch != holder.outputEpoch || !isCurrentOutput(holder) || !holder.isPlaying) return
+        holder.audioOutput = sample?.first
+        if (station && holder.audioOnly && holder.radioProgress.sample(
+                holder.prepGen, holder.audioTracks.firstOrNull { it.isSelected }?.trackId.orEmpty(), true, sample?.second,
+            )
+        ) {
+            holder.radioConfirmed = true
+            publishSlotState(holder)
+        }
+    }
+
+    private suspend fun sampleVideoOutput(holder: MpvSlotHolder) {
+        if (!canWatchOutput(holder)) {
+            holder.videoOutputGuard.suspendObservation()
+            return
+        }
+        val epoch = holder.outputEpoch
+        val output = holder.nativeExecutor.executeSuspend {
+            val mpv = holder.mpv
+            if (mpv.getPropertyBoolean("vo-configured") != true || mpv.getPropertyBoolean("seeking") == true ||
+                mpv.getPropertyBoolean("current-tracks/video/image") == true ||
+                mpv.getPropertyBoolean("current-tracks/video/albumart") == true
+            ) return@executeSuspend null
+            // Fresh GPU passes exclude OSD redraws. Some builds expose only the structured property.
+            val last = mpv.getPropertyInt("vo-passes/fresh/0/last")?.takeIf { it > 0 }
+            val token = if (last != null) {
+                val avg = mpv.getPropertyInt("vo-passes/fresh/0/avg") ?: 0
+                (last.toLong() shl 32) + avg
+            } else {
+                MpvRenderSample.freshToken(mpv.getPropertyString("vo-passes"))
+            }
+            MpvRenderSample(token)
+        }
+        if (holder.outputEpoch != epoch || !canWatchOutput(holder)) return
+        if (output == null) {
+            holder.videoOutputGuard.suspendObservation()
+            return
+        }
+        // PLAYBACK_RESTART plus a configured video output on a live surface is the fallback
+        // on drivers without GPU timer queries. Resolution metadata alone is never a frame.
+        if (!holder.firstFrameRendered && holder.streamUrl.isNotBlank()) {
+            holder.firstFrameRendered = true
+            publishSlotState(holder)
+            listeners.forEach { it.onFirstVideoFrame(holder.slotId, holder.streamUrl) }
+        }
+        val action = holder.videoOutputGuard.sample(SystemClock.elapsedRealtime(), output.token, true)
+        if (action == VideoOutputGuard.Action.NONE) return
+        listeners.forEach { it.onVideoStall(holder.slotId, holder.channelId) }
+        if (!canWatchOutput(holder) || holder.outputEpoch != epoch) return
+        if (action == VideoOutputGuard.Action.RESTART) {
+            // Recreate only the affected video output. Keep audio, position and the existing lease.
+            val vo = holder.activeVo
+            holder.nativeExecutor.submit {
+                if (!isCurrentOutput(holder) || !holder.nativeSurfaceAttached || backgroundAudioOnly) return@submit
+                holder.mpv.setPropertyString("vo", "null")
+                holder.mpv.setPropertyString("vo", vo)
+            }
+        } else {
+            holder.stoppingIntentionally = true
+            holder.nativeExecutor.submit { holder.mpv.command(arrayOf("stop")) }
+            val message = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
+            failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, message)
+        }
+    }
+
     private fun startTelemetryJob(holder: MpvSlotHolder) {
         if (holder.isDisposedOrDestroying()) return
         if (holder.telemetryJob?.isActive == true) return
+        holder.interruptOutputObservation()
         holder.telemetryJob = scope.launch {
             while (isActive && !holder.isDisposedOrDestroying() && holder.isPlaying) {
                 delay(TELEMETRY_POLL_INTERVAL_MS)
                 if (holder.isDisposedOrDestroying() || !holder.isPlaying) break
+                sampleAudioOutput(holder)
+                sampleVideoOutput(holder)
+                if (!isActive || !isCurrentOutput(holder) || !holder.isPlaying) break
                 val drops = holder.cachedDroppedFrames
                 val nowMs = SystemClock.elapsedRealtime()
                 val escalation = holder.smoothnessDetector.evaluate(
@@ -2590,6 +2722,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     val holder = MpvSlotHolder(
                         slotId = slotId,
                         prepGen = gen,
+                        openToken = openToken,
+                        requiresLease = request.quota != null,
                         mpv = createdMpv,
                         nativeExecutor = nativeExecutor,
                         channelId = config.channelId.ifBlank { "slot-$slotId" },
@@ -2774,7 +2908,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                             )
                             val subs = withContext(Dispatchers.IO) {
                                 validateExternalSubtitlesOffMain(
-                                    subtitles = config.externalSubtitles,
+                                    subtitles = config.activeSubtitles,
                                     mainRequest = subMainRequest,
                                     mainIsVerifiedLocal = false,
                                 )
@@ -2811,7 +2945,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                             }
                             val subs = withContext(Dispatchers.IO) {
                                 validateExternalSubtitlesOffMain(
-                                    subtitles = config.externalSubtitles,
+                                    subtitles = config.activeSubtitles,
                                     mainRequest = resolvedFinal,
                                     mainIsVerifiedLocal = resolvedIsVerifiedLocal,
                                 )
@@ -2873,6 +3007,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                                 hasPendingResumeSeek ||
                                 ((!holder.isMultiView || holder.volumeFactor > 0f) && !hasAudioFocus)
                             runCatching { holder.mpv.setPropertyBoolean("pause", shouldPauseAtLoad) }
+                            config.mpvSubtitleSelection?.let { sid ->
+                                runCatching { holder.mpv.setPropertyString("sid", sid) }
+                            }
                             runCatching { holder.mpv.command(arrayOf("loadfile", rewrittenUrl, "replace")) }
                         }
                         publishSlotState(holder)
@@ -2973,6 +3110,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return@runOnMain
                 if (holder.isDisposedOrDestroying()) return@runOnMain
                 holder.lastKnownPositionMs = targetMs
+                holder.interruptOutputObservation()
                 holder.smoothnessDetector.reset(nowMs = SystemClock.elapsedRealtime())
                 val targetSec = String.format(Locale.US, "%.3f", targetMs / 1000.0)
                 holder.nativeExecutor.submit {
@@ -3126,7 +3264,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         if (holder.isDisposedOrDestroying()) return@runOnMain
                         if (parsed != null) {
                             holder.audioTracks = parsed.audioTracks
-                            holder.subtitleTracks = parsed.subtitleTracks
+                            holder.audioOnly = parsed.audioOnly
+                            if (!holder.audioOnly) holder.radioConfirmed = false
+                            holder.audioOutput = null
+                            holder.subtitleTracks = MpvTrackList.attachSidecarRoles(parsed.subtitleTracks, holder.validatedExternalSubtitles)
                             holder.audioObjectFormat = parsed.audioObjectFormat
                             holder.isImaxEnhanced = parsed.isImaxEnhanced
                         }
@@ -3191,22 +3332,12 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             val dropFrame = holder.cachedDroppedFrames
             val cacheSec = holder.lastKnownBufferSec
             val hwdecCurrent = holder.cachedHwdecCurrent
-            val effectiveAudioStage = resolveEffectiveStatsAudioStage(
-                configuredStage = holder.audioStage,
-                audioCodec = aCodec,
-                audioCodecFull = aCodecFull,
-                passthroughCodecs = holder.engineConfig.plexAudioPassthroughCodecs,
-                forceTrueHd = holder.engineConfig.forceTrueHdPassthrough,
-                bluetoothAudioActive = holder.bluetoothAudioActive,
-            )
-            val decLabel = when {
-                holder.decoderMode == VideoDecoderMode.SOFTWARE || hwdecCurrent.equals("no", ignoreCase = true) ->
-                    "$BACKEND_NAME (SW · ${holder.activeVo} · ${effectiveAudioStage.statsLabel})"
-                hwdecCurrent.isNotBlank() ->
-                    "$BACKEND_NAME ($hwdecCurrent · ${holder.activeVo} · ${effectiveAudioStage.statsLabel})"
-                else ->
-                    "$BACKEND_NAME (HW · ${holder.activeVo} · ${effectiveAudioStage.statsLabel})"
+            val decoder = when {
+                hwdecCurrent.equals("no", ignoreCase = true) -> "SW"
+                hwdecCurrent.isBlank() -> "—"
+                else -> hwdecCurrent
             }
+            val decLabel = "$BACKEND_NAME ($decoder · ${holder.activeVo})"
             val (objFmt, imax) = if (holder.audioObjectFormat.isNotBlank() || holder.isImaxEnhanced) {
                 holder.audioObjectFormat to holder.isImaxEnhanced
             } else {
@@ -3228,6 +3359,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 bitrateEstimated = false,
                 audioMime = if (aCodec.isNotEmpty()) "audio/$aCodec" else "",
                 audioChannels = aChannels,
+                audioOutput = holder.audioOutput.takeIf { holder.isPlaying && holder.playbackRestarted },
                 audioSampleRateHz = aRate,
                 bufferedDurationMs = (cacheSec.coerceAtLeast(0.0) * 1000.0).toLong(),
                 droppedFrames = dropFrame.coerceAtLeast(0),
@@ -3458,6 +3590,87 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             """(?:dv(?:he|h1|av|a1)|dav1)\.(\d{2})|\bp(?:rofile)?[\s._-]*(\d{1,2})(?:\.\d+)?\b""",
             RegexOption.IGNORE_CASE,
         )
+
+        private val COOKIE_NAME_RE = Regex("""^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$""")
+
+        /**
+         * FFmpeg `cookies` AVOption value (Set-Cookie lines separated by newlines) for the playlist `Cookie`
+         * header(s), each scoped with `path=/; domain=<stream host>`. FFmpeg's http protocol only sends a cookie
+         * whose domain matches the request host, and the hls/dash demuxers propagate `cookies` to nested opens
+         * while honouring that match, so a master playlist that points at another CDN host never receives the
+         * playlist session cookie (parity with Media3 `withOriginHeaders` and the Desktop origin-bound proxy).
+         * Returns null when there is nothing to send or [streamUrl] is not an HTTP(S) URL.
+         */
+        internal fun buildScopedFfmpegCookies(cookieHeaderValues: List<String>, streamUrl: String): String? {
+            val domain = ffmpegCookieDomain(streamUrl) ?: return null
+            val lines = LinkedHashMap<String, String>()
+            for (raw in cookieHeaderValues) {
+                for (part in sanitizeMpvOptionValue(raw).split(';')) {
+                    val pair = part.trim()
+                    val eq = pair.indexOf('=')
+                    if (eq <= 0) continue
+                    val name = pair.substring(0, eq).trim()
+                    val value = pair.substring(eq + 1).trim()
+                    if (!COOKIE_NAME_RE.matches(name)) continue
+                    lines[name] = "$name=$value; path=/; domain=$domain"
+                }
+            }
+            return lines.values.takeIf { it.isNotEmpty() }?.joinToString("\n")
+        }
+
+        /**
+         * The `domain=` value FFmpeg's http protocol matches a cookie against: `get_cookies()` is given the
+         * request's `hoststr`, which `ff_url_join(hostname, port)` renders as the host (bracketed when it is an
+         * IPv6 literal) plus `:port` whenever the URL spells out a port, and the match is a case-insensitive
+         * suffix compare. So the domain must carry the same `[...]` and `:port`, taken from the raw authority
+         * (OkHttp drops an explicit default port), or the cookie is never sent. Null for non-HTTP(S) URLs.
+         */
+        internal fun ffmpegCookieDomain(streamUrl: String): String? {
+            val trimmed = streamUrl.trim()
+            if (trimmed.toHttpUrlOrNull() == null) return null
+            val afterScheme = trimmed.substringAfter("://", "")
+            val authorityEnd = afterScheme.indexOfAny(charArrayOf('/', '?', '#')).let { if (it < 0) afterScheme.length else it }
+            val hostPort = afterScheme.substring(0, authorityEnd).substringAfterLast('@')
+            val rawHost: String
+            val portText: String?
+            if (hostPort.startsWith("[")) {
+                val close = hostPort.indexOf(']')
+                if (close <= 1) return null
+                rawHost = hostPort.substring(1, close)
+                val rest = hostPort.substring(close + 1)
+                if (rest.isNotEmpty() && !rest.startsWith(":")) return null
+                portText = if (rest.isEmpty()) null else rest.substring(1)
+            } else {
+                if (hostPort.count { it == ':' } > 1) return null
+                rawHost = hostPort.substringBefore(':')
+                portText = if (':' in hostPort) hostPort.substringAfter(':') else null
+            }
+            if (rawHost.isBlank()) return null
+            val host = if (':' in rawHost) "[$rawHost]" else rawHost
+            if (portText == null) return host
+            // FFmpeg prints the parsed port with %d (so `:080` becomes `:80`); an empty port cannot connect anyway.
+            val port = portText.takeIf { it.isNotEmpty() && it.length <= 5 && it.all { c -> c in '0'..'9' } }
+                ?.toInt()?.takeIf { it in 0..65535 } ?: return null
+            return "$host:$port"
+        }
+
+        /**
+         * FFmpeg protocols an HTTP(S) stream's demuxer may open: HLS/DASH playlists and segments over
+         * `http`/`https` (+`tls`/`tcp`), AES-128 HLS (`crypto`) and inline `data:` URIs, never `file`/`smb`/`ftp`.
+         * Same set as the Desktop engine's direct HTTPS whitelist.
+         */
+        private val HTTP_DEMUXER_PROTOCOLS = listOf("http", "https", "tls", "tcp", "crypto", "data")
+
+        /**
+         * `protocol_whitelist=[a,b]`: mpv key/value lists split on `,`, so a value containing commas must be
+         * `[...]`-quoted (as on Desktop) or mpv either rejects the whole option or splits it into junk keys.
+         */
+        internal fun protocolWhitelistLavfOption(protocols: List<String>): String =
+            "protocol_whitelist=[${protocols.joinToString(",")}]"
+
+        /** Length-prefixed (`%n%value`) mpv key/value-list value, safe for any `,`, `=`, `;` or newline inside. */
+        internal fun encodeMpvKeyValueListValue(value: String): String =
+            "%${value.encodeToByteArray().size}%$value"
 
         /** Strips CR/LF/NUL from libmpv option values to prevent header or option injection. */
         fun sanitizeMpvOptionValue(raw: String): String =
@@ -4241,16 +4454,34 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 opts["audio-delay"] = String.format(Locale.US, "%.3f", clampedMs / 1000.0)
             }
 
+            val (mpvUrl, verifyHost) = rewritePlexDirectForMpv(request.url)
+            // Playlist session cookies never go into `http-header-fields`: FFmpeg's HLS/DASH demuxers copy that
+            // option into every nested open (variant playlists, segments, EXT-X-KEY) whatever its host. The
+            // domain-matched `cookies` AVOption keeps them on the stream host instead (see buildScopedFfmpegCookies).
+            val scopedCookiesOption = buildScopedFfmpegCookies(
+                cookieHeaderValues = request.headers.entries
+                    .filter { it.key.equals("Cookie", ignoreCase = true) }
+                    .map { it.value },
+                streamUrl = mpvUrl,
+            )?.let { "cookies=${encodeMpvKeyValueListValue(it)}" }
+
             // Restrict FFmpeg demuxer sub-requests on HTTP(S) streams (e.g. nested HLS playlists)
             // so a remote manifest can never invoke file://, smb://, or ftp:// protocols.
             if (MpvStreamSecurity.isHttpOrHttpsUrl(request.url)) {
-                opts["demuxer-lavf-o"] = "protocol_whitelist=http,https,tls,tcp,crypto"
+                opts["demuxer-lavf-o"] = listOfNotNull(
+                    protocolWhitelistLavfOption(HTTP_DEMUXER_PROTOCOLS),
+                    scopedCookiesOption,
+                ).joinToString(",")
             }
 
-            // DNS-rebinding-safe *.plex.direct TLS hostname verification
-            val (_, verifyHost) = rewritePlexDirectForMpv(request.url)
-            if (!verifyHost.isNullOrBlank()) {
-                opts["stream-lavf-o"] = "verifyhost=${sanitizeMpvOptionValue(verifyHost)}"
+            // DNS-rebinding-safe *.plex.direct TLS hostname verification (+ the scoped cookies for the
+            // non-demuxer stream open of progressive/TS URLs).
+            val streamLavfOptions = listOfNotNull(
+                verifyHost?.takeIf { it.isNotBlank() }?.let { "verifyhost=${sanitizeMpvOptionValue(it)}" },
+                scopedCookiesOption?.takeIf { MpvStreamSecurity.isHttpOrHttpsUrl(request.url) },
+            )
+            if (streamLavfOptions.isNotEmpty()) {
+                opts["stream-lavf-o"] = streamLavfOptions.joinToString(",")
             }
 
             // Sanitized HTTP User-Agent, Referer, and custom header fields
@@ -4274,6 +4505,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     it.key.equals("User-Agent", ignoreCase = true) ||
                         it.key.equals("Referer", ignoreCase = true) ||
                         it.key.equals("Referrer", ignoreCase = true) ||
+                        it.key.equals("Cookie", ignoreCase = true) ||
                         it.key.equals(IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER, ignoreCase = true)
                 }
                 .mapNotNull { (rawKey, rawValue) ->

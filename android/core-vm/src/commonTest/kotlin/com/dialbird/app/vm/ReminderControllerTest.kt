@@ -51,9 +51,11 @@ class ReminderControllerTest {
         var foreground = true
         var savedRecording = false
         var allows = true
+        var windowHidden = false
         val channels = mutableMapOf<String, ChannelEntity>()
         val tuned = mutableListOf<Pair<String, String?>>()
         override fun isHostForeground() = foreground
+        override fun isHostWindowHidden() = windowHidden
         override fun isSavedRecordingOpen() = savedRecording
         override fun enabledChannel(channelId: String) = channels[channelId]
         override fun hasEnabledChannel(channelId: String) = channels.containsKey(channelId)
@@ -498,6 +500,74 @@ class ReminderControllerTest {
         } finally {
             e.parent.cancel()
         }
+    }
+
+    // D-11: desktop window hidden to the tray / minimized while the process (and the watcher) keeps running.
+    @Test fun v343_hiddenWindowDeliversDueReminderAsNotificationWithoutTuning() = runTest(dispatcher) {
+        val e = env()
+        e.host.windowHidden = true
+        e.host.channels["ch1"] = channel("ch1")
+        val r = reminder("r1")
+        e.store.rows["r1"] = r
+        e.ui.update { it.copy(reminders = listOf(r)) }
+        e.c.startReminderWatcher(); runCurrent()
+        assertNull(e.ui.value.activeReminderBanner)
+        assertEquals(listOf("r1"), e.alarms.notified)
+        assertTrue(e.store.rows.getValue("r1").fired)
+        assertTrue(e.ui.value.reminders.isEmpty())
+        advanceTimeBy(30_001); runCurrent()
+        assertTrue(e.host.tuned.isEmpty())
+        assertEquals(listOf("r1"), e.alarms.notified)
+        e.parent.cancel()
+    }
+
+    @Test fun v343_hiddenWindowKeepsMissedRemindersForTheVisibleWindow() = runTest(dispatcher) {
+        val e = env()
+        e.host.windowHidden = true
+        val old = reminder("old", trigger = NOW_BASE_MS / 1000L - 600L)
+        e.ui.update { it.copy(reminders = listOf(old)) }
+        e.c.startReminderWatcher(); runCurrent()
+        assertTrue(e.alarms.notified.isEmpty())
+        assertEquals(listOf(old), e.ui.value.reminders)
+        e.host.windowHidden = false
+        advanceTimeBy(10_001); runCurrent()
+        assertEquals(true, e.ui.value.activeReminderBanner?.missed)
+        e.parent.cancel()
+    }
+
+    @Test fun v343_hidingDuringCountdownHandsOffToNotificationAndNeverTunes() = runTest(dispatcher) {
+        val e = env()
+        e.host.channels["ch1"] = channel("ch1")
+        val r = reminder("r1")
+        e.store.rows["r1"] = r
+        e.ui.update { it.copy(reminders = listOf(r)) }
+        e.c.startReminderWatcher(); runCurrent()
+        assertEquals("r1", e.ui.value.activeReminderBanner?.reminder?.reminderId)
+        e.host.windowHidden = true
+        e.c.syncForegroundReminderHandler(); runCurrent()
+        assertNull(e.ui.value.activeReminderBanner)
+        assertNull(e.c.countdown.value)
+        assertEquals(listOf("r1"), e.alarms.notified)
+        assertNull(e.alarms.entityHandler)
+        advanceTimeBy(20_000); runCurrent()
+        assertTrue(e.host.tuned.isEmpty())
+        e.parent.cancel()
+    }
+
+    @Test fun v343_countdownExpiringWhileHiddenNotifiesInsteadOfTuning() = runTest(dispatcher) {
+        val e = env()
+        e.host.channels["ch1"] = channel("ch1")
+        val r = reminder("r1")
+        e.store.rows["r1"] = r
+        e.ui.update { it.copy(reminders = listOf(r)) }
+        e.c.startReminderWatcher(); runCurrent()
+        // Hidden without a handler resync (e.g. minimized between ticks): the countdown must still not tune.
+        e.host.windowHidden = true
+        advanceTimeBy(15_001); runCurrent()
+        assertTrue(e.host.tuned.isEmpty())
+        assertNull(e.ui.value.activeReminderBanner)
+        assertEquals(listOf("r1"), e.alarms.notified)
+        e.parent.cancel()
     }
 
     private companion object {

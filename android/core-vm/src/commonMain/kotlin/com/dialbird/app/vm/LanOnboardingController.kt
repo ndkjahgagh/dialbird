@@ -139,7 +139,7 @@ class LanOnboardingController(
                     msg
                 },
                 editorHandler = editorHandlerFactory(),
-                editorHtmlProvider = { readAssetText("lan_editor.html") },
+                editorHtmlProvider = { readAssetText("lan_editor.html").takeIf { it.isNotBlank() } },
             ),
         )
     }

@@ -1,5 +1,6 @@
 package com.dialbird.app.vm.core
 
+import com.dialbird.app.DialbirdBuildConstants
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.EnabledAppModules
@@ -21,7 +22,6 @@ import com.dialbird.app.player.VerifiedStreamStats
 import com.dialbird.app.player.VodTrackPreferenceEntry
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.sports.GameEventItem
-import com.dialbird.app.sports.SportsConfigBundle
 import com.dialbird.app.sports.SportsConfigLoader
 import com.dialbird.app.vod.IptvVodRepository
 import kotlinx.datetime.TimeZone
@@ -125,7 +125,7 @@ interface SuspendStartupCatalogReader {
 interface StorePlatformHost {
     fun isTvDevice(): Boolean = false
     fun supportsHandheldPip(): Boolean = false
-    fun appVersionName(): String = "kmp"
+    fun appVersionName(): String = DialbirdBuildConstants.VERSION_NAME
     fun elapsedRealtimeMs(): Long = vmElapsedRealtimeMs()
     fun currentTimeMs(): Long = vmCurrentTimeMs()
 
@@ -153,6 +153,7 @@ interface StorePlatformHost {
     fun getVodTrackPref(scopeKey: String): VodTrackPreferenceEntry? = null
     fun saveVodAudioPref(scopeKey: String, option: MediaTrackOption) {}
     fun saveVodSubtitlePref(scopeKey: String, option: MediaTrackOption?) {}
+    fun resetVodSubtitlePref(scopeKey: String) {}
     fun getVodCaptionOffsetMs(scopeKey: String): Int? = null
     fun saveVodCaptionOffsetMs(scopeKey: String, offsetMs: Int) {}
 
@@ -164,7 +165,21 @@ interface StorePlatformHost {
 
     fun onLocalPlaybackActiveChanged(active: Boolean) {}
     fun consumeCredentialStoreCorruptionRecoveryFlag(): Boolean = false
+    /**
+     * Restore-time check for a local playlist reference from an untrusted backup (file or LAN `/api/restore`): true
+     * only when the user already chose that exact document on this device. Implementations must not probe arbitrary
+     * file-system paths for references the user never picked or typed.
+     */
     fun hasPersistedReadUriPermission(uriString: String): Boolean = false
+
+    /**
+     * Restore-time pre-check, answered WITHOUT any file-system access: true when the user explicitly picked or typed
+     * exactly [uriString] as a playlist location on this device. A restored backup may reference a remote share
+     * (UNC / `file://host` path) only when this is true; otherwise it is refused before
+     * [hasPersistedReadUriPermission] could open an SMB session to the named host. Platforms that never record such
+     * choices keep the default and refuse every remote share.
+     */
+    fun hasRecordedLocalDocumentChoice(uriString: String): Boolean = false
     suspend fun reconcileAlarmsAndRecordings() {}
     fun hydrateStrictHttpsPref(): Boolean = false
     fun syncStrictHttpsPref(enabled: Boolean) {}
@@ -211,10 +226,14 @@ interface StorePlatformHost {
     fun createVodRepository(httpClient: IptvHttpClient): IptvVodRepository =
         IptvVodRepository(httpClient = httpClient)
 
-    fun loadSportsConfigBundle(): SportsConfigBundle = SportsConfigLoader().loadBundledConfig()
-
+    /**
+     * The single platform seam for the bundled sports/markets config (regions, metros, leagues, teams, DMA
+     * directory). Every platform that ships the JSON must override this with a raw-config provider and its app
+     * version code as `seedVersion`; the provider-less default yields an empty bundle (reported once through
+     * `onDecodeFailure`).
+     */
     fun createSportsConfigLoader(prefs: com.dialbird.app.data.config.PreferencesStore): SportsConfigLoader =
-        SportsConfigLoader(prefs = prefs)
+        SportsConfigLoader(prefs = prefs, seedVersion = DialbirdBuildConstants.VERSION_CODE)
 
     fun onEnabledAppModulesChanged(modules: EnabledAppModules) {}
 }

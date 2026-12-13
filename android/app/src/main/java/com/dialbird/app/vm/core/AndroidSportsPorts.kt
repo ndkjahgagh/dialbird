@@ -23,4 +23,7 @@ class SharedPrefsSportsPrefs(private val prefs: SharedPreferences) : SportsPrefs
     override fun putEnabledLeagues(leagues: Set<String>) {
         prefs.edit().putStringSet("enabled_leagues", leagues.toHashSet()).apply()
     }
+
+    // repairEmptyEnabledLeaguesOnce() intentionally keeps the interface no-op default: Android always shipped the
+    // sports bundle, so an empty enabled_leagues here is a deliberate "Clear", not the Desktop <= 3.4.2 poisoning.
 }

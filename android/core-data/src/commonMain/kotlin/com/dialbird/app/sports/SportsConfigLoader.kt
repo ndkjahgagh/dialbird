@@ -27,14 +27,50 @@ class SportsConfigLoader(
     fun decodeConfigBundle(raw: String): SportsConfigBundle =
         json.decodeFromString<SportsConfigBundle>(raw)
 
+    @Volatile
+    private var loadProblemReported = false
+
+    /**
+     * Loads and caches the bundled sports/markets config. Never throws: a missing provider, a provider that
+     * throws (for example a missing asset or classpath resource), a blank payload, a decode failure or a payload
+     * that decodes to no regions and no scoreboards all return an empty bundle and are reported once per loader
+     * through [onDecodeFailure], so a packaging regression is visible in platform logs instead of silent.
+     */
     fun loadBundledConfig(): SportsConfigBundle {
         sharedCachedBundle?.let { return it }
-        val raw = rawConfigProvider?.invoke()
-            ?: return SportsConfigBundle()
-        return runCatching { decodeConfigBundle(raw) }
-            .onSuccess { sharedCachedBundle = it }
-            .onFailure { exc -> onDecodeFailure?.invoke(exc) }
-            .getOrDefault(SportsConfigBundle())
+        val provider = rawConfigProvider
+        if (provider == null) {
+            reportLoadProblem(IllegalStateException("No bundled sports config provider is configured on this platform"))
+            return SportsConfigBundle()
+        }
+        val raw = try {
+            provider()
+        } catch (exc: Exception) {
+            reportLoadProblem(exc)
+            return SportsConfigBundle()
+        }
+        if (raw.isNullOrBlank()) {
+            reportLoadProblem(IllegalStateException("Bundled sports config ($BUNDLED_CONFIG_FILE_NAME) is missing or empty"))
+            return SportsConfigBundle()
+        }
+        val decoded = try {
+            decodeConfigBundle(raw)
+        } catch (exc: Exception) {
+            reportLoadProblem(exc)
+            return SportsConfigBundle()
+        }
+        if (decoded.regions.isEmpty() && decoded.scoreboards.isEmpty()) {
+            reportLoadProblem(IllegalStateException("Bundled sports config ($BUNDLED_CONFIG_FILE_NAME) has no regions or scoreboards"))
+            return decoded
+        }
+        sharedCachedBundle = decoded
+        return decoded
+    }
+
+    private fun reportLoadProblem(problem: Throwable) {
+        if (loadProblemReported) return
+        loadProblemReported = true
+        runCatching { onDecodeFailure?.invoke(problem) }
     }
 
     suspend fun ensureTeamsSeeded(db: DialbirdDatabase): SportsConfigBundle {
@@ -102,6 +138,9 @@ class SportsConfigLoader(
     companion object {
         private const val PREF_TEAMS_SEEDED_VERSION = "sports_teams_seeded_version"
 
+        /** File name of the bundled config: an Android asset, an Apple bundle resource and, on desktop, `/dialbird/<name>` on the classpath. */
+        const val BUNDLED_CONFIG_FILE_NAME = "default_sports_config.json"
+
         @Volatile
         private var sharedCachedBundle: SportsConfigBundle? = null
 
@@ -109,6 +148,12 @@ class SportsConfigLoader(
         private var sharedEffectiveDmaDirectory: Map<String, Map<String, List<String>>>? = null
 
         private val entityConfigCache = SynchronizedHashMap<MyTeamEntity, MyTeamConfig>()
+
+        /** Test-only: drops the process-wide bundle cache so loader edge cases can be exercised in isolation. */
+        internal fun resetSharedCacheForTests() {
+            sharedCachedBundle = null
+            sharedEffectiveDmaDirectory = null
+        }
     }
 
     fun configToEntity(

@@ -574,6 +574,14 @@ class Wave7BCoreVmUxFeaturesTest {
         }
 
         // 6-digit keypad jump & prefix fallback
+        val duplicate = ch6.copy(channelId = "other-six")
+        store.mutableUiState.update { it.copy(visibleChannels = listOf(ch6, duplicate)) }
+        assertEquals(2, store.channelNumberMatches("123456").size)
+        assertEquals(2, store.channelNumberMatches("12345").size)
+        assertTrue(store.channelNumberMatches("1234567").isEmpty())
+        store.mutableUiState.update { it.copy(visibleChannels = emptyList()) }
+        assertTrue(store.channelNumberMatches("123456").isEmpty())
+        store.mutableUiState.update { it.copy(visibleChannels = it.allEnabledChannels) }
         val jumped6 = store.jumpToChannelNumber("123456")
         assertEquals("ch-6digit", jumped6?.channelId)
         assertEquals("ch-6digit", store.uiState.value.singlePlayer.activeChannelId)

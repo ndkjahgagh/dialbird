@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -319,6 +320,78 @@ class V330AndroidFeaturesTest {
     }
 
     @Test
+    fun startupAndFirstFrameForwardTheCurrentPreparationBeforeFlowCollectorsRun() = runBlocking {
+        val media3 = FakeBackendEngine("Media3")
+        val mpv = FakeBackendEngine("libmpv")
+        val dual = AndroidDualPlaybackEngine(media3, mpv, mainImmediate = StandardTestDispatcher())
+        val observed = mutableListOf<String>()
+        dual.addListener(object : PlaybackEngineListener {
+            override fun onPlaybackStatusChanged(slotId: Int, status: SlotPlaybackStatus) {
+                val slot = dual.slots.value.getValue(slotId)
+                observed += "${slot.prepGen}/${slot.status}"
+            }
+            override fun onFirstVideoFrame(slotId: Int, streamUrl: String) {
+                val slot = dual.slots.value.getValue(slotId)
+                assertTrue(slot.firstFrameRendered)
+                assertEquals(streamUrl, slot.currentStreamUrl)
+                observed += "${slot.prepGen}/${slot.channelId}"
+            }
+            override fun onVideoStall(slotId: Int, channelId: String) {
+                val slot = dual.slots.value.getValue(slotId)
+                assertEquals(channelId, slot.channelId)
+                observed += "${slot.prepGen}/stall"
+            }
+        })
+        try {
+            val request = ResolvedPlaybackRequest("https://example.invalid/live.ts", "test")
+            media3.acquireSlot(1).open(request, SlotPlaybackConfig(channelId = "tile", isMultiView = true, isLive = true))
+            media3.emitVideoStart(1, 22)
+            media3.emitVideoStall(1, "tile")
+            dual.acquireSlot(0).open(
+                request.copy(preferredEngine = PlaybackEnginePreference.COMPATIBILITY),
+                SlotPlaybackConfig(channelId = "single", isLive = true),
+            )
+            mpv.emitVideoStart(0, 36)
+            assertEquals(listOf("22/BUFFERING", "22/tile", "22/stall", "36/BUFFERING", "36/single"), observed)
+        } finally {
+            dual.detach()
+        }
+    }
+
+    @Test
+    fun directMedia3TilesForwardStallsAnd503OnlyWhilePresent() = runBlocking {
+        val media3 = FakeBackendEngine("Media3")
+        val mpv = FakeBackendEngine("libmpv")
+        val dual = AndroidDualPlaybackEngine(media3, mpv, mainImmediate = UnconfinedTestDispatcher())
+        val observed = mutableListOf<String>()
+        dual.addListener(object : PlaybackEngineListener {
+            override fun onSlotError(slotId: Int, event: SlotErrorEvent) {
+                observed += "$slotId/${event.httpStatusCode}"
+            }
+            override fun onVideoStall(slotId: Int, channelId: String) {
+                observed += "$slotId/$channelId"
+            }
+        })
+        try {
+            val request = ResolvedPlaybackRequest("https://example.invalid/live.ts", "test")
+            val error = SlotErrorEvent(httpStatusCode = 503)
+            media3.acquireSlot(1).open(request, SlotPlaybackConfig(channelId = "news", isMultiView = true, isLive = true))
+            mpv.emitSlotError(1, error)
+            media3.emitVideoStall(1, "news")
+            media3.emitSlotError(1, error)
+            media3.releaseSlot(1)
+            media3.emitVideoStall(1, "news")
+            media3.emitSlotError(1, error)
+            media3.acquireSlot(0).open(request, SlotPlaybackConfig(channelId = "other", isLive = true))
+            media3.emitSlotError(0, error)
+            assertEquals(listOf("1/news", "1/503"), observed)
+            assertEquals(0, mpv.openedCount)
+        } finally {
+            dual.detach()
+        }
+    }
+
+    @Test
     fun dualPlaybackEngineSwitchesFromMedia3ToLibMpvOnceOnDecoderFailureAndPreservesAudioGain() = runBlocking {
         val dispatcher = UnconfinedTestDispatcher()
         val fakeMedia3 = FakeBackendEngine("Media3")
@@ -445,6 +518,19 @@ class V330AndroidFeaturesTest {
 
         fun emitSlotError(slotId: Int, event: SlotErrorEvent) {
             listeners.forEach { it.onSlotError(slotId, event) }
+        }
+        fun emitVideoStall(slotId: Int, channelId: String) {
+            listeners.forEach { it.onVideoStall(slotId, channelId) }
+        }
+        fun emitVideoStart(slotId: Int, generation: Long) {
+            val loading = _slots.value.getValue(slotId).copy(
+                prepGen = generation, status = SlotPlaybackStatus.BUFFERING,
+                currentStreamUrl = "https://example.invalid/redirect-$generation.ts",
+            )
+            _slots.update { it + (slotId to loading) }
+            listeners.forEach { it.onPlaybackStatusChanged(slotId, SlotPlaybackStatus.BUFFERING) }
+            _slots.update { it + (slotId to loading.copy(status = SlotPlaybackStatus.READY, firstFrameRendered = true)) }
+            listeners.forEach { it.onFirstVideoFrame(slotId, loading.currentStreamUrl) }
         }
 
         private inner class FakeHandle(private val slotId: Int) : PlayerSlotHandle {

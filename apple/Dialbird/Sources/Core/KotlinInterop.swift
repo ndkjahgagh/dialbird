@@ -266,9 +266,9 @@ enum DialbirdTimeFormatter {
         let mins = (totalSec % 3600) / 60
         let secs = totalSec % 60
         if hours > 0 {
-            return String(format: "%d:%02d:%02d", hours, mins, secs)
+            return String(format: "%lld:%02lld:%02lld", hours, mins, secs)
         }
-        return String(format: "%d:%02d", mins, secs)
+        return String(format: "%lld:%02lld", mins, secs)
     }
 
     private static func cachedFormatter(forKey key: String, build: () -> DateFormatter) -> DateFormatter {

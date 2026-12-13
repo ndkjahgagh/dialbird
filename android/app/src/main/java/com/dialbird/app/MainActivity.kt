@@ -61,11 +61,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import coil3.SingletonImageLoader
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaybackProgressEntity
-import com.dialbird.app.data.ingest.AndroidArtworkLoaders
 import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.i18n.activeLocale
 import com.dialbird.app.player.AfrMode
@@ -325,10 +323,6 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
         super.onCreate(savedInstanceState)
         volumeControlStream = AudioManager.STREAM_MUSIC
         com.dialbird.app.ui.settings.FeedbackEvents.record(com.dialbird.app.ui.settings.FeedbackEvents.Event.APP_OPENED)
-        if (!coilConfigured) {
-            SingletonImageLoader.setSafe { AndroidArtworkLoaders.createCoilImageLoader(applicationContext) }
-            coilConfigured = true
-        }
         motionEnabledState.value = readMotionEnabled()
         @Suppress("DEPRECATION")
         window.statusBarColor = android.graphics.Color.TRANSPARENT
@@ -1576,9 +1570,6 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
         internal const val PREF_AFR_ALLOWED_RESOLUTIONS = "afr_allowed_resolutions"
         internal const val PREF_AFR_ALLOWED_REFRESH_RATES = "afr_allowed_refresh_rates"
         internal const val MAX_AFR_RELATIVE_DIFF = 0.0011f // 0.11% tolerance (e.g. 23.976 vs 24.000)
-
-        @Volatile
-        private var coilConfigured = false
 
         internal fun isWithinAfrTolerance(modeRefreshHz: Float, targetHz: Float): Boolean {
             if (modeRefreshHz <= 0f || targetHz <= 0f) return false

@@ -85,7 +85,7 @@ class BackupExportDeviceTest {
         val owner = object : ActivityResultRegistryOwner {
             override val activityResultRegistry: ActivityResultRegistry = registry
         }
-        val result = AtomicReference<Boolean?>()
+        val result = AtomicReference<DocumentSaveOutcome?>()
         val content = """{"test":"private export"}"""
         lateinit var save: (String, String) -> Unit
         try {
@@ -109,7 +109,7 @@ class BackupExportDeviceTest {
 
             compose.runOnIdle { assertTrue(registry.dispatchResult(requestCode, Activity.RESULT_CANCELED, null)) }
             compose.waitUntil(timeoutMillis = 5_000) { result.get() != null }
-            assertEquals(false, result.get())
+            assertEquals(DocumentSaveOutcome.CANCELLED, result.get())
             assertFalse(staged.exists())
         } finally {
             dir.deleteRecursively()

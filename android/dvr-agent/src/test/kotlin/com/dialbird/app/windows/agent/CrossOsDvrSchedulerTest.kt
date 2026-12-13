@@ -91,7 +91,8 @@ class CrossOsDvrSchedulerTest {
             assertTrue(recovRes.isSuccess)
             val recovService = File(unitDir, "dialbird-dvr-recovery.service")
             assertTrue(recovService.isFile)
-            assertTrue(recovService.readText(Charsets.UTF_8).contains("--recover"))
+            assertTrue(recovService.readText(Charsets.UTF_8).contains("--daemon")) // D-22: unpackaged logon starts the daemon
+            assertTrue(recovService.readText(Charsets.UTF_8).contains("Type=simple"))
 
             assertTrue(scheduler.deleteRecordingTask("rec_linux-42"))
             assertFalse(serviceFile.exists())
@@ -221,7 +222,7 @@ class CrossOsDvrSchedulerTest {
             assertEquals("com.dialbird.dvr.recovery", recovRes.getOrThrow())
             val recovFile = File(agentsDir, "com.dialbird.dvr.recovery.plist")
             assertTrue(recovFile.isFile)
-            assertTrue(recovFile.readText(Charsets.UTF_8).contains("--recover"))
+            assertTrue(recovFile.readText(Charsets.UTF_8).contains("--daemon")) // D-22: unpackaged logon starts the daemon
 
             assertTrue(scheduler.deleteRecordingTask("rec_mac-99"))
             assertFalse(plistFile.exists())

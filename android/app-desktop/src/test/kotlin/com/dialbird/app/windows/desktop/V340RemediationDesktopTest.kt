@@ -1,5 +1,6 @@
 package com.dialbird.app.windows.desktop
 
+import com.dialbird.app.DialbirdBuildConstants
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.windows.WindowsPlatformPaths
@@ -546,8 +547,8 @@ class V340RemediationDesktopTest {
                     initialDirProvider = { paths.recordingsDir },
                     prefs = prefs,
                 )
-                assertEquals("3.4.1", storeHost.appVersionName())
-                assertEquals("3.4.1", uiBridge.versionName)
+                assertEquals(DialbirdBuildConstants.VERSION_NAME, storeHost.appVersionName())
+                assertEquals(DialbirdBuildConstants.VERSION_NAME, uiBridge.versionName)
 
                 val tray = DesktopTrayManager(prefs = prefs, isTraySupportedProvider = { false })
                 assertFalse(tray.isNativeHdrSurfaceEnabled())

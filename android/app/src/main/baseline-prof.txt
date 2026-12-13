@@ -8,6 +8,14 @@ Lcom/dialbird/app/MainActivity;
 HSPLcom/dialbird/app/MainViewModel;->**(**)**
 Lcom/dialbird/app/MainViewModel;
 Lcom/dialbird/app/MainUiState;
+Lcom/dialbird/app/DialbirdStore;
+HSPLcom/dialbird/app/DialbirdStore;-><init>(**)**
+HSPLcom/dialbird/app/DialbirdStore;->startBackgroundInitialization(**)**
+Lcom/dialbird/app/ui/DialbirdRootAppKt;
+HSPLcom/dialbird/app/ui/DialbirdRootAppKt;->DialbirdRootApp(**)**
+HSPLcom/dialbird/app/ui/ProfilePickerDialogKt;->ProfilePinPromptDialog(**)**
+HSPLcom/dialbird/app/ui/vod/PlexLibraryViewsKt;->PlexLibraryBody(**)**
+HSPLcom/dialbird/app/ui/vod/PlexLibraryViewsKt;->PlexLibraryProfileAction(**)**
 HSPLcom/dialbird/app/vm/**;->**(**)**
 Lcom/dialbird/app/vm/**;
 

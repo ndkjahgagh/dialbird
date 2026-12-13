@@ -2,6 +2,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Paths
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipFile
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 
 plugins {
@@ -157,6 +158,11 @@ compose.desktop {
     application {
         mainClass = "com.dialbird.app.windows.desktop.DesktopMainKt"
         jvmArgs("-Xmx1536m")
+        if (org.gradle.internal.os.OperatingSystem.current().isWindows) {
+            // Enable the Java Access Bridge (jdk.accessibility) so screen readers can reach the Compose UI
+            // without the user running `jabswitch -enable`. Windows only: the provider does not exist elsewhere.
+            jvmArgs("-Djavax.accessibility.assistive_technologies=com.sun.java.accessibility.AccessBridge")
+        }
 
         nativeDistributions {
             val os = org.gradle.internal.os.OperatingSystem.current()
@@ -170,7 +176,8 @@ compose.desktop {
                 targetFormats(*hostFormats.toTypedArray())
             }
             packageName = "DialbirdDesktop"
-            packageVersion = "3.4.1"
+            // Single source of truth: android/gradle.properties (dialbirdVersionName).
+            packageVersion = providers.gradleProperty("dialbirdVersionName").get().trim()
             vendor = "Dialbird"
             description = "Dialbird Live TV, Multi-View & DVR for Desktop"
             appResourcesRootDir.set(layout.buildDirectory.dir("desktop-app-resources"))
@@ -185,8 +192,12 @@ compose.desktop {
                 "java.security.jgss",
                 "java.sql",
                 "java.xml",
+                // Java Access Bridge (NVDA/JAWS/Narrator) for the Compose semantics tree on Windows.
+                "jdk.accessibility",
                 "jdk.charsets",
                 "jdk.crypto.ec",
+                // SunMSCAPI "Windows-ROOT" KeyStore (OS trust store); the module only exists in Windows JDKs.
+                *(if (os.isWindows) arrayOf("jdk.crypto.mscapi") else emptyArray()),
                 "jdk.localedata",
                 "jdk.unsupported",
             )
@@ -206,6 +217,44 @@ compose.desktop {
                 packageName = "dialbird-desktop"
             }
         }
+    }
+}
+
+// Single source of truth for shared runtime assets: android/app/src/main/assets. Desktop packages only the
+// files it reads (sports/markets config and the LAN playlist editor), under the `dialbird/` classpath prefix.
+val desktopBundledAssetNames = listOf("default_sports_config.json", "lan_editor.html")
+val desktopBundledAssetFiles = desktopBundledAssetNames.map { rootProject.file("app/src/main/assets/$it") }
+
+tasks.named<ProcessResources>("processResources") {
+    from(desktopBundledAssetFiles) {
+        into("dialbird")
+    }
+    doFirst {
+        val missing = desktopBundledAssetFiles.filter { !it.isFile || it.length() <= 0L }
+        if (missing.isNotEmpty()) {
+            throw GradleException("Missing shared desktop asset(s): ${missing.joinToString { it.absolutePath }}")
+        }
+    }
+}
+
+val verifyDesktopBundledAssets by tasks.registering {
+    group = "verification"
+    description = "Verifies the desktop jar contains dialbird/default_sports_config.json and dialbird/lan_editor.html."
+    val jarTask = tasks.named<Jar>("jar")
+    dependsOn(jarTask)
+    inputs.files(jarTask.map { it.archiveFile })
+    doLast {
+        val jarFile = jarTask.get().archiveFile.get().asFile
+        val entries = ZipFile(jarFile).use { zip ->
+            desktopBundledAssetNames.associateWith { name -> zip.getEntry("dialbird/$name")?.size ?: -1L }
+        }
+        val bad = entries.filterValues { it <= 0L }.keys
+        if (bad.isNotEmpty()) {
+            throw GradleException(
+                "REFUSING TO PACKAGE: ${jarFile.name} is missing bundled asset(s): ${bad.joinToString { "dialbird/$it" }}",
+            )
+        }
+        logger.lifecycle("Desktop bundled assets verified in ${jarFile.name}: ${entries.keys.joinToString { "dialbird/$it" }}")
     }
 }
 
@@ -577,7 +626,7 @@ val stagePackagedLicenseResources by tasks.registering(Sync::class) {
 }
 
 val stageDesktopJpackageInput by tasks.registering(Sync::class) {
-    dependsOn(tasks.named("jar"), ":dvr-agent:jar", verifyLgplMpvPreflight, verifyDesktopLicenses)
+    dependsOn(tasks.named("jar"), ":dvr-agent:jar", verifyLgplMpvPreflight, verifyDesktopLicenses, verifyDesktopBundledAssets)
     into(layout.buildDirectory.dir("jpackage-input"))
     from(tasks.named("jar"))
     from(configurations.runtimeClasspath)
@@ -601,15 +650,23 @@ val stageDesktopJpackageInput by tasks.registering(Sync::class) {
 }
 
 tasks.withType<org.jetbrains.compose.desktop.application.tasks.AbstractJPackageTask>().configureEach {
-    if (targetFormat == TargetFormat.Deb) {
+    // jpackage derives Debian Depends / RPM Requires from the build host's packages (builder-specific names such as
+    // libflac8 / libpcre3); declare the portable host ABI set and rewrite the built package to exactly that set.
+    val linuxPackage = when (targetFormat) {
+        TargetFormat.Deb -> Triple("--deb-depends", "--normalize-deb", "deb")
+        TargetFormat.Rpm -> Triple("--rpm-requires", "--normalize-rpm", "rpm")
+        else -> null
+    }
+    if (linuxPackage != null) {
+        val (dependsFlag, normalizeFlag, extension) = linuxPackage
         freeArgs.addAll(provider {
-            listOf("--linux-package-deps", runLinuxNativeClosure("--deb-depends").single())
+            listOf("--linux-package-deps", runLinuxNativeClosure(dependsFlag).single())
         })
         doLast {
-            val debDir = destinationDir.asFile.get()
-            val debs = debDir.walkTopDown().filter { it.isFile && it.extension == "deb" }.toList()
-            for (deb in debs) {
-                runLinuxNativeClosure("--normalize-deb", deb.absolutePath)
+            val packageDir = destinationDir.asFile.get()
+            val packages = packageDir.walkTopDown().filter { it.isFile && it.extension == extension }.toList()
+            for (pkg in packages) {
+                runLinuxNativeClosure(normalizeFlag, pkg.absolutePath)
             }
         }
     }
@@ -620,11 +677,11 @@ tasks.matching {
         it.name.startsWith("createDistributable") ||
         it.name == "prepareAppResources"
 }.configureEach {
-    dependsOn(verifyDesktopLicenses, verifyLgplMpvPreflight, stagePackagedMpvResources, stagePackagedLicenseResources)
+    dependsOn(verifyDesktopLicenses, verifyLgplMpvPreflight, stagePackagedMpvResources, stagePackagedLicenseResources, verifyDesktopBundledAssets)
 }
 
 tasks.named("check").configure {
-    dependsOn(verifyDesktopLicenses)
+    dependsOn(verifyDesktopLicenses, verifyDesktopBundledAssets)
 }
 
 tasks.withType<Test>().configureEach {

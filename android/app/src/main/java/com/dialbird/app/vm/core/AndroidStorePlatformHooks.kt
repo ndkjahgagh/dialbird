@@ -10,7 +10,6 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
-import android.os.Looper
 import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatDelegate
@@ -62,7 +61,6 @@ import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.recording.SmbSizeResult
 import com.dialbird.app.reminder.ReminderScheduler
 import com.dialbird.app.sports.GameEventItem
-import com.dialbird.app.sports.SportsConfigBundle
 import com.dialbird.app.sports.SportsConfigLoader
 import com.dialbird.app.tvhome.TvHomeChannelPublisher
 import com.dialbird.app.ui.settings.FeedbackEvents
@@ -197,8 +195,12 @@ class AndroidStorePlatformHost(
     private val app: Application,
     private val savedStateHandle: SavedStateHandle,
 ) : StorePlatformHost, SuspendStartupCatalogReader {
-    private val verifiedStreamStatsStore by lazy { VerifiedStreamStatsStore(app) }
-    private val vodTrackPrefStore by lazy { VodTrackPreferenceStore(app) }
+    private val verifiedStreamStatsStore by lazy {
+        VerifiedStreamStatsStore(java.io.File(app.filesDir, VerifiedStreamStatsStore.FILE_NAME), asyncPersist = true)
+    }
+    private val vodTrackPrefStore by lazy {
+        VodTrackPreferenceStore(java.io.File(app.filesDir, VodTrackPreferenceStore.FILE_NAME), asyncPersist = true)
+    }
 
     private val cachedIsTvDevice: Boolean by lazy {
         runCatching {
@@ -277,6 +279,8 @@ class AndroidStorePlatformHost(
     override fun saveVodSubtitlePref(scopeKey: String, option: MediaTrackOption?) {
         vodTrackPrefStore.saveSubtitle(scopeKey, option)
     }
+
+    override fun resetVodSubtitlePref(scopeKey: String) = vodTrackPrefStore.resetSubtitle(scopeKey)
 
     override fun deviceCapabilities(): DeviceCapabilitySnapshot = DeviceMediaCapabilities.get(app)
 
@@ -364,13 +368,6 @@ class AndroidStorePlatformHost(
 
     override fun createVodRepository(httpClient: IptvHttpClient): IptvVodRepository =
         IptvVodRepository(appContext = app, httpClient = httpClient)
-
-    override fun loadSportsConfigBundle(): SportsConfigBundle {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            return SportsConfigBundle()
-        }
-        return SportsConfigLoader(app).loadBundledConfig()
-    }
 
     override fun createSportsConfigLoader(prefs: com.dialbird.app.data.config.PreferencesStore): SportsConfigLoader =
         SportsConfigLoader(

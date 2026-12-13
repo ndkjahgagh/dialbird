@@ -1,7 +1,9 @@
 package com.dialbird.app.plex
 
+import com.dialbird.app.DialbirdBuildConstants
 import com.dialbird.app.data.BoundedLruCache
 import com.dialbird.app.data.config.PlatformCrypto
+import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.runSuspendCatching
@@ -56,9 +58,10 @@ class PlexClient(
         device: String = "",
         deviceName: String = "",
     ): PlexPinSession {
-        val raw = executePlexTvJson(
+        val raw = executePlexTv(
             method = "POST",
-            url = "$PLEX_TV_BASE/api/v2/pins?strong=true",
+            // plex.tv/link takes a four-character code. Strong PINs require the browser auth flow.
+            url = "$PLEX_TV_BASE/api/v2/pins?strong=false",
             token = "",
             clientIdentifier = clientIdentifier,
             product = product,
@@ -79,7 +82,7 @@ class PlexClient(
         device: String = "",
         deviceName: String = "",
     ): PlexPinSession {
-        val raw = executePlexTvJson(
+        val raw = executePlexTv(
             method = "GET",
             url = "$PLEX_TV_BASE/api/v2/pins/$pinId",
             token = "",
@@ -102,9 +105,9 @@ class PlexClient(
         device: String = "",
         deviceName: String = "",
     ): List<PlexResourceServer> {
-        val raw = executePlexTvJson(
+        suspend fun directory(path: String, xml: Boolean = false) = executePlexTv(
             method = "GET",
-            url = "$PLEX_TV_BASE/api/v2/resources?includeHttps=1&includeRelay=0&includeIPv6=0",
+            url = "$PLEX_TV_BASE$path",
             token = accountToken,
             clientIdentifier = clientIdentifier,
             product = product,
@@ -112,8 +115,39 @@ class PlexClient(
             platformVersion = platformVersion,
             device = device,
             deviceName = deviceName,
+            xml = xml,
         )
-        return parseResourcesResponse(raw)
+        val resources = directory("/api/v2/resources?includeHttps=1&includeRelay=0&includeIPv6=0")
+        val discovery = parseResourceDirectory(resources)
+        if (discovery.candidates.isEmpty()) return discovery.servers
+
+        // Some owned servers advertise only a controller or sync role. The server
+        // directory may confirm their ID, but must never supply credentials or URLs.
+        val confirmed = try {
+            ownedPlexServerIds(directory("/pms/servers.xml", xml = true))
+        } catch (e: IOException) {
+            if (discovery.servers.isEmpty()) throw e
+            return discovery.servers
+        }
+        val candidates = discovery.candidates.filter { it.clientIdentifier in confirmed }
+        if (candidates.isEmpty()) return discovery.servers
+
+        // Confirm a live /identity before sign-in can persist a recovered server or
+        // grant it artwork credentials. Use the normal LAN, Tailscale, WAN order.
+        val racer = PlexEndpointRacer(this)
+        val recovered = candidates.filter { server ->
+            val routes = PlexConfig(
+                serverMachineId = server.clientIdentifier,
+                lanBaseUrls = server.lanBaseUrls,
+                tailscaleBaseUrls = server.tailscaleBaseUrls,
+                wanBaseUrls = server.wanBaseUrls,
+            )
+            racer.raceBestEndpoint(routes, token = "") != null
+        }
+        if (discovery.servers.isEmpty() && recovered.isEmpty()) {
+            throw IOException("Plex found your server but could not verify its identity. Check your connection and try again.")
+        }
+        return discovery.servers + recovered
     }
 
     suspend fun fetchHomeUsers(
@@ -125,7 +159,7 @@ class PlexClient(
         device: String = "",
         deviceName: String = "",
     ): List<PlexHomeUser> {
-        val raw = executePlexTvJson(
+        val raw = executePlexTv(
             method = "GET",
             url = "$PLEX_TV_BASE/api/v2/home/users",
             token = accountToken,
@@ -152,7 +186,7 @@ class PlexClient(
     ): Pair<PlexHomeUser, String> {
         val encUuid = urlEncodeFormUtf8(userUuid.trim())
         val pinSuffix = pin?.trim()?.takeIf { it.isNotEmpty() }?.let { "?pin=${urlEncodeFormUtf8(it)}" }.orEmpty()
-        val raw = executePlexTvJson(
+        val raw = executePlexTv(
             method = "POST",
             url = "$PLEX_TV_BASE/api/v2/home/users/$encUuid/switch$pinSuffix",
             token = accountToken,
@@ -213,7 +247,7 @@ class PlexClient(
             token = token,
             clientIdentifier = clientIdentifier,
         )
-        val hubs = parseHubsResponse(raw)
+        val hubs = decodeHubContainer(raw) ?: throw IOException("Invalid Plex home response")
         synchronized(cacheLock) {
             hubsCache[cacheKey] = hubs
             for (hub in hubs) {
@@ -259,6 +293,38 @@ class PlexClient(
         typeFilter: Int? = null,
     ): List<PlexMediaItem> {
         val cleanBase = normalizeServerBaseUrl(baseUrl)
+        val path = PlexCollectionRoute.libraryPath(sectionKey)
+        if (path != null) {
+            val query = "X-Plex-Container-Start=" + start.coerceAtLeast(0) +
+                "&X-Plex-Container-Size=" + size.coerceIn(1, 200)
+            val raw = executeServerJson(
+                method = "GET",
+                url = "$cleanBase/library/$path?$query",
+                serverBase = cleanBase,
+                token = token,
+                clientIdentifier = clientIdentifier,
+            )
+            // Collection summaries are too sparse for the detail / playback cache.
+            return parseMetadataListResponse(raw)
+        }
+        require(!sectionKey.startsWith("@")) { "Invalid library section" }
+        val items = fetchSectionPage(cleanBase, token, clientIdentifier, sectionKey, start, size, sort, typeFilter)
+        cacheItems(cleanBase, token, items)
+        return items
+    }
+
+    // History uses a lightweight library listing. It must not replace full detail
+    // metadata (chapters, markers and stream choices) in the playback cache.
+    internal suspend fun fetchSectionPage(
+        cleanBase: String,
+        token: String,
+        clientIdentifier: String,
+        sectionKey: String,
+        start: Int,
+        size: Int,
+        sort: String,
+        typeFilter: Int?,
+    ): List<PlexMediaItem> {
         val encSection = urlEncodeFormUtf8(sectionKey.trim())
         val qs = buildString {
             append("X-Plex-Container-Start=").append(start.coerceAtLeast(0))
@@ -277,9 +343,7 @@ class PlexClient(
             token = token,
             clientIdentifier = clientIdentifier,
         )
-        val items = parseMetadataListResponse(raw)
-        cacheItems(cleanBase, token, items)
-        return items
+        return parseMetadataListResponse(raw)
     }
 
     suspend fun fetchChildren(
@@ -357,6 +421,31 @@ class PlexClient(
             synchronized(cacheLock) { metadataCache[cacheKey] = item }
         }
         return item
+    }
+
+    /** A valid search response is required before offering the corresponding server-side add. */
+    suspend fun findSubtitles(
+        baseUrl: String, token: String, clientIdentifier: String, ratingKey: String,
+        language: String, forced: Boolean, hearingImpaired: Boolean,
+    ): List<PlexSubtitleMatch> {
+        require(ratingKey.toLongOrNull()?.let { it > 0 } == true && language.matches(Regex("[a-z]{2,3}")))
+        val base = normalizeServerBaseUrl(baseUrl)
+        val query = "language=$language&forced=${if (forced) 1 else 0}&hearingImpaired=${if (hearingImpaired) 1 else 0}"
+        val raw = executeServerJson("GET", "$base/library/metadata/$ratingKey/subtitles?$query",
+            base, token, clientIdentifier, timeoutMs = 8_000L)
+        return parseSubtitleMatches(raw, ratingKey, language)
+            .filter { (!forced || it.forced) && (!hearingImpaired || it.hearingImpaired) }
+    }
+
+    suspend fun addSubtitle(baseUrl: String, token: String, clientIdentifier: String, match: PlexSubtitleMatch) {
+        val base = normalizeServerBaseUrl(baseUrl)
+        val params = listOf(
+            "key" to match.sourceKey, "codec" to match.codec, "language" to match.language,
+            "forced" to if (match.forced) "1" else "0", "hearingImpaired" to if (match.hearingImpaired) "1" else "0",
+            "providerTitle" to match.provider,
+        ).joinToString("&") { (k, v) -> "$k=${urlEncodeFormUtf8(v)}" }
+        executeServerJson("PUT", "$base/library/metadata/${match.ratingKey}/subtitles?$params",
+            base, token, clientIdentifier, timeoutMs = 8_000L)
     }
 
     suspend fun search(
@@ -669,7 +758,7 @@ class PlexClient(
         }
     }
 
-    private suspend fun executePlexTvJson(
+    private suspend fun executePlexTv(
         method: String,
         url: String,
         token: String,
@@ -679,6 +768,7 @@ class PlexClient(
         platformVersion: String = "",
         device: String = "",
         deviceName: String = "",
+        xml: Boolean = false,
     ): String {
         val headers = buildPlexHeaders(
             token = token,
@@ -688,6 +778,7 @@ class PlexClient(
             platformVersion = platformVersion,
             device = device,
             deviceName = deviceName,
+            extraHeaders = if (xml) mapOf("Accept" to "application/xml") else emptyMap(),
         )
         val resp = httpClient.executeRawAsync(
             HttpRequestSpec(
@@ -703,8 +794,8 @@ class PlexClient(
                 ),
                 connectTimeoutMs = 10_000L,
                 readTimeoutMs = 20_000L,
-                callTimeoutMs = 30_000L,
-                maxResponseBytes = MAX_JSON_BYTES,
+                callTimeoutMs = if (xml) 8_000L else 30_000L,
+                maxResponseBytes = if (xml) 1024L * 1024L else MAX_JSON_BYTES,
                 registerWithSyncRequests = false,
             ),
         )
@@ -788,7 +879,7 @@ class PlexClient(
     companion object {
         const val PLEX_TV_BASE = "https://plex.tv"
         const val PLEX_PRODUCT = "Dialbird"
-        const val PLEX_VERSION = "3.4.1"
+        const val PLEX_VERSION = DialbirdBuildConstants.VERSION_NAME
         const val PLEX_PLATFORM = "Android"
         const val PLEX_PROVIDES = "player"
         const val PLEX_CLIENT_PROFILE_NAME = "Generic"
@@ -1141,8 +1232,10 @@ class PlexClient(
             playbackId: String? = null,
             deviceCapabilities: DeviceCapabilitySnapshot? = null,
             ffmpegAudioAvailable: Boolean = true,
+            forcedBurnStreamId: Long? = null,
         ): String = buildTranscodeEndpointUrl(
             endpointPath = "/video/:/transcode/universal/decision",
+            forcedBurnStreamId = forcedBurnStreamId,
             baseUrl = baseUrl,
             token = token,
             clientIdentifier = clientIdentifier,
@@ -1190,8 +1283,10 @@ class PlexClient(
             playbackId: String? = null,
             deviceCapabilities: DeviceCapabilitySnapshot? = null,
             ffmpegAudioAvailable: Boolean = true,
+            forcedBurnStreamId: Long? = null,
         ): String = buildTranscodeEndpointUrl(
             endpointPath = "/video/:/transcode/universal/start.m3u8",
+            forcedBurnStreamId = forcedBurnStreamId,
             baseUrl = baseUrl,
             token = token,
             clientIdentifier = clientIdentifier,
@@ -1240,6 +1335,7 @@ class PlexClient(
             playbackId: String?,
             deviceCapabilities: DeviceCapabilitySnapshot? = null,
             ffmpegAudioAvailable: Boolean = true,
+            forcedBurnStreamId: Long? = null,
         ): String {
             val cleanBase = baseUrl.trim().trimEnd('/')
             val metaPath = "/library/metadata/${ratingKey.trim()}"
@@ -1266,8 +1362,14 @@ class PlexClient(
                 add("directStream" to if (directStream) "1" else "0")
                 add("directStreamAudio" to "1")
                 add("location" to normalizedLocation)
-                add("subtitles" to "none") // Anti-burn-in guard: client renders PGS/ASS/SRT natively
-                add("skipSubtitles" to "1")
+                if (controlledTranscode && !directPlay && forcedBurnStreamId != null && forcedBurnStreamId > 0L) {
+                    add("subtitles" to "burn")
+                    add("skipSubtitles" to "0")
+                    add("subtitleStreamID" to forcedBurnStreamId.toString())
+                } else {
+                    add("subtitles" to "none")
+                    add("skipSubtitles" to "1")
+                }
                 add("copyts" to "1")
                 add("autoAdjustQuality" to "0")
                 add("session" to sessionIdentifier)
@@ -1365,23 +1467,35 @@ class PlexClient(
             )
         }
 
-        fun parseResourcesResponse(rawJson: String): List<PlexResourceServer> {
-            val elem = runCatching { json.parseToJsonElement(rawJson) }.getOrNull() ?: return emptyList()
+        fun parseResourcesResponse(rawJson: String): List<PlexResourceServer> =
+            parseResourceDirectory(rawJson).servers
+
+        private class ResourceDirectory(
+            val servers: List<PlexResourceServer> = emptyList(),
+            val candidates: List<PlexResourceServer> = emptyList(),
+        )
+
+        private fun parseResourceDirectory(rawJson: String): ResourceDirectory {
+            val elem = runCatching { json.parseToJsonElement(rawJson) }.getOrNull() ?: return ResourceDirectory()
             val arr = when (elem) {
                 is JsonArray -> elem
                 is JsonObject -> (elem["resources"] as? JsonArray)
                     ?: (elem["MediaContainer"] as? JsonObject)?.get("Device") as? JsonArray
                 else -> null
-            } ?: return emptyList()
-            return arr.mapNotNull { entry ->
-                val obj = entry as? JsonObject ?: return@mapNotNull null
-                val provides = obj.str("provides")
-                if (provides.isNotEmpty() && !provides.split(',').any { it.trim().equals("server", ignoreCase = true) }) {
-                    return@mapNotNull null
+            } ?: return ResourceDirectory()
+            val servers = linkedMapOf<String, PlexResourceServer>()
+            val candidates = linkedMapOf<String, PlexResourceServer>()
+            for (entry in arr) {
+                val obj = entry as? JsonObject ?: continue
+                val roles = obj.str("provides").lowercase().split(',').map { it.trim() }
+                val advertised = "server" in roles
+                if (!advertised) {
+                    if (obj.bool("owned") != true || obj.str("product") != "Plex Media Server") continue
+                    if ("controller" !in roles && "sync" !in roles) continue
                 }
-                val clientId = obj.str("clientIdentifier")
+                val clientId = obj.str("clientIdentifier").ifBlank { obj.str("machineIdentifier") }
+                if (clientId.isBlank()) continue
                 val name = obj.str("name").ifBlank { "Plex Server" }
-                if (clientId.isBlank()) return@mapNotNull null
                 val rawConns = (obj["connections"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
                 val conns = rawConns.mapNotNull { c ->
                     val uri = c.str("uri").trimEnd('/')
@@ -1403,7 +1517,10 @@ class PlexClient(
                         tier = tier,
                     )
                 }
-                PlexResourceServer(
+                if (conns.isEmpty()) continue
+                val target = if (advertised) servers else candidates
+                if (clientId in target) continue
+                target[clientId] = PlexResourceServer(
                     name = name,
                     clientIdentifier = clientId,
                     accessToken = obj.str("accessToken"),
@@ -1413,6 +1530,8 @@ class PlexClient(
                     connections = conns,
                 )
             }
+            for (id in servers.keys) candidates.remove(id)
+            return ResourceDirectory(servers.values.toList(), candidates.values.toList())
         }
 
         fun parseHomeUsersResponse(rawJson: String): List<PlexHomeUser> {
@@ -1500,11 +1619,16 @@ class PlexClient(
             }
         }
 
-        fun parseHubsResponse(rawJson: String): List<PlexHub> {
-            val root = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull() ?: return emptyList()
+        fun parseHubsResponse(rawJson: String): List<PlexHub> = decodeHubContainer(rawJson).orEmpty()
+
+        // Search responses can omit Hub. An invalid home response, however, must
+        // not overwrite a previous successful result or clear TV recommendations.
+        private fun decodeHubContainer(rawJson: String): List<PlexHub>? {
+            val root = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull() ?: return null
             val mc = (root["MediaContainer"] as? JsonObject) ?: root
-            val hubs = (mc["Hub"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
-            return hubs.mapNotNull { h ->
+            val hubs = mc["Hub"] as? JsonArray
+                ?: return if (mc.intOrNull("size") == 0 && "Hub" !in mc) emptyList() else null
+            return hubs.filterIsInstance<JsonObject>().mapNotNull { h ->
                 val hubId = h.str("hubIdentifier").ifBlank { h.str("title") }
                 val title = h.str("title")
                 if (hubId.isBlank() || title.isBlank()) return@mapNotNull null
@@ -1521,6 +1645,29 @@ class PlexClient(
             }
         }
 
+        internal fun parseSubtitleMatches(raw: String, ratingKey: String, language: String): List<PlexSubtitleMatch> {
+            val root = json.parseToJsonElement(raw) as? JsonObject ?: throw IOException("Invalid subtitle search")
+            val container = root["MediaContainer"] as? JsonObject ?: throw IOException("Unsupported subtitle search")
+            val streams = container["Stream"] as? JsonArray
+                ?: if (container.intOrNull("size") == 0) return emptyList() else throw IOException("Unsupported subtitle search")
+            return streams.mapNotNull { element ->
+                val s = element as? JsonObject ?: return@mapNotNull null
+                val key = s.str("key")
+                val provider = s.str("providerTitle")
+                val codec = s.str("codec").lowercase()
+                val code = s.str("languageCode").lowercase().ifBlank { language }
+                if (s.bool("downloaded") == true || key.isBlank() || key.length > 2048 ||
+                    key.any { it.isISOControl() } || key.contains("X-Plex-Token", true) ||
+                    !code.matches(Regex("[a-z]{2,3}")) || !codec.matches(Regex("[a-z0-9]{2,12}")) ||
+                    provider.isBlank() || provider.length > 80 ||
+                    provider.any { !it.isLetterOrDigit() && it !in " ._()-" }) return@mapNotNull null
+                PlexSubtitleMatch(ratingKey, key, provider, codec, code,
+                    s.bool("forced") == true, s.bool("hearingImpaired") == true,
+                    s.str("title").ifBlank { s.str("displayTitle") }.take(100)
+                        .takeIf { name -> name.all { it.isLetterOrDigit() || it in " ._-[]()" } }.orEmpty())
+            }.distinctBy { it.sourceKey }.take(20)
+        }
+
         fun parseMetadataListResponse(rawJson: String): List<PlexMediaItem> {
             val root = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull() ?: return emptyList()
             val mc = (root["MediaContainer"] as? JsonObject) ?: root
@@ -1535,7 +1682,7 @@ class PlexClient(
                 val out = ArrayList<PlexMediaItem>()
                 for (hub in hubs) {
                     for (item in hub.items) {
-                        if (item.type.lowercase() in setOf("movie", "show", "season", "episode") && seen.add(item.ratingKey)) {
+                        if (item.type.lowercase() in setOf("movie", "show", "season", "episode", "collection") && seen.add(item.ratingKey)) {
                             out.add(item)
                         }
                     }
@@ -1690,6 +1837,7 @@ class PlexClient(
                 durationMs = obj.long("duration"),
                 viewOffsetMs = obj.long("viewOffset"),
                 viewCount = obj.int("viewCount"),
+                lastViewedAt = obj.long("lastViewedAt").takeIf { it > 0L } ?: obj.long("viewedAt").coerceAtLeast(0L),
                 thumb = obj.str("thumb"),
                 art = obj.str("art"),
                 parentThumb = obj.str("parentThumb"),
@@ -1746,6 +1894,7 @@ class PlexClient(
                 streams = streams,
                 accessible = obj.bool("accessible") != false,
                 exists = obj.bool("exists") != false,
+                hasPreviewIndex = obj.str("indexes").split(',').any { it.trim() == "sd" },
             )
         }
 

@@ -12,6 +12,7 @@ import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.PlatformCrypto
+import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.SourceSecrets
@@ -45,6 +46,8 @@ import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.SynchronizedVmMap
 import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.app.vm.core.DvrScheduleErrorReason
+import com.dialbird.app.vm.core.DvrScheduleFailure
 import com.dialbird.app.vm.core.UiStateAccess
 import com.dialbird.app.vm.core.VmAtomicBoolean
 import com.dialbird.app.vm.core.VmAtomicLong
@@ -57,6 +60,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -113,13 +121,34 @@ class DvrController(
     fun visibleDispatcharrRecordings(state: MainUiState): List<DispatcharrServerRecording> =
         rawDispatcharrRecordings.filter { canAccessDispatcharrRecording(it, state) }
 
-    private val dispatcharrSyncing = VmAtomicBoolean(false)
+    private val dispatcharrRefreshGate = DispatcharrRefreshGate()
     private val dispatcharrConfiguredCache = SynchronizedVmMap<String, Boolean>()
+    private val recordingScopes = SynchronizedVmMap<String, String>()
+    private val bookmarkLock = Mutex()
+    private val trashLock = Mutex()
+    private val trashRevision = MutableStateFlow(0L)
+    @Volatile private var currentPlayback: Pair<String, Any>? = null
     private val prefJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     private val db: DialbirdDatabase get() = dbProvider()
 
+    /** D-45: platform schedulers throw typed failures; show the user's language instead of the English log text. */
+    private fun localizedScheduleFailure(failure: DvrScheduleFailure): String = when (failure.reason) {
+        DvrScheduleErrorReason.WINDOW_ENDED -> str(VmStringKey.RECORDINGS_ERR_WINDOW_ENDED)
+        DvrScheduleErrorReason.SOURCE_DISABLED -> str(VmStringKey.RECORDINGS_ERR_ENABLE_SOURCE)
+        DvrScheduleErrorReason.CHANNEL_SLOT_TAKEN -> str(VmStringKey.RECORDINGS_ERR_DUPLICATE_TIME)
+        DvrScheduleErrorReason.CONNECTION_OVERLAP -> str(VmStringKey.RECORDINGS_ERR_CONNECTION_OVERLAP)
+        DvrScheduleErrorReason.DEVICE_LIMIT -> str(VmStringKey.RECORDINGS_ERR_DEVICE_LIMIT, failure.limit)
+        DvrScheduleErrorReason.MODULE_DISABLED,
+        DvrScheduleErrorReason.OS_SCHEDULER_FAILED,
+        -> str(VmStringKey.ERR_RECORDING_SCHEDULE_FAILED)
+    }
+
     private fun reportDvrError(throwable: Throwable, showUserToast: Boolean = true) {
+        if (throwable is DvrScheduleFailure) {
+            if (showUserToast) showToast(localizedScheduleFailure(throwable))
+            return
+        }
         val raw = throwable.message?.trim()?.takeIf { it.isNotEmpty() }
         val scrubbed = raw?.let { PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(it) }
             ?.trim()
@@ -176,6 +205,7 @@ class DvrController(
         endMs: Long,
         prePaddingMin: Int = ui.value.dvrPrePaddingMin,
         postPaddingMin: Int = ui.value.dvrPostPaddingMin,
+        onScheduled: (Recording) -> Unit = {},
     ): String? {
         val state = ui.value
         val effRules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
@@ -203,10 +233,13 @@ class DvrController(
                 postPaddingMinutes = postPaddingMin,
             )
             showToast(str(if (scheduled.startMs > nowMs()) VmStringKey.ERR_RECORDING_SCHEDULED else VmStringKey.ERR_RECORDING_STARTED))
+            onScheduled(scheduled)
             null
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
-            if (e is IllegalArgumentException || e is IllegalStateException) {
+            if (e is DvrScheduleFailure) {
+                localizedScheduleFailure(e)
+            } else if (e is IllegalArgumentException || e is IllegalStateException) {
                 PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(e.message.orEmpty())
                     .ifBlank { str(VmStringKey.ERR_RECORDING_SCHEDULE_FAILED) }
             } else {
@@ -493,6 +526,69 @@ class DvrController(
         return true
     }
 
+    // A local profile's Trash is a view over the existing rows. No recording status,
+    // scheduling slot, watch progress or media location changes when an item is hidden.
+    private fun trashKey(profileId: String) = "dvr_local_trash_v1_$profileId"
+
+    fun isTrashEligible(item: Recording): Boolean =
+        item.id.isNotBlank() && item.sourceId.isNotBlank() && item.sourceId != Recording.NAS_SHARED_SOURCE_ID &&
+            (item.status == Recording.COMPLETE || item.status == Recording.PARTIAL) &&
+            !item.isExternalStorage && !item.isSmbStored && item.smbTargetId.isNullOrBlank() &&
+            item.originDevice.isNullOrBlank()
+
+    fun observeLocalTrash(prefs: PreferencesStore, profileId: String): Flow<Set<String>> =
+        combine(db.recordingDao().observe(), trashRevision) { rows, _ ->
+            trashLock.withLock {
+                if (ui.value.activeProfile.id != profileId) return@withLock emptySet<String>()
+                val key = trashKey(profileId)
+                val stored = prefs.getStringSet(key)
+                // Only prune against the complete local catalog. A filtered view can omit
+                // restricted rows, and a temporary DELETING claim can still be rolled back.
+                val eligible = rows.filter { it.id in stored && isTrashEligible(it) }.mapTo(mutableSetOf()) { it.id }
+                if (eligible.size != stored.size) {
+                    val retained = stored.filterTo(mutableSetOf()) { id ->
+                        id in eligible || db.recordingDao().find(id)?.let {
+                            it.status == Recording.DELETING || isTrashEligible(it)
+                        } == true
+                    }
+                    if (retained != stored) prefs.edit(commit = true) { putStringSet(key, retained) }
+                }
+                eligible.toSet()
+            }
+        }.distinctUntilChanged().flowOn(ioDispatcher)
+
+    suspend fun setLocalTrashed(
+        prefs: PreferencesStore,
+        profileId: String,
+        item: Recording,
+        trashed: Boolean,
+    ): Boolean = withContext(ioDispatcher) {
+        fun allowed(): Boolean {
+            val state = ui.value
+            return state.activeProfile.id == profileId && !state.isProfileSelectionRequired &&
+                state.enabledModules.effectiveDvr && !state.isMutationRestricted &&
+                !(state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays) &&
+                isTrashEligible(item) && item in state.recordings && canAccessRecording(item)
+        }
+        runSuspendCatching {
+            trashLock.withLock {
+                if (!allowed() || db.recordingDao().find(item.id) != item ||
+                    platform.isRecordingDeleting(item.id) || platform.isRecordingServiceRunning(item.id) ||
+                    (trashed && !platform.hasLocalMediaParts(item)) || !allowed()
+                ) return@withLock false
+                val key = trashKey(profileId)
+                val previous = prefs.getStringSet(key)
+                val next = if (trashed) previous + item.id else previous - item.id
+                if (previous == next) return@withLock true
+                val saved = prefs.edit(commit = true) {
+                    if (next.isEmpty()) remove(key) else putStringSet(key, next)
+                }
+                if (saved) trashRevision.value++
+                saved
+            }
+        }.getOrDefault(false)
+    }
+
     fun stopRecording(item: Recording) {
         if (ui.value.isMutationRestricted) return
         if (canAccessRecording(item)) {
@@ -644,7 +740,12 @@ class DvrController(
         }
         launchDvr(ioDispatcher) {
             val enabledTeams = db.myTeamDao().getEnabled()
-            if (enabledTeams.isEmpty()) return@launchDvr
+            if (enabledTeams.isEmpty()) {
+                // No followed teams (or no team list at all when the sports bundle is unavailable): say why
+                // nothing happened instead of returning silently.
+                showToast(str(VmStringKey.DVR_MY_TEAMS_NONE_ENABLED))
+                return@launchDvr
+            }
             val reachedCap = configMutex.withLock {
                 db.runInWriteTransaction {
                     val existingRules = db.autoDvrRuleDao().getAll()
@@ -730,7 +831,8 @@ class DvrController(
             val sourcesById = state.sources.filter { it.enabled }.associateBy { it.id }
             val chPrefs = state.channelPrefs
             val maxSrcOff = sourcesById.values.maxOfOrNull { abs(it.epgOffsetMinutes) } ?: 0
-            val maxChOff = chPrefs.values.maxOfOrNull { abs(it.epgOffsetMinutes) } ?: 0
+            val maxChOff = (chPrefs.values.maxOfOrNull { abs(it.epgOffsetMinutes) } ?: 0) +
+                (channels.maxOfOrNull { abs(it.tvgShiftMinutes) } ?: 0)
             val padSec = ((maxSrcOff + maxChOff).coerceAtMost(24 * 60)) * 60L
             val windowEndSec = nowSec + 7L * 86_400L
 
@@ -1120,6 +1222,14 @@ class DvrController(
     }
 
     fun invalidateDispatcharrCredentialCache(sourceId: String? = null) {
+        // Refreshing a login JWT also invalidates credential caches. Keep the same account's bookmarks.
+        for ((key, oldScope) in recordingScopes.snapshot()) {
+            if (sourceId != null && key != sourceId) continue
+            val current = runCatching { sourceSecretProvider?.getSecrets(key) }.getOrNull()
+            if (current == null || !DispatcharrDvrClient.hasDvrCredentials(current) ||
+                oldScope != DispatcharrProgress.scope(key, current)
+            ) recordingScopes.remove(key, oldScope)
+        }
         if (sourceId == null) {
             dispatcharrConfiguredCache.clear()
         } else {
@@ -1170,8 +1280,12 @@ class DvrController(
     }
 
     fun refreshDispatcharrDvr(silent: Boolean = true) {
+        if (sourceSecretProvider == null || !dispatcharrRefreshGate.startOrQueue(silent)) return
+        launchDispatcharrRefresh(silent)
+    }
+
+    private fun launchDispatcharrRefresh(silent: Boolean) {
         val provider = sourceSecretProvider ?: return
-        if (!dispatcharrSyncing.compareAndSet(false, true)) return
         launchDvr(ioDispatcher, silent = silent) {
             try {
                 ui.update { it.copy(isSyncingDispatcharrDvr = true) }
@@ -1225,6 +1339,7 @@ class DvrController(
                                 requestSecrets.dispatcharrApiToken == latest.dispatcharrApiToken
                             ) {
                                 recs.addAll(rows)
+                                recordingScopes[src.id] = DispatcharrProgress.scope(src.id, latest)
                             } else {
                                 privMap.remove(src.id)
                             }
@@ -1252,11 +1367,15 @@ class DvrController(
             } catch (_: Exception) {
                 if (!silent) showToast(str(VmStringKey.SOURCE_DISPATCHARR_DVR_ERR_UNREACHABLE))
             } finally {
-                dispatcharrSyncing.set(false)
-                withContext(kotlinx.coroutines.NonCancellable + mainImmediate) {
-                    if (ui.value.isSyncingDispatcharrDvr) {
-                        ui.update { it.copy(isSyncingDispatcharrDvr = false) }
+                try {
+                    withContext(kotlinx.coroutines.NonCancellable + mainImmediate) {
+                        if (ui.value.isSyncingDispatcharrDvr) {
+                            ui.update { it.copy(isSyncingDispatcharrDvr = false) }
+                        }
                     }
+                } finally {
+                    // A schedule, stop or delete may have finished after this read began.
+                    dispatcharrRefreshGate.finish()?.let(::launchDispatcharrRefresh)
                 }
             }
         }
@@ -1373,19 +1492,121 @@ class DvrController(
             return
         }
         val provider = sourceSecretProvider ?: return
+        val owner = ui.value.activeProfile.id
+        val expected = dispatcharrProgressId(rec) ?: return
         launchDvr(ioDispatcher) {
-            if (ui.value.isMutationRestricted || !canAccessDispatcharrRecording(rec)) return@launchDvr
+            if (ui.value.activeProfile.id != owner || ui.value.isMutationRestricted ||
+                !canAccessDispatcharrRecording(rec) || rec !in ui.value.dispatcharrRecordings) return@launchDvr
             val secrets = runCatching { provider.getSecrets(rec.sourceId) }.getOrNull() ?: return@launchDvr
+            if (DispatcharrProgress.id(DispatcharrProgress.scope(rec.sourceId, secrets), rec) != expected) return@launchDvr
             val cfg = DispatcharrConfig.fromSecrets(secrets) ?: return@launchDvr
             runSuspendCatching {
                 dispatcharrDvrClient.deleteRecording(cfg, secrets, rec.id, ui.value.defaultUserAgent) { newTok ->
                     persistRefreshedDispatcharrToken(rec.sourceId, newTok, expectedSecrets = secrets)
                 }
             }.onSuccess {
+                bookmarkLock.withLock {
+                    if (currentPlayback?.first == expected) currentPlayback = null
+                    runSuspendCatching {
+                        db.playbackProgressDao().deleteDispatcharrRecording(
+                            PlaybackProgressEntity.buildKey(DispatcharrProgress.TYPE, expected),
+                        )
+                    }
+                }
                 refreshDispatcharrDvr(silent = true)
                 showToast(str(VmStringKey.DISPATCHARR_DVR_DELETED_TOAST))
             }.onFailure {
                 showToast(str(VmStringKey.DISPATCHARR_DVR_ERR_ACTION_FAILED))
+            }
+        }
+    }
+
+    fun observeDispatcharrProgress(profileId: String) = db.playbackProgressDao().observeDispatcharr(profileId)
+
+    fun dispatcharrProgressId(rec: DispatcharrServerRecording): String? =
+        recordingScopes[rec.sourceId]?.let { DispatcharrProgress.id(it, rec) }
+
+    fun visibleDispatcharrProgressId(rec: DispatcharrServerRecording, profileId: String): String? =
+        dispatcharrProgressId(rec)?.takeIf { stillAllowed(rec, profileId, it) }
+
+    private fun stillAllowed(rec: DispatcharrServerRecording, profileId: String, id: String): Boolean {
+        val state = ui.value
+        val privilege = state.dispatcharrDvrPrivilegesBySource[rec.sourceId]
+        return state.activeProfile.id == profileId && !state.isProfileSelectionRequired &&
+            !(state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays) &&
+            (privilege == DispatcharrDvrPrivilege.MANAGE || privilege == DispatcharrDvrPrivilege.VIEW) &&
+            state.sources.any { it.id == rec.sourceId && it.enabled && it.sourceType == SourceType.DISPATCHARR.name } &&
+            state.dispatcharrRecordings.any { it.sourceId == rec.sourceId && it.id == rec.id &&
+                it.channelId == rec.channelId && it.startEpochSec == rec.startEpochSec && DispatcharrProgress.canPlay(it) } &&
+            dispatcharrProgressId(rec) == id && canAccessDispatcharrRecording(rec, state) &&
+            ParentalGate.allowsVodCategory(rec.title, state.effectiveParentRules)
+    }
+
+    fun isDispatcharrPlaybackCurrent(session: DispatcharrPlayback): Boolean =
+        currentPlayback?.second === session.identity && stillAllowed(session.recording, session.profileId, session.progressId)
+
+    suspend fun openDispatcharrPlayback(
+        rec: DispatcharrServerRecording, profileId: String, restart: Boolean,
+    ): DispatcharrPlayback? = withContext(ioDispatcher) {
+        val provider = sourceSecretProvider ?: return@withContext null
+        val id = dispatcharrProgressId(rec) ?: return@withContext null
+        if (!stillAllowed(rec, profileId, id)) return@withContext null
+        val request = Any()
+        bookmarkLock.withLock { currentPlayback = id to request }
+        val session = runSuspendCatching {
+            var secrets = provider.getSecrets(rec.sourceId)
+            if (DispatcharrProgress.id(DispatcharrProgress.scope(rec.sourceId, secrets), rec) != id) return@runSuspendCatching null
+            val cfg = DispatcharrConfig.fromSecrets(secrets) ?: return@runSuspendCatching null
+            suspend fun refresh(token: String) {
+                persistRefreshedDispatcharrToken(rec.sourceId, token, secrets)
+                secrets = secrets.copy(dispatcharrApiToken = token)
+            }
+            val agent = ui.value.defaultUserAgent
+            val cap = dispatcharrDvrClient.authenticateAndCheckCapability(cfg, secrets, agent, ::refresh)
+            if (!cap.authenticated || (cap.privilege != DispatcharrDvrPrivilege.VIEW &&
+                    cap.privilege != DispatcharrDvrPrivilege.MANAGE)) return@runSuspendCatching null
+            val fresh = dispatcharrDvrClient.fetchRecordingForPlayback(cfg, secrets, rec, agent, ::refresh)
+                ?: return@runSuspendCatching null
+            if (!DispatcharrProgress.canPlay(fresh) || !stillAllowed(fresh, profileId, id)) return@runSuspendCatching null
+            val media = resolveDispatcharrRecordingPlayback(fresh) ?: return@runSuspendCatching null
+            bookmarkLock.withLock {
+                val row = db.playbackProgressDao().getByKey(
+                    PlaybackProgressEntity.buildKey(DispatcharrProgress.TYPE, id), profileId,
+                )
+                val latest = provider.getSecrets(rec.sourceId)
+                if (currentPlayback?.second !== request || !sameDispatcharrIdentity(secrets, latest) ||
+                    latest.dispatcharrApiToken != secrets.dispatcharrApiToken ||
+                    !stillAllowed(fresh, profileId, id)) return@withLock null
+                val available = DispatcharrProgress.available(fresh, row?.durationMs ?: 0L, nowMs())
+                val start = if (restart) 0L else DispatcharrProgress.resume(
+                    row?.copy(durationMs = available), profileId, id, ui.value.rewindOnResumeSec,
+                )
+                DispatcharrPlayback(fresh, media, profileId, id, start, restart).also { currentPlayback = id to it.identity }
+            }
+        }.getOrNull()
+        if (session == null && currentPlayback?.second === request) showToast(str(VmStringKey.DISPATCHARR_DVR_ERR_ACTION_FAILED))
+        session
+    }
+
+    fun saveDispatcharrProgress(
+        session: DispatcharrPlayback, positionMs: Long, durationMs: Long, ended: Boolean, restart: Boolean = false,
+    ) {
+        if (!isDispatcharrPlaybackCurrent(session) || (restart && !session.restart)) return
+        // Queue pause, end and close in call order, including writes issued by onDispose.
+        scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            bookmarkLock.withLock {
+                withContext(ioDispatcher) {
+                    if (!isDispatcharrPlaybackCurrent(session)) return@withContext
+                    val rec = session.recording
+                    val now = nowMs()
+                    val duration = DispatcharrProgress.available(rec, durationMs, now)
+                    val row = DispatcharrProgress.row(session.progressId, session.profileId, positionMs, duration, now)
+                    if (restart || (rec.errorMessage.isBlank() && DispatcharrProgress.finished(rec.status, ended, positionMs, duration))) {
+                        db.playbackProgressDao().deleteByKey(row.itemKey, row.profileId)
+                    } else if (row.positionMs > 0) {
+                        db.playbackProgressDao().upsert(row)
+                    }
+                }
             }
         }
     }
@@ -1397,6 +1618,7 @@ class DvrController(
         fun canPlay(): Boolean {
             val state = ui.value
             return state.activeProfile == profile &&
+                !(state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays) &&
                 ParentalGate.allowsVodCategory(rec.title, state.effectiveParentRules) &&
                 canAccessDispatcharrRecording(rec, state)
         }

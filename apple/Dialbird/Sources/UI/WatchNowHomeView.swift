@@ -14,34 +14,51 @@ struct WatchNowHomeView: View {
         let showPlex = mods.plex && !vodParentalLocked && !st.plex.homeSessionLocked
 
         let channelById = showIptv
-            ? Dictionary(uniqueKeysWithValues: st.visibleChannels.map { ($0.channelId, $0) })
+            ? Dictionary(st.visibleChannels.map { ($0.channelId, $0) }, uniquingKeysWith: { first, _ in first })
             : [:]
         let favoriteChannels = showIptv ? st.favoriteOrderIds.compactMap { channelById[$0] } : []
         let recentChannels = showIptv ? Array(st.recentChannelIds.compactMap { channelById[$0] }.prefix(10)) : []
         let liveGames = showSports ? Array(st.games.filter { $0.isLive }.prefix(8)) : []
+        let spoilerSafe = st.scoreAlertsSpoilerSafe
 
+        let cwHubId = model.container.plexContinueWatchingHubId
+        let historyHubId = model.container.plexWatchHistoryHubId
         let plexContinueItems: [PlexMediaItem] = {
             guard showPlex else { return [] }
-            let cwHubs = st.plex.hubs.filter {
-                let id = $0.hubIdentifier.lowercased()
-                return id.contains("continue") || id.contains("ondeck") || id.contains("resume")
+            let mergedCw = st.plex.hubs.first(where: { $0.hubIdentifier == cwHubId })?.items ?? []
+            let raw: [PlexMediaItem]
+            if !mergedCw.isEmpty {
+                raw = mergedCw
+            } else {
+                let cwHubs = st.plex.hubs.filter {
+                    let id = $0.hubIdentifier.lowercased()
+                    return $0.hubIdentifier != historyHubId && (id.contains("continue") || id.contains("ondeck") || id.contains("resume"))
+                }
+                raw = cwHubs.flatMap(\.items)
             }
-            let raw = cwHubs.isEmpty
-                ? st.plex.hubs.flatMap(\.items).filter { $0.viewOffsetMs > 0 }
-                : cwHubs.flatMap(\.items)
+            var seen = Set<String>()
+            return raw.filter { seen.insert($0.ratingKey).inserted }.prefix(12).map { $0 }
+        }()
+        let plexHistoryItems: [PlexMediaItem] = {
+            guard showPlex else { return [] }
+            let raw = st.plex.hubs.first(where: { $0.hubIdentifier == historyHubId })?.items ?? []
             var seen = Set<String>()
             return raw.filter { seen.insert($0.ratingKey).inserted }.prefix(12).map { $0 }
         }()
         let plexRecentItems: [PlexMediaItem] = {
             guard showPlex else { return [] }
-            let continueKeys = Set(plexContinueItems.map(\.ratingKey))
-            let recentHubs = st.plex.hubs.filter {
+            let activityKeys = Set(plexContinueItems.map(\.ratingKey) + plexHistoryItems.map(\.ratingKey))
+            let libraryHubs = st.plex.hubs.filter { $0.hubIdentifier != cwHubId && $0.hubIdentifier != historyHubId }
+            let recentHubs = libraryHubs.filter {
                 let id = $0.hubIdentifier.lowercased()
-                return id.contains("recent") || id.contains("newly")
+                let title = $0.title.lowercased()
+                return id.contains("recent") || id.contains("added") || id.contains("newly") || title.contains("recent")
             }
-            let raw = recentHubs.isEmpty ? st.plex.hubs.flatMap(\.items) : recentHubs.flatMap(\.items)
+            let raw = recentHubs.isEmpty
+                ? libraryHubs.flatMap(\.items).filter { !activityKeys.contains($0.ratingKey) }
+                : recentHubs.flatMap(\.items)
             var seen = Set<String>()
-            return raw.filter { !continueKeys.contains($0.ratingKey) && seen.insert($0.ratingKey).inserted }.prefix(15).map { $0 }
+            return raw.filter { seen.insert($0.ratingKey).inserted }.prefix(15).map { $0 }
         }()
 
         let activeWatchlist = (mods.hasAnyVod && !vodParentalLocked)
@@ -113,10 +130,28 @@ struct WatchNowHomeView: View {
                                             Button {
                                                 model.openPlexItemDetail(item)
                                             } label: {
-                                                PlexPosterCard(item: item, plex: st.plex)
+                                                PlexPosterCard(item: item, plex: st.plex, seriesFirst: true)
                                                     .frame(width: st.isTvDevice ? 165 : 140)
                                             }
-                                            .buttonStyle(.plain)
+                                            .buttonStyle(.dialbirdFocus)
+                                        }
+                                    }
+                                    .padding(.horizontal, 2)
+                                }
+                            }
+
+                            if !plexHistoryItems.isEmpty {
+                                sectionHeader(model.loc("plex_watch_history"), icon: "clock.arrow.circlepath")
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 12) {
+                                        ForEach(plexHistoryItems, id: \.ratingKey) { item in
+                                            Button {
+                                                model.openPlexItemDetail(item)
+                                            } label: {
+                                                PlexPosterCard(item: item, plex: st.plex, seriesFirst: true)
+                                                    .frame(width: st.isTvDevice ? 165 : 140)
+                                            }
+                                            .buttonStyle(.dialbirdFocus)
                                         }
                                     }
                                     .padding(.horizontal, 2)
@@ -134,7 +169,7 @@ struct WatchNowHomeView: View {
                                                 PlexPosterCard(item: item, plex: st.plex)
                                                     .frame(width: st.isTvDevice ? 165 : 140)
                                             }
-                                            .buttonStyle(.plain)
+                                            .buttonStyle(.dialbirdFocus)
                                         }
                                     }
                                     .padding(.horizontal, 2)
@@ -148,7 +183,7 @@ struct WatchNowHomeView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 12) {
                                 ForEach(st.vodDownloads.prefix(8), id: \.downloadId) { dl in
-                                    PlexOfflineDownloadRowCard(download: dl, isKidsRestricted: st.isKidsModeRestricted)
+                                    PlexOfflineDownloadRowCard(download: dl, isKidsRestricted: st.isMutationRestricted)
                                         .frame(width: 260)
                                 }
                             }
@@ -194,7 +229,10 @@ struct WatchNowHomeView: View {
                                                     .font(DialbirdTheme.font(11, weight: .bold))
                                                     .foregroundStyle(theme.liveGreen)
                                                 Spacer()
-                                                Text(game.statusDetail)
+                                                let gameStatus = (spoilerSafe && (game.isLive || game.isCompleted))
+                                                    ? (game.isLive ? model.loc("common_live") : model.loc("sports_status_final"))
+                                                    : game.statusDetail
+                                                Text(gameStatus)
                                                     .font(DialbirdTheme.font(11, weight: .medium))
                                                     .foregroundStyle(theme.textMuted)
                                             }
@@ -211,7 +249,7 @@ struct WatchNowHomeView: View {
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                     }
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.dialbirdFocus)
                             }
                         }
                     }
@@ -224,22 +262,8 @@ struct WatchNowHomeView: View {
         .onAppear {
             _ = model.store.refreshUnifiedContinueWatching()
         }
-        .task(id: "\(showSports)-\(st.effectiveParentRules.restricted)-\(liveGames.map { "\($0.gameId):\($0.statusDetail)" }.joined(separator: ","))") {
-            let entries = liveGames.map { g in
-                TopShelfSportsEntry(
-                    gameId: g.gameId,
-                    title: g.title,
-                    leagueLabel: g.leagueLabel,
-                    statusDetail: g.statusDetail,
-                    channelId: g.primaryChannelId ?? g.feeds.first?.channelId,
-                    artworkUrl: nil
-                )
-            }
-            TopShelfSportsStore.sync(
-                sportsEnabled: showSports,
-                parentalRestricted: st.effectiveParentRules.restricted,
-                games: entries
-            )
+        .task(id: "\(showSports)-\(st.effectiveParentRules.enabled)-\(st.effectiveParentRules.restricted)-\(spoilerSafe)-\(liveGames.map { "\($0.gameId):\($0.statusDetail)" }.joined(separator: ","))") {
+            model.syncTopShelfSports(games: liveGames)
         }
         .task(id: "\(showPlex)-\(st.plex.isConfigured)-\(st.plex.activeHomeUserUuid)") {
             if showPlex && st.plex.isConfigured && st.plex.hubs.isEmpty && !st.plex.isLoadingHome {
@@ -280,7 +304,7 @@ struct WatchNowHomeView: View {
                 } label: {
                     DialbirdPill(title: model.loc("common_sync_now"), isSelected: st.isSyncing, icon: "arrow.clockwise")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdPillFocus)
                 .disabled(st.isSyncing)
             } else if st.enabledModules.plex && st.plex.isConfigured {
                 Button {
@@ -288,7 +312,7 @@ struct WatchNowHomeView: View {
                 } label: {
                     DialbirdPill(title: model.loc("common_refresh"), isSelected: st.plex.isLoadingHome, icon: "arrow.clockwise")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdPillFocus)
             }
         }
     }
@@ -324,7 +348,7 @@ struct WatchNowHomeView: View {
                     .font(DialbirdTheme.font(13))
                     .foregroundStyle(theme.textMuted)
                 HStack(spacing: 10) {
-                    Button(model.loc("onboarding_get_started_with_arrow", fallback: "Get Started")) {
+                    Button(model.loc("onboarding_get_started_with_arrow", fallback: "Get Started", "→")) {
                         model.store.openOnboardingWizard(startStep: 0)
                     }
                     .buttonStyle(.borderedProminent)
@@ -357,7 +381,7 @@ struct WatchNowHomeView: View {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(theme.textSubtle)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdFocus(cornerRadius: 10))
                 }
                 Text(item.title)
                     .font(DialbirdTheme.font(14, weight: .semibold))
@@ -415,7 +439,7 @@ struct WatchNowHomeView: View {
                 .frame(width: 210, alignment: .leading)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.dialbirdFocus)
     }
 
     @ViewBuilder
@@ -426,22 +450,22 @@ struct WatchNowHomeView: View {
                 if mods.iptvLive {
                     Button { model.store.selectSection(section: .tvGuide) } label: {
                         DialbirdPill(title: model.loc("nav_tv_guide"), icon: "tv")
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(.dialbirdPillFocus)
                     if st.multiViewBudget.isMultiViewSupported {
                         Button { model.store.selectSection(section: .multiView) } label: {
                             DialbirdPill(title: model.loc("nav_multi_view"), icon: "square.grid.2x2")
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(.dialbirdPillFocus)
                     }
                 }
                 if mods.effectiveSports {
                     Button { model.store.selectSection(section: .sports) } label: {
                         DialbirdPill(title: model.loc("nav_sports"), icon: "sportscourt")
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(.dialbirdPillFocus)
                 }
                 if mods.effectiveDvr {
                     Button { model.store.selectSection(section: .recordings) } label: {
                         DialbirdPill(title: model.loc("nav_recordings"), icon: "record.circle")
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(.dialbirdPillFocus)
                 }
                 if st.showOnDemandTab && mods.hasAnyVod {
                     let promotePlex = mods.isPlexOnly || (mods.pinPlexRail && mods.plex)
@@ -450,7 +474,7 @@ struct WatchNowHomeView: View {
                             title: model.loc(promotePlex ? "plex_label" : "nav_on_demand"),
                             icon: promotePlex ? "play.rectangle.on.rectangle.fill" : "film.stack"
                         )
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(.dialbirdPillFocus)
                 }
             }
         }
@@ -483,7 +507,7 @@ struct WatchNowHomeView: View {
                     } label: {
                         DialbirdPill(title: model.loc("home_simple_tv_exit"), icon: "rectangle.grid.2x2")
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdPillFocus)
                 }
             }
 
@@ -523,7 +547,7 @@ struct WatchNowHomeView: View {
                                 }
                             }
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.dialbirdFocus)
                     }
                 }
             }
@@ -543,16 +567,16 @@ struct WatchNowHomeView: View {
                 if mods.iptvLive {
                     Button { model.store.selectSection(section: .tvGuide) } label: {
                         DialbirdPill(title: model.loc("nav_tv_guide"), isSelected: true, icon: "tv")
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(.dialbirdPillFocus)
                 }
                 if st.showOnDemandTab && mods.hasAnyVod && !vodParentalLocked {
                     Button { model.store.selectSection(section: .vodLibrary) } label: {
                         DialbirdPill(title: model.loc("nav_on_demand"), icon: "film.stack")
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(.dialbirdPillFocus)
                 }
                 Button { model.store.selectSection(section: .settings) } label: {
                     DialbirdPill(title: model.loc("nav_settings"), icon: "gearshape")
-                }.buttonStyle(.plain)
+                }.buttonStyle(.dialbirdPillFocus)
             }
         }
         .padding(22)
@@ -627,7 +651,7 @@ struct WatchNowHomeView: View {
                         Image(systemName: "bookmark.slash")
                             .foregroundStyle(theme.textSubtle)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                 }
                 Button {
                     let kindLower = item.itemKind.lowercased()
@@ -653,7 +677,7 @@ struct WatchNowHomeView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdFocus(cornerRadius: 10))
             }
             .frame(width: 200, alignment: .leading)
         }

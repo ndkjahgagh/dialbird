@@ -1,0 +1,6 @@
+<resources>
+    <string name="player_radio_station_badge">रेडियो</string>
+    <string name="player_stats_input_line">ऑडियो स्रोत · %1$s</string>
+    <string name="player_stats_output_line">ऑडियो आउटपुट · %1$s</string>
+    <string name="player_stats_unknown_output">पुष्टि नहीं हुई</string>
+</resources>

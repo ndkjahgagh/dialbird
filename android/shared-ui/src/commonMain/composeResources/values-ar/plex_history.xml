@@ -1,0 +1,14 @@
+<resources>
+    <string name="plex_watch_history">سجل المشاهدة</string>
+    <string name="home_plex_watch_history">Plex · سجل المشاهدة</string>
+    <string name="plex_collections">المجموعات</string>
+    <string name="plex_no_collections">لم يتم العثور على مجموعات</string>
+    <string name="plex_track_forced">إجباري</string>
+    <string name="plex_sub_find">البحث عن ترجمات</string>
+    <string name="plex_sub_confirm">هل تريد إضافة هذه الترجمة إلى هذا العنصر على خادم Plex؟</string>
+    <string name="plex_sub_unavailable">تعذّر التحقق من الترجمة. تحقّق من Plex قبل المحاولة مجددًا.</string>
+    <string name="plex_split_incomplete">بعض الملفات أو المدد غير متاحة. لا يمكن تشغيل سوى الملف المحدّد.</string>
+    <string name="plex_current_profile">الملف الشخصي: %1$s</string>
+    <string name="plex_choose_profile">اختر ملفًا شخصيًا في Plex</string>
+    <string name="plex_profile_pin_required">%1$s · رمز PIN مطلوب</string>
+</resources>

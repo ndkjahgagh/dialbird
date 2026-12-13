@@ -8,6 +8,7 @@ import DialbirdCore
 /// and fingerprint-pinned HTTPS clone pull (`POST /api/clone-export`).
 final class AppleLanBridge: NSObject, AppleLanBridgeDelegate {
     static let shared = AppleLanBridge()
+    private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
 
     private override init() {
         super.init()
@@ -55,6 +56,7 @@ final class AppleLanBridge: NSObject, AppleLanBridgeDelegate {
     }
 
     func generateQrMatrix(url: String, sizePx: Int32) -> QrMatrix? {
+        _ = sizePx
         guard !url.isEmpty,
               let filter = CIFilter(name: "CIQRCodeGenerator") else {
             return nil
@@ -63,14 +65,12 @@ final class AppleLanBridge: NSObject, AppleLanBridgeDelegate {
         filter.setValue("M", forKey: "inputCorrectionLevel")
         guard let output = filter.outputImage else { return nil }
 
-        let targetDim = max(21, Int(sizePx))
         let extent = output.extent.integral
         guard extent.width > 0 && extent.height > 0 else { return nil }
 
         let width = Int(extent.width)
         let height = Int(extent.height)
-        let context = CIContext(options: [.useSoftwareRenderer: false])
-        guard let cgImage = context.createCGImage(output, from: extent) else { return nil }
+        guard let cgImage = Self.sharedCIContext.createCGImage(output, from: extent) else { return nil }
 
         var pixels = [UInt8](repeating: 255, count: width * height)
         let colorSpace = CGColorSpaceCreateDeviceGray()
@@ -93,7 +93,6 @@ final class AppleLanBridge: NSObject, AppleLanBridgeDelegate {
         for p in pixels {
             bits.append(p < 128)
         }
-        _ = targetDim
         return AppleModelBuilders.shared.makeQrMatrix(
             width: Int32(width),
             height: Int32(height),
@@ -192,13 +191,13 @@ final class AppleLanBridge: NSObject, AppleLanBridgeDelegate {
 
     func pullBackupJson(host: String, port: Int32, pin: String, expectedFingerprintPrefix: String) -> String {
         let cleanPin = expectedFingerprintPrefix.filter { $0.isHexDigit }.uppercased()
-        guard cleanPin.count >= 32,
+        guard cleanPin.count == 64,
               let urlHost = LanDvrCompanionClient.validatedLanHostForUrl(host),
               port > 0 && port <= 65535,
               let url = URL(string: "https://\(urlHost):\(port)/api/clone-export") else { return "" }
         let delegate = CompanionPinnedSessionDelegate(expectedFingerprintHex: cleanPin, allowTrustOnFirstUseProbe: false)
         let semaphore = DispatchSemaphore(value: 0)
-        var resultBackup = ""
+        let resultBox = LockedBox<String>("")
 
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
@@ -214,11 +213,11 @@ final class AppleLanBridge: NSObject, AppleLanBridgeDelegate {
                   let backupJson = obj["backupJson"] as? String else {
                 return
             }
-            resultBackup = backupJson
+            resultBox.set(backupJson)
         }
         task.resume()
         _ = semaphore.wait(timeout: .now() + 12)
-        return resultBackup
+        return resultBox.get() ?? ""
     }
 }
 

@@ -57,6 +57,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -114,6 +115,7 @@ import com.dialbird.app.ui.theme.DialbirdObsidian
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.theme.SystemTimeZoneRevision
 import com.dialbird.app.ui.theme.resolveDisplayTimeZone
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
@@ -196,6 +198,15 @@ fun OnboardingScreen(
 
     // UI-P0-13: Restore TV focus after dismissing Privacy, Source Editor, TV Clone, Jellyfin, or LAN Setup modals.
     val anyModalOpen = showPrivacy || editorTarget != null || showTvCloneImport || showJellyfinModal || state.lanSetup.isActive
+    val canDemo = currentStepKind == OnboardingStepKind.WELCOME && !anyModalOpen &&
+        !state.isProfileSelectionRequired && !state.isProfilePickerVisible && !state.isMutationRestricted &&
+        !state.singlePlayer.isSinglePlayerOpen && state.multiView.tileChannels.isEmpty() &&
+        !state.cast.isConnectingOrConnected && !state.isInPictureInPictureMode
+    var showDemo by remember(state.activeProfile.id, canDemo) { mutableStateOf(false) }
+    if (showDemo) {
+        LocalTvDemo(onExit = { showDemo = false })
+        return
+    }
     RestoreFocusOnOverlayDismiss(
         overlayOpen = anyModalOpen,
         restoreTargetProvider = { focusRestoreScope.lastFocused ?: stepContentFocus },
@@ -360,6 +371,7 @@ fun OnboardingScreen(
                         firstFocus = stepContentFocus,
                         onRecordTriggerFocus = focusRestoreScope::record,
                         sources = state.sources,
+                        isSyncing = state.isSyncing,
                         isTvDevice = state.isTvDevice,
                         onAddXtream = { editorTarget = SourceEditorTarget(null, SourceType.XTREAM) },
                         onAddPortal = { editorTarget = SourceEditorTarget(null, SourceType.STALKER) },
@@ -397,6 +409,12 @@ fun OnboardingScreen(
                     DialbirdActionPill(stringResource(Res.string.common_back), selected = false, maxLines = 1) {
                         step = safeStepIndex - 1
                     }
+                } else if (canDemo) {
+                    DialbirdActionPill(
+                        stringResource(Res.string.demo_try),
+                        modifier = Modifier.weight(1f, fill = false),
+                        maxLines = 1,
+                    ) { showDemo = true }
                 } else {
                     Spacer(Modifier.width(8.dp))
                 }
@@ -443,7 +461,7 @@ fun OnboardingScreen(
             )
         }
         editorTarget?.let { target ->
-            val activeTimeZone = remember(state.useDeviceLocalTimezone, state.manualTimezoneId) {
+            val activeTimeZone = remember(state.useDeviceLocalTimezone, state.manualTimezoneId, SystemTimeZoneRevision.current) {
                 resolveDisplayTimeZone(state.useDeviceLocalTimezone, state.manualTimezoneId)
             }
             SourceEditorDialog(
@@ -850,7 +868,9 @@ private fun MarketsStep(
             }
         }
         if (filteredMetros.isEmpty()) item(key = "markets_empty", span = { GridItemSpan(maxLineSpan) }) {
-            Text(stringResource(Res.string.onboarding_markets_empty), color = DialbirdTextMuted, modifier = Modifier.padding(vertical = 12.dp))
+            // No metros at all means the bundled sports/markets config is unavailable, not a search miss.
+            val emptyText = if (metros.isEmpty()) Res.string.onboarding_sports_data_unavailable else Res.string.onboarding_markets_empty
+            Text(stringResource(emptyText), color = DialbirdTextMuted, modifier = Modifier.padding(vertical = 12.dp))
         }
         items(filteredMetros, key = { it.key }) { metro ->
             val isSelected = metro.key in selectedMetros
@@ -889,10 +909,21 @@ private fun LeaguesStep(
                 fontSize = 13.sp,
                 modifier = Modifier.weight(1f),
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                DialbirdActionPill(stringResource(Res.string.onboarding_leagues_select_all), selected = false, onClick = onSelectAll)
-                DialbirdActionPill(stringResource(Res.string.common_clear), selected = false, onClick = onClearAll)
+            // Select all / Clear are meaningless (and used to persist an empty league set) when no leagues loaded.
+            if (leagues.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DialbirdActionPill(stringResource(Res.string.onboarding_leagues_select_all), selected = false, onClick = onSelectAll)
+                    DialbirdActionPill(stringResource(Res.string.common_clear), selected = false, onClick = onClearAll)
+                }
             }
+        }
+
+        if (leagues.isEmpty()) {
+            Text(
+                text = stringResource(Res.string.onboarding_sports_data_unavailable),
+                color = DialbirdTextMuted,
+                modifier = Modifier.padding(vertical = 12.dp),
+            )
         }
 
         LazyVerticalGrid(
@@ -1019,7 +1050,9 @@ private fun TeamsStep(
             }
         }
         if (filteredTeams.isEmpty()) item(key = "teams_empty", span = { GridItemSpan(maxLineSpan) }) {
-            Text(stringResource(Res.string.onboarding_teams_empty), color = DialbirdTextMuted, modifier = Modifier.padding(vertical = 12.dp))
+            // An empty team list (not just an empty filter result) means the bundled sports config is unavailable.
+            val emptyText = if (state.myTeamEntities.isEmpty()) Res.string.onboarding_sports_data_unavailable else Res.string.onboarding_teams_empty
+            Text(stringResource(emptyText), color = DialbirdTextMuted, modifier = Modifier.padding(vertical = 12.dp))
         }
         items(filteredTeams, key = { it.teamKey }, contentType = { "choice_tile" }) { team ->
             val leagueKeys = teamLeaguesByKey[team.teamKey].orEmpty()
@@ -1049,6 +1082,7 @@ private fun PlaylistStep(
     onRecordTriggerFocus: (FocusRequester) -> Unit,
     isTvDevice: Boolean,
     sources: List<PlaylistSourceEntity>,
+    isSyncing: Boolean,
     onAddXtream: () -> Unit,
     onAddM3u: () -> Unit,
     onAddPortal: () -> Unit,
@@ -1146,36 +1180,80 @@ private fun PlaylistStep(
             Spacer(Modifier.height(2.dp))
             Text(stringResource(Res.string.onboarding_configured_sources, sources.size), color = DialbirdWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             sources.forEach { src ->
-                Row(
+                val status = onboardingSourceStatus(isSyncing, src.lastSyncError, src.lastSyncEpochSec)
+                val statusColor = when (status) {
+                    OnboardingSourceStatus.SYNCING -> DialbirdGold
+                    OnboardingSourceStatus.ERROR -> DialbirdRose
+                    OnboardingSourceStatus.PENDING -> DialbirdTextMuted
+                    OnboardingSourceStatus.OK -> DialbirdLiveGreen
+                }
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(OnboardingChoiceTileShape)
                         .background(DialbirdCardSurface)
-                        .border(1.dp, DialbirdCardDivider, OnboardingChoiceTileShape)
+                        .border(1.dp, if (status == OnboardingSourceStatus.ERROR) DialbirdRose.copy(alpha = 0.55f) else DialbirdCardDivider, OnboardingChoiceTileShape)
                         .padding(horizontal = 14.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Box(Modifier.size(8.dp).clip(CircleShape).background(DialbirdLiveGreen))
-                    val typeLabel = stringResource(DialbirdStringMappers.sourceTypeLabelRes(SourceType.fromString(src.sourceType)))
-                    Text(
-                        text = src.name,
-                        color = DialbirdWhite,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    DialbirdMetadataTag(
-                        text = pluralStringResource(Res.plurals.onboarding_source_channels, src.lastSyncChannelCount, typeLabel, src.lastSyncChannelCount),
-                        tint = DialbirdLiveGreen,
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (status == OnboardingSourceStatus.SYNCING) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(12.dp),
+                                color = statusColor,
+                                strokeWidth = 2.dp,
+                            )
+                        } else {
+                            Box(Modifier.size(8.dp).clip(CircleShape).background(statusColor))
+                        }
+                        val typeLabel = stringResource(DialbirdStringMappers.sourceTypeLabelRes(SourceType.fromString(src.sourceType)))
+                        Text(
+                            text = src.name,
+                            color = DialbirdWhite,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        DialbirdMetadataTag(
+                            text = if (status == OnboardingSourceStatus.SYNCING) {
+                                stringResource(Res.string.common_syncing)
+                            } else {
+                                pluralStringResource(Res.plurals.onboarding_source_channels, src.lastSyncChannelCount, typeLabel, src.lastSyncChannelCount)
+                            },
+                            tint = statusColor,
+                        )
+                    }
+                    if (status == OnboardingSourceStatus.ERROR) {
+                        Text(
+                            text = stringResource(Res.string.common_error_prefix, src.lastSyncError.trim()),
+                            color = DialbirdRose,
+                            fontSize = 12.sp,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
     }
 }
+
+/** Onboarding source-row state: a failed or still-running first sync must not look like a healthy source. */
+internal enum class OnboardingSourceStatus { SYNCING, ERROR, PENDING, OK }
+
+internal fun onboardingSourceStatus(isSyncing: Boolean, lastSyncError: String, lastSyncEpochSec: Long): OnboardingSourceStatus =
+    when {
+        isSyncing -> OnboardingSourceStatus.SYNCING
+        lastSyncError.isNotBlank() -> OnboardingSourceStatus.ERROR
+        lastSyncEpochSec <= 0L -> OnboardingSourceStatus.PENDING
+        else -> OnboardingSourceStatus.OK
+    }
 
 private val OnboardingProgressShape = RoundedCornerShape(3.dp)
 private val OnboardingWelcomeCardShape = RoundedCornerShape(18.dp)

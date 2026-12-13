@@ -84,12 +84,14 @@ import com.dialbird.app.data.config.SasEntryResult
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.config.LocalPlaylistReference
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.UserAgentPresets
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.ingest.DiscoveredDispatcharr
 import com.dialbird.app.data.ingest.DiscoveredHdHomeRunTuner
+import com.dialbird.app.data.ingest.DispatcharrConnectionBudget
 import com.dialbird.app.data.ingest.DispatcharrProbeResult
 import com.dialbird.app.data.ingest.DispatcharrUrls
 import com.dialbird.app.data.ingest.HdHomeRunClient
@@ -98,7 +100,10 @@ import com.dialbird.app.data.ingest.SourceGroupFilter
 import com.dialbird.app.data.ingest.SourceGroupSummary
 import com.dialbird.app.data.ingest.StalkerPortal
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.recording.ProviderQuota
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -266,7 +271,9 @@ data class SourceEditorDraft(
     val dispatcharrApiPass: String = "",
     val dispatcharrApiToken: String = "",
     val dispatcharrAutoConnections: Boolean = true,
-)
+) {
+    override fun toString() = "SourceEditorDraft([redacted])"
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -287,6 +294,7 @@ fun SourceEditorDialog(
 ) {
     val selectedTypeFocus = remember { FocusRequester() }
     val saveActionFocus = remember { FocusRequester() }
+    val xtreamServerFocus = remember { FocusRequester() }
     val xtreamUserFocus = remember { FocusRequester() }
     val pasteUrlFocus = remember { FocusRequester() }
     val smartClassifierFocus = remember { FocusRequester() }
@@ -352,8 +360,10 @@ fun SourceEditorDialog(
     }
     var showAdvanced by remember(existingId, presetType) { mutableStateOf(initialDraft?.showAdvanced ?: false) }
     var priority by remember(existingId, presetType) { mutableIntStateOf(initialDraft?.priority ?: existing?.priority ?: 10) }
+    // Server-managed Dispatcharr uses zero in storage. Keep the manual field valid if the source type changes.
+    val existingManualLimit = (existingSecrets.configuredMaxConnections ?: existing?.maxConnections ?: 1).coerceAtLeast(1)
     var maxConnections by remember(existingId, presetType) {
-        mutableIntStateOf(initialDraft?.maxConnections ?: existingSecrets.configuredMaxConnections ?: existing?.maxConnections ?: 1)
+        mutableIntStateOf((initialDraft?.maxConnections ?: existingManualLimit).coerceAtLeast(1))
     }
     var includeUnmatched by remember(existingId, presetType) {
         mutableStateOf(initialDraft?.includeUnmatched ?: existing?.includeUnmatchedGroups ?: false)
@@ -419,7 +429,9 @@ fun SourceEditorDialog(
         nextUser: String = xtreamUser,
         nextPass: String = xtreamPass,
     ) {
-        if (shouldAutoClearUneditedXtreamMirrors(
+        // An untouched mirror from a pasted order belongs to that login only.
+        val editingPastedLogin = existing == null && !xtreamMirrorsEditedByUser && xtreamMirrors.isNotEmpty()
+        if (editingPastedLogin || shouldAutoClearUneditedXtreamMirrors(
                 hasExistingSource = existing != null,
                 xtreamMirrorsEditedByUser = xtreamMirrorsEditedByUser,
                 savedPrimaryUrl = savedPrimaryNorm,
@@ -547,10 +559,12 @@ fun SourceEditorDialog(
         }
     }
 
+    val manualLimitChanged = (sourceType != SourceType.DISPATCHARR || !dispatcharrAutoConnections) &&
+        maxConnections != existingManualLimit
     val isDirty = if (existing == null) {
         nameEditedByUser || sourceType != presetType ||
             classificationMode != ClassificationMode.RAW_PROVIDER_SMART_FILTER ||
-            priority != 10 || maxConnections != 1 || includeUnmatched || !includeSportsVod ||
+            priority != 10 || manualLimitChanged || includeUnmatched || !includeSportsVod ||
             !dispatcharrAutoConnections ||
             playlistUrl.isNotBlank() ||
             xmltvUrl.isNotBlank() ||
@@ -583,7 +597,7 @@ fun SourceEditorDialog(
             sourceType != SourceType.fromString(existing.sourceType) ||
             classificationMode != ClassificationMode.fromString(existing.classificationMode) ||
             priority != existing.priority ||
-            maxConnections != (existingSecrets.configuredMaxConnections ?: existing.maxConnections) ||
+            manualLimitChanged ||
             includeUnmatched != existing.includeUnmatchedGroups ||
             includeSportsVod != existing.includeSportsReplayVod ||
             userAgent != existing.userAgent ||
@@ -688,6 +702,10 @@ fun SourceEditorDialog(
                     }
                 }
 
+                val canPasteXtream = sourceType == SourceType.XTREAM && existing == null && !saving &&
+                    xtreamBase.isEmpty() && xtreamUser.isEmpty() && xtreamPass.isEmpty() &&
+                    xtreamMirrors.isEmpty() && xtreamBackup.isEmpty() && xmltvUrl.isEmpty() &&
+                    sharedConnectionAccount.isEmpty()
                 SourceTextField(
                     value = name,
                     onValueChange = {
@@ -701,7 +719,7 @@ fun SourceEditorDialog(
                         .fillMaxWidth()
                         .followEditorFocus(viewportWidth, viewportHeight)
                         .then(
-                            if (sourceType == SourceType.M3U_PLAYLIST) {
+                            if (sourceType == SourceType.M3U_PLAYLIST || canPasteXtream) {
                                 Modifier.focusProperties { down = pasteUrlFocus }
                             } else {
                                 Modifier
@@ -710,6 +728,35 @@ fun SourceEditorDialog(
                 )
 
                 if (sourceType == SourceType.XTREAM) {
+                    if (existing == null) {
+                        val copyFirst = stringResource(Res.string.source_err_copy_url_first)
+                        val invalidOrder = stringResource(Res.string.source_err_xtream_fields)
+                        var pasteError by remember(canPasteXtream) { mutableStateOf<String?>(null) }
+                        DialbirdActionPill(
+                            stringResource(Res.string.source_paste_url),
+                            enabled = canPasteXtream,
+                            focusRequester = pasteUrlFocus,
+                        ) {
+                            val text = runCatching { platformUi.readClipboardText() }.getOrDefault("")
+                            val setup = parseXtreamSetup(text)
+                            validationError = null
+                            if (setup == null) {
+                                pasteError = if (text.isBlank()) copyFirst else invalidOrder
+                            } else {
+                                showXtreamPass = false
+                                xtreamBase = setup.server
+                                xtreamUser = setup.username
+                                xtreamPass = setup.password
+                                xtreamMirrors = setup.backup
+                                xtreamBackup = setup.backup
+                                xtreamMirrorsEditedByUser = false
+                                if (isTvEditor) xtreamServerFocus.requestFocus()
+                            }
+                        }
+                        pasteError?.let { error ->
+                            Text(error, color = DialbirdRose, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                        }
+                    }
                     SourceTextField(
                         value = xtreamBase,
                         onValueChange = {
@@ -723,6 +770,7 @@ fun SourceEditorDialog(
                         colors = editorFieldColors(),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .focusRequester(xtreamServerFocus)
                             .followEditorFocus(viewportWidth, viewportHeight)
                             .focusProperties { down = xtreamUserFocus },
                     )
@@ -1233,18 +1281,12 @@ fun SourceEditorDialog(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            val knownTuners = existing?.providerConnectionLimit
-                                ?.takeIf { existingIsDispatcharr && it > 0 }
                             DialbirdActionPill(
-                                if (knownTuners != null) {
-                                    stringResource(Res.string.source_dispatcharr_connections_auto_n, knownTuners)
-                                } else {
-                                    stringResource(Res.string.source_dispatcharr_connections_auto)
-                                },
+                                stringResource(Res.string.source_dispatcharr_connections_auto),
                                 selected = dispatcharrAutoConnections,
                                 selectable = true,
                             ) { dispatcharrAutoConnections = true }
-                            (1..5).forEach { c ->
+                            (1..ProviderQuota.DEVICE_LIMIT).forEach { c ->
                                 DialbirdActionPill(
                                     stringResource(Res.string.source_streams_count_short, c),
                                     selected = !dispatcharrAutoConnections && maxConnections == c,
@@ -1255,7 +1297,7 @@ fun SourceEditorDialog(
                                 }
                             }
                         }
-                        Text(stringResource(Res.string.source_dispatcharr_managed_note), color = DialbirdTextMuted, fontSize = 12.sp)
+                        Text(stringResource(Res.string.source_dispatcharr_connections_hint), color = DialbirdTextMuted, fontSize = 12.sp)
                     }
                 } else {
                     SourceFormSection {
@@ -1618,7 +1660,9 @@ fun SourceEditorDialog(
                             return
                         }
                     } else {
-                        val localDocument = selectedDocument == playlistUrl.trim() || platformUi.hasPersistedReadPermission(playlistUrl.trim())
+                        val playlistRef = playlistUrl.trim()
+                        // Desktop resolves the path on disk (may block on network/mapped drives): keep it off the UI thread.
+                        val localDocument = selectedDocument == playlistRef || withContext(Dispatchers.IO) { platformUi.hasPersistedReadPermission(playlistRef) }
                         if (!localDocument && !StreamUrlResolver.isSafeHttpUrl(playlistUrl.trim())) {
                             validationError = getString(Res.string.source_err_m3u_url)
                             return
@@ -1665,9 +1709,19 @@ fun SourceEditorDialog(
                                 return
                             }
                     }
-                    if (sourceType == SourceType.M3U_PLAYLIST && selectedDocument == playlistUrl.trim()) {
-                        val docUri = selectedDocument ?: return
-                        if (!platformUi.takePersistableReadPermission(docUri)) {
+                    // Picked documents, and file paths the user typed (they only get here after the platform accepted
+                    // them as readable local documents above), are recorded as user-chosen so a backup restore may
+                    // later reference them. Typed content:// URIs keep their existing grant and are not re-taken.
+                    val trimmedPlaylistRef = playlistUrl.trim()
+                    val chosenDocument = when {
+                        sourceType != SourceType.M3U_PLAYLIST -> null
+                        selectedDocument == trimmedPlaylistRef -> selectedDocument
+                        LocalPlaylistReference.isFileReference(trimmedPlaylistRef) -> trimmedPlaylistRef
+                        else -> null
+                    }
+                    if (chosenDocument != null) {
+                        val docUri: String = chosenDocument
+                        if (!withContext(Dispatchers.IO) { platformUi.takePersistableReadPermission(docUri) }) {
                             validationError = getString(Res.string.source_err_doc_permission)
                             return
                         }
@@ -1683,7 +1737,7 @@ fun SourceEditorDialog(
                         classificationMode = if (isDispatcharr) ClassificationMode.CURATED_PASSTHROUGH.name else classificationMode.name,
                         priority = if (isDispatcharr) 0 else priority,
                         maxConnections = if (isDispatcharr) {
-                            dispatcharrOverride ?: com.dialbird.app.data.ingest.DispatcharrConnectionBudget.UNKNOWN_DEFAULT
+                            DispatcharrConnectionBudget.effective(dispatcharrOverride)
                         } else {
                             maxConnections
                         },

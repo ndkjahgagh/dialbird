@@ -126,6 +126,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
         batchSize: Int = 500,
         fallbackCharsetName: String? = null,
         fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
+        deferCatchupPublication: Boolean = false,
         onBatch: suspend (List<EpgProgramEntity>) -> Unit,
     ): XmltvParseStats {
         if (activeTvgIdsLower.isEmpty() && displayNameToTvgIdLower.isEmpty() && fallbackTargets.isEmpty()) {
@@ -143,6 +144,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
             fallbackCharsetName = fallbackCharsetName,
             fallbackTargets = fallbackTargets,
         )
+        state.deferCatchupPublication = deferCatchupPublication
         return state.parseAllAsync { emitBatch -> onBatch(emitBatch) }
     }
 
@@ -218,6 +220,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
         }
 
         private val canonicalSourceId = sourceId.removeSuffix("__staging_feed").removeSuffix("__staging")
+        var deferCatchupPublication = false
 
         private fun pendingCatchupKey(channelIdLower: String, template: EpgProgramEntity): String =
             "$channelIdLower|${template.startEpochSec}|${template.title}"
@@ -233,7 +236,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     if (catchupIdsByProgramKey.size < 50_000) {
                         catchupIdsByProgramKey[programCatchupKey(canonicalSourceId, targetTvg, template.startEpochSec)] = catchupId
                     }
-                    StreamUrlResolver.registerProgrammeCatchupId(
+                    if (!deferCatchupPublication) StreamUrlResolver.registerProgrammeCatchupId(
                         sourceId = canonicalSourceId,
                         tvgIdLower = targetTvg,
                         startEpochSec = template.startEpochSec,

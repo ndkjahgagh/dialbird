@@ -1,0 +1,34 @@
+<resources>
+    <string name="provider_health_title">Estado del proveedor</string>
+    <string name="provider_health_fallback">Proveedor</string>
+    <string name="provider_health_hint">Solo esta sesión. Las pruebas no reproducen vídeo. Capacidad de grabación de este dispositivo.</string>
+    <string name="provider_health_run">Comprobar proveedor</string>
+    <string name="provider_health_checking">Comprobando…</string>
+    <string name="provider_health_active">Cuenta activa</string>
+    <string name="provider_health_inactive">Cuenta inactiva o rechazada</string>
+    <string name="provider_health_playlist">Cabecera de lista recibida</string>
+    <string name="provider_health_failed">Error de comprobación</string>
+    <string name="provider_health_timeout">Se agotó el tiempo</string>
+    <string name="provider_health_unsupported">Prueba no disponible</string>
+    <string name="provider_health_none">Sin muestras de TV en directo</string>
+    <string name="provider_health_reliability">Inicios estables</string>
+    <string name="provider_health_picture">Mediana hasta primera imagen</string>
+    <string name="provider_health_stalls">Bloqueos</string>
+    <string name="provider_health_refusals">Errores de acceso o límite</string>
+    <string name="provider_health_other">Otros fallos</string>
+    <string name="provider_health_free">Hay espacio para grabar</string>
+    <string name="provider_health_pause">Grabar pausaría la reproducción</string>
+    <string name="provider_health_full">Límite de grabación alcanzado</string>
+    <string name="provider_health_recording">Grabando</string>
+    <string name="provider_health_scheduled">Programadas</string>
+    <string name="provider_health_channels">Canales sincronizados</string>
+    <string name="provider_health_programs">Programas de la guía</string>
+    <string name="provider_health_sync_error">Errores de sincronización</string>
+    <string name="provider_health_latest">Emisiones recientes · última primero</string>
+    <string name="provider_health_rendered">Imagen recibida</string>
+    <string name="provider_health_interrupted">Emisión finalizada</string>
+    <string name="provider_health_stalled">Imagen congelada</string>
+    <string name="provider_health_refused">Acceso denegado</string>
+    <string name="provider_health_busy">Límite de conexiones</string>
+    <string name="provider_health_unavailable">Emisión no disponible</string>
+</resources>

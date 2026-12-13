@@ -47,6 +47,7 @@ class M3uChannelStorage(previous: List<StoredStreamIdentity>, secrets: SourceSec
             catchupSource = cipher.seal(channel.catchupSource),
             streamReferer = cipher.seal(channel.streamReferer),
             drmLicenseRef = cipher.seal(channel.drmLicenseRef),
+            streamHeadersRef = cipher.seal(channel.streamHeadersRef),
         )
     }
 

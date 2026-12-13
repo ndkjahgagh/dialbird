@@ -1,0 +1,13 @@
+<resources>
+    <string name="guide_saved_searches">已保存的搜索</string>
+    <string name="guide_search_name">搜索名称</string>
+    <string name="guide_search_update">更新搜索</string>
+    <string name="guide_search_category">节目类别（可选）</string>
+    <string name="guide_search_any_time">任何时间</string>
+    <string name="guide_search_weeknights">周一至周五晚 6 点起</string>
+    <string name="guide_search_weekends">周末</string>
+    <string name="guide_search_skip_dvr">隐藏已预约录制和已录制的节目</string>
+    <string name="guide_search_info">选择搜索即可运行。保存搜索不会安排录制。</string>
+    <string name="guide_search_full">请先删除一项搜索，再保存新搜索。</string>
+    <string name="guide_search_error">无法更改已保存的搜索。</string>
+</resources>

@@ -1,5 +1,6 @@
 package com.dialbird.app.ui
 
+import com.dialbird.app.DialbirdBuildConstants
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.composed
 import androidx.compose.foundation.background
@@ -174,13 +175,23 @@ interface PlatformArtworkHost {
 }
 
 interface PlatformUiBridge {
-    val versionName: String get() = "dev"
+    /** Fresh app-owned local file, within the platform player's allowed roots. */
+    fun createDemoClipFile(): java.io.File? = null
+
+    val versionName: String get() = DialbirdBuildConstants.VERSION_NAME
     fun activeLocale(): Locale = Locale.getDefault()
     fun is24HourFormat(): Boolean = false
     fun copyToClipboard(label: String, text: String, sensitive: Boolean = false): Boolean = false
     fun readClipboardText(): String = ""
-    fun hasPersistedReadPermission(uriString: String): Boolean = uriString.startsWith("file:")
-    fun takePersistableReadPermission(uriString: String): Boolean = uriString.startsWith("file:")
+    /**
+     * True when [uriString] is a local playlist document this platform can read and the user chose (Android: a SAF
+     * `content://` URI with a persisted grant; Desktop: an existing readable file). Safe default: nothing is local,
+     * so an arbitrary typed `file:` URI never bypasses the editor's http(s) validation.
+     */
+    fun hasPersistedReadPermission(uriString: String): Boolean = false
+
+    /** Persists read access to a document the user picked or typed; false when it cannot be read. */
+    fun takePersistableReadPermission(uriString: String): Boolean = false
     fun sharePlainText(title: String, text: String): Boolean = false
     fun openExternalUrl(url: String): Boolean = false
     fun copyPlaybackDetails(store: DialbirdStore) = Unit

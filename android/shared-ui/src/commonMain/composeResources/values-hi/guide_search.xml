@@ -1,0 +1,4 @@
+<resources>
+    <string name="guide_library_scope">खोज में ऑन-डिमांड में पहले से लोड किए गए शीर्षक शामिल हैं।</string>
+    <string name="guide_tab_empty">इस टैब में कोई मिलान नहीं मिला।</string>
+</resources>

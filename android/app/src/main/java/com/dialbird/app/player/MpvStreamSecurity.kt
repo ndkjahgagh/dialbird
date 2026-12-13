@@ -325,6 +325,30 @@ internal object MpvStreamSecurity {
     }
 
     /**
+     * Zone check for the resolved addresses of a non-HTTP network playback host. Unicast addresses must be
+     * outside the special/blocked ranges (incl. embedded IPv4) and, unless [allowPrivateLan], outside private
+     * LAN. When [allowMulticastGroups] (udp/rtp), a multicast address is judged by its scope exactly like a
+     * multicast literal (Desktop `isAllowedNativeNetworkTarget` / [DialbirdIpUtils.isMulticastScopeAllowed]):
+     * routed groups pass, local-network groups need [allowPrivateLan], node/interface-local never pass.
+     */
+    internal fun isResolvedNativeTargetAllowed(
+        resolved: List<InetAddress>,
+        allowPrivateLan: Boolean,
+        allowMulticastGroups: Boolean,
+    ): Boolean {
+        if (resolved.isEmpty()) return false
+        return resolved.all { addr ->
+            if (allowMulticastGroups && addr.isMulticastAddress) {
+                DialbirdIpUtils.isMulticastScopeAllowed(DialbirdIpUtils.classifyMulticastScope(addr.address), allowPrivateLan)
+            } else {
+                !StreamUrlResolver.isBlockedSpecialAddress(addr) &&
+                    !StreamUrlResolver.isEmbeddedIpv4Address(addr) &&
+                    (allowPrivateLan || !StreamUrlResolver.isPrivateLanAddress(addr))
+            }
+        }
+    }
+
+    /**
      * Validates HTTP(S) playback requests and resolves redirects before handing the final URL
      * and headers to `libmpv`, enforcing DNS + socket-zone SSRF policy on all HTTP(S) URLs and
      * stripping `Authorization`, `X-Plex-Token`, `X-Emby-Token`, and related credentials whenever
@@ -355,13 +379,27 @@ internal object MpvStreamSecurity {
                 val literalAddr = runCatching {
                     DialbirdIpUtils.parseIpLiteralBytes(rawHost)?.let { InetAddress.getByAddress(it) }
                 }.getOrNull()
-                if (!(isMulticastScheme && literalAddr?.isMulticastAddress == true)) {
+                val isMulticastGroup = isMulticastScheme && literalAddr?.isMulticastAddress == true
+                // Same scope policy as Desktop (DialbirdIpUtils.classifyMulticastScope): routed ISP IPTV groups are
+                // exempt from the unicast host/DNS checks, local-network scopes need allowPrivateLan, and
+                // node/interface-local scopes never leave the host.
+                if (isMulticastGroup &&
+                    !DialbirdIpUtils.isMulticastScopeAllowed(
+                        DialbirdIpUtils.classifyMulticastScope(literalAddr!!.address),
+                        request.allowPrivateLan,
+                    )
+                ) {
+                    return RedirectResolutionResult.Blocked("Blocked multicast group outside the allowed scope")
+                }
+                if (!isMulticastGroup) {
                     if (isBlockedHostLiteral(rawHost, request.allowPrivateLan) ||
                         (!request.allowPrivateLan && StreamUrlResolver.isPrivateLanHostString(rawHost))
                     ) {
                         return RedirectResolutionResult.Blocked("Blocked playback URL targeting restricted or private LAN host")
                     }
-                    if (!isMulticastScheme) {
+                    // udp/rtp IP literals were fully judged above; a udp/rtp *name* is resolved like any other host,
+                    // because FFmpeg resolves it and joins (or, for rtp, sends to) whatever it points at.
+                    if (!isMulticastScheme || literalAddr == null) {
                         val resolved = try {
                             httpClient.dns.lookup(rawHost)
                         } catch (e: IOException) {
@@ -370,10 +408,7 @@ internal object MpvStreamSecurity {
                                 cause = e,
                             )
                         }
-                        if (resolved.isEmpty() ||
-                            resolved.any { StreamUrlResolver.isBlockedSpecialAddress(it) || StreamUrlResolver.isEmbeddedIpv4Address(it) } ||
-                            (!request.allowPrivateLan && resolved.any { StreamUrlResolver.isPrivateLanAddress(it) })
-                        ) {
+                        if (!isResolvedNativeTargetAllowed(resolved, request.allowPrivateLan, allowMulticastGroups = isMulticastScheme)) {
                             return RedirectResolutionResult.Blocked("Blocked playback URL resolving to restricted IP address")
                         }
                     }

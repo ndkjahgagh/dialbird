@@ -1,6 +1,6 @@
 # Dialbird
 
-**Dialbird** (`com.dialbird.app`) is a 100% standalone Live TV, EPG, Sports Hub, and DVR player for Android TV, Google TV, Android tablets, phones, and Windows Desktop, built with Kotlin Multiplatform, Jetpack Compose / Compose Multiplatform, Room (`v10`), Media3 ExoPlayer (`1.11.1`), and LGPL `libmpv` (`0.41.0`) + FFmpeg `9.0.1`.
+**Dialbird** (`com.dialbird.app`) is a 100% standalone Live TV, EPG, Sports Hub, and DVR player for Android TV, Google TV, Android tablets, phones, Windows/Linux/macOS Desktop, and Apple (`iOS`, `iPadOS`, `tvOS`), built with Kotlin Multiplatform, Jetpack Compose / Compose Multiplatform, SwiftUI, Room (`v12`), Media3 ExoPlayer (`1.11.1`), and LGPL `libmpv` (`0.41.0`) + FFmpeg `9.0.1`.
 
 > **Bring Your Own Playlist:** Dialbird is a standalone media player only. It does **not** supply, bundle, host, or link to any TV channels, playlists, or video streams. You connect your own legally authorized sources directly on the device: **M3U / M3U8 + XMLTV**, **Xtream Codes**, **Stalker Portal**, a local **HDHomeRun OTA network tuner**, a self-hosted **[Dispatcharr](docs/DISPATCHARR.md)** server, or your own **Plex** / **Jellyfin** media libraries.
 
@@ -8,7 +8,7 @@ No companion server or user account is required. Playlist ingestion, XMLTV guide
 
 ---
 
-## Key Features (`v3.4.1`)
+## Key Features (`v3.5.4`)
 
 - **100% Standalone Play Store App (`com.dialbird.app`)**
   - On-device ingestion of all of these sources:
@@ -77,8 +77,7 @@ No companion server or user account is required. Playlist ingestion, XMLTV guide
   - Long-press OK / `MENU` channel actions and a Sleep Timer.
   - Background alarm-backed broadcast reminders (`ReminderScheduler`) with tune-in deep links.
   - **Portable JSON backup/restore** (`ConfigBackupCodec`):
-    - Exports use the current backup schema (`v10` supporting profiles, Plex/TMDB/sync settings, and Dispatcharr) with sanitized plaintext or v6 passphrase-encrypted credential envelopes (`PBKDF2-HMAC-SHA256` + `AES-256-GCM`).
-    - Imports of v1–v9 remain backward-compatible.
+    - Exports use the current backup schema (`v8` when a Dispatcharr source is present, otherwise `v7`; `v1`–`v8` import) covering profiles, Plex/TMDB/sync settings, and Dispatcharr with sanitized plaintext or v6 passphrase-encrypted credential envelopes (`PBKDF2-HMAC-SHA256` + `AES-256-GCM`).
 
 ---
 
@@ -138,19 +137,19 @@ See [docs/DISPATCHARR.md](docs/DISPATCHARR.md) for setup and troubleshooting.
 
 ## Build & Release Output
 
-Dialbird `v3.4.1` builds as `com.dialbird.app` with `versionCode = 341`, `minSdk = 29`, `targetSdk = 36`, and Room schema `v10` (Windows Desktop MSIX `3.4.1.0`).
+Dialbird `v3.5.4` builds as `com.dialbird.app` with `versionCode = 354`, `minSdk = 29`, `targetSdk = 36`, and Room schema `v12` (Windows Desktop MSIX `3.5.4.0`, Apple `3.5.4` / `354`).
 - Builds use the checked-in Gradle wrapper (Gradle `8.11.1`, JDK 17).
 - [`android/build-local.ps1`](android/build-local.ps1) builds and verifies the release locally on Windows (requires Python 3, JDK 17, Android SDK 36 + build-tools + cmdline-tools, and NDK `30.0.16248370`).
 - GitHub Actions CI ([`.github/workflows/android.yml`](.github/workflows/android.yml)) and GitLab CI ([`.gitlab-ci.yml`](.gitlab-ci.yml)) share [`android/scripts/ci_guards.py`](android/scripts/ci_guards.py) and run credential-leak guards, LGPL/7-locale parity checks, multi-module JVM/Android/Windows Desktop unit tests (`ubuntu-latest` + `windows-latest`), lints, debug APK, R8 release minification, and instrumented-test compile.
-- Windows Desktop MSIX packaging (`windows/scripts/build-msix.ps1`, staging tools under `windows/.tools/`) bundles `DialbirdDesktop.exe`, `dialbird-dvr-agent.exe`, a `jlink` runtime with `jdk.charsets` + `jdk.localedata`, LGPL `libmpv-2.dll`, Decision A4 pure in-process media keys (zero `powershell.exe`/`csc.exe`), and `LGPL-2.1` / `LGPL-3.0` notices (plus OpenJDK `GPL-2.0-with-classpath-exception` runtime notices).
+- Windows Desktop MSIX packaging (`windows/scripts/build-msix.ps1`, staging tools under `windows/.tools/`) bundles `DialbirdDesktop.exe`, `dialbird-dvr-agent.exe`, a `jlink` runtime with `jdk.charsets` + `jdk.localedata`, `jdk.crypto.mscapi` (Windows `ROOT` certificate store trust) and `jdk.accessibility` (Java Access Bridge for screen readers), LGPL `libmpv-2.dll`, Decision A4 pure in-process media keys (zero `powershell.exe`/`csc.exe`), and `LGPL-2.1` / `LGPL-3.0` notices (plus OpenJDK `GPL-2.0-with-classpath-exception` runtime notices).
 - Reproducible LGPL FFmpeg `9.0.1` JNI builds (`android/scripts/build-media3-ffmpeg-lgpl.ps1`) target `arm64-v8a`, `armeabi-v7a`, and `x86_64` (`x86` removed) with pinned upstream SHA-256s and 8-marker zero-GPL/nonfree verification across AAR `.so`s.
 
 > **Windows path note:** KSP cannot handle commas in the project path. `build-local.ps1` maps a free `subst` drive automatically. For manual Gradle runs, map one yourself (for example `subst W: "<repo root>"`) and run `gradlew` from `W:\android`.
 
 | Artifact | Path | Purpose |
 | :--- | :--- | :--- |
-| **Play Store App Bundle** | `dist/dialbird-release.aab` (+ `dist/Dialbird-3.4.1.aab`) | Signed upload bundle for Google Play Console (with `SYMBOL_TABLE` native debug symbols & all 7 unified locales) |
-| **Release APK** | `dist/dialbird-release.apk` (+ `dist/Dialbird-3.4.1.apk`) | Signed, 16 KiB page-aligned universal APK (`arm64-v8a` + `armeabi-v7a`) for local testing |
+| **Play Store App Bundle** | `dist/dialbird-release.aab` (+ `dist/Dialbird-3.5.4.aab`) | Signed upload bundle for Google Play Console (with `SYMBOL_TABLE` native debug symbols & all 7 unified locales) |
+| **Release APK** | `dist/dialbird-release.apk` (+ `dist/Dialbird-3.5.4.apk`) | Signed, 16 KiB page-aligned universal APK (`arm64-v8a` + `armeabi-v7a`) for local testing |
 | **Per-ABI Sideload APKs** | `dist/dialbird-release-arm64-v8a.apk`, `dist/dialbird-release-armeabi-v7a.apk` | Smaller signed single-ABI APKs for sideloading |
 | **Windows Desktop MSIX** | `windows/dist/DialbirdDesktop.msix` | Signed/test MSIX installer bundling `DialbirdDesktop.exe`, `dialbird-dvr-agent.exe`, trimmed JDK 17 runtime, and LGPL `libmpv-2.dll` |
 

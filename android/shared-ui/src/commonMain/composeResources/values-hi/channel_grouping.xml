@@ -1,0 +1,10 @@
+<resources>
+    <string name="feed_group_manage">फ़ीड मिलाएँ या अलग करें</string>
+    <string name="feed_group_merged_status">मैन्युअल रूप से मिलाया गया</string>
+    <string name="feed_group_split_status">मिलती-जुलती फ़ीड से अलग</string>
+    <string name="feed_group_reset">अपने आप समूह बनाना बहाल करें</string>
+    <string name="feed_group_merge">मिलाएँ · %1$s</string>
+    <string name="feed_group_split">अलग करें · %1$s</string>
+    <string name="feed_group_help">मिलाने पर यह चैनल गाइड में रहता है और चुनी हुई फ़ीड बैकअप बन जाती है। अलग करने पर उस फ़ीड की अपनी पंक्ति होती है। बदलाव केवल इस डिवाइस पर इस प्रोफ़ाइल के लिए हैं। पिन किए गए बैकअप को प्राथमिकता मिलती है।</string>
+    <string name="feed_group_empty">मिलाने या अलग करने के लिए कोई मेल खाती फ़ीड नहीं है।</string>
+</resources>

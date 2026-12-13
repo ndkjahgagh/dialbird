@@ -1,0 +1,13 @@
+<resources>
+    <string name="guide_saved_searches">सहेजी गई खोजें</string>
+    <string name="guide_search_name">खोज का नाम</string>
+    <string name="guide_search_update">खोज अपडेट करें</string>
+    <string name="guide_search_category">कार्यक्रम की श्रेणी (वैकल्पिक)</string>
+    <string name="guide_search_any_time">किसी भी समय</string>
+    <string name="guide_search_weeknights">सोम–शुक्र शाम 6 बजे से</string>
+    <string name="guide_search_weekends">शनिवार और रविवार</string>
+    <string name="guide_search_skip_dvr">रिकॉर्ड किए गए और रिकॉर्डिंग के लिए तय कार्यक्रम छिपाएँ</string>
+    <string name="guide_search_info">किसी खोज को चलाने के लिए उसे चुनें। खोज सहेजने से रिकॉर्डिंग तय नहीं होती।</string>
+    <string name="guide_search_full">नई खोज सहेजने से पहले एक खोज हटाएँ।</string>
+    <string name="guide_search_error">सहेजी गई खोजें बदली नहीं जा सकीं।</string>
+</resources>

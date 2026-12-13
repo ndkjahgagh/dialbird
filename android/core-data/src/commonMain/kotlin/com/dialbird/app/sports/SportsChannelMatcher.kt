@@ -132,6 +132,7 @@ class SportsChannelMatcher(
             triedIds: Set<String>,
             healthTiers: Map<String, Pair<Int, Int>> = emptyMap(),
             verifiedStats: Map<String, VerifiedStreamStats> = emptyMap(),
+            providerPenalties: Map<String, Int> = emptyMap(),
         ): List<ChannelEntity> {
             val pool = ArrayList<ChannelEntity>()
             candidatesByCanonKey[ch.canonicalKey]?.let { pool.addAll(it) }
@@ -149,6 +150,7 @@ class SportsChannelMatcher(
                 triedChannelIds = triedIds,
                 limit = 4,
                 healthTiers = healthTiers,
+                providerPenalties = providerPenalties,
                 verifiedStats = verifiedStats,
             )
         }

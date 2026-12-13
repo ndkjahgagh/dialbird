@@ -1,5 +1,6 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.config.StoredStreamHeaders
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.UrlRedactionContext
 import com.dialbird.app.data.db.SportsReplayEntity
@@ -40,6 +41,7 @@ data class M3uEntryExtensions(
     val streamCookie: String = "",
     val streamHeaders: Map<String, String> = emptyMap(),
     val detectedMediaCue: M3uMediaCue = M3uMediaCue.LIVE,
+    val declaredRadio: Boolean = false,
 )
 
 data class M3uParseResult(
@@ -74,6 +76,13 @@ object M3uStreamParser : M3uStreamParserBase() {
     // Live entries are bounded by maxEntries (150k) and total bytes by MAX_DECOMPRESSED_BYTES (128 MiB);
     // allow large mixed m3u_plus playlists with hundreds of thousands of VOD/series lines to complete (D-M3).
     private const val MAX_LINES = 5_000_000
+    private val HEADER_EPG_URL_ATTRS = listOf("x-tvg-url", "url-tvg", "tvg-url")
+    private const val MAX_HEADER_EPG_URLS = 4
+
+    private fun isDeclaredRadio(value: String?) = when (value?.trim()?.lowercase()) {
+        "true", "1", "yes" -> true
+        else -> false
+    }
 
     private val KNOWN_ATTR_AFTER_COMMA_RE = Regex(
         """^\s*(?:tvg-[a-z0-9-]+|group-title|channel-number|channel-id|tvc-[a-z0-9-]+|radio|aspect-ratio|audio-track|url-tvg|x-tvg-url|catchup[a-z0-9-]*|cookies?|user-agent|referrer?)\s*=\s*(?:["']|[^,\s])""",
@@ -370,13 +379,17 @@ object M3uStreamParser : M3uStreamParserBase() {
                     if (!rawShift.isNullOrBlank()) {
                         playlistTvgShiftMinutes = StreamUrlResolver.parseTvgShiftMinutes(rawShift)
                     }
-                    val rawHeader = headerAttrs["x-tvg-url"]?.takeIf { it.isNotBlank() }
-                        ?: headerAttrs["url-tvg"]?.takeIf { it.isNotBlank() }
-                        ?: ""
-                    for (part in rawHeader.split(',')) {
-                        val clean = part.trim()
-                        if (clean.isNotEmpty() && isAllowedUrl(clean) && clean !in discoveredEpgUrls) {
-                            discoveredEpgUrls.add(clean)
+                    // Union every header guide attribute panels emit (x-tvg-url, url-tvg, tvg-url), each
+                    // comma-separated, de-duplicated and capped at 4 feeds like the sync layer.
+                    for (attrName in HEADER_EPG_URL_ATTRS) {
+                        val rawHeader = headerAttrs[attrName]?.takeIf { it.isNotBlank() } ?: continue
+                        for (part in rawHeader.split(',')) {
+                            val clean = part.trim()
+                            if (discoveredEpgUrls.size < MAX_HEADER_EPG_URLS &&
+                                clean.isNotEmpty() && isAllowedUrl(clean) && clean !in discoveredEpgUrls
+                            ) {
+                                discoveredEpgUrls.add(clean)
+                            }
                         }
                     }
                     continue
@@ -486,7 +499,10 @@ object M3uStreamParser : M3uStreamParserBase() {
                 if (acceptStreamUrl != null && !acceptStreamUrl(rawUrl)) continue
 
                 val pathBeforeQuery = rawUrl.substringBefore('?')
-                val isVodMedia = detectVodEntries && (finiteDuration || SportsReplayFilter.isExplicitReplayCategory(rawGrp) ||
+                // An explicit station declaration beats duration-only VOD heuristics. Track evidence still
+                // decides presentation, so a mislabeled TV stream retains all video and recovery behavior.
+                val declaredRadio = isDeclaredRadio(attrs["radio"])
+                val isVodMedia = detectVodEntries && ((finiteDuration && !declaredRadio) || SportsReplayFilter.isExplicitReplayCategory(rawGrp) ||
                     VOD_PATH_RE.containsMatchIn(pathBeforeQuery) || VOD_EXT_RE.containsMatchIn(pathBeforeQuery))
                 if (isVodMedia) {
                     if (includeSportsReplayVod &&
@@ -555,7 +571,7 @@ object M3uStreamParser : M3uStreamParserBase() {
                 val cleanCookie = StreamUrlResolver.sanitizeHeaderValue(rawCookie)
                 if (collectEntryExtensions && entryExtensionsByStreamRef != null) {
                     val mediaCue = classifyMultilingualMediaCue(rawGrpFull, title, rawUrl)
-                    if (tvgShiftMinutes != 0 ||
+                    if (declaredRadio || tvgShiftMinutes != 0 ||
                         catchupCorrectionMinutes != 0 ||
                         groupTags.size > 1 ||
                         cleanCookie.isNotEmpty() ||
@@ -572,6 +588,7 @@ object M3uStreamParser : M3uStreamParserBase() {
                                 streamCookie = cleanCookie,
                                 streamHeaders = parsedPipe.extraHeaders,
                                 detectedMediaCue = mediaCue,
+                                declaredRadio = declaredRadio,
                             )
                         }
                     }
@@ -594,6 +611,9 @@ object M3uStreamParser : M3uStreamParserBase() {
                     sortOrder = orderIdx++,
                     drmScheme = if (drmLicenseRef.isNotEmpty()) drmScheme else "",
                     drmLicenseRef = drmLicenseRef,
+                    tvgShiftMinutes = tvgShiftMinutes,
+                    catchupCorrectionMinutes = catchupCorrectionMinutes,
+                    streamHeaders = entryStreamHeaders(cleanCookie, parsedPipe.extraHeaders),
                 )
             }
             if (!truncated && lineCount >= MAX_LINES && !reader.exhausted()) truncated = true
@@ -677,6 +697,18 @@ object M3uStreamParser : M3uStreamParserBase() {
             onCandidate(candidate)
         }
         session.finishStats()
+    }
+
+    /** Per-entry Cookie plus pipe extras (Origin) restricted to the persisted [StoredStreamHeaders] allow-list. */
+    internal fun entryStreamHeaders(cleanCookie: String, extraHeaders: Map<String, String>): Map<String, String> {
+        if (cleanCookie.isEmpty() && extraHeaders.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        if (cleanCookie.isNotEmpty()) out["Cookie"] = cleanCookie
+        for ((rawName, value) in extraHeaders) {
+            val name = StoredStreamHeaders.canonicalName(rawName) ?: continue
+            if (value.isNotEmpty() && name !in out) out[name] = value
+        }
+        return out
     }
 
     /** Default (digits-only, >= 1) `tvg-chno` / `channel-number` parser. */
@@ -916,6 +948,7 @@ object M3uStreamParser : M3uStreamParserBase() {
         var pendingExtGrp = ""
         var pendingUserAgent = ""
         var pendingReferer = ""
+        var pendingCookie = ""
         var totalCaptured = 0
         var truncated = false
         var lineCount = 0
@@ -942,6 +975,8 @@ object M3uStreamParser : M3uStreamParserBase() {
                             pendingUserAgent = opt.substringAfter('=').trim()
                         opt.startsWith("http-referrer=", ignoreCase = true) ->
                             pendingReferer = opt.substringAfter('=').trim()
+                        opt.startsWith("http-cookie=", ignoreCase = true) ->
+                            pendingCookie = opt.substringAfter('=').trim()
                     }
                     continue
                 }
@@ -950,6 +985,7 @@ object M3uStreamParser : M3uStreamParserBase() {
                         pendingExtGrp = ""
                         pendingUserAgent = ""
                         pendingReferer = ""
+                        pendingCookie = ""
                     }
                     val duration = trimmed.substringAfter(':').trimStart().takeWhile { it.isDigit() || it == '.' || it == '-' }
                     finiteDuration = (duration.toDoubleOrNull() ?: 0.0) > 0
@@ -965,6 +1001,7 @@ object M3uStreamParser : M3uStreamParserBase() {
                     pendingExtGrp = ""
                     pendingUserAgent = ""
                     pendingReferer = ""
+                    pendingCookie = ""
                     continue
                 }
 
@@ -976,16 +1013,18 @@ object M3uStreamParser : M3uStreamParserBase() {
                 val rawLogo = attrs["tvg-logo"]
                 val rawUa = parsedPipe.userAgent.ifBlank { attrs["user-agent"] ?: pendingUserAgent }
                 val rawRef = parsedPipe.referer.ifBlank { attrs["referrer"] ?: attrs["referer"] ?: pendingReferer }
+                val rawCookie = parsedPipe.cookie.ifBlank { attrs["cookies"] ?: attrs["cookie"] ?: pendingCookie }
 
                 pendingAttrs = null
                 pendingTitle = ""
                 pendingExtGrp = ""
                 pendingUserAgent = ""
                 pendingReferer = ""
+                pendingCookie = ""
 
                 if (!isAllowedUrl(rawUrl) || StreamUrlResolver.containsCredentialPlaceholder(rawUrl)) continue
                 val pathBeforeQuery = rawUrl.substringBefore('?')
-                val isVodMedia = finiteDuration || VOD_PATH_RE.containsMatchIn(pathBeforeQuery) || VOD_EXT_RE.containsMatchIn(pathBeforeQuery)
+                val isVodMedia = (finiteDuration && !isDeclaredRadio(attrs["radio"])) || VOD_PATH_RE.containsMatchIn(pathBeforeQuery) || VOD_EXT_RE.containsMatchIn(pathBeforeQuery)
                 if (!isVodMedia) continue
 
                 if (totalCaptured >= maxItems) {
@@ -996,6 +1035,11 @@ object M3uStreamParser : M3uStreamParserBase() {
                 val logoUrl = StreamUrlResolver.sanitizePublicLogoUrl(rawLogo)
                 val streamUa = StreamUrlResolver.sanitizeHeaderValue(rawUa)
                 val streamRefUrl = StreamUrlResolver.sanitizeHeaderValue(rawRef)
+                // Same per-entry Cookie/Origin handling as live entries (D-30), so M3U movies and episodes that
+                // need the playlist session cookie play like the live channels of the same playlist.
+                val streamHeadersRef = StoredStreamHeaders.encode(
+                    entryStreamHeaders(StreamUrlResolver.sanitizeHeaderValue(rawCookie), parsedPipe.extraHeaders),
+                )
 
                 val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(rawTitle))
                 val tokenizedRef = StreamUrlResolver.tokenizeUrlForStorage(rawUrl, redactionCtx)
@@ -1048,6 +1092,7 @@ object M3uStreamParser : M3uStreamParserBase() {
                             containerExt = ext,
                             streamUserAgent = streamUa,
                             streamReferer = streamRefUrl,
+                            streamHeadersRef = streamHeadersRef,
                         ),
                     )
                     totalCaptured++
@@ -1069,6 +1114,7 @@ object M3uStreamParser : M3uStreamParserBase() {
                             containerExt = ext,
                             streamUserAgent = streamUa,
                             streamReferer = streamRefUrl,
+                            streamHeadersRef = streamHeadersRef,
                         ),
                     )
                     totalCaptured++

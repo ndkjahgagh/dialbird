@@ -1,0 +1,9 @@
+<resources>
+    <string name="recordings_trash">Trash</string>
+    <string name="recordings_move_to_trash">Move to Trash</string>
+    <string name="recordings_restore">Restore</string>
+    <string name="recordings_permanent_delete">Delete permanently</string>
+    <string name="recordings_trash_explanation">Trash hides recordings from this profile on this device. Files still use storage. Restore works while the file and recording details remain on the device.</string>
+    <string name="recordings_trash_empty">Trash is empty.</string>
+    <string name="recordings_trash_error">Could not update Trash. Check that the recording is saved on this device and try again.</string>
+</resources>

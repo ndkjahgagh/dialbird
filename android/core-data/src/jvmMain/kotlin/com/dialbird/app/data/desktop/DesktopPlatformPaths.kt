@@ -49,6 +49,9 @@ class DesktopPlatformPaths internal constructor(
     val cacheDir: File get() = File(rootDir, "Cache")
     val backupsDir: File get() = File(rootDir, "Backups")
     val dvrLogsDir: File get() = File(rootDir, "DvrLogs")
+
+    /** Rotating application logs (`desktop-N.log`, `dvr-agent-N.log`); see [DesktopDiagnosticsLogging]. */
+    val logsDir: File get() = File(rootDir, "Logs")
     val pendingNasRemovalsFile: File get() = File(rootDir, "pending-nas-removals.json")
     val dvrRuntimeConfigFile: File get() = File(rootDir, "dvr-runtime.json")
 

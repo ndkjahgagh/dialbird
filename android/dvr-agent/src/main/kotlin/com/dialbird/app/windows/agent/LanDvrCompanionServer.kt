@@ -1,5 +1,6 @@
 package com.dialbird.app.windows.agent
 
+import com.dialbird.app.vm.core.DvrScheduleErrorReason
 import com.dialbird.app.vm.core.PendingNasManifestRemoval
 import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.vm.ExternalProfilePolicy
@@ -23,6 +24,7 @@ import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.data.windows.WindowsTlsKeyStore
 import com.dialbird.app.player.MultiViewBudgetPolicy
 import com.dialbird.app.recording.ProviderQuota
+import com.dialbird.app.recording.forSource
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDao
 import com.dialbird.app.recording.RecordingDetailCodes
@@ -138,6 +140,8 @@ data class CompanionRecordingDto(
     val localBytes: Long = 0L,
     val streamReady: Boolean = false,
     val appliedTrims: List<CompanionRecordingDto> = emptyList(),
+    /** D-45: [com.dialbird.app.recording.RecordingDetailCodes] value; clients localize it when [detail] is blank. */
+    val detailCode: String? = null,
 )
 
 @Serializable
@@ -161,7 +165,10 @@ internal data class CompanionProbeDto(
 @Serializable
 internal data class CompanionErrorDto(
     val ok: Boolean = false,
+    /** English text for logs and older clients. */
     val error: String,
+    /** D-45: machine-readable reason ([DvrScheduleErrorReason] name) that clients localize instead of [error]. */
+    val code: String? = null,
 )
 
 @Serializable
@@ -235,6 +242,24 @@ class LanDvrCompanionServer(
     )
 
     private val pairAttemptsByIp = ConcurrentHashMap<String, PairRateLimitEntry>()
+
+    /** recording id + NAS path -> (probe time, leading NAS part); avoids an SMB size probe per range/segment request. */
+    private val nasLeadCache = ConcurrentHashMap<String, Pair<Long, String?>>()
+
+    /** D-24: the NAS part that plays before [localFiles] (see [WindowsRecordingStorage.leadingNasPartRelativePath]). */
+    private fun leadingNasPart(rec: Recording, localFiles: List<File>): String? {
+        val rel = rec.smbRelativePath?.takeIf { it.isNotBlank() }
+        if (localFiles.isEmpty() || rel == null) return null
+        val key = "${rec.id}|$rel"
+        val now = System.currentTimeMillis()
+        nasLeadCache[key]?.let { (probedAt, lead) -> if (now - probedAt in 0 until NAS_LEAD_CACHE_MS) return lead }
+        val lead = runCatching {
+            WindowsRecordingStorage.leadingNasPartRelativePath(rec, localFiles, creds.getSmbDvrConfig())
+        }.getOrNull()
+        if (nasLeadCache.size > 256) nasLeadCache.clear()
+        nasLeadCache[key] = now to lead
+        return lead
+    }
 
     @Volatile
     private var serverSocket: SSLServerSocket? = null
@@ -688,8 +713,8 @@ class LanDvrCompanionServer(
             val appliedTrims: List<AppliedTrimRecord> = emptyList(),
         ) : ScheduleOutcome()
         data class Existing(val recording: Recording, val confirmedTrims: List<Recording> = emptyList()) : ScheduleOutcome()
-        data class Conflict(val message: String) : ScheduleOutcome()
-        data class Error(val statusCode: Int, val message: String) : ScheduleOutcome()
+        data class Conflict(val message: String, val code: DvrScheduleErrorReason? = null) : ScheduleOutcome()
+        data class Error(val statusCode: Int, val message: String, val code: DvrScheduleErrorReason? = null) : ScheduleOutcome()
     }
 
     private fun toCompanionDto(
@@ -717,6 +742,7 @@ class LanDvrCompanionServer(
             localBytes = localBytes,
             streamReady = ready,
             appliedTrims = appliedTrims,
+            detailCode = rec.detailCode,
         )
     }
 
@@ -862,18 +888,14 @@ class LanDvrCompanionServer(
 
                             val sourceRow = db.playlistSourceDao().getById(resolvedSourceId)
                             if (sourceRow != null && !sourceRow.enabled) {
-                                failTx(ScheduleOutcome.Conflict("Playlist source is disabled"))
+                                failTx(ScheduleOutcome.Conflict("Playlist source is disabled", DvrScheduleErrorReason.SOURCE_DISABLED))
                             }
 
                             val enabledSources = db.playlistSourceDao().getEnabled()
                             val groups = MultiViewBudgetPolicy.groupAccounts(enabledSources) { srcId ->
                                 creds.getSecrets(srcId)
                             }
-                            val account = groups[resolvedSourceId] ?: resolvedSourceId
-                            val accountLimit = enabledSources
-                                .filter { (groups[it.id] ?: it.id) == account }
-                                .minOfOrNull { it.maxConnections.coerceIn(1, ProviderQuota.DEVICE_LIMIT) }
-                                ?: 1
+                            val (account, accountLimit) = ProviderQuota.forSource(resolvedSourceId, enabledSources, groups)
 
                             val dao = db.recordingDao()
                             val appliedTrims = ArrayList<AppliedTrimRecord>(body.trims.size)
@@ -989,6 +1011,7 @@ class LanDvrCompanionServer(
                                     failTx(
                                         ScheduleOutcome.Conflict(
                                             "Conflicting ${occupiedSlot.status.lowercase(Locale.ROOT)} recording exists for this slot",
+                                            DvrScheduleErrorReason.CHANNEL_SLOT_TAKEN,
                                         ),
                                     )
                                 }
@@ -998,6 +1021,7 @@ class LanDvrCompanionServer(
                                 failTx(
                                     ScheduleOutcome.Conflict(
                                         "Conflicting ${bySlot.status.lowercase(Locale.ROOT)} recording exists for this slot",
+                                        DvrScheduleErrorReason.CHANNEL_SLOT_TAKEN,
                                     ),
                                 )
                             }
@@ -1032,6 +1056,7 @@ class LanDvrCompanionServer(
                                 failTx(
                                     ScheduleOutcome.Conflict(
                                         "Another recording is already scheduled on this channel at that time",
+                                        DvrScheduleErrorReason.CHANNEL_SLOT_TAKEN,
                                     ),
                                 )
                             }
@@ -1042,6 +1067,7 @@ class LanDvrCompanionServer(
                                 failTx(
                                     ScheduleOutcome.Conflict(
                                         "This recording overlaps another recording using all available connections for this provider",
+                                        DvrScheduleErrorReason.CONNECTION_OVERLAP,
                                     ),
                                 )
                             }
@@ -1050,6 +1076,7 @@ class LanDvrCompanionServer(
                                 failTx(
                                     ScheduleOutcome.Conflict(
                                         "At most ${ProviderQuota.DEVICE_LIMIT} concurrent recordings are supported",
+                                        DvrScheduleErrorReason.DEVICE_LIMIT,
                                     ),
                                 )
                             }
@@ -1083,7 +1110,7 @@ class LanDvrCompanionServer(
                                 startMs = effectiveStartMs,
                                 endMs = effectiveEndMs,
                                 status = Recording.SCHEDULED,
-                                detail = "Scheduled via LAN Companion",
+                                detail = "", // D-45: localized from detailCode in the UI; originDevice names the client
                                 prePaddingMinutes = effectivePreMin,
                                 postPaddingMinutes = clampedPost,
                                 detailCode = RecordingDetailCodes.SCHEDULED,
@@ -1228,7 +1255,11 @@ class LanDvrCompanionServer(
                                         )
                                     }
                                 }
-                                ScheduleOutcome.Error(500, "Failed to schedule OS DVR task")
+                                ScheduleOutcome.Error(
+                                    500,
+                                    "Failed to schedule OS DVR task",
+                                    DvrScheduleErrorReason.OS_SCHEDULER_FAILED,
+                                )
                             } else {
                                 if (txOutcome.startChanged && rec.startMs <= nowMsProvider() + 5_000L) {
                                     scheduler.runTaskNow(scheduler.recordingTaskName(rec.id))
@@ -1273,7 +1304,7 @@ class LanDvrCompanionServer(
                                                     id = rec.id,
                                                     expected = Recording.SCHEDULED,
                                                     next = Recording.FAILED,
-                                                    detail = "Failed to schedule OS DVR task",
+                                                    detail = "", // D-45: transient row, deleted below in this same transaction
                                                     detailCode = RecordingDetailCodes.STREAM_ERROR,
                                                 )
                                                 if (markedFailed == 1) {
@@ -1287,7 +1318,11 @@ class LanDvrCompanionServer(
                                     WindowsRecordingStorage.deleteCompanionStreamFallback(paths, rec.id)
                                 }
                                 rollbackAppliedTrimRows(txOutcome.appliedTrims)
-                                ScheduleOutcome.Error(500, "Failed to schedule OS DVR task")
+                                ScheduleOutcome.Error(
+                                    500,
+                                    "Failed to schedule OS DVR task",
+                                    DvrScheduleErrorReason.OS_SCHEDULER_FAILED,
+                                )
                             } else {
                                 if (rec.startMs <= nowMsProvider() + 5_000L) {
                                     scheduler.runTaskNow(scheduler.recordingTaskName(rec.id))
@@ -1302,16 +1337,16 @@ class LanDvrCompanionServer(
                 }
             }
         } catch (_: Throwable) {
-            writeErrorJson(output, 500, "Failed to schedule recording safely")
+            writeErrorJson(output, 500, "Failed to schedule recording safely", DvrScheduleErrorReason.OS_SCHEDULER_FAILED)
             return
         }
 
         when (outcome) {
             is ScheduleOutcome.Error -> {
-                writeErrorJson(output, outcome.statusCode, outcome.message)
+                writeErrorJson(output, outcome.statusCode, outcome.message, outcome.code)
             }
             is ScheduleOutcome.Conflict -> {
-                writeErrorJson(output, 409, outcome.message)
+                writeErrorJson(output, 409, outcome.message, outcome.code)
             }
             is ScheduleOutcome.Existing -> {
                 val trims = outcome.confirmedTrims.map { toCompanionDto(it, prefs) }
@@ -1383,7 +1418,7 @@ class LanDvrCompanionServer(
                 id = id,
                 expected = Recording.ACTIVE,
                 next = Recording.ACTIVE,
-                detail = "Stopping...",
+                detail = "", // UI shows the localized STOPPED_BY_USER text (D-45)
                 detailCode = RecordingDetailCodes.STOPPED_BY_USER,
             )
         }
@@ -1404,7 +1439,7 @@ class LanDvrCompanionServer(
                     id = id,
                     expected = Recording.ACTIVE,
                     next = nextStatus,
-                    detail = "Stopped by LAN Companion",
+                    detail = "", // UI shows the localized STOPPED_BY_USER text (D-45)
                     detailCode = RecordingDetailCodes.STOPPED_BY_USER,
                 )
             }
@@ -1448,7 +1483,7 @@ class LanDvrCompanionServer(
                             id = id,
                             expected = Recording.SCHEDULED,
                             next = Recording.FAILED,
-                            detail = "Cancelled by LAN Companion",
+                            detail = "", // UI shows the localized STOPPED_BY_USER text (D-45)
                             detailCode = RecordingDetailCodes.STOPPED_BY_USER,
                         )
                     }
@@ -1474,7 +1509,7 @@ class LanDvrCompanionServer(
                                         id = id,
                                         expected = Recording.SCHEDULED,
                                         next = Recording.FAILED,
-                                        detail = "Cancelled by LAN Companion",
+                                        detail = "", // UI shows the localized STOPPED_BY_USER text (D-45)
                                         detailCode = RecordingDetailCodes.STOPPED_BY_USER,
                                     )
                                 }
@@ -1548,7 +1583,7 @@ class LanDvrCompanionServer(
                     id = id,
                     expected = Recording.ACTIVE,
                     next = Recording.ACTIVE,
-                    detail = "Stopping for delete...",
+                    detail = "", // UI shows the localized STOPPED_BY_USER text (D-45)
                     detailCode = RecordingDetailCodes.STOPPED_BY_USER,
                 )
             }
@@ -1564,7 +1599,7 @@ class LanDvrCompanionServer(
                         id = id,
                         expected = Recording.ACTIVE,
                         next = Recording.PARTIAL,
-                        detail = "Deleted via LAN Companion",
+                        detail = "", // UI shows the localized STOPPED_BY_USER text (D-45)
                         detailCode = RecordingDetailCodes.STOPPED_BY_USER,
                     )
                 }
@@ -1670,8 +1705,10 @@ class LanDvrCompanionServer(
         if (!canAccessRecording(db, rec, mutate = false, output = output)) return
 
         val localFiles = WindowsRecordingStorage.resolveLocalPlayableFiles(rec, paths, prefs)
-        if (localFiles.isNotEmpty()) {
-            val targetFile = localFiles.getOrNull(partIndex)
+        // D-24: same part order as the GUI: a NAS first part is part 0, the local parts follow it.
+        val nasLeads = leadingNasPart(rec, localFiles) != null
+        if (localFiles.isNotEmpty() && !(nasLeads && partIndex == 0)) {
+            val targetFile = localFiles.getOrNull(if (nasLeads) partIndex - 1 else partIndex)
             if (targetFile == null || !targetFile.isFile) {
                 writeErrorJson(output, 404, "Recording part not found")
                 return
@@ -1788,7 +1825,9 @@ class LanDvrCompanionServer(
         }
         if (!canAccessRecording(db, rec, mutate = false, output = output)) return
         val localFiles = WindowsRecordingStorage.resolveLocalPlayableFiles(rec, paths, prefs)
-        val targetFile: File? = localFiles.getOrNull(partIndex)
+        // Part indexes count a leading NAS part (D-24); NAS parts are single files without HLS siblings.
+        val localIndex = if (leadingNasPart(rec, localFiles) != null) partIndex - 1 else partIndex
+        val targetFile: File? = localFiles.getOrNull(localIndex)
         if (targetFile == null || !targetFile.isFile) {
             writeErrorJson(output, 404, "No recorded media available")
             return
@@ -2050,11 +2089,19 @@ class LanDvrCompanionServer(
         return ParseResult.Ok(HttpRequest(method, target, headers, body))
     }
 
-    private fun writeErrorJson(output: OutputStream, code: Int, errorMessage: String) {
+    private fun writeErrorJson(
+        output: OutputStream,
+        code: Int,
+        errorMessage: String,
+        reason: DvrScheduleErrorReason? = null,
+    ) {
         writeJsonResponse(
             output,
             code,
-            json.encodeToString(CompanionErrorDto.serializer(), CompanionErrorDto(error = errorMessage)),
+            json.encodeToString(
+                CompanionErrorDto.serializer(),
+                CompanionErrorDto(error = errorMessage, code = reason?.name),
+            ),
         )
     }
 
@@ -2120,6 +2167,7 @@ class LanDvrCompanionServer(
     }
 
     companion object {
+        private const val NAS_LEAD_CACHE_MS = 60_000L
         const val DEFAULT_PORT = 44789
         const val MAX_HEADER_BYTES = 64 * 1024
         const val MAX_BODY_BYTES = 4 * 1024 * 1024L

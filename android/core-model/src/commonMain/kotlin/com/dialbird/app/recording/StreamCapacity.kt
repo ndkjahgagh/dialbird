@@ -8,6 +8,14 @@ data class ProviderQuota(val account: String, val limit: Int) {
 
 /** Owned on the main thread. Recorder and all player slots share a subscription's limit. */
 class StreamCapacity {
+    enum class RecordingAvailability { FREE, WOULD_PAUSE, FULL }
+
+    /** Snapshot of the same lease decision used by record(). Never acquires or evicts a viewer. */
+    fun recordingAvailability(quota: ProviderQuota): RecordingAvailability {
+        val affected = viewersToPause(quota) ?: return RecordingAvailability.FULL
+        return if (affected.isEmpty()) RecordingAvailability.FREE else RecordingAvailability.WOULD_PAUSE
+    }
+
     private data class Lease(
         val account: String,
         val pauseViewer: (() -> Unit)?,

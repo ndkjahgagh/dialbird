@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
+import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
@@ -54,6 +55,14 @@ private val TV_PIN_KEYPAD_ROWS = listOf(
     listOf('6', '7', '8', '9', '0'),
 )
 private val PinDisplayShape = RoundedCornerShape(10.dp)
+
+/** Rating-board codes (identical in every locale) for [ParentalGate.MAX_RATING_CHOICES]. */
+private val MAX_RATING_CHOICE_LABELS = mapOf(
+    "G" to "G / TV-G",
+    "PG" to "PG / TV-PG",
+    "PG-13" to "PG-13 / TV-14",
+    "R" to "R / TV-MA",
+)
 private val PinStepBarShape = RoundedCornerShape(2.dp)
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -81,6 +90,13 @@ fun ParentPinDialog(store: DialbirdStore, create: Boolean, onDismiss: () -> Unit
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val pinsMustMatchError = stringResource(Res.string.parental_pins_must_match)
+    // D-43: a fail-closed (missing, moved or modified) desktop parental store rejects every PIN; explain the reset.
+    val integrityFailedMessage = stringResource(Res.string.parental_store_integrity_failed)
+    val parentalStoreIntegrityFailed by produceState(initialValue = false, store, create) {
+        value = !create && kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            store.isParentalStoreIntegrityFailed()
+        }
+    }
     val initialFocus = remember { FocusRequester() }
 
     fun appendTvDigit(d: Char) {
@@ -132,6 +148,7 @@ fun ParentPinDialog(store: DialbirdStore, create: Boolean, onDismiss: () -> Unit
             } finally {
                 busy = false
             }
+            if (error != null && !create && parentalStoreIntegrityFailed) error = integrityFailedMessage
             if (error == null) onDismiss() else {
                 pin = ""
                 confirm = ""
@@ -216,6 +233,9 @@ fun ParentPinDialog(store: DialbirdStore, create: Boolean, onDismiss: () -> Unit
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(stringResource(if (create) Res.string.parental_create_pin_body else Res.string.parental_enter_pin_body), color = DialbirdTextMuted, fontSize = 13.sp)
+            if (parentalStoreIntegrityFailed && error == null) {
+                Text(integrityFailedMessage, color = DialbirdRose, fontSize = 13.sp)
+            }
             if (isTv) {
                 // UI-P1-15: TV-safe masked keypad + direct 0-9 remote keys (avoids full-screen TV soft keyboard exposure).
                 if (create) {
@@ -383,6 +403,7 @@ fun BiometricParentalToggleRow(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ParentRestrictions(state: MainUiState, store: DialbirdStore, onClose: () -> Unit) {
     val rules = state.parent
@@ -454,6 +475,41 @@ fun ParentRestrictions(state: MainUiState, store: DialbirdStore, onClose: () -> 
             focusRequester = firstFocus,
         ) {
             store.changeParentRules(rules.copy(lockReplays = !rules.lockReplays))
+        }
+        // D-44: content limits the engine (ParentalGate) enforces while locked.
+        SettingToggleRow(
+            title = stringResource(Res.string.parental_block_adult_title),
+            subtitle = stringResource(Res.string.parental_block_adult_sub),
+            checked = rules.blockAdult,
+            onCheckedChange = { next -> store.changeParentRules(rules.copy(blockAdult = next)) },
+        )
+        Text(stringResource(Res.string.parental_max_rating_title), fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        Text(stringResource(Res.string.parental_max_rating_sub), color = DialbirdTextMuted, fontSize = 13.sp)
+        val ratingChoice = ParentalGate.normalizeMaxRatingChoice(rules.maxRating)
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            DialbirdActionPill(
+                stringResource(Res.string.parental_max_rating_off),
+                selected = ratingChoice == null,
+                selectable = true,
+                role = Role.RadioButton,
+            ) {
+                if (ratingChoice != null) store.changeParentRules(rules.copy(maxRating = null))
+            }
+            ParentalGate.MAX_RATING_CHOICES.forEach { choice ->
+                DialbirdActionPill(
+                    MAX_RATING_CHOICE_LABELS[choice] ?: choice,
+                    selected = ratingChoice == choice,
+                    selectable = true,
+                    accentTint = if (ratingChoice == choice) DialbirdRose else null,
+                    role = Role.RadioButton,
+                ) {
+                    if (ratingChoice != choice) store.changeParentRules(rules.copy(maxRating = choice))
+                }
+            }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
         // UI-P1-15: Biometric toggle lives solely on the main Parental Controls Settings card (removed duplicate here).

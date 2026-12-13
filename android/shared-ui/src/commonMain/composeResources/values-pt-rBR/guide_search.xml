@@ -1,0 +1,4 @@
+<resources>
+    <string name="guide_library_scope">A busca inclui títulos já carregados em Sob demanda.</string>
+    <string name="guide_tab_empty">Nenhum resultado nesta aba.</string>
+</resources>

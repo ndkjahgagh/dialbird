@@ -7,6 +7,7 @@ import os
 from pathlib import Path, PurePosixPath
 import plistlib
 import re
+import shutil
 import subprocess
 import tempfile
 from urllib.parse import urlsplit
@@ -23,6 +24,44 @@ OBJECT_ENTRY = re.compile(r"^\[\s*\d+\]\s+(.+)$")
 SWIFT_BINARY_TARGET = re.compile(
     r'\.binaryTarget\(\s*name:\s*"([^"]+)",\s*url:\s*"([^"]+)",\s*checksum:\s*"([^"]+)"\s*\)'
 )
+EXPECTED_APPLE_LOCALES = {
+    "ar", "de", "el", "en", "es", "fr", "hi", "it", "ja",
+    "ko", "nl", "pl", "pt-BR", "ru", "sv", "tr", "uk", "zh-Hans",
+}
+UNTRANSLATABLE_APPLE_KEYS = {
+    "app_name", "privacy_policy_url", "feedback_endpoint_url", "player_aspect_16_9", "player_aspect_4_3",
+    "source_mac_placeholder", "sports_league_nfl", "sports_league_nba", "sports_league_nhl",
+    "sports_league_mlb", "sports_league_mls", "sports_cfb_sec",
+}
+PROSE_KEYS_REQUIRING_TRANSLATION = {
+    "onboarding_welcome_body_1", "onboarding_welcome_body_2", "modules_at_least_one_required",
+    "plex_connected_toast", "plex_disconnected_toast", "plex_endpoint_unreachable",
+    "plex_err_auth_failed", "plex_err_direct_stream_rejected", "plex_err_home_switch_failed",
+    "plex_err_no_server_found", "plex_err_pin_expired", "plex_err_playback_failed",
+    "plex_not_connected", "companion_title", "player_start_over",
+    "home_plex_downloads", "vod_offline_downloads_title", "settings_dvr_smb_status_off",
+    "settings_plex_av_title", "vod_downloads_tvos_cache_warning",
+}
+NON_LATIN_LOCALES = {"ar", "el", "hi", "ja", "ko", "ru", "uk", "zh-Hans"}
+XML_ENTITY_RE = re.compile(r"&#x?[0-9a-fA-F]+;")
+FMT_TOKEN_RE = re.compile(r"%\d+\$[@a-zA-Z]+|%[@a-zA-Z]")
+SWIFT_LOC_KEY_RE = re.compile(
+    r'(?:\bloc|\bplural|\bformatString|\bappleString|\bstringResource|\bNSLocalizedString)\(\s*"([a-z][a-z0-9_]+)"'
+    r'|String\(localized:\s*"([a-z][a-z0-9_]+)"'
+)
+REQUIRED_APPLE_LICENSES = (
+    "Apache-2.0.txt",
+    "LGPL-2.1.txt",
+    "LGPL-3.0.txt",
+    "LGPL-3.0-GPL-reference.txt",
+    "OFL-IBM-Plex-Sans.txt",
+    "THIRD-PARTY-NOTICES.txt",
+)
+ATS_OVERRIDE_KEYS = {
+    "NSAllowsArbitraryLoadsForMedia",
+    "NSAllowsArbitraryLoadsInWebContent",
+    "NSAllowsLocalNetworking",
+}
 
 
 def require(condition, message):
@@ -141,11 +180,60 @@ def verify_link_map(path, inventory):
     return sorted(linked)
 
 
-def macho_identity(binary, members, bundle):
-    uuid_output = subprocess.check_output(["xcrun", "dwarfdump", "--uuid", binary], text=True)
+def resolve_apple_tool_commands(tool, *args, which=shutil.which, developer_dir=None):
+    """Build ordered tool invocation candidates with xcrun fallback for otool, nm, and dwarfdump."""
+    dev_dir = developer_dir if developer_dir is not None else os.environ.get("DEVELOPER_DIR")
+    candidates = []
+
+    def add(cmd):
+        key = tuple(str(part) for part in cmd)
+        if not any(tuple(str(part) for part in existing) == key for existing in candidates):
+            candidates.append(cmd)
+
+    xcrun = which("xcrun")
+    direct = which(tool)
+    dev_tools = []
+    if dev_dir:
+        dev_root = Path(dev_dir)
+        for rel in (
+            Path("Toolchains/XcodeDefault.xctoolchain/usr/bin") / tool,
+            Path("usr/bin") / tool,
+        ):
+            candidate = dev_root / rel
+            if candidate.is_file():
+                dev_tools.append(str(candidate))
+
+    if dev_dir:
+        add([xcrun or "xcrun", tool, *args])
+        for dev_tool in dev_tools:
+            add([dev_tool, *args])
+        if direct:
+            add([direct, *args])
+    else:
+        if direct:
+            add([direct, *args])
+        add([xcrun or "xcrun", tool, *args])
+
+    return candidates
+
+
+def run_apple_tool(tool, *args, runner=subprocess.check_output, which=shutil.which, developer_dir=None):
+    """Run an Apple Mach-O inspection tool (otool, nm, dwarfdump) with xcrun fallback."""
+    candidates = resolve_apple_tool_commands(tool, *args, which=which, developer_dir=developer_dir)
+    last_error = None
+    for cmd in candidates:
+        try:
+            return runner(cmd, text=True)
+        except (FileNotFoundError, subprocess.CalledProcessError) as error:
+            last_error = error
+    raise last_error
+
+
+def macho_identity(binary, members, bundle, tool_runner=run_apple_tool):
+    uuid_output = tool_runner("dwarfdump", "--uuid", binary)
     uuids = sorted(re.findall(r"UUID: ([0-9A-Fa-f-]+) \(([^)]+)\)", uuid_output))
     require(uuids, f"Missing Mach-O UUID for {binary.name}")
-    linked = subprocess.check_output(["xcrun", "otool", "-L", binary], text=True)
+    linked = tool_runner("otool", "-L", binary)
     dependencies = sorted(line.strip().split(" (", 1)[0] for line in linked.splitlines()
                           if " (compatibility version " in line)
     for dependency in dependencies:
@@ -155,6 +243,161 @@ def macho_identity(binary, members, bundle):
         )
         require(system or embedded, f"Unexpected Mach-O dependency {dependency!r}")
     return uuids, dependencies
+
+
+def _extract_xcstrings_texts(loc_obj):
+    if not isinstance(loc_obj, dict):
+        return []
+    su = (loc_obj.get("stringUnit") or {}).get("value", "")
+    if su != "":
+        return [su]
+    plural_map = (loc_obj.get("variations") or {}).get("plural") or {}
+    if isinstance(plural_map, dict):
+        return [
+            (form_obj.get("stringUnit") or {}).get("value", "")
+            for form_obj in plural_map.values()
+            if isinstance(form_obj, dict)
+        ]
+    return []
+
+
+def verify_static(apple_root):
+    root = Path(apple_root)
+    xc_path = root / "Dialbird/Resources/Localizable.xcstrings"
+    xc = json.loads(xc_path.read_text(encoding="utf-8"))
+    strings = xc.get("strings", {})
+    require(isinstance(strings, dict) and bool(strings), f"Empty or invalid string catalog: {xc_path}")
+
+    missing_locales = []
+    xml_entity_hits = []
+    untranslated_prose = []
+    for key, entry in strings.items():
+        if key in UNTRANSLATABLE_APPLE_KEYS:
+            continue
+        locs_map = entry.get("localizations", {})
+        miss = EXPECTED_APPLE_LOCALES - set(locs_map.keys())
+        if miss:
+            missing_locales.append(f"{key}: missing {sorted(miss)}")
+        for loc, loc_obj in locs_map.items():
+            for val in _extract_xcstrings_texts(loc_obj):
+                if XML_ENTITY_RE.search(val):
+                    xml_entity_hits.append(f"{key}[{loc}]={val!r}")
+        en_obj = locs_map.get("en") or {}
+        en_plural = (en_obj.get("variations") or {}).get("plural") or {}
+        if en_plural:
+            en_other = ((en_plural.get("other") or {}).get("stringUnit") or {}).get("value", "").strip()
+            en_words = re.findall(r"[A-Za-z]{2,}", FMT_TOKEN_RE.sub(" ", en_other))
+            for loc in sorted(EXPECTED_APPLE_LOCALES - {"en"}):
+                loc_plural = ((locs_map.get(loc) or {}).get("variations") or {}).get("plural") or {}
+                if not loc_plural:
+                    untranslated_prose.append(f"{key}[{loc}] (empty plural variations)")
+                    continue
+                for form_name, form_obj in loc_plural.items():
+                    val = ((form_obj or {}).get("stringUnit") or {}).get("value", "").strip()
+                    if not val:
+                        untranslated_prose.append(f"{key}[{loc}.{form_name}] (empty)")
+                    elif form_name == "other" and en_other and val == en_other and (
+                        len(en_words) >= 4 or key in PROSE_KEYS_REQUIRING_TRANSLATION
+                    ):
+                        untranslated_prose.append(f"{key}[{loc}.{form_name}]={val!r}")
+        else:
+            en_val = ((en_obj.get("stringUnit") or {}).get("value", "")).strip()
+            en_words = re.findall(r"[A-Za-z]{2,}", FMT_TOKEN_RE.sub(" ", en_val))
+            for loc in sorted(EXPECTED_APPLE_LOCALES - {"en"}):
+                val = ((locs_map.get(loc) or {}).get("stringUnit") or {}).get("value", "").strip()
+                if not val:
+                    untranslated_prose.append(f"{key}[{loc}] (empty)")
+                elif val == en_val and (
+                    len(en_words) >= 4
+                    or key in PROSE_KEYS_REQUIRING_TRANSLATION
+                    or (key == "settings_backup_json_label" and loc in NON_LATIN_LOCALES)
+                ):
+                    untranslated_prose.append(f"{key}[{loc}]={val!r}")
+
+    require(not missing_locales, f"Missing Apple locales: {missing_locales[:15]}")
+    require(not xml_entity_hits, f"Literal XML numeric entities found in Localizable.xcstrings: {xml_entity_hits[:15]}")
+    require(not untranslated_prose, f"Untranslated English prose found in non-en Apple locales: {untranslated_prose[:20]}")
+
+    tvos_warn_el = (
+        (strings.get("vod_downloads_tvos_cache_warning") or {})
+        .get("localizations", {})
+        .get("el", {})
+        .get("stringUnit", {})
+        .get("value", "")
+        .strip()
+    )
+    require(
+        tvos_warn_el != "Το tvOS αποθηκεύει στοιχεία εκτός σύνδεσης σε προσωρινή μνήμη cache.",
+        f"Truncated Greek tvOS offline cache warning lacks storage-eviction clause: {tvos_warn_el}",
+    )
+
+    used_keys = set()
+    for swift_path in sorted(root.rglob("*.swift")):
+        rel_parts = swift_path.relative_to(root).parts
+        if any(part in {"build", "DerivedData", "Frameworks"} for part in rel_parts):
+            continue
+        text = swift_path.read_text(encoding="utf-8")
+        require("allowAirPlay" not in text and "Int64(bitPattern: Unmanaged" not in text,
+                f"Disallowed tvOS/unsafe API in {swift_path}")
+        for match in SWIFT_LOC_KEY_RE.finditer(text):
+            used_keys.add(match.group(1) or match.group(2))
+    missing_keys = sorted(used_keys - set(strings.keys()))
+    require(not missing_keys, f"Missing Apple localization keys: {missing_keys}")
+
+    gpl_files = [str(p) for p in sorted(root.rglob("*")) if p.is_file() and p.name.casefold() == "gpl-3.0.txt"]
+    require(not gpl_files, f"GPL-3.0.txt must not be present in apple/: {gpl_files}")
+
+    for plist_name in ("Info-iOS.plist", "Info-tvOS.plist"):
+        ats = plistlib.loads((root / "Dialbird" / plist_name).read_bytes()).get("NSAppTransportSecurity") or {}
+        if ats.get("NSAllowsArbitraryLoads") is True:
+            require(
+                not (ATS_OVERRIDE_KEYS & set(ats)),
+                f"{plist_name}: NSAllowsArbitraryLoads=true must not be combined with {sorted(ATS_OVERRIDE_KEYS)}: {ats}",
+            )
+        else:
+            require(
+                ats.get("NSAllowsLocalNetworking") is True,
+                f"{plist_name}: NSAppTransportSecurity must enable NSAllowsArbitraryLoads or NSAllowsLocalNetworking: {ats}",
+            )
+
+    lic_dir = root / "Dialbird/Resources/Licenses"
+    inventory_path = lic_dir / INVENTORY_NAME
+    require(inventory_path.is_file() and inventory_path.stat().st_size > 0,
+            f"Missing or empty Apple native inventory: {inventory_path}")
+    inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+    inventory_notices = inventory.get("notices")
+    require(isinstance(inventory_notices, list) and bool(inventory_notices),
+            f"Missing or empty notices list in Apple native inventory: {inventory_path}")
+    require(bool(inventory.get("source_components")),
+            f"Missing or empty source_components in Apple native inventory: {inventory_path}")
+
+    required_lics = tuple(dict.fromkeys((*REQUIRED_APPLE_LICENSES, *inventory_notices)))
+    for req in required_lics:
+        require(isinstance(req, str) and Path(req).name == req, f"Invalid Apple notice filename in inventory: {req!r}")
+        lic_path = lic_dir / req
+        require(lic_path.is_file() and lic_path.stat().st_size > 0,
+                f"Missing or empty required Apple licence asset: {lic_path}")
+
+    project_text = (root / "project.yml").read_text(encoding="utf-8")
+    for name, version in (inventory.get("packages") or {}).items():
+        require(f'exactVersion: "{version}"' in project_text,
+                f"apple/project.yml is missing exactVersion pin {version!r} for package {name!r}")
+
+    archive_evidence = inventory.get("archive_evidence") or {}
+    for comp, meta in (inventory.get("source_repositories") or {}).items():
+        refs = meta.get("references") if isinstance(meta, dict) else None
+        if isinstance(refs, list) and not refs:
+            require(
+                bool(archive_evidence.get(comp)),
+                f"Inventory source_repositories.{comp} has empty references without archive_evidence documentation",
+            )
+
+    return {
+        "xcstrings_keys": len(strings),
+        "swift_keys": len(used_keys),
+        "locales": len(EXPECTED_APPLE_LOCALES),
+        "licenses": len(required_lics),
+    }
 
 
 def verify_ipa(path, platform, archive_app, resource_dir, inventory, identity=macho_identity):
@@ -194,8 +437,11 @@ def verify_ipa(path, platform, archive_app, resource_dir, inventory, identity=ma
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    resources = Path(__file__).resolve().parents[1] / "Dialbird/Resources/Licenses"
+    apple_root = Path(__file__).resolve().parents[1]
+    resources = apple_root / "Dialbird/Resources/Licenses"
     modes = parser.add_subparsers(dest="mode", required=True)
+    static = modes.add_parser("static")
+    static.add_argument("--apple-root", type=Path, default=apple_root)
     materials = modes.add_parser("materials")
     for field in ("revision", "sha256", "url"):
         materials.add_argument(f"--{field}", required=True)
@@ -206,6 +452,14 @@ def main():
         ipa.add_argument(field, type=Path)
     args = parser.parse_args()
     try:
+        if args.mode == "static":
+            summary = verify_static(args.apple_root)
+            print(
+                f"Apple static audit passed: {summary['xcstrings_keys']} xcstrings keys, "
+                f"{summary['swift_keys']} Swift keys verified across {summary['locales']} locales "
+                f"and {summary['licenses']} license files."
+            )
+            return
         inventory = json.loads((resources / INVENTORY_NAME).read_text(encoding="utf-8"))
         if args.mode == "materials":
             offer = verify_materials(args.zip, inventory, args.revision, args.sha256, args.url)

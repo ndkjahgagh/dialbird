@@ -397,14 +397,29 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         }
     }
 
+    /** Published by the sync transaction owner only after Room has committed the corresponding feed. */
+    internal fun publishProgrammeIds(sourceId: String, published: Map<Long, Map<String, String>>) {
+        synchronized(catchupMetaLock) {
+            for ((feedKey, ids) in published) {
+                val prefix = "$feedKey|$sourceId|"
+                programmeCatchupIds.keys.removeAll { it.startsWith(prefix) }
+                for ((key, id) in ids) {
+                    val clean = sanitizeHeaderValue(id)
+                    if (clean.isNotEmpty()) programmeCatchupIds["$feedKey|$key"] = clean
+                }
+            }
+        }
+    }
+
     fun resolveProgrammeCatchupId(program: EpgProgramEntity): String? {
         val cleanTvg = program.tvgIdLower.trim().lowercase()
         if (cleanTvg.isEmpty()) return null
         val provStart = program.providerStartEpochSec()
         val dispStart = program.startEpochSec
         return synchronized(catchupMetaLock) {
-            programmeCatchupIds["${program.sourceId}|$cleanTvg|$provStart"]
-                ?: if (dispStart != provStart) programmeCatchupIds["${program.sourceId}|$cleanTvg|$dispStart"] else null
+            val prefix = if (program.feedKey == 0L) "" else "${program.feedKey}|"
+            programmeCatchupIds["$prefix${program.sourceId}|$cleanTvg|$provStart"]
+                ?: if (dispStart != provStart) programmeCatchupIds["$prefix${program.sourceId}|$cleanTvg|$dispStart"] else null
         }
     }
 
@@ -778,7 +793,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
      */
     fun isSourceConfiguredOnPrivateLan(secrets: SourceSecrets): Boolean {
         if (secrets.hdhomerunHost.trim().isNotEmpty()) return true
-        if (secrets.playlistUrl.trim().startsWith("content://", ignoreCase = true)) return true
+        if (LocalPlaylistReference.isLocal(secrets.playlistUrl)) return true
         val primaryUrls = listOf(
             secrets.xtreamBaseUrl,
             secrets.playlistUrl,
@@ -796,7 +811,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
             SourceType.HDHOMERUN -> secrets.hdhomerunHost.trim().isNotEmpty()
             SourceType.M3U_PLAYLIST -> {
                 val raw = secrets.playlistUrl.trim()
-                if (raw.startsWith("content://", ignoreCase = true)) {
+                if (LocalPlaylistReference.isLocal(raw)) {
                     true
                 } else {
                     val parsed = raw.toParsedHttpUrlOrNull()
@@ -1703,6 +1718,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         if (ref.isNotEmpty()) {
             headers["Referer"] = ref
         }
+        headers.putAll(resolveStoredChannelHeaders(channel, secrets))
         headers.putAll(safeCustomHeadersForUrl(url, secrets))
         val drmConfig = resolveDrmConfig(channel, secrets, allowPrivateLan)
         return ResolvedPlaybackRequest(
@@ -1713,6 +1729,54 @@ object StreamUrlResolver : StreamUrlResolverBase() {
             drmConfig = drmConfig,
         )
     }
+
+    /**
+     * Opens and decodes the per-entry playlist headers (`Cookie`, `Origin`) persisted for [channel]
+     * during M3U sync. Unreadable blobs (rotated key, legacy rows) yield no headers instead of failing playback.
+     *
+     * When [entryStreamUrl] (the entry's own stream URL) and [targetUrl] (the URL actually opened, e.g. a
+     * catch-up archive) are given, the `Cookie` is kept only if both share scheme+host+port (see
+     * [scopeEntryHeadersToOrigin]).
+     */
+    fun resolveStoredChannelHeaders(
+        channel: ChannelEntity,
+        secrets: SourceSecrets,
+        entryStreamUrl: String? = null,
+        targetUrl: String? = null,
+    ): Map<String, String> {
+        if (channel.streamHeadersRef.isBlank()) return emptyMap()
+        val opened = runCatching { StreamFieldCipher.open(channel.streamHeadersRef, secrets) }.getOrNull()
+            ?: return emptyMap()
+        val decoded = StoredStreamHeaders.decode(opened)
+        if (entryStreamUrl == null || targetUrl == null) return decoded
+        return scopeEntryHeadersToOrigin(decoded, entryStreamUrl, targetUrl)
+    }
+
+    /**
+     * A playlist entry's `Cookie` is a session credential for the entry's own stream origin: it is dropped when
+     * [targetUrl] (catch-up `catchup-source` template, mirror, ...) is on another scheme+host+port than
+     * [entryStreamUrl]. `Origin` is not a credential and is kept.
+     */
+    fun scopeEntryHeadersToOrigin(
+        headers: Map<String, String>,
+        entryStreamUrl: String,
+        targetUrl: String,
+    ): Map<String, String> {
+        if (headers.keys.none { it.equals("Cookie", ignoreCase = true) }) return headers
+        val entry = entryStreamUrl.trim().toParsedHttpUrlOrNull()
+        val target = targetUrl.trim().toParsedHttpUrlOrNull()
+        val sameOrigin = entry != null && target != null &&
+            entry.scheme.equals(target.scheme, ignoreCase = true) &&
+            entry.host.equals(target.host, ignoreCase = true) &&
+            entry.port == target.port
+        return if (sameOrigin) headers else headers.filterKeys { !it.equals("Cookie", ignoreCase = true) }
+    }
+
+    /** Effective catch-up correction: explicit override, else the playlist-persisted value, else the runtime registry. */
+    fun effectiveCatchupCorrectionMinutes(channel: ChannelEntity, explicit: Int?): Int =
+        explicit
+            ?: channel.catchupCorrectionMinutes.takeIf { it != 0 }?.coerceIn(-1440, 1440)
+            ?: getChannelCatchupCorrectionMinutes(channel.channelId)
 
     fun resolveDrmConfig(
         channel: ChannelEntity,
@@ -1895,7 +1959,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         catchupCorrectionMinutes: Int? = null,
     ): ResolvedPlaybackRequest? {
         if (!isCatchupAvailable(channel, program, nowEpochSec)) return null
-        val effectiveCorrectionMin = catchupCorrectionMinutes ?: getChannelCatchupCorrectionMinutes(channel.channelId)
+        val effectiveCorrectionMin = effectiveCatchupCorrectionMinutes(channel, catchupCorrectionMinutes)
         val totalShiftMin = (catchupOffsetMinutes + effectiveCorrectionMin).coerceIn(-1440, 1440)
         val archiveShiftSec = totalShiftMin.toLong() * 60L
         val startSec = (program.providerStartEpochSec() + archiveShiftSec).coerceAtLeast(0L)
@@ -1976,7 +2040,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         val minStartSec = (nowEpochSec - maxLookbackSec).coerceAtLeast(1L)
         val maxStartSec = (nowEpochSec - 60L).coerceAtLeast(minStartSec)
         val clampedBaseStart = startEpochSec.coerceIn(minStartSec, maxStartSec)
-        val effectiveCorrectionMin = catchupCorrectionMinutes ?: getChannelCatchupCorrectionMinutes(channel.channelId)
+        val effectiveCorrectionMin = effectiveCatchupCorrectionMinutes(channel, catchupCorrectionMinutes)
         val totalShiftMin = (catchupOffsetMinutes + effectiveCorrectionMin).coerceIn(-1440, 1440)
         val archiveShiftSec = totalShiftMin.toLong() * 60L
         val startSec = (clampedBaseStart + archiveShiftSec).coerceIn(1L, maxStartSec)
@@ -2225,6 +2289,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         if (ref.isNotEmpty()) {
             headers["Referer"] = ref
         }
+        headers.putAll(resolveStoredChannelHeaders(channel, secrets, entryStreamUrl = baseLiveUrl, targetUrl = finalUrl))
         headers.putAll(safeCustomHeadersForUrl(finalUrl, secrets))
         val allowPrivateLan = source?.sourceType == SourceType.HDHOMERUN.name ||
             (source?.let { isSourceConfiguredOnPrivateLan(SourceType.fromString(it.sourceType), secrets) }

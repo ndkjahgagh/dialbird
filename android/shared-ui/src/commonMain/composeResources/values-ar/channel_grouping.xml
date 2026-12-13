@@ -1,0 +1,10 @@
+<resources>
+    <string name="feed_group_manage">دمج البث أو فصله</string>
+    <string name="feed_group_merged_status">تم الدمج يدويًا</string>
+    <string name="feed_group_split_status">منفصل عن البث المطابق</string>
+    <string name="feed_group_reset">استعادة التجميع التلقائي</string>
+    <string name="feed_group_merge">دمج · %1$s</string>
+    <string name="feed_group_split">فصل · %1$s</string>
+    <string name="feed_group_help">يبقي الدمج هذه القناة في الدليل ويستخدم البث المختار احتياطيًا. يمنح الفصل البث صفًا مستقلًا. تسري التغييرات على هذا الملف الشخصي على هذا الجهاز فقط. تظل الأولوية للبث الاحتياطي المثبّت.</string>
+    <string name="feed_group_empty">لا يوجد بث مطابق يمكن دمجه أو فصله.</string>
+</resources>

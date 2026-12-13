@@ -21,6 +21,8 @@ data class ExternalSubtitleConfig(
     val label: String = "",
     val isDefault: Boolean = false,
     val isForced: Boolean = false,
+    val isHearingImpaired: Boolean = false,
+    val streamId: Long? = null,
 )
 
 data class SlotPlaybackConfig(
@@ -41,7 +43,20 @@ data class SlotPlaybackConfig(
     val loudnessMode: BroadcastLoudnessMode = engineConfig.broadcastLoudnessMode,
     val backupDnsAttempted: Boolean = false,
     val externalSubtitles: List<ExternalSubtitleConfig> = emptyList(),
-)
+    /** Disable built-in captions too, before the first frame of the new item. */
+    val subtitlesDisabled: Boolean = false,
+) {
+    val activeSubtitles: List<ExternalSubtitleConfig>
+        get() = if (subtitlesDisabled) emptyList() else externalSubtitles.sortedBy { it.isDefault }
+
+    // A persistent mpv instance keeps sid=no across files unless reset on the next fresh open.
+    val mpvSubtitleSelection: String?
+        get() = when {
+            subtitlesDisabled -> "no"
+            preserveTrackOverrides -> null
+            else -> "auto"
+        }
+}
 
 enum class SlotPlaybackStatus {
     IDLE,
@@ -63,6 +78,24 @@ data class SlotErrorEvent(
     val isAudioDecoderError: Boolean = false,
     val isDecoderFailure: Boolean = false,
     val isCodecResourceExhausted: Boolean = false,
+    /** The stream requires a DRM scheme (e.g. Widevine or license-server ClearKey) this engine cannot play. */
+    val isDrmUnsupported: Boolean = false,
+    /** The playback engine itself could not be loaded or initialized (e.g. missing/quarantined native player library). */
+    val isEngineUnavailable: Boolean = false,
+    /**
+     * With [isEngineUnavailable]: the native player library itself could not be loaded (missing, quarantined or
+     * rejected binary), so every later open will fail too. False for transient per-instance init failures
+     * (e.g. a render-context timeout), which must not raise a persistent "engine unavailable" status.
+     */
+    val isEngineLibraryUnavailable: Boolean = false,
+    /**
+     * The player's own origin/zone (SSRF) policy blocked the stream or one of its redirects/sub-resources;
+     * the provider did not refuse it. Only meaningful together with a non-null [transportErrorMessage].
+     */
+    val isBlockedByNetworkPolicy: Boolean = false,
+    val isTransientTransportError: Boolean = false,
+    /** Primary HTTP 200 ended with zero body bytes. Never infer this from a parser error alone. */
+    val emptyHttpResponse: Boolean = false,
 )
 
 interface PlaybackEngineListener {
@@ -78,6 +111,9 @@ interface PlaybackEngineListener {
         hdrFormat: String,
     ) = Unit
     fun onFirstVideoFrame(slotId: Int, streamUrl: String) = Unit
+
+    /** A confirmed video stall, emitted once per incident by the rendering engine. */
+    fun onVideoStall(slotId: Int, channelId: String) = Unit
     fun onPlayWhenReadyChanged(slotId: Int, playWhenReady: Boolean) = Unit
     fun onPlaybackStatusChanged(slotId: Int, status: SlotPlaybackStatus) = Unit
     fun onTracksChanged(slotId: Int) = Unit
@@ -129,6 +165,7 @@ data class PlayerSlotState(
     val dolbyVisionProfile: Int = 0,
     val audioObjectFormat: String = "",
     val isImaxEnhanced: Boolean = false,
+    val isRadio: Boolean = false,
 ) {
     override fun toString(): String = "PlayerSlotState([redacted])"
 
@@ -144,6 +181,9 @@ interface PlaybackEngine {
     fun recommendedMaxMultiViewSlots(): Int
 
     fun hasSlot(slotId: Int): Boolean = slotId in slots.value
+
+    /** Optional measured payload at this event. Do not infer bytes from elapsed time or encoded bitrate. */
+    fun mediaBytesRead(slotId: Int, prepGen: Long): Long? = null
     fun hasActivePlayback(): Boolean = slots.value.values.any { it.isPlaying || it.playWhenReady }
     fun supportsSoftwareVideoOrAudioDecoding(): Boolean = supportsSoftwareVideoDecoder()
     fun supportsJellyfinFfmpegAudio(): Boolean = false
@@ -158,6 +198,12 @@ interface PlaybackEngine {
     }
     fun addListener(listener: PlaybackEngineListener) {}
     fun removeListener(listener: PlaybackEngineListener) {}
+
+    /**
+     * Owner token this engine registers with `StreamCapacity.device` for [slotId]'s viewer lease, or null when the
+     * engine does not lease per slot. Lets shared multi-view code check `StreamCapacity.device.owns(...)` (D-06).
+     */
+    fun capacityLeaseOwner(slotId: Int): Any? = null
 }
 
 interface PlayerSlotHandle {

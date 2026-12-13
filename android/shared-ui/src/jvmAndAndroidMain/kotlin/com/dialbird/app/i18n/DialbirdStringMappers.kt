@@ -293,6 +293,7 @@ object DialbirdStringMappers {
         RemoteKeyAction.ASPECT_RATIO -> Res.string.remote_action_aspect_ratio
         RemoteKeyAction.LAST_CHANNEL -> Res.string.remote_action_last_channel
         RemoteKeyAction.TV_GUIDE -> Res.string.remote_action_tv_guide
+        RemoteKeyAction.ALTERNATE_FEEDS -> Res.string.remote_action_feeds
     }
 
     fun recordingStatusLabelRes(item: Recording): StringResource {
@@ -321,6 +322,7 @@ object DialbirdStringMappers {
         RecordingDetailCodes.ANDROID_LIMIT -> stringResource(Res.string.recordings_detail_android_limit)
         RecordingDetailCodes.MISSED_WINDOW -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_missed_window) }
         RecordingDetailCodes.INTERRUPTED -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_interrupted) }
+        RecordingDetailCodes.INTERRUPTED_RESUMED -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_interrupted_resumed) }
         RecordingDetailCodes.SOURCE_DISABLED -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_source_disabled) }
         RecordingDetailCodes.PROTECTED_STREAM -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_protected_stream) }
         RecordingDetailCodes.FAILOVER_RECOVERED -> item.detail.ifBlank {

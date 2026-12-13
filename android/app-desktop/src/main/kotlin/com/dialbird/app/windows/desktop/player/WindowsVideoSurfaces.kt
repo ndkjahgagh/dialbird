@@ -10,7 +10,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.awt.SwingPanel
 import androidx.compose.ui.graphics.Color
@@ -18,6 +20,7 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalWindowInfo
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.ui.PlatformSavedRecordingPlayer
 import com.dialbird.app.ui.VideoBoundsPx
@@ -52,6 +55,17 @@ fun WindowsLiveVideoSurface(
 ) {
     val slotMap by engine.slots.collectAsState()
     val isMultiView = slotMap[slotId]?.isMultiView == true
+    // Multiple pop-outs may observe one player. Only the foreground surface can arm recovery.
+    var hasVisibleArea by remember(engine, slotId) { mutableStateOf(false) }
+    val focused = LocalWindowInfo.current.isWindowFocused && hasVisibleArea
+    val surfaceModifier = modifier.onGloballyPositioned {
+        val bounds = it.boundsInWindow()
+        hasVisibleArea = bounds.width > 0f && bounds.height > 0f
+    }
+    DisposableEffect(engine, slotId, focused) {
+        if (focused) engine.setVideoSurfaceFocused(slotId, true)
+        onDispose { if (focused) engine.setVideoSurfaceFocused(slotId, false) }
+    }
     val enginePreferWid by engine.nativeWidPreferredFlow(slotId).collectAsState()
     val useNativeWid = shouldUseNativeWidSurface(
         isWindows = Platform.isWindows(),
@@ -66,7 +80,7 @@ fun WindowsLiveVideoSurface(
             slotId = slotId,
             aspectMode = aspectMode,
             onBoundsChanged = onBoundsChanged,
-            modifier = modifier,
+            modifier = surfaceModifier,
         )
         return
     }
@@ -76,8 +90,9 @@ fun WindowsLiveVideoSurface(
         frame = frame,
         aspectMode = aspectMode,
         onViewportSize = { w, h -> engine.setSurfaceViewportSize(slotId, w, h) },
+        onDrawn = { if (focused) engine.onVideoFrameDrawn(slotId, it) },
         onBoundsChanged = onBoundsChanged,
-        modifier = modifier,
+        modifier = surfaceModifier,
     )
 }
 
@@ -215,6 +230,7 @@ private fun WindowsFrameCanvas(
     aspectMode: VideoAspectMode,
     onViewportSize: (Int, Int) -> Unit,
     onBoundsChanged: ((VideoBoundsPx?) -> Unit)?,
+    onDrawn: ((SlotRenderFrame) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val drawCache = remember { FrameDrawGeometryCache() }
@@ -268,6 +284,7 @@ private fun WindowsFrameCanvas(
                         false,
                     )
                     canvas.nativeCanvas.restore()
+                    onDrawn?.invoke(activeFrame)
                 }
             } finally {
                 activeFrame.release()

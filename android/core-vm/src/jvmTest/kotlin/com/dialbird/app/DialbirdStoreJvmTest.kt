@@ -112,8 +112,22 @@ class DialbirdStoreJvmTest {
             listeners.remove(listener)
         }
 
+        var bytes: Long? = null
+        override fun mediaBytesRead(slotId: Int, prepGen: Long): Long? =
+            bytes.takeIf { _slots.value[slotId]?.prepGen == prepGen }
+
+        fun emitEnd(slotId: Int) = listeners.forEach { it.onStreamEnded(slotId) }
+
+        fun confirmRadio(slotId: Int) {
+            _slots.update { it + (slotId to it.getValue(slotId).copy(isRadio = true)) }
+        }
+
         fun emitSlotError(slotId: Int, event: SlotErrorEvent) {
             listeners.forEach { it.onSlotError(slotId, event) }
+        }
+
+        fun emitPicture(slotId: Int, url: String) {
+            listeners.forEach { it.onFirstVideoFrame(slotId, url) }
         }
 
         fun emitStreamUnavailable(slotId: Int, code: PlaybackErrorCode, message: String) {
@@ -436,6 +450,140 @@ class DialbirdStoreJvmTest {
         }
     }
 
+    /**
+     * D-16: desktop hide-to-tray decides live audio only through shouldContinueBackgroundLiveAudio (Background Live
+     * Audio toggle + parental lock) and never runs the full onBackgroundStop teardown; showing the window resumes.
+     */
+    @Test
+    fun v343_desktopTrayHideHonorsBackgroundLiveAudioAndParentalLock() {
+        withStoreTestEnv { store, engine, _, _, _ ->
+            suspend fun awaitPlaying() = withTimeout(10_000) {
+                while (engine.slots.value[0]?.playWhenReady != true || !store.uiState.value.singlePlayer.isSinglePlayerOpen) {
+                    kotlinx.coroutines.delay(20L)
+                }
+            }
+            val ch = store.uiState.value.allEnabledChannels.first()
+            withContext(Dispatchers.Main) { store.openChannelInSinglePlayer(ch) }
+            awaitPlaying()
+
+            // Background Live Audio OFF (default): the live stream is stopped while hidden.
+            assertFalse(store.uiState.value.bgAudioEnabled)
+            assertFalse(withContext(Dispatchers.Main) { store.onHostWindowHiddenToTray() })
+            assertEquals(SlotPlaybackStatus.IDLE, engine.slots.value[0]?.status)
+            assertEquals(false, engine.slots.value[0]?.playWhenReady)
+            // Not the Android background teardown: still "foreground" (reminders, LAN onboarding, sync keep running).
+            assertTrue(store.isHostForeground)
+            assertTrue(store.uiState.value.singlePlayer.isSinglePlayerOpen)
+
+            val opensBeforeShow = engine.openedCalls.size
+            withContext(Dispatchers.Main) { store.onHostWindowShownFromTray() }
+            withTimeout(10_000) {
+                while (engine.openedCalls.size == opensBeforeShow) kotlinx.coroutines.delay(20L)
+            }
+            awaitPlaying()
+
+            // Background Live Audio ON: live audio keeps playing in the tray.
+            withContext(Dispatchers.Main) { store.setBgAudioEnabled(true) }
+            assertTrue(withContext(Dispatchers.Main) { store.onHostWindowHiddenToTray() })
+            assertEquals(true, engine.slots.value[0]?.playWhenReady)
+            withContext(Dispatchers.Main) { store.onHostWindowShownFromTray() }
+            assertEquals(true, engine.slots.value[0]?.playWhenReady)
+
+            // Parental controls unlocked: hiding re-locks them and stops playback even with the toggle on.
+            assertNull(withContext(Dispatchers.Main) { store.submitParentPin("2468", create = true) })
+            assertTrue(store.uiState.value.parent.unlocked)
+            assertFalse(withContext(Dispatchers.Main) { store.onHostWindowHiddenToTray() })
+            assertFalse(store.uiState.value.parent.unlocked)
+            assertFalse(store.uiState.value.singlePlayer.isSinglePlayerOpen)
+            withContext(Dispatchers.Main) { store.onHostWindowShownFromTray() }
+        }
+    }
+
+    /**
+     * D-20: minimizing the desktop window or locking the Windows session re-locks Parental Controls and Kids
+     * settings, keeps playback the locked rules still allow and stops restricted playback.
+     */
+    @Test
+    fun v343_desktopHostDeactivationRelocksWithoutStoppingAllowedPlayback() {
+        val allowed = ChannelEntity(channelId = "ch-1", sourceId = "src-1", streamRef = "https://example.invalid/1.ts", title = "Ch 1", visibility = "visible", bucket = "Sports")
+        val locked = ChannelEntity(channelId = "ch-2", sourceId = "src-1", streamRef = "https://example.invalid/2.ts", title = "Ch 2", visibility = "visible", bucket = "Locked")
+        withStoreTestEnv(channels = listOf(allowed, locked)) { store, engine, _, _, _ ->
+            suspend fun awaitPlaying(channelId: String) = withTimeout(10_000) {
+                while (engine.slots.value[0]?.channelId != channelId || engine.slots.value[0]?.playWhenReady != true ||
+                    store.uiState.value.singlePlayer.activeChannelId != channelId
+                ) {
+                    kotlinx.coroutines.delay(20L)
+                }
+            }
+            // Kids-settings unlock is dropped even without a parental PIN.
+            assertTrue(store.unlockKidsSettings(null))
+            assertTrue(store.uiState.value.kidsSettingsUnlocked)
+            withContext(Dispatchers.Main) { store.relockOnHostDeactivated() }
+            assertFalse(store.uiState.value.kidsSettingsUnlocked)
+
+            assertNull(withContext(Dispatchers.Main) { store.submitParentPin("2468", create = true) })
+            withContext(Dispatchers.Main) {
+                store.changeParentRules(store.uiState.value.parent.copy(groups = setOf("Locked")))
+            }
+            assertTrue(store.unlockKidsSettings(null))
+
+            // Allowed channel: re-locked, still playing.
+            withContext(Dispatchers.Main) { store.openChannelInSinglePlayer(store.uiState.value.allEnabledChannels.first { it.channelId == "ch-1" }) }
+            awaitPlaying("ch-1")
+            withContext(Dispatchers.Main) { store.relockOnHostDeactivated() }
+            assertTrue(store.uiState.value.parent.restricted)
+            assertFalse(store.uiState.value.kidsSettingsUnlocked)
+            assertTrue(store.uiState.value.singlePlayer.isSinglePlayerOpen)
+            assertEquals("ch-1", store.uiState.value.singlePlayer.activeChannelId)
+            assertEquals(true, engine.slots.value[0]?.playWhenReady)
+
+            // Restricted channel watched while unlocked: re-locking stops it.
+            assertNull(withContext(Dispatchers.Main) { store.submitParentPin("2468", create = false) })
+            assertTrue(store.uiState.value.parent.unlocked)
+            withContext(Dispatchers.Main) { store.openChannelInSinglePlayer(store.uiState.value.allEnabledChannels.first { it.channelId == "ch-2" }) }
+            awaitPlaying("ch-2")
+            withContext(Dispatchers.Main) { store.relockOnHostDeactivated() }
+            assertTrue(store.uiState.value.parent.restricted)
+            assertFalse(store.uiState.value.singlePlayer.isSinglePlayerOpen)
+            // Not the Android background teardown: the store stays in the foreground.
+            assertTrue(store.isHostForeground)
+        }
+    }
+
+    /** D-44: Block adult content / Maximum rating are exported and restored only through an authorized session. */
+    @Test
+    fun v343_parentalContentLimitsRoundTripThroughBackupWithRestrictionGuards() {
+        withStoreTestEnv { store, _, _, _, _ ->
+            // Parental Controls off: nothing to export.
+            assertFalse(store.exportBackupJson(includeCredentials = false).contains("parentalContentLimits"))
+
+            assertNull(withContext(Dispatchers.Main) { store.submitParentPin("2468", create = true) })
+            withContext(Dispatchers.Main) {
+                store.changeParentRules(store.uiState.value.parent.copy(blockAdult = true, maxRating = "PG-13"))
+            }
+            val backup = store.exportBackupJson(includeCredentials = false)
+            assertTrue(backup.contains("parentalContentLimits"))
+
+            withContext(Dispatchers.Main) {
+                store.changeParentRules(store.uiState.value.parent.copy(blockAdult = false, maxRating = null))
+            }
+            store.importBackupJson(backup)
+            withTimeout(10_000) {
+                store.uiState.first { it.parent.blockAdult && it.parent.maxRating == "PG-13" }
+            }
+            assertTrue(store.uiState.value.parent.unlocked)
+
+            // Locked: the restore is refused and nothing changes.
+            withContext(Dispatchers.Main) {
+                store.changeParentRules(store.uiState.value.parent.copy(blockAdult = false, maxRating = "G"))
+                store.lockParentalControls()
+            }
+            assertTrue(runCatching { store.importBackupJson(backup) }.isFailure)
+            assertFalse(store.uiState.value.parent.blockAdult)
+            assertEquals("G", store.uiState.value.parent.maxRating)
+        }
+    }
+
     @Test
     fun handleSlotPlayerErrorMapsHttp456ToProviderBlockedAndLocalizedRefused() {
         withStoreTestEnv { store, engine, _, _, _ ->
@@ -509,6 +657,102 @@ class DialbirdStoreJvmTest {
             } finally {
                 bgExecutor.shutdownNow()
             }
+        }
+    }
+
+    @Test
+    fun confirmedRadioContributesOneRecentAndHealthSampleWithoutAnyVideo() {
+        withStoreTestEnv { store, engine, db, _, _ ->
+            val channel = store.uiState.value.allEnabledChannels.single()
+            withContext(Dispatchers.Main) { store.openChannelInSinglePlayer(channel) }
+            withTimeout(10_000) { engine.slots.first { it[0]?.channelId == channel.channelId } }
+            assertTrue(db.recentChannelDao().getAllAcrossProfiles().isEmpty())
+            withContext(Dispatchers.Main) { engine.confirmRadio(0) }
+            val recent = withTimeout(10_000) {
+                db.recentChannelDao().observeRecents(profileId = store.uiState.value.activeProfile.id)
+                    .first { it.isNotEmpty() }
+            }
+            assertEquals(channel.channelId, recent.single().channelId)
+            withContext(Dispatchers.Main) {
+                engine.acquireSlot(0).pause()
+                engine.acquireSlot(0).play()
+            }
+            val health = store.providerHealth.value.getValue(channel.sourceId)
+            assertEquals(1, health.samples.size)
+            assertEquals(1, health.successes)
+            assertEquals(0, health.pictures)
+            assertEquals(null, health.medianStartMs)
+        }
+    }
+
+    @Test
+    fun emptyResponseRetriesOneTileWithoutFlippingThenRepeatedTimeoutStopsOnlyThatTile() {
+        val channels = (1..2).map {
+            ChannelEntity(channelId = "ch-$it", sourceId = "src-1",
+                streamRef = "https://example.invalid/live/demo/tok/$it.ts", title = "Ch $it")
+        }
+        withStoreTestEnv(channels = channels) { store, engine, _, _, _ ->
+            withContext(Dispatchers.Main) {
+                store.selectSection(NavSection.MULTI_VIEW)
+                store.assignMultiViewChannels(channels)
+            }
+            val slots = withTimeout(10_000) { engine.slots.first { it.size == 2 && it.values.all { slot -> slot.isPlaying } } }
+            val layout = store.uiState.value.multiView
+            engine.bytes = 0L
+            engine.emitSlotError(1, SlotErrorEvent(emptyHttpResponse = true, isUnrecognizedFormat = true))
+            withTimeout(5_000) { engine.slots.first { it[1]?.let { st -> st.isPlaying && st.prepGen != slots[1]?.prepGen } == true } }
+            assertEquals(slots[1]?.currentStreamUrl, engine.openedCalls.last().request.url)
+            engine.emitSlotError(1, SlotErrorEvent(isTransientTransportError = true))
+            val failed = withTimeout(5_000) { store.uiState.first { 1 in it.multiView.tileErrors } }.multiView
+            assertEquals(slots[0], engine.slots.value[0])
+            assertEquals(layout.layout, failed.layout)
+            assertEquals(layout.audioPlayingTileIndex, failed.audioPlayingTileIndex)
+            assertEquals(layout.focusedTileIndex, failed.focusedTileIndex)
+            assertEquals(3, engine.openedCalls.size)
+        }
+    }
+
+    @Test
+    fun rapidEmptyEndsTerminateWithoutAnUnboundedReloadLoop() {
+        val channels = (1..2).map {
+            ChannelEntity(channelId = "ch-$it", sourceId = "src-1",
+                streamRef = "https://example.invalid/$it.ts", title = "Ch $it")
+        }
+        withStoreTestEnv(channels = channels) { store, engine, _, _, _ ->
+            withContext(Dispatchers.Main) {
+                store.selectSection(NavSection.MULTI_VIEW)
+                store.assignMultiViewChannels(channels)
+            }
+            val slots = withTimeout(10_000) { engine.slots.first { it.size == 2 && it.values.all { slot -> slot.isPlaying } } }
+            engine.emitEnd(1)
+            withTimeout(5_000) { engine.slots.first { it[1]?.let { st -> st.isPlaying && st.prepGen != slots[1]?.prepGen } == true } }
+            engine.emitEnd(1)
+            withTimeout(5_000) { store.uiState.first { 1 in it.multiView.tileErrors } }
+            assertEquals(slots[0], engine.slots.value[0])
+            assertEquals(3, engine.openedCalls.size)
+        }
+    }
+
+    @Test
+    fun liveHistoryRequiresAPictureFromTheCurrentSelection() {
+        withStoreTestEnv { store, engine, db, _, _ ->
+            val channel = store.uiState.value.allEnabledChannels.single()
+            withContext(Dispatchers.Main) { store.openChannelInSinglePlayer(channel) }
+            val slot = withTimeout(10_000) {
+                engine.slots.first { it[0]?.channelId == channel.channelId }.getValue(0)
+            }
+            withContext(Dispatchers.Main) { engine.emitPicture(0, "https://example.invalid/old.ts") }
+            assertTrue(db.recentChannelDao().getAllAcrossProfiles().isEmpty())
+            assertTrue(store.providerHealth.value.isEmpty())
+            assertTrue(store.uiState.value.lastChannelId != channel.channelId)
+            withContext(Dispatchers.Main) { repeat(2) { engine.emitPicture(0, slot.currentStreamUrl) } }
+            val recent = withTimeout(10_000) {
+                db.recentChannelDao().observeRecents(profileId = store.uiState.value.activeProfile.id)
+                    .first { it.isNotEmpty() }
+            }
+            assertEquals(channel.channelId, recent.single().channelId)
+            assertEquals(channel.channelId, store.uiState.value.lastChannelId)
+            assertEquals(1, store.providerHealth.value.getValue(channel.sourceId).pictures)
         }
     }
 

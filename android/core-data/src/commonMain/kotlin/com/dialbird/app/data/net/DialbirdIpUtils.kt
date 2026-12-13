@@ -353,4 +353,51 @@ object DialbirdIpUtils {
         }
         return false
     }
+
+    /**
+     * Reach of a multicast group, deciding which `allowPrivateLan` policy a `udp`/`rtp` join follows. Shared by the
+     * Android and Desktop libmpv network-target checks so a playlist entry gets the same verdict on both.
+     *
+     * IPv4: 224.0.0.0/24 (Local Network Control Block, never forwarded) and 239.252.0.0/14 (RFC 2365 IPv4 Local
+     * Scope 239.255/16 and its reserved expansions) are [MulticastScope.LOCAL_NETWORK]; every other group is
+     * [MulticastScope.ROUTED]. IPv6 uses the RFC 4291 scope nibble: 0/1/F -> node-local/reserved, 2..5 -> local
+     * network, anything wider -> routed. Callers pass the bytes of an address already known to be multicast.
+     */
+    fun classifyMulticastScope(address: ByteArray): MulticastScope = when (address.size) {
+        4 -> {
+            val a = address[0].toInt() and 0xFF
+            val b = address[1].toInt() and 0xFF
+            val c = address[2].toInt() and 0xFF
+            when {
+                a == 224 && b == 0 && c == 0 -> MulticastScope.LOCAL_NETWORK
+                a == 239 && b >= 252 -> MulticastScope.LOCAL_NETWORK
+                else -> MulticastScope.ROUTED
+            }
+        }
+        16 -> when (address[1].toInt() and 0x0F) {
+            0x0, 0x1, 0xF -> MulticastScope.NODE_LOCAL
+            0x2, 0x3, 0x4, 0x5 -> MulticastScope.LOCAL_NETWORK
+            else -> MulticastScope.ROUTED
+        }
+        else -> MulticastScope.NODE_LOCAL
+    }
+
+    /** Whether a multicast group of [scope] may be joined: node-local never, local-network only with LAN access. */
+    fun isMulticastScopeAllowed(scope: MulticastScope, allowPrivateLan: Boolean): Boolean = when (scope) {
+        MulticastScope.NODE_LOCAL -> false
+        MulticastScope.LOCAL_NETWORK -> allowPrivateLan
+        MulticastScope.ROUTED -> true
+    }
+}
+
+/** See [DialbirdIpUtils.classifyMulticastScope]. */
+enum class MulticastScope {
+    /** Interface/node-local or reserved scope: only this host, rejected like loopback. */
+    NODE_LOCAL,
+
+    /** Link/realm/admin/site-local groups (incl. mDNS/SSDP/LLMNR): local network, like private LAN. */
+    LOCAL_NETWORK,
+
+    /** Routed (organization/global, SSM, GLOP, admin-scoped ISP IPTV 239.0-251.x) groups. */
+    ROUTED,
 }

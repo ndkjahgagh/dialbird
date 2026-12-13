@@ -1,5 +1,7 @@
 package com.dialbird.app.apple
 
+import com.dialbird.app.GuideSearchTime
+import com.dialbird.app.SavedGuideSearch
 import com.dialbird.app.data.config.QrMatrix
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
@@ -9,6 +11,7 @@ import com.dialbird.app.data.config.UserSyncBackend
 import com.dialbird.app.data.config.UserSyncConfig
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackErrorCode
@@ -29,6 +32,7 @@ import com.dialbird.app.recording.SmbSizeResult
 import com.dialbird.app.recording.SmbTestResult
 import com.dialbird.app.recording.SmbTextReadResult
 import com.dialbird.app.vm.core.Strings
+import com.dialbird.app.vm.core.VmAtomicLong
 import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
 import kotlinx.atomicfu.locks.SynchronizedObject
@@ -104,6 +108,7 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
     private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
     override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
 
+    private val prepGenSeq = VmAtomicLong(0L)
     private val listenerLock = SynchronizedObject()
     private val listeners = LinkedHashSet<PlaybackEngineListener>()
 
@@ -137,11 +142,14 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
         _slots.update { cur -> cur - slotId }
     }
 
+    fun currentPrepGen(slotId: Int): Long = _slots.value[slotId]?.prepGen ?: 0L
+
     fun initOrUpdateSlotOpening(
         slotId: Int,
         config: SlotPlaybackConfig,
         streamUrl: String,
     ) {
+        val nextGen = prepGenSeq.incrementAndGet()
         _slots.update { cur ->
             val prev = cur[slotId]
             val next = (prev ?: PlayerSlotState(slotId = slotId)).copy(
@@ -157,6 +165,7 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
                 firstFrameRendered = false,
                 errorCode = PlaybackErrorCode.NONE,
                 errorMessage = null,
+                prepGen = nextGen,
                 currentStreamUrl = streamUrl,
                 preferExtensionAudio = config.preferExtensionAudio,
                 hasMediaItem = streamUrl.isNotBlank(),
@@ -706,6 +715,36 @@ object AppleModelBuilders {
         mimeType: String,
         isDefault: Boolean,
         trackId: String,
+    ): MediaTrackOption = makeMediaTrackOption(
+        groupIndex = groupIndex,
+        trackIndex = trackIndex,
+        label = label,
+        language = language,
+        isSelected = isSelected,
+        trackType = trackType,
+        rawLabel = rawLabel,
+        channelCount = channelCount,
+        mimeType = mimeType,
+        isDefault = isDefault,
+        trackId = trackId,
+        isForced = false,
+        isHearingImpaired = false,
+    )
+
+    fun makeMediaTrackOption(
+        groupIndex: Int,
+        trackIndex: Int,
+        label: String,
+        language: String,
+        isSelected: Boolean,
+        trackType: Int,
+        rawLabel: String,
+        channelCount: Int,
+        mimeType: String,
+        isDefault: Boolean,
+        trackId: String,
+        isForced: Boolean,
+        isHearingImpaired: Boolean,
     ): MediaTrackOption = MediaTrackOption(
         groupIndex = groupIndex,
         trackIndex = trackIndex,
@@ -718,7 +757,32 @@ object AppleModelBuilders {
         mimeType = mimeType,
         isDefault = isDefault,
         trackId = trackId,
+        isForced = isForced,
+        isHearingImpaired = isHearingImpaired,
     )
+
+    fun makeSavedGuideSearch(
+        name: String,
+        query: String,
+        category: String,
+        time: GuideSearchTime,
+        excludeRecorded: Boolean,
+    ): SavedGuideSearch = SavedGuideSearch(
+        name = name,
+        query = query,
+        category = category,
+        time = time,
+        excludeRecorded = excludeRecorded,
+    )
+
+    fun makeChannelGroupingMerge(primaryId: String, peerId: String): ChannelGrouping.Edit =
+        ChannelGrouping.Edit.Merge(primaryId = primaryId, peerId = peerId)
+
+    fun makeChannelGroupingSplit(primaryId: String, peerId: String): ChannelGrouping.Edit =
+        ChannelGrouping.Edit.Split(primaryId = primaryId, peerId = peerId)
+
+    fun makeChannelGroupingReset(primaryId: String): ChannelGrouping.Edit =
+        ChannelGrouping.Edit.Reset(primaryId = primaryId)
 
     fun makeTextCue(text: String): TextCue = TextCue(text = text)
 
@@ -839,4 +903,8 @@ object AppleResultFactories {
 
     fun dvrScheduleFailed(reason: String): AppleDvrScheduleResult =
         AppleDvrScheduleResult.Failed(reason)
+
+    /** [errorCode]: the LAN DVR Companion's `code` (a `DvrScheduleErrorReason` name), localized by the VM (D-45). */
+    fun dvrScheduleFailed(reason: String, errorCode: String?): AppleDvrScheduleResult =
+        AppleDvrScheduleResult.Failed(reason = reason, errorCode = errorCode)
 }

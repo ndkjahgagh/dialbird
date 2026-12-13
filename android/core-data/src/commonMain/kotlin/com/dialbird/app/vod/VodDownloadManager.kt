@@ -444,6 +444,9 @@ class VodDownloadManager(
 
             val secrets = secretProvider?.getSecrets(entry.sourceId) ?: SourceSecrets()
             val resolvedReq = try {
+                if (entry.itemKind == CATCHUP && (request == null || request.drmConfig != null)) {
+                    throw IOException("Catch-up requires fresh authorization")
+                }
                 val baseReq = (request ?: resolveRequestForEntry(entry, secrets)).materializeAsync()
                 val resolverHeaders = if (request != null) authHeadersResolver?.invoke(entry).orEmpty() else emptyMap()
                 if (resolverHeaders.isEmpty()) {
@@ -599,6 +602,9 @@ class VodDownloadManager(
                                         val isPartial = !outcome.resetPartial && resp.code == 206 && effectiveExistingBytes > 0L
                                         val rangeSpec = if (resp.code == 206) parseContentRangeSpec(resp.contentRangeHeader) else null
                                         val rangeTotal = rangeSpec?.totalBytes?.takeIf { it > 0L }
+                                        if (entry.itemKind == CATCHUP && resp.code == 206 &&
+                                            (rangeSpec?.start != effectiveExistingBytes || rangeTotal == null)
+                                        ) throw IOException("Unknown archive range")
                                         val expectedChunkEndBytes: Long = when {
                                             rangeSpec != null -> (rangeSpec.end + 1L)
                                             resp.contentLength > 0L -> (if (isPartial) effectiveExistingBytes else 0L) + resp.contentLength
@@ -613,7 +619,15 @@ class VodDownloadManager(
                                                 ?: if (resp.contentLength > 0L) effectiveExistingBytes + resp.contentLength else -1L
                                         }
 
-                                        if (maxStorageBytes > 0L && totalBytes > 0L && otherUsedBytes + totalBytes > maxStorageBytes) {
+                                        if (entry.itemKind == CATCHUP) {
+                                            CatchupTransfer.checkResponse(resp, currentDownloaded, totalBytes, expectedChunkEndBytes)
+                                            // Discard the previous representation before publishing a new validator.
+                                            if (!isPartial && effectiveExistingBytes > 0L) {
+                                                fileSystem.delete(partPath, mustExist = false)
+                                                fileSystem.delete(ckptPath, mustExist = false)
+                                            }
+                                        }
+                                        if (maxStorageBytes > 0L && totalBytes > 0L && totalBytes > maxStorageBytes - otherUsedBytes) {
                                             val failed = entry.copy(
                                                 bytesDownloaded = currentDownloaded,
                                                 totalBytes = totalBytes,
@@ -675,6 +689,9 @@ class VodDownloadManager(
                                                         scratch.clear()
                                                         quotaExceededDuringWrite = true
                                                         break
+                                                    }
+                                                    if (entry.itemKind == CATCHUP) {
+                                                        CatchupTransfer.checkBytes(scratch, currentDownloaded, read, expectedChunkEndBytes)
                                                     }
                                                     sink.write(scratch, read)
                                                     currentDownloaded += read
@@ -774,6 +791,9 @@ class VodDownloadManager(
                                             rangeSpec.totalBytes != null &&
                                             currentDownloaded < rangeSpec.totalBytes
                                         if (hasMoreRanges) {
+                                            if (entry.itemKind == CATCHUP && CatchupTransfer.strongTag(respEtag) == null) {
+                                                throw IOException("Cannot join unverified archive ranges")
+                                            }
                                             if (currentDownloaded > bytesBeforeChunk && rangeChunks < MAX_206_CHUNK_CONTINUATIONS) {
                                                 rangeChunks++
                                                 nextExistingBytes = currentDownloaded
@@ -794,6 +814,9 @@ class VodDownloadManager(
                                             return@use failed
                                         }
 
+                                        if (entry.itemKind == CATCHUP && (currentDownloaded != totalBytes ||
+                                            fileSystem.metadata(partPath).size != totalBytes)
+                                        ) throw IOException("Incomplete catch-up archive")
                                         val (updatedSidecarsJson, updatedPosterUrl) = if (entry.sourceId == "plex") {
                                             downloadPlexSidecarsAndPoster(
                                                 downloadId = cleanId,
@@ -926,6 +949,19 @@ class VodDownloadManager(
                 }
             }
         }
+    }
+
+    /**
+     * Detach the current response synchronously when the device revokes a viewing lease.
+     * Closing the returned handle on IO cannot cancel a later retry with the same download ID.
+     */
+    fun detachPreemptedTransfer(downloadId: String): (() -> Unit)? {
+        val response = synchronized(lock) {
+            if (downloadId !in activeJobs) return@synchronized null
+            pauseRequestedIds.add(downloadId)
+            activeResponses.remove(downloadId)
+        } ?: return null
+        return { runCatching { response.close() }; Unit }
     }
 
     suspend fun pause(downloadId: String) {
@@ -1137,11 +1173,18 @@ class VodDownloadManager(
         var direct416ContentRange: String? = null
         var direct416Etag: String? = null
         var direct416LastModified: String? = null
+        val archiveCheckpoint = if (entry.itemKind == CATCHUP && existingPartBytes > 0L) {
+            val checkpoint = readDownloadCheckpoint(fileSystem, ckptPath)
+            if (checkpoint == null || CatchupTransfer.strongTag(checkpoint.etag) == null ||
+                checkpoint.totalBytes <= existingPartBytes
+            ) return restartFreshFromZero(entry, activeRequest, initialHeaders, partPath, ckptPath, hostKey, enforceMinInterval)
+            checkpoint
+        } else null
         try {
             val (reqUsed, resp) = openWithRateLimitBackoff(
                 entry = entry,
                 request = baseRequest,
-                headers = initialHeaders,
+                headers = if (archiveCheckpoint == null) initialHeaders else initialHeaders + ("If-Range" to archiveCheckpoint.etag),
                 hostKey = hostKey,
                 enforceMinInterval = enforceMinInterval,
             ) { req ->
@@ -1182,7 +1225,9 @@ class VodDownloadManager(
                     resp.contentRangeHeader != null ||
                     resp.etagHeader != null ||
                     resp.lastModifiedHeader != null
-                if (shouldValidate206 && !validatePartial206Response(
+                if ((archiveCheckpoint != null && (CatchupTransfer.strongTag(resp.etagHeader) != archiveCheckpoint.etag ||
+                        parseContentRangeSpec(resp.contentRangeHeader)?.totalBytes != archiveCheckpoint.totalBytes)) ||
+                    shouldValidate206 && !validatePartial206Response(
                         resumeFromBytes = existingPartBytes,
                         contentRangeHeader = resp.contentRangeHeader,
                         responseEtag = resp.etagHeader,
@@ -1198,6 +1243,9 @@ class VodDownloadManager(
         }
 
         // HTTP 416 Range Not Satisfiable recovery
+        if (entry.itemKind == CATCHUP) {
+            return restartFreshFromZero(entry, activeRequest, initialHeaders, partPath, ckptPath, hostKey, enforceMinInterval)
+        }
         val existingCkpt = readDownloadCheckpoint(fileSystem, ckptPath)
         val probe = probeRepresentationOn416(
             request = activeRequest,
@@ -1455,6 +1503,7 @@ class VodDownloadManager(
         synchronized(lock) { id in pauseRequestedIds || id in cancelRequestedIds }
 
     companion object {
+        const val CATCHUP = "catchup"
         private const val CHUNK_BYTES = 64L * 1024L
         private const val MAX_206_CHUNK_CONTINUATIONS = 4096
         private const val PROGRESS_REPORT_STEP_BYTES = 256L * 1024L

@@ -101,6 +101,7 @@
     <string name="common_back">Voltar</string>
     <string name="common_done">Concluído</string>
     <string name="common_save">Salvar</string>
+    <string name="common_open_file">Abrir arquivo</string>
     <string name="common_delete">Excluir</string>
     <string name="common_edit">Editar</string>
     <string name="common_clear">Limpar</string>
@@ -230,6 +231,7 @@
     <string name="onboarding_teams_search_label">Buscar times</string>
     <string name="onboarding_teams_all_count">Todos os times (%1$d)</string>
     <string name="onboarding_teams_empty">Nenhum time corresponde a estes filtros.</string>
+    <string name="onboarding_sports_data_unavailable">Não foi possível carregar cidades, ligas e times neste dispositivo. Você pode pular esta etapa; os canais locais usarão o agrupamento padrão.</string>
     <string name="onboarding_playlist_prompt_tv">Adicione um provedor aqui ou pareie pelo celular.</string>
     <string name="onboarding_playlist_prompt_handheld">Escolha uma playlist M3U, conta Xtream Codes ou portal Stalker. Você também pode adicionar um provedor depois em Configurações.</string>
     <string name="onboarding_add_xtream">+ Xtream Codes</string>
@@ -742,6 +744,7 @@
     <string name="settings_stats_subtitle">Exibe codec de vídeo, resolução, taxa de quadros, taxa de bits, quadros perdidos e telemetria do buffer durante a reprodução</string>
     <string name="settings_bg_audio_title">Áudio ao vivo em segundo plano</string>
     <string name="settings_bg_audio_subtitle">Mantém o áudio da TV ao vivo tocando em segundo plano com controles na notificação no celular e tablet</string>
+    <string name="settings_bg_audio_subtitle_desktop">Mantém o áudio da TV ao vivo tocando quando a janela é fechada para a bandeja do sistema.</string>
     <string name="settings_controls_subtitles_title">Controles e legendas</string>
     <string name="settings_controls_subtitles_subtitle">Personalize os botões coloridos/toque longo do controle da TV e a aparência das legendas</string>
     <string name="settings_remote_key_mapping">Mapeamento de teclas do controle remoto</string>
@@ -982,6 +985,8 @@
     <string name="parental_card_disabled_sub">Proteja as Configurações e escolha quais canais e grupos exigem PIN.</string>
     <string name="parental_restricted_content">Conteúdo restrito</string>
     <string name="parental_lock_now">Bloquear agora</string>
+    <string name="settings_parental_idle_relock_title">Rebloqueio automático por inatividade</string>
+    <string name="settings_parental_idle_relock_sub">Bloqueia novamente o Controle dos pais e as configurações Infantis após este tempo sem uso do teclado ou do mouse. A reprodução de vídeo conta como atividade.</string>
     <string name="parental_turn_off_pin">Desativar PIN</string>
     <string name="parental_set_pin">Definir PIN parental</string>
     <string name="parental_biometric_title">Desbloquear controle parental</string>
@@ -1004,12 +1009,18 @@
     <string name="parental_biometric_not_set_sub">Configure a biometria nas Configurações do Android para ativar desbloqueio por digital ou rosto.</string>
     <string name="parental_replay_controls_note">As restrições de replay valem para a biblioteca, catch-up do guia e Recomeçar.</string>
     <string name="parental_lock_sports_replays">Bloquear replays esportivos</string>
+    <string name="parental_block_adult_title">Bloquear conteúdo adulto</string>
+    <string name="parental_block_adult_sub">Oculta canais, grupos e categorias sob demanda que parecem adultos (como XXX, 18+ ou NSFW) enquanto bloqueado</string>
+    <string name="parental_max_rating_title">Classificação máxima</string>
+    <string name="parental_max_rating_sub">Enquanto bloqueado, títulos do Plex, Jellyfin e sob demanda com classificação acima desta ficam ocultos. Títulos sem classificação também ficam ocultos.</string>
+    <string name="parental_max_rating_off">Sem limite</string>
     <string name="parental_filter_list">Filtrar lista</string>
     <string name="parental_locked_item">Bloqueado · %1$s</string>
     <string name="parental_allowed_item">Permitido · %1$s</string>
     <string name="parental_already_enabled">O controle parental já está ativado.</string>
     <string name="parental_pin_digit_requirement">Use de 4 a 8 dígitos.</string>
     <string name="parental_incorrect_pin">PIN incorreto.</string>
+    <string name="parental_store_integrity_failed">Não foi possível verificar os dados do controle parental neste computador (foram movidos, copiados de outra conta do Windows ou de outro PC, ou alterados fora do Dialbird), então nenhum PIN pode desbloqueá-lo. Para redefinir o controle parental, feche o Dialbird, exclua parental-prefs.json e remova a entrada parental_store_sealed de prefs.json na pasta de dados do Dialbird; depois defina um novo PIN.</string>
     <string name="parental_update_failed">Não foi possível atualizar o controle parental.</string>
     <string name="parental_access_required">Acesso parental obrigatório.</string>
     <string name="parental_access_required_channel">Acesso parental obrigatório para este canal.</string>
@@ -1035,6 +1046,13 @@
     <string name="remote_action_default">Padrão</string>
     <string name="remote_action_disabled">Desativado</string>
     <string name="remote_action_mini_guide">Miniguia</string>
+    <string name="remote_action_feeds">Transmissões alternativas</string>
+    <string name="channel_digits_overflow">Digite até seis dígitos</string>
+    <string name="settings_search_controls">Buscar uma configuração</string>
+    <string name="settings_no_results">Nenhuma configuração visível corresponde à busca</string>
+    <string name="recordings_watch_capture">Assistir pela gravação</string>
+    <string name="recordings_watch_capture_detail">A reprodução ao vivo será pausada por um instante quando a gravação local começar. A gravação continuará mesmo se você sair do player.</string>
+    <string name="settings_target_unavailable">Essa configuração não está mais disponível.</string>
     <string name="remote_action_recents">Canais recentes</string>
     <string name="remote_action_audio_captions">Áudio e legendas</string>
     <string name="remote_action_start_over">Recomeçar</string>
@@ -1186,6 +1204,10 @@
     <string name="err_external_insecure_creds">Use uma fonte HTTPS para abrir um stream com credenciais em outro player.</string>
     <string name="err_external_unavailable">Nenhum player de vídeo externo compatível está disponível.</string>
     <string name="err_external_disclosure_required">Confirme o aviso do player externo antes de abrir este stream em outro aplicativo.</string>
+    <string name="settings_afr_subtitle_desktop">Iguala a taxa de atualização do monitor ao vídeo no Windows. Somente contínuo altera apenas a taxa na resolução atual e só quando a taxa atual causaria travamentos; Sempre igualar sempre muda para a taxa mais próxima.</string>
+    <string name="err_external_player_not_found_desktop">Nenhum player mpv ou VLC foi encontrado. Instale um ou copie o endereço do stream e abra-o no seu player.</string>
+    <string name="external_player_copy_url">Copiar URL</string>
+    <string name="external_player_url_copied">Endereço do stream copiado para a área de transferência. Ele pode conter o login do seu provedor.</string>
     <string name="err_sleep_timer_cleared">Temporizador cancelado</string>
     <string name="err_sleep_timer_set">Temporizador definido para %1$d min</string>
     <string name="err_sleep_timer_finished">Temporizador encerrado — parando reprodução</string>
@@ -1194,6 +1216,9 @@
     <string name="err_stream_ended_repeatedly">O stream do canal encerrou várias vezes — indisponível</string>
     <string name="err_replay_finished">Replay finalizado</string>
     <string name="err_provider_https_stream">Peça uma URL de stream HTTPS ao seu provedor.</string>
+    <string name="err_stream_target_blocked">Esta transmissão foi bloqueada porque tentou acessar um endereço de rede privada ou não seguro.</string>
+    <string name="err_drm_unsupported">Este canal usa uma proteção DRM que não é compatível com este dispositivo.</string>
+    <string name="err_player_engine_unavailable">Não foi possível iniciar o player de vídeo. Reinstale o Dialbird ou verifique se o antivírus não colocou os arquivos do player em quarentena.</string>
     <string name="err_http_refused">O provedor recusou este canal. Verifique sua fonte ou tente outro feed.</string>
     <string name="err_http_not_found">O provedor não lista mais este stream no endereço salvo. Atualize a fonte.</string>
     <string name="err_http_rate_limit">Limite de conexões ou taxa do provedor atingido. Tente novamente quando houver um stream livre.</string>
@@ -1322,7 +1347,8 @@
     <string name="guide_ctx_backup_choose">Escolher feed reserva</string>
     <string name="guide_ctx_backup_cleared">Feed reserva redefinido para automático.</string>
     <string name="guide_ctx_backup_saved">Feed reserva definido para %1$s.</string>
-    <string name="guide_ctx_backup_search">Buscar canais reserva</string>
+    <string name="guide_ctx_backup_search">Buscar por canal ou provedor</string>
+    <string name="guide_ctx_backup_provider">Provedor</string>
     <string name="onboarding_add_hdhomerun">Adicionar HDHomeRun OTA</string>
     <string name="player_jump_to_live">Ir para o ao vivo</string>
     <string name="recordings_ad_jump_min">+%1$dm pular comercial</string>
@@ -1438,6 +1464,7 @@
     <string name="settings_bg_sync_desktop_subtitle">Gerencie a atualização das fontes e o agente de usuário enviado aos provedores.</string>
     <string name="settings_bg_sync_enable_title">Atualização automática em segundo plano</string>
     <string name="settings_bg_sync_enable_subtitle">Atualiza as fontes periodicamente em segundo plano via Android WorkManager.</string>
+    <string name="settings_bg_sync_enable_subtitle_desktop">Atualiza as fontes no intervalo definido enquanto o Dialbird está aberto, inclusive quando está oculto na bandeja do sistema.</string>
     <string name="settings_bg_sync_scope_title">Escopo da atualização em segundo plano</string>
     <string name="settings_bg_sync_scope_subtitle">Somente guia EPG evita baixar listas completas novamente para atualizar a programação mais rápido e usar menos dados.</string>
     <string name="settings_bg_sync_scope_full">Listas, canais e EPG</string>
@@ -1570,6 +1597,7 @@
     <string name="err_backup_invalid_json">O arquivo de backup não é um JSON válido ou usa uma versão incompatível.</string>
     <string name="err_backup_restore_generic">Não foi possível restaurar o backup. Verifique o arquivo e tente novamente.</string>
     <string name="err_limit_autodvr_rules">Limite máximo de %1$d regras de Auto-DVR atingido.</string>
+    <string name="dvr_my_teams_none_enabled">Siga pelo menos um time em Meus times para gravar seus times automaticamente.</string>
     <string name="err_limit_extra_epg_sources">Limite máximo de %1$d fontes EPG extras atingido.</string>
     <string name="err_limit_multiview_presets">Limite máximo de %1$d predefinições de Multi-View atingido.</string>
     <string name="settings_extra_epg_host_hidden">Salvo com segurança no dispositivo</string>
@@ -1712,7 +1740,7 @@
     <string name="source_dispatcharr_xc_hint">Necessário apenas quando o Dispatcharr exige uma conta de usuário, por exemplo para acesso remoto. Preencha os dois ou nenhum.</string>
     <string name="source_dispatcharr_test">Testar conexão</string>
     <string name="source_dispatcharr_testing">Testando…</string>
-    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · %2$d sintonizadores · %3$d canais</string>
+    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · %2$d sintonizadores informados · %3$d canais</string>
     <string name="source_dispatcharr_test_ok_no_tuners">Dispatcharr %1$s · %2$d canais</string>
     <string name="source_dispatcharr_find">Procurar na rede</string>
     <string name="source_dispatcharr_finding">Procurando…</string>
@@ -1729,8 +1757,8 @@
     <string name="source_dispatcharr_err_lan_blocked">O Dialbird bloqueou este endereço porque o nome aponta para um endereço de rede privada. Digite o IP local do servidor, por exemplo http://192.168.1.50:9191.</string>
     <string name="source_dispatcharr_err_creds_pair">Preencha o usuário e a senha XC, ou deixe ambos em branco.</string>
     <string name="source_dispatcharr_connections_label">Streams simultâneos</string>
-    <string name="source_dispatcharr_connections_auto">Automático (do Dispatcharr)</string>
-    <string name="source_dispatcharr_connections_auto_n">Automático (%1$d do Dispatcharr)</string>
+    <string name="source_dispatcharr_connections_auto">Sem limite no app</string>
+    <string name="source_dispatcharr_connections_hint">O Dispatcharr controla a disponibilidade dos streams. Os limites de reprodução do dispositivo continuam valendo.</string>
     <string name="source_dispatcharr_managed_note">Gerenciado pelo Dispatcharr</string>
     <string name="source_hdhr_base_hint">Porta e caminho são permitidos, ex.: 192.168.1.50:9191/hdhr para a emulação HDHomeRun do Dispatcharr.</string>
     <string name="source_hdhr_dispatcharr_hint">Este sintonizador é um servidor Dispatcharr. Conectar como Dispatcharr mantém nomes, grupos, logos e o guia sincronizados.</string>
@@ -1872,6 +1900,10 @@
     <string name="profiles_delete_confirm_title">Excluir perfil?</string>
     <string name="profiles_delete_confirm_body">Remover %1$s e seus favoritos, histórico e downloads offline locais?</string>
     <string name="profiles_pin_invalid">O PIN deve ter de 4 a 8 dígitos.</string>
+    <string name="profiles_auth_pin_label">PIN atual ou PIN de administrador</string>
+    <string name="profiles_auth_pin_body">Digite o PIN atual de %1$s, ou o PIN parental ou de administrador, para confirmar.</string>
+    <string name="profiles_auth_admin_pin_body">Digite o PIN parental ou de administrador para desativar o Modo Infantil neste perfil.</string>
+    <string name="profiles_auth_admin_pin_scope_body">Digite o PIN parental ou de administrador para que este perfil infantil veja mais grupos de canais ou países.</string>
     <!-- v3.3.0 Player Catch-Up, Diagnostics, Volume Boost, Dual Engine & Intro Skip -->
     <string name="player_go_back_to">Voltar para…</string>
     <string name="player_go_back_to_title">Voltar para…</string>

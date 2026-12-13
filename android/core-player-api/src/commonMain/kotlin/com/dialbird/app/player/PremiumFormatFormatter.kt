@@ -132,6 +132,7 @@ object PremiumFormatFormatter {
         width: Int = 0,
         height: Int = 0,
         doviConversionMode: String = "",
+        audioOutput: AudioOutput? = null,
     ): List<String> {
         val pills = ArrayList<String>(4)
         formatResolutionPill(width, height)?.let(pills::add)
@@ -156,7 +157,7 @@ object PremiumFormatFormatter {
                 fullAudioLabel == "Eclipsa Audio (IAMF)" -> "Eclipsa Audio"
                 else -> fullAudioLabel
             }
-            pills.add(conciseAudio)
+            pills.add(if (audioOutput == null) conciseAudio else "$conciseAudio → ${audioOutput.label}")
         }
 
         if (isImaxEnhanced) {

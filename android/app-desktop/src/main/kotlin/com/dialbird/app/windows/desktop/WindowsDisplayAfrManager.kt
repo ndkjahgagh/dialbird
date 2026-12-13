@@ -1,6 +1,5 @@
 package com.dialbird.app.windows.desktop
 
-import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.player.AfrMode
 import com.dialbird.app.player.AfrScope
 import com.sun.jna.Native
@@ -46,7 +45,6 @@ class WindowsDisplayAfrManager(
     data class AfrUpdateRequest(
         val afrMode: AfrMode,
         val afrScope: AfrScope,
-        val windowsAfrPrefEnabled: Boolean,
         val videoActive: Boolean,
         val isLiveStream: Boolean,
         val videoFpsFloat: Float,
@@ -106,7 +104,6 @@ class WindowsDisplayAfrManager(
                 isAfrEnabledForRequest(
                     afrMode = request.afrMode,
                     afrScope = request.afrScope,
-                    windowsAfrPrefEnabled = request.windowsAfrPrefEnabled,
                     isLiveStream = request.isLiveStream,
                 )
             if (!allowed) {
@@ -141,6 +138,7 @@ class WindowsDisplayAfrManager(
                 baselineMode = base,
                 currentMode = current,
                 supportedModes = cachedModes,
+                seamlessOnly = request.afrMode == AfrMode.SEAMLESS_ONLY,
             ) ?: return false
 
             if (modesEquivalent(current, target)) {
@@ -423,7 +421,6 @@ class WindowsDisplayAfrManager(
     }
 
     companion object {
-        const val PREF_WINDOWS_AFR_ENABLED = "windows_afr_enabled"
         const val MAX_AFR_RELATIVE_DIFF = 0.0011f // 0.11% tolerance (e.g. 23.976 vs 24.000)
 
         private const val ENUM_CURRENT_SETTINGS = -1
@@ -461,35 +458,56 @@ class WindowsDisplayAfrManager(
             return abs(modeRefreshHz - targetHz) <= targetHz * MAX_AFR_RELATIVE_DIFF
         }
 
+        /**
+         * D-15: Windows has no "seamless only" display-mode API (Android's `CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS`),
+         * so [AfrMode.SEAMLESS_ONLY] (the default) is mapped to a real, conservative policy in
+         * [selectBestWindowsAfrMode] instead of a never-written private pref that kept AFR permanently off:
+         * only a refresh-rate change at the current resolution / depth / orientation / scan type, and only when
+         * the current refresh rate would judder.
+         */
         fun isAfrEnabledForRequest(
             afrMode: AfrMode,
             afrScope: AfrScope,
-            windowsAfrPrefEnabled: Boolean,
             isLiveStream: Boolean,
         ): Boolean {
             if (!afrScope.appliesTo(isLiveStream)) return false
             return when (afrMode) {
                 AfrMode.OFF -> false
-                AfrMode.ALWAYS_MATCH -> true
-                AfrMode.SEAMLESS_ONLY -> windowsAfrPrefEnabled
+                AfrMode.ALWAYS_MATCH, AfrMode.SEAMLESS_ONLY -> true
             }
         }
 
-        fun isWindowsAfrPrefEnabled(prefs: PreferencesStore): Boolean =
-            prefs.getBoolean(PREF_WINDOWS_AFR_ENABLED, false)
+        /** True when [refreshHz] already shows [videoFpsFloat] without judder (an integer multiple 1..5). */
+        fun isJudderFreeRefresh(refreshHz: Float, videoFpsFloat: Float): Boolean {
+            if (refreshHz <= 1f || videoFpsFloat <= 1f) return false
+            return (1..5).any { mult -> isWithinAfrTolerance(refreshHz, videoFpsFloat * mult) }
+        }
 
+        /**
+         * Picks the display mode for [videoFpsFloat]. With [seamlessOnly] (AFR "Seamless Only") the current mode is
+         * kept whenever it is already judder-free, and a switch may only change the refresh rate: resolution,
+         * bit depth, orientation and progressive/interlaced scan flags must equal the user's baseline mode.
+         */
         fun selectBestWindowsAfrMode(
             videoFpsFloat: Float,
             baselineMode: DisplayModeSpec,
             currentMode: DisplayModeSpec = baselineMode,
             supportedModes: List<DisplayModeSpec>,
+            seamlessOnly: Boolean = false,
         ): DisplayModeSpec? {
             if (videoFpsFloat <= 1f) return null
+            if (seamlessOnly &&
+                currentMode.displayFlags == baselineMode.displayFlags &&
+                isJudderFreeRefresh(currentMode.refreshRateHz, videoFpsFloat)
+            ) {
+                return currentMode
+            }
             val pool = (supportedModes + currentMode).filter { mode ->
                 mode.width == baselineMode.width &&
                     mode.height == baselineMode.height &&
                     mode.bitsPerPel == baselineMode.bitsPerPel &&
                     mode.displayOrientation == baselineMode.displayOrientation &&
+                    (!seamlessOnly || mode.displayFlags == baselineMode.displayFlags) &&
                     mode.refreshRateHz > 1f
             }
             if (pool.isEmpty()) return null

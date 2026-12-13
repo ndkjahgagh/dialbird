@@ -1,8 +1,8 @@
 import Foundation
 import DialbirdCore
 
-/// Swift bridge for 100% user-owned encrypted sync over SMB NAS (`AppleSmbClient` / AMSMB2)
-/// or WebDAV (`URLSession`), delegating merge & AES-256-GCM encryption to KMP [DialbirdAppleContainer].
+/// Swift bridge for 100% user-owned encrypted sync, delegating transport (SMB NAS / WebDAV),
+/// merge, and AES-256-GCM encryption to KMP [DialbirdAppleContainer].
 final class AppleUserSyncBridge {
     enum WebDavError: Error, LocalizedError {
         case invalidUrl(String)
@@ -20,13 +20,10 @@ final class AppleUserSyncBridge {
         }
     }
 
-    private static let maxSyncEnvelopeBytes = 2 * 1024 * 1024
     private weak var container: DialbirdAppleContainer?
-    private let session: URLSession
 
-    init(container: DialbirdAppleContainer? = nil, session: URLSession = .shared) {
+    init(container: DialbirdAppleContainer? = nil) {
         self.container = container
-        self.session = session
     }
 
     func attach(container: DialbirdAppleContainer) {
@@ -85,36 +82,7 @@ final class AppleUserSyncBridge {
         }
     }
 
-    // MARK: - Native SMB NAS Helpers (AMSMB2 via AppleSmbClient)
-
-    func testSmbSyncConnection(smbConfig: SmbDvrConfig) -> SmbTestResult {
-        AppleSmbClient.shared.testConnection(config: smbConfig)
-    }
-
-    func readSmbSyncEnvelope(smbConfig: SmbDvrConfig, relativePath: String) -> SmbTextReadResult {
-        let result = AppleSmbClient.shared.readTextFileResult(
-            config: smbConfig,
-            relativePath: relativePath,
-            maxBytes: Int32(Self.maxSyncEnvelopeBytes)
-        )
-        if let found = result as? SmbTextReadResult.Found, found.text.utf8.count > Self.maxSyncEnvelopeBytes {
-            return AppleResultFactories.shared.smbTextReadError()
-        }
-        return result
-    }
-
-    func writeSmbSyncEnvelope(smbConfig: SmbDvrConfig, relativePath: String, encryptedEnvelope: String) -> Bool {
-        guard encryptedEnvelope.utf8.count <= Self.maxSyncEnvelopeBytes else {
-            return false
-        }
-        return AppleSmbClient.shared.writeTextFileAtomic(
-            config: smbConfig,
-            relativePath: relativePath,
-            content: encryptedEnvelope
-        )
-    }
-
-    // MARK: - Native URLSession WebDAV Helpers
+    // MARK: - WebDAV Validation & Error Redaction Helpers
 
     static func validateWebDavBaseUrl(
         _ rawUrl: String,
@@ -191,102 +159,6 @@ final class AppleUserSyncBridge {
             req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         }
         return req
-    }
-
-    func testWebDavEndpoint(config: UserSyncConfig) async throws -> Bool {
-        let baseUrl = try Self.validateWebDavBaseUrl(
-            config.webDavBaseUrl,
-            allowPrivateLanHttp: config.webDavAllowPrivateLanHttp
-        )
-        let probeUrl = baseUrl.appendingPathComponent("")
-        let req = Self.buildWebDavRequest(
-            url: probeUrl,
-            method: "PROPFIND",
-            username: config.webDavUsername,
-            password: config.webDavPassword,
-            extraHeaders: ["Depth": "0"]
-        )
-        let (_, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { return false }
-        return (200...299).contains(http.statusCode) || http.statusCode == 207
-    }
-
-    func readWebDavFile(config: UserSyncConfig, relativePath: String) async throws -> String? {
-        let baseUrl = try Self.validateWebDavBaseUrl(
-            config.webDavBaseUrl,
-            allowPrivateLanHttp: config.webDavAllowPrivateLanHttp
-        )
-        let segments = try Self.sanitizeRelativePath(relativePath)
-        let targetUrl = segments.reduce(baseUrl) { $0.appendingPathComponent($1) }
-        let req = Self.buildWebDavRequest(
-            url: targetUrl,
-            method: "GET",
-            username: config.webDavUsername,
-            password: config.webDavPassword
-        )
-        let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse else {
-            throw WebDavError.httpError(-1)
-        }
-        if http.statusCode == 404 {
-            return nil
-        }
-        guard (200...299).contains(http.statusCode) else {
-            throw WebDavError.httpError(http.statusCode)
-        }
-        guard data.count <= Self.maxSyncEnvelopeBytes else {
-            throw WebDavError.payloadTooLarge
-        }
-        guard let text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return nil
-        }
-        return text
-    }
-
-    func writeWebDavFile(config: UserSyncConfig, relativePath: String, content: String) async throws {
-        let baseUrl = try Self.validateWebDavBaseUrl(
-            config.webDavBaseUrl,
-            allowPrivateLanHttp: config.webDavAllowPrivateLanHttp
-        )
-        let segments = try Self.sanitizeRelativePath(relativePath)
-        let body = Data(content.utf8)
-        guard body.count <= Self.maxSyncEnvelopeBytes else {
-            throw WebDavError.payloadTooLarge
-        }
-
-        if segments.count > 1 {
-            var collectionUrl = baseUrl
-            for folder in segments.dropLast() {
-                collectionUrl = collectionUrl.appendingPathComponent(folder, isDirectory: true)
-                let mkcol = Self.buildWebDavRequest(
-                    url: collectionUrl,
-                    method: "MKCOL",
-                    username: config.webDavUsername,
-                    password: config.webDavPassword
-                )
-                let (_, mkResp) = try await session.data(for: mkcol)
-                if let http = mkResp as? HTTPURLResponse,
-                   ![200, 201, 204, 301, 405].contains(http.statusCode) {
-                    throw WebDavError.httpError(http.statusCode)
-                }
-            }
-        }
-
-        let targetUrl = segments.reduce(baseUrl) { $0.appendingPathComponent($1) }
-        let putReq = Self.buildWebDavRequest(
-            url: targetUrl,
-            method: "PUT",
-            username: config.webDavUsername,
-            password: config.webDavPassword,
-            body: body
-        )
-        let (_, resp) = try await session.data(for: putReq)
-        guard let http = resp as? HTTPURLResponse else {
-            throw WebDavError.httpError(-1)
-        }
-        guard (200...299).contains(http.statusCode) else {
-            throw WebDavError.httpError(http.statusCode)
-        }
     }
 
     static func redactSyncError(

@@ -1,0 +1,14 @@
+<resources>
+    <string name="plex_watch_history">观看历史</string>
+    <string name="home_plex_watch_history">Plex · 观看历史</string>
+    <string name="plex_collections">合集</string>
+    <string name="plex_no_collections">暂无合集</string>
+    <string name="plex_track_forced">强制</string>
+    <string name="plex_sub_find">查找字幕</string>
+    <string name="plex_sub_confirm">要为 Plex 服务器上的此视频添加这些字幕吗？</string>
+    <string name="plex_sub_unavailable">无法验证字幕。请先在 Plex 中检查，再重试。</string>
+    <string name="plex_split_incomplete">部分文件或时长信息不可用。只能播放所选文件。</string>
+    <string name="plex_current_profile">个人资料：%1$s</string>
+    <string name="plex_choose_profile">选择 Plex 个人资料</string>
+    <string name="plex_profile_pin_required">%1$s · 需要 PIN 码</string>
+</resources>

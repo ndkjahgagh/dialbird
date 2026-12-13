@@ -26,6 +26,8 @@ object RecordingDetailCodes {
     const val ANDROID_LIMIT = "ANDROID_LIMIT"
     const val MISSED_WINDOW = "MISSED_WINDOW"
     const val INTERRUPTED = "INTERRUPTED"
+    /** Desktop: capture died mid-window and was resumed into a new part after restart/crash (partial result). */
+    const val INTERRUPTED_RESUMED = "INTERRUPTED_RESUMED"
     const val SOURCE_DISABLED = "SOURCE_DISABLED"
     const val PROTECTED_STREAM = "PROTECTED_STREAM"
     const val FAILOVER_RECOVERED = "FAILOVER_RECOVERED"

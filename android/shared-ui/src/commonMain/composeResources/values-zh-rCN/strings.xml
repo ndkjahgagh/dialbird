@@ -78,6 +78,7 @@
     <string name="common_back">返回</string>
     <string name="common_done">完成</string>
     <string name="common_save">保存</string>
+    <string name="common_open_file">打开文件</string>
     <string name="common_delete">删除</string>
     <string name="common_edit">编辑</string>
     <string name="common_clear">清除</string>
@@ -207,6 +208,7 @@
     <string name="onboarding_teams_search_label">搜索球队</string>
     <string name="onboarding_teams_all_count">全部球队 (%1$d)</string>
     <string name="onboarding_teams_empty">没有符合筛选条件的球队。</string>
+    <string name="onboarding_sports_data_unavailable">无法在此设备上加载城市、联赛和球队。你可以跳过此步骤；本地频道将使用默认分组。</string>
     <string name="onboarding_playlist_prompt_tv">在此添加服务商，或使用手机扫码配对。</string>
     <string name="onboarding_playlist_prompt_handheld">选择 M3U 播放列表、Xtream Codes 账号或 Stalker 门户。您也可以稍后在设置中添加服务商。</string>
     <string name="onboarding_add_xtream">+ Xtream Codes</string>
@@ -719,6 +721,7 @@
     <string name="settings_stats_subtitle">播放期间实时显示视频编码、分辨率、帧率、码率、丢帧及缓冲遥测信息</string>
     <string name="settings_bg_audio_title">后台直播音频</string>
     <string name="settings_bg_audio_subtitle">在手机和平板上支持后台继续播放直播音频，并提供媒体通知栏控制</string>
+    <string name="settings_bg_audio_subtitle_desktop">窗口关闭到系统托盘时继续播放直播电视音频。</string>
     <string name="settings_controls_subtitles_title">遥控器与字幕</string>
     <string name="settings_controls_subtitles_subtitle">自定义电视遥控器彩色键/长按快捷键以及隐藏式字幕外观</string>
     <string name="settings_remote_key_mapping">遥控器按键映射</string>
@@ -959,6 +962,8 @@
     <string name="parental_card_disabled_sub">保护设置页面，并选择需要输入 PIN 的频道和分组。</string>
     <string name="parental_restricted_content">受限内容</string>
     <string name="parental_lock_now">立即锁定</string>
+    <string name="settings_parental_idle_relock_title">闲置时自动重新锁定</string>
+    <string name="settings_parental_idle_relock_sub">在此时长内没有键盘或鼠标操作时，重新锁定家长控制和儿童设置。视频播放视为活动。</string>
     <string name="parental_turn_off_pin">关闭 PIN</string>
     <string name="parental_set_pin">设置家长 PIN</string>
     <string name="parental_biometric_title">解锁家长控制</string>
@@ -981,12 +986,18 @@
     <string name="parental_biometric_not_set_sub">请在 Android 设置中配置生物识别，以启用指纹或面部解锁。</string>
     <string name="parental_replay_controls_note">回放限制适用于回放库、节目单回看以及从头播放。</string>
     <string name="parental_lock_sports_replays">锁定体育回放</string>
+    <string name="parental_block_adult_title">屏蔽成人内容</string>
+    <string name="parental_block_adult_sub">锁定时隐藏看起来属于成人内容的频道、分组和点播分类（如 XXX、18+ 或 NSFW）</string>
+    <string name="parental_max_rating_title">最高分级</string>
+    <string name="parental_max_rating_sub">锁定时，将隐藏分级高于此级别的 Plex、Jellyfin 和点播内容。未分级的内容也会被隐藏。</string>
+    <string name="parental_max_rating_off">不限制</string>
     <string name="parental_filter_list">筛选列表</string>
     <string name="parental_locked_item">已锁定 · %1$s</string>
     <string name="parental_allowed_item">允许 · %1$s</string>
     <string name="parental_already_enabled">家长控制已处于开启状态。</string>
     <string name="parental_pin_digit_requirement">请使用 4 至 8 位数字。</string>
     <string name="parental_incorrect_pin">PIN 不正确。</string>
+    <string name="parental_store_integrity_failed">无法验证此电脑上的家长控制数据（数据已被移动、从其他 Windows 帐户或电脑复制，或在 Dialbird 之外被修改），因此任何 PIN 都无法解锁。要重置家长控制，请关闭 Dialbird，删除 Dialbird 数据文件夹中的 parental-prefs.json，并从 prefs.json 中移除 parental_store_sealed 条目，然后设置新的 PIN。</string>
     <string name="parental_update_failed">无法更新家长控制设置。</string>
     <string name="parental_access_required">需要家长权限。</string>
     <string name="parental_access_required_channel">观看此频道需要家长权限。</string>
@@ -1012,6 +1023,13 @@
     <string name="remote_action_default">默认</string>
     <string name="remote_action_disabled">已禁用</string>
     <string name="remote_action_mini_guide">迷你指南</string>
+    <string name="remote_action_feeds">备用直播源</string>
+    <string name="channel_digits_overflow">最多输入六位数字</string>
+    <string name="settings_search_controls">查找设置</string>
+    <string name="settings_no_results">没有匹配的可见设置</string>
+    <string name="recordings_watch_capture">从录制内容观看</string>
+    <string name="recordings_watch_capture_detail">开始本地录制时，直播会短暂暂停。退出播放器后，录制仍会继续。</string>
+    <string name="settings_target_unavailable">该设置已不可用。</string>
     <string name="remote_action_recents">最近频道</string>
     <string name="remote_action_audio_captions">音轨与字幕</string>
     <string name="remote_action_start_over">从头播放</string>
@@ -1163,6 +1181,10 @@
     <string name="err_external_insecure_creds">若要在其他播放器中打开含凭据的视频流，请使用 HTTPS 播放源。</string>
     <string name="err_external_unavailable">没有可用的兼容外部视频播放器。</string>
     <string name="err_external_disclosure_required">请先确认外部播放器提示，然后再在其他应用中打开此视频流。</string>
+    <string name="settings_afr_subtitle_desktop">在 Windows 上将显示器刷新率与视频匹配。仅无缝切换只会在当前刷新率导致画面抖动时，以当前分辨率更改刷新率；始终匹配会始终切换到最接近的刷新率。</string>
+    <string name="err_external_player_not_found_desktop">未找到 mpv 或 VLC 播放器。请安装其中之一，或复制流地址后在你的播放器中打开。</string>
+    <string name="external_player_copy_url">复制网址</string>
+    <string name="external_player_url_copied">流地址已复制到剪贴板。其中可能包含你的提供商登录信息。</string>
     <string name="err_sleep_timer_cleared">已清除睡眠定时</string>
     <string name="err_sleep_timer_set">已设置睡眠定时：%1$d 分钟</string>
     <string name="err_sleep_timer_finished">睡眠定时结束 — 正在停止播放</string>
@@ -1171,6 +1193,9 @@
     <string name="err_stream_ended_repeatedly">频道视频流反复中断 — 暂不可用</string>
     <string name="err_replay_finished">回放已结束</string>
     <string name="err_provider_https_stream">请向您的服务商索取 HTTPS 流地址。</string>
+    <string name="err_stream_target_blocked">此流已被阻止，因为它试图访问专用网络地址或不安全的地址。</string>
+    <string name="err_drm_unsupported">此频道使用的 DRM 保护在此设备上不受支持。</string>
+    <string name="err_player_engine_unavailable">无法启动视频播放器。请重新安装 Dialbird，或确认杀毒软件没有隔离其播放器文件。</string>
     <string name="err_http_refused">服务商拒绝了此频道请求。请检查播放源或尝试其他线路。</string>
     <string name="err_http_not_found">服务商已不再在保存的地址提供此流。请刷新播放源。</string>
     <string name="err_http_rate_limit">已达服务商连接数或速率限制。请待空闲后再试。</string>
@@ -1299,7 +1324,8 @@
     <string name="guide_ctx_backup_choose">选择备用信号</string>
     <string name="guide_ctx_backup_cleared">备用信号已重置为自动。</string>
     <string name="guide_ctx_backup_saved">备用信号已设为 %1$s。</string>
-    <string name="guide_ctx_backup_search">搜索备用频道</string>
+    <string name="guide_ctx_backup_search">按频道或服务商搜索</string>
+    <string name="guide_ctx_backup_provider">服务商</string>
     <string name="onboarding_add_hdhomerun">添加 HDHomeRun OTA</string>
     <string name="player_jump_to_live">回到直播</string>
     <string name="recordings_ad_jump_min">+%1$d分 跳过广告</string>
@@ -1412,6 +1438,7 @@
     <string name="settings_bg_sync_desktop_subtitle">管理播放源刷新以及发送给服务商的用户代理。</string>
     <string name="settings_bg_sync_enable_title">后台自动刷新</string>
     <string name="settings_bg_sync_enable_subtitle">通过 Android WorkManager 在后台定期刷新来源。</string>
+    <string name="settings_bg_sync_enable_subtitle_desktop">Dialbird 运行期间（包括隐藏到系统托盘时）按设定间隔刷新来源。</string>
     <string name="settings_bg_sync_scope_title">后台刷新范围</string>
     <string name="settings_bg_sync_scope_subtitle">仅 EPG 指南会跳过完整播放列表的重新下载，以更快刷新节目单并节省流量。</string>
     <string name="settings_bg_sync_scope_full">播放列表、频道与 EPG</string>
@@ -1544,6 +1571,7 @@
     <string name="err_backup_invalid_json">备份文件不是有效的 JSON 或使用了不受支持的版本。</string>
     <string name="err_backup_restore_generic">无法恢复备份，请检查文件后重试。</string>
     <string name="err_limit_autodvr_rules">已达到 %1$d 条自动录制规则上限。</string>
+    <string name="dvr_my_teams_none_enabled">请先在“我的球队”中关注至少一支球队，才能自动录制你的球队。</string>
     <string name="err_limit_extra_epg_sources">已达到 %1$d 个额外 EPG 源上限。</string>
     <string name="err_limit_multiview_presets">已达到 %1$d 个多画面预设上限。</string>
     <string name="settings_extra_epg_host_hidden">已安全保存在设备上</string>
@@ -1684,7 +1712,7 @@
     <string name="source_dispatcharr_xc_hint">仅当 Dispatcharr 要求用户账户时（例如远程访问）才需要。请同时填写或都不填。</string>
     <string name="source_dispatcharr_test">测试连接</string>
     <string name="source_dispatcharr_testing">正在测试…</string>
-    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · %2$d 个调谐器 · %3$d 个频道</string>
+    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · 报告了 %2$d 个调谐器 · %3$d 个频道</string>
     <string name="source_dispatcharr_test_ok_no_tuners">Dispatcharr %1$s · %2$d 个频道</string>
     <string name="source_dispatcharr_find">在网络中查找</string>
     <string name="source_dispatcharr_finding">正在搜索…</string>
@@ -1701,8 +1729,8 @@
     <string name="source_dispatcharr_err_lan_blocked">Dialbird 已阻止此地址，因为该名称解析到了私有网络地址。请改为输入服务器的局域网 IP，例如 http://192.168.1.50:9191。</string>
     <string name="source_dispatcharr_err_creds_pair">请同时填写 XC 用户名和密码，或都留空。</string>
     <string name="source_dispatcharr_connections_label">同时播放的流</string>
-    <string name="source_dispatcharr_connections_auto">自动（来自 Dispatcharr）</string>
-    <string name="source_dispatcharr_connections_auto_n">自动（来自 Dispatcharr 的 %1$d 个）</string>
+    <string name="source_dispatcharr_connections_auto">应用不设上限</string>
+    <string name="source_dispatcharr_connections_hint">可用的流由 Dispatcharr 管理。设备的播放限制仍然适用。</string>
     <string name="source_dispatcharr_managed_note">由 Dispatcharr 管理</string>
     <string name="source_hdhr_base_hint">允许包含端口和路径，例如 Dispatcharr 的 HDHomeRun 模拟地址 192.168.1.50:9191/hdhr。</string>
     <string name="source_hdhr_dispatcharr_hint">此调谐器是 Dispatcharr 服务器。以 Dispatcharr 方式连接可保持名称、分组、台标和节目指南同步。</string>
@@ -1844,6 +1872,10 @@
     <string name="profiles_delete_confirm_title">删除档案？</string>
     <string name="profiles_delete_confirm_body">移除 %1$s 及其本地收藏、观看记录和离线下载？</string>
     <string name="profiles_pin_invalid">PIN 码必须为 4 到 8 位数字。</string>
+    <string name="profiles_auth_pin_label">当前 PIN 码或管理员 PIN 码</string>
+    <string name="profiles_auth_pin_body">输入 %1$s 的当前 PIN 码，或家长或管理员 PIN 码以确认。</string>
+    <string name="profiles_auth_admin_pin_body">输入家长或管理员 PIN 码以关闭此个人资料的儿童模式。</string>
+    <string name="profiles_auth_admin_pin_scope_body">输入家长或管理员 PIN 码，以允许此儿童个人资料查看更多频道分组或国家/地区。</string>
     <!-- v3.3.0 Player Catch-Up, Diagnostics, Volume Boost, Dual Engine & Intro Skip -->
     <string name="player_go_back_to">回看指定时间…</string>
     <string name="player_go_back_to_title">回看指定时间…</string>

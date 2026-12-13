@@ -1,0 +1,9 @@
+<resources>
+    <string name="recordings_trash">Lixeira</string>
+    <string name="recordings_move_to_trash">Mover para a lixeira</string>
+    <string name="recordings_restore">Restaurar</string>
+    <string name="recordings_permanent_delete">Excluir permanentemente</string>
+    <string name="recordings_trash_explanation">A lixeira oculta as gravações deste perfil neste dispositivo. Os arquivos continuam ocupando espaço. É possível restaurar a gravação enquanto o arquivo e seus dados estiverem no dispositivo.</string>
+    <string name="recordings_trash_empty">A lixeira está vazia.</string>
+    <string name="recordings_trash_error">Não foi possível atualizar a lixeira. Confira se a gravação está neste dispositivo e tente novamente.</string>
+</resources>

@@ -90,6 +90,7 @@ class UserSyncRepository(
     }
 
     fun recordProgressDeleted(profileId: String, itemKey: String, timestampMs: Long = nowMs()) {
+        if (itemKey.startsWith("dispatcharr_dvr:")) return
         val key = scopedKey(profileId, itemKey)
         updateTombstones { cur ->
             cur.copy(progressTombstones = cur.progressTombstones + (key to timestampMs))
@@ -203,6 +204,7 @@ class UserSyncRepository(
         for ((key, delTs) in state.progressTombstones) {
             if (key !in activeProgKeys) {
                 val (pid, itemKey) = splitScopedKey(key)
+                if (itemKey.startsWith("dispatcharr_dvr:")) continue
                 progress.add(
                     SyncedWatchProgress(
                         profileId = pid,
@@ -366,6 +368,7 @@ class UserSyncRepository(
 
         val activeProgress = ArrayList<PlaybackProgressEntity>()
         for (w in merged.watchProgress) {
+            if (w.itemType == "dispatcharr_dvr" || w.itemKey.startsWith("dispatcharr_dvr:")) continue
             val k = scopedKey(w.profileId, w.itemKey)
             if (w.deleted) {
                 nextProgTombstones[k] = w.updatedAtEpochMs
@@ -558,6 +561,7 @@ class UserSyncRepository(
                 }
             }
             for (w in merged.watchProgress) {
+                if (w.itemType == "dispatcharr_dvr" || w.itemKey.startsWith("dispatcharr_dvr:")) continue
                 if (w.deleted && (w.profileId to w.itemKey) !in mergedProgMap) {
                     db.playbackProgressDao().deleteByKey(w.itemKey, w.profileId)
                 }
@@ -1087,8 +1091,8 @@ class UserSyncRepository(
                 tieBreak = { a, b -> if (a.deleted != b.deleted) (if (a.deleted) a else b) else if (a.sortOrder <= b.sortOrder) a else b },
             )
             val mergedProgress = mergeByKey(
-                local = local.watchProgress,
-                remote = remote.watchProgress,
+                local = local.watchProgress.filterNot { it.itemType == "dispatcharr_dvr" || it.itemKey.startsWith("dispatcharr_dvr:") },
+                remote = remote.watchProgress.filterNot { it.itemType == "dispatcharr_dvr" || it.itemKey.startsWith("dispatcharr_dvr:") },
                 keyOf = { it.profileId to it.itemKey },
                 timestampOf = { it.updatedAtEpochMs },
                 tieBreak = { a, b -> if (a.deleted != b.deleted) (if (a.deleted) a else b) else if (a.positionMs >= b.positionMs) a else b },

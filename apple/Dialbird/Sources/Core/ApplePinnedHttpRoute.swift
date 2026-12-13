@@ -86,10 +86,22 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute {
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         guard let listener = try? NWListener(using: parameters) else { return nil }
         let ready = DispatchSemaphore(value: 0)
+        let readyStateBox = LockedBox<Bool>(false)
+        let signaledBox = LockedBox<Bool>(false)
         listener.stateUpdateHandler = { state in
             switch state {
-            case .ready, .failed, .cancelled:
-                ready.signal()
+            case .ready:
+                readyStateBox.set(true)
+                if signaledBox.get() != true {
+                    signaledBox.set(true)
+                    ready.signal()
+                }
+            case .failed, .cancelled:
+                readyStateBox.set(false)
+                if signaledBox.get() != true {
+                    signaledBox.set(true)
+                    ready.signal()
+                }
             default:
                 break
             }
@@ -97,7 +109,9 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute {
         // Deny any client until the route has installed the authenticated handler.
         listener.newConnectionHandler = { $0.cancel() }
         listener.start(queue: queue)
-        guard ready.wait(timeout: .now() + 2) == .success, let listenerPort = listener.port else {
+        guard ready.wait(timeout: .now() + 2) == .success,
+              readyStateBox.get() == true,
+              let listenerPort = listener.port else {
             listener.cancel()
             return nil
         }
@@ -108,25 +122,29 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute {
         username = UUID().uuidString
         password = UUID().uuidString
         super.init()
-        listener.stateUpdateHandler = nil
-        listener.newConnectionHandler = { [weak self] connection in
-            guard let self, !self.closed, self.flows.count < 4 else {
-                connection.cancel()
-                return
-            }
-            let id = UUID()
-            let flow = ApplePinnedHttpSocketFlow(
-                local: connection,
-                policy: policy,
-                username: Data(self.username.utf8),
-                password: Data(self.password.utf8),
-                queue: queue,
-                didClose: { [weak self] in
-                    _ = self?.flows.removeValue(forKey: id)
+        // Install the authenticated handler synchronously on the listener's own serial queue
+        // so there is no cross-thread data race with NWListener dispatch.
+        queue.sync {
+            listener.stateUpdateHandler = nil
+            listener.newConnectionHandler = { [weak self] connection in
+                guard let self, !self.closed, self.flows.count < 4 else {
+                    connection.cancel()
+                    return
                 }
-            )
-            self.flows[id] = flow
-            flow.start()
+                let id = UUID()
+                let flow = ApplePinnedHttpSocketFlow(
+                    local: connection,
+                    policy: policy,
+                    username: Data(self.username.utf8),
+                    password: Data(self.password.utf8),
+                    queue: queue,
+                    didClose: { [weak self] in
+                        _ = self?.flows.removeValue(forKey: id)
+                    }
+                )
+                self.flows[id] = flow
+                flow.start()
+            }
         }
     }
 
@@ -151,6 +169,12 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute {
 
     deinit {
         listener.cancel()
+        let activeFlows = Array(flows.values)
+        if !activeFlows.isEmpty {
+            queue.async {
+                activeFlows.forEach { $0.stop() }
+            }
+        }
     }
 }
 
@@ -185,36 +209,42 @@ private final class ApplePinnedHttpSocketFlow {
 
     func start() {
         local.start(queue: queue)
-        // Deadline only covers SOCKS and the upstream connect. Large HTTP
-        // responses or an idle live stream do not consume this handshake budget.
-        queue.asyncAfter(deadline: .now() + 18) { [weak self] in
+        // Deadline covers SOCKS negotiation plus full multi-IP failover (5s per endpoint + 4s margin).
+        let handshakeBudgetSec = TimeInterval(max(22, policy.endpoints.count * 5 + 4))
+        queue.asyncAfter(deadline: .now() + handshakeBudgetSec) { [weak self] in
             guard let self, self.remote?.state != .ready else { return }
             self.stop()
         }
-        read(2) { [self] greeting in
-            guard greeting[0] == 5, greeting[1] > 0 else { stop(); return }
-            read(Int(greeting[1])) { [self] methods in
+        read(2) { [weak self] greeting in
+            guard let self else { return }
+            guard greeting[0] == 5, greeting[1] > 0 else { self.stop(); return }
+            self.read(Int(greeting[1])) { [weak self] methods in
+                guard let self else { return }
                 guard methods.contains(2) else {
-                    send([5, 255]) { [self] in stop() }
+                    self.send([5, 255]) { [weak self] in self?.stop() }
                     return
                 }
-                send([5, 2]) { [self] in authenticate() }
+                self.send([5, 2]) { [weak self] in self?.authenticate() }
             }
         }
     }
 
     private func authenticate() {
-        read(2) { [self] header in
-            guard header[0] == 1, Int(header[1]) == username.count else { stop(); return }
-            read(username.count) { [self] suppliedUser in
-                read(1) { [self] length in
-                    guard Int(length[0]) == password.count else { stop(); return }
-                    read(password.count) { [self] suppliedPassword in
-                        guard Data(suppliedUser) == username, Data(suppliedPassword) == password else {
-                            send([1, 1]) { [self] in stop() }
+        read(2) { [weak self] header in
+            guard let self else { return }
+            guard header[0] == 1, Int(header[1]) == self.username.count else { self.stop(); return }
+            self.read(self.username.count) { [weak self] suppliedUser in
+                guard let self else { return }
+                self.read(1) { [weak self] length in
+                    guard let self else { return }
+                    guard Int(length[0]) == self.password.count else { self.stop(); return }
+                    self.read(self.password.count) { [weak self] suppliedPassword in
+                        guard let self else { return }
+                        guard Data(suppliedUser) == self.username, Data(suppliedPassword) == self.password else {
+                            self.send([1, 1]) { [weak self] in self?.stop() }
                             return
                         }
-                        send([1, 0]) { [self] in readConnectRequest() }
+                        self.send([1, 0]) { [weak self] in self?.readConnectRequest() }
                     }
                 }
             }
@@ -222,33 +252,36 @@ private final class ApplePinnedHttpSocketFlow {
     }
 
     private func readConnectRequest() {
-        read(4) { [self] request in
-            guard request[0] == 5, request[1] == 1, request[2] == 0 else { reject(7); return }
+        read(4) { [weak self] request in
+            guard let self else { return }
+            guard request[0] == 5, request[1] == 1, request[2] == 0 else { self.reject(7); return }
             let type = request[3]
             switch type {
             case 1:
-                readDestination(type: type, length: 4)
+                self.readDestination(type: type, length: 4)
             case 3:
-                read(1) { [self] length in
-                    guard length[0] > 0 else { reject(8); return }
-                    readDestination(type: type, length: Int(length[0]))
+                self.read(1) { [weak self] length in
+                    guard let self else { return }
+                    guard length[0] > 0 else { self.reject(8); return }
+                    self.readDestination(type: type, length: Int(length[0]))
                 }
             case 4:
-                readDestination(type: type, length: 16)
+                self.readDestination(type: type, length: 16)
             default:
-                reject(8)
+                self.reject(8)
             }
         }
     }
 
     private func readDestination(type: UInt8, length: Int) {
-        read(length + 2) { [self] bytes in
+        read(length + 2) { [weak self] bytes in
+            guard let self else { return }
             let port = UInt16(bytes[length]) << 8 | UInt16(bytes[length + 1])
-            guard policy.permits(addressType: type, address: Data(bytes.prefix(length)), portNumber: port) else {
-                reject(2)
+            guard self.policy.permits(addressType: type, address: Data(bytes.prefix(length)), portNumber: port) else {
+                self.reject(2)
                 return
             }
-            openEndpoint(at: 0)
+            self.openEndpoint(at: 0)
         }
     }
 
@@ -270,7 +303,8 @@ private final class ApplePinnedHttpSocketFlow {
                 self.connectTimer?.cancel()
                 self.connectTimer = nil
                 connection.stateUpdateHandler = nil
-                self.send([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]) { [self] in
+                self.send([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]) { [weak self] in
+                    guard let self else { return }
                     self.forward(from: self.local, to: connection)
                     self.forward(from: connection, to: self.local)
                 }
@@ -291,44 +325,48 @@ private final class ApplePinnedHttpSocketFlow {
     }
 
     private func read(_ count: Int, then: @escaping ([UInt8]) -> Void) {
-        local.receive(minimumIncompleteLength: count, maximumLength: count) { [self] data, _, _, error in
-            guard !closed, error == nil, let data, data.count == count else { stop(); return }
+        local.receive(minimumIncompleteLength: count, maximumLength: count) { [weak self] data, _, _, error in
+            guard let self else { return }
+            guard !self.closed, error == nil, let data, data.count == count else { self.stop(); return }
             then(Array(data))
         }
     }
 
     private func send(_ bytes: [UInt8], then: @escaping () -> Void) {
-        local.send(content: Data(bytes), completion: .contentProcessed { [self] error in
-            guard !closed, error == nil else { stop(); return }
+        local.send(content: Data(bytes), completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            guard !self.closed, error == nil else { self.stop(); return }
             then()
         })
     }
 
     private func reject(_ code: UInt8) {
-        send([5, code, 0, 1, 0, 0, 0, 0, 0, 0]) { [self] in stop() }
+        send([5, code, 0, 1, 0, 0, 0, 0, 0, 0]) { [weak self] in self?.stop() }
     }
 
     /// The next read waits for downstream send completion, limiting each
     /// direction to one buffered chunk.
     private func forward(from source: NWConnection, to destination: NWConnection) {
         guard !closed else { return }
-        source.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [self] data, _, end, error in
-            guard !closed, error == nil else { stop(); return }
+        source.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, end, error in
+            guard let self else { return }
+            guard !self.closed, error == nil else { self.stop(); return }
             if data == nil && !end {
-                forward(from: source, to: destination)
+                self.forward(from: source, to: destination)
                 return
             }
             destination.send(
                 content: data,
                 contentContext: end ? .finalMessage : .defaultMessage,
                 isComplete: true,
-                completion: .contentProcessed { [self] error in
-                    guard !closed, error == nil else { stop(); return }
+                completion: .contentProcessed { [weak self] error in
+                    guard let self else { return }
+                    guard !self.closed, error == nil else { self.stop(); return }
                     if end {
-                        finishedDirections += 1
-                        if finishedDirections == 2 { stop() }
+                        self.finishedDirections += 1
+                        if self.finishedDirections == 2 { self.stop() }
                     } else {
-                        forward(from: source, to: destination)
+                        self.forward(from: source, to: destination)
                     }
                 }
             )

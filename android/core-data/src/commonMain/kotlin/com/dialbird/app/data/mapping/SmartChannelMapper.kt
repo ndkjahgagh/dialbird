@@ -10,6 +10,7 @@ import com.dialbird.app.player.VerifiedStreamStats
 import com.dialbird.app.sports.MetroRegionConfig
 import com.dialbird.app.sports.UserMarketPrefs
 import com.dialbird.app.data.config.PlatformCrypto
+import com.dialbird.app.data.config.StoredStreamHeaders
 import com.dialbird.app.data.platformNormalizeNfc
 import com.dialbird.app.data.platformNormalizeNfkd
 import kotlinx.datetime.Clock
@@ -49,6 +50,12 @@ data class MappedChannelCandidate(
     val identityKey: String = "",
     val drmScheme: String = "",
     val drmLicenseRef: String = "",
+    /** M3U `tvg-shift` (per entry, else the `#EXTM3U` header default) in minutes; applied as a guide display offset. */
+    val tvgShiftMinutes: Int = 0,
+    /** M3U `catchup-correction` in minutes; applied to archive/catch-up request times. */
+    val catchupCorrectionMinutes: Int = 0,
+    /** Extra per-entry request headers (`Cookie`, `Origin`) from `#EXTVLCOPT`, `cookies=` or `|Cookie=&Origin=` suffixes. */
+    val streamHeaders: Map<String, String> = emptyMap(),
 )
 
 object SmartChannelMapper {
@@ -563,7 +570,10 @@ object SmartChannelMapper {
         val regRegexes = regMetros.map { it to compileCityBoundaryRegexes(it) }
         val orderedMetros = (primMetros + regMetros + all).distinctBy { it.key }
         val precompiled = orderedMetros.map(::precompileMetro)
-        val configured = prefs.primaryMetroKeys.isNotEmpty() || prefs.regionalMetroKeys.isNotEmpty() || prefs.enabledRegions.isNotEmpty()
+        // Only selections that resolve to a known metro count as "configured". Stale or unknown keys (a backup
+        // from another device, or a platform whose sports bundle failed to load and so has no metros) must fall
+        // back to the unconfigured classification instead of hiding every US affiliate.
+        val configured = primMetros.isNotEmpty() || regMetros.isNotEmpty()
         return CompiledMarketMatcher(
             hasSelectedMarkets = configured,
             primaryCallSigns = primCs,
@@ -1266,6 +1276,9 @@ object SmartChannelMapper {
             sortOrder = baseOrder,
             drmScheme = cand.drmScheme,
             drmLicenseRef = cand.drmLicenseRef,
+            tvgShiftMinutes = cand.tvgShiftMinutes.coerceIn(-1440, 1440),
+            catchupCorrectionMinutes = cand.catchupCorrectionMinutes.coerceIn(-1440, 1440),
+            streamHeadersRef = StoredStreamHeaders.encode(cand.streamHeaders),
         )
     }
 
@@ -1358,6 +1371,8 @@ object SmartChannelMapper {
             sortOrder = cand.sortOrder.coerceAtLeast(0),
             drmScheme = cand.drmScheme,
             drmLicenseRef = cand.drmLicenseRef,
+            tvgShiftMinutes = cand.tvgShiftMinutes.coerceIn(-1440, 1440),
+            streamHeadersRef = StoredStreamHeaders.encode(cand.streamHeaders),
         )
     }
 
@@ -1437,27 +1452,39 @@ object SmartChannelMapper {
         return changed
     }
 
+    // Only channels with the same key compete. Strictly better replaces the current
+    // winner so an exact tie keeps the first row in provider order, like a stable sort.
+    private inline fun <T : Any> dedupWinners(
+        rows: List<T>,
+        rank: Comparator<T>,
+        eligibleKey: (T) -> String?,
+    ): Map<String, T> {
+        val best = HashMap<String, T>()
+        for (row in rows) {
+            val key = eligibleKey(row) ?: continue
+            val current = best[key]
+            if (current == null || rank.compare(row, current) < 0) best[key] = row
+        }
+        return best
+    }
+
+    private fun dedupKey(key: String, visibility: String, bucket: String): String? =
+        if ((visibility == "visible" || visibility == "standby") && bucket != "Live Events") key else null
+
     private fun resolveDedupTargetVisibility(
         channelId: String,
         sourceId: String,
-        canonicalKey: String,
         visibility: String,
-        bucket: String,
-        winnerIdsByCanon: Map<String, Pair<String, String>>,
+        winnerId: String?,
+        winnerSourceId: String?,
         sourcesById: Map<String, PlaylistSourceEntity>,
     ): String {
-        if ((visibility != "visible" && visibility != "standby") || bucket == "Live Events") return visibility
-        val winner = winnerIdsByCanon[canonicalKey]
-        val srcMode = sourcesById[sourceId]?.classificationMode
-        return if (winner != null && winner.first != channelId) {
-            if (srcMode == ClassificationMode.CURATED_PASSTHROUGH.name && winner.second == sourceId) {
-                "visible"
-            } else {
-                "standby"
-            }
-        } else {
-            "visible"
-        }
+        if (winnerId == null) return visibility
+        if (winnerId == channelId) return "visible"
+        if (winnerSourceId == sourceId &&
+            sourcesById[sourceId]?.classificationMode == ClassificationMode.CURATED_PASSTHROUGH.name
+        ) return "visible"
+        return "standby"
     }
 
     /**
@@ -1476,27 +1503,22 @@ object SmartChannelMapper {
         preferredIds: Set<String> = emptySet(),
     ): List<ChannelEntity> {
         if (channels.isEmpty()) return emptyList()
-        val winnersByCanon = HashMap<String, Pair<String, String>>()
-        val sortedCandidates = channels.asSequence()
-            .filter { (it.visibility == "visible" || it.visibility == "standby") && it.bucket != "Live Events" }
-            .sortedWith(
-                compareBy<ChannelEntity>(
-                    { if (it.channelId in preferredIds) 0 else 1 },
-                    { sourcesById[it.sourceId]?.priority ?: 100 },
-                    { -it.fpsTier },
-                    { -it.heightPx },
-                    { it.channelNumber ?: Int.MAX_VALUE },
-                    { it.title.uppercase() },
-                ),
-            )
-        for (ch in sortedCandidates) {
-            if (ch.canonicalKey !in winnersByCanon) {
-                winnersByCanon[ch.canonicalKey] = ch.channelId to ch.sourceId
-            }
-        }
+        val winnersByCanon = dedupWinners(
+            channels,
+            compareBy<ChannelEntity>(
+                { if (it.channelId in preferredIds) 0 else 1 },
+                { sourcesById[it.sourceId]?.priority ?: 100 },
+                { -it.fpsTier },
+                { -it.heightPx },
+                { it.channelNumber ?: Int.MAX_VALUE },
+                { it.title.uppercase() },
+            ),
+        ) { dedupKey(it.canonicalKey, it.visibility, it.bucket) }
         return channels.map { ch ->
+            val key = dedupKey(ch.canonicalKey, ch.visibility, ch.bucket)
+            val winner = key?.let(winnersByCanon::get)
             val nextVis = resolveDedupTargetVisibility(
-                ch.channelId, ch.sourceId, ch.canonicalKey, ch.visibility, ch.bucket, winnersByCanon, sourcesById,
+                ch.channelId, ch.sourceId, ch.visibility, winner?.channelId, winner?.sourceId, sourcesById,
             )
             if (nextVis != ch.visibility) ch.copy(visibility = nextVis) else ch
         }
@@ -1530,28 +1552,23 @@ object SmartChannelMapper {
         preferredIds: Set<String> = emptySet(),
     ): List<Pair<String, String>> {
         if (rows.isEmpty()) return emptyList()
-        val winnersByCanon = HashMap<String, Pair<String, String>>()
-        val sortedCandidates = rows.asSequence()
-            .filter { (it.visibility == "visible" || it.visibility == "standby") && it.bucket != "Live Events" }
-            .sortedWith(
-                compareBy<DedupRow>(
-                    { if (it.channelId in preferredIds) 0 else 1 },
-                    { sourcesById[it.sourceId]?.priority ?: 100 },
-                    { -it.fpsTier },
-                    { -it.heightPx },
-                    { it.channelNumber ?: Int.MAX_VALUE },
-                    { it.title.uppercase() },
-                ),
-            )
-        for (row in sortedCandidates) {
-            if (row.canonicalKey !in winnersByCanon) {
-                winnersByCanon[row.canonicalKey] = row.channelId to row.sourceId
-            }
-        }
+        val winnersByCanon = dedupWinners(
+            rows,
+            compareBy<DedupRow>(
+                { if (it.channelId in preferredIds) 0 else 1 },
+                { sourcesById[it.sourceId]?.priority ?: 100 },
+                { -it.fpsTier },
+                { -it.heightPx },
+                { it.channelNumber ?: Int.MAX_VALUE },
+                { it.title.uppercase() },
+            ),
+        ) { dedupKey(it.canonicalKey, it.visibility, it.bucket) }
         val out = ArrayList<Pair<String, String>>()
         for (row in rows) {
+            val key = dedupKey(row.canonicalKey, row.visibility, row.bucket)
+            val winner = key?.let(winnersByCanon::get)
             val nextVis = resolveDedupTargetVisibility(
-                row.channelId, row.sourceId, row.canonicalKey, row.visibility, row.bucket, winnersByCanon, sourcesById,
+                row.channelId, row.sourceId, row.visibility, winner?.channelId, winner?.sourceId, sourcesById,
             )
             if (nextVis != row.visibility) out.add(row.channelId to nextVis)
         }
@@ -1780,11 +1797,13 @@ object SmartChannelMapper {
         limit: Int = 4,
         healthTiers: Map<String, Pair<Int, Int>> = emptyMap(),
         verifiedStats: Map<String, VerifiedStreamStats> = emptyMap(),
+        providerPenalties: Map<String, Int> = emptyMap(),
     ): List<ChannelEntity> {
         val typeMap = sourcesById.mapValues { it.value.sourceType }
         val targetCopyKey = normalizeCopyFallbackKey(target.title)
         val filtered = candidates.filter { cand ->
             cand.channelId != target.channelId && cand.channelId !in triedChannelIds &&
+                ChannelGrouping.allowsAutomaticPeer(target, cand) &&
                 !DispatcharrFailoverPolicy.isRedundantHop(target, cand, typeMap)
         }
         val exactSameSrc = mutableListOf<ChannelEntity>()
@@ -1817,6 +1836,7 @@ object SmartChannelMapper {
 
         val cmp = compareBy<ChannelEntity>(
             { healthTiers[it.channelId]?.first ?: 0 },
+            { providerPenalties[it.sourceId] ?: 0 },
             { sourcesById[it.sourceId]?.priority ?: 100 },
             { -effHeight(it) },
             { -effFps(it) },

@@ -1,5 +1,6 @@
 package com.dialbird.app.windows.desktop
 
+import com.dialbird.app.DialbirdBuildConstants
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancel
@@ -7,9 +8,29 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
 import com.dialbird.app.DialbirdStore
+import com.dialbird.app.ToastAction
+import com.dialbird.app.data.config.ParentalGate
+import com.dialbird.app.data.config.ResolvedPlaybackRequest
+import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.ingest.FileLocalDocumentOpener
 import com.dialbird.app.data.config.PreferencesStore
+import com.dialbird.app.i18n.ComposeResourceStrings
 import com.dialbird.app.i18n.DialbirdLocales
+import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.PlaybackRecoveryPolicy
+import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.shared.ui.generated.resources.Res
+import com.dialbird.shared.ui.generated.resources.cast_reject_dns_blocked
+import com.dialbird.shared.ui.generated.resources.err_external_disclosure_required
+import com.dialbird.shared.ui.generated.resources.err_external_insecure_creds
+import com.dialbird.shared.ui.generated.resources.err_external_invalid_stream
+import com.dialbird.shared.ui.generated.resources.err_external_player_not_found_desktop
+import com.dialbird.shared.ui.generated.resources.err_external_unavailable
+import com.dialbird.shared.ui.generated.resources.external_player_copy_url
+import com.dialbird.shared.ui.generated.resources.external_player_url_copied
+import org.jetbrains.compose.resources.StringResource
+import org.jetbrains.compose.resources.getString
 import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.settings.OssComponent
 import com.dialbird.app.ui.settings.OssLicense
@@ -196,7 +217,13 @@ class WindowsPlatformUiBridge(
     private val playbackEngine: LibMpvPlaybackEngine,
     private val initialDirProvider: () -> File,
     private val prefs: PreferencesStore? = null,
+    private val demoRoot: File? = null,
 ) : PlatformUiBridge, AutoCloseable {
+    override fun createDemoClipFile(): File? = demoRoot?.let { root ->
+        root.mkdirs()
+        File.createTempFile("dialbird-demo-", ".mp4", root)
+    }
+
     private val preferenceWriter = DesktopPreferenceWriter()
     private val diagnosticsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -205,7 +232,7 @@ class WindowsPlatformUiBridge(
         preferenceWriter.close()
     }
 
-    override val versionName: String = "3.4.1"
+    override val versionName: String = DialbirdBuildConstants.VERSION_NAME
 
     @Volatile
     private var volumeFraction: Float =
@@ -307,15 +334,21 @@ class WindowsPlatformUiBridge(
         }
     }.getOrDefault("")
 
-    override fun hasPersistedReadPermission(uriString: String): Boolean {
-        val file = runCatching {
-            if (uriString.startsWith("file:", ignoreCase = true)) File(URI(uriString)) else File(uriString)
-        }.getOrNull() ?: return false
-        return file.exists() && file.canRead()
-    }
+    private val localDocumentGrants = prefs?.let(::DesktopLocalDocumentGrants)
 
-    override fun takePersistableReadPermission(uriString: String): Boolean =
-        hasPersistedReadPermission(uriString)
+    // Same resolution the sync path uses (FileLocalDocumentOpener), so the editor only accepts a
+    // playlist location that sync can actually read: an existing, readable regular file. Only called for
+    // locations the user picked or typed in the source editor.
+    override fun hasPersistedReadPermission(uriString: String): Boolean =
+        FileLocalDocumentOpener.resolveReadableFile(uriString) != null
+
+    // Called when the user saves a picked/typed local playlist: records it as user-chosen so a later backup restore
+    // may reference it (WindowsStorePlatformHost.hasPersistedReadUriPermission only honours recorded references).
+    override fun takePersistableReadPermission(uriString: String): Boolean {
+        if (!hasPersistedReadPermission(uriString)) return false
+        localDocumentGrants?.grant(uriString)
+        return true
+    }
 
     override fun sharePlainText(title: String, text: String): Boolean =
         copyToClipboard(title, text, sensitive = false)
@@ -354,8 +387,146 @@ class WindowsPlatformUiBridge(
         }
     }
 
+    // ==================== D-13: External player (mpv / VLC) ====================
+
+    private suspend fun uiString(res: StringResource): String =
+        getString(ComposeResourceStrings.environmentForTag(localeHost.activeLocaleTag()), res)
+
+    private suspend fun toast(store: DialbirdStore, message: String, action: ToastAction? = null) {
+        withContext(Dispatchers.Main) { store.showToast(message, action) }
+    }
+
+    private fun canHandOffExternally(store: DialbirdStore): Boolean = store.uiState.value.let {
+        !it.isMutationRestricted && ParentalGate.allowsExternalHandoff(it.effectiveParentRules)
+    }
+
+    /** Same gates as Android's MainViewModel: parental / mutation restriction and the one-time disclosure. */
+    private fun externalHandOffGateMessage(store: DialbirdStore): (suspend () -> String)? = when {
+        !canHandOffExternally(store) -> ({ store.strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED) })
+        !DesktopExternalPlayer.DisclosureGate.allows(store.hasAcknowledgedExternalPlayerWarning()) ->
+            ({ uiString(Res.string.err_external_disclosure_required) })
+        else -> null
+    }
+
+    override fun openCurrentStreamInExternalPlayer(store: DialbirdStore) {
+        val gate = externalHandOffGateMessage(store)
+        val transportBlocked = store.uiState.value.singlePlayer.errorCode == PlaybackErrorCode.TRANSPORT_BLOCKED
+        val target = store.activeTarget
+        diagnosticsScope.launch {
+            if (gate != null) {
+                toast(store, gate())
+                return@launch
+            }
+            if (transportBlocked) {
+                toast(store, uiString(Res.string.err_external_insecure_creds))
+                return@launch
+            }
+            val resolved = runSuspendCatching { store.resolveCurrentPlaybackRequestCandidates(target) }.getOrNull()
+            if (store.activeTarget != target) return@launch
+            val unresolved = store.strings.str(VmStringKey.ERR_EXTERNAL_URL_RESOLVE)
+            if (resolved == null || resolved.first.isEmpty()) {
+                if (store.uiState.value.singlePlayer.errorMessage == null) toast(store, unresolved)
+                return@launch
+            }
+            handOffToExternalPlayer(store, resolved.first, resolved.second, unresolved) {
+                store.pauseSinglePlayerIfPlaying()
+            }
+        }
+    }
+
+    override fun openChannelInExternalPlayer(store: DialbirdStore, channel: ChannelEntity) {
+        val gate = externalHandOffGateMessage(store)
+        diagnosticsScope.launch {
+            if (gate != null) {
+                toast(store, gate())
+                return@launch
+            }
+            val unableToOpen = store.strings.str(VmStringKey.ERR_UNABLE_OPEN_CHANNEL)
+            val candidates = runSuspendCatching {
+                val authoritative = store.resolveAuthoritativeChannel(channel)
+                val hydrated = if (authoritative.streamRef.isEmpty()) {
+                    store.dbProvider().channelDao().getById(authoritative.channelId) ?: authoritative
+                } else {
+                    authoritative
+                }
+                if (!store.allowsChannelWithPrefs(hydrated)) return@launch
+                val sp = store.uiState.value.singlePlayer
+                val active = if (sp.isSinglePlayerOpen && sp.activeChannelId == hydrated.channelId) {
+                    store.resolveCurrentPlaybackRequestCandidates(store.activeTarget)?.first
+                } else {
+                    null
+                }
+                (active ?: store.liveRequestCandidates(hydrated)) to hydrated.title
+            }.getOrNull()
+            if (candidates == null || candidates.first.isEmpty()) {
+                toast(store, unableToOpen)
+                return@launch
+            }
+            handOffToExternalPlayer(store, candidates.first, candidates.second, unableToOpen) {}
+        }
+    }
+
+    /**
+     * Materializes the first candidate that passes the sender-side destination checks, then launches the ORIGINAL
+     * upstream URL (with its headers) in mpv/VLC. With no player installed, or if it cannot be started, the user
+     * gets an explicit message plus a "Copy URL" action instead of a silent no-op.
+     */
+    private suspend fun handOffToExternalPlayer(
+        store: DialbirdStore,
+        candidates: List<ResolvedPlaybackRequest>,
+        title: String,
+        unresolvedMessage: String,
+        onLaunched: () -> Unit,
+    ) {
+        var selected: ResolvedPlaybackRequest? = null
+        var lastBlock: DesktopExternalPlayer.Block? = null
+        for (cand in candidates) {
+            val mat = runSuspendCatching { cand.materializeAsync() }.getOrNull() ?: continue
+            val block = DesktopExternalPlayer.validateDestination(mat)
+            if (block == null) {
+                selected = mat
+                break
+            }
+            lastBlock = block
+        }
+        if (selected == null) {
+            toast(
+                store,
+                when (lastBlock) {
+                    DesktopExternalPlayer.Block.INVALID_STREAM -> uiString(Res.string.err_external_invalid_stream)
+                    DesktopExternalPlayer.Block.INSECURE_CREDENTIALS -> uiString(Res.string.err_external_insecure_creds)
+                    DesktopExternalPlayer.Block.BLOCKED_DESTINATION -> uiString(Res.string.cast_reject_dns_blocked)
+                    null -> unresolvedMessage
+                },
+            )
+            return
+        }
+        // Re-check after the (possibly slow) resolve: a parental lock may have engaged meanwhile.
+        externalHandOffGateMessage(store)?.let { msg ->
+            toast(store, msg())
+            return
+        }
+        val player = DesktopExternalPlayer.discover(DesktopExternalPlayer.configuredPath(prefs))
+        val launched = player != null &&
+            DesktopExternalPlayer.launch(DesktopExternalPlayer.buildCommand(player, selected, title))
+        if (launched) {
+            withContext(Dispatchers.Main) { onLaunched() }
+            return
+        }
+        val streamUrl = selected.url.trim()
+        val copiedMessage = uiString(Res.string.external_player_url_copied)
+        val copyAction = ToastAction(label = uiString(Res.string.external_player_copy_url)) {
+            if (copyToClipboard("Dialbird stream URL", streamUrl, sensitive = true)) store.showToast(copiedMessage)
+        }
+        toast(
+            store,
+            uiString(if (player == null) Res.string.err_external_player_not_found_desktop else Res.string.err_external_unavailable),
+            copyAction,
+        )
+    }
+
     override fun readAssetText(assetPath: String): String =
-        readBundledResourceText(assetPath)
+        readBundledResourceText(assetPath).orEmpty()
 
     fun pickDvrFolder(owner: Window? = null): File? {
         if (GraphicsEnvironment.isHeadless()) return null
@@ -401,27 +572,43 @@ class WindowsPlatformUiBridge(
             return runCatching { launcher(uri) }.getOrDefault(false)
         }
 
-        fun readBundledResourceText(assetPath: String): String {
+        /** Classpath prefix for assets shared with Android (copied from android/app/src/main/assets at build time). */
+        internal const val SHARED_ASSET_PREFIX = "dialbird/"
+
+        /**
+         * Reads a bundled text resource (classpath first, then folders next to the packaged executable).
+         * Shared Android assets such as `lan_editor.html` are also looked up under [SHARED_ASSET_PREFIX].
+         * Returns null when the resource is missing or empty so callers can degrade explicitly (for example
+         * the LAN `/editor` route answers 404 and hides its link) instead of serving a blank page.
+         */
+        fun readBundledResourceText(assetPath: String): String? {
             val clean = assetPath.trimStart('/')
-            val fromClasspath = WindowsPlatformUiBridge::class.java.classLoader
-                .getResourceAsStream(clean)
-                ?.bufferedReader(Charsets.UTF_8)
-                ?.use { it.readText() }
-            if (fromClasspath != null) return fromClasspath
+            if (clean.isEmpty()) return null
+            val names = if (clean.startsWith(SHARED_ASSET_PREFIX)) listOf(clean) else listOf(clean, SHARED_ASSET_PREFIX + clean)
+            val loader = WindowsPlatformUiBridge::class.java.classLoader
+            for (name in names) {
+                val fromClasspath = runCatching {
+                    loader.getResourceAsStream(name)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                }.getOrNull()
+                if (!fromClasspath.isNullOrEmpty()) return fromClasspath
+            }
 
             // Packaged app-image fallback next to executable (`licenses/...`, `app/licenses/...`, `Resources/...`, `lib/app/...`)
             val selfDir = ProcessHandle.current().info().command().orElse(null)?.let(::File)?.parentFile
-            listOfNotNull(
-                selfDir?.resolve(clean),
-                selfDir?.resolve("resources")?.resolve(clean),
-                selfDir?.resolve("app")?.resolve(clean),
-                selfDir?.parentFile?.resolve("app")?.resolve(clean),
-                selfDir?.parentFile?.resolve("app")?.resolve("resources")?.resolve(clean),
-                selfDir?.parentFile?.resolve("Resources")?.resolve(clean),
-                selfDir?.parentFile?.resolve("lib")?.resolve("app")?.resolve(clean),
-            ).firstOrNull { it.isFile }?.let { return it.readText(Charsets.UTF_8) }
+            for (name in names) {
+                val fromDisk = listOfNotNull(
+                    selfDir?.resolve(name),
+                    selfDir?.resolve("resources")?.resolve(name),
+                    selfDir?.resolve("app")?.resolve(name),
+                    selfDir?.parentFile?.resolve("app")?.resolve(name),
+                    selfDir?.parentFile?.resolve("app")?.resolve("resources")?.resolve(name),
+                    selfDir?.parentFile?.resolve("Resources")?.resolve(name),
+                    selfDir?.parentFile?.resolve("lib")?.resolve("app")?.resolve(name),
+                ).firstOrNull { it.isFile }?.let { f -> runCatching { f.readText(Charsets.UTF_8) }.getOrNull() }
+                if (!fromDisk.isNullOrEmpty()) return fromDisk
+            }
 
-            return ""
+            return null
         }
     }
 }

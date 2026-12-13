@@ -276,15 +276,14 @@ class Wave6BDesktopOsIntegrationTest {
         }
         val manager = WindowsDisplayAfrManager(backend = fakeBackend, isWindowsHost = { true })
 
-        // Guarded off by default SEAMLESS_ONLY when windowsAfrPrefEnabled = false
+        // SEAMLESS_ONLY (D-15): VOD scope excludes live; see V343DesktopPlayerHooksTest for the seamless policy
         assertFalse(
             manager.updateForPlayback(
                 WindowsDisplayAfrManager.AfrUpdateRequest(
                     afrMode = AfrMode.SEAMLESS_ONLY,
-                    afrScope = AfrScope.ALL,
-                    windowsAfrPrefEnabled = false,
+                    afrScope = AfrScope.VOD_ONLY,
                     videoActive = true,
-                    isLiveStream = false,
+                    isLiveStream = true,
                     videoFpsFloat = 23.976f,
                 ),
             ),
@@ -297,7 +296,6 @@ class Wave6BDesktopOsIntegrationTest {
                 WindowsDisplayAfrManager.AfrUpdateRequest(
                     afrMode = AfrMode.ALWAYS_MATCH,
                     afrScope = AfrScope.VOD_ONLY,
-                    windowsAfrPrefEnabled = false,
                     videoActive = true,
                     isLiveStream = false,
                     videoFpsFloat = 23.976f,
@@ -314,7 +312,6 @@ class Wave6BDesktopOsIntegrationTest {
                 WindowsDisplayAfrManager.AfrUpdateRequest(
                     afrMode = AfrMode.ALWAYS_MATCH,
                     afrScope = AfrScope.VOD_ONLY,
-                    windowsAfrPrefEnabled = false,
                     videoActive = false,
                     isLiveStream = false,
                     videoFpsFloat = 0f,
@@ -548,7 +545,7 @@ class Wave6BDesktopOsIntegrationTest {
             "Desktop classpath must ship LGPL-3.0-GPL-reference.txt",
             cl.getResource("licenses/LGPL-3.0-GPL-reference.txt"),
         )
-        val notices = WindowsPlatformUiBridge.readBundledResourceText("licenses/THIRD-PARTY-NOTICES.txt")
+        val notices = checkNotNull(WindowsPlatformUiBridge.readBundledResourceText("licenses/THIRD-PARTY-NOTICES.txt"))
         assertTrue(notices.contains("LGPL-2.1.txt"))
         assertTrue(notices.contains("LGPL-3.0.txt"))
         assertTrue(notices.contains("LGPL-3.0-GPL-reference.txt"))

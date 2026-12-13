@@ -122,8 +122,10 @@ import coil3.request.crossfade
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.EpgChannelOption
+import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.i18n.LocaleFormatters
@@ -192,14 +194,30 @@ val DialbirdShapeDialog = RoundedCornerShape(16.dp)
 @Composable
 fun rememberMotionEnabled(): Boolean = LocalMotionEnabled.current
 
+/** Share the state across a group of placeholders. Only their draw passes read the animated value. */
+@Composable
+internal fun rememberShimmerProgress(): State<Float>? {
+    if (!rememberMotionEnabled()) return null
+    val transition = rememberInfiniteTransition(label = "shimmer")
+    return transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1250, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "shimmerProgress",
+    )
+}
+
 /** Layout-matched subtle directional shimmer placeholder honoring RTL and reduced motion (0 per-frame shader allocs). */
 @Composable
 fun DialbirdShimmerBox(
     modifier: Modifier = Modifier,
     cornerRadius: Dp = 8.dp,
+    progress: State<Float>? = rememberShimmerProgress(),
 ) {
     val palette = LocalDialbirdColors.current
-    val motionEnabled = rememberMotionEnabled()
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val base = palette.card
     val highlight = palette.cardFocused
@@ -213,7 +231,7 @@ fun DialbirdShimmerBox(
             else -> RoundedCornerShape(cornerRadius)
         }
     }
-    if (!motionEnabled) {
+    if (progress == null) {
         Box(
             modifier.drawWithCache {
                 val sw = 1.dp.toPx()
@@ -231,16 +249,6 @@ fun DialbirdShimmerBox(
         )
         return
     }
-    val transition = rememberInfiniteTransition(label = "shimmer")
-    val progress = transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1250, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "shimmerProgress",
-    )
     Box(
         modifier
             .clip(shape)
@@ -1374,6 +1382,9 @@ fun ChannelContextMenuDialog(
     onAssignCustomGroup: ((String?) -> Unit)? = null,
     onSearchEpgChannels: (suspend (String) -> List<EpgChannelOption>)? = null,
     backupCandidates: List<ChannelEntity> = emptyList(),
+    backupSources: List<PlaylistSourceEntity> = emptyList(),
+    grouping: ChannelGrouping = ChannelGrouping.EMPTY,
+    onEditGrouping: ((ChannelGrouping.Edit) -> Unit)? = null,
     onSetBackupChannelId: ((String?) -> Unit)? = null,
     onCastChannel: (() -> Unit)? = null,
     onOpenExternal: (() -> Unit)?,
@@ -1395,6 +1406,7 @@ fun ChannelContextMenuDialog(
     var backupSearchQuery by rememberSaveable(channel.channelId) { mutableStateOf("") }
     var showBackupPicker by rememberSaveable(channel.channelId) { mutableStateOf(false) }
     val hasActiveOverride = decMode != null || audioMode != null || curAudioOffset != 0 || curOffset != 0 ||
+        (onEditGrouping != null && grouping.isManaged(channel.channelId)) ||
         !pref?.customEpgTvgId.isNullOrBlank() || !pref?.backupChannelId.isNullOrBlank()
     var showAdvancedOverrides by rememberSaveable(channel.channelId) { mutableStateOf(hasActiveOverride) }
     val firstFocus = remember { FocusRequester() }
@@ -1653,9 +1665,18 @@ fun ChannelContextMenuDialog(
 
             if (showAdvancedOverrides) {
                 if (onSetBackupChannelId != null) {
+                    val providerLabel = stringResource(Res.string.guide_ctx_backup_provider)
+                    val providers = remember(backupSources, providerLabel) {
+                        backupProviderNames(backupSources, providerLabel)
+                    }
+                    if (onEditGrouping != null) {
+                        ChannelGroupingControls(
+                            channel, grouping, backupCandidates, backupSources, providers, isRtl, onEditGrouping,
+                        )
+                    }
                     val activeBackupId = pref?.backupChannelId?.trim().orEmpty()
                     val activeBackupCh = remember(activeBackupId, backupCandidates) {
-                        backupCandidates.firstOrNull { it.channelId == activeBackupId }
+                        if (activeBackupId.isBlank()) null else backupCandidates.firstOrNull { it.channelId == activeBackupId }
                     }
                     val rankedBackups by produceState(
                         initialValue = emptyList<ChannelEntity>(),
@@ -1664,6 +1685,7 @@ fun ChannelContextMenuDialog(
                         channel.canonicalKey,
                         channel.sourceId,
                         backupCandidates,
+                        providers,
                         backupSearchQuery,
                     ) {
                         if (!showBackupPicker) {
@@ -1673,32 +1695,25 @@ fun ChannelContextMenuDialog(
                         val q = backupSearchQuery.trim()
                         if (q.isNotEmpty()) delay(120L)
                         value = withContext(Dispatchers.Default) {
-                            backupCandidates
-                                .asSequence()
-                                .filter { it.channelId != channel.channelId }
-                                .filter { q.isEmpty() || it.title.contains(q, ignoreCase = true) || it.callSign.contains(q, ignoreCase = true) }
-                                .sortedWith(
-                                    compareByDescending<ChannelEntity> {
-                                        channel.canonicalKey.isNotBlank() && it.canonicalKey == channel.canonicalKey
-                                    }.thenByDescending {
-                                        it.sourceId != channel.sourceId
-                                    }.thenBy { it.title }
-                                )
-                                .take(12)
-                                .toList()
+                            rankedBackupChannels(channel, backupCandidates, providers, q)
                         }
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = if (activeBackupCh != null) {
-                                stringResource(Res.string.guide_ctx_backup_active, activeBackupCh.title)
-                            } else {
-                                stringResource(Res.string.guide_ctx_backup_auto)
+                            text = when {
+                                activeBackupCh != null -> stringResource(
+                                    Res.string.guide_ctx_backup_active,
+                                    backupChannelLabel(activeBackupCh, providers, isRtl),
+                                )
+                                activeBackupId.isNotEmpty() -> stringResource(
+                                    Res.string.guide_ctx_backup_active, stringResource(Res.string.err_channel_unavailable),
+                                )
+                                else -> stringResource(Res.string.guide_ctx_backup_auto)
                             },
                             color = DialbirdTextMuted,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                         FlowRow(
@@ -1732,7 +1747,7 @@ fun ChannelContextMenuDialog(
                             ) {
                                 rankedBackups.forEach { cand ->
                                     DialbirdActionPill(
-                                        label = cand.title,
+                                        label = backupChannelLabel(cand, providers, isRtl),
                                         selected = cand.channelId == activeBackupId,
                                         accentTint = DialbirdGold,
                                         selectable = true,

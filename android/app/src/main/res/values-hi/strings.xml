@@ -232,6 +232,9 @@
     <string name="err_stream_ended_repeatedly">चैनल स्ट्रीम बार-बार समाप्त हुई — अनुपलब्ध</string>
     <string name="err_replay_finished">रीप्ले समाप्त हुआ</string>
     <string name="err_provider_https_stream">अपने प्रदाता से HTTPS स्ट्रीम URL मांगें।</string>
+    <string name="err_stream_target_blocked">यह स्ट्रीम ब्लॉक कर दी गई, क्योंकि इसने किसी निजी नेटवर्क या असुरक्षित पते तक पहुँचने की कोशिश की।</string>
+    <string name="err_drm_unsupported">यह चैनल DRM सुरक्षा का उपयोग करता है जो इस डिवाइस पर समर्थित नहीं है।</string>
+    <string name="err_player_engine_unavailable">वीडियो प्लेयर शुरू नहीं हो सका। Dialbird को फिर से इंस्टॉल करें या सुनिश्चित करें कि एंटीवायरस ने इसकी प्लेयर फ़ाइलों को क्वारंटाइन नहीं किया है।</string>
     <string name="err_http_refused">प्रदाता ने यह चैनल अस्वीकार कर दिया। अपना स्रोत जाँचें या कोई अन्य फ़ीड आज़माएँ।</string>
     <string name="err_http_not_found">प्रदाता अब इस स्ट्रीम को उसके सहेजे गए पते पर सूचीबद्ध नहीं करता। स्रोत रीफ़्रेश करें।</string>
     <string name="err_http_rate_limit">प्रदाता की कनेक्शन या दर सीमा पूरी हो गई है। कोई स्ट्रीम खाली होने पर पुनः प्रयास करें।</string>
@@ -394,6 +397,7 @@
     <string name="err_backup_plaintext_creds_blocked">क्रेडेंशियल वाले अनएन्क्रिप्टेड बैकअप की अनुमति नहीं है। पासफ़्रेज़ के साथ एन्क्रिप्टेड बैकअप का उपयोग करें।</string>
     <string name="err_backup_invalid_json">बैकअप फ़ाइल मान्य JSON नहीं है या असमर्थित संस्करण का उपयोग करती है।</string>
     <string name="err_limit_autodvr_rules">%1$d Auto-DVR नियमों की अधिकतम सीमा पूरी हो गई है।</string>
+    <string name="dvr_my_teams_none_enabled">अपनी टीमों को ऑटो-रिकॉर्ड करने के लिए मेरी टीमें में कम से कम एक टीम फ़ॉलो करें।</string>
     <string name="err_limit_extra_epg_sources">%1$d अतिरिक्त EPG स्रोतों की अधिकतम सीमा पूरी हो गई है।</string>
     <string name="err_limit_multiview_presets">%1$d Multi-View प्रीसेट की अधिकतम सीमा पूरी हो गई है।</string>
     <string name="cast_reject_dns_blocked">Chromecast स्ट्रीम गंतव्य निजी-नेटवर्क सुरक्षा जाँच में विफल रहा।</string>

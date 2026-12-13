@@ -153,7 +153,7 @@ class PlaybackEngineTilePlayback(
         override val status: SlotPlaybackStatus get() = st?.status ?: SlotPlaybackStatus.IDLE
         override val isConnecting: Boolean get() = st?.isConnecting ?: false
         override val hasError: Boolean get() = st?.status == SlotPlaybackStatus.ERROR
-        override val capacityOwner: Any get() = this
+        override val capacityOwner: Any get() = engine.capacityLeaseOwner(slotIndex) ?: this
     }
 
     override fun getSlot(slotIndex: Int): TileSlot? =

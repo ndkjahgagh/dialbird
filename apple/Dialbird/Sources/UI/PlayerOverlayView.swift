@@ -32,8 +32,10 @@ struct PlayerOverlayView: View {
     @State private var autoSkippedLocalIds: Set<String> = []
     @State private var gestureHudText: String?
     @State private var gestureHudTask: Task<Void, Never>?
+    @State private var osdAutoHideTask: Task<Void, Never>?
     @State private var dragStartBrightness: CGFloat?
-    @State private var dragStartGainPercent: Int?
+    @State private var currentSlotVolume: Float = 1.0
+    @State private var dragStartVolume: Float?
 
     var body: some View {
         let st = model.uiState
@@ -41,6 +43,13 @@ struct PlayerOverlayView: View {
         let activeCues = model.subtitleCues.isEmpty
             ? (model.playbackEngine.slotState(slotId: 0)?.cues ?? [])
             : model.subtitleCues
+        let isMpvNativeSubtitles: Bool = {
+            if model.isMpvActiveOnPrimarySlot { return true }
+            let backend = sp.activeEngineBackend.isEmpty
+                ? (model.playbackEngine.slotState(slotId: 0)?.activeEngineBackend ?? "")
+                : sp.activeEngineBackend
+            return backend.localizedCaseInsensitiveContains("mpv")
+        }()
 
         ZStack {
             Color.black.ignoresSafeArea()
@@ -60,6 +69,7 @@ struct PlayerOverlayView: View {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         showControls = true
                     }
+                    scheduleOsdAutoHide(for: sp)
                 } label: {
                     Color.clear
                         .contentShape(Rectangle())
@@ -70,12 +80,13 @@ struct PlayerOverlayView: View {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         showControls = true
                     }
+                    scheduleOsdAutoHide(for: sp)
                 }
             }
             #endif
 
-            // Subtitle / Closed Captions Overlay (respects subUseMargins)
-            if !activeCues.isEmpty {
+            // Subtitle / Closed Captions Overlay (suppressed when libmpv renders subtitles natively)
+            if !isMpvNativeSubtitles && !activeCues.isEmpty {
                 VStack {
                     Spacer()
                     VStack(spacing: 4) {
@@ -228,7 +239,7 @@ struct PlayerOverlayView: View {
                                 icon: "forward.end.fill"
                             )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.dialbirdPillFocus)
                     }
                     .padding(.horizontal, 24)
                     .padding(.bottom, showControls ? 116 : 36)
@@ -294,6 +305,36 @@ struct PlayerOverlayView: View {
             model.playbackEngine.setSubUseMargins(st.subUseMargins)
             refreshFormatTelemetry(showFormatBadges: st.showFormatBadges)
             startPositionPolling()
+            scheduleOsdAutoHide(for: sp)
+        }
+        .onChange(of: sp.activeChannelId) { _, _ in
+            autoSkippedLocalIds.removeAll()
+        }
+        .onChange(of: sp.title) { _, _ in
+            autoSkippedLocalIds.removeAll()
+        }
+        .onChange(of: showControls) { _, visible in
+            if visible {
+                scheduleOsdAutoHide(for: model.uiState.singlePlayer)
+            } else {
+                osdAutoHideTask?.cancel()
+                osdAutoHideTask = nil
+            }
+        }
+        .onChange(of: sp.isPaused) { _, _ in
+            scheduleOsdAutoHide(for: model.uiState.singlePlayer)
+        }
+        .onChange(of: isScrubbing) { _, _ in
+            scheduleOsdAutoHide(for: model.uiState.singlePlayer)
+        }
+        .onChange(of: showSideGuide) { _, _ in
+            scheduleOsdAutoHide(for: model.uiState.singlePlayer)
+        }
+        .onChange(of: showTracksSheet) { _, _ in
+            scheduleOsdAutoHide(for: model.uiState.singlePlayer)
+        }
+        .onChange(of: showSubSyncBar) { _, _ in
+            scheduleOsdAutoHide(for: model.uiState.singlePlayer)
         }
         .onChange(of: st.subUseMargins) { _, newValue in
             model.playbackEngine.setSubUseMargins(newValue)
@@ -312,10 +353,13 @@ struct PlayerOverlayView: View {
             popupDismissTask?.cancel()
             autoSkipBannerTask?.cancel()
             gestureHudTask?.cancel()
+            osdAutoHideTask?.cancel()
+            TrickplaySpriteCache.shared.clear()
         }
         #if os(tvOS)
         .onPlayPauseCommand {
             model.store.togglePauseSinglePlayer()
+            scheduleOsdAutoHide(for: model.uiState.singlePlayer)
         }
         .onExitCommand {
             if showSideGuide {
@@ -347,7 +391,7 @@ struct PlayerOverlayView: View {
                         .font(.system(size: 26))
                         .foregroundStyle(theme.overlayText)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdFocus(cornerRadius: 16))
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(sp.title)
@@ -426,11 +470,12 @@ struct PlayerOverlayView: View {
                 #if !os(tvOS)
                 if st.supportsHandheldPip && model.playbackEngine.canStartPictureInPicture(slotId: 0) {
                     Button {
+                        scheduleOsdAutoHide(for: sp)
                         model.playbackEngine.togglePictureInPicture(slotId: 0)
                     } label: {
                         DialbirdPill(title: model.loc("player_pip_btn", fallback: "PiP"), icon: "pip.enter")
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdPillFocus)
                 }
                 AirPlayRoutePickerRepresentable()
                     .frame(width: 32, height: 32)
@@ -442,7 +487,7 @@ struct PlayerOverlayView: View {
                     } label: {
                         DialbirdPill(title: model.loc("nav_tv_guide"), isSelected: showSideGuide, icon: "sidebar.right")
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdPillFocus)
                 }
             }
             .padding(18)
@@ -452,12 +497,21 @@ struct PlayerOverlayView: View {
 
             // Bottom Bar
             VStack(spacing: 12) {
-                if isScrubbing,
-                   sp.jellyfinTrickplay != nil,
-                   let tileSpec = model.store.buildActiveJellyfinTrickplayTileSpec(positionMs: Int64(scrubPosMs)) {
+                let activeTrickplaySpec: JellyfinTrickplayTileSpec? = {
+                    guard isScrubbing else { return nil }
+                    let posMs = Int64(scrubPosMs)
+                    if sp.isJellyfinPlayback && sp.jellyfinTrickplay != nil {
+                        return model.buildActiveJellyfinTrickplayTileSpec(positionMs: posMs)
+                    } else if sp.isPlexPlayback {
+                        return model.buildActivePlexSeekPreview(positionMs: posMs)
+                    }
+                    return nil
+                }()
+                if let tileSpec = activeTrickplaySpec {
                     TrickplayTilePreviewView(
                         spec: tileSpec,
-                        timestampMs: Int64(scrubPosMs)
+                        timestampMs: Int64(scrubPosMs),
+                        isPlex: sp.isPlexPlayback
                     )
                     .transition(.opacity)
                 }
@@ -478,6 +532,7 @@ struct PlayerOverlayView: View {
                                         let target = Int64(scrubPosMs)
                                         currentPosMs = target
                                         model.store.seekToSinglePlayer(positionMs: target)
+                                        scheduleOsdAutoHide(for: sp)
                                     }
                                 }
                             )
@@ -499,6 +554,7 @@ struct PlayerOverlayView: View {
                     HStack(spacing: 10) {
                         Button {
                             model.store.togglePauseSinglePlayer()
+                            scheduleOsdAutoHide(for: sp)
                         } label: {
                             DialbirdPill(
                                 title: sp.isPaused ? model.loc("common_play") : model.loc("common_pause"),
@@ -506,36 +562,54 @@ struct PlayerOverlayView: View {
                                 icon: sp.isPaused ? "play.fill" : "pause.fill"
                             )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.dialbirdPillFocus)
 
                         if sp.isLiveStream {
-                            Button { model.store.zapChannel(delta: -1) } label: {
+                            Button {
+                                scheduleOsdAutoHide(for: sp)
+                                model.store.zapChannel(delta: -1)
+                            } label: {
                                 DialbirdPill(title: model.loc("player_ch_down"), icon: "chevron.down")
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(.dialbirdPillFocus)
 
-                            Button { model.store.zapChannel(delta: 1) } label: {
+                            Button {
+                                scheduleOsdAutoHide(for: sp)
+                                model.store.zapChannel(delta: 1)
+                            } label: {
                                 DialbirdPill(title: model.loc("player_ch_up"), icon: "chevron.up")
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(.dialbirdPillFocus)
 
                             if st.lastChannelId != nil {
-                                Button { model.store.recallLastChannel() } label: {
+                                Button {
+                                    scheduleOsdAutoHide(for: sp)
+                                    model.store.recallLastChannel()
+                                } label: {
                                     DialbirdPill(title: model.loc("player_last_ch"), icon: "arrow.uturn.backward")
-                                }.buttonStyle(.plain)
+                                }.buttonStyle(.dialbirdPillFocus)
                             }
 
                             if sp.canStartOverCurrentProgram {
-                                Button { model.store.startOverCurrentProgram() } label: {
+                                Button {
+                                    scheduleOsdAutoHide(for: sp)
+                                    model.store.startOverCurrentProgram()
+                                } label: {
                                     DialbirdPill(title: model.loc("guide_start_over_catchup"), icon: "backward.end.fill")
-                                }.buttonStyle(.plain)
+                                }.buttonStyle(.dialbirdPillFocus)
                             }
                         } else {
-                            Button { model.store.seekRelativeSinglePlayer(deltaMs: -15_000) } label: {
+                            Button {
+                                scheduleOsdAutoHide(for: sp)
+                                model.store.seekRelativeSinglePlayer(deltaMs: -15_000)
+                            } label: {
                                 DialbirdPill(title: "-15s", icon: "gobackward.15")
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(.dialbirdPillFocus)
 
-                            Button { model.store.seekRelativeSinglePlayer(deltaMs: 30_000) } label: {
+                            Button {
+                                scheduleOsdAutoHide(for: sp)
+                                model.store.seekRelativeSinglePlayer(deltaMs: 30_000)
+                            } label: {
                                 DialbirdPill(title: "+30s", icon: "goforward.30")
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(.dialbirdPillFocus)
                         }
 
                         if let activeCh = activeChannel(for: sp, state: st),
@@ -545,25 +619,35 @@ struct PlayerOverlayView: View {
                                 showManualCatchupSheet = true
                             } label: {
                                 DialbirdPill(title: model.loc("catchup_go_back_to_btn"), icon: "clock.arrow.2.circlepath")
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(.dialbirdPillFocus)
                         }
 
                         Button {
+                            scheduleOsdAutoHide(for: sp)
                             model.store.cycleAspectMode()
                         } label: {
-                            DialbirdPill(title: model.loc("player_aspect_pill"), icon: "aspectratio")
-                        }.buttonStyle(.plain)
+                            let aspectLabel: String = {
+                                switch sp.aspectMode {
+                                case .fit: return "Fit"
+                                case .fill: return "Fill"
+                                case .ratio169: return "16:9"
+                                default: return sp.aspectMode.name
+                                }
+                            }()
+                            DialbirdPill(title: model.loc("player_aspect_pill", aspectLabel), icon: "aspectratio")
+                        }.buttonStyle(.dialbirdPillFocus)
 
                         Button {
                             model.store.refreshTrackOptions(slotIndex: 0)
                             showTracksSheet = true
                         } label: {
                             DialbirdPill(title: model.loc("player_audio_tracks"), icon: "captions.bubble")
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(.dialbirdPillFocus)
 
                         if sp.feedOptions.count > 1 {
                             ForEach(Array(sp.feedOptions.enumerated()), id: \.offset) { idx, feed in
                                 Button {
+                                    scheduleOsdAutoHide(for: sp)
                                     model.store.switchFeedInPlayer(feedIndex: Int32(idx))
                                 } label: {
                                     DialbirdPill(
@@ -571,7 +655,7 @@ struct PlayerOverlayView: View {
                                         isSelected: idx == Int(sp.activeFeedIndex)
                                     )
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.dialbirdPillFocus)
                             }
                         }
 
@@ -583,7 +667,7 @@ struct PlayerOverlayView: View {
                                     title: model.loc("player_stream_variants"),
                                     icon: "arrow.triangle.branch"
                                 )
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(.dialbirdPillFocus)
                         }
 
                         let episodes = sp.adjacentEpisodes.isEmpty ? model.store.getAdjacentSeriesEpisodes() : sp.adjacentEpisodes
@@ -595,7 +679,7 @@ struct PlayerOverlayView: View {
                                     title: model.loc("player_episodes"),
                                     icon: "list.number"
                                 )
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(.dialbirdPillFocus)
                         }
 
                         if !sp.jellyfinChapters.isEmpty {
@@ -606,7 +690,7 @@ struct PlayerOverlayView: View {
                                     title: model.loc("player_chapters"),
                                     icon: "bookmark"
                                 )
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(.dialbirdPillFocus)
                         }
 
                         if !sp.subtitleTracks.isEmpty || !sp.isLiveStream {
@@ -620,14 +704,15 @@ struct PlayerOverlayView: View {
                                     isSelected: showSubSyncBar || st.captionStyle.offsetMs != 0,
                                     icon: "timer"
                                 )
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(.dialbirdPillFocus)
                         }
 
                         Button {
+                            scheduleOsdAutoHide(for: sp)
                             model.store.toggleStatsForNerds()
                         } label: {
                             DialbirdPill(title: model.loc("player_stats_for_nerds"), isSelected: st.showStatsForNerds, icon: "chart.bar")
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(.dialbirdPillFocus)
                     }
                 }
             }
@@ -682,7 +767,7 @@ struct PlayerOverlayView: View {
                             .padding(8)
                             .background(RoundedRectangle(cornerRadius: 10).fill(isCur ? theme.overlayCardFocused : theme.overlayPillIdle))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.dialbirdFocus(cornerRadius: 10, focusedScale: 1.02))
                     }
                 }
             }
@@ -1019,11 +1104,11 @@ struct PlayerOverlayView: View {
                     }
                 }
 
-                if sp.isJellyfinPlayback || (sp.isIptvVodPlayback && st.introDbEnabled) {
+                if sp.isJellyfinPlayback || sp.isPlexPlayback || (sp.isIptvVodPlayback && st.introDbEnabled) {
                     Section(model.loc("player_skip_mode_label")) {
                         Picker(model.loc("player_skip_mode_label"), selection: Binding(
                             get: { st.jellyfinSkipMode },
-                            set: { model.store.setJellyfinSkipSegmentMode(mode: $0) }
+                            set: { model.setJellyfinSkipSegmentMode($0) }
                         )) {
                             Text(model.loc("player_skip_mode_off")).tag(JellyfinSkipSegmentMode.off)
                             Text(model.loc("player_skip_mode_prompt")).tag(JellyfinSkipSegmentMode.prompt)
@@ -1234,18 +1319,98 @@ struct PlayerOverlayView: View {
     }
 
     private func matchingPlexStream(track: MediaTrackOption, streams: [PlexMediaStream]) -> PlexMediaStream? {
-        if !track.language.isEmpty {
-            if let langMatch = streams.first(where: {
-                $0.languageCode.caseInsensitiveCompare(track.language) == .orderedSame ||
-                $0.language.caseInsensitiveCompare(track.language) == .orderedSame ||
-                (!track.label.isEmpty && $0.displayTitle.localizedCaseInsensitiveContains(track.label))
-            }) {
-                return langMatch
+        guard !streams.isEmpty else { return nil }
+        if let extId = track.externalStreamId?.int64Value,
+           let direct = streams.first(where: { $0.id == extId }) {
+            return direct
+        }
+
+        let trackLang = track.language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trackTitle = (track.rawLabel.isEmpty ? track.label : track.rawLabel)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let trackLabelLower = track.label.lowercased()
+        let trackMimeLower = track.mimeType.lowercased()
+        let trackStreamIdx = track.streamIndex?.int32Value
+        let trackPosIdx = Int(track.trackIndex)
+
+        var bestStream: PlexMediaStream?
+        var bestScore = Int.min
+
+        for (idx, stream) in streams.enumerated() {
+            var score = 0
+
+            if let trackStreamIdx, let streamIdx = stream.index?.int32Value {
+                score += (trackStreamIdx == streamIdx) ? 55 : -10
+            }
+
+            let sCode = stream.languageCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let sTag = stream.languageTag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let sLang = stream.language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !trackLang.isEmpty {
+                let langMatches =
+                    (!sCode.isEmpty && (sCode == trackLang || sCode.hasPrefix(trackLang) || trackLang.hasPrefix(sCode))) ||
+                    (!sTag.isEmpty && (sTag == trackLang || sTag.hasPrefix(trackLang) || trackLang.hasPrefix(sTag))) ||
+                    (!sLang.isEmpty && (sLang == trackLang || sLang.hasPrefix(trackLang) || trackLang.hasPrefix(sLang)))
+                if langMatches {
+                    score += 30
+                } else if !sCode.isEmpty || !sTag.isEmpty || !sLang.isEmpty {
+                    score -= 25
+                }
+            }
+
+            let codecLower = stream.codec.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !codecLower.isEmpty {
+                let codecMatches = trackMimeLower.contains(codecLower)
+                    || trackLabelLower.contains(codecLower)
+                    || trackTitle.contains(codecLower)
+                    || (codecLower == "eac3" && (trackMimeLower.contains("ec-3") || trackLabelLower.contains("dd+") || trackLabelLower.contains("e-ac-3")))
+                    || (codecLower == "ac3" && (trackMimeLower.contains("ac-3") || trackLabelLower.contains("dolby digital")))
+                    || (codecLower.contains("dts") && trackLabelLower.contains("dts"))
+                    || (codecLower.contains("truehd") && (trackLabelLower.contains("truehd") || trackLabelLower.contains("atmos")))
+                    || (codecLower.contains("pgs") && trackLabelLower.contains("pgs"))
+                    || ((codecLower == "ass" || codecLower == "ssa") && (trackLabelLower.contains("ass") || trackLabelLower.contains("ssa")))
+                    || ((codecLower == "srt" || codecLower == "subrip") && (trackMimeLower.contains("subrip") || trackLabelLower.contains("srt")))
+                if codecMatches {
+                    score += 24
+                }
+            }
+
+            if stream.isAudio && track.channelCount > 0 && stream.channels > 0 {
+                score += (track.channelCount == stream.channels) ? 20 : -15
+            }
+
+            if stream.isSubtitle {
+                score += (track.isForced == stream.forced) ? 18 : -18
+                score += (track.isHearingImpaired == stream.hearingImpaired) ? 14 : -14
+            }
+
+            let sTitle = stream.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let sDisplay = stream.displayTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let sExtended = stream.extendedDisplayTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !trackTitle.isEmpty {
+                if (!sTitle.isEmpty && (sTitle == trackTitle || trackTitle.contains(sTitle) || sTitle.contains(trackTitle))) ||
+                   (!sDisplay.isEmpty && (sDisplay == trackTitle || trackTitle.contains(sDisplay) || sDisplay.contains(trackTitle))) ||
+                   (!sExtended.isEmpty && (sExtended == trackTitle || trackTitle.contains(sExtended) || sExtended.contains(trackTitle))) {
+                    score += 20
+                }
+            }
+
+            if idx == trackPosIdx {
+                score += 5
+            }
+
+            if score > bestScore {
+                bestScore = score
+                bestStream = stream
             }
         }
-        let idx = Int(track.trackIndex)
-        if idx >= 0 && idx < streams.count {
-            return streams[idx]
+
+        if let bestStream, bestScore > 0 {
+            return bestStream
+        }
+        if trackPosIdx >= 0 && trackPosIdx < streams.count {
+            return streams[trackPosIdx]
         }
         return streams.first
     }
@@ -1506,19 +1671,19 @@ struct PlayerOverlayView: View {
                                     showGestureHud(model.loc("player_brightness_hud", Int64((next * 100).rounded())))
                                 }
                             } else {
-                                if dragStartGainPercent == nil {
-                                    dragStartGainPercent = Int(sp.audioGainPercent)
+                                if dragStartVolume == nil {
+                                    dragStartVolume = currentSlotVolume
                                 }
-                                let base = dragStartGainPercent ?? Int(sp.audioGainPercent)
-                                let next = max(100, min(200, base + Int((deltaFraction * 100).rounded())))
-                                let chId = sp.activeChannelId.isEmpty ? nil : sp.activeChannelId
-                                model.setAudioGainPercent(next, channelId: chId)
-                                showGestureHud(model.loc("player_volume_hud", Int64(next)))
+                                let base = dragStartVolume ?? currentSlotVolume
+                                let next = max(0.0, min(1.0, base + Float(deltaFraction)))
+                                currentSlotVolume = next
+                                model.setPrimarySlotVolume(next)
+                                showGestureHud(model.loc("player_volume_hud", Int64((next * 100).rounded())))
                             }
                         }
                         .onEnded { value in
                             dragStartBrightness = nil
-                            dragStartGainPercent = nil
+                            dragStartVolume = nil
                             let dx = value.translation.width
                             let dy = value.translation.height
                             if abs(dx) > 72 && abs(dx) > abs(dy) * 1.5 {
@@ -1546,6 +1711,47 @@ struct PlayerOverlayView: View {
                 .screen
     }
     #endif
+
+    private func scheduleOsdAutoHide(for sp: ActivePlaybackState) {
+        osdAutoHideTask?.cancel()
+        osdAutoHideTask = nil
+        guard showControls,
+              !sp.isPaused,
+              sp.errorMessage == nil,
+              !isScrubbing,
+              !showSideGuide,
+              !showTracksSheet,
+              !showUserAgentPicker,
+              !showManualCatchupSheet,
+              !showVariantsSheet,
+              !showEpisodesSheet,
+              !showChaptersSheet,
+              !showSubSyncBar else {
+            return
+        }
+        osdAutoHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled else { return }
+            let curSp = model.uiState.singlePlayer
+            guard showControls,
+                  !curSp.isPaused,
+                  curSp.errorMessage == nil,
+                  !isScrubbing,
+                  !showSideGuide,
+                  !showTracksSheet,
+                  !showUserAgentPicker,
+                  !showManualCatchupSheet,
+                  !showVariantsSheet,
+                  !showEpisodesSheet,
+                  !showChaptersSheet,
+                  !showSubSyncBar else {
+                return
+            }
+            withAnimation(.easeOut(duration: 0.25)) {
+                showControls = false
+            }
+        }
+    }
 
     private func showGestureHud(_ text: String) {
         gestureHudTask?.cancel()
@@ -1619,8 +1825,8 @@ struct PlayerOverlayView: View {
                     let st = model.uiState
                     let sp = st.singlePlayer
                     if st.jellyfinSkipMode == .autoSkip && !isScrubbing {
-                        if sp.isJellyfinPlayback,
-                           let skipped = model.store.evaluateJellyfinAutoSkipAtPosition(positionMs: pos) {
+                        if sp.isJellyfinPlayback || sp.isPlexPlayback,
+                           let skipped = model.evaluateJellyfinAutoSkipAtPosition(positionMs: pos) {
                             currentPosMs = skipped.endMs
                             triggerAutoSkipBanner(for: skipped)
                         } else if sp.isIptvVodPlayback && st.introDbEnabled,
@@ -1643,15 +1849,59 @@ struct PlayerOverlayView: View {
     }
 }
 
+/// In-memory sprite-sheet cache & redirect-safe non-disk-caching URLSession for Jellyfin Trickplay
+/// and Plex seek previews. Private Plex frames (`spec.sessionOnly == true`) bypass shared memory/disk caches.
+private final class TrickplaySpriteCache {
+    static let shared = TrickplaySpriteCache()
+    private static let maxSheetBytes = 16 * 1024 * 1024
+
+    let session: URLSession = OriginScopedRedirectDelegate.makeEphemeralSession(timeoutIntervalForRequest: 8)
+    private let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 16
+        c.totalCostLimit = 32 * 1024 * 1024
+        return c
+    }()
+
+    private init() {}
+
+    func cachedSheet(forUrl urlString: String) -> UIImage? {
+        cache.object(forKey: urlString as NSString)
+    }
+
+    func storeSheet(_ image: UIImage, forUrl urlString: String) {
+        let cost = ApplePlexArtworkAuthStore.decodedPixelByteCost(for: image)
+        cache.setObject(image, forKey: urlString as NSString, cost: cost)
+    }
+
+    func clear() {
+        cache.removeAllObjects()
+    }
+
+    static func maxAllowedBytes() -> Int {
+        maxSheetBytes
+    }
+}
+
 private struct TrickplayTilePreviewView: View {
     @Environment(\.dialbirdTheme) private var theme
     let spec: JellyfinTrickplayTileSpec
     let timestampMs: Int64
+    var isPlex: Bool = false
 
     @State private var tileImage: UIImage?
-    @State private var loadedSheetUrl: String = ""
+
+    private var previewSize: CGSize {
+        let w: CGFloat = 176
+        if spec.tileWidthPx > 0 && spec.tileHeightPx > 0 {
+            let ratio = max(0.4, min(1.0, CGFloat(spec.tileHeightPx) / CGFloat(spec.tileWidthPx)))
+            return CGSize(width: w, height: (w * ratio).rounded())
+        }
+        return CGSize(width: w, height: 99)
+    }
 
     var body: some View {
+        let size = previewSize
         VStack(spacing: 6) {
             ZStack {
                 RoundedRectangle(cornerRadius: 8)
@@ -1665,7 +1915,7 @@ private struct TrickplayTilePreviewView: View {
                         .foregroundStyle(theme.overlayTextMuted)
                 }
             }
-            .frame(width: 176, height: 99)
+            .frame(width: size.width, height: size.height)
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(theme.overlayBorder, lineWidth: 1))
 
@@ -1676,34 +1926,89 @@ private struct TrickplayTilePreviewView: View {
                 .padding(.vertical, 3)
                 .background(Capsule().fill(theme.overlayCard))
         }
-        .task(id: "\(spec.imageUrl)-\(spec.row)-\(spec.column)") {
+        .task(id: "\(spec.imageUrl)-\(spec.row)-\(spec.column)-\(spec.sessionOnly)") {
             await loadCroppedTile()
         }
     }
 
     private func loadCroppedTile() async {
-        guard let url = URL(string: spec.imageUrl) else { return }
-        var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 8)
-        if !spec.authHeaderValue.isEmpty {
-            req.setValue(spec.authHeaderValue, forHTTPHeaderField: "Authorization")
-        }
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let sheet = UIImage(data: data),
-              let cgSheet = sheet.cgImage else {
+        let trimmed = spec.imageUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty else {
             return
         }
+        if AppleNetworkAddressPolicy.isLoopbackOrMetadataHost(host) {
+            return
+        }
+        if !spec.allowPrivateLan && AppleNetworkAddressPolicy.isPrivateOrLanHost(host) {
+            return
+        }
+
+        if spec.sessionOnly {
+            // Debounce fast scrubs for server-rendered Plex seek frames.
+            do {
+                try await Task.sleep(nanoseconds: 130_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+        }
+
         let cols = max(1, Int(spec.gridColumns))
         let rows = max(1, Int(spec.gridRows))
-        let cellW = cgSheet.width / cols
-        let cellH = cgSheet.height / rows
-        let cropX = min(max(0, Int(spec.column)) * cellW, max(0, cgSheet.width - cellW))
-        let cropY = min(max(0, Int(spec.row)) * cellH, max(0, cgSheet.height - cellH))
-        let rect = CGRect(x: cropX, y: cropY, width: max(1, cellW), height: max(1, cellH))
-        if let cropped = cgSheet.cropping(to: rect) {
-            tileImage = UIImage(cgImage: cropped)
-            loadedSheetUrl = spec.imageUrl
+        let col = max(0, Int(spec.column))
+        let row = max(0, Int(spec.row))
+
+        let sheet: UIImage?
+        if !spec.sessionOnly, let cached = TrickplaySpriteCache.shared.cachedSheet(forUrl: trimmed) {
+            sheet = cached
+        } else {
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+            if !spec.authHeaderValue.isEmpty {
+                req.setValue(spec.authHeaderValue, forHTTPHeaderField: "Authorization")
+            }
+            if isPlex || spec.sessionOnly {
+                if let plexAuth = ApplePlexArtworkAuthStore.shared.tokenHeader(for: url) {
+                    req.setValue(plexAuth.token, forHTTPHeaderField: "X-Plex-Token")
+                }
+            }
+            guard let (data, resp) = try? await TrickplaySpriteCache.shared.session.data(for: req),
+                  !Task.isCancelled,
+                  let http = resp as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  data.count <= TrickplaySpriteCache.maxAllowedBytes() else {
+                return
+            }
+            let decoded: UIImage? = await Task.detached(priority: .utility) {
+                guard let raw = UIImage(data: data) else { return nil }
+                return raw.preparingForDisplay() ?? raw
+            }.value
+            guard !Task.isCancelled, let decodedSheet = decoded else { return }
+            if !spec.sessionOnly {
+                TrickplaySpriteCache.shared.storeSheet(decodedSheet, forUrl: trimmed)
+            }
+            sheet = decodedSheet
         }
+
+        guard !Task.isCancelled, let sheet else { return }
+        if cols == 1 && rows == 1 {
+            tileImage = sheet
+            return
+        }
+        let cropped: UIImage? = await Task.detached(priority: .utility) {
+            guard let cgSheet = sheet.cgImage else { return nil }
+            let cellW = max(1, cgSheet.width / cols)
+            let cellH = max(1, cgSheet.height / rows)
+            let cropX = min(col * cellW, max(0, cgSheet.width - cellW))
+            let cropY = min(row * cellH, max(0, cgSheet.height - cellH))
+            let rect = CGRect(x: cropX, y: cropY, width: cellW, height: cellH)
+            return cgSheet.cropping(to: rect).map { UIImage(cgImage: $0) }
+        }.value
+        guard !Task.isCancelled, let cropped else { return }
+        tileImage = cropped
     }
 }
 

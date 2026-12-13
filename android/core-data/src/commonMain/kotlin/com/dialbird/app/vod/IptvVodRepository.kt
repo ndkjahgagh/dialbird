@@ -1,8 +1,10 @@
 package com.dialbird.app.vod
 
 import com.dialbird.app.data.BoundedLruCache
+import com.dialbird.app.data.config.LocalPlaylistReference
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.config.StoredStreamHeaders
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
@@ -305,6 +307,11 @@ class IptvVodRepository(
             episode?.streamReferer?.ifBlank { item.streamReferer } ?: item.streamReferer,
         )
         if (referer.isNotEmpty()) headers["Referer"] = referer
+        // D-30 parity: M3U per-entry Cookie/Origin, kept only on the entry's own origin.
+        val entryHeaders = StoredStreamHeaders.decode(
+            episode?.streamHeadersRef?.ifBlank { item.streamHeadersRef } ?: item.streamHeadersRef,
+        )
+        headers.putAll(StreamUrlResolver.scopeEntryHeadersToOrigin(entryHeaders, entryStreamUrl = url, targetUrl = url))
         headers.putAll(StreamUrlResolver.safeCustomHeadersForUrl(url, secrets))
         return ResolvedPlaybackRequest(
             url = url,
@@ -333,8 +340,8 @@ class IptvVodRepository(
         }
         val redactionCtx = StreamUrlResolver.buildRedactionContext(source.id, secrets)
         val allowPrivateLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.M3U_PLAYLIST, secrets)
-        val parsed = if (playlistUrl.startsWith("content://", ignoreCase = true)) {
-            val opener = localSourceOpenerInternal ?: throw IOException("Local M3U playlist requires an Android Context")
+        val parsed = if (LocalPlaylistReference.isLocal(playlistUrl)) {
+            val opener = localSourceOpenerInternal ?: throw IOException("Local M3U playlist access is unavailable on this device")
             val stream = opener(playlistUrl)
                 ?: throw IOException("Could not open local M3U playlist")
             stream.use { M3uStreamParser.parseVodOnDemand(it, redactionCtx, allowPrivateLan = allowPrivateLan) }

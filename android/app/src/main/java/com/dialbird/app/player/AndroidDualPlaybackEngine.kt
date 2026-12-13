@@ -329,6 +329,9 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
     override fun hasSlot(slotId: Int): Boolean =
         activeEngineFor(slotId).hasSlot(slotId) || synchronized(stateLock) { fallbackJobs[slotId]?.isActive == true }
 
+    override fun mediaBytesRead(slotId: Int, prepGen: Long): Long? =
+        activeEngineFor(slotId).mediaBytesRead(slotId, prepGen)
+
     override fun hasActivePlayback(): Boolean =
         media3.hasActivePlayback() || mpv.hasActivePlayback()
 
@@ -550,6 +553,14 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
             activeSlotEngines[slotId] == sourceTarget
         }
 
+        // AndroidMedia3TilePlayback allocates directly in the pool, bypassing DualSlotHandle.open.
+        // Accept only an existing Media3 tile when there is no explicit owner for this slot.
+        private fun ownsOutput(slotId: Int): Boolean = synchronized(stateLock) {
+            val owner = activeSlotEngines[slotId]
+            owner == sourceTarget || (owner == null && sourceTarget == DualEngineRoutingPolicy.EngineTarget.MEDIA3 &&
+                media3.slots.value[slotId]?.isMultiView == true)
+        }
+
         override fun onPoolChanged() {
             rebuildUnifiedSlots()
             listeners.forEach { it.onPoolChanged() }
@@ -575,8 +586,15 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
         }
 
         override fun onFirstVideoFrame(slotId: Int, streamUrl: String) {
-            if (!isOwnerForSlot(slotId)) return
+            if (!ownsOutput(slotId)) return
+            rebuildUnifiedSlots()
             listeners.forEach { it.onFirstVideoFrame(slotId, streamUrl) }
+        }
+
+        override fun onVideoStall(slotId: Int, channelId: String) {
+            if (!ownsOutput(slotId)) return
+            rebuildUnifiedSlots()
+            listeners.forEach { it.onVideoStall(slotId, channelId) }
         }
 
         override fun onPlayWhenReadyChanged(slotId: Int, playWhenReady: Boolean) {
@@ -585,7 +603,8 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
         }
 
         override fun onPlaybackStatusChanged(slotId: Int, status: SlotPlaybackStatus) {
-            if (!isOwnerForSlot(slotId)) return
+            if (!ownsOutput(slotId)) return
+            rebuildUnifiedSlots()
             listeners.forEach { it.onPlaybackStatusChanged(slotId, status) }
         }
 
@@ -620,12 +639,14 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
         }
 
         override fun onStreamUnavailable(slotId: Int, errorCode: PlaybackErrorCode, message: String) {
-            if (!isOwnerForSlot(slotId)) return
+            if (!ownsOutput(slotId)) return
             listeners.forEach { it.onStreamUnavailable(slotId, errorCode, message) }
         }
 
         override fun onSlotError(slotId: Int, event: SlotErrorEvent) {
-            if (!isOwnerForSlot(slotId)) return
+            if (!ownsOutput(slotId)) return
+            // The store validates the current generation synchronously in its error listener.
+            rebuildUnifiedSlots()
             if (sourceTarget == DualEngineRoutingPolicy.EngineTarget.MEDIA3 &&
                 maybeTriggerFallbackToMpv(slotId, event)
             ) {

@@ -1,0 +1,13 @@
+<resources>
+    <string name="guide_saved_searches">Buscas salvas</string>
+    <string name="guide_search_name">Nome da busca</string>
+    <string name="guide_search_update">Atualizar busca</string>
+    <string name="guide_search_category">Categoria do programa (opcional)</string>
+    <string name="guide_search_any_time">Qualquer horário</string>
+    <string name="guide_search_weeknights">Seg–sex a partir das 18 h</string>
+    <string name="guide_search_weekends">Fins de semana</string>
+    <string name="guide_search_skip_dvr">Ocultar programas gravados ou com gravação agendada</string>
+    <string name="guide_search_info">Selecione uma busca para executá-la. Salvar não agenda gravações.</string>
+    <string name="guide_search_full">Exclua uma busca antes de salvar outra.</string>
+    <string name="guide_search_error">Não foi possível alterar as buscas salvas.</string>
+</resources>

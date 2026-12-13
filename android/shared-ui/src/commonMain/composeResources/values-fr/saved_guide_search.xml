@@ -1,0 +1,13 @@
+<resources>
+    <string name="guide_saved_searches">Recherches enregistrées</string>
+    <string name="guide_search_name">Nom de la recherche</string>
+    <string name="guide_search_update">Mettre à jour</string>
+    <string name="guide_search_category">Catégorie du programme (facultatif)</string>
+    <string name="guide_search_any_time">Toute heure</string>
+    <string name="guide_search_weeknights">Lun–ven dès 18 h</string>
+    <string name="guide_search_weekends">Week-ends</string>
+    <string name="guide_search_skip_dvr">Masquer les émissions enregistrées ou à enregistrer</string>
+    <string name="guide_search_info">Sélectionnez une recherche pour la lancer. La sauvegarde ne programme aucun enregistrement.</string>
+    <string name="guide_search_full">Supprimez une recherche avant d’en enregistrer une autre.</string>
+    <string name="guide_search_error">Impossible de modifier les recherches enregistrées.</string>
+</resources>

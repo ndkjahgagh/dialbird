@@ -6,6 +6,7 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.coroutines.CancellationException
+import kotlinx.datetime.Clock
 import kotlinx.datetime.Instant
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
@@ -33,12 +34,30 @@ object DispatcharrDvrPermissionPolicy {
         val root = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
             ?: return DispatcharrDvrCapability(authenticated = false, privilege = DispatcharrDvrPrivilege.UNKNOWN)
         val userLevel = root.intOrNull("user_level")
+        // Dispatcharr 0.34.1 uses role limits and a separate Standard-user DVR setting.
+        val privilege = when {
+            userLevel == 0 -> DispatcharrDvrPrivilege.NONE
+            userLevel == 10 && "custom_properties" in root -> DispatcharrDvrPrivilege.MANAGE
+            userLevel == 1 && "custom_properties" in root -> {
+                val properties = root["custom_properties"] as? JsonObject
+                when (properties?.stringOrNull("dvr_access")) {
+                    "manage" -> DispatcharrDvrPrivilege.MANAGE
+                    "none" -> DispatcharrDvrPrivilege.NONE
+                    else -> DispatcharrDvrPrivilege.VIEW
+                }
+            }
+            else -> legacyPrivilege(root, userLevel)
+        }
+        return DispatcharrDvrCapability(authenticated = true, privilege = privilege, userLevel = userLevel)
+    }
+
+    private fun legacyPrivilege(root: JsonObject, userLevel: Int?): DispatcharrDvrPrivilege {
         val isSuperuser = root.booleanOrNull("is_superuser") == true || root.booleanOrNull("is_staff") == true
         val explicitPerm = root.stringOrNull("dvr_permission")
             ?: (root["permissions"] as? JsonObject)?.stringOrNull("dvr")
             ?: (root["permissions"] as? JsonObject)?.stringOrNull("dvr_permission")
 
-        val priv = when (explicitPerm?.trim()?.lowercase()) {
+        return when (explicitPerm?.trim()?.lowercase()) {
             "manage", "admin", "write", "read_write", "full" -> DispatcharrDvrPrivilege.MANAGE
             "view", "read", "readonly", "read_only" -> DispatcharrDvrPrivilege.VIEW
             "none", "deny", "disabled" -> DispatcharrDvrPrivilege.NONE
@@ -65,11 +84,6 @@ object DispatcharrDvrPermissionPolicy {
                 }
             }
         }
-        return DispatcharrDvrCapability(
-            authenticated = true,
-            privilege = priv,
-            userLevel = userLevel,
-        )
     }
 
     fun parseRecordingStatus(raw: String?): DispatcharrRecordingStatus =
@@ -77,7 +91,7 @@ object DispatcharrDvrPermissionPolicy {
             "scheduled", "pending", "queued" -> DispatcharrRecordingStatus.SCHEDULED
             "recording", "active", "in_progress", "running" -> DispatcharrRecordingStatus.RECORDING
             "completed", "finished", "done", "ready", "success" -> DispatcharrRecordingStatus.COMPLETED
-            "failed", "error" -> DispatcharrRecordingStatus.FAILED
+            "failed", "error", "interrupted" -> DispatcharrRecordingStatus.FAILED
             "stopped", "cancelled", "canceled", "aborted" -> DispatcharrRecordingStatus.STOPPED
             else -> DispatcharrRecordingStatus.UNKNOWN
         }
@@ -288,6 +302,22 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         return out
     }
 
+    suspend fun fetchRecordingForPlayback(
+        cfg: DispatcharrConfig,
+        secrets: SourceSecrets,
+        recording: DispatcharrServerRecording,
+        userAgent: String,
+        onTokenRefreshed: suspend (String) -> Unit,
+    ): DispatcharrServerRecording? {
+        val body = executeWithAuthRetry(
+            cfg = cfg, secrets = secrets, url = DispatcharrUrls.recordingDetailUrl(cfg, recording.id),
+            method = "GET", jsonBody = null, userAgent = userAgent, onTokenRefreshed = onTokenRefreshed,
+        )
+        val obj = json.parseToJsonElement(body) as? JsonObject ?: return null
+        return parseRecordingObject(cfg, obj, recording.sourceId, recording.sourceName)
+            ?.takeIf { it.id == recording.id && it.channelId == recording.channelId && it.startEpochSec == recording.startEpochSec }
+    }
+
     suspend fun listRecordings(
         cfg: DispatcharrConfig,
         secrets: SourceSecrets,
@@ -386,7 +416,11 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             put("start_time", formatIsoUtc(startEpochSec))
             put("end_time", formatIsoUtc(safeEnd))
             val cleanTitle = title.trim().take(160)
-            if (cleanTitle.isNotEmpty()) put("title", cleanTitle)
+            if (cleanTitle.isNotEmpty()) {
+                put("title", cleanTitle)
+                // 0.34 stores manual metadata here. A program object would apply server padding again.
+                put("custom_properties", buildJsonObject { put("title", cleanTitle) })
+            }
         }.toString()
 
         try {
@@ -558,11 +592,12 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         return array.mapNotNull { item ->
             val obj = item as? JsonObject ?: return@mapNotNull null
             val id = obj.intOrNull("id") ?: return@mapNotNull null
+            val number = obj["channel_number"] as? JsonPrimitive
             DispatcharrServerChannel(
                 id = id,
                 uuid = obj.stringOrNull("uuid").orEmpty(),
                 channelNumber = obj.stringOrNull("channel_number")
-                    ?: obj.intOrNull("channel_number")?.toString().orEmpty(),
+                    ?: number?.content?.takeIf { it.toDoubleOrNull() != null }?.removeSuffix(".0").orEmpty(),
                 name = obj.stringOrNull("name").orEmpty(),
                 tvgId = obj.stringOrNull("tvg_id").orEmpty(),
             )
@@ -601,20 +636,34 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         val customProps = obj["custom_properties"] as? JsonObject
         val title = obj.stringOrNull("title")
             ?: customProps?.stringOrNull("title")
+            ?: (customProps?.get("program") as? JsonObject)?.stringOrNull("title")
             ?: obj.stringOrNull("name")
             ?: channelName.ifBlank { "Recording #$id" }
         val startEpoch = parseIsoEpochSec(obj.stringOrNull("start_time"))
         val endEpoch = parseIsoEpochSec(obj.stringOrNull("end_time"))
         val statusStr = obj.stringOrNull("status") ?: obj.stringOrNull("state")
-        val status = DispatcharrDvrPermissionPolicy.parseRecordingStatus(statusStr)
+            ?: customProps?.stringOrNull("status")
+        // Dispatcharr creates the task before its worker writes the first status.
+        val status = if (statusStr == null && "task_id" in obj && startEpoch > 0 &&
+            endEpoch > startEpoch && endEpoch > Clock.System.now().epochSeconds
+        ) {
+            DispatcharrRecordingStatus.SCHEDULED
+        } else {
+            DispatcharrDvrPermissionPolicy.parseRecordingStatus(statusStr)
+        }
         val err = obj.stringOrNull("error")
             ?: obj.stringOrNull("error_message")
             ?: customProps?.stringOrNull("error")
+            ?: customProps?.stringOrNull("interrupted_reason")
             ?: ""
-        val rawFile = obj.stringOrNull("file_url")
+        val rawFile = obj.stringOrNull("file_url") ?: customProps?.stringOrNull("file_url")
+        val fileEndpoint = DispatcharrUrls.recordingFileUrl(cfg, id)
         val resolvedFileUrl = when {
+            status == DispatcharrRecordingStatus.STOPPED && (customProps?.longOrNull("bytes_written") ?: 0L) <= 0L -> ""
+            rawFile == "/api/channels/recordings/$id/hls/index.m3u8" ->
+                DispatcharrUrls.recordingDetailUrl(cfg, id) + "hls/index.m3u8"
             !rawFile.isNullOrBlank() && DispatcharrUrls.isExactTokenOrigin(cfg.baseUrl, rawFile) -> rawFile
-            else -> DispatcharrUrls.recordingFileUrl(cfg, id)
+            else -> fileEndpoint
         }
         return DispatcharrServerRecording(
             id = id,

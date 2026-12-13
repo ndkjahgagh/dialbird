@@ -42,7 +42,7 @@ expect open class DialbirdDatabaseCompanionBase()
         PlexOfflineProgressOutboxEntity::class,
         PlexDownloadRuleEntity::class,
     ],
-    version = 10,
+    version = 12,
     exportSchema = true,
 )
 @ConstructedBy(DialbirdDatabaseConstructor::class)
@@ -284,6 +284,32 @@ abstract class DialbirdDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v3.4.3 (D-30): persist M3U `tvg-shift`, `catchup-correction` and per-entry Cookie/Origin headers.
+         * M3U playlist validators are cleared so the next sync re-reads the playlist (instead of a 304) and
+         * back-fills the new columns for existing channels.
+         */
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE `channels` ADD COLUMN `tvgShiftMinutes` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `channels` ADD COLUMN `catchupCorrectionMinutes` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `channels` ADD COLUMN `streamHeadersRef` TEXT NOT NULL DEFAULT ''")
+                connection.execSQL(
+                    "UPDATE `playlist_sources` SET `playlistEtag` = '', `playlistLastModified` = '' " +
+                        "WHERE `sourceType` = 'M3U_PLAYLIST'",
+                )
+            }
+        }
+
+        val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE epg_programs ADD COLUMN feedKey INTEGER NOT NULL DEFAULT 0")
+                // Revalidate the next sync from the body, even if the previous URL returns an ETag.
+                connection.execSQL("UPDATE playlist_sources SET epgEtag = '', epgLastModified = ''")
+                connection.execSQL("UPDATE extra_epg_sources SET etag = ''")
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             RECORDING_MIGRATION,
             SOURCE_CAPABILITIES,
@@ -294,6 +320,8 @@ abstract class DialbirdDatabase : RoomDatabase() {
             MIGRATION_7_8,
             MIGRATION_8_9,
             MIGRATION_9_10,
+            MIGRATION_10_11,
+            MIGRATION_11_12,
         )
 
         internal val CHANNELS_FTS_TRIGGER_NAMES = listOf(

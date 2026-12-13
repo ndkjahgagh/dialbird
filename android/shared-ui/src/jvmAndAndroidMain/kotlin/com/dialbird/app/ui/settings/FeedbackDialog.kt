@@ -1,5 +1,6 @@
 package com.dialbird.app.ui.settings
 
+import com.dialbird.app.DialbirdBuildConstants
 import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
@@ -67,7 +68,7 @@ import java.util.concurrent.TimeUnit
 /** Diagnostics are created from enum values. Arbitrary strings and application logs never enter this buffer. */
 object FeedbackEvents {
     @Volatile
-    var appVersionName: String = "dev"
+    var appVersionName: String = DialbirdBuildConstants.VERSION_NAME
 
     enum class Event { APP_OPENED, PLAYER_RECOVERY, SYNC_COMPLETED, SYNC_FAILED, JELLYFIN_ARTWORK_FAILED }
     enum class ArtworkFailureReason {

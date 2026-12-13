@@ -948,6 +948,39 @@ class DialbirdV340AuditRemediationCoreVmTest {
     }
 
     @Test
+    fun savedGuideFiltersBeforePageLimitAndNeverCreatesATimer() = runBlocking {
+        val now = System.currentTimeMillis() / 1000L
+        val src = PlaylistSourceEntity(
+            id = "saved", name = "Saved guide", sourceType = SourceType.M3U_PLAYLIST.name,
+            classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
+        )
+        val channel = ChannelEntity(
+            channelId = "station", sourceId = src.id, title = "Station", tvgId = "station", tvgIdLower = "station",
+            streamRef = "https://example.invalid/live",
+        )
+        val programs = (1..520).map { n ->
+            EpgProgramEntity(
+                sourceId = src.id, tvgIdLower = "station", title = "Derby $n",
+                normBlob = SmartChannelMapper.normalizeSearchBlob("Derby $n"),
+                startEpochSec = now + n * 60, endEpochSec = now + n * 60 + 60,
+                category = if (n == 520) "Sports" else "News",
+            )
+        }
+        withStore(autoStartStartupLoads = true, seedDb = { db ->
+            db.playlistSourceDao().upsertAll(listOf(src))
+            db.channelDao().insertBatch(listOf(channel))
+            programs.chunked(250).forEach { db.epgProgramDao().insertBatch(it) }
+        }) { store, db, _ ->
+            val owner = withTimeout(5_000) { store.uiState.first { it.visibleChannels.isNotEmpty() } }.activeProfile.id
+            val search = SavedGuideSearch("Weekend game", "derby", category = "sports")
+            assertTrue(store.savedGuideSearches.save(owner, search))
+            assertEquals("Derby 520", store.runSavedGuideSearch(owner, search, limit = 1).single().program.title)
+            assertTrue(store.runSavedGuideSearch("different", search).isEmpty())
+            assertTrue(db.recordingDao().getAll().isEmpty())
+        }
+    }
+
+    @Test
     fun d20_guideLimitFollowsWinningSourceDisplayTimeAndCatchupEligibility() = runBlocking {
         val now = System.currentTimeMillis() / 1000L
         val owner = PlaylistSourceEntity(

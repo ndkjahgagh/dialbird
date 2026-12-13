@@ -81,18 +81,21 @@ internal fun EnabledModulesSettingsCard(
         modifier = cardModifier,
     ) {
         SettingToggleRow(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.PlexModule],
             title = stringResource(Res.string.onboarding_modules_plex_title),
             subtitle = stringResource(Res.string.onboarding_modules_plex_subtitle),
             checked = mods.plex,
             onCheckedChange = { checked -> viewModel.setEnabledAppModules(mods.copy(plex = checked)) },
         )
         SettingToggleRow(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.JellyfinModule],
             title = stringResource(Res.string.onboarding_modules_jellyfin_title),
             subtitle = stringResource(Res.string.onboarding_modules_jellyfin_subtitle),
             checked = mods.jellyfin,
             onCheckedChange = { checked -> viewModel.setEnabledAppModules(mods.copy(jellyfin = checked)) },
         )
         SettingToggleRow(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.LiveModule],
             title = stringResource(Res.string.onboarding_modules_iptv_live_title),
             subtitle = stringResource(Res.string.onboarding_modules_iptv_live_subtitle),
             checked = mods.iptvLive,
@@ -106,6 +109,7 @@ internal fun EnabledModulesSettingsCard(
             onCheckedChange = { checked -> viewModel.setEnabledAppModules(mods.copy(sportsHub = checked)) },
         )
         SettingToggleRow(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.DvrModule],
             title = stringResource(Res.string.onboarding_modules_dvr_title),
             subtitle = stringResource(Res.string.onboarding_modules_dvr_subtitle),
             checked = mods.dvrRecordings,
@@ -113,6 +117,7 @@ internal fun EnabledModulesSettingsCard(
             onCheckedChange = { checked -> viewModel.setEnabledAppModules(mods.copy(dvrRecordings = checked)) },
         )
         SettingToggleRow(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.VodModule],
             title = stringResource(Res.string.onboarding_modules_iptv_vod_title),
             subtitle = stringResource(Res.string.onboarding_modules_iptv_vod_subtitle),
             checked = mods.iptvVod,
@@ -177,7 +182,8 @@ internal fun PlexAvSettingsCard(
                 stringResource(
                     Res.string.settings_plex_status_connected,
                     plex.serverName.ifBlank { stringResource(Res.string.plex_label) },
-                    plex.activeHomeUserTitle.ifBlank { plex.username.ifBlank { "Plex" } },
+                    if (plex.homeSessionLocked) stringResource(Res.string.plex_choose_profile)
+                    else plex.activeHomeUserTitle.ifBlank { plex.username.ifBlank { "Plex" } },
                 )
             } else {
                 stringResource(Res.string.settings_plex_status_disconnected)
@@ -424,7 +430,9 @@ internal fun PlexAvSettingsCard(
         }
 
         // Play Mode Default
-        OptionChipGroup(title = stringResource(Res.string.settings_plex_play_mode_title)) {
+        OptionChipGroup(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.Mode],
+            title = stringResource(Res.string.settings_plex_play_mode_title)) {
             PlexPlaybackMode.entries.forEach { mode ->
                 DialbirdActionPill(
                     label = stringResource(plexPlaybackModeLabelRes(mode)),
@@ -437,7 +445,9 @@ internal fun PlexAvSettingsCard(
         }
 
         // Remote Bitrate Cap
-        OptionChipGroup(title = stringResource(Res.string.settings_plex_remote_cap_title)) {
+        OptionChipGroup(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.Cap],
+            title = stringResource(Res.string.settings_plex_remote_cap_title)) {
             PLEX_REMOTE_CAP_KBPS.forEach { kbps ->
                 DialbirdActionPill(
                     label = if (kbps <= 0) {
@@ -454,7 +464,9 @@ internal fun PlexAvSettingsCard(
         }
 
         // QSV Transcode Cap
-        OptionChipGroup(title = stringResource(Res.string.settings_plex_qsv_cap_title)) {
+        OptionChipGroup(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.Qsv],
+            title = stringResource(Res.string.settings_plex_qsv_cap_title)) {
             PLEX_QSV_CAP_KBPS.forEach { kbps ->
                 DialbirdActionPill(
                     label = stringResource(Res.string.settings_plex_bitrate_mbps, kbps / 1_000),
@@ -468,6 +480,7 @@ internal fun PlexAvSettingsCard(
 
         // Dolby Vision Profile 7 Mode
         OptionChipGroup(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.DolbyVision],
             title = stringResource(Res.string.settings_av_dovi_title),
             subtitle = stringResource(Res.string.settings_av_dovi_subtitle),
         ) {
@@ -489,6 +502,7 @@ internal fun PlexAvSettingsCard(
 
         // TCL eARC Audio Passthrough Codec Toggles
         OptionChipGroup(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.Passthrough],
             title = stringResource(Res.string.settings_av_earc_codecs_title),
             subtitle = stringResource(Res.string.settings_av_earc_codecs_subtitle),
             isRadioGroup = false,
@@ -517,6 +531,7 @@ internal fun PlexAvSettingsCard(
         }
 
         SettingToggleRow(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.TrueHd],
             title = stringResource(Res.string.settings_av_force_truehd_title),
             subtitle = stringResource(Res.string.settings_av_force_truehd_subtitle),
             checked = state.forceTrueHdPassthrough,
@@ -577,6 +592,7 @@ internal fun PlexAvSettingsCard(
         }
 
         SettingToggleRow(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.Ass],
             title = stringResource(Res.string.settings_av_libass_title),
             subtitle = stringResource(Res.string.settings_av_libass_subtitle),
             checked = state.useLibassForAss,
@@ -584,7 +600,9 @@ internal fun PlexAvSettingsCard(
         )
 
         // Preferred Plex Subtitle Policy
-        OptionChipGroup(title = stringResource(Res.string.settings_av_subtitle_policy_title)) {
+        OptionChipGroup(
+            focusRequester = LocalSettingRequesters.current[SettingTarget.Captions],
+            title = stringResource(Res.string.settings_av_subtitle_policy_title)) {
             PlexSubtitlePolicy.entries.forEach { policy ->
                 val labelRes = when (policy) {
                     PlexSubtitlePolicy.CLIENT_SIDE_NEVER_BURN -> Res.string.settings_av_subtitle_never_burn
@@ -665,7 +683,7 @@ internal fun PlexHomeUserSwitcherDialog(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             users.forEachIndexed { index, user ->
-                val isActive = user.uuid == activeUserUuid || (activeUserUuid.isBlank() && user.admin)
+                val isActive = activeUserUuid.isNotBlank() && user.uuid.equals(activeUserUuid, ignoreCase = true)
                 val label = if (user.protected) "${user.title} 🔒" else user.title
                 DialbirdActionPill(
                     label = label,

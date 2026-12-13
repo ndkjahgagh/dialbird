@@ -1,0 +1,10 @@
+<resources>
+    <string name="feed_group_manage">Fusionner ou séparer les flux</string>
+    <string name="feed_group_merged_status">Fusion manuelle</string>
+    <string name="feed_group_split_status">Séparé des flux correspondants</string>
+    <string name="feed_group_reset">Rétablir le regroupement automatique</string>
+    <string name="feed_group_merge">Fusionner · %1$s</string>
+    <string name="feed_group_split">Séparer · %1$s</string>
+    <string name="feed_group_help">La fusion conserve cette chaîne dans le guide et utilise le flux choisi en secours. La séparation crée une ligne pour ce flux. Ces choix concernent uniquement ce profil sur cet appareil. Le flux de secours épinglé reste prioritaire.</string>
+    <string name="feed_group_empty">Aucun flux correspondant à fusionner ou à séparer.</string>
+</resources>

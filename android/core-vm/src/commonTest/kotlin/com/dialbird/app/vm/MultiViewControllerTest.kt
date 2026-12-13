@@ -14,7 +14,9 @@ import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.MultiViewPresetEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.player.FailoverCircuitBreaker
+import com.dialbird.app.player.DeviceMemoryTier
 import com.dialbird.app.player.MultiViewBudget
+import com.dialbird.app.player.MultiViewBudgetPolicy
 import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.StreamFormat
@@ -23,6 +25,8 @@ import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.recording.ProviderQuota
+import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.vm.core.MultiViewPlatform
 import com.dialbird.app.vm.core.MultiViewStore
 import com.dialbird.app.vm.core.PlaybackEngineTilePlayback
@@ -81,17 +85,23 @@ class MultiViewControllerTest {
         val sections = mutableListOf<NavSection>()
         val promoted = mutableListOf<ChannelEntity>()
         val liveRequests = mutableListOf<String>()
+        var playable = emptySet<String>()
+        var mirrorCount = 1
+        override fun xtreamDnsCandidateCount(sourceId: String) = mirrorCount
+        override fun liveRequestAtDnsIndex(channel: ChannelEntity, backupDnsIndex: Int): ResolvedPlaybackRequest? =
+            if (backupDnsIndex == 0) liveRequest(channel)
+            else ResolvedPlaybackRequest("https://mirror.invalid/$backupDnsIndex.ts", "test")
+        var blockedChannelId: String? = null
         override fun isHostForeground() = foreground
         override fun allowsChannelWithPrefs(
             channel: ChannelEntity,
             rules: ParentRules,
             channelPrefs: Map<String, ChannelPrefEntity>,
-        ) = allows
+        ) = allows && channel.channelId != blockedChannelId
         override fun resolveAuthoritativeChannel(channel: ChannelEntity) = channel
-        // Null keeps every tile start on the credentials-unavailable path (no real player needed).
         override fun liveRequest(channel: ChannelEntity): ResolvedPlaybackRequest? {
             liveRequests += channel.channelId
-            return null
+            return if (channel.channelId in playable) ResolvedPlaybackRequest(channel.streamRef, "test") else null
         }
         override fun currentEngineConfig(channelId: String?) = PlayerEngineConfig(audioSyncOffsetMs = 42)
         override fun selectSection(section: NavSection) {
@@ -113,17 +123,33 @@ class MultiViewControllerTest {
         override fun stopCastPlaybackIfMatches(predicate: (ActivePlaybackTarget?) -> Boolean) = Unit
     }
 
-    /** No slots ever exist: getSlot is null and creating one is a test failure. */
+    private class FakeSlot(override val slotIndex: Int, override var currentChannelId: String) : TileSlot {
+        override val isMultiViewMode = true
+        override var prepGen = 1L
+        override val currentStreamUrl get() = "https://x/$currentChannelId.ts"
+        override val currentFormat = StreamFormat.PROGRESSIVE_TS
+        override val preferExtensionAudio = false
+        override val formatFlipAttempted = false
+        override var status = SlotPlaybackStatus.READY
+        override val isConnecting = false
+        override var hasError = false
+        override val capacityOwner: Any = this
+    }
+
     private class FakeTiles : TilePlayback {
+        val slots = mutableMapOf<Int, FakeSlot>()
         val calls = mutableListOf<String>()
         val audioSlots = mutableListOf<Int>()
         val syncOffsets = mutableListOf<Int>()
         val released = mutableListOf<Int>()
         var multiViewReleases = 0
         val caps = mutableListOf<String>()
-        override fun getSlot(slotIndex: Int): TileSlot? = null
+        override fun getSlot(slotIndex: Int): TileSlot? = slots[slotIndex]
         override fun releaseUnusedBeforeAllocate(keepSlots: Set<Int>) { calls += "keep$keepSlots" }
-        override fun stopStream(slot: TileSlot, clearItems: Boolean) = error("no slots in tests")
+        override fun stopStream(slot: TileSlot, clearItems: Boolean) {
+            slots.getValue(slot.slotIndex).prepGen++
+            calls += "stop${slot.slotIndex}"
+        }
         override fun releaseSlot(slotIndex: Int) { released += slotIndex }
         override fun releaseMultiViewSlots() { multiViewReleases++ }
         override fun setFocusedAudioSlot(focusedSlotIndex: Int) { audioSlots += focusedSlotIndex }
@@ -134,14 +160,17 @@ class MultiViewControllerTest {
             preferExtensionAudio: Boolean,
             config: PlayerEngineConfig,
             isLiveContent: Boolean,
-        ): TileSlot = error("no slots in tests")
+        ): TileSlot = slots.getValue(slotIndex)
         override fun playStream(
             slot: TileSlot,
             channelId: String,
             request: ResolvedPlaybackRequest,
             isLive: Boolean,
             forcedFormat: StreamFormat,
-        ) = error("no slots in tests")
+        ) {
+            slots.getValue(slot.slotIndex).currentChannelId = channelId
+            calls += "play${slot.slotIndex}:$channelId:${request.url}"
+        }
         override fun resetSlotRetryFlags(slotIndex: Int) { calls += "reset$slotIndex" }
         override fun updateMultiViewTileVideoCaps(
             layout: String,
@@ -268,6 +297,258 @@ class MultiViewControllerTest {
     )
 
     private fun Env.lastToast() = toasts.state.value?.message
+
+    private fun TestScope.recoveryEnv(): Env {
+        val primary = channel("a").copy(canonicalKey = "lin:news", secondaryNetworkKey = "news")
+        val standby = channel("b", "backup").copy(
+            canonicalKey = primary.canonicalKey, secondaryNetworkKey = "news", visibility = "standby",
+        )
+        val broad = channel("c", "third").copy(
+            canonicalKey = "lin:other", secondaryNetworkKey = "news", visibility = "standby",
+        )
+        val tiles = listOf(channel("healthy"), primary)
+        val sources = listOf(source(), source("backup", max = 1), source("third"))
+        val budget = budget4.copy(accountBySource = sources.associate { it.id to it.id })
+        return env(mvState(tiles, budget = budget).copy(
+            sources = sources, allEnabledChannels = tiles + broad + standby, visibleChannels = tiles,
+        )).also { e ->
+            e.host.playable = setOf("a", "b", "c")
+            tiles.forEachIndexed { index, ch -> e.tiles.slots[index] = FakeSlot(index, ch.channelId) }
+        }
+    }
+
+    private fun Env.failSecondTile(http: Int = 503, generation: Long = tiles.slots.getValue(1).prepGen) {
+        val slot = tiles.slots.getValue(1)
+        c.handleTerminalTileError(slot, generation, slot.currentChannelId, http, "offline", PlaybackErrorCode.UNAVAILABLE)
+    }
+
+    @Test
+    fun oneMirrorThenExactlyOneStandbyRegardlessOfExtraDnsCandidates() = runTest(dispatcher) {
+        val e = recoveryEnv()
+        e.host.mirrorCount = 4
+        e.failSecondTile()
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf("stop1", "play1:a:https://mirror.invalid/1.ts"), e.tiles.calls)
+        e.failSecondTile()
+        assertEquals("b", e.ui.value.multiView.tileChannels[1].channelId)
+        e.failSecondTile()
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf("stop1", "play1:a:https://mirror.invalid/1.ts", "stop1", "play1:b:https://x/b.ts", "stop1"), e.tiles.calls)
+        assertTrue(e.tiles.audioSlots.isEmpty())
+        assertEquals(1L, e.tiles.slots.getValue(0).prepGen)
+    }
+
+    @Test
+    fun layoutChangeKeepsPendingMirrorDeadlineAndNeverRestartsTheFailedOriginal() = runTest(dispatcher) {
+        val e = recoveryEnv()
+        e.host.mirrorCount = 3
+        e.tiles.slots.getValue(1).hasError = true
+        e.failSecondTile()
+        advanceTimeBy(200)
+        e.c.setMultiViewLayout("PIP")
+        advanceTimeBy(149)
+        assertTrue(e.tiles.calls.none { it.startsWith("stop") || it.startsWith("play") })
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(listOf("stop1", "play1:a:https://mirror.invalid/1.ts"), e.tiles.calls.takeLast(2))
+        e.failSecondTile()
+        assertEquals("b", e.ui.value.multiView.tileChannels[1].channelId)
+        assertEquals(1L, e.tiles.slots.getValue(0).prepGen)
+    }
+
+    @Test
+    fun endedTileKeepsItsDelayedReloadOnLayoutChange() = runTest(dispatcher) {
+        val e = recoveryEnv()
+        val slot = e.tiles.slots.getValue(1)
+        slot.status = SlotPlaybackStatus.ENDED
+        e.c.scheduleTileReloadAfterEnd(1, 500L, slot.prepGen, slot.currentChannelId)
+        e.c.setMultiViewLayout("2-split")
+        advanceTimeBy(499)
+        assertTrue(e.tiles.calls.none { it.startsWith("stop") || it.startsWith("play") })
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf("play1:a:https://x/a.ts"), e.tiles.calls.filter { it.startsWith("play") })
+    }
+
+    @Test
+    fun layoutChangeDoesNotLetPendingRecoveryCrossProfileOrChannelChanges() = runTest(dispatcher) {
+        val e = recoveryEnv()
+        e.host.mirrorCount = 2
+        e.failSecondTile()
+        e.c.setMultiViewLayout("PIP")
+        e.ui.update { it.copy(activeProfile = it.activeProfile.copy(id = "other")) }
+        testScheduler.advanceUntilIdle()
+        assertTrue(e.tiles.calls.none { it.startsWith("stop") || it.startsWith("play") })
+        val other = recoveryEnv()
+        other.host.mirrorCount = 2
+        other.failSecondTile()
+        other.c.assignMultiViewChannels(listOf(channel("healthy"), channel("c")))
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf("play1:c:https://x/c.ts"), other.tiles.calls.filter { it.startsWith("play") })
+    }
+
+    @Test
+    fun staleMirrorCallbackCannotStopANewPreparation() = runTest(dispatcher) {
+        val e = recoveryEnv()
+        e.host.mirrorCount = 2
+        e.failSecondTile()
+        e.tiles.slots.getValue(1).prepGen++
+        testScheduler.advanceUntilIdle()
+        assertTrue(e.tiles.calls.isEmpty())
+    }
+
+    @Test
+    fun tileTransportRequiresAffirmativeEvidenceAndRefusesPolicyOrDecoderErrors() {
+        val empty = com.dialbird.app.player.api.SlotErrorEvent(isUnrecognizedFormat = true, emptyHttpResponse = true)
+        assertTrue(empty.recoverableTileTransport(false, 0L))
+        assertFalse(empty.recoverableTileTransport(false, 256L))
+        assertFalse(empty.recoverableTileTransport(false, null))
+        assertFalse(empty.recoverableTileTransport(true, 0L))
+        assertFalse(empty.copy(isDecoderFailure = true).recoverableTileTransport(false, 0L))
+        assertFalse(empty.copy(isBlockedByNetworkPolicy = true).recoverableTileTransport(false, 0L))
+        assertFalse(empty.copy(isDrmUnsupported = true).recoverableTileTransport(false, 0L))
+        for (code in listOf(401, 403, 429, 451, 456, 458, 509)) {
+            assertFalse(empty.copy(httpStatusCode = code).recoverableTileTransport(false, 0L))
+        }
+    }
+
+    @Test
+    fun serverErrorChangesOnlyFailedTileOnceAndKeepsFocusAudioAndSavedSelection() = runTest(dispatcher) {
+        val e = recoveryEnv()
+        e.failSecondTile()
+        val mv = e.ui.value.multiView
+        assertEquals(listOf("healthy", "b"), mv.tileChannels.map { it.channelId })
+        assertEquals(listOf("stop1", "play1:b:https://x/b.ts"), e.tiles.calls)
+        assertTrue(mv.tileErrors.isEmpty())
+        assertEquals(0, mv.focusedTileIndex)
+        assertEquals(0, mv.audioPlayingTileIndex)
+        assertTrue(e.tiles.audioSlots.isEmpty())
+        assertNull(e.platform.savedTiles)
+        // Refresh promotes the standby to visible and offers a third exact peer. No second hop.
+        e.ui.update { state -> state.copy(allEnabledChannels = state.allEnabledChannels.map {
+            when (it.channelId) {
+                "b" -> it.copy(visibility = "visible")
+                "c" -> it.copy(canonicalKey = "lin:news")
+                else -> it
+            }
+        }) }
+        e.c.enforceMultiViewBudgetOnActiveSlots(e.ui.value.multiViewBudget)
+        assertEquals("visible", e.ui.value.multiView.tileChannels[1].visibility)
+        e.failSecondTile()
+        assertEquals(listOf("b"), e.host.liveRequests)
+        assertEquals(listOf("stop1", "play1:b:https://x/b.ts", "stop1"), e.tiles.calls)
+        assertEquals(mapOf(1 to "offline"), e.ui.value.multiView.tileErrors)
+    }
+
+    @Test
+    fun otherTileSwapAndLayoutSaveRestoreOriginalSelectionAfterRecovery() = runTest(dispatcher) {
+        val e = recoveryEnv()
+        val replacement = channel("replacement")
+        e.host.playable += replacement.channelId
+        e.failSecondTile()
+        e.c.swapMultiViewTile(0, replacement)
+        assertEquals(listOf("replacement", "b"), e.ui.value.multiView.tileChannels.map { it.channelId })
+        assertEquals(listOf("replacement", "a"), e.platform.savedTiles)
+        e.c.releaseMultiViewSlotsOnly()
+        e.c.setMultiViewLayout("2-split")
+        assertEquals(listOf("replacement", "a"), e.platform.savedTiles)
+        val restored = env(mvState(), FakePlatform(savedIds = e.platform.savedTiles))
+        restored.c.maybeRestorePendingTiles(e.ui.value.allEnabledChannels + replacement)
+        assertEquals(listOf("replacement", "a"), restored.ui.value.multiView.tileChannels.map { it.channelId })
+    }
+
+    @Test
+    fun unusableFirstStandbyFallsThroughBeforeAnyPlayerStart() = runTest(dispatcher) {
+        for (missingCredentials in listOf(true, false)) {
+            val e = recoveryEnv()
+            if (missingCredentials) e.host.playable -= "b"
+            e.ui.update { state -> state.copy(
+                sources = state.sources.map { if (it.id == "third") it.copy(priority = 2) else it },
+                allEnabledChannels = state.allEnabledChannels.map {
+                    when (it.channelId) {
+                        "b" -> it.copy(streamRef = "https://x/a.ts")
+                        "c" -> it.copy(canonicalKey = "lin:news")
+                        else -> it
+                    }
+                },
+            ) }
+            e.failSecondTile()
+            assertEquals(listOf("b", "c"), e.host.liveRequests)
+            assertEquals(listOf("stop1", "play1:c:https://x/c.ts"), e.tiles.calls)
+            assertEquals("c", e.ui.value.multiView.tileChannels[1].channelId)
+        }
+    }
+
+    @Test
+    fun busyStandbyAccountDoesNotDisplaceRecordingOrSubstituteNetworkMatch() = runTest(dispatcher) {
+        val e = recoveryEnv()
+        val owner = Any()
+        try {
+            assertTrue(StreamCapacity.device.record(owner, ProviderQuota("backup", 1)))
+            e.failSecondTile()
+            assertTrue(StreamCapacity.device.owns(owner))
+            assertTrue(e.host.liveRequests.isEmpty())
+            assertEquals(listOf("stop1"), e.tiles.calls)
+            assertEquals("a", e.ui.value.multiView.tileChannels[1].channelId)
+            assertEquals("offline", e.ui.value.multiView.tileErrors[1])
+        } finally {
+            StreamCapacity.device.release(owner)
+        }
+    }
+
+    @Test
+    fun recoveryRejectsSharedAccountsDisabledSourcesProfileDenialAndAuthErrors() = runTest(dispatcher) {
+        val shared = recoveryEnv()
+        shared.ui.update { it.copy(multiViewBudget = budget4.copy(accountBySource = mapOf("src" to "src", "backup" to "src"))) }
+        val disabled = recoveryEnv()
+        disabled.ui.update { state -> state.copy(sources = state.sources.map { it.copy(enabled = it.id != "backup") }) }
+        val blocked = recoveryEnv().also { it.host.blockedChannelId = "b" }
+        val auth = recoveryEnv()
+        for (e in listOf(shared, disabled, blocked, auth)) {
+            e.failSecondTile(if (e === auth) 403 else 503)
+            assertTrue(e.host.liveRequests.isEmpty())
+            assertEquals(listOf("stop1"), e.tiles.calls)
+            assertEquals("offline", e.ui.value.multiView.tileErrors[1])
+        }
+    }
+
+    @Test
+    fun recoveryHonorsPinnedBackupAndRejectsConflictingGuideCountries() = runTest(dispatcher) {
+        val pinnedElsewhere = recoveryEnv()
+        pinnedElsewhere.ui.update { it.copy(channelPrefs = mapOf("a" to ChannelPrefEntity("a", backupChannelId = "c"))) }
+        val conflict = recoveryEnv()
+        conflict.ui.update { state -> state.copy(
+            multiView = state.multiView.copy(tileChannels = state.multiView.tileChannels.map {
+                if (it.channelId == "a") it.copy(tvgId = "network.us") else it
+            }),
+            allEnabledChannels = state.allEnabledChannels.map {
+                if (it.channelId == "b") it.copy(tvgId = "network.ca") else it
+            },
+        ) }
+        for (e in listOf(pinnedElsewhere, conflict)) {
+            e.failSecondTile()
+            assertTrue(e.host.liveRequests.isEmpty())
+            assertEquals(listOf("stop1"), e.tiles.calls)
+            assertEquals("offline", e.ui.value.multiView.tileErrors[1])
+        }
+        val pinned = recoveryEnv()
+        pinned.ui.update { it.copy(channelPrefs = mapOf("a" to ChannelPrefEntity("a", backupChannelId = "b"))) }
+        pinned.failSecondTile()
+        assertEquals("b", pinned.ui.value.multiView.tileChannels[1].channelId)
+    }
+
+    @Test
+    fun staleErrorAndRecordingHandoffNeverRestartOrStopTile() = runTest(dispatcher) {
+        val e = recoveryEnv()
+        e.failSecondTile(generation = 0L)
+        assertTrue(e.ui.value.multiView.tileErrors.isEmpty())
+        e.ui.update { it.copy(multiView = it.multiView.copy(
+            tileErrors = mapOf(1 to "paused"), tileErrorCodes = mapOf(1 to PlaybackErrorCode.RECORDING_HANDOFF),
+        )) }
+        e.failSecondTile()
+        assertTrue(e.tiles.calls.isEmpty())
+        assertTrue(e.host.liveRequests.isEmpty())
+        assertEquals("paused", e.ui.value.multiView.tileErrors[1])
+    }
 
     @Test
     fun assignStartsFirstTileNowAndStaggersTheRestBy50ms() = runTest(dispatcher) {
@@ -1091,6 +1372,44 @@ class MultiViewControllerTest {
         e.c.swapMultiViewTile(0, chans[2])
         assertEquals(listOf("c", "b"), e.platform.savedTiles)
         e.parent.cancel()
+    }
+
+    @Test
+    fun pipSwapsInBothDirectionsWithoutZoomOrPlayerRestart() = runTest(dispatcher) {
+        val e = recoveryEnv()
+        e.c.setMultiViewLayout("PIP")
+        e.tiles.calls.clear()
+        for (index in listOf(1, 0)) {
+            e.c.swapFocusBetweenTilesZeroRebuffer(index)
+            val mv = e.ui.value.multiView
+            assertEquals(index, mv.primaryTileIndex)
+            assertEquals(index, mv.focusedTileIndex)
+            assertEquals(index, mv.audioPlayingTileIndex)
+            assertEquals(index, e.tiles.audioSlots.last())
+            assertEquals("1+3/$index/2/true", e.tiles.caps.last())
+            assertNull(mv.zoomedTileIndex)
+            assertEquals(listOf("healthy", "a"), mv.tileChannels.map { it.channelId })
+        }
+        e.c.focusAndZoomTileZeroRebuffer(0)
+        e.c.swapFocusBetweenTilesZeroRebuffer(1)
+        assertEquals(1, e.ui.value.multiView.zoomedTileIndex)
+        e.c.clearTileZoomZeroRebuffer()
+        assertNull(e.ui.value.multiView.zoomedTileIndex)
+        assertTrue(e.tiles.calls.isEmpty())
+    }
+
+    @Test
+    fun onePlusThreePrioritizesActualHeroEvenWhenAudioMovesToAnotherTile() = runTest(dispatcher) {
+        val e = env(mvState(tiles = chans, layout = "1+3"))
+        e.c.swapFocusBetweenTilesZeroRebuffer(3)
+        e.c.focusMultiViewTile(1)
+        assertEquals(1, e.tiles.audioSlots.last())
+        assertEquals(3, e.ui.value.multiView.primaryTileIndex)
+        assertEquals("1+3/3/4/true", e.tiles.caps.last())
+        fun cap(slot: Int) = MultiViewBudgetPolicy.computeTileVideoCap("1+3", slot, 3, 4, DeviceMemoryTier.STANDARD)
+        assertEquals(1080, cap(3).maxHeight)
+        assertEquals(720, cap(0).maxHeight)
+        assertEquals(30, cap(0).maxFrameRate)
     }
 
     @Test

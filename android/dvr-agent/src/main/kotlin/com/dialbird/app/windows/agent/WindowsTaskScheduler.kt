@@ -120,6 +120,24 @@ class WindowsTaskScheduler(
         taskName: String,
         wakeToRun: Boolean,
         allowLoopback: Boolean,
+    ): Result<String> = createRecordingTask(recordingId, startEpochMs, null, taskName, wakeToRun, allowLoopback)
+
+    override fun scheduleRecordingWindowTask(
+        recordingId: String,
+        startEpochMs: Long,
+        endEpochMs: Long,
+        taskName: String,
+        wakeToRun: Boolean,
+        allowLoopback: Boolean,
+    ): Result<String> = createRecordingTask(recordingId, startEpochMs, endEpochMs, taskName, wakeToRun, allowLoopback)
+
+    private fun createRecordingTask(
+        recordingId: String,
+        startEpochMs: Long,
+        endEpochMs: Long?,
+        taskName: String,
+        wakeToRun: Boolean,
+        allowLoopback: Boolean,
     ): Result<String> {
         require(isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
         validateTaskName(taskName)
@@ -128,9 +146,8 @@ class WindowsTaskScheduler(
         }
         val resolved = resolveAgentCommand()
         val arguments = buildRecordingArguments(resolved, recordingId, allowLoopback)
-        val boundaryTime = Instant.ofEpochMilli(
-            maxOf(startEpochMs, System.currentTimeMillis() + 1_000L),
-        ).atOffset(ZoneOffset.UTC)
+        val boundaryMs = maxOf(startEpochMs, System.currentTimeMillis() + 1_000L)
+        val boundaryTime = Instant.ofEpochMilli(boundaryMs).atOffset(ZoneOffset.UTC)
             .format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'"))
 
         val triggerXml = """
@@ -145,12 +162,13 @@ class WindowsTaskScheduler(
             command = resolved.command,
             arguments = arguments,
             wakeToRun = wakeToRun,
+            executionTimeLimit = recordingExecutionTimeLimit(boundaryMs, endEpochMs),
         ).map { taskName }
     }
 
     override fun registerLogonRecoveryTask(): Result<String> {
         val resolved = resolveAgentCommand()
-        val cmdArgs = resolved.baseArguments + "--recover"
+        val cmdArgs = resolved.baseArguments + logonAgentModeArgument(paths)
         val triggerXml = """
             <LogonTrigger>
               <Enabled>true</Enabled>
@@ -163,6 +181,9 @@ class WindowsTaskScheduler(
             command = resolved.command,
             arguments = cmdArgs.joinToString(" ") { quoteIfNeeded(it) },
             wakeToRun = false,
+            // --recover resumes interrupted captures and runs due ones in-process until their window ends;
+            // --daemon (portable installs) keeps running for the whole session.
+            executionTimeLimit = UNLIMITED_EXECUTION_TIME,
         ).map { name }
     }
 
@@ -224,6 +245,7 @@ class WindowsTaskScheduler(
         command: String,
         arguments: String,
         wakeToRun: Boolean,
+        executionTimeLimit: String = UNLIMITED_EXECUTION_TIME,
     ): String = """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -254,7 +276,7 @@ class WindowsTaskScheduler(
     <Hidden>false</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>${if (wakeToRun) "true" else "false"}</WakeToRun>
-    <ExecutionTimeLimit>PT12H</ExecutionTimeLimit>
+    <ExecutionTimeLimit>${xmlEscape(executionTimeLimit)}</ExecutionTimeLimit>
     <Priority>7</Priority>
   </Settings>
   <Actions Context="Author">
@@ -272,6 +294,7 @@ class WindowsTaskScheduler(
         command: String,
         arguments: String,
         wakeToRun: Boolean,
+        executionTimeLimit: String,
     ): Result<Unit> {
         validateTaskName(taskName)
         paths.ensureDirectories()
@@ -280,6 +303,7 @@ class WindowsTaskScheduler(
             command = command,
             arguments = arguments,
             wakeToRun = wakeToRun,
+            executionTimeLimit = executionTimeLimit,
         )
         val xmlFile = File(paths.dvrLogsDir, "task-${System.nanoTime()}.xml")
         return try {
@@ -316,6 +340,22 @@ class WindowsTaskScheduler(
 
     companion object {
         const val AGENT_EXE_NAME = "dialbird-dvr-agent.exe"
+
+        /** Task Scheduler `PT0S`: no run-time limit (the agent ends each capture at the recording's endMs). */
+        const val UNLIMITED_EXECUTION_TIME = "PT0S"
+        private const val MIN_EXECUTION_MARGIN_MIN = 60L
+
+        /**
+         * D-52: size the hard-terminate limit to the padded window instead of a fixed PT12H, which killed long
+         * recordings (720 min + padding, or long guide events) with no finalization. The limit is a hang guard
+         * only: window + max(60 min, 25 %). Unknown end (reconcile, updates) means no limit.
+         */
+        internal fun recordingExecutionTimeLimit(boundaryMs: Long, endEpochMs: Long?): String {
+            if (endEpochMs == null) return UNLIMITED_EXECUTION_TIME
+            val windowMin = ((endEpochMs - boundaryMs).coerceAtLeast(0L) + 59_999L) / 60_000L
+            val totalMin = windowMin + maxOf(MIN_EXECUTION_MARGIN_MIN, windowMin / 4)
+            return "PT${totalMin}M"
+        }
         const val PROP_AGENT_EXE_OVERRIDE = "dialbird.dvrAgent.exe"
 
         private val VALID_RECORDING_ID_RE = Regex("^[A-Za-z0-9_-]{1,64}$")

@@ -546,6 +546,7 @@ class JellyfinControllerTest {
     private fun TestScope.mockEnv(
         initial: MainUiState = MainUiState(),
         secrets: FakeSecrets = FakeSecrets(configured),
+        ioDispatcher: kotlinx.coroutines.CoroutineDispatcher = dispatcher,
         handler: (okhttp3.Request, String) -> Response,
     ): Env {
         // Use backgroundScope so active heartbeats never hang runTest teardown if an assertion fails.
@@ -576,7 +577,7 @@ class JellyfinControllerTest {
             toasts = toasts,
             strings = FakeStrings,
             clientFactory = { created++; JellyfinClient(IptvHttpClient(okClient)) },
-            ioDispatcher = dispatcher,
+            ioDispatcher = ioDispatcher,
             mainImmediate = dispatcher,
         )
         return Env(c, ui, host, playback, platform, secrets, toasts) { created }
@@ -732,7 +733,10 @@ class JellyfinControllerTest {
 
     @Test fun flushActiveSessionStops_deliversStoppedReportAndClearsClient() = runTest(dispatcher) {
         val requests = CopyOnWriteArrayList<Pair<String, String>>()
-        val e = mockEnv(initial = configuredUi()) { req, body ->
+        // The stop report goes through OkHttp's own enqueue thread; on the virtual-time test dispatcher the
+        // 2.5 s shutdown withTimeoutOrNull would fire instantly and race that thread. Use a real dispatcher
+        // so the timeout is wall-clock, as in production.
+        val e = mockEnv(initial = configuredUi(), ioDispatcher = Dispatchers.IO) { req, body ->
             requests.add(req.url.encodedPath to body)
             Response.Builder()
                 .request(req)

@@ -1,0 +1,14 @@
+<resources>
+    <string name="plex_watch_history">देखने का इतिहास</string>
+    <string name="home_plex_watch_history">Plex · देखने का इतिहास</string>
+    <string name="plex_collections">संग्रह</string>
+    <string name="plex_no_collections">कोई संग्रह नहीं मिला</string>
+    <string name="plex_track_forced">अनिवार्य</string>
+    <string name="plex_sub_find">सबटाइटल खोजें</string>
+    <string name="plex_sub_confirm">क्या अपने Plex सर्वर पर इस वीडियो में ये सबटाइटल जोड़ें?</string>
+    <string name="plex_sub_unavailable">सबटाइटल की पुष्टि नहीं हो सकी। फिर से कोशिश करने से पहले Plex जाँचें।</string>
+    <string name="plex_split_incomplete">कुछ फ़ाइलें या अवधि उपलब्ध नहीं हैं। केवल चुनी हुई फ़ाइल चलेगी।</string>
+    <string name="plex_current_profile">प्रोफ़ाइल: %1$s</string>
+    <string name="plex_choose_profile">Plex प्रोफ़ाइल चुनें</string>
+    <string name="plex_profile_pin_required">%1$s · पिन ज़रूरी है</string>
+</resources>

@@ -1,0 +1,114 @@
+package com.dialbird.app.windows.agent
+
+import com.dialbird.app.data.config.ModuleGatingPolicy
+import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.data.config.PreferencesStore
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.windows.WindowsPlatformPaths
+import com.dialbird.app.data.windows.WindowsPreferencesStore
+import com.dialbird.app.recording.AutoDvrEvaluationResult
+import com.dialbird.app.recording.AutoDvrRuleEvaluator
+import com.dialbird.app.recording.Recording
+import com.dialbird.app.recording.ScheduledWindowTrim
+import com.dialbird.app.vm.ExternalProfilePolicy
+import com.dialbird.app.vm.ProfileController
+import kotlinx.serialization.json.Json
+import java.util.Locale
+import kotlin.math.abs
+
+/**
+ * D-22: headless Auto-DVR pass for the agent daemon (Android `PeriodicSyncWorker` parity). Without it, rules only
+ * ran while the GUI was open and a sync finished, so a closed app stopped scheduling new airings after the first
+ * batch (at most 5 per rule within 7 days).
+ *
+ * Matches are scheduled through [scheduleFn] (the desktop [WindowsRecordingScheduler] in production), so
+ * conflict, provider-quota, padding-trim and OS-task handling is identical to the GUI's; channel eligibility uses
+ * the active profile's external-request policy (parental rules, hidden channels, profile group/country filters).
+ */
+class DaemonAutoDvrEvaluator(
+    private val paths: WindowsPlatformPaths,
+    private val prefs: PreferencesStore,
+    private val db: DialbirdDatabase,
+    private val scheduleFn: suspend (Recording, Int, Int, List<ScheduledWindowTrim>) -> Unit,
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val parentalProvider: () -> ParentalControls = {
+        ParentalControls((prefs as? WindowsPreferencesStore)?.openParentalStore(paths) ?: prefs)
+    },
+) {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    /** Runs one evaluation; null when DVR is disabled or there is nothing to evaluate. */
+    suspend fun evaluateOnce(): AutoDvrEvaluationResult? {
+        if (!ModuleGatingPolicy.isDvrModuleEnabledInPrefs(prefs)) return null
+        val rules = db.autoDvrRuleDao().getEnabled()
+        if (rules.isEmpty()) return null
+        val channels = db.channelDao().getAllEnabledChannels()
+        if (channels.isEmpty()) return null
+
+        val nowSec = nowMs() / 1000L
+        val allSources = db.playlistSourceDao().getAll()
+        val allSourcesById = allSources.associateBy { it.id }
+        val enabledSourcesById = allSources.filter { it.enabled }.associateBy { it.id }
+        val channelPrefs = db.channelPrefDao().getAll().associateBy { it.channelId }
+        val maxSrcOff = enabledSourcesById.values.maxOfOrNull { abs(it.epgOffsetMinutes.toLong()).coerceAtMost(24L * 60L) } ?: 0L
+        val maxChOff = (channelPrefs.values.maxOfOrNull { abs(it.epgOffsetMinutes.toLong()).coerceAtMost(24L * 60L) } ?: 0L) +
+            (channels.maxOfOrNull { abs(it.tvgShiftMinutes.toLong()) } ?: 0L)
+        val padSec = (maxSrcOff + maxChOff).coerceAtMost(24L * 60L) * 60L
+        val windowEndSec = nowSec + 7L * 86_400L
+
+        val teamAliases = HashMap<String, List<String>>()
+        for (team in db.myTeamDao().getAll()) {
+            val aliases = runCatching { json.decodeFromString<List<String>>(team.aliasesJson) }.getOrDefault(emptyList())
+            val allNames = (listOf(team.displayName, team.shortName) + aliases)
+                .map { it.trim() }
+                .filter { it.length >= 2 }
+                .distinct()
+            if (allNames.isEmpty()) continue
+            for (key in listOf(team.displayName, team.shortName, team.teamKey)) {
+                val k = key.trim().lowercase(Locale.US)
+                if (k.isNotEmpty()) teamAliases[k] = allNames
+            }
+        }
+
+        val policy = ExternalProfilePolicy.load(
+            db,
+            prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID),
+            parentalProvider(),
+        )
+        val (programs, winningSourceByChannelId) = AutoDvrRuleEvaluator.loadBoundedProgramsAndWinners(
+            db = db,
+            rules = rules,
+            channels = channels,
+            channelPrefs = channelPrefs,
+            allSourcesById = allSourcesById,
+            enabledSourcesById = enabledSourcesById,
+            teamAliasesByQuery = teamAliases,
+            windowStartSec = nowSec - padSec,
+            windowEndSec = windowEndSec + padSec,
+        )
+        return AutoDvrRuleEvaluator.evaluateAndSchedule(
+            rules = rules,
+            upcomingPrograms = programs,
+            channels = channels,
+            existingRecordings = db.recordingDao().getAll(),
+            nowSec = nowSec,
+            maxPerRule = 5,
+            channelPrefs = channelPrefs,
+            parentAllows = { ch ->
+                policy.allowsChannelSnapshot(ch, channelPrefs[ch.channelId], allSourcesById[ch.sourceId]?.sourceType)
+            },
+            teamAliasesByQuery = teamAliases,
+            winningSourceByChannelId = winningSourceByChannelId,
+            scheduleWithTrimsFn = scheduleFn,
+        )
+    }
+
+    companion object {
+        /** First pass shortly after the daemon starts (logon), then on this cadence. */
+        const val INITIAL_DELAY_MS = 2L * 60_000L
+        const val INTERVAL_MS = 6L * 60L * 60_000L
+
+        /** Next pass after the guide refresh was deferred by an active capture ([DaemonEpgRefresher.Outcome.BUSY]). */
+        const val BUSY_RETRY_MS = 30L * 60_000L
+    }
+}

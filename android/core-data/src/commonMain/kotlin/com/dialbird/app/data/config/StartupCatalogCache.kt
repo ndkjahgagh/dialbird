@@ -67,6 +67,7 @@ data class CachedChannelProjection(
     val hasCatchup: Boolean = false,
     val catchupDays: Int = 0,
     val sortOrder: Int = 0,
+    val tvgShiftMinutes: Int = 0,
 )
 
 @Serializable
@@ -81,6 +82,7 @@ data class CachedProgramSummary(
     val isLive: Boolean = false,
     val isNew: Boolean = false,
     val displayOffsetSeconds: Long = 0L,
+    val feedKey: Long = 0L,
 )
 
 @OptIn(ExperimentalSerializationApi::class)
@@ -225,6 +227,7 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
                 hasCatchup = ch.hasCatchup,
                 catchupDays = ch.catchupDays,
                 sortOrder = ch.sortOrder,
+                tvgShiftMinutes = ch.tvgShiftMinutes,
             )
         }
         val guideMap = LinkedHashMap<String, List<CachedProgramSummary>>()
@@ -251,6 +254,7 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
                             isLive = p.isLive,
                             isNew = p.isNew,
                             displayOffsetSeconds = p.startEpochSec - p.providerStartEpochSec(),
+                            feedKey = p.feedKey,
                         )
                     }
                 }
@@ -334,6 +338,7 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
                 hasCatchup = c.hasCatchup,
                 catchupDays = c.catchupDays,
                 sortOrder = c.sortOrder,
+                tvgShiftMinutes = c.tvgShiftMinutes.coerceIn(-1440, 1440),
             )
             if (ParentalGate.allowsChannel(entity, effective, channelPrefs[entity.channelId]?.customGroup)) entity else null
         }
@@ -356,6 +361,7 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
                         tvgIdLower = p.tvgIdLower,
                         startEpochSec = rawStart,
                         endEpochSec = rawEnd,
+                        feedKey = p.feedKey,
                         title = p.title,
                         subtitle = p.subtitle,
                         category = p.category,

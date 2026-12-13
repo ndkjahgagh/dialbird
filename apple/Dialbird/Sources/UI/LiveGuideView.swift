@@ -30,9 +30,43 @@ struct AppleGuideProgramSearchSnapshot {
 }
 
 private struct AppleGuideChannelListKey: Equatable {
-    let filters: AppleGuideChannelFilters
+    let channelsDigest: Int
+    let channelsCount: Int
+    let prefsDigest: Int
+    let favoritesDigest: Int
+    let section: String
+    let favoritesOnly: Bool
+    let replaysOnly: Bool
+    let bucket: String?
     let query: String
-    let ftsIds: Set<String>?
+    let ftsDigest: Int
+}
+
+private struct AppleGuideProgramSearchTaskKey: Equatable {
+    let query: String
+    let queryRevision: UInt64
+    let savedSearchName: String?
+    let savedSearchQuery: String?
+    let savedSearchCategory: String?
+    let savedSearchTime: GuideSearchTime?
+    let savedSearchExcludeRecorded: Bool
+    let profileId: String
+    let rulesRestricted: Bool
+    let rulesLockReplays: Bool
+    let epgRevision: Int64
+    let listKey: AppleGuideChannelListKey
+}
+
+private enum AppleGuideTimelineSegment: Identifiable {
+    case gap(id: String, width: CGFloat)
+    case program(id: String, program: EpgProgramEntity, width: CGFloat)
+
+    var id: String {
+        switch self {
+        case .gap(let id, _): return id
+        case .program(let id, _, _): return id
+        }
+    }
 }
 
 private struct ApplePreviewDwellKey: Equatable {
@@ -52,6 +86,9 @@ struct LiveGuideView: View {
     @State private var inspectedProgram: EpgProgramEntity?
     @State private var pendingQuery: String?
     @State private var queryRevision: UInt64 = 0
+    @State private var activeSavedSearch: SavedGuideSearch?
+    @State private var showSavedSearchesSheet = false
+    @State private var showProviderHealthSheet = false
     @State private var programSearchSnapshot: AppleGuideProgramSearchSnapshot?
     @State private var inspectedSearchKey: AppleGuideProgramSearchKey?
     @State private var showChannelOptions = false
@@ -61,7 +98,13 @@ struct LiveGuideView: View {
     @State private var translucentOverlay = false
     @State private var customTitleInput = ""
     @State private var customGroupInput = ""
+    @State private var groupingExpanded = false
+    @State private var groupingSearchQuery = ""
+    @State private var pendingGroupingChoice: AppleChannelGroupingChoice?
+    @State private var pendingGroupingReset = false
+    @State private var gridWindowOffsetSteps = 0
     @State private var cachedChannels: [ChannelEntity] = []
+    @State private var hasComputedChannels = false
     @State private var lastFilterKey: AppleGuideChannelListKey?
     @State private var manuallyStoppedPreviewId: String?
     @FocusState private var focusedChannelId: String?
@@ -78,15 +121,33 @@ struct LiveGuideView: View {
     var body: some View {
         let st = model.uiState
         let query = pendingQuery ?? st.directorySearchQuery
-        let searchKey = programSearchKey(st, query: query)
-        let filterKey = AppleGuideChannelListKey(
-            filters: searchKey.filters,
-            query: searchKey.query,
-            ftsIds: query == st.directorySearchQuery ? st.ftsSearchChannelIds : nil
+        let filterKey = Self.makeListKey(st, query: query)
+        let searchTaskKey = AppleGuideProgramSearchTaskKey(
+            query: query.trimmingCharacters(in: .whitespacesAndNewlines),
+            queryRevision: queryRevision,
+            savedSearchName: activeSavedSearch?.name,
+            savedSearchQuery: activeSavedSearch?.query,
+            savedSearchCategory: activeSavedSearch?.category,
+            savedSearchTime: activeSavedSearch?.time,
+            savedSearchExcludeRecorded: activeSavedSearch?.excludeRecorded ?? false,
+            profileId: st.activeProfile.id,
+            rulesRestricted: st.effectiveParentRules.restricted,
+            rulesLockReplays: st.effectiveParentRules.lockReplays,
+            epgRevision: st.epgRevision,
+            listKey: filterKey
         )
-        let displayed = (lastFilterKey == filterKey) ? cachedChannels : Self.computeFilteredChannels(st, key: filterKey)
-        let eligiblePrograms = Self.eligibleProgramResults(programSearchSnapshot?.results(for: searchKey) ?? [], state: st)
-        let currentInspection = currentInspectedChannel(state: st, displayed: displayed, searchKey: searchKey)
+        let displayed = cachedChannels
+        let eligiblePrograms: [EpgSearchResult] = {
+            guard let snap = programSearchSnapshot,
+                  snap.key.query == searchTaskKey.query,
+                  snap.key.queryRevision == searchTaskKey.queryRevision,
+                  snap.key.profileId == st.activeProfile.id,
+                  snap.key.epgRevision == st.epgRevision else {
+                return []
+            }
+            return Self.eligibleProgramResults(snap.hits, state: st)
+        }()
+        let currentInspection = currentInspectedChannel(state: st, displayed: displayed, query: searchTaskKey.query)
         let selectedChannel = currentInspection ?? displayed.first
         let canShowPreview = canShowInlinePreview(for: st)
         let dwellTargetId: String? = (
@@ -95,7 +156,9 @@ struct LiveGuideView: View {
             !st.singlePlayer.isSinglePlayerOpen &&
             !showCompactInspector &&
             !showChannelOptions &&
-            !showKeypadSheet
+            !showKeypadSheet &&
+            !showSavedSearchesSheet &&
+            !showProviderHealthSheet
         ) ? focusedChannelId.flatMap({ $0 != manuallyStoppedPreviewId ? $0 : nil }) : nil
         let dwellKey = ApplePreviewDwellKey(
             targetChannelId: dwellTargetId,
@@ -188,6 +251,8 @@ struct LiveGuideView: View {
                   !showCompactInspector,
                   !showChannelOptions,
                   !showKeypadSheet,
+                  !showSavedSearchesSheet,
+                  !showProviderHealthSheet,
                   focusedChannelId == ch.channelId,
                   manuallyStoppedPreviewId != ch.channelId,
                   cur.guidePreviewChannelId != ch.channelId else {
@@ -225,7 +290,16 @@ struct LiveGuideView: View {
         .onChange(of: st.isMutationRestricted) { _, restricted in
             if restricted {
                 showChannelOptions = false
+                showSavedSearchesSheet = false
+                activeSavedSearch = nil
             }
+        }
+        .onChange(of: st.activeProfile.id) { _, _ in
+            activeSavedSearch = nil
+            showSavedSearchesSheet = false
+            showProviderHealthSheet = false
+            showChannelOptions = false
+            gridWindowOffsetSteps = 0
         }
         .onDisappear {
             model.store.stopGuidePreview()
@@ -233,17 +307,17 @@ struct LiveGuideView: View {
         .onChange(of: st.directorySearchQuery) { _, storedQuery in
             if pendingQuery == storedQuery { pendingQuery = nil }
         }
-        .onChange(of: searchKey) { _, currentKey in
-            if let inspectedSearchKey, inspectedSearchKey != currentKey {
-                self.inspectedSearchKey = nil
+        .onChange(of: searchTaskKey) { _, _ in
+            if inspectedSearchKey != nil {
+                inspectedSearchKey = nil
                 inspectedChannel = nil
                 inspectedProgram = nil
                 showCompactInspector = false
                 showChannelOptions = false
             }
         }
-        .task(id: searchKey) {
-            await refreshProgramSearch(searchKey)
+        .task(id: searchTaskKey) {
+            await refreshProgramSearch(taskKey: searchTaskKey, savedSearch: activeSavedSearch)
         }
         .background {
             if translucentOverlay {
@@ -253,14 +327,23 @@ struct LiveGuideView: View {
         .sheet(isPresented: $showKeypadSheet) {
             keypadJumpSheet(st)
         }
+        .sheet(isPresented: $showSavedSearchesSheet) {
+            savedGuideSearchSheet(st, currentTerm: query.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        .sheet(isPresented: $showProviderHealthSheet) {
+            providerHealthSheet(st)
+        }
         .task(id: filterKey) {
             let snapshot = st
+            let q = filterKey.query
+            let ftsIds = (query == snapshot.directorySearchQuery) ? snapshot.ftsSearchChannelIds : nil
             let computed = await Task.detached(priority: .userInitiated) {
-                Self.computeFilteredChannels(snapshot, key: filterKey)
+                Self.computeFilteredChannels(snapshot, query: q, ftsIds: ftsIds)
             }.value
             if !Task.isCancelled {
                 cachedChannels = computed
                 lastFilterKey = filterKey
+                hasComputedChannels = true
             }
         }
         .sheet(isPresented: $showCompactInspector) {
@@ -309,7 +392,21 @@ struct LiveGuideView: View {
                             icon: st.tvGuideGridMode ? "rectangle.grid.1x2" : "list.bullet"
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdPillFocus)
+                }
+
+                if !st.effectiveParentRules.restricted && st.sources.contains(where: { $0.enabled }) {
+                    let healthSummary = providerHealthIndicator(st)
+                    Button {
+                        showProviderHealthSheet = true
+                    } label: {
+                        DialbirdPill(
+                            title: healthSummary.label,
+                            isSelected: healthSummary.hasIssue,
+                            icon: healthSummary.icon
+                        )
+                    }
+                    .buttonStyle(.dialbirdPillFocus)
                 }
 
                 Button {
@@ -323,7 +420,7 @@ struct LiveGuideView: View {
                         icon: "rectangle.on.rectangle.angled"
                     )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdPillFocus)
 
                 Button {
                     keypadDigits = ""
@@ -331,14 +428,14 @@ struct LiveGuideView: View {
                 } label: {
                     DialbirdPill(title: model.loc("guide_keypad_jump"), icon: "number")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdPillFocus)
 
                 Button {
                     model.store.syncEpgOnlyNow()
                 } label: {
                     DialbirdPill(title: model.loc("common_refresh"), icon: "arrow.clockwise")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdPillFocus)
             }
 
             HStack(spacing: 10) {
@@ -352,11 +449,40 @@ struct LiveGuideView: View {
                 .focused($isSearchFieldFocused)
                 .dialbirdTextFieldStyle()
 
-                if !query.isEmpty {
+                if !query.isEmpty || activeSavedSearch != nil {
                     Button(model.loc("common_clear")) {
+                        activeSavedSearch = nil
                         setSearchQuery("")
                     }
                     .buttonStyle(.bordered)
+                }
+
+                if model.canUseSavedGuideSearches {
+                    Button {
+                        showSavedSearchesSheet = true
+                    } label: {
+                        DialbirdPill(
+                            title: model.loc("guide_saved_searches"),
+                            isSelected: activeSavedSearch != nil,
+                            icon: "bookmark.fill"
+                        )
+                    }
+                    .buttonStyle(.dialbirdPillFocus)
+
+                    if let saved = activeSavedSearch {
+                        Button {
+                            activeSavedSearch = nil
+                            queryRevision &+= 1
+                            programSearchSnapshot = nil
+                        } label: {
+                            DialbirdPill(
+                                title: "\(saved.name) · \(model.loc("common_reset"))",
+                                isSelected: true,
+                                icon: "xmark.circle"
+                            )
+                        }
+                        .buttonStyle(.dialbirdPillFocus)
+                    }
                 }
 
                 Button {
@@ -368,7 +494,7 @@ struct LiveGuideView: View {
                         icon: "star.fill"
                     )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdPillFocus)
 
                 if st.activeSection == .tvGuide {
                     Button {
@@ -380,7 +506,7 @@ struct LiveGuideView: View {
                             icon: "clock.arrow.circlepath"
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdPillFocus)
                 }
             }
 
@@ -391,7 +517,7 @@ struct LiveGuideView: View {
                     } label: {
                         DialbirdPill(title: model.loc("guide_show_all_channels"), isSelected: st.selectedBucket == nil)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdPillFocus)
 
                     ForEach(st.buckets, id: \.self) { bucket in
                         Button {
@@ -399,7 +525,7 @@ struct LiveGuideView: View {
                         } label: {
                             DialbirdPill(title: bucket, isSelected: st.selectedBucket == bucket)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.dialbirdPillFocus)
                     }
                 }
             }
@@ -438,8 +564,9 @@ struct LiveGuideView: View {
     @ViewBuilder
     private func epgTimeGridPane(_ channels: [ChannelEntity], programMatches: [EpgSearchResult], state st: MainUiState, selectedId: String?) -> some View {
         let nowSec = Int64(Date().timeIntervalSince1970)
-        let windowStart = (nowSec / 1800) * 1800
         let slotSeconds: Int64 = 1800
+        let baseWindowStart = (nowSec / slotSeconds) * slotSeconds
+        let windowStart = baseWindowStart + Int64(gridWindowOffsetSteps) * slotSeconds
         let slotCount = 6
         let slotWidth: CGFloat = 170
         let windowEnd = windowStart + Int64(slotCount) * slotSeconds
@@ -450,6 +577,39 @@ struct LiveGuideView: View {
             channelListPane(channels, programMatches: programMatches, state: st, selectedId: selectedId)
         } else {
             VStack(spacing: 0) {
+                // Time-window navigation controls beyond the 3-hour viewport
+                HStack(spacing: 8) {
+                    Button {
+                        gridWindowOffsetSteps = max(-336, gridWindowOffsetSteps - 4)
+                    } label: {
+                        DialbirdPill(title: model.loc("guide_time_jump_minus_2h"), icon: "chevron.left")
+                    }
+                    .buttonStyle(.dialbirdPillFocus)
+
+                    Button {
+                        gridWindowOffsetSteps = 0
+                    } label: {
+                        DialbirdPill(title: model.loc("common_now"), isSelected: gridWindowOffsetSteps == 0, icon: "clock")
+                    }
+                    .buttonStyle(.dialbirdPillFocus)
+
+                    Button {
+                        gridWindowOffsetSteps = min(336, gridWindowOffsetSteps + 4)
+                    } label: {
+                        DialbirdPill(title: model.loc("guide_time_jump_plus_2h"), icon: "chevron.right")
+                    }
+                    .buttonStyle(.dialbirdPillFocus)
+
+                    Spacer()
+
+                    Text(DialbirdTimeFormatter.formatDateAndTime(epochMs: windowStart * 1000, use24Hour: st.use24HourTime, timeZone: tz))
+                        .font(DialbirdTheme.font(12, weight: .semibold))
+                        .foregroundStyle(theme.textMuted)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(theme.drawer.overlay(alignment: .bottom) { Divider().overlay(theme.cardDivider) })
+
                 if !programMatches.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 10) {
@@ -475,7 +635,7 @@ struct LiveGuideView: View {
                                     .background(theme.drawer)
                                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.dialbirdFocus(cornerRadius: 10))
                             }
                         }
                         .padding(.horizontal, 14)
@@ -507,9 +667,9 @@ struct LiveGuideView: View {
                     .background(theme.drawer)
 
                     ForEach(channels, id: \.channelId) { ch in
-                        let progs = (st.epgByChannelId[ch.channelId] ?? []).filter {
-                            $0.endEpochSec > windowStart && $0.startEpochSec < windowEnd
-                        }
+                        let progs = (st.epgByChannelId[ch.channelId] ?? [])
+                            .filter { $0.endEpochSec > windowStart && $0.startEpochSec < windowEnd }
+                            .sorted { $0.startEpochSec < $1.startEpochSec }
                         let isSelected = (ch.channelId == selectedId)
                         let isFav = st.favoriteChannelIds.contains(ch.channelId)
 
@@ -533,7 +693,7 @@ struct LiveGuideView: View {
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                                 .focused($focusedChannelId, equals: ch.channelId)
 
                                 Button {
@@ -542,14 +702,15 @@ struct LiveGuideView: View {
                                     Image(systemName: isFav ? "star.fill" : "star")
                                         .font(.system(size: 12))
                                         .foregroundStyle(isFav ? theme.accentText : theme.textSubtle)
+                                        .padding(4)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                             }
                             .padding(.horizontal, 10)
                             .frame(width: 210, height: 58)
                             .background(RoundedRectangle(cornerRadius: 8).fill(isSelected ? theme.cardFocused : theme.card))
 
-                            // Timeline cells
+                            // Timeline cells with leading, inter-program, and trailing gap spacers aligned to wall-clock columns
                             if progs.isEmpty {
                                 Button {
                                     if let prevId = st.guidePreviewChannelId, prevId != ch.channelId {
@@ -566,47 +727,60 @@ struct LiveGuideView: View {
                                         .padding(.horizontal, 10)
                                         .background(RoundedRectangle(cornerRadius: 8).fill(theme.card.opacity(0.6)))
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.dialbirdFocus(cornerRadius: 8, focusedScale: 1.01))
                             } else {
-                                HStack(spacing: 4) {
-                                    ForEach(Array(progs.prefix(8).enumerated()), id: \.offset) { _, prog in
-                                        let clampedStart = max(windowStart, prog.startEpochSec)
-                                        let clampedEnd = min(windowEnd, prog.endEpochSec)
-                                        let spanSec = max(300, clampedEnd - clampedStart)
-                                        let cellWidth = max(90, CGFloat(spanSec) / CGFloat(slotSeconds) * slotWidth - 4)
-                                        let isLiveNow = prog.startEpochSec <= nowSec && prog.endEpochSec > nowSec
-                                        Button {
-                                            if let prevId = st.guidePreviewChannelId, prevId != ch.channelId {
-                                                model.store.stopGuidePreview()
+                                let segments = Self.buildTimelineSegments(
+                                    programs: progs,
+                                    windowStart: windowStart,
+                                    windowEnd: windowEnd,
+                                    slotSeconds: slotSeconds,
+                                    slotWidth: slotWidth
+                                )
+                                HStack(spacing: 0) {
+                                    ForEach(segments) { seg in
+                                        switch seg {
+                                        case .gap(_, let gapWidth):
+                                            RoundedRectangle(cornerRadius: 8)
+                                                .fill(theme.card.opacity(0.28))
+                                                .frame(width: max(0, gapWidth - 4), height: 58)
+                                                .padding(.horizontal, 2)
+                                        case .program(_, let prog, let cellWidth):
+                                            let isLiveNow = prog.startEpochSec <= nowSec && prog.endEpochSec > nowSec
+                                            Button {
+                                                if let prevId = st.guidePreviewChannelId, prevId != ch.channelId {
+                                                    model.store.stopGuidePreview()
+                                                }
+                                                inspectedSearchKey = nil
+                                                inspectedChannel = ch
+                                                inspectedProgram = prog
+                                            } label: {
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(prog.title)
+                                                        .font(DialbirdTheme.font(12, weight: isLiveNow ? .bold : .medium))
+                                                        .foregroundStyle(theme.textPrimary)
+                                                        .lineLimit(1)
+                                                    Text(DialbirdTimeFormatter.formatClockTime(epochSec: prog.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz))
+                                                        .font(DialbirdTheme.font(10))
+                                                        .foregroundStyle(isLiveNow ? theme.liveGreen : theme.textMuted)
+                                                        .lineLimit(1)
+                                                }
+                                                .padding(.horizontal, cellWidth >= 56 ? 8 : 4)
+                                                .frame(width: max(8, cellWidth - 4), height: 58, alignment: .leading)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 8)
+                                                        .fill(isLiveNow ? theme.cardFocused : theme.card)
+                                                )
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 8)
+                                                        .strokeBorder(isLiveNow ? theme.accent.opacity(0.6) : theme.cardDivider, lineWidth: 1)
+                                                )
                                             }
-                                            inspectedSearchKey = nil
-                                            inspectedChannel = ch
-                                            inspectedProgram = prog
-                                        } label: {
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(prog.title)
-                                                    .font(DialbirdTheme.font(12, weight: isLiveNow ? .bold : .medium))
-                                                    .foregroundStyle(theme.textPrimary)
-                                                    .lineLimit(1)
-                                                Text(DialbirdTimeFormatter.formatClockTime(epochSec: prog.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz))
-                                                    .font(DialbirdTheme.font(10))
-                                                    .foregroundStyle(isLiveNow ? theme.liveGreen : theme.textMuted)
-                                            }
-                                            .padding(.horizontal, 8)
-                                            .frame(width: cellWidth, height: 58, alignment: .leading)
-                                            .background(
-                                                RoundedRectangle(cornerRadius: 8)
-                                                    .fill(isLiveNow ? theme.cardFocused : theme.card)
-                                            )
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 8)
-                                                    .strokeBorder(isLiveNow ? theme.accent.opacity(0.6) : theme.cardDivider, lineWidth: 1)
-                                            )
+                                            .buttonStyle(.dialbirdFocus(cornerRadius: 8, focusedScale: 1.02))
+                                            .padding(.horizontal, 2)
                                         }
-                                        .buttonStyle(.plain)
                                     }
                                 }
-                                .frame(minWidth: totalGridWidth, alignment: .leading)
+                                .frame(width: totalGridWidth, alignment: .leading)
                             }
                         }
                     }
@@ -660,22 +834,28 @@ struct LiveGuideView: View {
                                     }
                                 }
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.dialbirdFocus(cornerRadius: 10))
                         }
                     }
                 }
 
                 if channels.isEmpty && programMatches.isEmpty {
-                    DialbirdSurfaceCard {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(st.tvGuideFavoritesOnly ? model.loc("guide_no_favorites_title") : model.loc("guide_no_channels_title"))
-                                .font(DialbirdTheme.font(16, weight: .bold))
-                                .foregroundStyle(theme.textPrimary)
-                            Text(st.tvGuideFavoritesOnly ? model.loc("guide_no_favorites_body") : model.loc("guide_no_channels_body"))
-                                .font(DialbirdTheme.font(13))
-                                .foregroundStyle(theme.textMuted)
+                    if !hasComputedChannels && !st.visibleChannels.isEmpty {
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 32)
+                    } else {
+                        DialbirdSurfaceCard {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(st.tvGuideFavoritesOnly ? model.loc("guide_no_favorites_title") : model.loc("guide_no_channels_title"))
+                                    .font(DialbirdTheme.font(16, weight: .bold))
+                                    .foregroundStyle(theme.textPrimary)
+                                Text(st.tvGuideFavoritesOnly ? model.loc("guide_no_favorites_body") : model.loc("guide_no_channels_body"))
+                                    .font(DialbirdTheme.font(13))
+                                    .foregroundStyle(theme.textMuted)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 } else {
                     ForEach(channels, id: \.channelId) { ch in
@@ -734,7 +914,12 @@ struct LiveGuideView: View {
                                             }
 
                                             if let next {
-                                                Text("\(model.loc("guide_next_program")): \(next.title)")
+                                                let nextStart = DialbirdTimeFormatter.formatClockTime(
+                                                    epochSec: next.startEpochSec,
+                                                    use24Hour: st.use24HourTime,
+                                                    timeZone: tz
+                                                )
+                                                Text(model.loc("guide_next_program", nextStart, next.title))
                                                     .font(DialbirdTheme.font(11))
                                                     .foregroundStyle(theme.textSubtle)
                                                     .lineLimit(1)
@@ -743,7 +928,7 @@ struct LiveGuideView: View {
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                     }
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.dialbirdFocus(cornerRadius: 10, focusedScale: 1.01))
                                 .focused($focusedChannelId, equals: ch.channelId)
 
                                 Button {
@@ -753,7 +938,7 @@ struct LiveGuideView: View {
                                         .foregroundStyle(isFav ? theme.accentText : theme.textSubtle)
                                         .padding(6)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.dialbirdFocus(cornerRadius: 8))
 
                                 if !isInspectorSplit {
                                     Button {
@@ -769,7 +954,7 @@ struct LiveGuideView: View {
                                             .foregroundStyle(theme.textMuted)
                                             .padding(6)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                                 }
                             }
                         }
@@ -804,7 +989,7 @@ struct LiveGuideView: View {
                                     .foregroundStyle(.white)
                                     .padding(8)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.dialbirdFocus(cornerRadius: 10))
                             .accessibilityLabel(model.loc("a11y_stop_preview"))
                         }
                     }
@@ -819,6 +1004,11 @@ struct LiveGuideView: View {
                         Text(ch.bucket)
                             .font(DialbirdTheme.font(12))
                             .foregroundStyle(theme.textMuted)
+                        if st.channelGrouping.isManaged(id: ch.channelId) {
+                            Text(model.loc(st.channelGrouping.isSplit(id: ch.channelId) ? "feed_group_split_status" : "feed_group_merged_status"))
+                                .font(DialbirdTheme.font(11, weight: .semibold))
+                                .foregroundStyle(theme.accentText)
+                        }
                     }
                 }
 
@@ -856,6 +1046,10 @@ struct LiveGuideView: View {
                         Button(model.loc("common_options")) {
                             customTitleInput = ch.title
                             customGroupInput = st.channelPrefs[ch.channelId]?.customGroup ?? ""
+                            groupingExpanded = false
+                            groupingSearchQuery = ""
+                            pendingGroupingChoice = nil
+                            pendingGroupingReset = false
                             inspectedChannel = ch
                             showCompactInspector = false
                             showChannelOptions = true
@@ -980,7 +1174,7 @@ struct LiveGuideView: View {
                             }
                             .padding(.vertical, 4)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                     }
                 }
             }
@@ -990,6 +1184,16 @@ struct LiveGuideView: View {
 
     @ViewBuilder
     private func channelOptionsSheet(channel ch: ChannelEntity, state st: MainUiState) -> some View {
+        let grouping = st.channelGrouping
+        let canEditGrouping = !st.isMutationRestricted && st.channelGroupingProfileId == st.activeProfile.id
+        let eligibleSources = ChannelGrouping.Companion.shared.eligibleSources(sources: st.sources)
+        let isManaged = grouping.isManaged(id: ch.channelId)
+        let showGroupingSection = canEditGrouping && (isManaged || ChannelGrouping.Companion.shared.eligible(row: ch, sources: eligibleSources))
+        let providerBySourceId = Dictionary(
+            st.sources.map { ($0.id, $0.name.isEmpty ? model.loc("provider_health_fallback") : $0.name) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
         NavigationStack {
             Form {
                 Section(model.loc("guide_ctx_rename_channel")) {
@@ -1010,6 +1214,100 @@ struct LiveGuideView: View {
                         showChannelOptions = false
                     }
                 }
+
+                if showGroupingSection {
+                    Section(model.loc("feed_group_manage")) {
+                        if isManaged {
+                            Text(model.loc(grouping.isSplit(id: ch.channelId) ? "feed_group_split_status" : "feed_group_merged_status"))
+                                .font(DialbirdTheme.font(13, weight: .semibold))
+                                .foregroundStyle(theme.accentText)
+                        }
+
+                        if grouping.canBePrimary(id: ch.channelId) && st.allEnabledChannels.count > 1 {
+                            Button(model.loc(groupingExpanded ? "common_hide" : "feed_group_manage")) {
+                                groupingExpanded.toggle()
+                                pendingGroupingChoice = nil
+                            }
+                        }
+
+                        if groupingExpanded {
+                            Text(model.loc("feed_group_help"))
+                                .font(DialbirdTheme.font(12))
+                                .foregroundStyle(.secondary)
+
+                            TextField(model.loc("guide_ctx_backup_search"), text: $groupingSearchQuery)
+                                .dialbirdTextFieldStyle()
+
+                            let peers = Self.channelGroupingCandidates(
+                                primary: ch,
+                                allChannels: st.allEnabledChannels,
+                                query: groupingSearchQuery,
+                                providerBySourceId: providerBySourceId,
+                                choiceForPeer: { peer in
+                                    model.channelGroupingChoice(primary: ch, peer: peer)
+                                }
+                            )
+                            if peers.isEmpty {
+                                Text(model.loc("feed_group_empty"))
+                                    .font(DialbirdTheme.font(12))
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                ForEach(peers, id: \.peer.channelId) { entry in
+                                    let providerName = providerBySourceId[entry.peer.sourceId] ?? model.loc("provider_health_fallback")
+                                    let peerLabel = "\(entry.peer.title) · \(providerName)"
+                                    let actionKey: String = {
+                                        switch entry.choice {
+                                        case .split: return "feed_group_split"
+                                        case .merge: return "feed_group_merge"
+                                        }
+                                    }()
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Button(model.loc(actionKey, peerLabel)) {
+                                            pendingGroupingReset = false
+                                            pendingGroupingChoice = entry.choice
+                                        }
+                                        if pendingGroupingChoice == entry.choice {
+                                            HStack(spacing: 10) {
+                                                Button(model.loc("common_cancel")) {
+                                                    pendingGroupingChoice = nil
+                                                }
+                                                .buttonStyle(.bordered)
+                                                Button(model.loc("common_confirm")) {
+                                                    model.applyChannelGroupingChoice(entry.choice)
+                                                    pendingGroupingChoice = nil
+                                                    groupingExpanded = false
+                                                }
+                                                .buttonStyle(.borderedProminent)
+                                                .tint(theme.accent)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if isManaged {
+                            Button(model.loc("feed_group_reset"), role: .destructive) {
+                                pendingGroupingChoice = nil
+                                pendingGroupingReset = true
+                            }
+                            if pendingGroupingReset {
+                                HStack(spacing: 10) {
+                                    Button(model.loc("common_cancel")) {
+                                        pendingGroupingReset = false
+                                    }
+                                    .buttonStyle(.bordered)
+                                    Button(model.loc("common_confirm"), role: .destructive) {
+                                        model.resetChannelGrouping(channelId: ch.channelId)
+                                        pendingGroupingReset = false
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Section {
                     Button(model.loc("guide_ctx_hide_channel"), role: .destructive) {
                         model.store.setChannelHidden(channelId: ch.channelId, hidden: true, title: ch.title)
@@ -1024,6 +1322,112 @@ struct LiveGuideView: View {
                 }
             }
         }
+    }
+
+    private static func channelGroupingCandidates(
+        primary: ChannelEntity,
+        allChannels: [ChannelEntity],
+        query: String,
+        providerBySourceId: [String: String],
+        choiceForPeer: (ChannelEntity) -> AppleChannelGroupingChoice?
+    ) -> [(peer: ChannelEntity, choice: AppleChannelGroupingChoice)] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var results: [(peer: ChannelEntity, choice: AppleChannelGroupingChoice)] = []
+        results.reserveCapacity(32)
+        for peer in allChannels {
+            guard peer.channelId != primary.channelId,
+                  let choice = choiceForPeer(peer) else { continue }
+            if !trimmed.isEmpty {
+                let providerName = (providerBySourceId[peer.sourceId] ?? "").lowercased()
+                let matches = peer.title.lowercased().contains(trimmed)
+                    || peer.bucket.lowercased().contains(trimmed)
+                    || providerName.contains(trimmed)
+                if !matches { continue }
+            }
+            results.append((peer: peer, choice: choice))
+            if results.count >= 40 { break }
+        }
+        return results
+    }
+
+    private static func buildTimelineSegments(
+        programs: [EpgProgramEntity],
+        windowStart: Int64,
+        windowEnd: Int64,
+        slotSeconds: Int64,
+        slotWidth: CGFloat
+    ) -> [AppleGuideTimelineSegment] {
+        var segments: [AppleGuideTimelineSegment] = []
+        var cursorSec = windowStart
+        for (idx, prog) in programs.enumerated() {
+            let clampedStart = max(cursorSec, prog.startEpochSec)
+            let clampedEnd = min(windowEnd, prog.endEpochSec)
+            guard clampedEnd > clampedStart else { continue }
+            if clampedStart > cursorSec {
+                let gapWidth = CGFloat(clampedStart - cursorSec) / CGFloat(slotSeconds) * slotWidth
+                if gapWidth >= 1 {
+                    segments.append(.gap(id: "gap-\(cursorSec)-\(clampedStart)-\(idx)", width: gapWidth))
+                }
+            }
+            let cellWidth = max(1, CGFloat(clampedEnd - clampedStart) / CGFloat(slotSeconds) * slotWidth)
+            segments.append(.program(id: "prog-\(prog.startEpochSec)-\(prog.endEpochSec)-\(idx)", program: prog, width: cellWidth))
+            cursorSec = clampedEnd
+        }
+        if cursorSec < windowEnd {
+            let tailWidth = CGFloat(windowEnd - cursorSec) / CGFloat(slotSeconds) * slotWidth
+            if tailWidth >= 1 {
+                segments.append(.gap(id: "tail-\(cursorSec)-\(windowEnd)", width: tailWidth))
+            }
+        }
+        return segments
+    }
+
+    private static func makeListKey(_ st: MainUiState, query: String) -> AppleGuideChannelListKey {
+        var chHasher = Hasher()
+        chHasher.combine(st.visibleChannels.count)
+        for ch in st.visibleChannels {
+            chHasher.combine(ch.channelId)
+            chHasher.combine(ch.streamRef)
+            chHasher.combine(ch.bucket)
+            chHasher.combine(ch.canonicalKey)
+            chHasher.combine(ch.visibility)
+        }
+        var prefMix: UInt64 = UInt64(st.channelPrefs.count) &* 0x9E3779B97F4A7C15
+        for (key, pref) in st.channelPrefs {
+            var eh = Hasher()
+            eh.combine(key)
+            eh.combine(pref.customTitle ?? "")
+            eh.combine(pref.customGroup ?? "")
+            prefMix &+= UInt64(bitPattern: Int64(eh.finalize()))
+        }
+        var favMix: UInt64 = UInt64(st.favoriteChannelIds.count) &* 0x9E3779B97F4A7C15
+        for fid in st.favoriteChannelIds {
+            var eh = Hasher()
+            eh.combine(fid)
+            favMix &+= UInt64(bitPattern: Int64(eh.finalize()))
+        }
+        let ftsIds = (query == st.directorySearchQuery) ? st.ftsSearchChannelIds : nil
+        var ftsMix: UInt64 = 0
+        if let ftsIds {
+            ftsMix = (UInt64(ftsIds.count) &+ 1) &* 0x9E3779B97F4A7C15
+            for id in ftsIds {
+                var eh = Hasher()
+                eh.combine(id)
+                ftsMix &+= UInt64(bitPattern: Int64(eh.finalize()))
+            }
+        }
+        return AppleGuideChannelListKey(
+            channelsDigest: chHasher.finalize(),
+            channelsCount: st.visibleChannels.count,
+            prefsDigest: Int(truncatingIfNeeded: prefMix),
+            favoritesDigest: Int(truncatingIfNeeded: favMix),
+            section: st.activeSection.name,
+            favoritesOnly: st.tvGuideFavoritesOnly,
+            replaysOnly: st.tvGuideReplaysOnly,
+            bucket: st.selectedBucket,
+            query: query.trimmingCharacters(in: .whitespacesAndNewlines),
+            ftsDigest: Int(truncatingIfNeeded: ftsMix)
+        )
     }
 
     private func programSearchKey(_ st: MainUiState, query: String) -> AppleGuideProgramSearchKey {
@@ -1045,7 +1449,7 @@ struct LiveGuideView: View {
         )
     }
 
-    private static func computeFilteredChannels(_ st: MainUiState, key: AppleGuideChannelListKey) -> [ChannelEntity] {
+    private static func computeFilteredChannels(_ st: MainUiState, query: String, ftsIds: Set<String>?) -> [ChannelEntity] {
         var base = st.visibleChannels
         if st.activeSection == .favorites || st.tvGuideFavoritesOnly {
             base = base.filter { st.favoriteChannelIds.contains($0.channelId) }
@@ -1055,15 +1459,17 @@ struct LiveGuideView: View {
         }
         if let bucket = st.selectedBucket {
             base = base.filter { ch in
-                let customGroup = st.channelPrefs[ch.channelId]?.customGroup
-                let effectiveGroup = (customGroup?.isEmpty == false) ? customGroup! : ch.bucket
+                let effectiveGroup: String
+                if let customGroup = st.channelPrefs[ch.channelId]?.customGroup, !customGroup.isEmpty {
+                    effectiveGroup = customGroup
+                } else {
+                    effectiveGroup = ch.bucket
+                }
                 return effectiveGroup == bucket
             }
         }
-        let q = key.query
-        if !q.isEmpty {
-            let lower = q.lowercased()
-            let ftsIds = key.ftsIds
+        if !query.isEmpty {
+            let lower = query.lowercased()
             base = base.filter { ch in
                 let pref = st.channelPrefs[ch.channelId]
                 let customTitle = pref?.customTitle?.lowercased() ?? ""
@@ -1136,8 +1542,12 @@ struct LiveGuideView: View {
             return false
         }
         if let bucket = selectedBucket {
-            let customGroup = channelPrefs[ch.channelId]?.customGroup
-            let effectiveGroup = (customGroup?.isEmpty == false) ? customGroup! : ch.bucket
+            let effectiveGroup: String
+            if let customGroup = channelPrefs[ch.channelId]?.customGroup, !customGroup.isEmpty {
+                effectiveGroup = customGroup
+            } else {
+                effectiveGroup = ch.bucket
+            }
             if effectiveGroup != bucket {
                 return false
             }
@@ -1260,9 +1670,12 @@ struct LiveGuideView: View {
         .background(theme.drawer.overlay(alignment: .bottom) { Divider().overlay(theme.cardDivider) })
     }
 
-    private func currentInspectedChannel(state: MainUiState, displayed: [ChannelEntity], searchKey: AppleGuideProgramSearchKey) -> ChannelEntity? {
-        _ = state
-        guard inspectedSearchKey == nil || inspectedSearchKey == searchKey, let inspectedChannel else { return nil }
+    private func currentInspectedChannel(state: MainUiState, displayed: [ChannelEntity], query: String) -> ChannelEntity? {
+        guard let inspectedChannel else { return nil }
+        if let inspectedSearchKey,
+           (inspectedSearchKey.query != query || inspectedSearchKey.queryRevision != queryRevision || inspectedSearchKey.profileId != state.activeProfile.id) {
+            return nil
+        }
         return displayed.first {
             $0.channelId == inspectedChannel.channelId && $0.sourceId == inspectedChannel.sourceId
         }
@@ -1270,8 +1683,13 @@ struct LiveGuideView: View {
 
     private func handleProgramMatchTap(_ displayedHit: EpgSearchResult, nowSec: Int64) {
         let st = model.uiState
-        let searchKey = programSearchKey(st, query: pendingQuery ?? st.directorySearchQuery)
-        let hits = Self.eligibleProgramResults(programSearchSnapshot?.results(for: searchKey) ?? [], state: st)
+        let query = (pendingQuery ?? st.directorySearchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let snap = programSearchSnapshot,
+              snap.key.query == query,
+              snap.key.queryRevision == queryRevision,
+              snap.key.profileId == st.activeProfile.id,
+              snap.key.epgRevision == st.epgRevision else { return }
+        let hits = Self.eligibleProgramResults(snap.hits, state: st)
         guard let hit = hits.first(where: {
             $0.channel.channelId == displayedHit.channel.channelId && $0.program == displayedHit.program
         }) else { return }
@@ -1279,17 +1697,26 @@ struct LiveGuideView: View {
             inspectedProgram?.startEpochSec == hit.program.startEpochSec
         inspectedChannel = hit.channel
         inspectedProgram = hit.program
-        inspectedSearchKey = searchKey
+        inspectedSearchKey = snap.key
         let isLiveNow = hit.program.startEpochSec <= nowSec && hit.program.endEpochSec > nowSec
         let isPastCatchup = hit.program.endEpochSec <= nowSec && hit.channel.hasCatchup
-        if (isLiveNow || isPastCatchup) && (!isInspectorSplit || wasSame) {
+        if isLiveNow && (!isInspectorSplit || wasSame) {
             model.store.openChannelInSinglePlayer(
                 channel: hit.channel,
                 feedOptions: [],
                 activeFeedIdx: 0,
                 gameId: nil,
                 originTeamKey: nil,
-                guideProgramStartSec: isLiveNow ? nil : KotlinLong(value: hit.program.startEpochSec)
+                guideProgramStartSec: KotlinLong(value: hit.program.startEpochSec)
+            )
+        } else if isPastCatchup && (!isInspectorSplit || wasSame) {
+            model.store.openCatchupProgram(
+                channel: hit.channel,
+                program: hit.program,
+                gameId: nil,
+                originTeamKey: nil,
+                startOver: false,
+                overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
             )
         } else if !isInspectorSplit {
             if let prevId = st.guidePreviewChannelId, prevId != hit.channel.channelId {
@@ -1303,6 +1730,7 @@ struct LiveGuideView: View {
 
     private func setSearchQuery(_ query: String) {
         guard query != (pendingQuery ?? model.uiState.directorySearchQuery) else { return }
+        activeSavedSearch = nil
         pendingQuery = query == model.uiState.directorySearchQuery ? nil : query
         queryRevision &+= 1
         programSearchSnapshot = nil
@@ -1310,17 +1738,38 @@ struct LiveGuideView: View {
     }
 
     @MainActor
-    private func refreshProgramSearch(_ key: AppleGuideProgramSearchKey) async {
+    private func refreshProgramSearch(taskKey: AppleGuideProgramSearchTaskKey, savedSearch: SavedGuideSearch?) async {
         guard !Task.isCancelled else { return }
         programSearchSnapshot = nil
-        guard key.query.count >= 2 else { return }
+        if let savedSearch {
+            guard savedSearch.valid() else { return }
+            let hits = await model.runSavedGuideSearch(savedSearch, limit: 150)
+            let current = model.uiState
+            let currentQuery = (pendingQuery ?? current.directorySearchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !Task.isCancelled,
+                  current.activeProfile.id == taskKey.profileId,
+                  current.epgRevision == taskKey.epgRevision,
+                  queryRevision == taskKey.queryRevision,
+                  currentQuery == taskKey.query,
+                  activeSavedSearch == savedSearch else { return }
+            let snapKey = programSearchKey(current, query: currentQuery)
+            programSearchSnapshot = AppleGuideProgramSearchSnapshot(key: snapKey, hits: hits)
+            return
+        }
+        guard taskKey.query.count >= 2 else { return }
         do {
             try await Task.sleep(nanoseconds: 150_000_000)
-            let hits = try await model.store.searchGuidePrograms(query: key.query, includeCatchupDays: 7, limit: 80)
+            let hits = try await model.store.searchGuidePrograms(query: taskKey.query, includeCatchupDays: 7, limit: 80)
             let current = model.uiState
+            let currentQuery = (pendingQuery ?? current.directorySearchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !Task.isCancelled,
-                  key == programSearchKey(current, query: pendingQuery ?? current.directorySearchQuery) else { return }
-            programSearchSnapshot = AppleGuideProgramSearchSnapshot(key: key, hits: hits)
+                  current.activeProfile.id == taskKey.profileId,
+                  current.epgRevision == taskKey.epgRevision,
+                  queryRevision == taskKey.queryRevision,
+                  currentQuery == taskKey.query,
+                  activeSavedSearch == nil else { return }
+            let snapKey = programSearchKey(current, query: currentQuery)
+            programSearchSnapshot = AppleGuideProgramSearchSnapshot(key: snapKey, hits: hits)
         } catch {
             return
         }
@@ -1361,7 +1810,11 @@ struct LiveGuideView: View {
                 Label(model.loc("guide_followed_upcoming"), systemImage: "bell.badge.fill")
                     .font(DialbirdTheme.font(12, weight: .bold))
                     .foregroundStyle(theme.accentText)
-                ForEach(st.upcomingFollowedMatches.prefix(8), id: \.ruleId) { match in
+                let keyedMatches = Array(st.upcomingFollowedMatches.prefix(8)).map { match in
+                    (id: "\(match.ruleId)|\(match.channelId)|\(match.startEpochSec)", match: match)
+                }
+                ForEach(keyedMatches, id: \.id) { entry in
+                    let match = entry.match
                     Button {
                         if let ch = st.allEnabledChannels.first(where: { $0.channelId == match.channelId }) {
                             model.store.openChannelInSinglePlayer(
@@ -1377,7 +1830,7 @@ struct LiveGuideView: View {
                         let clock = DialbirdTimeFormatter.formatClockTime(epochSec: match.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz)
                         DialbirdPill(title: "\(match.programTitle) · \(match.channelTitle) · \(clock)", isSelected: false)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdPillFocus)
                 }
             }
             .padding(.horizontal, 18)
@@ -1422,7 +1875,7 @@ struct LiveGuideView: View {
                                     .background(RoundedRectangle(cornerRadius: 10).fill(theme.pillIdle))
                                     .foregroundStyle(theme.textPrimary)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.dialbirdFocus(cornerRadius: 10))
                         }
                     }
                 }
@@ -1446,11 +1899,377 @@ struct LiveGuideView: View {
         }
     }
 
+    private func providerHealthIndicator(_ st: MainUiState) -> (label: String, icon: String, hasIssue: Bool) {
+        let enabledSources = st.sources.filter { $0.enabled }
+        let snapshots = model.providerHealthBySource
+        var hasError = st.guideHealth.shouldShowBanner
+        var lowestReliability: Int?
+        for src in enabledSources {
+            if !src.lastSyncError.isEmpty { hasError = true }
+            if let gh = st.guideHealthBySource[src.id], !gh.lastGuideError.isEmpty { hasError = true }
+            if let health = snapshots[src.id] {
+                if let check = health.check,
+                   (check.status == .inactive || check.status == .failed || check.status == .timeout) {
+                    hasError = true
+                }
+                if let rel = health.reliability?.intValue {
+                    lowestReliability = min(lowestReliability ?? rel, rel)
+                    if rel < 80 { hasError = true }
+                }
+            }
+        }
+        let baseTitle = model.loc("provider_health_title")
+        if let rel = lowestReliability {
+            return ("\(baseTitle) · \(rel)%", hasError ? "exclamationmark.triangle.fill" : "checkmark.shield.fill", hasError)
+        }
+        return (baseTitle, hasError ? "exclamationmark.triangle.fill" : "heart.text.square", hasError)
+    }
+
+    @ViewBuilder
+    private func savedGuideSearchSheet(_ st: MainUiState, currentTerm: String) -> some View {
+        SavedGuideSearchSheetView(
+            initialTerm: currentTerm,
+            selected: activeSavedSearch,
+            onRun: { chosen in
+                activeSavedSearch = chosen
+                pendingQuery = chosen.query
+                queryRevision &+= 1
+                programSearchSnapshot = nil
+                model.store.setDirectorySearchQuery(q: chosen.query)
+                showSavedSearchesSheet = false
+            },
+            onRemoved: {
+                activeSavedSearch = nil
+                queryRevision &+= 1
+                programSearchSnapshot = nil
+                showSavedSearchesSheet = false
+            },
+            onDismiss: {
+                showSavedSearchesSheet = false
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func providerHealthSheet(_ st: MainUiState) -> some View {
+        ProviderHealthSheetView(state: st) {
+            showProviderHealthSheet = false
+        }
+    }
+
     private func sectionHeading(_ section: NavSection) -> String {
         switch section {
         case .favorites: return model.loc("nav_favorites")
         case .allChannels: return model.loc("nav_all_channels")
         default: return model.loc("nav_tv_guide")
+        }
+    }
+}
+
+private struct SavedGuideSearchSheetView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
+
+    let initialTerm: String
+    let selected: SavedGuideSearch?
+    let onRun: (SavedGuideSearch) -> Void
+    let onRemoved: () -> Void
+    let onDismiss: () -> Void
+
+    @State private var name: String = ""
+    @State private var query: String = ""
+    @State private var category: String = ""
+    @State private var time: GuideSearchTime = .any
+    @State private var excludeRecorded: Bool = false
+    @State private var failed = false
+    @State private var didInit = false
+
+    var body: some View {
+        let entries = model.savedGuideSearches()
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let replacing = entries.first { $0.name.caseInsensitiveCompare(trimmedName) == .orderedSame }
+        let maxCount = Int(SavedGuideSearches.Companion.shared.MAX_COUNT)
+        let isFull = entries.count >= maxCount && replacing == nil
+        let isValid = !trimmedName.isEmpty && !trimmedQuery.isEmpty && trimmedName.count <= 40 && trimmedQuery.count <= 100 && category.count <= 40
+
+        NavigationStack {
+            Form {
+                if !entries.isEmpty {
+                    Section(model.loc("guide_saved_searches")) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(entries, id: \.name) { entry in
+                                    Button {
+                                        if model.canUseSavedGuideSearches {
+                                            onRun(entry)
+                                        }
+                                    } label: {
+                                        DialbirdPill(title: entry.name, isSelected: selected == entry, icon: "magnifyingglass")
+                                    }
+                                    .buttonStyle(.dialbirdPillFocus)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+
+                Section {
+                    TextField(model.loc("guide_search_name"), text: Binding(
+                        get: { name },
+                        set: { name = String($0.prefix(40)) }
+                    ))
+                    .dialbirdTextFieldStyle()
+
+                    TextField(model.loc("guide_search_input_label"), text: Binding(
+                        get: { query },
+                        set: { query = String($0.prefix(100)) }
+                    ))
+                    .dialbirdTextFieldStyle()
+
+                    TextField(model.loc("guide_search_category"), text: Binding(
+                        get: { category },
+                        set: { category = String($0.prefix(40)) }
+                    ))
+                    .dialbirdTextFieldStyle()
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach([GuideSearchTime.any, .weeknights, .weekends], id: \.self) { slot in
+                                Button {
+                                    time = slot
+                                } label: {
+                                    DialbirdPill(title: timeLabel(slot), isSelected: time == slot)
+                                }
+                                .buttonStyle(.dialbirdPillFocus)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    Toggle(model.loc("guide_search_skip_dvr"), isOn: $excludeRecorded)
+                }
+
+                Section {
+                    let infoKey: String = {
+                        if failed { return "guide_search_error" }
+                        if isFull { return "guide_search_full" }
+                        return "guide_search_info"
+                    }()
+                    Text(model.loc(infoKey))
+                        .font(DialbirdTheme.font(12))
+                        .foregroundStyle(failed ? theme.error : .secondary)
+
+                    Button(model.loc(replacing != nil ? "guide_search_update" : "common_save")) {
+                        let ok = model.saveGuideSearch(
+                            name: trimmedName,
+                            query: trimmedQuery,
+                            category: category.trimmingCharacters(in: .whitespacesAndNewlines),
+                            time: time,
+                            excludeRecorded: excludeRecorded
+                        )
+                        if ok {
+                            let refreshed = model.savedGuideSearches()
+                            if let saved = refreshed.first(where: { $0.name.caseInsensitiveCompare(trimmedName) == .orderedSame }) ?? refreshed.first {
+                                onRun(saved)
+                            } else {
+                                onDismiss()
+                            }
+                        } else {
+                            failed = true
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(theme.accent)
+                    .disabled(!isValid || isFull)
+
+                    if let replacing, replacing == selected {
+                        Button(model.loc("common_delete"), role: .destructive) {
+                            if model.removeGuideSearch(replacing) {
+                                onRemoved()
+                            } else {
+                                failed = true
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(model.loc("guide_saved_searches"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.loc("common_close")) { onDismiss() }
+                }
+            }
+            .onAppear {
+                guard !didInit else { return }
+                didInit = true
+                if let selected {
+                    name = selected.name
+                    query = selected.query
+                    category = selected.category
+                    time = selected.time
+                    excludeRecorded = selected.excludeRecorded
+                } else {
+                    query = String(initialTerm.prefix(100))
+                }
+            }
+        }
+    }
+
+    private func timeLabel(_ slot: GuideSearchTime) -> String {
+        switch slot {
+        case .weeknights: return model.loc("guide_search_weeknights")
+        case .weekends: return model.loc("guide_search_weekends")
+        default: return model.loc("guide_search_any_time")
+        }
+    }
+}
+
+private struct ProviderHealthSheetView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
+
+    let state: MainUiState
+    let onDismiss: () -> Void
+
+    @State private var selectedSourceId: String = ""
+
+    var body: some View {
+        let enabledSources = state.sources.filter { $0.enabled }
+        let activeSource = enabledSources.first(where: { $0.id == selectedSourceId }) ?? enabledSources.first
+        let snapshots = model.providerHealthBySource
+
+        NavigationStack {
+            Form {
+                if enabledSources.isEmpty {
+                    Text(model.loc("common_no_sources_configured"))
+                        .foregroundStyle(.secondary)
+                } else if let source = activeSource {
+                    let health = snapshots[source.id]
+                    let guide = state.guideHealthBySource[source.id]
+                    let srcType = SourceType.companion.fromString(raw: source.sourceType)
+
+                    Section {
+                        Text(model.loc("provider_health_hint"))
+                            .font(DialbirdTheme.font(12))
+                            .foregroundStyle(.secondary)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(enabledSources, id: \.id) { src in
+                                    Button {
+                                        selectedSourceId = src.id
+                                    } label: {
+                                        DialbirdPill(
+                                            title: src.name.isEmpty ? model.loc("provider_health_fallback") : src.name,
+                                            isSelected: src.id == source.id
+                                        )
+                                    }
+                                    .buttonStyle(.dialbirdPillFocus)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+
+                    Section(source.name.isEmpty ? model.loc("provider_health_fallback") : source.name) {
+                        if let check = health?.check {
+                            let statusText = checkStatusLabel(check.status)
+                            let elapsedText = check.elapsedMs.map { " · \($0.int64Value) ms" } ?? ""
+                            Text("\(statusText)\(elapsedText)")
+                                .font(DialbirdTheme.font(13, weight: .semibold))
+                                .foregroundStyle(check.status == .active || check.status == .playlist ? theme.liveGreen : theme.accentText)
+                        }
+
+                        HStack {
+                            Text(model.loc("provider_health_channels"))
+                            Spacer()
+                            Text("\(source.lastSyncChannelCount)")
+                                .foregroundStyle(.secondary)
+                        }
+
+                        if let guide, guide.epgConfigured {
+                            HStack {
+                                Text(model.loc("provider_health_programs"))
+                                Spacer()
+                                Text("\(guide.programsKept)")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        if !source.lastSyncError.isEmpty || !(guide?.lastGuideError ?? "").isEmpty {
+                            Text(model.loc("provider_health_sync_error"))
+                                .font(DialbirdTheme.font(12, weight: .semibold))
+                                .foregroundStyle(theme.error)
+                        }
+
+                        if let health, !health.samples.isEmpty {
+                            if let score = health.reliability?.intValue {
+                                HStack {
+                                    Text(model.loc("provider_health_reliability"))
+                                    Spacer()
+                                    Text("\(score)% (\(health.successes)/\(health.samples.count))")
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            if let median = health.medianStartMs?.int64Value {
+                                HStack {
+                                    Text(model.loc("provider_health_picture"))
+                                    Spacer()
+                                    Text("\(median) ms")
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            let stalls = health.samples.filter { $0.outcome == .stalled }.count
+                            let refusals = health.samples.filter { $0.outcome == .refused || $0.outcome == .busy }.count
+                            let other = max(0, health.samples.count - Int(health.successes) - stalls - refusals)
+                            Text("\(model.loc("provider_health_stalls")): \(stalls) · \(model.loc("provider_health_refusals")): \(refusals) · \(model.loc("provider_health_other")): \(other)")
+                                .font(DialbirdTheme.font(12))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(model.loc("provider_health_none"))
+                                .font(DialbirdTheme.font(12))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Section {
+                        if srcType == .m3uPlaylist || srcType == .xtream {
+                            Button(model.loc("provider_health_run")) {
+                                model.checkProvider(sourceId: source.id)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(theme.accent)
+                            .disabled(health?.check?.status == .checking)
+                        }
+                        if !snapshots.isEmpty {
+                            Button(model.loc("common_clear"), role: .destructive) {
+                                model.clearProviderHealth()
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(model.loc("provider_health_title"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.loc("common_close")) { onDismiss() }
+                }
+            }
+        }
+    }
+
+    private func checkStatusLabel(_ status: ProviderCheckStatus) -> String {
+        switch status {
+        case .checking: return model.loc("provider_health_checking")
+        case .active: return model.loc("provider_health_active")
+        case .inactive: return model.loc("provider_health_inactive")
+        case .playlist: return model.loc("provider_health_playlist")
+        case .unsupported: return model.loc("provider_health_unsupported")
+        case .failed: return model.loc("provider_health_failed")
+        case .timeout: return model.loc("provider_health_timeout")
+        default: return model.loc("provider_health_failed")
         }
     }
 }

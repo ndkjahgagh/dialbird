@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import os
 import DialbirdCore
 
 /// Keychain-backed secret storage conforming to KMP [AppleKeychainStringStore].
@@ -19,9 +20,11 @@ enum AppleKeychainError: Error, LocalizedError, Equatable {
 }
 
 final class AppleKeychainStore: NSObject, AppleKeychainStringStore {
+    private static let logger = Logger(subsystem: "com.dialbird.app", category: "Keychain")
     private let service: String
     private let lock = NSLock()
     private var corruptionDetected = false
+    private var lastErrorMessage: String?
 
     init(service: String = "com.dialbird.app.credentials") {
         self.service = service
@@ -125,11 +128,28 @@ final class AppleKeychainStore: NSObject, AppleKeychainStringStore {
     }
 
     func setString(key: String, value: String?) {
-        if let value {
-            try? writeString(value, forKey: key)
-        } else {
-            try? deleteValue(forKey: key)
+        do {
+            if let value {
+                try writeString(value, forKey: key)
+            } else {
+                try deleteValue(forKey: key)
+            }
+            lock.lock()
+            lastErrorMessage = nil
+            lock.unlock()
+        } catch {
+            let desc = error.localizedDescription
+            lock.lock()
+            lastErrorMessage = desc
+            lock.unlock()
+            Self.logger.error("Keychain \(value == nil ? "delete" : "write", privacy: .public) failed for key=\(key, privacy: .public): \(desc, privacy: .public)")
         }
+    }
+
+    func lastKeychainError() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastErrorMessage
     }
 
     func allKeys() -> [String] {
@@ -203,16 +223,22 @@ final class ApplePlexSecretStore: NSObject, PlexSecretStore {
         var homeSessionLocked: Bool? = nil
     }
 
+    private static let logger = Logger(subsystem: "com.dialbird.app", category: "PlexSecretStore")
     private let keychain: AppleKeychainStringStore
     private let lock = NSLock()
+    private var cachedConfig: PlexConfig?
+    private var hasLoadedCache = false
+    private var decodeFailureDetected = false
 
     init(keychain: AppleKeychainStringStore) {
         self.keychain = keychain
         super.init()
     }
 
+    /// Lock-free description that never queries Keychain or acquires `lock` (prevents re-entrant deadlocks)
+    /// and never exposes tokens or SMB credentials in logs.
     override var description: String {
-        "ApplePlexSecretStore(configured=\(getPlexConfig().isConfigured), tokens=[redacted])"
+        "ApplePlexSecretStore(storageKey=\(Self.storageKey), tokens=[redacted])"
     }
 
     override var debugDescription: String {
@@ -222,23 +248,58 @@ final class ApplePlexSecretStore: NSObject, PlexSecretStore {
     func getPlexConfig() -> PlexConfig {
         lock.lock()
         defer { lock.unlock() }
-        guard let raw = keychain.getString(key: Self.storageKey), !raw.isEmpty else {
-            return Self.emptyConfig()
+        if hasLoadedCache, let cached = cachedConfig {
+            return cached
         }
-        return Self.decodePlexConfig(raw) ?? Self.emptyConfig()
+        guard let raw = keychain.getString(key: Self.storageKey), !raw.isEmpty else {
+            let empty = Self.emptyConfig()
+            cachedConfig = empty
+            hasLoadedCache = true
+            decodeFailureDetected = false
+            return empty
+        }
+        if let decoded = Self.decodePlexConfig(raw) {
+            cachedConfig = decoded
+            hasLoadedCache = true
+            decodeFailureDetected = false
+            return decoded
+        }
+        // Distinguish corrupt JSON from "not configured": do NOT cache empty over an unreadable
+        // persisted blob so subsequent partial updates cannot silently wipe saved tokens.
+        decodeFailureDetected = true
+        Self.logger.error("Failed to decode persisted Plex config from Keychain; preserving existing item.")
+        return Self.emptyConfig()
     }
 
     func setPlexConfig(config: PlexConfig) {
         lock.lock()
         defer { lock.unlock() }
+        if decodeFailureDetected && !config.isConfigured {
+            // Avoid overwriting a previously unreadable Keychain blob with an unconfigured default.
+            Self.logger.warning("Refusing to overwrite undecodable Plex Keychain entry with unconfigured config; call clearPlexConfig() explicitly to reset.")
+            return
+        }
         guard let encoded = Self.encodePlexConfig(config) else { return }
         keychain.setString(key: Self.storageKey, value: encoded)
+        cachedConfig = config
+        hasLoadedCache = true
+        decodeFailureDetected = false
     }
 
     func clearPlexConfig() {
         lock.lock()
         defer { lock.unlock() }
         keychain.setString(key: Self.storageKey, value: nil)
+        cachedConfig = Self.emptyConfig()
+        hasLoadedCache = true
+        decodeFailureDetected = false
+    }
+
+    func invalidateCache() {
+        lock.lock()
+        cachedConfig = nil
+        hasLoadedCache = false
+        lock.unlock()
     }
 
     static func emptyConfig() -> PlexConfig {

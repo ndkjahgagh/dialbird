@@ -1,0 +1,10 @@
+<resources>
+    <string name="feed_group_manage">Combinar ou separar sinais</string>
+    <string name="feed_group_merged_status">Combinação manual</string>
+    <string name="feed_group_split_status">Separado dos sinais correspondentes</string>
+    <string name="feed_group_reset">Restaurar agrupamento automático</string>
+    <string name="feed_group_merge">Combinar · %1$s</string>
+    <string name="feed_group_split">Separar · %1$s</string>
+    <string name="feed_group_help">Ao combinar, este canal fica no guia e o sinal escolhido fica de reserva. Ao separar, o sinal ganha uma linha própria. As alterações valem só para este perfil neste dispositivo. O sinal de reserva fixado mantém a prioridade.</string>
+    <string name="feed_group_empty">Nenhum sinal correspondente pode ser combinado ou separado.</string>
+</resources>

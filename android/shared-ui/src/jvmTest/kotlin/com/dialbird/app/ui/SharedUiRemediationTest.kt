@@ -33,8 +33,6 @@ import androidx.compose.ui.unit.dp
 import com.dialbird.app.MainUiState
 import com.dialbird.app.SmbDvrUiState
 import com.dialbird.app.UserSyncStatus
-import com.dialbird.app.player.AudioOutputMode
-import com.dialbird.app.data.config.PlexAudioPassthroughCodec
 import com.dialbird.app.data.config.UserSyncBackend
 import com.dialbird.app.data.config.UserSyncConfig
 import com.dialbird.app.data.db.ChannelEntity
@@ -57,9 +55,7 @@ import com.dialbird.app.ui.guide.buildTimelineCells
 import com.dialbird.app.ui.guide.findTimelineFocusTransferIndex
 import com.dialbird.app.ui.player.GoBackToCatchupDialog
 import com.dialbird.app.ui.player.PlayerSkipSegmentOverlay
-import com.dialbird.app.ui.player.StatsAudioPath
 import com.dialbird.app.ui.player.resolveRecoveryReasonRes
-import com.dialbird.app.ui.player.resolveStatsAudioPath
 import com.dialbird.app.ui.player.resolveStatsSubtitleRendererLabel
 import com.dialbird.app.ui.settings.UserSyncSettingsCard
 import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
@@ -99,6 +95,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.After
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Locale
@@ -106,6 +103,13 @@ import java.util.TimeZone
 
 @OptIn(ExperimentalTestApi::class)
 class SharedUiRemediationTest {
+
+    // Escape key-downs that dismiss a test dialog never reach a key-up handler in these hostless tests; release
+    // the process-wide JVM key-repeat state so later tests do not see the next Escape as a repeat.
+    @After
+    fun releaseTrackedKeys() {
+        resetJvmKeyRepeatState()
+    }
 
     @Test
     fun desktopAdaptiveDialogEscapeDispatchesPlatformBackHandlerBeforeDismiss() = runComposeUiTest {
@@ -408,7 +412,7 @@ class SharedUiRemediationTest {
                                 profiles = listOf(adult),
                                 showProfilePicker = true,
                             ),
-                            onSwitchProfile = { _, _ -> true },
+                            onSwitchProfile = { _, _, _ -> true },
                             onDismiss = { singleDismissed = true },
                         )
                     }
@@ -443,7 +447,7 @@ class SharedUiRemediationTest {
                                 profiles = listOf(adult, kids),
                                 showProfilePicker = true,
                             ),
-                            onSwitchProfile = { _, _ ->
+                            onSwitchProfile = { _, _, _ ->
                                 switchCalls++
                                 true
                             },
@@ -658,26 +662,9 @@ class SharedUiRemediationTest {
 
     @Test
     fun playerStatsTelemetryAvoidsFalseIec61937AndReportsOffWhenNoSubtitleSelected() = runComposeUiTest {
-        assertEquals(
-            StatsAudioPath.AUDIO_TRACK,
-            resolveStatsAudioPath(
-                engineBackend = "libmpv",
-                decoderMode = "Hardware Decode",
-                audioOutputMode = AudioOutputMode.AUTO,
-                passthroughCodecs = setOf(PlexAudioPassthroughCodec.AC3, PlexAudioPassthroughCodec.EAC3),
-                audioMime = "audio/eac3",
-                audioCodecName = "E-AC3",
-            ),
-        )
-        assertEquals(
-            StatsAudioPath.IEC61937,
-            resolveStatsAudioPath(
-                engineBackend = "Media3",
-                decoderMode = "IEC61937 Passthrough",
-                audioOutputMode = AudioOutputMode.AUTO,
-                passthroughCodecs = emptySet(),
-            ),
-        )
+        val pcm = com.dialbird.app.player.AudioOutput.mpv("float", 2, 48000)
+        assertEquals("PCM 2ch 48000Hz", pcm?.label)
+        assertEquals(null, com.dialbird.app.player.AudioOutput.mpv(null, 8, 192000))
 
         val offLabel = runBlocking { getString(Res.string.common_off) }
         var resolvedOff = ""

@@ -186,6 +186,9 @@ class AndroidMedia3PlaybackEngine(
             refreshSlotState(slotIdx)
             listeners.forEach { it.onFirstVideoFrame(slotIdx, url) }
         }
+        pool.onVideoStall = { index, channelId ->
+            listeners.forEach { it.onVideoStall(index, channelId) }
+        }
         pool.onPlayWhenReadyChanged = { slotIdx, playWhenReady ->
             refreshSlotState(slotIdx)
             listeners.forEach { it.onPlayWhenReadyChanged(slotIdx, playWhenReady) }
@@ -228,18 +231,23 @@ class AndroidMedia3PlaybackEngine(
                 it.key.equals("Retry-After", ignoreCase = true)
             }?.value?.firstOrNull()
             val isAudioErr = IptvPlayerPool.isAudioDecoderError(error)
+            val policyBlock = IptvPlayerPool.isOriginPolicyBlock(error)
             val event = SlotErrorEvent(
-                errorCode = IptvPlayerPool.classifyErrorCode(
+                errorCode = if (policyBlock) PlaybackErrorCode.TRANSPORT_BLOCKED else IptvPlayerPool.classifyErrorCode(
                     error,
                     isMultiView = pool.getSlot(slotIdx)?.isMultiViewMode == true,
                 ),
                 rawErrorCode = error.errorCode,
                 localizedMessage = error.localizedMessage,
                 httpStatusCode = response?.responseCode,
+                emptyHttpResponse = response == null && pool.getSlot(slotIdx)?.let {
+                    it.emptyHttpResponse && it.mediaBytes.get() == 0L && !it.firstFrameRendered && !it.radioConfirmed
+                } == true,
+                isTransientTransportError = error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                    error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
                 retryAfterHeader = retryAfter,
-                transportErrorMessage = CredentialTransportException.find(error)?.let { tx ->
-                    tx.message ?: ""
-                },
+                transportErrorMessage = if (policyBlock) "" else CredentialTransportException.find(error)?.let { it.message.orEmpty() },
+                isBlockedByNetworkPolicy = policyBlock,
                 isBehindLiveWindow = isBehindLive,
                 isUnrecognizedFormat = IptvPlayerPool.isUnrecognizedFormatError(error),
                 isAudioDecoderError = isAudioErr,
@@ -257,6 +265,7 @@ class AndroidMedia3PlaybackEngine(
         pool.onPlaybackActivityChanged = null
         pool.onVideoFormatChanged = null
         pool.onFirstVideoFrame = null
+        pool.onVideoStall = null
         pool.onPlayWhenReadyChanged = null
         pool.onPlaybackStateChanged = null
         pool.onTracksChanged = null
@@ -302,6 +311,9 @@ class AndroidMedia3PlaybackEngine(
     }
 
     override fun hasSlot(slotId: Int): Boolean = pool.getSlot(slotId) != null
+
+    override fun mediaBytesRead(slotId: Int, prepGen: Long): Long? =
+        pool.getSlot(slotId)?.takeIf { it.prepGen == prepGen }?.mediaBytes?.get()
 
     override fun hasActivePlayback(): Boolean = pool.hasActivePlayback()
 
@@ -486,6 +498,7 @@ class AndroidMedia3PlaybackEngine(
             isBuffering = playbackState == Player.STATE_BUFFERING,
             isSeekable = player.isCurrentMediaItemSeekable,
             firstFrameRendered = managed.firstFrameRendered,
+            isRadio = managed.radioConfirmed && !managed.firstFrameRendered,
             videoWidth = managed.videoWidth,
             videoHeight = managed.videoHeight,
             videoFps = managed.videoFps,
@@ -530,11 +543,13 @@ class AndroidMedia3PlaybackEngine(
     }
 
     private fun buildSubtitleConfigs(config: SlotPlaybackConfig): List<MediaItem.SubtitleConfiguration> =
-        config.externalSubtitles.mapNotNull { sub ->
+        config.activeSubtitles.mapNotNull { sub ->
             runCatching {
                 val flags = (if (sub.isDefault) C.SELECTION_FLAG_DEFAULT else 0) or
                     (if (sub.isForced) C.SELECTION_FLAG_FORCED else 0)
                 MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.url))
+                    .setId("dialbird-sidecar-" + sub.streamId?.toString().orEmpty())
+                    .setRoleFlags(if (sub.isHearingImpaired) C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND else 0)
                     .setMimeType(sub.mimeType)
                     .setLanguage(sub.language.ifBlank { null })
                     .setLabel(sub.label)
@@ -590,6 +605,7 @@ class AndroidMedia3PlaybackEngine(
                     startPositionMs = config.startPositionMs ?: C.TIME_UNSET,
                     isVodReplay = config.isVodReplay,
                     subtitleConfigurations = buildSubtitleConfigs(config),
+                    subtitlesDisabled = config.subtitlesDisabled,
                     bypassVodDiskCache = config.bypassVodDiskCache,
                     preserveTrackOverrides = config.preserveTrackOverrides,
                 )
@@ -753,6 +769,7 @@ class AndroidMedia3PlaybackEngine(
                             startPositionMs = resumePositionMs,
                             isVodReplay = cfg.isVodReplay,
                             subtitleConfigurations = buildSubtitleConfigs(cfg),
+                            subtitlesDisabled = cfg.subtitlesDisabled,
                             bypassVodDiskCache = cfg.bypassVodDiskCache,
                             preserveTrackOverrides = cfg.preserveTrackOverrides,
                         )

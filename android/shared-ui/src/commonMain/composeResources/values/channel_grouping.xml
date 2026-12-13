@@ -1,0 +1,10 @@
+<resources>
+    <string name="feed_group_manage">Merge or split feeds</string>
+    <string name="feed_group_merged_status">Merged manually</string>
+    <string name="feed_group_split_status">Separated from matching feeds</string>
+    <string name="feed_group_reset">Restore automatic grouping</string>
+    <string name="feed_group_merge">Merge · %1$s</string>
+    <string name="feed_group_split">Split · %1$s</string>
+    <string name="feed_group_help">Merge keeps this channel in the guide and uses the selected feed as a standby. Split gives that feed its own row. Changes apply only to this profile on this device. A pinned backup still takes priority.</string>
+    <string name="feed_group_empty">No matching feeds can be merged or split.</string>
+</resources>

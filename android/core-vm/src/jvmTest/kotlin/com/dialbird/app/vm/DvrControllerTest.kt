@@ -7,10 +7,12 @@ import com.dialbird.app.SmbDvrUiState
 import com.dialbird.app.data.config.CommercialSkipMode
 import com.dialbird.app.data.config.CommercialSkipPolicy
 import com.dialbird.app.data.config.ConfigBackupCodec
+import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.config.UserSyncRepository
 import com.dialbird.app.data.config.WebSmbSubmission
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelEntity
@@ -28,6 +30,9 @@ import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingRemoveResult
 import com.dialbird.app.recording.SmbTestResult
 import com.dialbird.app.vm.core.DvrPlatform
+import com.dialbird.app.vm.core.DvrScheduleErrorReason
+import com.dialbird.app.vm.core.DvrScheduleRejectedException
+import com.dialbird.app.vm.core.DvrScheduleUnavailableException
 import com.dialbird.app.vm.core.SmbDvrSecretStore
 import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.VmPluralKey
@@ -43,6 +48,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -111,6 +117,12 @@ class DvrControllerTest {
         val smbTested = mutableListOf<SmbDvrConfig>()
         var smbResult = SmbTestResult(ok = true, encrypted = true)
         var uriResolves = 0
+        var localMedia = false
+        var running = false
+        var deleting = false
+        override fun hasLocalMediaParts(recording: Recording) = localMedia
+        override fun isRecordingServiceRunning(recordingId: String) = running
+        override fun isRecordingDeleting(recordingId: String) = deleting
 
         override fun putDvrPadding(pre: Int, post: Int) { padding = pre to post }
         override fun putCommercialSkipMode(mode: CommercialSkipMode) { skipMode = mode }
@@ -195,6 +207,76 @@ class DvrControllerTest {
     private val restricted = ParentRules(enabled = true, unlocked = false, channels = setOf("c1"))
 
     @Test
+    fun trashIsLimitedToFinalLocalCaptures() = runTest(dispatcher) {
+        val controller = env().c
+        val saved = recording().copy(status = Recording.COMPLETE)
+        assertTrue(controller.isTrashEligible(saved))
+        assertTrue(controller.isTrashEligible(saved.copy(status = Recording.PARTIAL)))
+        for (status in listOf(Recording.ACTIVE, Recording.SCHEDULED, Recording.DELETING, Recording.FAILED, Recording.SKIPPED)) {
+            assertFalse(controller.isTrashEligible(saved.copy(status = status)))
+        }
+        assertFalse(controller.isTrashEligible(saved.copy(sourceId = Recording.NAS_SHARED_SOURCE_ID)))
+        assertFalse(controller.isTrashEligible(saved.copy(smbRelativePath = "remote/file.ts")))
+        assertFalse(controller.isTrashEligible(saved.copy(smbTargetId = "share")))
+        assertFalse(controller.isTrashEligible(saved.copy(safDocumentUri = "content://fixture")))
+        assertFalse(controller.isTrashEligible(saved.copy(originDevice = "Companion")))
+    }
+
+    @Test
+    fun trashIsScopedReversibleAndIndependentOfTheRecordingAndScheduler() = runBlocking {
+        val dir = java.nio.file.Files.createTempDirectory("local-trash").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("recordings.db"))
+        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val saved = recording().copy(status = Recording.COMPLETE)
+        val initial = MainUiState(recordings = listOf(saved))
+        val ui = FakeUi(initial)
+        val owner = initial.activeProfile.id
+        val prefs = InMemoryPreferencesStore()
+        val platform = FakePlatform()
+        val controller = DvrController(
+            parent, ui, FakeHost(), platform, FakeSecrets(), { db }, Mutex(),
+            ToastController(parent, mainImmediate = Dispatchers.Default), FakeStrings,
+            ioDispatcher = Dispatchers.IO, mainImmediate = Dispatchers.Default,
+        )
+        suspend fun trash(hide: Boolean) = controller.setLocalTrashed(prefs, owner, saved, hide)
+        suspend fun hidden() = withTimeout(10_000) { controller.observeLocalTrash(prefs, ui.value.activeProfile.id).first() }
+        try {
+            db.recordingDao().insert(saved)
+            assertFalse(trash(true)) // No local media present.
+            platform.localMedia = true
+            platform.running = true
+            assertFalse(trash(true))
+            platform.running = false
+            platform.deleting = true
+            assertFalse(trash(true))
+            platform.deleting = false
+            assertTrue(trash(true))
+            assertEquals(setOf(saved.id), hidden())
+            assertEquals(saved, db.recordingDao().find(saved.id))
+            ui.update { initial.copy(activeProfile = initial.activeProfile.copy(id = "another")) }
+            assertTrue(hidden().isEmpty())
+            assertFalse(trash(false))
+            ui.update { initial.copy(parent = restricted) }
+            assertFalse(trash(false))
+            ui.update { initial }
+            assertEquals(setOf(saved.id), hidden())
+            assertTrue(trash(false))
+            assertTrue(hidden().isEmpty())
+            assertTrue(platform.scheduled.isEmpty() && platform.stopped.isEmpty() && platform.removed.isEmpty())
+            assertEquals(saved, db.recordingDao().find(saved.id))
+            assertTrue(trash(true))
+            db.recordingDao().deleteIdle(saved.id)
+            assertTrue(hidden().isEmpty())
+            assertFalse(trash(false)) // Stale UI snapshot cannot resurrect a permanently removed row.
+        } finally {
+            controller.onCleared()
+            parent.coroutineContext[Job]?.cancelAndJoin()
+            db.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun paddingAndCommercialPrefsAreClampedPersistedAndPublished() = runTest(dispatcher) {
         val e = env()
         e.c.setDvrPadding(99, 999)
@@ -262,6 +344,30 @@ class DvrControllerTest {
         assertEquals("overlap", e.c.addRecording(channel(), "Show", NOW_MS, NOW_MS + 1))
         e.platform.scheduleError = RuntimeException("io")
         assertEquals("${VmStringKey.ERR_RECORDING_SCHEDULE_FAILED}", e.c.addRecording(channel(), "Show", NOW_MS, NOW_MS + 1))
+    }
+
+    @Test
+    fun addRecordingLocalizesTypedDesktopSchedulerFailures() = runTest(dispatcher) {
+        // D-45: desktop scheduler messages are English log text; the user sees the localized key instead.
+        val e = env()
+        val cases = listOf(
+            DvrScheduleRejectedException(DvrScheduleErrorReason.CONNECTION_OVERLAP, "English overlap") to
+                "${VmStringKey.RECORDINGS_ERR_CONNECTION_OVERLAP}",
+            DvrScheduleRejectedException(DvrScheduleErrorReason.CHANNEL_SLOT_TAKEN, "English dup") to
+                "${VmStringKey.RECORDINGS_ERR_DUPLICATE_TIME}",
+            DvrScheduleRejectedException(DvrScheduleErrorReason.WINDOW_ENDED, "English ended") to
+                "${VmStringKey.RECORDINGS_ERR_WINDOW_ENDED}",
+            DvrScheduleRejectedException(DvrScheduleErrorReason.SOURCE_DISABLED, "English source") to
+                "${VmStringKey.RECORDINGS_ERR_ENABLE_SOURCE}",
+            DvrScheduleRejectedException(DvrScheduleErrorReason.DEVICE_LIMIT, "English limit", limit = 4) to
+                "${VmStringKey.RECORDINGS_ERR_DEVICE_LIMIT}:4",
+            DvrScheduleUnavailableException(DvrScheduleErrorReason.OS_SCHEDULER_FAILED, "schtasks /Run failed") to
+                "${VmStringKey.ERR_RECORDING_SCHEDULE_FAILED}",
+        )
+        for ((error, expected) in cases) {
+            e.platform.scheduleError = error
+            assertEquals(expected, e.c.addRecording(channel(), "Show", NOW_MS, NOW_MS + 1))
+        }
     }
 
     @Test
@@ -598,6 +704,126 @@ class DvrControllerTest {
         e.ui.update { it.copy(activeProfile = it.activeProfile.copy(allowedGroupsJson = """["g"]""")) }
         assertFalse(e.c.canAccessRecording(orphan))
         assertTrue(e.c.canAccessRecording(orphan.copy(sourceId = Recording.NAS_SHARED_SOURCE_ID)))
+    }
+
+    @Test
+    fun dispatcharrBookmarkScopeClampingAndCompletion() {
+        val secrets = SourceSecrets(dispatcharrUrl = "https://provider.invalid", dispatcharrApiToken = "private-token")
+        val rec = DispatcharrServerRecording(id = 1_000_000_000_007L, channelId = 2, sourceId = "first")
+        val scope = DispatcharrProgress.scope(rec.sourceId, secrets)
+        val id = DispatcharrProgress.id(scope, rec)
+        assertTrue(rec.id.toString() in id)
+        assertFalse("provider.invalid" in id || "private-token" in id)
+        assertFalse(scope == DispatcharrProgress.scope("second", secrets))
+        val tokenOnly = secrets.copy(dispatcharrApiUsername = "stale")
+        assertFalse(DispatcharrProgress.scope("first", tokenOnly) ==
+            DispatcharrProgress.scope("first", tokenOnly.copy(dispatcharrApiToken = "other")))
+        val login = tokenOnly.copy(dispatcharrApiPassword = "fixture")
+        assertEquals(DispatcharrProgress.scope("first", login),
+            DispatcharrProgress.scope("first", login.copy(dispatcharrApiToken = "refreshed")))
+        assertFalse(scope == DispatcharrProgress.scope("first", secrets.copy(dispatcharrUrl = "https://replacement.invalid")))
+        assertFalse(id == DispatcharrProgress.id(scope, rec.copy(id = 7)))
+        assertFalse(id == DispatcharrProgress.id(scope, rec.copy(startEpochSec = 1)))
+        assertEquals(id, DispatcharrProgress.id(scope, rec.copy(fileUrl = "https://provider.invalid/new")))
+        val row = DispatcharrProgress.row(id, "owner", 90_000, 60_000, NOW_MS)
+        assertEquals(59_000L, row.positionMs)
+        assertEquals(54_000L, DispatcharrProgress.resume(row, "owner", id, 5))
+        assertEquals(0L, DispatcharrProgress.resume(row, "other", id, 0))
+        assertEquals(0L, DispatcharrProgress.resume(row, "owner", "another-id", 0))
+        assertEquals(0L, DispatcharrProgress.bounded(4_999, 10_000))
+        val live = rec.copy(status = DispatcharrRecordingStatus.RECORDING, startEpochSec = 10)
+        assertEquals(30_000L, DispatcharrProgress.available(live, 600_000, 40_000))
+        assertEquals(24_000L, DispatcharrProgress.available(live, 24_000, 40_000))
+        assertEquals(30_000L, DispatcharrProgress.available(live, 0, 40_000))
+        assertFalse(DispatcharrProgress.finished(DispatcharrRecordingStatus.RECORDING, true, 60_000, 60_000))
+        assertFalse(DispatcharrProgress.finished(DispatcharrRecordingStatus.STOPPED, true, 60_000, 60_000))
+        assertFalse(DispatcharrProgress.finished(DispatcharrRecordingStatus.COMPLETED, true, 35_000, 60_000))
+        assertFalse(DispatcharrProgress.finished(DispatcharrRecordingStatus.COMPLETED, false, 60_000, 60_000))
+        assertTrue(DispatcharrProgress.finished(DispatcharrRecordingStatus.COMPLETED, true, 60_000, 60_000))
+    }
+
+    @Test
+    fun dispatcharrResumeReopensRoomAndReauthorizesBeforeUsingRotatedUrl() = runBlocking {
+        val dir = java.nio.file.Files.createTempDirectory("dispatcharr-progress").toFile()
+        val file = dir.resolve("bookmarks.db")
+        var db = DialbirdDatabase.buildJvmDatabase(file)
+        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val source = PlaylistSourceEntity(
+            id = "disp", name = "Dispatcharr", sourceType = SourceType.DISPATCHARR.name,
+            classificationMode = "CURATED_PASSTHROUGH", enabled = true,
+        )
+        val ui = FakeUi(MainUiState(sources = listOf(source), rewindOnResumeSec = 0))
+        val profile = ui.value.activeProfile.id
+        val secrets = InMemorySecretStore().apply {
+            setSecrets("disp", SourceSecrets(dispatcharrUrl = "https://server.invalid", dispatcharrApiToken = "fixture"))
+        }
+        val revoked = java.util.concurrent.atomic.AtomicBoolean(false)
+        val details = java.util.concurrent.atomic.AtomicInteger()
+        fun recording(path: String) = """{"id":17,"channel":5,"title":"News","status":"completed",
+            "start_time":"2026-01-01T00:00:00Z","file_url":"https://server.invalid/$path.ts"}"""
+        val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val body = when (request.url.encodedPath) {
+                "/api/accounts/users/me/" -> if (revoked.get()) """{"user_level":0}""" else """{"user_level":10}"""
+                "/api/channels/recordings/" -> "[${recording("initial")}]"
+                "/api/channels/recordings/17/" -> recording("fresh-${details.incrementAndGet()}")
+                else -> throw java.io.IOException("Unexpected request")
+            }
+            okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(200).message("OK").body(body.toResponseBody(null)).build()
+        }.build()
+        val controller = DvrController(
+            parent, ui, FakeHost(), FakePlatform(), FakeSecrets(), { db }, Mutex(),
+            ToastController(parent, mainImmediate = Dispatchers.Default), FakeStrings,
+            ioDispatcher = Dispatchers.IO, mainImmediate = Dispatchers.Default,
+            sourceSecretProvider = secrets, dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(http)),
+        )
+        try {
+            controller.refreshDispatcharrDvr()
+            withTimeout(10_000) { while (ui.value.dispatcharrRecordings.isEmpty()) delay(10) }
+            val rec = ui.value.dispatcharrRecordings.single()
+            val first = checkNotNull(controller.openDispatcharrPlayback(rec, profile, restart = false))
+            assertEquals(first.progressId, controller.visibleDispatcharrProgressId(rec, profile))
+            assertNull(controller.visibleDispatcharrProgressId(rec, "other"))
+            assertEquals("https://server.invalid/fresh-1.ts", first.media.first)
+            controller.saveDispatcharrProgress(first, 28_000, 90_000, ended = false)
+            val key = "dispatcharr_dvr:${first.progressId}"
+            withTimeout(10_000) { while (db.playbackProgressDao().getByKey(key, profile) == null) delay(10) }
+            assertTrue(db.playbackProgressDao().getAllAcrossProfiles().isEmpty())
+            assertTrue(db.playbackProgressDao().getAll(profile).isEmpty())
+            val sync = UserSyncRepository(db, InMemoryPreferencesStore(), secrets)
+            sync.recordProgressDeleted(profile, key)
+            sync.recordProgressDeleted(profile, "vod:ordinary")
+            assertEquals(listOf("vod:ordinary"), sync.exportLocalPayload("fixture").watchProgress.map { it.itemKey })
+            val secondSource = DispatcharrProgress.id(DispatcharrProgress.scope("other", secrets.getSecrets("disp")), rec)
+            db.playbackProgressDao().upsert(DispatcharrProgress.row(secondSource, profile, 8_000, 60_000, NOW_MS))
+            db.playbackProgressDao().upsert(DispatcharrProgress.row(first.progressId, "other", 9_000, 60_000, NOW_MS))
+            db.close()
+            db = DialbirdDatabase.buildJvmDatabase(file)
+            val resumed = checkNotNull(controller.openDispatcharrPlayback(rec, profile, restart = false))
+            assertEquals("https://server.invalid/fresh-2.ts", resumed.media.first)
+            assertEquals(28_000L, resumed.startMs)
+            assertFalse(controller.isDispatcharrPlaybackCurrent(first))
+            assertNull(controller.openDispatcharrPlayback(rec, "other", restart = false))
+            revoked.set(true)
+            assertNull(controller.openDispatcharrPlayback(rec, profile, restart = false))
+            assertEquals(2, details.get())
+            revoked.set(false)
+            val restart = checkNotNull(controller.openDispatcharrPlayback(rec, profile, restart = true))
+            assertEquals(0L, restart.startMs)
+            assertEquals(28_000L, db.playbackProgressDao().getByKey(key, profile)?.positionMs)
+            controller.saveDispatcharrProgress(restart, 90_000, 90_000, ended = true)
+            withTimeout(10_000) { while (db.playbackProgressDao().getByKey(key, profile) != null) delay(10) }
+            assertEquals(9_000L, db.playbackProgressDao().getByKey(key, "other")?.positionMs)
+            controller.deleteDispatcharrRecording(rec)
+            withTimeout(10_000) { while (db.playbackProgressDao().getByKey(key, "other") != null) delay(10) }
+            assertEquals(8_000L, db.playbackProgressDao().getByKey("dispatcharr_dvr:$secondSource", profile)?.positionMs)
+        } finally {
+            controller.onCleared()
+            parent.coroutineContext[Job]?.cancelAndJoin()
+            db.close()
+            dir.deleteRecursively()
+        }
     }
 
     @Test
@@ -945,6 +1171,44 @@ class DvrControllerTest {
         } finally {
             withContext(NonCancellable) {
                 controller?.onCleared()
+                parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+            }
+            parent.cancel()
+            db.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun addMyTeamsAutoDvrRulesWithNoFollowedTeamsExplainsWhyNothingHappened() = runBlocking {
+        // D-48: with no followed teams (or no team list at all) the action used to return silently.
+        val tempDir = java.nio.file.Files.createTempDirectory("dialbird-myteams-dvr-test-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dvr.db"))
+        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val toasts = ToastController(parent, mainImmediate = Dispatchers.Default)
+            val c = DvrController(
+                parent = parent,
+                ui = FakeUi(MainUiState()),
+                host = FakeHost(),
+                platform = FakePlatform(),
+                secretStore = FakeSecrets(),
+                dbProvider = { db },
+                configMutex = Mutex(),
+                toasts = toasts,
+                strings = FakeStrings,
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = Dispatchers.Default,
+                nowMs = { NOW_MS },
+            )
+            c.addMyTeamsAutoDvrRules()
+            withTimeout(10_000) {
+                while (toasts.state.value?.message != "${VmStringKey.DVR_MY_TEAMS_NONE_ENABLED}") delay(10)
+            }
+            assertTrue(db.autoDvrRuleDao().getAll().isEmpty())
+            c.onCleared()
+        } finally {
+            withContext(NonCancellable) {
                 parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
             }
             parent.cancel()

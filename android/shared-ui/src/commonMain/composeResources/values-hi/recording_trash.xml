@@ -1,0 +1,9 @@
+<resources>
+    <string name="recordings_trash">ट्रैश</string>
+    <string name="recordings_move_to_trash">ट्रैश में भेजें</string>
+    <string name="recordings_restore">वापस लाएँ</string>
+    <string name="recordings_permanent_delete">हमेशा के लिए मिटाएँ</string>
+    <string name="recordings_trash_explanation">ट्रैश में भेजी गई रिकॉर्डिंग इस डिवाइस पर इस प्रोफ़ाइल में छिप जाती हैं। फ़ाइलें अब भी जगह लेती हैं। जब तक फ़ाइल और रिकॉर्डिंग की जानकारी डिवाइस पर हैं, आप उन्हें वापस ला सकते हैं।</string>
+    <string name="recordings_trash_empty">ट्रैश खाली है।</string>
+    <string name="recordings_trash_error">ट्रैश अपडेट नहीं हुआ। जाँचें कि रिकॉर्डिंग इस डिवाइस पर सेव है और फिर से कोशिश करें।</string>
+</resources>

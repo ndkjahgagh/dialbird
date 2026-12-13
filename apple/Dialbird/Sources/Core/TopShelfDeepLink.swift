@@ -119,3 +119,90 @@ enum TopShelfDeepLink {
         }
     }
 }
+
+/// Shared Top Shelf artwork URL validator compiled into both `Dialbird` and `DialbirdTopShelf`.
+/// Rejects non-HTTP(S) schemes, embedded userinfo credentials, control characters, loopback/metadata
+/// hosts, and URLs carrying sensitive query tokens (`X-Plex-Token`, `api_key`, `token`, etc.).
+enum TopShelfImageUrlValidator {
+    private static let sensitiveQueryParamNames: Set<String> = [
+        "x-plex-token",
+        "api_key",
+        "apikey",
+        "token",
+        "access_token",
+        "auth",
+        "password",
+        "passwd",
+        "secret",
+    ]
+
+    static func validatedHttpImageUrl(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }),
+              let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              comps.user == nil,
+              comps.password == nil,
+              let rawHost = comps.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawHost.isEmpty,
+              let url = comps.url,
+              url.user == nil,
+              url.password == nil else {
+            return nil
+        }
+
+        let host = rawHost.lowercased()
+        let unbracketed = (host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 2)
+            ? String(host.dropFirst().dropLast())
+            : host
+        let zoneStripped = unbracketed.split(separator: "%", maxSplits: 1).first.map(String.init) ?? unbracketed
+        if isDisallowedHost(zoneStripped) {
+            return nil
+        }
+        if let queryItems = comps.queryItems {
+            for item in queryItems {
+                if sensitiveQueryParamNames.contains(item.name.lowercased()) {
+                    return nil
+                }
+            }
+        }
+        return url
+    }
+
+    private static func isDisallowedHost(_ host: String) -> Bool {
+        if host.isEmpty
+            || host == "localhost"
+            || host.hasSuffix(".localhost")
+            || host == "::1"
+            || host == "0:0:0:0:0:0:0:1"
+            || host == "::"
+            || host == "0.0.0.0"
+            || host == "169.254.169.254"
+            || host == "169.254.170.2"
+            || host == "169.254.170.23"
+            || host == "100.100.100.200"
+            || host == "metadata.google.internal"
+            || host == "metadata"
+            || host.hasPrefix("127.")
+            || host.hasPrefix("::ffff:127.")
+            || host.hasPrefix("::ffff:169.254.") {
+            return true
+        }
+        // Reject ambiguous non-canonical numeric IPv4 literals (decimal integer, hex, leading-zero octal).
+        if host.allSatisfy(\.isNumber) || host.hasPrefix("0x") {
+            return true
+        }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        if !labels.isEmpty && labels.allSatisfy({ seg in
+            !seg.isEmpty && (seg.allSatisfy(\.isNumber) || seg.hasPrefix("0x"))
+        }) {
+            if labels.count != 4 { return true }
+            if labels.contains(where: { $0.hasPrefix("0x") || ($0.count > 1 && $0.hasPrefix("0")) }) {
+                return true
+            }
+        }
+        return false
+    }
+}

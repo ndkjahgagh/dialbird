@@ -40,12 +40,13 @@ struct OnDemandView: View {
                 plexOnlyTopBar(st)
             }
 
+            let vodParentalLocked = st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays
             let activeWatchlist = st.vodWatchlist.filter { !$0.deleted }
-            if !usePlex && !activeWatchlist.isEmpty && !(st.parent.restricted && st.parent.lockReplays) {
+            if !usePlex && !activeWatchlist.isEmpty && !vodParentalLocked {
                 vodWatchlistShelf(activeWatchlist, state: st)
             }
 
-            if !usePlex && !st.vodDownloads.isEmpty {
+            if !usePlex && !vodParentalLocked && !st.vodDownloads.isEmpty {
                 offlineDownloadsShelf(st)
             }
 
@@ -127,7 +128,7 @@ struct OnDemandView: View {
                 } label: {
                     DialbirdPill(title: model.loc("common_refresh"), icon: "arrow.clockwise")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdPillFocus)
             }
         }
         .padding(.horizontal, 18)
@@ -158,7 +159,7 @@ struct OnDemandView: View {
                 } label: {
                     DialbirdPill(title: model.loc("common_refresh"), icon: "arrow.clockwise")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdPillFocus)
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -173,7 +174,7 @@ struct OnDemandView: View {
                                 icon: "play.rectangle.on.rectangle.fill"
                             )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.dialbirdPillFocus)
                     }
                     if showJellyfin {
                         Button {
@@ -185,7 +186,7 @@ struct OnDemandView: View {
                                 icon: "server.rack"
                             )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.dialbirdPillFocus)
                     }
                     if showIptvVod {
                         ForEach(st.vodCapableSources, id: \.id) { src in
@@ -198,7 +199,7 @@ struct OnDemandView: View {
                                     icon: "film.stack"
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.dialbirdPillFocus)
                         }
                     }
                 }
@@ -238,7 +239,7 @@ struct OnDemandView: View {
                                             .font(.system(size: 12))
                                             .foregroundStyle(theme.textSubtle)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                                 }
                                 Button {
                                     openWatchlistItem(wItem, state: st)
@@ -256,7 +257,7 @@ struct OnDemandView: View {
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.dialbirdFocus(cornerRadius: 10))
                             }
                             .frame(width: 170, alignment: .leading)
                         }
@@ -381,7 +382,7 @@ struct OnDemandView: View {
                         .tint(theme.accent)
                     }
 
-                    if !st.isKidsModeRestricted {
+                    if !st.isMutationRestricted {
                         Button(model.loc("common_delete"), role: .destructive) {
                             model.deleteVodDownload(downloadId: dl.downloadId)
                         }
@@ -445,7 +446,7 @@ struct OnDemandView: View {
                         } label: {
                             DialbirdPill(title: cat.name, isSelected: vod.selectedCategoryId == cat.id)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.dialbirdPillFocus)
                     }
                 }
                 .padding(.horizontal, 18)
@@ -476,7 +477,7 @@ struct OnDemandView: View {
                                     ratingVoteAvg: meta?.ratingVoteAvg ?? 0.0
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.dialbirdFocus)
                         }
                     }
                     .padding(18)
@@ -504,7 +505,7 @@ struct OnDemandView: View {
                         } label: {
                             DialbirdPill(title: model.loc("vod_home"), isSelected: jf.selectedViewId == nil)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.dialbirdPillFocus)
 
                         ForEach(jf.views, id: \.id) { view in
                             Button {
@@ -512,7 +513,7 @@ struct OnDemandView: View {
                             } label: {
                                 DialbirdPill(title: view.name, isSelected: jf.selectedViewId == view.id)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.dialbirdPillFocus)
                         }
                     }
                 }
@@ -568,7 +569,7 @@ struct OnDemandView: View {
                                     ratingVoteAvg: meta?.ratingVoteAvg ?? 0.0
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.dialbirdFocus)
                         }
                     }
                     .padding(18)
@@ -869,7 +870,7 @@ struct OnDemandView: View {
                                         } label: {
                                             DialbirdPill(title: season.name, isSelected: jf.selectedSeasonId == season.id)
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(.dialbirdPillFocus)
                                     }
                                 }
                             }
@@ -978,7 +979,7 @@ struct OnDemandView: View {
                             } label: {
                                 DialbirdPill(title: person, icon: "megaphone.fill")
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.dialbirdPillFocus)
                         }
                     }
                 }
@@ -998,7 +999,7 @@ struct OnDemandView: View {
                             } label: {
                                 DialbirdPill(title: person, icon: "person.fill")
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.dialbirdPillFocus)
                         }
                     }
                 }

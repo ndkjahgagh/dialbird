@@ -1,8 +1,15 @@
 import SwiftUI
 import UIKit
+import CoreImage
 import DialbirdCore
 
+/// Shared GPU-backed Core Image context to avoid per-render allocations (e.g. QR code rendering).
+enum DialbirdSharedCIContext {
+    static let shared = CIContext()
+}
+
 struct DialbirdTheme {
+    static let sharedCIContext: CIContext = DialbirdSharedCIContext.shared
     let tokens: DialbirdPaletteTokenSet
     let isTv: Bool
 
@@ -165,6 +172,88 @@ extension View {
     }
 }
 
+/// Focus-aware button style that restores clear scale, accent border, and glow feedback on tvOS
+/// (and tactile pressed feedback on iOS/iPadOS) for custom card/pill controls.
+struct DialbirdFocusButtonStyle: ButtonStyle {
+    var cornerRadius: CGFloat = 14
+    var focusedScale: CGFloat = 1.04
+    var showFocusRing: Bool = true
+
+    func makeBody(configuration: Configuration) -> some View {
+        FocusButtonBody(
+            configuration: configuration,
+            cornerRadius: cornerRadius,
+            focusedScale: focusedScale,
+            showFocusRing: showFocusRing
+        )
+    }
+
+    private struct FocusButtonBody: View {
+        @Environment(\.dialbirdTheme) private var theme
+        @Environment(\.isFocused) private var isFocused
+        let configuration: Configuration
+        let cornerRadius: CGFloat
+        let focusedScale: CGFloat
+        let showFocusRing: Bool
+
+        var body: some View {
+            #if os(tvOS)
+            configuration.label
+                .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .overlay {
+                    if showFocusRing && isFocused {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .strokeBorder(theme.focusRing, lineWidth: 3)
+                    }
+                }
+                .scaleEffect(configuration.isPressed ? 0.98 : (isFocused ? focusedScale : 1.0))
+                .shadow(
+                    color: isFocused ? theme.focusRing.opacity(0.45) : .clear,
+                    radius: isFocused ? 12 : 0,
+                    x: 0,
+                    y: isFocused ? 4 : 0
+                )
+                .animation(.easeOut(duration: 0.14), value: isFocused)
+                .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
+            #else
+            configuration.label
+                .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .overlay {
+                    if showFocusRing && isFocused {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .strokeBorder(theme.focusRing, lineWidth: 2)
+                    }
+                }
+                .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
+                .opacity(configuration.isPressed ? 0.88 : 1.0)
+                .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
+            #endif
+        }
+    }
+}
+
+extension ButtonStyle where Self == DialbirdFocusButtonStyle {
+    static var dialbirdFocus: DialbirdFocusButtonStyle {
+        DialbirdFocusButtonStyle()
+    }
+
+    static var dialbirdPillFocus: DialbirdFocusButtonStyle {
+        DialbirdFocusButtonStyle(cornerRadius: 999, focusedScale: 1.05)
+    }
+
+    static func dialbirdFocus(
+        cornerRadius: CGFloat = 14,
+        focusedScale: CGFloat = 1.04,
+        showFocusRing: Bool = true
+    ) -> DialbirdFocusButtonStyle {
+        DialbirdFocusButtonStyle(
+            cornerRadius: cornerRadius,
+            focusedScale: focusedScale,
+            showFocusRing: showFocusRing
+        )
+    }
+}
+
 struct DialbirdSurfaceCard<Content: View>: View {
     @Environment(\.dialbirdTheme) private var theme
     var isSelected: Bool = false
@@ -231,14 +320,16 @@ final class ApplePlexArtworkAuthStore {
         return c
     }()
 
-    let artworkSession: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.urlCache = nil
+    let artworkSession: URLSession = OriginScopedRedirectDelegate.makeEphemeralSession(
+        timeoutIntervalForRequest: 12
+    )
+
+    let publicArtworkSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
         cfg.httpCookieStorage = nil
         cfg.httpShouldSetCookies = false
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.timeoutIntervalForRequest = 12
-        return URLSession(configuration: cfg)
+        return URLSession(configuration: cfg, delegate: OriginScopedRedirectDelegate.shared, delegateQueue: nil)
     }()
 
     private init() {}
@@ -297,7 +388,17 @@ final class ApplePlexArtworkAuthStore {
         let activeEpoch = authEpoch
         lock.unlock()
         guard epoch == activeEpoch else { return }
-        imageCache.setObject(image, forKey: "\(epoch)|\(urlString)" as NSString)
+        let cost = Self.decodedPixelByteCost(for: image)
+        imageCache.setObject(image, forKey: "\(epoch)|\(urlString)" as NSString, cost: cost)
+    }
+
+    static func decodedPixelByteCost(for image: UIImage) -> Int {
+        if let cg = image.cgImage {
+            return max(1, cg.bytesPerRow * cg.height)
+        }
+        let widthPx = max(1, Int((image.size.width * image.scale).rounded()))
+        let heightPx = max(1, Int((image.size.height * image.scale).rounded()))
+        return max(1, widthPx * heightPx * 4)
     }
 
     private static func normalizedOrigin(for urlString: String) -> String? {
@@ -307,6 +408,7 @@ final class ApplePlexArtworkAuthStore {
 
     private static func normalizedOrigin(for url: URL) -> String? {
         guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
               let host = url.host?.lowercased(),
               !host.isEmpty else { return nil }
         let port = url.port ?? (scheme == "https" ? 443 : 80)
@@ -345,9 +447,15 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
         }
     }
 
+    private static let maxArtworkBytes = 16 * 1024 * 1024
+
     private func loadImageIfNeeded(taskKey: String, expectedEpoch: UInt64) async {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let url = URL(string: trimmed) else {
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              !(url.host ?? "").isEmpty else {
             loadedImage = nil
             attemptedKey = ""
             return
@@ -386,13 +494,22 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
                 req.setValue(plexAuth.token, forHTTPHeaderField: "X-Plex-Token")
             }
         }
-        let session = attachMediaServerAuth ? ApplePlexArtworkAuthStore.shared.artworkSession : URLSession.shared
+        let session = attachMediaServerAuth
+            ? ApplePlexArtworkAuthStore.shared.artworkSession
+            : ApplePlexArtworkAuthStore.shared.publicArtworkSession
         do {
             let (data, resp) = try await session.data(for: req)
             guard !Task.isCancelled,
                   let http = resp as? HTTPURLResponse,
                   (200...299).contains(http.statusCode),
-                  let uiImg = UIImage(data: data) else {
+                  data.count <= Self.maxArtworkBytes else {
+                return
+            }
+            let decoded: UIImage? = await Task.detached(priority: .utility) {
+                guard let raw = UIImage(data: data) else { return nil }
+                return raw.preparingForDisplay() ?? raw
+            }.value
+            guard !Task.isCancelled, let uiImg = decoded else {
                 return
             }
             if attachMediaServerAuth {

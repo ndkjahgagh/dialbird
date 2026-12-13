@@ -205,6 +205,8 @@ class V340CoreVmPlexAndModulesTest {
         serverViewOffsetMs: Long = 0L,
         serverViewCount: Int = 0,
         failHomeSwitchWithoutPin: Boolean = false,
+        managedUserReplyUuid: String = "u-kids",
+        onRoster: () -> Unit = {},
     ): Pair<okhttp3.OkHttpClient, CopyOnWriteArrayList<Pair<String, Map<String, String>>>> {
         val fakeDns = object : Dns {
             override fun lookup(hostname: String): List<InetAddress> = when {
@@ -259,15 +261,17 @@ class V340CoreVmPlexAndModulesTest {
                                 .body("""{"errors":[{"code":1016,"message":"PIN required"}]}""".toResponseBody("application/json".toMediaType()))
                                 .build()
                         }
-                        """{"id":2,"uuid":"u-kids","title":"Kids","username":"kids","authToken":"kids-tok-77"}"""
+                        """{"id":2,"uuid":"$managedUserReplyUuid","title":"Kids","username":"kids","authToken":"kids-tok-77"}"""
                     }
                     "/home/users/u-admin/switch" in urlStr ->
                         """{"id":1,"uuid":"u-admin","title":"Noah","username":"Noah","authToken":"admin-tok-99"}"""
-                    "/home/users" in urlStr ->
+                    "/home/users" in urlStr -> {
+                        onRoster()
                         """{"users":[
                             {"id":1,"uuid":"u-admin","title":"Noah","username":"Noah","admin":true,"protected":false,"thumb":""},
                             {"id":2,"uuid":"u-kids","title":"Kids","username":"kids","admin":false,"protected":true,"thumb":""}
                         ]}"""
+                    }
                     "/identity" in urlStr ->
                         """{"MediaContainer":{"machineIdentifier":"srv-machine-1","version":"1.40.0"}}"""
                     "/library/sections" in urlStr && "/all" !in urlStr ->
@@ -673,7 +677,10 @@ class V340CoreVmPlexAndModulesTest {
         try {
             controller.startPinAuth()
             val plexSt = withTimeout(5_000L) {
-                uiFlow.first { it.plex.isConfigured && it.plex.hubs.isNotEmpty() && it.plex.sections.isNotEmpty() }.plex
+                uiFlow.first {
+                    check(it.plex.errorMessage == null) { "Plex sign-in failed before loading Home: ${it.plex.errorMessage}" }
+                    it.plex.isConfigured && it.plex.hubs.isNotEmpty() && it.plex.sections.isNotEmpty()
+                }.plex
             }
             assertTrue(plexSt.isConfigured)
             assertFalse(plexSt.isSigningIn)
@@ -1277,11 +1284,71 @@ class V340CoreVmPlexAndModulesTest {
         }
     }
 
-    @Test
-    fun plexHomeIsolationFailsClosedOnUnboundAndFailedTokenProfileSwitch() = runBlocking {
+    private class HomePlatform : PlexPlatform {
+        @Volatile var artworkToken: String? = null
+        override fun clearPlexArtworkAuth() { artworkToken = null }
+        override fun setPlexArtworkAuth(origin: ParsedHttpUrl, token: String) { artworkToken = token }
+        override fun elapsedRealtime(): Long = 1_000L
+    }
+
+    private class HomeFixture(
+        val controller: PlexController,
+        val uiFlow: MutableStateFlow<MainUiState>,
+        val ui: UiStateAccess,
+        val secrets: InMemorySecretStore,
+        val fakePlatform: HomePlatform,
+        val requests: List<Pair<String, Map<String, String>>>,
+    ) {
+        // The controller's roster refresh may itself re-evaluate a profile. Wait for
+        // that dispatch to complete before asserting that the session stayed open.
+        suspend fun awaitPlexJobs() = withTimeout(5_000L) {
+            val job = checkNotNull(controller.playbackPlanScope.coroutineContext[Job])
+            while (true) {
+                val children = job.children.toList()
+                if (children.isEmpty()) break
+                for (child in children) child.join()
+            }
+        }
+
+        suspend fun activateProfile(profile: UserProfileEntity) {
+            uiFlow.update { it.copy(activeProfile = profile) }
+            controller.onAppProfileSwitched(profile)
+        }
+
+        suspend fun coldStart() {
+            secrets.setPlexConfig(PlexConfig(
+                enabled = true,
+                clientIdentifier = "fixture-client",
+                accountToken = "acct-owner",
+                serverAccessToken = "srv-owner",
+                serverMachineId = "srv-machine-1",
+                lanBaseUrls = listOf("https://192-168-0-50.abc.plex.direct:32400"),
+                ownerUserUuid = "u-admin",
+                activeHomeUserUuid = "u-admin",
+            ))
+            controller.initializeFromStore()
+            awaitPlexJobs()
+            assertNull(ui.value.activeProfile.plexHomeUserUuid)
+            assertTrue(ui.value.plex.homeSessionLocked)
+            assertEquals(2, ui.value.plex.homeUsers.size)
+            assertNull(controller.currentEndpoint)
+            assertNull(fakePlatform.artworkToken)
+            assertTrue(requests.none { "/identity" in it.first || "/hubs" in it.first })
+        }
+    }
+
+    private suspend fun withPlexHomeController(
+        managedUserReplyUuid: String = "u-kids",
+        onRoster: () -> Unit = {},
+        exercise: suspend HomeFixture.() -> Unit,
+    ) {
         val (db, dir) = createTempDb()
         val scope = CoroutineScope(SupervisorJob() + testDispatcher)
-        val (okClient, _) = buildPlexMockOkHttp(pinPollsBeforeAuth = 1, failHomeSwitchWithoutPin = true)
+        val (okClient, requests) = buildPlexMockOkHttp(
+            failHomeSwitchWithoutPin = true,
+            managedUserReplyUuid = managedUserReplyUuid,
+            onRoster = onRoster,
+        )
         val secrets = InMemorySecretStore()
         val uiFlow = MutableStateFlow(
             MainUiState(
@@ -1293,16 +1360,7 @@ class V340CoreVmPlexAndModulesTest {
             override val value: MainUiState get() = uiFlow.value
             override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
         }
-        val fakePlatform = object : PlexPlatform {
-            var artworkOrigin: ParsedHttpUrl? = null
-            var artworkToken: String? = null
-            override fun clearPlexArtworkAuth() { artworkOrigin = null; artworkToken = null }
-            override fun setPlexArtworkAuth(origin: ParsedHttpUrl, token: String) {
-                artworkOrigin = origin
-                artworkToken = token
-            }
-            override fun elapsedRealtime(): Long = 1_000L
-        }
+        val fakePlatform = HomePlatform()
         val controller = PlexController(
             parent = scope,
             ui = ui,
@@ -1345,6 +1403,153 @@ class V340CoreVmPlexAndModulesTest {
         )
 
         try {
+            HomeFixture(controller, uiFlow, ui, secrets, fakePlatform, requests).exercise()
+        } finally {
+            withContext(NonCancellable) {
+                controller.shutdownForModuleDisabled()
+                scope.coroutineContext[Job]?.cancelAndJoin()
+            }
+            db.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun concurrentHomeRosterRequestsShareOneCallAndAllowLaterRefresh() = runBlocking {
+        val calls = AtomicInteger()
+        val started = CompletableDeferred<Unit>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        withPlexHomeController(onRoster = {
+            if (calls.incrementAndGet() == 2) {
+                started.complete(Unit)
+                check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            }
+        }) {
+            coldStart()
+            assertEquals(1, calls.get())
+            try {
+                controller.loadHomeUsers()
+                withTimeout(5_000L) { started.await() }
+                repeat(5) { controller.loadHomeUsers() }
+            } finally {
+                release.countDown()
+            }
+            awaitPlexJobs()
+            assertEquals(2, calls.get())
+            controller.loadHomeUsers()
+            awaitPlexJobs()
+            assertEquals(3, calls.get())
+            assertTrue(ui.value.plex.homeSessionLocked)
+        }
+    }
+
+    @Test
+    fun authorizedParentCanChangeHomeUserUntilRelocked() = runBlocking {
+        withPlexHomeController {
+            coldStart()
+            val bound = UserProfileEntity(id = "bound", name = "Bound", plexHomeUserUuid = "u-kids")
+            uiFlow.update { it.copy(activeProfile = bound, parent = it.parent.copy(enabled = true, unlocked = true)) }
+            assertTrue(controller.switchHomeUser("u-admin", "1234"))
+            awaitPlexJobs()
+            assertTrue(ui.value.plex.hubs.isNotEmpty())
+            uiFlow.update { it.copy(parent = it.parent.copy(unlocked = false)) }
+            controller.onParentAccessRevoked()
+            awaitPlexJobs()
+            assertTrue(ui.value.plex.homeSessionLocked)
+            assertTrue(ui.value.plex.hubs.isEmpty())
+            assertNull(fakePlatform.artworkToken)
+            assertNull(controller.raceEndpoints(forceRefresh = false))
+            assertFalse(controller.switchHomeUser("u-admin", "1234"))
+        }
+    }
+
+    @Test
+    fun explicitOwnerUnlockLoadsColdLibraryAndSurvivesSameProcessHydration() = runBlocking {
+        withPlexHomeController {
+            coldStart()
+            assertTrue(controller.switchHomeUser("u-admin", "1234"))
+            awaitPlexJobs()
+            assertEquals("Noah", ui.value.plex.activeHomeUserTitle)
+            assertTrue(ui.value.plex.hubs.isNotEmpty())
+            assertEquals("admin-tok-99", fakePlatform.artworkToken)
+            controller.initializeFromStore()
+            awaitPlexJobs()
+            assertFalse(ui.value.plex.homeSessionLocked)
+            assertNotNull(controller.currentEndpoint)
+            assertEquals(2, ui.value.plex.sections.size)
+            assertNull(ui.value.plex.errorMessage)
+            assertTrue(requests.any { "/hubs" in it.first && it.second["X-Plex-Token"] == "admin-tok-99" })
+        }
+    }
+
+    @Test
+    fun manualHomeUnlockOnColdLaunchSurvivesRouteAndRosterRefreshOnlyForThatProfile() = runBlocking {
+        withPlexHomeController {
+            coldStart()
+            assertTrue(controller.switchHomeUser("u-kids", "1234"))
+            awaitPlexJobs()
+            assertEquals("u-kids", ui.value.plex.activeHomeUserUuid)
+            assertFalse(ui.value.plex.homeSessionLocked)
+            assertEquals("srv-machine-1", controller.currentEndpoint?.machineIdentifier)
+            assertEquals(PlexRouteTier.LAN_HTTP, ui.value.plex.activeRouteTier)
+            assertEquals("kids-tok-77", fakePlatform.artworkToken)
+            assertEquals(2, ui.value.plex.sections.size)
+            assertTrue(ui.value.plex.hubs.any { row -> row.items.any { it.ratingKey == "555" } })
+            assertNull(ui.value.plex.errorMessage)
+
+            val beforeRefresh = requests.size
+            controller.loadHomeUsers()
+            awaitPlexJobs()
+            assertTrue(requests.drop(beforeRefresh).any { "/home/users" in it.first })
+            assertFalse(ui.value.plex.homeSessionLocked)
+            assertNotNull(controller.raceEndpoints(forceRefresh = true))
+            controller.loadHomeHubs(forceRefresh = true)
+            awaitPlexJobs()
+            val refresh = requests.drop(beforeRefresh)
+            assertTrue(refresh.any { "/identity" in it.first })
+            assertTrue(refresh.any { "/hubs" in it.first })
+            assertTrue(ui.value.plex.hubs.isNotEmpty())
+            assertTrue(requests.filter { "/hubs" in it.first || "/library/sections" in it.first }
+                .all { it.second["X-Plex-Token"] == "kids-tok-77" })
+
+            // Publish the profile first, just as ProfileController does. A cached route
+            // must not bridge the interval before onAppProfileSwitched clears the old UI.
+            val guest = UserProfileEntity(id = "second-guest", name = "Guest")
+            val beforeGuest = requests.size
+            uiFlow.update { it.copy(activeProfile = guest) }
+            assertNull(controller.raceEndpoints(forceRefresh = false))
+            controller.onAppProfileSwitched(guest)
+            controller.loadHomeHubs(forceRefresh = true)
+            awaitPlexJobs()
+            assertTrue(ui.value.plex.homeSessionLocked)
+            assertTrue(ui.value.plex.hubs.isEmpty())
+            assertTrue(ui.value.plex.sections.isEmpty())
+            assertNull(fakePlatform.artworkToken)
+            assertNull(controller.raceEndpoints(forceRefresh = true))
+            assertTrue(requests.drop(beforeGuest).none { "/identity" in it.first || "/hubs" in it.first })
+        }
+    }
+
+    @Test
+    fun manualHomeUnlockRejectsAResponseForAnotherUserWithoutChangingCredentials() = runBlocking {
+        withPlexHomeController(managedUserReplyUuid = "u-admin") {
+            coldStart()
+            val locked = secrets.getPlexConfig()
+            assertFalse(controller.switchHomeUser("u-kids", "1234"))
+            awaitPlexJobs()
+            assertTrue(requests.any { "/home/users/u-kids/switch" in it.first })
+            assertEquals(locked, secrets.getPlexConfig())
+            assertTrue(ui.value.plex.homeSessionLocked)
+            assertTrue(ui.value.plex.activeHomeUserUuid.isBlank())
+            assertNull(fakePlatform.artworkToken)
+            assertNull(controller.raceEndpoints(forceRefresh = true))
+            assertTrue(requests.none { "/identity" in it.first || "/hubs" in it.first })
+        }
+    }
+
+    @Test
+    fun plexHomeIsolationFailsClosedOnUnboundAndFailedTokenProfileSwitch() = runBlocking {
+        withPlexHomeController {
             // Strict token lookup MUST fail closed when a non-owner Home user lacks a cached token
             val strictCfg = PlexConfig(
                 enabled = true,
@@ -1364,14 +1569,17 @@ class V340CoreVmPlexAndModulesTest {
             // Sign in as User A (u-admin) and verify hubs/sections/artwork are populated
             controller.startPinAuth()
             withTimeout(5_000L) {
-                uiFlow.first { it.plex.isConfigured && it.plex.hubs.isNotEmpty() && it.plex.sections.isNotEmpty() }
+                uiFlow.first {
+                    check(it.plex.errorMessage == null) { "Plex sign-in failed before loading Home: ${it.plex.errorMessage}" }
+                    it.plex.isConfigured && it.plex.hubs.isNotEmpty() && it.plex.sections.isNotEmpty()
+                }
             }
             assertEquals("u-admin", ui.value.plex.activeHomeUserUuid)
             assertNotNull(fakePlatform.artworkToken)
             val ownerCatalog = ui.value.plex
 
             // Switch to an unbound local profile (plexHomeUserUuid = null) -> clears active Home user, hubs, artwork & locks session
-            controller.onAppProfileSwitched(
+            activateProfile(
                 UserProfileEntity(
                     id = "prof-unbound",
                     name = "Guest",
@@ -1396,7 +1604,7 @@ class V340CoreVmPlexAndModulesTest {
             assertNull(fakePlatform.artworkToken)
 
             // Switch back to u-admin first, then switch to PIN-protected u-kids without a PIN (fails online, no cached token)
-            controller.onAppProfileSwitched(
+            activateProfile(
                 UserProfileEntity(id = "prof-admin", name = "Noah", plexHomeUserUuid = "u-admin"),
             )
             assertEquals("u-admin", ui.value.plex.activeHomeUserUuid)
@@ -1414,7 +1622,7 @@ class V340CoreVmPlexAndModulesTest {
             assertNull(fakePlatform.artworkToken)
             secrets.setPlexConfig(ownerConfig)
 
-            controller.onAppProfileSwitched(
+            activateProfile(
                 UserProfileEntity(id = "prof-kids", name = "Kids", plexHomeUserUuid = "u-kids"),
             )
             // Must fail closed: zero lingering u-admin identity, hubs, or artwork token!
@@ -1425,13 +1633,6 @@ class V340CoreVmPlexAndModulesTest {
             assertTrue(ui.value.plex.homeSessionLocked)
             assertNull(fakePlatform.artworkToken)
             assertFalse(ui.value.plex.errorMessage.isNullOrBlank())
-        } finally {
-            withContext(NonCancellable) {
-                controller.shutdownForModuleDisabled()
-                scope.coroutineContext[Job]?.cancelAndJoin()
-            }
-            db.close()
-            dir.deleteRecursively()
         }
     }
 

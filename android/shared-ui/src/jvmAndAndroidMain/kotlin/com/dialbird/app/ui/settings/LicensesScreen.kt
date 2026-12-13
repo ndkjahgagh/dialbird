@@ -100,7 +100,7 @@ object OpenSourceLicenses {
         OssComponent("ZXing core", OssLicense.APACHE_2),
         OssComponent("Gson", OssLicense.APACHE_2),
         OssComponent("SMBJ / ASN-One", OssLicense.APACHE_2),
-        OssComponent("SLF4J (slf4j-nop)", OssLicense.MIT),
+        OssComponent("SLF4J (slf4j-api; slf4j-nop on Android, slf4j-jdk14 on desktop)", OssLicense.MIT),
         OssComponent("MBassador", OssLicense.MIT),
         OssComponent("Bouncy Castle (bcprov)", OssLicense.BOUNCY_CASTLE),
         OssComponent("XZ for Java", OssLicense.ZERO_BSD),

@@ -232,6 +232,9 @@
     <string name="err_stream_ended_repeatedly">O stream do canal encerrou várias vezes — indisponível</string>
     <string name="err_replay_finished">Replay finalizado</string>
     <string name="err_provider_https_stream">Peça uma URL de stream HTTPS ao seu provedor.</string>
+    <string name="err_stream_target_blocked">Esta transmissão foi bloqueada porque tentou acessar um endereço de rede privada ou não seguro.</string>
+    <string name="err_drm_unsupported">Este canal usa uma proteção DRM que não é compatível com este dispositivo.</string>
+    <string name="err_player_engine_unavailable">Não foi possível iniciar o player de vídeo. Reinstale o Dialbird ou verifique se o antivírus não colocou os arquivos do player em quarentena.</string>
     <string name="err_http_refused">O provedor recusou este canal. Verifique sua fonte ou tente outro feed.</string>
     <string name="err_http_not_found">O provedor não lista mais este stream no endereço salvo. Atualize a fonte.</string>
     <string name="err_http_rate_limit">Limite de conexões ou taxa do provedor atingido. Tente novamente quando houver um stream livre.</string>
@@ -394,6 +397,7 @@
     <string name="err_backup_plaintext_creds_blocked">Backups não criptografados com credenciais não são permitidos. Use um backup criptografado com senha.</string>
     <string name="err_backup_invalid_json">O arquivo de backup não é um JSON válido ou usa uma versão incompatível.</string>
     <string name="err_limit_autodvr_rules">Limite máximo de %1$d regras de Auto-DVR atingido.</string>
+    <string name="dvr_my_teams_none_enabled">Siga pelo menos um time em Meus times para gravar seus times automaticamente.</string>
     <string name="err_limit_extra_epg_sources">Limite máximo de %1$d fontes EPG extras atingido.</string>
     <string name="err_limit_multiview_presets">Limite máximo de %1$d predefinições de Multi-View atingido.</string>
     <string name="cast_reject_dns_blocked">O destino do stream do Chromecast falhou na verificação de segurança de rede privada.</string>

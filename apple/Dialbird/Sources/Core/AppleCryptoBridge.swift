@@ -34,6 +34,7 @@ final class AppleCryptoBridge: NSObject, AppleAesGcmDelegate {
     func seal(keyBytes: KotlinByteArray, iv: KotlinByteArray, plaintext: KotlinByteArray) -> KotlinByteArray? {
         let keyData = Data(kotlinByteArray: keyBytes)
         let ivData = Data(kotlinByteArray: iv)
+        guard keyData.count == 32, ivData.count == 12 else { return nil }
         let plainData = Data(kotlinByteArray: plaintext)
         do {
             let key = SymmetricKey(data: keyData)
@@ -52,6 +53,7 @@ final class AppleCryptoBridge: NSObject, AppleAesGcmDelegate {
     func open(keyBytes: KotlinByteArray, iv: KotlinByteArray, ciphertextWithTag: KotlinByteArray) -> KotlinByteArray? {
         let keyData = Data(kotlinByteArray: keyBytes)
         let ivData = Data(kotlinByteArray: iv)
+        guard keyData.count == 32, ivData.count == 12 else { return nil }
         let body = Data(kotlinByteArray: ciphertextWithTag)
         guard body.count >= 16 else { return nil }
         do {
@@ -74,24 +76,46 @@ final class AppleCryptoBridge: NSObject, AppleAesGcmDelegate {
         iterations: Int32,
         keyBitLen: Int32
     ) -> KotlinByteArray? {
-        let byteLen = max(1, Int(keyBitLen) / 8)
+        guard keyBitLen > 0, keyBitLen % 8 == 0, iterations > 0,
+              let iterCount = UInt32(exactly: iterations) else {
+            return nil
+        }
+        let byteLen = Int(keyBitLen) / 8
+        guard byteLen > 0 else { return nil }
         let saltData = Data(kotlinByteArray: salt)
         guard let passwordData = password.data(using: .utf8) else { return nil }
+
         var derived = [UInt8](repeating: 0, count: byteLen)
-        let status = derived.withUnsafeMutableBytes { derivedRaw in
-            saltData.withUnsafeBytes { saltRaw in
-                passwordData.withUnsafeBytes { passRaw in
-                    CCKeyDerivationPBKDF(
-                        CCPBKDFAlgorithm(kCCPBKDF2),
-                        passRaw.bindMemory(to: Int8.self).baseAddress,
-                        passwordData.count,
-                        saltRaw.bindMemory(to: UInt8.self).baseAddress,
-                        saltData.count,
-                        CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
-                        UInt32(max(1, Int(iterations))),
-                        derivedRaw.bindMemory(to: UInt8.self).baseAddress,
-                        byteLen
-                    )
+        let dummyPass: Int8 = 0
+        let dummySalt: UInt8 = 0
+
+        let status: CCCryptorStatus = derived.withUnsafeMutableBytes { derivedRaw in
+            guard let derivedPtr = derivedRaw.bindMemory(to: UInt8.self).baseAddress else {
+                return CCCryptorStatus(kCCParamError)
+            }
+            return withUnsafePointer(to: dummyPass) { dummyPassPtr in
+                withUnsafePointer(to: dummySalt) { dummySaltPtr in
+                    saltData.withUnsafeBytes { saltRaw in
+                        passwordData.withUnsafeBytes { passRaw in
+                            let passPtr = passwordData.isEmpty
+                                ? dummyPassPtr
+                                : (passRaw.bindMemory(to: Int8.self).baseAddress ?? dummyPassPtr)
+                            let saltPtr = saltData.isEmpty
+                                ? dummySaltPtr
+                                : (saltRaw.bindMemory(to: UInt8.self).baseAddress ?? dummySaltPtr)
+                            return CCKeyDerivationPBKDF(
+                                CCPBKDFAlgorithm(kCCPBKDF2),
+                                passPtr,
+                                passwordData.count,
+                                saltPtr,
+                                saltData.count,
+                                CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+                                iterCount,
+                                derivedPtr,
+                                byteLen
+                            )
+                        }
+                    }
                 }
             }
         }

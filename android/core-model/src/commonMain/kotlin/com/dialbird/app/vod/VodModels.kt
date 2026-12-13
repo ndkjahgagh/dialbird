@@ -28,6 +28,8 @@ data class VodCatalogItem(
     val streamReferer: String = "",
     val stalkerCmd: String = "",
     val providerItemId: String = "",
+    /** M3U per-entry request headers (`Cookie`, `Origin`) in `StoredStreamHeaders` form (in-memory only, like `streamReferer`). */
+    val streamHeadersRef: String = "",
 )
 
 data class VodEpisodeItem(
@@ -44,6 +46,8 @@ data class VodEpisodeItem(
     val streamReferer: String = "",
     val stalkerCmd: String = "",
     val stalkerSeriesNum: String = "",
+    /** M3U per-entry request headers (`Cookie`, `Origin`) in `StoredStreamHeaders` form (in-memory only, like `streamReferer`). */
+    val streamHeadersRef: String = "",
 )
 
 data class VodDetailInfo(

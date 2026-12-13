@@ -181,6 +181,7 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.DISPATCHARR_DVR_ERR_SCHEDULE_FAILED -> R.string.dispatcharr_dvr_err_schedule_failed
     VmStringKey.DISPATCHARR_DVR_SCHEDULED_TOAST -> R.string.dispatcharr_dvr_scheduled_toast
     VmStringKey.DISPATCHARR_DVR_STOPPED_TOAST -> R.string.dispatcharr_dvr_stopped_toast
+    VmStringKey.DVR_MY_TEAMS_NONE_ENABLED -> R.string.dvr_my_teams_none_enabled
     VmStringKey.ERR_ARCHIVE_UNAVAILABLE -> R.string.err_archive_unavailable
     VmStringKey.ERR_ASPECT_RATIO_SET -> R.string.err_aspect_ratio_set
     VmStringKey.ERR_AUDIO_TRACK_SET -> R.string.err_audio_track_set
@@ -244,6 +245,7 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.ERR_CHANNEL_UNAVAILABLE -> R.string.err_channel_unavailable
     VmStringKey.ERR_CHANNEL_UNAVAILABLE_REFRESH -> R.string.err_channel_unavailable_refresh
     VmStringKey.ERR_DEFAULT_UA_UPDATED -> R.string.err_default_ua_updated
+    VmStringKey.ERR_DRM_UNSUPPORTED -> R.string.err_drm_unsupported
     VmStringKey.ERR_DVR_EXTERNAL_STORAGE_LABEL -> R.string.err_dvr_external_storage_label
     VmStringKey.ERR_DVR_FOLDER_INVALID -> R.string.err_dvr_folder_invalid
     VmStringKey.ERR_DVR_FOLDER_NOT_WRITABLE -> R.string.err_dvr_folder_not_writable
@@ -289,8 +291,10 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.ERR_OFFLINE_DOWNLOAD_NOT_READY -> R.string.err_offline_download_not_ready
     VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE -> R.string.err_offline_download_unavailable_profile
     VmStringKey.ERR_PREV_STREAM_CLOSING -> R.string.err_prev_stream_closing
+    VmStringKey.ERR_PLAYER_ENGINE_UNAVAILABLE -> R.string.err_player_engine_unavailable
     VmStringKey.ERR_PROGRAM_OUTSIDE_CATCHUP -> R.string.err_program_outside_catchup
     VmStringKey.ERR_PROVIDER_HTTPS_STREAM -> R.string.err_provider_https_stream
+    VmStringKey.ERR_STREAM_TARGET_BLOCKED -> R.string.err_stream_target_blocked
     VmStringKey.ERR_RATE_LIMIT_RETRYING -> R.string.err_rate_limit_retrying
     VmStringKey.ERR_RECORDING_HANDOFF -> R.string.err_recording_handoff
     VmStringKey.ERR_RECORDING_SCHEDULE_FAILED -> R.string.err_recording_schedule_failed
@@ -386,6 +390,11 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.PROFILE_ERR_UNLOCK_MANAGE -> R.string.profile_err_unlock_manage
     VmStringKey.RECORDINGS_ALARM_PERMISSION_PROMPT -> R.string.recordings_alarm_permission_prompt
     VmStringKey.RECORDINGS_DELETE_BLOCKED_ACTIVE -> R.string.recordings_delete_blocked_active
+    VmStringKey.RECORDINGS_ERR_CONNECTION_OVERLAP -> R.string.recordings_err_connection_overlap
+    VmStringKey.RECORDINGS_ERR_DEVICE_LIMIT -> R.string.recordings_err_device_limit
+    VmStringKey.RECORDINGS_ERR_DUPLICATE_TIME -> R.string.recordings_err_duplicate_time
+    VmStringKey.RECORDINGS_ERR_ENABLE_SOURCE -> R.string.recordings_err_enable_source
+    VmStringKey.RECORDINGS_ERR_WINDOW_ENDED -> R.string.recordings_err_window_ended
     VmStringKey.RECORDINGS_NAS_SYNC_EMPTY -> R.string.recordings_nas_sync_empty
     VmStringKey.RECORDINGS_NAS_SYNC_FAILED -> R.string.recordings_nas_sync_failed
     VmStringKey.RECORDINGS_NAS_SYNC_NOT_CONFIGURED -> R.string.recordings_nas_sync_not_configured

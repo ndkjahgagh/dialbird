@@ -291,12 +291,17 @@ class V340RemediationCoreDataTest {
             v9Statements.forEach { rawConn.execSQL(it) }
             rawConn.execSQL("INSERT INTO `user_profiles` (`id`, `name`, `avatarColor`, `isKidsProfile`, `pinHash`, `createdAtEpochMs`) VALUES ('prof_v9', 'V9 User', '#F59E0B', 0, '', 12345)")
             rawConn.execSQL("INSERT INTO `vod_downloads` (`downloadId`, `profileId`, `sourceId`, `itemKind`, `itemId`, `seasonNumber`, `episodeNumber`, `title`, `subtitle`, `posterUrl`, `streamRef`, `localPath`, `bytesDownloaded`, `totalBytes`, `status`, `errorDetail`, `updatedAtEpochMs`) VALUES ('dl_v9', 'prof_v9', 'plex', 'plex_movie', '999', 0, 0, 'Pre-Migration Movie', 'Movies', '', 'https://example.invalid/m.mp4', '/tmp/m.mp4', 100, 100, 'COMPLETED', '', 9999)")
+            rawConn.execSQL(
+                "INSERT INTO epg_programs (sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, " +
+                    "description, category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup) " +
+                    "VALUES ('old-guide','station',123,456,'Kept legacy show','','','',0,0,'','',0)"
+            )
             rawConn.execSQL("PRAGMA user_version = 9")
         } finally {
             rawConn.close()
         }
 
-        // Open via Room v10 builder (runs MIGRATION_9_10 + Room schema validation)
+        // Open via the current Room builder to exercise the entire migration chain.
         val db = DialbirdDatabase.buildJvmDatabase(dbFile, cacheSizeKb = -4_000)
         try {
             val migratedProfile = db.userProfileDao().getById("prof_v9")
@@ -323,8 +328,13 @@ class V340RemediationCoreDataTest {
                 conn.usePrepared("PRAGMA journal_mode") { stmt -> if (stmt.step()) journalMode = stmt.getText(0).lowercase() }
                 conn.usePrepared("PRAGMA cache_size") { stmt -> if (stmt.step()) cacheSize = stmt.getInt(0) }
                 conn.usePrepared("PRAGMA busy_timeout") { stmt -> if (stmt.step()) busyTimeout = stmt.getInt(0) }
+                conn.usePrepared("SELECT title, feedKey FROM epg_programs WHERE sourceId = 'old-guide'") { stmt ->
+                    assertTrue(stmt.step())
+                    assertEquals("Kept legacy show", stmt.getText(0))
+                    assertEquals(0L, stmt.getLong(1))
+                }
             }
-            assertEquals(10, userVersion)
+            assertEquals(12, userVersion) // 9 -> 10 -> 11 -> 12 (guide feed provenance)
             assertEquals("wal", journalMode)
             assertEquals(-4_000, cacheSize)
             assertEquals(10_000, busyTimeout)

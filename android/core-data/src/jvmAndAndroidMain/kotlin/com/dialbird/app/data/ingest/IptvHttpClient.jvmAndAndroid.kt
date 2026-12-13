@@ -4,6 +4,7 @@ import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.net.DialbirdIpUtils
 import com.dialbird.app.data.net.ParsedHttpUrl
+import com.dialbird.app.data.net.PlatformTrust
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -946,7 +947,7 @@ actual class IptvHttpClient(
         }
         private val METHODS_REQUIRING_BODY = setOf("POST", "PUT", "PATCH")
         private val dohBootstrapClient: OkHttpClient by lazy {
-            OkHttpClient.Builder()
+            PlatformTrust.applyTo(OkHttpClient.Builder())
                 .dns(Dns.SYSTEM)
                 .followRedirects(false)
                 .followSslRedirects(false)
@@ -965,7 +966,8 @@ actual class IptvHttpClient(
          * from the source's own configured host. Clients derived via `newBuilder()` inherit this.
          */
         val sharedBaseClient: OkHttpClient by lazy {
-            OkHttpClient.Builder()
+            // Desktop: JDK roots + OS trust store (PlatformTrust); Android keeps its platform default.
+            PlatformTrust.applyTo(OkHttpClient.Builder())
                 .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
                 .dns(sharedDns)
                 .addInterceptor(SafeRedirectAndSsrfInterceptor(sharedDns, defaultAllowPrivateLan = false))
@@ -984,7 +986,7 @@ actual class IptvHttpClient(
             blockHttpsToHttpDowngrade: Boolean = false,
         ): OkHttpClient {
             val guardedDns = CachedIpv4FirstDns(upstreamDns)
-            return OkHttpClient.Builder()
+            return PlatformTrust.applyTo(OkHttpClient.Builder())
                 .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
                 .dns(guardedDns)
                 .addInterceptor(
@@ -1268,7 +1270,7 @@ actual class IptvHttpClient(
                 a.port == b.port
 
         fun createArtworkHttpClient(): OkHttpClient =
-            OkHttpClient.Builder()
+            PlatformTrust.applyTo(OkHttpClient.Builder())
                 .connectionPool(ConnectionPool(6, 1, TimeUnit.MINUTES))
                 .dns(imageNegativeDns)
                 .addInterceptor { chain ->

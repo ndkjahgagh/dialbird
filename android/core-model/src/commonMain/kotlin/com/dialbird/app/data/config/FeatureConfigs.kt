@@ -1,5 +1,6 @@
 package com.dialbird.app.data.config
 
+import com.dialbird.app.DialbirdBuildConstants
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -19,6 +20,7 @@ enum class RemoteKeyAction {
     ASPECT_RATIO,
     LAST_CHANNEL,
     TV_GUIDE,
+    ALTERNATE_FEEDS,
 }
 
 @Serializable
@@ -161,7 +163,7 @@ data class UserAgentPreset(
 
 /** Shared User-Agent presets for providers that gate streams by client User-Agent header. */
 object UserAgentPresets {
-    const val DIALBIRD = "Dialbird/3.4.1"
+    const val DIALBIRD = "Dialbird/${DialbirdBuildConstants.VERSION_NAME}"
     const val TIVIMATE = "TiviMate/4.7.0"
     const val VLC = "VLC/3.0.20"
     private val LEGACY_DIALBIRD_UA_RE = Regex("^Dialbird/\\d+\\.\\d+(?:\\.\\d+)?$")

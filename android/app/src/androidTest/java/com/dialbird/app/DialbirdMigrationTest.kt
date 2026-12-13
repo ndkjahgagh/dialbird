@@ -400,4 +400,78 @@ class DialbirdMigrationTest {
             }
         }
     }
+
+    @Test
+    fun migrate11To12_preservesGuideAndMarksUnknownOwnership() {
+        val name = "dialbird_migration_v11_v12_test.db"
+        helper.createDatabase(name, 11).use { db ->
+            db.execSQL(
+                "INSERT INTO epg_programs (sourceId,tvgIdLower,startEpochSec,endEpochSec,title,subtitle," +
+                    "description,category,isLive,isNew,iconUrl,normBlob,isSpecificMatchup) " +
+                    "VALUES ('s','channel',100,200,'Preserved','','','',0,0,'','',0)",
+            )
+        }
+        helper.runMigrationsAndValidate(name, 12, true, DialbirdDatabase.MIGRATION_11_12).use { db ->
+            db.query("SELECT title,feedKey FROM epg_programs").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("Preserved", cursor.getString(0))
+                assertEquals(0L, cursor.getLong(1))
+            }
+        }
+    }
+
+    @Test
+    fun migrate10To11_addsM3uExtensionColumnsAndClearsM3uValidators() {
+        val dbName = "dialbird_migration_v10_v11_test.db"
+        helper.createDatabase(dbName, 10).use { db ->
+            db.execSQL(
+                """
+                INSERT INTO playlist_sources (
+                    id, name, sourceType, classificationMode, priority, maxConnections, includeUnmatchedGroups,
+                    includeSportsReplayVod, userAgent, epgOffsetMinutes, enabled, lastSyncEpochSec, lastSyncChannelCount,
+                    lastSyncEpgCount, lastSyncError, playlistEtag, playlistLastModified, epgEtag, epgLastModified, serverTimezone
+                ) VALUES
+                    ('m3u', 'M3U', 'M3U_PLAYLIST', 'CURATED_PASSTHROUGH', 0, 1, 0, 0, '', 0, 1, 0, 0, 0, '', 'etag-1', 'lm-1', 'e', 'l', ''),
+                    ('xt', 'XT', 'XTREAM', 'CURATED_PASSTHROUGH', 0, 1, 0, 0, '', 0, 1, 0, 0, 0, '', 'keep', 'keep-lm', 'e', 'l', '')
+                """.trimIndent()
+            )
+            db.execSQL(
+                """
+                INSERT INTO channels (
+                    channelId, sourceId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, visibility,
+                    logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, fpsTier, heightPx, hasCatchup,
+                    catchupType, catchupDays, catchupSource, streamUserAgent, streamReferer, normBlob, paddedBlob, sortOrder
+                ) VALUES (
+                    'ch1', 'm3u', 'ref', '', '', '', 'Kept', '', '', 'visible', '', '', '', '', '', 1, 720, 0,
+                    '', 0, '', '', '', '', ' ', 0
+                )
+                """.trimIndent()
+            )
+        }
+
+        helper.runMigrationsAndValidate(
+            dbName,
+            11,
+            true,
+            DialbirdDatabase.MIGRATION_10_11,
+        ).use { dbV11 ->
+            dbV11.query("SELECT title, tvgShiftMinutes, catchupCorrectionMinutes, streamHeadersRef FROM channels WHERE channelId = 'ch1'").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("Kept", c.getString(0))
+                assertEquals(0, c.getInt(1))
+                assertEquals(0, c.getInt(2))
+                assertEquals("", c.getString(3))
+            }
+            dbV11.query("SELECT id, playlistEtag, playlistLastModified FROM playlist_sources ORDER BY id").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("m3u", c.getString(0))
+                assertEquals("", c.getString(1))
+                assertEquals("", c.getString(2))
+                assertTrue(c.moveToNext())
+                assertEquals("xt", c.getString(0))
+                assertEquals("keep", c.getString(1))
+                assertEquals("keep-lm", c.getString(2))
+            }
+        }
+    }
 }

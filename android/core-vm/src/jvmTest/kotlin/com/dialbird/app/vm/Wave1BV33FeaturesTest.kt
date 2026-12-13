@@ -125,6 +125,10 @@ class Wave1BV33FeaturesTest {
             }
         }
 
+        fun showFirstFrame(slot: PlayerSlotState) {
+            listeners.forEach { it.onFirstVideoFrame(slot.slotId, slot.currentStreamUrl) }
+        }
+
         private inner class FakeSlotHandle(private val slotId: Int) : PlayerSlotHandle {
             override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
                 openedCalls.add(OpenedCall(slotId, request, config))
@@ -440,6 +444,9 @@ class Wave1BV33FeaturesTest {
             assertFalse(store.allowsChannelWithPrefs(sportsCh))
 
             store.openChannelInSinglePlayer(kidsCh)
+            val slot = withTimeout(5_000) { h.fakeEngine.slots.first { it[0]?.channelId == "ch-kids" }.getValue(0) }
+            assertTrue("ch-kids" !in store.uiState.value.recentChannelIds)
+            h.fakeEngine.showFirstFrame(slot)
             withTimeout(5_000) {
                 store.uiState.first { "ch-kids" in it.recentChannelIds }
             }

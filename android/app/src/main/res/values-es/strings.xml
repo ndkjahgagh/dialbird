@@ -232,6 +232,9 @@
     <string name="err_stream_ended_repeatedly">La transmisión del canal se cortó repetidamente — no disponible</string>
     <string name="err_replay_finished">Repetición finalizada</string>
     <string name="err_provider_https_stream">Pide a tu proveedor una URL de transmisión HTTPS.</string>
+    <string name="err_stream_target_blocked">Se bloqueó esta transmisión porque intentó acceder a una dirección de red privada o no segura.</string>
+    <string name="err_drm_unsupported">Este canal usa una protección DRM que no es compatible con este dispositivo.</string>
+    <string name="err_player_engine_unavailable">No se pudo iniciar el reproductor de video. Reinstala Dialbird o asegúrate de que el antivirus no haya puesto en cuarentena sus archivos de reproducción.</string>
     <string name="err_http_refused">El proveedor rechazó este canal. Revisa tu fuente o prueba otra señal.</string>
     <string name="err_http_not_found">El proveedor ya no ofrece esta transmisión en la dirección guardada. Actualiza la fuente.</string>
     <string name="err_http_rate_limit">Se alcanzó el límite de conexiones o solicitudes del proveedor. Intenta cuando quede una transmisión libre.</string>
@@ -394,6 +397,7 @@
     <string name="err_backup_plaintext_creds_blocked">No se permiten copias sin cifrar con credenciales. Usa una copia cifrada con frase de contraseña.</string>
     <string name="err_backup_invalid_json">El archivo de copia no es un JSON válido o usa una versión no compatible.</string>
     <string name="err_limit_autodvr_rules">Se alcanzó el máximo de %1$d reglas de Auto-DVR.</string>
+    <string name="dvr_my_teams_none_enabled">Sigue al menos un equipo en Mis equipos para grabar tus equipos automáticamente.</string>
     <string name="err_limit_extra_epg_sources">Se alcanzó el máximo de %1$d fuentes EPG adicionales.</string>
     <string name="err_limit_multiview_presets">Se alcanzó el máximo de %1$d ajustes preestablecidos de Multi-View.</string>
     <string name="cast_reject_dns_blocked">El destino de transmisión de Chromecast no superó la comprobación de seguridad de red privada.</string>

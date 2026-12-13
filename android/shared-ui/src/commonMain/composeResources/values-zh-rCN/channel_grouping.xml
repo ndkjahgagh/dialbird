@@ -1,0 +1,10 @@
+<resources>
+    <string name="feed_group_manage">合并或拆分信号源</string>
+    <string name="feed_group_merged_status">已手动合并</string>
+    <string name="feed_group_split_status">已与匹配的信号源分开</string>
+    <string name="feed_group_reset">恢复自动分组</string>
+    <string name="feed_group_merge">合并 · %1$s</string>
+    <string name="feed_group_split">拆分 · %1$s</string>
+    <string name="feed_group_help">合并后，此频道会保留在节目指南中，所选信号源用作备用。拆分后，该信号源将单独显示为一行。更改仅适用于此设备上的当前个人资料。已固定的备用信号源仍然优先。</string>
+    <string name="feed_group_empty">没有可合并或拆分的匹配信号源。</string>
+</resources>

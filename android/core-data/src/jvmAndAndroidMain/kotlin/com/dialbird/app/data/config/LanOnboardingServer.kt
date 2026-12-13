@@ -5,6 +5,7 @@
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.ingest.DispatcharrConnectionBudget
 import com.dialbird.app.recording.ProviderQuota
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
@@ -220,7 +221,7 @@ class LanOnboardingServer(
     private val onConfigureJellyfin: (suspend (serverUrl: String, username: String, password: String) -> String)? = null,
     private val onConfigureSmb: (suspend (WebSmbSubmission) -> String)? = null,
     private val editorHandler: LanPlaylistEditorHandler? = null,
-    private val editorHtmlProvider: (() -> String)? = null,
+    private val editorHtmlProvider: (() -> String?)? = null,
 ) : LanOnboardingEndpoint {
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
     private val rng = SecureRandom()
@@ -261,6 +262,21 @@ class LanOnboardingServer(
     @Volatile
     override var isRunning: Boolean = false
         private set
+
+    /**
+     * The LAN playlist editor page, or null when the editor is unavailable: no backend handler, or the
+     * platform does not bundle the page (a missing or blank asset). Never serve an empty 200 page.
+     */
+    internal fun resolveEditorHtml(): String? {
+        if (editorHandler == null) return null
+        val provider = editorHtmlProvider ?: return null
+        return runCatching { provider() }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
+    /** Whether the setup page should link to `/editor` (cached: bundled assets do not change at runtime). */
+    internal fun isEditorAvailable(): Boolean = editorAvailable
+
+    private val editorAvailable: Boolean by lazy { resolveEditorHtml() != null }
 
     override fun setDefaultLanguage(langTag: String) {
         activeDefaultLang = normalizeLanguageTag(langTag) ?: "en"
@@ -499,8 +515,8 @@ class LanOnboardingServer(
                     writeResponse(out, 200, "text/html; charset=utf-8", buildSetupHtml(lang))
                 }
                 req.method == "GET" && (req.path == "/editor" || req.path.startsWith("/editor?")) -> {
-                    val editorHtml = editorHtmlProvider?.invoke()
-                    if (editorHtml == null || editorHandler == null) {
+                    val editorHtml = resolveEditorHtml()
+                    if (editorHtml == null) {
                         writeResponse(out, 404, "text/plain; charset=utf-8", strings.errNotFound)
                     } else {
                         writeResponse(out, 200, "text/html; charset=utf-8", localizeEditorHtml(editorHtml, lang))
@@ -1321,7 +1337,7 @@ class LanOnboardingServer(
 $langOptions
     </select>
   </div>
-  <p class="sub">${htmlEscape(s.subtitle)}${if (editorHandler != null && editorHtmlProvider != null) """ · <a href="/editor?lang=${htmlEscape(lang)}" style="color:#4ADE80;font-weight:700">${htmlEscape(s.openEditorLink)}</a>""" else ""}</p>
+  <p class="sub">${htmlEscape(s.subtitle)}${if (isEditorAvailable()) """ · <a href="/editor?lang=${htmlEscape(lang)}" style="color:#4ADE80;font-weight:700">${htmlEscape(s.openEditorLink)}</a>""" else ""}</p>
   <form id="sourceForm" class="card" onsubmit="event.preventDefault();saveSource()">
     <label for="pin">${htmlEscape(s.pinLabel)}</label>
     <input id="pin" dir="ltr" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="${htmlEscape(s.pinPlaceholder)}" />
@@ -1401,7 +1417,8 @@ $langOptions
           </div>
         </div>
       </div>
-      <label for="dspAuto"><input id="dspAuto" type="checkbox" checked onchange="toggleFields()" style="width:auto;margin-inline-end:6px" />${htmlEscape(s.dispatcharrAutoStreamsLabel)}</label>
+      <label for="dspAuto"><input id="dspAuto" type="checkbox" checked onchange="toggleFields()" aria-describedby="dspStreamsHint" style="width:auto;margin-inline-end:6px" />${htmlEscape(s.dispatcharrAutoStreamsLabel)}</label>
+      <p class="sub" id="dspStreamsHint">${htmlEscape(s.dispatcharrStreamsHint)}</p>
     </div>
     <div class="row">
       <div id="modeWrap">
@@ -1411,7 +1428,7 @@ $langOptions
           <option value="CURATED_PASSTHROUGH">${htmlEscape(s.modePassthrough)}</option>
         </select>
       </div>
-      <div>
+      <div id="maxConnWrap">
         <label for="maxConn">${htmlEscape(s.maxConnLabel)}</label>
         <input id="maxConn" dir="ltr" type="number" min="1" max="5" value="1" />
       </div>
@@ -1568,7 +1585,9 @@ function toggleFields() {
   document.getElementById('replayWrap').style.display = (p==='hdhomerun' || dsp)?'none':'block';
   // Dispatcharr manages names, groups and numbering itself: no mapping mode, guide URL or unmatched-groups choice.
   document.getElementById('modeWrap').style.display = dsp?'none':'block';
-  document.getElementById('maxConn').disabled = dsp && document.getElementById('dspAuto').checked;
+  var serverManaged = dsp && document.getElementById('dspAuto').checked;
+  document.getElementById('maxConn').disabled = serverManaged;
+  document.getElementById('maxConnWrap').style.display = serverManaged ? 'none' : 'block';
   toggleModeFields();
 }
 function showBanner(id, ok, text) {
@@ -1898,6 +1917,7 @@ toggleFields();
         val dispatcharrUserLabel: String,
         val dispatcharrPassLabel: String,
         val dispatcharrAutoStreamsLabel: String,
+        val dispatcharrStreamsHint: String,
         val errDispatcharrUrl: String,
         val errDispatcharrCredsPair: String,
         val openEditorLink: String,
@@ -2068,7 +2088,8 @@ toggleFields();
                 dispatcharrProfileLabel = "Channel profile (optional)",
                 dispatcharrUserLabel = "XC username (optional)",
                 dispatcharrPassLabel = "XC password (optional)",
-                dispatcharrAutoStreamsLabel = "Simultaneous streams: Auto (from Dispatcharr)",
+                dispatcharrAutoStreamsLabel = "No app limit on simultaneous streams",
+                dispatcharrStreamsHint = "Dispatcharr controls stream availability. Device playback limits still apply.",
                 errDispatcharrUrl = "Enter a valid Dispatcharr URL, e.g. http://192.168.1.50:9191",
                 errDispatcharrCredsPair = "Enter both the XC username and password, or leave both blank",
                 openEditorLink = "Open Playlist & EPG Editor →",
@@ -2169,7 +2190,8 @@ toggleFields();
                 dispatcharrProfileLabel = "Perfil de canales (opcional)",
                 dispatcharrUserLabel = "Usuario XC (opcional)",
                 dispatcharrPassLabel = "Contraseña XC (opcional)",
-                dispatcharrAutoStreamsLabel = "Transmisiones simultáneas: automático (desde Dispatcharr)",
+                dispatcharrAutoStreamsLabel = "Sin límite de streams simultáneos en la aplicación",
+                dispatcharrStreamsHint = "Dispatcharr gestiona la disponibilidad de los streams. Se siguen aplicando los límites de reproducción del dispositivo.",
                 errDispatcharrUrl = "Introduce una URL de Dispatcharr válida, p. ej. http://192.168.1.50:9191",
                 errDispatcharrCredsPair = "Introduce el usuario y la contraseña XC, o deja ambos en blanco",
                 openEditorLink = "Abrir editor de listas y EPG →",
@@ -2270,7 +2292,8 @@ toggleFields();
                 dispatcharrProfileLabel = "频道配置文件（可选）",
                 dispatcharrUserLabel = "XC 用户名（可选）",
                 dispatcharrPassLabel = "XC 密码（可选）",
-                dispatcharrAutoStreamsLabel = "同时播放流数：自动（由 Dispatcharr 决定）",
+                dispatcharrAutoStreamsLabel = "应用不限制同时播放的流数",
+                dispatcharrStreamsHint = "可用的流由 Dispatcharr 管理。设备的播放限制仍然适用。",
                 errDispatcharrUrl = "请输入有效的 Dispatcharr 地址，例如 http://192.168.1.50:9191",
                 errDispatcharrCredsPair = "请同时填写 XC 用户名和密码，或两者都留空",
                 openEditorLink = "打开播放列表与 EPG 编辑器 →",
@@ -2371,7 +2394,8 @@ toggleFields();
                 dispatcharrProfileLabel = "चैनल प्रोफ़ाइल (वैकल्पिक)",
                 dispatcharrUserLabel = "XC उपयोगकर्ता नाम (वैकल्पिक)",
                 dispatcharrPassLabel = "XC पासवर्ड (वैकल्पिक)",
-                dispatcharrAutoStreamsLabel = "एक साथ स्ट्रीम: स्वचालित (Dispatcharr से)",
+                dispatcharrAutoStreamsLabel = "ऐप में एक साथ चलने वाली स्ट्रीम की कोई सीमा नहीं",
+                dispatcharrStreamsHint = "स्ट्रीम की उपलब्धता Dispatcharr तय करता है। डिवाइस की प्लेबैक सीमाएँ लागू रहेंगी।",
                 errDispatcharrUrl = "मान्य Dispatcharr URL दर्ज करें, उदा. http://192.168.1.50:9191",
                 errDispatcharrCredsPair = "XC उपयोगकर्ता नाम और पासवर्ड दोनों दर्ज करें, या दोनों खाली छोड़ें",
                 openEditorLink = "प्लेलिस्ट और EPG संपादक खोलें →",
@@ -2472,7 +2496,8 @@ toggleFields();
                 dispatcharrProfileLabel = "ملف تعريف القنوات (اختياري)",
                 dispatcharrUserLabel = "اسم مستخدم XC (اختياري)",
                 dispatcharrPassLabel = "كلمة مرور XC (اختيارية)",
-                dispatcharrAutoStreamsLabel = "البث المتزامن: تلقائي (من Dispatcharr)",
+                dispatcharrAutoStreamsLabel = "لا يفرض التطبيق حدًا لعدد عمليات البث المتزامنة",
+                dispatcharrStreamsHint = "يتحكم Dispatcharr في توفر البث. تظل حدود التشغيل على الجهاز سارية.",
                 errDispatcharrUrl = "أدخل عنوان Dispatcharr صالحًا، مثل ⁦http://192.168.1.50:9191⁩",
                 errDispatcharrCredsPair = "أدخل اسم مستخدم XC وكلمة المرور معًا، أو اترك كليهما فارغين",
                 openEditorLink = "فتح محرر القوائم ودليل البرامج ←",
@@ -2573,7 +2598,8 @@ toggleFields();
                 dispatcharrProfileLabel = "Perfil de canais (opcional)",
                 dispatcharrUserLabel = "Usuário XC (opcional)",
                 dispatcharrPassLabel = "Senha XC (opcional)",
-                dispatcharrAutoStreamsLabel = "Transmissões simultâneas: automático (do Dispatcharr)",
+                dispatcharrAutoStreamsLabel = "Sem limite de streams simultâneos no app",
+                dispatcharrStreamsHint = "O Dispatcharr controla a disponibilidade dos streams. Os limites de reprodução do dispositivo continuam valendo.",
                 errDispatcharrUrl = "Informe uma URL do Dispatcharr válida, ex.: http://192.168.1.50:9191",
                 errDispatcharrCredsPair = "Informe o usuário e a senha XC, ou deixe ambos em branco",
                 openEditorLink = "Abrir editor de listas e EPG →",
@@ -2674,7 +2700,8 @@ toggleFields();
                 dispatcharrProfileLabel = "Profil de chaînes (facultatif)",
                 dispatcharrUserLabel = "Nom d'utilisateur XC (facultatif)",
                 dispatcharrPassLabel = "Mot de passe XC (facultatif)",
-                dispatcharrAutoStreamsLabel = "Flux simultanés : automatique (depuis Dispatcharr)",
+                dispatcharrAutoStreamsLabel = "Aucune limite de flux simultanés dans l’application",
+                dispatcharrStreamsHint = "Dispatcharr gère la disponibilité des flux. Les limites de lecture de l’appareil restent en vigueur.",
                 errDispatcharrUrl = "Saisissez une URL Dispatcharr valide, ex. http://192.168.1.50:9191",
                 errDispatcharrCredsPair = "Saisissez le nom d'utilisateur et le mot de passe XC, ou laissez les deux vides",
                 openEditorLink = "Ouvrir l’éditeur de listes et d’EPG →",
@@ -3385,7 +3412,7 @@ toggleFields();
             }
 
             val requestedConnections = sub.maxConnections.coerceIn(1, ProviderQuota.DEVICE_LIMIT)
-            val dispatcharrAuto = isDispatcharr && sub.autoConnections
+            val configuredConnections = requestedConnections.takeUnless { isDispatcharr && sub.autoConnections }
             val cMode = if (isDispatcharr) ClassificationMode.CURATED_PASSTHROUGH else ClassificationMode.fromString(sub.classificationMode)
             val entity = PlaylistSourceEntity(
                 id = newSourceId(),
@@ -3403,8 +3430,7 @@ toggleFields();
                 priority = if (cMode == ClassificationMode.CURATED_PASSTHROUGH) 0 else 10,
                 maxConnections = when {
                     sType == SourceType.XTREAM -> 1
-                    // Auto: a provisional 2 until the first sync reads TunerCount from Dispatcharr.
-                    dispatcharrAuto -> com.dialbird.app.data.ingest.DispatcharrConnectionBudget.UNKNOWN_DEFAULT
+                    isDispatcharr -> DispatcharrConnectionBudget.effective(configuredConnections)
                     else -> requestedConnections
                 },
                 includeUnmatchedGroups = isDispatcharr || sub.includeUnmatchedGroups || cMode == ClassificationMode.CURATED_PASSTHROUGH,
@@ -3414,8 +3440,7 @@ toggleFields();
                 manualExpiryEpochSec = parsedManualExpiryEpochSec,
             )
             val secrets = SourceSecrets(
-                // null = Auto (follow Dispatcharr's TunerCount); never persist a guess for Auto.
-                configuredMaxConnections = if (dispatcharrAuto) null else requestedConnections,
+                configuredMaxConnections = configuredConnections,
                 portalUrl = primaryUrl.takeIf { sType == SourceType.STALKER }.orEmpty(),
                 portalMac = sub.portalMac.trim().takeIf { sType == SourceType.STALKER }.orEmpty(),
                 portalUser = sub.portalUser.trim().takeIf { sType == SourceType.STALKER }.orEmpty(),

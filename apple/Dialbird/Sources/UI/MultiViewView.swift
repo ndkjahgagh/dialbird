@@ -55,10 +55,23 @@ struct MultiViewView: View {
                     } label: {
                         DialbirdPill(title: presetLabel(preset), isSelected: mv.layoutPreset == preset)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdPillFocus)
                 }
 
                 let maxAllowed = effectiveMaxTiles(st.multiViewBudget, layout: mv.layout)
+                if (mv.layoutPreset == .pip || mv.layoutPreset == .focus1Plus3) && mv.tileChannels.count > 1 {
+                    Button {
+                        let renderedCount = min(mv.tileChannels.count, maxAllowed)
+                        if renderedCount > 1 {
+                            let nextIdx = (Int(mv.primaryTileIndex) + 1) % renderedCount
+                            model.store.swapFocusBetweenTilesZeroRebuffer(targetTileIndex: Int32(nextIdx))
+                        }
+                    } label: {
+                        DialbirdPill(title: model.loc("multiview_swap"), icon: "arrow.left.arrow.right")
+                    }
+                    .buttonStyle(.dialbirdPillFocus)
+                }
+
                 if mv.tileChannels.count < maxAllowed {
                     Button {
                         pickerShowLiveMatches = false
@@ -66,7 +79,7 @@ struct MultiViewView: View {
                     } label: {
                         DialbirdPill(title: model.loc("common_add"), icon: "plus.rectangle.on.rectangle")
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdPillFocus)
                 }
 
                 if st.enabledModules.effectiveSports && !st.effectiveParentRules.restricted {
@@ -77,7 +90,7 @@ struct MultiViewView: View {
                     } label: {
                         DialbirdPill(title: model.loc("multiview_live_matches"), icon: "sportscourt.fill")
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdPillFocus)
                 }
 
                 Button {
@@ -85,7 +98,7 @@ struct MultiViewView: View {
                 } label: {
                     DialbirdPill(title: model.loc("multiview_autofill_sports"), icon: "sportscourt")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdPillFocus)
 
                 Button {
                     model.store.setMultiViewSmartScaling(enabled: !st.multiViewSmartScaling)
@@ -96,7 +109,7 @@ struct MultiViewView: View {
                         icon: "arrow.up.left.and.arrow.down.right"
                     )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdPillFocus)
 
                 Button {
                     presetName = ""
@@ -111,14 +124,14 @@ struct MultiViewView: View {
                         icon: "square.and.arrow.down"
                     )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdPillFocus)
 
                 Button {
                     showPresetsSheet = true
                 } label: {
                     DialbirdPill(title: model.loc("multiview_presets"), icon: "tray.full")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdPillFocus)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
@@ -167,40 +180,83 @@ struct MultiViewView: View {
                 Group {
                     if preset == .pip && count >= 2 {
                         let secondaryIdx = (primaryIdx == 0) ? 1 : 0
+                        let maxPipW = max(120, geo.size.width * 0.40)
+                        let minPipW = min(120, maxPipW)
+                        let pipW = min(maxPipW, max(minPipW, geo.size.width * (isPortrait ? 0.38 : 0.30)))
+                        let maxPipH = max(72, geo.size.height * 0.40)
+                        let minPipH = min(72, maxPipH)
+                        let pipH = min(maxPipH, max(minPipH, pipW * 9.0 / 16.0))
                         ZStack(alignment: .bottomTrailing) {
-                            tileCard(index: primaryIdx, channel: channels[primaryIdx], state: st, mv: mv)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            tileCard(index: secondaryIdx, channel: channels[secondaryIdx], state: st, mv: mv)
-                                .frame(
-                                    width: max(180, geo.size.width * (isPortrait ? 0.42 : 0.28)),
-                                    height: max(110, geo.size.height * (isPortrait ? 0.22 : 0.28))
-                                )
-                                .shadow(color: .black.opacity(0.45), radius: 10, x: 0, y: 4)
-                                .padding(14)
+                            tileCard(
+                                index: primaryIdx,
+                                channel: channels[primaryIdx],
+                                state: st,
+                                mv: mv,
+                                suppressVideoSurface: zoomedIdx == primaryIdx
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .zIndex(1)
+
+                            tileCard(
+                                index: secondaryIdx,
+                                channel: channels[secondaryIdx],
+                                state: st,
+                                mv: mv,
+                                isPipSecondary: true,
+                                suppressVideoSurface: zoomedIdx == secondaryIdx
+                            )
+                            .frame(width: pipW, height: pipH)
+                            .shadow(color: .black.opacity(0.45), radius: 10, x: 0, y: 4)
+                            .padding(16)
+                            .zIndex(2)
                         }
                     } else if preset == .focus1Plus3 && count >= 2 {
                         let secondaryIndices = (0..<min(count, 4)).filter { $0 != primaryIdx }
                         if isPortrait {
                             VStack(spacing: 10) {
-                                tileCard(index: primaryIdx, channel: channels[primaryIdx], state: st, mv: mv)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: max(160, geo.size.height * 0.56))
+                                tileCard(
+                                    index: primaryIdx,
+                                    channel: channels[primaryIdx],
+                                    state: st,
+                                    mv: mv,
+                                    suppressVideoSurface: zoomedIdx == primaryIdx
+                                )
+                                .frame(maxWidth: .infinity)
+                                .frame(height: max(160, geo.size.height * 0.56))
                                 HStack(spacing: 10) {
                                     ForEach(secondaryIndices, id: \.self) { idx in
-                                        tileCard(index: idx, channel: channels[idx], state: st, mv: mv)
-                                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                        tileCard(
+                                            index: idx,
+                                            channel: channels[idx],
+                                            state: st,
+                                            mv: mv,
+                                            suppressVideoSurface: zoomedIdx == idx
+                                        )
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                                     }
                                 }
                             }
                         } else {
                             HStack(spacing: 10) {
-                                tileCard(index: primaryIdx, channel: channels[primaryIdx], state: st, mv: mv)
-                                    .frame(width: max(220, geo.size.width * 0.68))
-                                    .frame(maxHeight: .infinity)
+                                tileCard(
+                                    index: primaryIdx,
+                                    channel: channels[primaryIdx],
+                                    state: st,
+                                    mv: mv,
+                                    suppressVideoSurface: zoomedIdx == primaryIdx
+                                )
+                                .frame(width: max(220, geo.size.width * 0.68))
+                                .frame(maxHeight: .infinity)
                                 VStack(spacing: 10) {
                                     ForEach(secondaryIndices, id: \.self) { idx in
-                                        tileCard(index: idx, channel: channels[idx], state: st, mv: mv)
-                                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                        tileCard(
+                                            index: idx,
+                                            channel: channels[idx],
+                                            state: st,
+                                            mv: mv,
+                                            suppressVideoSurface: zoomedIdx == idx
+                                        )
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                                     }
                                 }
                             }
@@ -209,15 +265,27 @@ struct MultiViewView: View {
                         if isPortrait {
                             VStack(spacing: 10) {
                                 ForEach(0..<min(count, 2), id: \.self) { idx in
-                                    tileCard(index: idx, channel: channels[idx], state: st, mv: mv)
-                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    tileCard(
+                                        index: idx,
+                                        channel: channels[idx],
+                                        state: st,
+                                        mv: mv,
+                                        suppressVideoSurface: zoomedIdx == idx
+                                    )
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 }
                             }
                         } else {
                             HStack(spacing: 10) {
                                 ForEach(0..<min(count, 2), id: \.self) { idx in
-                                    tileCard(index: idx, channel: channels[idx], state: st, mv: mv)
-                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    tileCard(
+                                        index: idx,
+                                        channel: channels[idx],
+                                        state: st,
+                                        mv: mv,
+                                        suppressVideoSurface: zoomedIdx == idx
+                                    )
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 }
                             }
                         }
@@ -226,15 +294,27 @@ struct MultiViewView: View {
                         VStack(spacing: 10) {
                             HStack(spacing: 10) {
                                 ForEach(0..<min(count, 2), id: \.self) { idx in
-                                    tileCard(index: idx, channel: channels[idx], state: st, mv: mv)
-                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    tileCard(
+                                        index: idx,
+                                        channel: channels[idx],
+                                        state: st,
+                                        mv: mv,
+                                        suppressVideoSurface: zoomedIdx == idx
+                                    )
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 }
                             }
                             if count > 2 {
                                 HStack(spacing: 10) {
                                     ForEach(2..<min(count, 4), id: \.self) { idx in
-                                        tileCard(index: idx, channel: channels[idx], state: st, mv: mv)
-                                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                        tileCard(
+                                            index: idx,
+                                            channel: channels[idx],
+                                            state: st,
+                                            mv: mv,
+                                            suppressVideoSurface: zoomedIdx == idx
+                                        )
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                                     }
                                 }
                             }
@@ -243,10 +323,19 @@ struct MultiViewView: View {
                 }
                 .opacity(zoomedIdx == nil ? 1 : 0)
                 .allowsHitTesting(zoomedIdx == nil)
+                .disabled(zoomedIdx != nil)
 
                 if let zoomed = zoomedIdx, zoomed >= 0, zoomed < count {
-                    tileCard(index: zoomed, channel: channels[zoomed], state: st, mv: mv, isZoomedOverlay: true)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    tileCard(
+                        index: zoomed,
+                        channel: channels[zoomed],
+                        state: st,
+                        mv: mv,
+                        isZoomedOverlay: true,
+                        suppressVideoSurface: false
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .zIndex(3)
                 }
             }
         }
@@ -258,20 +347,39 @@ struct MultiViewView: View {
         channel: ChannelEntity,
         state st: MainUiState,
         mv: MultiViewUiState,
-        isZoomedOverlay: Bool = false
+        isZoomedOverlay: Bool = false,
+        isPipSecondary: Bool = false,
+        suppressVideoSurface: Bool = false
     ) -> some View {
         let isFocused = (Int32(index) == mv.focusedTileIndex)
         let hasAudio = (Int32(index) == mv.audioPlayingTileIndex)
         let isZoomed = (mv.zoomedTileIndex?.intValue == index)
+        let isSecondarySlot = (mv.layoutPreset == .pip || mv.layoutPreset == .focus1Plus3)
+            && !isZoomedOverlay
+            && Int32(index) != mv.primaryTileIndex
         let errMsg = mv.tileErrors[KotlinInt(value: Int32(index))]
+        let displayTitle = model.store.resolveDisplayChannelTitle(channel: channel, state: st)
 
         ZStack(alignment: .bottomLeading) {
-            VideoSlotSurface(slotId: index, engine: model.playbackEngine, aspectMode: .fit)
+            Button {
+                if isPipSecondary {
+                    model.store.swapFocusBetweenTilesZeroRebuffer(targetTileIndex: Int32(index))
+                } else {
+                    model.store.focusMultiViewTile(tileIndex: Int32(index))
+                }
+            } label: {
+                Group {
+                    if suppressVideoSurface {
+                        Color.black
+                    } else {
+                        VideoSlotSurface(slotId: index, engine: model.playbackEngine, aspectMode: .fit)
+                    }
+                }
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .contentShape(Rectangle())
-                .onTapGesture {
-                    model.store.swapFocusBetweenTilesZeroRebuffer(targetTileIndex: Int32(index))
-                }
+            }
+            .buttonStyle(.dialbirdFocus(cornerRadius: 12, focusedScale: 1.02))
+            .accessibilityLabel(model.loc("a11y_multiview_tile", Int64(index + 1), displayTitle))
 
             if let errMsg {
                 VStack(spacing: 8) {
@@ -295,19 +403,33 @@ struct MultiViewView: View {
 
             HStack(spacing: 8) {
                 Button {
-                    model.store.swapFocusBetweenTilesZeroRebuffer(targetTileIndex: Int32(index))
+                    model.store.focusMultiViewTile(tileIndex: Int32(index))
                 } label: {
                     Image(systemName: hasAudio ? "speaker.wave.2.fill" : "speaker.slash.fill")
                         .foregroundStyle(hasAudio ? theme.liveGreen : theme.overlayTextMuted)
+                        .padding(4)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdFocus(cornerRadius: 8))
+                .accessibilityLabel(model.loc(hasAudio ? "multiview_audio_on" : "multiview_muted"))
 
-                Text(model.store.resolveDisplayChannelTitle(channel: channel, state: st))
+                Text(displayTitle)
                     .font(DialbirdTheme.font(12, weight: .semibold))
                     .foregroundStyle(theme.overlayText)
                     .lineLimit(1)
 
                 Spacer()
+
+                if isSecondarySlot {
+                    Button {
+                        model.store.swapFocusBetweenTilesZeroRebuffer(targetTileIndex: Int32(index))
+                    } label: {
+                        Image(systemName: "arrow.left.arrow.right")
+                            .foregroundStyle(theme.accentText)
+                            .padding(4)
+                    }
+                    .buttonStyle(.dialbirdFocus(cornerRadius: 8))
+                    .accessibilityLabel(model.loc("multiview_swap"))
+                }
 
                 Button {
                     if isZoomedOverlay {
@@ -318,8 +440,9 @@ struct MultiViewView: View {
                 } label: {
                     Image(systemName: isZoomed ? "arrow.down.right.and.arrow.up.left" : "viewfinder")
                         .foregroundStyle(isZoomed ? theme.accentText : theme.overlayText)
+                        .padding(4)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                 .accessibilityLabel(model.loc(isZoomed ? "multiview_unzoom_tile" : "multiview_zoom_tile"))
 
                 Button {
@@ -328,20 +451,25 @@ struct MultiViewView: View {
                 } label: {
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .foregroundStyle(theme.overlayText)
+                        .padding(4)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdFocus(cornerRadius: 8))
+                .accessibilityLabel(model.loc("multiview_replace_channel"))
 
                 Button {
                     model.store.promoteMultiViewTileToFullscreen(tileIndex: Int32(index))
                 } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
                         .foregroundStyle(theme.overlayText)
+                        .padding(4)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdFocus(cornerRadius: 8))
+                .accessibilityLabel(model.loc("multiview_fullscreen"))
             }
-            .padding(10)
+            .padding(isPipSecondary ? 6 : 10)
             .background(theme.overlayCard.opacity(0.82))
         }
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(isFocused ? theme.focusRing : theme.cardDivider, lineWidth: isFocused ? 2.5 : 1)
@@ -430,7 +558,7 @@ struct MultiViewView: View {
                     }
                 }
             }
-            .navigationTitle(model.loc("multiview_replace_tile_title"))
+            .navigationTitle(model.loc("multiview_replace_tile_title", Int64((swapTileIndex ?? 0) + 1)))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(model.loc("common_close")) { swapTileIndex = nil }

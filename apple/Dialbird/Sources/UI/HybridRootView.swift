@@ -116,17 +116,15 @@ struct HybridRootView: View {
         ZStack(alignment: .bottom) {
             theme.canvas.ignoresSafeArea()
 
-            if st.singlePlayer.isSinglePlayerOpen {
+            if st.showOnboardingOverlay {
+                OnboardingView()
+                    .transition(.opacity)
+            } else if st.singlePlayer.isSinglePlayerOpen {
                 PlayerOverlayView()
             } else if useCompactBottomTabs {
                 compactPhoneShell(st)
             } else {
                 railDesktopTvShell(st)
-            }
-
-            if st.showOnboardingOverlay {
-                OnboardingView()
-                    .transition(.opacity)
             }
 
             VStack(spacing: 10) {
@@ -141,7 +139,7 @@ struct HybridRootView: View {
                 }
             }
             .padding(.horizontal, 20)
-            .padding(.bottom, useCompactBottomTabs && !st.singlePlayer.isSinglePlayerOpen ? 68 : 24)
+            .padding(.bottom, useCompactBottomTabs && !st.singlePlayer.isSinglePlayerOpen && !st.showOnboardingOverlay ? 68 : 24)
         }
         .environment(\.dialbirdTheme, theme)
         .environment(\.locale, model.activeLocale)
@@ -190,7 +188,7 @@ struct HybridRootView: View {
                         }
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdFocus(cornerRadius: 10))
             }
             .padding(.horizontal, railCollapsed ? 10 : 14)
             .padding(.top, 14)
@@ -221,7 +219,7 @@ struct HybridRootView: View {
                                     .fill(st.activeSection == item.section ? theme.accent : .clear)
                             )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.dialbirdFocus(cornerRadius: 10))
                     }
                 }
                 .padding(.horizontal, 8)
@@ -259,7 +257,7 @@ struct HybridRootView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.dialbirdFocus(cornerRadius: 10))
 
             if !railCollapsed {
                 VStack(alignment: .leading, spacing: 4) {
@@ -430,6 +428,7 @@ struct HybridRootView: View {
                 }
                 .font(DialbirdTheme.font(13, weight: .bold))
                 .foregroundStyle(theme.accentText)
+                .buttonStyle(.dialbirdPillFocus)
             }
         }
         .padding(.horizontal, 16)

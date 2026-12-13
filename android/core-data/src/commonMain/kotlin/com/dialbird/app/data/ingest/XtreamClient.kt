@@ -53,6 +53,29 @@ data class XtreamStreamingStats(
 class XtreamClient(
     internal val httpClient: IptvHttpClient,
 ) : XtreamClientBase() {
+    /** Account metadata only. Uses the same endpoint, encoding and network policy as catalog sync. */
+    suspend fun checkAccount(secrets: SourceSecrets, userAgent: String): XtreamAccountInfo {
+        val base = StreamUrlResolver.resolveXtreamApiUrlAtDnsIndex(secrets, 0)
+        return readAccount(
+            "$base?${authQuery(secrets)}",
+            userAgent.ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT },
+            StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.XTREAM, secrets),
+        )
+    }
+
+    private fun authQuery(secrets: SourceSecrets): String {
+        val user = urlEncodeFormUtf8(secrets.xtreamUsername)
+        val password = urlEncodeFormUtf8(secrets.xtreamPassword)
+        return "username=$user&password=$password"
+    }
+
+    private suspend fun readAccount(url: String, userAgent: String, allowLan: Boolean): XtreamAccountInfo =
+        httpClient.openStreamBufferedAsync(
+            url = url,
+            userAgent = userAgent,
+            allowPrivateLan = allowLan,
+        ).use { parseAccountInfo(it.source) }
+
     suspend fun fetchXtreamSourceAsync(
         sourceId: String,
         secrets: SourceSecrets,
@@ -106,19 +129,11 @@ class XtreamClient(
         onLiveCandidate: suspend (MappedChannelCandidate) -> Unit,
     ): XtreamStreamingStats {
         val apiBase = StreamUrlResolver.resolveXtreamApiUrlAtDnsIndex(secrets, backupDnsIndex)
-        val u = urlEncodeFormUtf8(secrets.xtreamUsername)
-        val p = urlEncodeFormUtf8(secrets.xtreamPassword)
-        val authQs = "username=$u&password=$p"
+        val authQs = authQuery(secrets)
         val effectiveUa = userAgent.ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
         val allowLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.XTREAM, secrets)
 
-        val accountInfo = httpClient.openStreamBufferedAsync(
-            url = "$apiBase?$authQs",
-            userAgent = effectiveUa,
-            allowPrivateLan = allowLan,
-        ).use { resp ->
-            parseAccountInfo(resp.source)
-        }
+        val accountInfo = readAccount("$apiBase?$authQs", effectiveUa, allowLan)
         if (!accountInfo.active) {
             throw IOException("Xtream account authentication failed, expired, or inactive")
         }

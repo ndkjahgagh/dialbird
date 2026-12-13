@@ -132,13 +132,6 @@ final class TopShelfContentProvider: TVTopShelfContentProvider {
     }
 
     private static func validatedHttpImageUrl(_ raw: String) -> URL? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http" else {
-            return nil
-        }
-        return url
+        TopShelfImageUrlValidator.validatedHttpImageUrl(raw)
     }
 }

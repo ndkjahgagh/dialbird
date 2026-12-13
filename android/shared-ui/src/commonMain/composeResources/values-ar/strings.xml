@@ -193,6 +193,7 @@
     <string name="common_back">رجوع</string>
     <string name="common_done">تم</string>
     <string name="common_save">حفظ</string>
+    <string name="common_open_file">فتح ملف</string>
     <string name="common_delete">حذف</string>
     <string name="common_edit">تعديل</string>
     <string name="common_clear">مسح</string>
@@ -322,6 +323,7 @@
     <string name="onboarding_teams_search_label">ابحث عن الفرق</string>
     <string name="onboarding_teams_all_count">جميع الفرق (%1$d)</string>
     <string name="onboarding_teams_empty">لا توجد فرق تطابق هذه الفلاتر.</string>
+    <string name="onboarding_sports_data_unavailable">تعذر تحميل المدن والدوريات والفرق على هذا الجهاز. يمكنك تخطي هذه الخطوة؛ وستستخدم القنوات المحلية التجميع الافتراضي.</string>
     <string name="onboarding_playlist_prompt_tv">أضف مزوّدًا هنا، أو قم بالاقتران من هاتفك.</string>
     <string name="onboarding_playlist_prompt_handheld">اختر قائمة تشغيل M3U أو حساب Xtream Codes أو بوابة Stalker. يمكنك أيضًا إضافة مزوّد لاحقًا من الإعدادات.</string>
     <string name="onboarding_add_xtream">+ Xtream Codes</string>
@@ -834,6 +836,7 @@
     <string name="settings_stats_subtitle">عرض برنامج ترميز الفيديو المباشر والدقة ومعدل الإطارات ومعدل البت والإطارات المفقودة وبيانات التخزين المؤقت أثناء التشغيل</string>
     <string name="settings_bg_audio_title">صوت البث المباشر في الخلفية</string>
     <string name="settings_bg_audio_subtitle">إبقاء صوت التلفزيون المباشر قيد التشغيل في الخلفية مع عناصر تحكم إشعارات الوسائط على الهاتف والجهاز اللوحي</string>
+    <string name="settings_bg_audio_subtitle_desktop">مواصلة تشغيل صوت التلفزيون المباشر عند إغلاق النافذة إلى شريط النظام.</string>
     <string name="settings_controls_subtitles_title">عناصر التحكم والترجمة</string>
     <string name="settings_controls_subtitles_subtitle">تخصيص أزرار الألوان والضغط المطوّل في جهاز التحكم عن بُعد ومظهر الترجمة النصية</string>
     <string name="settings_remote_key_mapping">تخصيص أزرار جهاز التحكم عن بُعد</string>
@@ -1074,6 +1077,8 @@
     <string name="parental_card_disabled_sub">احمِ الإعدادات واختر القنوات والمجموعات التي تتطلب رمز PIN.</string>
     <string name="parental_restricted_content">المحتوى المقيّد</string>
     <string name="parental_lock_now">قفل الآن</string>
+    <string name="settings_parental_idle_relock_title">إعادة القفل تلقائيًا عند الخمول</string>
+    <string name="settings_parental_idle_relock_sub">أعِد قفل الرقابة الأبوية وإعدادات الأطفال بعد هذه المدة دون استخدام لوحة المفاتيح أو الماوس. يُحتسب تشغيل الفيديو نشاطًا.</string>
     <string name="parental_turn_off_pin">إيقاف رمز PIN</string>
     <string name="parental_set_pin">تعيين رمز PIN الأبوي</string>
     <string name="parental_biometric_title">فتح قفل الرقابة الأبوية</string>
@@ -1096,12 +1101,18 @@
     <string name="parental_biometric_not_set_sub">قم بإعداد المصادقة البيومترية في إعدادات Android لتفعيل الفتح بالبصمة أو الوجه.</string>
     <string name="parental_replay_controls_note">تنطبق ضوابط الإعادات على المكتبة والبث الفائت في الدليل وميزة البدء من البداية.</string>
     <string name="parental_lock_sports_replays">قفل الإعادات الرياضية</string>
+    <string name="parental_block_adult_title">حظر محتوى البالغين</string>
+    <string name="parental_block_adult_sub">إخفاء القنوات والمجموعات وفئات المحتوى حسب الطلب التي تبدو للبالغين (مثل XXX أو 18+ أو NSFW) أثناء القفل</string>
+    <string name="parental_max_rating_title">أقصى تصنيف</string>
+    <string name="parental_max_rating_sub">أثناء القفل، تُخفى عناوين Plex وJellyfin والمحتوى حسب الطلب ذات التصنيف الأعلى من هذا. كما تُخفى العناوين غير المصنفة.</string>
+    <string name="parental_max_rating_off">بلا حد</string>
     <string name="parental_filter_list">تصفية القائمة</string>
     <string name="parental_locked_item">مقفل · %1$s</string>
     <string name="parental_allowed_item">مسموح · %1$s</string>
     <string name="parental_already_enabled">الرقابة الأبوية مفعّلة بالفعل.</string>
     <string name="parental_pin_digit_requirement">استخدم من 4 إلى 8 أرقام.</string>
     <string name="parental_incorrect_pin">رمز PIN غير صحيح.</string>
+    <string name="parental_store_integrity_failed">تعذّر التحقق من بيانات الرقابة الأبوية على هذا الكمبيوتر (نُقلت أو نُسخت من حساب Windows آخر أو جهاز كمبيوتر آخر أو عُدّلت خارج Dialbird)، لذا لا يمكن لأي رمز PIN فتح قفلها. لإعادة تعيين الرقابة الأبوية، أغلق Dialbird واحذف parental-prefs.json وأزل الإدخال parental_store_sealed من prefs.json في مجلد بيانات Dialbird، ثم عيّن رمز PIN جديدًا.</string>
     <string name="parental_update_failed">تعذر تحديث إعدادات الرقابة الأبوية.</string>
     <string name="parental_access_required">يتطلب وصول الوالدين.</string>
     <string name="parental_access_required_channel">يتطلب وصول الوالدين لمشاهدة هذه القناة.</string>
@@ -1127,6 +1138,13 @@
     <string name="remote_action_default">افتراضي</string>
     <string name="remote_action_disabled">معطّل</string>
     <string name="remote_action_mini_guide">الدليل المصغر</string>
+    <string name="remote_action_feeds">مصادر بث بديلة</string>
+    <string name="channel_digits_overflow">أدخل ستة أرقام كحد أقصى</string>
+    <string name="settings_search_controls">البحث عن إعداد</string>
+    <string name="settings_no_results">لا توجد إعدادات ظاهرة مطابقة</string>
+    <string name="recordings_watch_capture">المشاهدة من التسجيل</string>
+    <string name="recordings_watch_capture_detail">سيتوقف البث المباشر مؤقتًا لحظات عند بدء التسجيل المحلي. سيستمر التسجيل عند الخروج من المشغّل.</string>
+    <string name="settings_target_unavailable">لم يعد هذا الإعداد متاحًا.</string>
     <string name="remote_action_recents">القنوات الأخيرة</string>
     <string name="remote_action_audio_captions">الصوت والترجمة</string>
     <string name="remote_action_start_over">البدء من البداية</string>
@@ -1278,6 +1296,10 @@
     <string name="err_external_insecure_creds">استخدم مصدر HTTPS لفتح بث يتضمن بيانات اعتماد في مشغّل آخر.</string>
     <string name="err_external_unavailable">لا يتوفر مشغّل فيديو خارجي متوافق.</string>
     <string name="err_external_disclosure_required">أكّد تنبيه المشغّل الخارجي قبل فتح هذا البث في تطبيق آخر.</string>
+    <string name="settings_afr_subtitle_desktop">مطابقة معدل تحديث الشاشة مع الفيديو على Windows. يغيّر وضع سلس فقط معدل التحديث وحده بالدقة الحالية، وفقط عندما يسبب المعدل الحالي تقطّعًا؛ ويبدّل وضع مطابقة دائمًا دائمًا إلى أقرب معدل.</string>
+    <string name="err_external_player_not_found_desktop">لم يتم العثور على مشغّل mpv أو VLC. ثبّت أحدهما، أو انسخ عنوان البث وافتحه في مشغّلك.</string>
+    <string name="external_player_copy_url">نسخ الرابط</string>
+    <string name="external_player_url_copied">تم نسخ عنوان البث إلى الحافظة. قد يحتوي على بيانات تسجيل الدخول لدى مزوّدك.</string>
     <string name="err_sleep_timer_cleared">تم إلغاء مؤقت النوم</string>
     <string name="err_sleep_timer_set">تم ضبط مؤقت النوم على %1$d دقيقة</string>
     <string name="err_sleep_timer_finished">انتهى مؤقت النوم — جارٍ إيقاف التشغيل</string>
@@ -1286,6 +1308,9 @@
     <string name="err_stream_ended_repeatedly">انتهى بث القناة بشكل متكرر — غير متاح</string>
     <string name="err_replay_finished">انتهت الإعادة</string>
     <string name="err_provider_https_stream">اطلب من المزوّد رابط بث عبر HTTPS.</string>
+    <string name="err_stream_target_blocked">تم حظر هذا البث لأنه حاول الوصول إلى عنوان شبكة خاصة أو عنوان غير آمن.</string>
+    <string name="err_drm_unsupported">تستخدم هذه القناة حماية DRM غير مدعومة على هذا الجهاز.</string>
+    <string name="err_player_engine_unavailable">تعذّر تشغيل مشغّل الفيديو. أعد تثبيت Dialbird أو تأكد من أن برنامج مكافحة الفيروسات لم يعزل ملفات المشغّل.</string>
     <string name="err_http_refused">رفض المزوّد هذه القناة. تحقق من المصدر أو جرّب بثًا آخر.</string>
     <string name="err_http_not_found">لم يعد المزوّد يدرج هذا البث على عنوانه المحفوظ. حدّث المصدر.</string>
     <string name="err_http_rate_limit">تم بلوغ حد الاتصالات أو المعدّل لدى المزوّد. حاول مجددًا عند توفر اتصال.</string>
@@ -1414,7 +1439,8 @@
     <string name="guide_ctx_backup_choose">اختيار بث احتياطي</string>
     <string name="guide_ctx_backup_cleared">تمت إعادة تعيين البث الاحتياطي إلى الوضع التلقائي.</string>
     <string name="guide_ctx_backup_saved">تم تعيين البث الاحتياطي إلى %1$s.</string>
-    <string name="guide_ctx_backup_search">ابحث عن القنوات الاحتياطية</string>
+    <string name="guide_ctx_backup_search">ابحث باسم القناة أو المزوّد</string>
+    <string name="guide_ctx_backup_provider">المزوّد</string>
     <string name="onboarding_add_hdhomerun">إضافة HDHomeRun OTA</string>
     <string name="player_jump_to_live">الانتقال إلى المباشر</string>
     <string name="recordings_ad_jump_min">+%1$d د تخطي إعلان</string>
@@ -1542,6 +1568,7 @@
     <string name="settings_bg_sync_desktop_subtitle">أدر تحديث المصادر ووكيل المستخدم المُرسل إلى المزوّدين.</string>
     <string name="settings_bg_sync_enable_title">التحديث التلقائي في الخلفية</string>
     <string name="settings_bg_sync_enable_subtitle">تحديث المصادر دوريًا في الخلفية عبر Android WorkManager.</string>
+    <string name="settings_bg_sync_enable_subtitle_desktop">تحديث المصادر وفق الفاصل الزمني المحدد أثناء تشغيل Dialbird، حتى عند إخفائه في شريط النظام.</string>
     <string name="settings_bg_sync_scope_title">نطاق التحديث في الخلفية</string>
     <string name="settings_bg_sync_scope_subtitle">يتخطى خيار دليل EPG فقط إعادة تنزيل قوائم التشغيل الكاملة لتحديث البرامج أسرع وتوفير البيانات.</string>
     <string name="settings_bg_sync_scope_full">قوائم التشغيل والقنوات وEPG</string>
@@ -1674,6 +1701,7 @@
     <string name="err_backup_invalid_json">ملف النسخة الاحتياطية ليس JSON صالحاً أو يستخدم إصداراً غير مدعوم.</string>
     <string name="err_backup_restore_generic">تعذرت استعادة النسخة الاحتياطية. تحقق من الملف وحاول مرة أخرى.</string>
     <string name="err_limit_autodvr_rules">تم الوصول إلى الحد الأقصى البالغ %1$d قاعدة تسجيل تلقائي.</string>
+    <string name="dvr_my_teams_none_enabled">تابع فريقًا واحدًا على الأقل في فرقي لتسجيل فرقك تلقائيًا.</string>
     <string name="err_limit_extra_epg_sources">تم الوصول إلى الحد الأقصى البالغ %1$d مصدر EPG إضافي.</string>
     <string name="err_limit_multiview_presets">تم الوصول إلى الحد الأقصى البالغ %1$d إعداداً مسبقاً للعرض المتعدد.</string>
     <string name="settings_extra_epg_host_hidden">محفوظ بأمان على الجهاز</string>
@@ -1819,7 +1847,7 @@
     <string name="source_dispatcharr_xc_hint">مطلوب فقط عندما يطلب Dispatcharr حساب مستخدم، مثلًا للوصول عن بُعد. أدخل الاثنين معًا أو لا شيء.</string>
     <string name="source_dispatcharr_test">اختبار الاتصال</string>
     <string name="source_dispatcharr_testing">جارٍ الاختبار…</string>
-    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · %2$d موالفات · %3$d قنوات</string>
+    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · عدد الموالفات المبلغ عنه %2$d · %3$d قنوات</string>
     <string name="source_dispatcharr_test_ok_no_tuners">Dispatcharr %1$s · %2$d قنوات</string>
     <string name="source_dispatcharr_find">البحث في الشبكة</string>
     <string name="source_dispatcharr_finding">جارٍ البحث…</string>
@@ -1836,8 +1864,8 @@
     <string name="source_dispatcharr_err_lan_blocked">حظر Dialbird هذا العنوان لأن اسمه يشير إلى عنوان شبكة خاصة. أدخل عنوان IP المحلي للخادم بدلًا من ذلك، مثل http://192.168.1.50:9191.</string>
     <string name="source_dispatcharr_err_creds_pair">أدخل اسم مستخدم وكلمة مرور XC معًا، أو اترك كليهما فارغين.</string>
     <string name="source_dispatcharr_connections_label">البث المتزامن</string>
-    <string name="source_dispatcharr_connections_auto">تلقائي (من Dispatcharr)</string>
-    <string name="source_dispatcharr_connections_auto_n">تلقائي (%1$d من Dispatcharr)</string>
+    <string name="source_dispatcharr_connections_auto">بلا حد من التطبيق</string>
+    <string name="source_dispatcharr_connections_hint">يتحكم Dispatcharr في توفر البث. تظل حدود التشغيل على الجهاز سارية.</string>
     <string name="source_dispatcharr_managed_note">تتم إدارته بواسطة Dispatcharr</string>
     <string name="source_hdhr_base_hint">يُسمح بالمنفذ والمسار، مثل 192.168.1.50:9191/hdhr لمحاكاة HDHomeRun في Dispatcharr.</string>
     <string name="source_hdhr_dispatcharr_hint">هذا الموالف هو خادم Dispatcharr. الاتصال به كـ Dispatcharr يُبقي الأسماء والمجموعات والشعارات والدليل متزامنة.</string>
@@ -1979,6 +2007,10 @@
     <string name="profiles_delete_confirm_title">حذف الملف الشخصي؟</string>
     <string name="profiles_delete_confirm_body">هل تريد إزالة %1$s ومفضلته وسجل مشاهدته وتنزيلاته المحلية؟</string>
     <string name="profiles_pin_invalid">يجب أن يتكون رمز PIN من 4 إلى 8 أرقام.</string>
+    <string name="profiles_auth_pin_label">رمز PIN الحالي أو رمز PIN للمسؤول</string>
+    <string name="profiles_auth_pin_body">أدخل رمز PIN الحالي الخاص بـ %1$s، أو رمز PIN الأبوي أو للمسؤول، للتأكيد.</string>
+    <string name="profiles_auth_admin_pin_body">أدخل رمز PIN الأبوي أو للمسؤول لإيقاف وضع الأطفال لهذا الملف الشخصي.</string>
+    <string name="profiles_auth_admin_pin_scope_body">أدخل رمز PIN الأبوي أو للمسؤول للسماح لملف الأطفال هذا بعرض المزيد من مجموعات القنوات أو البلدان.</string>
     <!-- v3.3.0 Player Catch-Up, Diagnostics, Volume Boost, Dual Engine & Intro Skip -->
     <string name="player_go_back_to">العودة إلى…</string>
     <string name="player_go_back_to_title">العودة إلى…</string>

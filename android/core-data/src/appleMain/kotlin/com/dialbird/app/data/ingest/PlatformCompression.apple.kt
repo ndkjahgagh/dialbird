@@ -1,13 +1,13 @@
 package com.dialbird.app.data.ingest
 
-import kotlinx.cinterop.CPointer
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.cinterop.ExperimentalForeignApi
-import kotlinx.cinterop.UByteVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.convert
-import kotlinx.cinterop.nativeHeap
 import kotlinx.cinterop.free
+import kotlinx.cinterop.nativeHeap
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.reinterpret
 import kotlinx.cinterop.sizeOf
@@ -19,6 +19,8 @@ import okio.Source
 import okio.Timeout
 import okio.buffer
 import platform.posix.memset
+import platform.zlib.ZLIB_VERSION
+import platform.zlib.Z_BUF_ERROR
 import platform.zlib.Z_DATA_ERROR
 import platform.zlib.Z_MEM_ERROR
 import platform.zlib.Z_NEED_DICT
@@ -26,112 +28,211 @@ import platform.zlib.Z_NO_FLUSH
 import platform.zlib.Z_OK
 import platform.zlib.Z_STREAM_END
 import platform.zlib.Z_STREAM_ERROR
-import platform.zlib.ZLIB_VERSION
 import platform.zlib.inflate
 import platform.zlib.inflateEnd
 import platform.zlib.inflateInit2_
+import platform.zlib.inflateReset
 import platform.zlib.z_stream
 
 @OptIn(ExperimentalForeignApi::class)
 private class AppleGzipSource(
     private val upstream: BufferedSource,
 ) : Source {
-    private val streamPtr = nativeHeap.alloc<z_stream>().apply {
-        memset(ptr, 0, sizeOf<z_stream>().convert())
-        zalloc = null
-        zfree = null
-        opaque = null
-        avail_in = 0u
-        next_in = null
-        avail_out = 0u
-        next_out = null
-    }
+    private val lock = SynchronizedObject()
+    private var streamPtr: z_stream? = null
     private val inBuf = ByteArray(16_384)
     private var inPos = 0
     private var inLen = 0
     private val outBuf = ByteArray(32_768)
     private var initialized = false
+    private var memberEnded = false
     private var finished = false
     private var closed = false
 
-    private fun ensureInit() {
-        if (initialized) return
+    private fun releaseStreamLocked() {
+        val stream = streamPtr ?: return
+        streamPtr = null
+        if (initialized) {
+            initialized = false
+            inflateEnd(stream.ptr)
+        }
+        nativeHeap.free(stream)
+    }
+
+    private fun ensureInitLocked(): z_stream {
+        if (closed) throw IOException("Gzip stream closed")
+        val existing = streamPtr
+        if (initialized && existing != null) return existing
+        val stream = nativeHeap.alloc<z_stream>().apply {
+            memset(ptr, 0, sizeOf<z_stream>().convert())
+            zalloc = null
+            zfree = null
+            opaque = null
+            avail_in = 0u
+            next_in = null
+            avail_out = 0u
+            next_out = null
+        }
+        streamPtr = stream
         // windowBits = 31 (15 + 16) enables gzip header + trailer decoding in Apple zlib.
         val rc = try {
-            inflateInit2_(streamPtr.ptr, 31, ZLIB_VERSION, sizeOf<z_stream>().convert())
+            inflateInit2_(stream.ptr, 31, ZLIB_VERSION, sizeOf<z_stream>().convert())
         } catch (t: Throwable) {
             closed = true
-            nativeHeap.free(streamPtr)
+            releaseStreamLocked()
             throw t
         }
         if (rc != Z_OK) {
             closed = true
-            nativeHeap.free(streamPtr)
+            releaseStreamLocked()
             throw IOException("Failed to initialize gzip decompressor (code=$rc)")
         }
         initialized = true
+        return stream
     }
 
     override fun read(sink: Buffer, byteCount: Long): Long {
-        if (closed) throw IOException("Gzip stream closed")
-        if (byteCount <= 0L) return 0L
-        if (finished) return -1L
-        ensureInit()
+        if (byteCount < 0L) throw IllegalArgumentException("byteCount < 0: $byteCount")
+        if (byteCount == 0L) return 0L
 
         while (true) {
-            if (inPos >= inLen) {
-                val n = upstream.read(inBuf, 0, inBuf.size)
-                if (n < 0) {
-                    finished = true
-                    throw IOException("Truncated gzip stream")
+            val needMoreInput: Boolean
+            val compactSingleByte: Boolean
+            synchronized(lock) {
+                if (closed) throw IOException("Gzip stream closed")
+                if (finished) return -1L
+                ensureInitLocked()
+                if (memberEnded) {
+                    val avail = inLen - inPos
+                    needMoreInput = avail < 2
+                    compactSingleByte = avail == 1
+                } else {
+                    needMoreInput = inPos >= inLen
+                    compactSingleByte = false
                 }
-                inPos = 0
-                inLen = n
             }
 
-            val produced = outBuf.usePinned { outPinned ->
-                inBuf.usePinned { inPinned ->
-                    streamPtr.next_in = inPinned.addressOf(inPos).reinterpret()
-                    streamPtr.avail_in = (inLen - inPos).convert()
-                    val maxOut = byteCount.coerceAtMost(outBuf.size.toLong()).toInt().coerceAtLeast(1)
-                    streamPtr.next_out = outPinned.addressOf(0).reinterpret()
-                    streamPtr.avail_out = maxOut.convert()
-
-                    val rc = inflate(streamPtr.ptr, Z_NO_FLUSH)
-                    val consumed = (inLen - inPos) - streamPtr.avail_in.toInt()
-                    inPos += consumed
-                    val written = maxOut - streamPtr.avail_out.toInt()
-
-                    when (rc) {
-                        Z_OK -> written
-                        Z_STREAM_END -> {
-                            finished = true
-                            written
+            if (needMoreInput) {
+                val readLimit = if (compactSingleByte) inBuf.size - 1 else inBuf.size
+                val readTmp = ByteArray(readLimit)
+                val n = upstream.read(readTmp, 0, readLimit)
+                synchronized(lock) {
+                    if (closed) throw IOException("Gzip stream closed")
+                    if (n < 0) {
+                        finished = true
+                        releaseStreamLocked()
+                        if (memberEnded) return -1L
+                        throw IOException("Truncated gzip stream")
+                    }
+                    if (n > 0) {
+                        if (compactSingleByte && inLen - inPos == 1) {
+                            inBuf[0] = inBuf[inPos]
+                            readTmp.copyInto(inBuf, destinationOffset = 1, startIndex = 0, endIndex = n)
+                            inPos = 0
+                            inLen = 1 + n
+                        } else {
+                            readTmp.copyInto(inBuf, destinationOffset = 0, startIndex = 0, endIndex = n)
+                            inPos = 0
+                            inLen = n
                         }
-                        Z_NEED_DICT, Z_DATA_ERROR, Z_MEM_ERROR, Z_STREAM_ERROR ->
-                            throw IOException("Corrupt gzip stream (zlib code=$rc)")
-                        else -> if (written > 0) written else throw IOException("Gzip decompression error (code=$rc)")
+                    }
+                }
+            }
+
+            val produced = synchronized(lock) {
+                if (closed) throw IOException("Gzip stream closed")
+                if (finished) return -1L
+                val stream = ensureInitLocked()
+
+                if (memberEnded) {
+                    val avail = inLen - inPos
+                    if (avail < 2) return@synchronized 0
+                    val b0 = inBuf[inPos].toInt() and 0xFF
+                    val b1 = inBuf[inPos + 1].toInt() and 0xFF
+                    if (b0 == 0x1F && b1 == 0x8B) {
+                        val resetRc = inflateReset(stream.ptr)
+                        if (resetRc != Z_OK) {
+                            finished = true
+                            releaseStreamLocked()
+                            throw IOException("Failed to reset gzip decompressor for next member (code=$resetRc)")
+                        }
+                        memberEnded = false
+                    } else {
+                        // Trailing non-gzip bytes after a valid gzip member terminate the stream cleanly.
+                        finished = true
+                        releaseStreamLocked()
+                        return -1L
+                    }
+                }
+
+                if (inPos >= inLen) return@synchronized 0
+
+                outBuf.usePinned { outPinned ->
+                    inBuf.usePinned { inPinned ->
+                        stream.next_in = inPinned.addressOf(inPos).reinterpret()
+                        stream.avail_in = (inLen - inPos).convert()
+                        val maxOut = byteCount.coerceAtMost(outBuf.size.toLong()).toInt().coerceAtLeast(1)
+                        stream.next_out = outPinned.addressOf(0).reinterpret()
+                        stream.avail_out = maxOut.convert()
+
+                        val rc = inflate(stream.ptr, Z_NO_FLUSH)
+                        val consumed = (inLen - inPos) - stream.avail_in.toInt()
+                        inPos += consumed
+                        val written = maxOut - stream.avail_out.toInt()
+
+                        val outBytes = when (rc) {
+                            Z_OK -> written
+                            Z_STREAM_END -> {
+                                memberEnded = true
+                                written
+                            }
+                            Z_BUF_ERROR -> {
+                                if (written == 0 && consumed == 0 && inPos < inLen) {
+                                    finished = true
+                                    releaseStreamLocked()
+                                    throw IOException("Corrupt gzip stream (zlib Z_BUF_ERROR)")
+                                }
+                                written
+                            }
+                            Z_NEED_DICT, Z_DATA_ERROR, Z_MEM_ERROR, Z_STREAM_ERROR -> {
+                                finished = true
+                                releaseStreamLocked()
+                                throw IOException("Corrupt gzip stream (zlib code=$rc)")
+                            }
+                            else -> if (written > 0) {
+                                written
+                            } else {
+                                finished = true
+                                releaseStreamLocked()
+                                throw IOException("Gzip decompression error (code=$rc)")
+                            }
+                        }
+                        if (outBytes > 0) {
+                            sink.write(outBuf, 0, outBytes)
+                        }
+                        outBytes
                     }
                 }
             }
             if (produced > 0) {
-                sink.write(outBuf, 0, produced)
                 return produced.toLong()
             }
-            if (finished) return -1L
         }
     }
 
     override fun timeout(): Timeout = upstream.timeout()
 
     override fun close() {
-        if (!closed) {
-            closed = true
-            if (initialized) {
-                inflateEnd(streamPtr.ptr)
-                initialized = false
+        val shouldCloseUpstream = synchronized(lock) {
+            if (closed) {
+                false
+            } else {
+                closed = true
+                releaseStreamLocked()
+                true
             }
-            nativeHeap.free(streamPtr)
+        }
+        if (shouldCloseUpstream) {
             runCatching { upstream.close() }
         }
     }

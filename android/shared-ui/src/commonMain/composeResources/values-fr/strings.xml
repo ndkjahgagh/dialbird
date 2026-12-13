@@ -101,6 +101,7 @@
     <string name="common_back">Retour</string>
     <string name="common_done">Terminé</string>
     <string name="common_save">Enregistrer</string>
+    <string name="common_open_file">Ouvrir un fichier</string>
     <string name="common_delete">Supprimer</string>
     <string name="common_edit">Modifier</string>
     <string name="common_clear">Effacer</string>
@@ -230,6 +231,7 @@
     <string name="onboarding_teams_search_label">Rechercher des équipes</string>
     <string name="onboarding_teams_all_count">Toutes les équipes (%1$d)</string>
     <string name="onboarding_teams_empty">Aucune équipe ne correspond à ces filtres.</string>
+    <string name="onboarding_sports_data_unavailable">Impossible de charger les villes, ligues et équipes sur cet appareil. Vous pouvez ignorer cette étape ; les chaînes locales utiliseront le regroupement par défaut.</string>
     <string name="onboarding_playlist_prompt_tv">Ajoutez un fournisseur ici ou associez votre téléphone.</string>
     <string name="onboarding_playlist_prompt_handheld">Choisissez une playlist M3U, un compte Xtream Codes ou un portail Stalker. Vous pourrez aussi en ajouter un plus tard dans Paramètres.</string>
     <string name="onboarding_add_xtream">+ Xtream Codes</string>
@@ -742,6 +744,7 @@
     <string name="settings_stats_subtitle">Affiche le codec vidéo, la définition, la cadence, le débit, les images perdues et la télémétrie du tampon pendant la lecture</string>
     <string name="settings_bg_audio_title">Audio en direct en arrière-plan</string>
     <string name="settings_bg_audio_subtitle">Poursuit la lecture audio de la TV en direct en arrière-plan avec commandes de notification sur téléphone et tablette</string>
+    <string name="settings_bg_audio_subtitle_desktop">Poursuit la lecture audio de la TV en direct lorsque la fenêtre est fermée dans la zone de notification.</string>
     <string name="settings_controls_subtitles_title">Commandes &amp; sous-titres</string>
     <string name="settings_controls_subtitles_subtitle">Personnalisez les touches couleur/appui long de la télécommande et l'apparence des sous-titres</string>
     <string name="settings_remote_key_mapping">Raccourcis de la télécommande</string>
@@ -982,6 +985,8 @@
     <string name="parental_card_disabled_sub">Protégez les paramètres et choisissez quelles chaînes et quels groupes exigent un code PIN.</string>
     <string name="parental_restricted_content">Contenu restreint</string>
     <string name="parental_lock_now">Verrouiller</string>
+    <string name="settings_parental_idle_relock_title">Reverrouillage automatique en cas d'inactivité</string>
+    <string name="settings_parental_idle_relock_sub">Reverrouille le contrôle parental et les paramètres Enfants après cette durée sans utilisation du clavier ou de la souris. La lecture vidéo compte comme une activité.</string>
     <string name="parental_turn_off_pin">Désactiver le PIN</string>
     <string name="parental_set_pin">Définir un PIN parental</string>
     <string name="parental_biometric_title">Déverrouiller le contrôle parental</string>
@@ -1004,12 +1009,18 @@
     <string name="parental_biometric_not_set_sub">Configurez la biométrie dans les paramètres Android pour activer le déverrouillage par empreinte ou visage.</string>
     <string name="parental_replay_controls_note">Les restrictions de rediffusion s'appliquent à la bibliothèque, au rattrapage du guide et à la reprise au début.</string>
     <string name="parental_lock_sports_replays">Verrouiller les rediffusions sportives</string>
+    <string name="parental_block_adult_title">Bloquer le contenu pour adultes</string>
+    <string name="parental_block_adult_sub">Masque les chaînes, groupes et catégories à la demande qui semblent réservés aux adultes (XXX, 18+ ou NSFW, par exemple) pendant le verrouillage</string>
+    <string name="parental_max_rating_title">Classification maximale</string>
+    <string name="parental_max_rating_sub">Pendant le verrouillage, les titres Plex, Jellyfin et à la demande classés au-dessus sont masqués. Les titres non classés sont également masqués.</string>
+    <string name="parental_max_rating_off">Aucune limite</string>
     <string name="parental_filter_list">Filtrer la liste</string>
     <string name="parental_locked_item">Verrouillé · %1$s</string>
     <string name="parental_allowed_item">Autorisé · %1$s</string>
     <string name="parental_already_enabled">Le contrôle parental est déjà activé.</string>
     <string name="parental_pin_digit_requirement">Utilisez 4 à 8 chiffres.</string>
     <string name="parental_incorrect_pin">Code PIN incorrect.</string>
+    <string name="parental_store_integrity_failed">Les données du contrôle parental de cet ordinateur n’ont pas pu être vérifiées (déplacées, copiées depuis un autre compte Windows ou un autre PC, ou modifiées hors de Dialbird) : aucun code PIN ne peut donc le déverrouiller. Pour réinitialiser le contrôle parental, fermez Dialbird, supprimez parental-prefs.json et retirez l’entrée parental_store_sealed de prefs.json dans le dossier de données de Dialbird, puis définissez un nouveau code PIN.</string>
     <string name="parental_update_failed">Impossible de mettre à jour le contrôle parental.</string>
     <string name="parental_access_required">Accès parental requis.</string>
     <string name="parental_access_required_channel">Accès parental requis pour cette chaîne.</string>
@@ -1035,6 +1046,13 @@
     <string name="remote_action_default">Par défaut</string>
     <string name="remote_action_disabled">Désactivé</string>
     <string name="remote_action_mini_guide">Mini-guide</string>
+    <string name="remote_action_feeds">Flux alternatifs</string>
+    <string name="channel_digits_overflow">Saisissez jusqu’à six chiffres</string>
+    <string name="settings_search_controls">Rechercher un réglage</string>
+    <string name="settings_no_results">Aucun réglage visible ne correspond</string>
+    <string name="recordings_watch_capture">Regarder depuis l’enregistrement</string>
+    <string name="recordings_watch_capture_detail">Le direct sera brièvement interrompu au démarrage de l’enregistrement local. L’enregistrement continuera si vous quittez le lecteur.</string>
+    <string name="settings_target_unavailable">Ce réglage n’est plus disponible.</string>
     <string name="remote_action_recents">Chaînes récentes</string>
     <string name="remote_action_audio_captions">Audio &amp; sous-titres</string>
     <string name="remote_action_start_over">Depuis le début</string>
@@ -1186,6 +1204,10 @@
     <string name="err_external_insecure_creds">Utilisez une source HTTPS pour ouvrir un flux contenant des identifiants dans un autre lecteur.</string>
     <string name="err_external_unavailable">Aucun lecteur vidéo externe compatible n'est disponible.</string>
     <string name="err_external_disclosure_required">Confirmez l'avertissement du lecteur externe avant d'ouvrir ce flux dans une autre application.</string>
+    <string name="settings_afr_subtitle_desktop">Adapte la fréquence de rafraîchissement de l'écran à la vidéo sous Windows. Fluide uniquement ne change que la fréquence, à la résolution actuelle, et seulement si la fréquence actuelle provoquerait des saccades ; Toujours adapter bascule toujours vers la fréquence la plus proche.</string>
+    <string name="err_external_player_not_found_desktop">Aucun lecteur mpv ou VLC n'a été trouvé. Installez-en un ou copiez l'adresse du flux pour l'ouvrir dans votre lecteur.</string>
+    <string name="external_player_copy_url">Copier l'URL</string>
+    <string name="external_player_url_copied">Adresse du flux copiée dans le presse-papiers. Elle peut contenir vos identifiants du fournisseur.</string>
     <string name="err_sleep_timer_cleared">Mise en veille annulée</string>
     <string name="err_sleep_timer_set">Mise en veille réglée sur %1$d min</string>
     <string name="err_sleep_timer_finished">Mise en veille terminée — arrêt de la lecture</string>
@@ -1194,6 +1216,9 @@
     <string name="err_stream_ended_repeatedly">Le flux s'est interrompu à répétition — indisponible</string>
     <string name="err_replay_finished">Rediffusion terminée</string>
     <string name="err_provider_https_stream">Demandez une URL de flux HTTPS à votre fournisseur.</string>
+    <string name="err_stream_target_blocked">Ce flux a été bloqué, car il tentait de joindre une adresse réseau privée ou non sécurisée.</string>
+    <string name="err_drm_unsupported">Cette chaîne utilise une protection DRM non prise en charge sur cet appareil.</string>
+    <string name="err_player_engine_unavailable">Impossible de démarrer le lecteur vidéo. Réinstallez Dialbird ou vérifiez que votre antivirus n’a pas mis ses fichiers de lecture en quarantaine.</string>
     <string name="err_http_refused">Le fournisseur a refusé cette chaîne. Vérifiez votre source ou essayez un autre flux.</string>
     <string name="err_http_not_found">Le fournisseur ne propose plus ce flux à l'adresse enregistrée. Actualisez la source.</string>
     <string name="err_http_rate_limit">Limite de connexions ou de débit du fournisseur atteinte. Réessayez lorsqu'un flux sera libre.</string>
@@ -1322,7 +1347,8 @@
     <string name="guide_ctx_backup_choose">Choisir un flux de secours</string>
     <string name="guide_ctx_backup_cleared">Flux de secours réinitialisé en automatique.</string>
     <string name="guide_ctx_backup_saved">Flux de secours défini sur %1$s.</string>
-    <string name="guide_ctx_backup_search">Rechercher des chaînes de secours</string>
+    <string name="guide_ctx_backup_search">Rechercher par chaîne ou fournisseur</string>
+    <string name="guide_ctx_backup_provider">Fournisseur</string>
     <string name="onboarding_add_hdhomerun">Ajouter HDHomeRun OTA</string>
     <string name="player_jump_to_live">Revenir au direct</string>
     <string name="recordings_ad_jump_min">+%1$dm saut pub</string>
@@ -1438,6 +1464,7 @@
     <string name="settings_bg_sync_desktop_subtitle">Gérez l’actualisation des sources et l’agent utilisateur envoyé aux fournisseurs.</string>
     <string name="settings_bg_sync_enable_title">Actualisation automatique en arrière-plan</string>
     <string name="settings_bg_sync_enable_subtitle">Actualise périodiquement vos sources en arrière-plan via Android WorkManager.</string>
+    <string name="settings_bg_sync_enable_subtitle_desktop">Actualise les sources selon l'intervalle choisi tant que Dialbird est ouvert, y compris lorsqu'il est masqué dans la zone de notification.</string>
     <string name="settings_bg_sync_scope_title">Portée de l'actualisation en arrière-plan</string>
     <string name="settings_bg_sync_scope_subtitle">Guide EPG uniquement ignore le retéléchargement complet des listes pour actualiser les programmes plus vite et économiser des données.</string>
     <string name="settings_bg_sync_scope_full">Listes, chaînes et EPG</string>
@@ -1570,6 +1597,7 @@
     <string name="err_backup_invalid_json">Le fichier de sauvegarde n'est pas un JSON valide ou utilise une version non prise en charge.</string>
     <string name="err_backup_restore_generic">Impossible de restaurer la sauvegarde. Vérifiez le fichier et réessayez.</string>
     <string name="err_limit_autodvr_rules">Limite maximale de %1$d règles Auto-DVR atteinte.</string>
+    <string name="dvr_my_teams_none_enabled">Suivez au moins une équipe dans Mes équipes pour enregistrer vos équipes automatiquement.</string>
     <string name="err_limit_extra_epg_sources">Limite maximale de %1$d sources EPG supplémentaires atteinte.</string>
     <string name="err_limit_multiview_presets">Limite maximale de %1$d préréglages Multi-View atteinte.</string>
     <string name="settings_extra_epg_host_hidden">Enregistré de manière sécurisée sur l'appareil</string>
@@ -1712,7 +1740,7 @@
     <string name="source_dispatcharr_xc_hint">Nécessaire uniquement si Dispatcharr exige un compte utilisateur, par exemple pour l'accès à distance. Saisissez les deux ou aucun.</string>
     <string name="source_dispatcharr_test">Tester la connexion</string>
     <string name="source_dispatcharr_testing">Test en cours…</string>
-    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · %2$d tuners · %3$d chaînes</string>
+    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · %2$d tuners signalés · %3$d chaînes</string>
     <string name="source_dispatcharr_test_ok_no_tuners">Dispatcharr %1$s · %2$d chaînes</string>
     <string name="source_dispatcharr_find">Rechercher sur le réseau</string>
     <string name="source_dispatcharr_finding">Recherche…</string>
@@ -1729,8 +1757,8 @@
     <string name="source_dispatcharr_err_lan_blocked">Dialbird a bloqué cette adresse, car son nom pointe vers une adresse de réseau privé. Saisissez plutôt l'IP locale du serveur, p. ex. http://192.168.1.50:9191.</string>
     <string name="source_dispatcharr_err_creds_pair">Saisissez le nom d'utilisateur et le mot de passe XC, ou laissez les deux vides.</string>
     <string name="source_dispatcharr_connections_label">Flux simultanés</string>
-    <string name="source_dispatcharr_connections_auto">Auto (depuis Dispatcharr)</string>
-    <string name="source_dispatcharr_connections_auto_n">Auto (%1$d depuis Dispatcharr)</string>
+    <string name="source_dispatcharr_connections_auto">Sans limite dans l’application</string>
+    <string name="source_dispatcharr_connections_hint">Dispatcharr gère la disponibilité des flux. Les limites de lecture de l’appareil restent en vigueur.</string>
     <string name="source_dispatcharr_managed_note">Géré par Dispatcharr</string>
     <string name="source_hdhr_base_hint">Un port et un chemin sont autorisés, par ex. 192.168.1.50:9191/hdhr pour l'émulation HDHomeRun de Dispatcharr.</string>
     <string name="source_hdhr_dispatcharr_hint">Ce tuner est un serveur Dispatcharr. Le connecter en tant que Dispatcharr synchronise noms, groupes, logos et guide.</string>
@@ -1872,6 +1900,10 @@
     <string name="profiles_delete_confirm_title">Supprimer le profil ?</string>
     <string name="profiles_delete_confirm_body">Supprimer %1$s ainsi que ses favoris, son historique et ses téléchargements hors ligne locaux ?</string>
     <string name="profiles_pin_invalid">Le code PIN doit contenir de 4 à 8 chiffres.</string>
+    <string name="profiles_auth_pin_label">Code PIN actuel ou PIN administrateur</string>
+    <string name="profiles_auth_pin_body">Saisissez le code PIN actuel de %1$s, ou le code PIN parental ou administrateur, pour confirmer.</string>
+    <string name="profiles_auth_admin_pin_body">Saisissez le code PIN parental ou administrateur pour désactiver le Mode Enfant sur ce profil.</string>
+    <string name="profiles_auth_admin_pin_scope_body">Saisissez le code PIN parental ou administrateur pour que ce profil Enfant voie plus de groupes de chaînes ou de pays.</string>
     <!-- v3.3.0 Player Catch-Up, Diagnostics, Volume Boost, Dual Engine & Intro Skip -->
     <string name="player_go_back_to">Revenir à…</string>
     <string name="player_go_back_to_title">Revenir à…</string>

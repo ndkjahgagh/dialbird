@@ -121,6 +121,28 @@ object ParentalGate {
         }
     }
 
+    /**
+     * D-44: the Maximum rating choices offered in Parental settings, strictest first, by rank 0, 2, 3 and 4
+     * (all ages, PG / TV-PG, PG-13 / TV-14, R / TV-MA). `null` means no rating ceiling.
+     */
+    val MAX_RATING_CHOICES: List<String> = listOf("G", "PG", "PG-13", "R")
+
+    /**
+     * Maps a stored or restored rating ceiling onto [MAX_RATING_CHOICES], rounding toward the stricter choice
+     * (TV-Y7 becomes G). Blank means no ceiling; an unrecognised non-blank ceiling already blocks every rated item
+     * ([allowsRating] fails closed), so it maps to the strictest choice rather than being dropped.
+     */
+    fun normalizeMaxRatingChoice(raw: String?): String? {
+        val clean = raw?.trim().orEmpty()
+        if (clean.isEmpty()) return null
+        return when (ratingRank(clean)) {
+            2 -> "PG"
+            3 -> "PG-13"
+            4 -> "R"
+            else -> "G"
+        }
+    }
+
     fun isAdultCategory(raw: String): Boolean {
         val clean = raw.trim()
         return clean.isNotEmpty() && ADULT_CATEGORY_RE.containsMatchIn(clean)

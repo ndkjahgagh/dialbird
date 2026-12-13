@@ -3,6 +3,7 @@ package com.dialbird.app.ui
 import android.content.Context
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.TextureView
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.input.InputMode
@@ -26,6 +27,7 @@ import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.requestFocus
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -33,7 +35,9 @@ import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.MainActivity
 import com.dialbird.app.MainUiState
 import com.dialbird.app.MainViewModel
+import com.dialbird.app.MultiViewLayoutPreset
 import com.dialbird.app.NavSection
+import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
@@ -324,7 +328,7 @@ class MultiViewPlaybackSmokeTest {
     @get:Rule(order = 0) val restorePreferences = RestoreDialbirdPreferencesRule()
     @get:Rule(order = 1) val compose = createAndroidComposeRule<MainActivity>()
 
-    private class MultiChannelHlsFeed(private val ts: ByteArray) : Closeable {
+    private class MultiChannelFeed(private val ts: ByteArray) : Closeable {
         private val address = NetworkInterface.getNetworkInterfaces().toList()
             .flatMap { it.inetAddresses.toList() }
             .filterIsInstance<Inet4Address>()
@@ -342,7 +346,7 @@ class MultiViewPlaybackSmokeTest {
                         val input = peer.getInputStream().bufferedReader()
                         val path = input.readLine()?.split(" ")?.getOrNull(1).orEmpty()
                         while (!input.readLine().isNullOrEmpty()) { /* drain headers */ }
-                        val seq = (SystemClock.elapsedRealtime() - start) / 1000L
+                        val seq = (SystemClock.elapsedRealtime() - start) / 1_000L
                         val body = if (path.endsWith(".m3u8")) {
                             ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:$seq\n" +
                                 "#EXT-X-DISCONTINUITY-SEQUENCE:$seq\n#EXTINF:1,\n$seq.ts\n").toByteArray()
@@ -368,19 +372,111 @@ class MultiViewPlaybackSmokeTest {
     }
 
     @Test
-    fun simultaneous2x2MultiViewPlaysAllFourTilesWithoutErrors() {
+    fun simultaneous2x2MultiViewPlaysAllFourTilesWithoutErrors() = withPlayingQuad { }
+
+    @Test
+    fun bothPicturesAdvanceAfterRailToPipAndTwoAudioSwaps() = withPlayingQuad(progressive = true) { model ->
+        // Wait for both retained players to be running and presenting successive frames.
+        val deadline = SystemClock.elapsedRealtime() + 12_000L
+        compose.waitUntil(timeoutMillis = 15_000L) {
+            var ready = false
+            compose.runOnUiThread {
+                if (SystemClock.elapsedRealtime() >= deadline) {
+                    throw AssertionError("Initial playback never stabilized. ${describePlayers(model)}")
+                }
+                ready = (0..1).all {
+                    val player = model.playerPool.getSlot(it)?.player
+                    player?.isPlaying == true && (player.videoDecoderCounters?.renderedOutputBufferCount ?: 0) >= 3
+                }
+            }
+            ready
+        }
+        compose.runOnUiThread { model.store.setMultiViewLayoutPreset(MultiViewLayoutPreset.FOCUS_1_PLUS_3) }
+        compose.waitUntil(timeoutMillis = 10_000L) {
+            val mv = model.uiState.value.multiView
+            mv.layoutPreset == MultiViewLayoutPreset.FOCUS_1_PLUS_3 && mv.tileChannels.size == 4
+        }
+        compose.waitForIdle()
+        compose.runOnUiThread { model.store.setMultiViewLayoutPreset(MultiViewLayoutPreset.PIP) }
+        awaitPipFrames(model, primary = 0)
+        for (target in listOf(1, 0)) {
+            compose.runOnUiThread { model.store.swapFocusBetweenTilesZeroRebuffer(target) }
+            awaitPipFrames(model, primary = target)
+        }
+    }
+
+    private fun describePlayers(model: MainViewModel) = (0..1).map { i ->
+        val slot = model.playerPool.getSlot(i)
+        val view = slot?.tileView?.get()
+        val player = slot?.player
+        "slot $i size=${view?.width}x${view?.height} state=${player?.playbackState} " +
+            "pos=${player?.currentPosition} buf=${player?.totalBufferedDuration} loading=${player?.isLoading} " +
+            "volume=${player?.volume} audio=${player?.currentTracks?.isTypeSelected(C.TRACK_TYPE_AUDIO)} " +
+            "playing=${player?.isPlaying} suppressed=${player?.playbackSuppressionReason} " +
+            "input=${player?.videoDecoderCounters?.queuedInputBufferCount} skipped=${player?.videoDecoderCounters?.skippedInputBufferCount} " +
+            "decoded=${player?.videoDecoderCounters?.renderedOutputBufferCount} " +
+            "dropped=${player?.videoDecoderCounters?.droppedBufferCount}"
+    }
+
+    private fun awaitPipFrames(model: MainViewModel, primary: Int) {
+        // READY and decoder counters can advance even with a frozen image. Observe both
+        // TextureViews consuming frames after each change, independent of the UI animation.
+        val timestamps = LongArray(2)
+        val changes = IntArray(2)
+        val deadline = SystemClock.elapsedRealtime() + 15_000L
+        compose.waitUntil(timeoutMillis = 20_000L) {
+            var audioMatches = 0
+            compose.runOnUiThread {
+                val mv = model.uiState.value.multiView
+                if (SystemClock.elapsedRealtime() >= deadline) {
+                    val slots = describePlayers(model)
+                    throw AssertionError(
+                        "Expected primary=$primary, got ${mv.primaryTileIndex}, audio=${mv.audioPlayingTileIndex}, " +
+                            "timestamp changes=${changes.toList()}, slots=$slots",
+                    )
+                }
+                if (mv.layoutPreset != MultiViewLayoutPreset.PIP || mv.tileChannels.size != 2 ||
+                    mv.primaryTileIndex != primary || mv.audioPlayingTileIndex != primary
+                ) return@runOnUiThread
+                assertNull("Audio swap zoomed the picture", mv.zoomedTileIndex)
+                assertTrue("Unexpected tile error", mv.tileErrors.isEmpty())
+                for (index in timestamps.indices) {
+                    val slot = model.playerPool.getSlot(index) ?: return@runOnUiThread
+                    val player = slot.player
+                    val audible = player.isPlaying && player.volume > 0f &&
+                        player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
+                    if (audible == (index == primary)) audioMatches++
+                    val view = slot.tileView?.get() as? TextureView ?: continue
+                    if (!view.isShown || !view.isAvailable || view.width == 0 || view.height == 0) continue
+                    val stamp = view.surfaceTexture?.timestamp ?: continue
+                    if (timestamps[index] > 0L && stamp > timestamps[index]) changes[index]++
+                    timestamps[index] = stamp
+                }
+            }
+            audioMatches == 2 && changes.all { it >= 3 }
+        }
+        compose.runOnUiThread {
+            android.util.Log.i("DialbirdPipTest", "Primary $primary, updates=${changes.toList()}, ${describePlayers(model)}")
+        }
+    }
+
+    private fun withPlayingQuad(progressive: Boolean = false, verify: (MainViewModel) -> Unit) {
         val instrument = InstrumentationRegistry.getInstrumentation()
         val ctx: Context = instrument.targetContext
-        val tsBytes = instrument.context.assets.open("one-second.ts").use { it.readBytes() }
+        // The continuous transport stream matches the Dispatcharr input and carries audio.
+        // The existing rolling HLS startup test uses a one-second video-only segment.
+        val asset = if (progressive) "multiview-av.ts" else "one-second.ts"
+        val suffix = if (progressive) "ts" else "m3u8"
+        val tsBytes = instrument.context.assets.open(asset).use { it.readBytes() }
         val srcId = "mv-smoke-" + UUID.randomUUID()
         val db = DialbirdDatabase.getInstance(ctx)
 
-        MultiChannelHlsFeed(tsBytes).use { feed ->
+        MultiChannelFeed(tsBytes).use { feed ->
             val channels = (1..4).map { idx ->
                 ChannelEntity(
                     channelId = "${srcId}_ch_$idx",
                     sourceId = srcId,
-                    streamRef = "${feed.base}/ch$idx.m3u8",
+                    streamRef = "${feed.base}/ch$idx.$suffix",
                     title = "MV Smoke $idx",
                     rawGroup = "Sports",
                     bucket = "Sports",
@@ -415,6 +511,11 @@ class MultiViewPlaybackSmokeTest {
                 compose.runOnUiThread {
                     model.configureDeviceFormFactor(isTv = true, pipSupported = false)
                     model.finishOnboarding()
+                    // Allow the same scenario to compare the platform codec with the software
+                    // decoder on hosts whose virtual video driver cannot switch output surfaces.
+                    if (InstrumentationRegistry.getArguments().getString("softwareVideo") == "true") {
+                        model.store.setVideoDecoderMode(VideoDecoderMode.SOFTWARE)
+                    }
                     model.store.setMultiViewDecoderCap(4)
                 }
 
@@ -479,6 +580,7 @@ class MultiViewPlaybackSmokeTest {
                         )
                     }
                 }
+                verify(model)
             } finally {
                 compose.runOnUiThread {
                     model.selectSection(NavSection.TV_GUIDE)

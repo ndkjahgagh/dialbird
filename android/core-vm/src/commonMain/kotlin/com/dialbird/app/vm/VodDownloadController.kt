@@ -13,6 +13,11 @@ import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.recording.ProviderQuota
+import com.dialbird.app.recording.StreamCapacity
+import com.dialbird.app.recording.forSource
 import com.dialbird.app.data.db.PlexDownloadRuleEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
@@ -153,6 +158,110 @@ class VodDownloadController(
         ratingKey: String,
     ): String = VodDownloadManager.buildScopedPlexDownloadId(profileId, serverMachineId, plexUserUuid, itemKind, ratingKey)
 
+    private data class ArchiveRequest(
+        val channel: ChannelEntity,
+        val program: EpgProgramEntity,
+        val resolved: ResolvedPlaybackRequest,
+    )
+
+    private suspend fun currentArchive(
+        profileId: String,
+        sourceId: String,
+        ref: CatchupRef,
+    ): ArchiveRequest? = withContext(ioDispatcher) {
+        val channel = db.channelDao().getById(ref.channelId)?.takeIf { it.sourceId == sourceId }
+            ?: return@withContext null
+        val program = db.epgProgramDao().findArchiveProgram(sourceId, ref.feedKey, ref.tvgId, ref.start, ref.end)
+            ?: return@withContext null
+        val state = ui.value
+        val source = state.sources.firstOrNull { it.id == sourceId && it.enabled } ?: return@withContext null
+        if (profileId != state.activeProfile.id || !state.showOnDemandTab || state.isMutationRestricted ||
+            !CatchupDownload.allowed(channel, state) ||
+            !OfflineDownloadPolicy.allowsEnqueue(channel.rawGroup, "", state)
+        ) return@withContext null
+        val request = CatchupDownload.resolve(
+            channel, program, source, secretStore.getSecrets(sourceId),
+            state.sourceCatchupOffsets[sourceId] ?: 0, vmCurrentTimeMs() / 1000L, state.defaultUserAgent,
+        ) ?: return@withContext null
+        ArchiveRequest(channel, program, request)
+    }
+
+    suspend fun canSaveCatchup(channel: ChannelEntity, program: EpgProgramEntity): Boolean {
+        if (program.sourceId != channel.sourceId || program.feedKey == 0L ||
+            !CatchupDownload.ENABLED || !ui.value.showOnDemandTab
+        ) return false
+        val profile = ui.value.activeProfile.id
+        val ref = CatchupRef.from(channel, program)
+        val id = ref.downloadId(profile, channel.sourceId)
+        if (activeJobs[id] != null || ui.value.vodDownloads.any { it.downloadId == id }) return false
+        return runSuspendCatching {
+            (managerOverride != null || platform.downloadsDirPath() != null) &&
+                currentArchive(profile, channel.sourceId, ref) != null
+        }.getOrDefault(false)
+    }
+
+    fun saveCatchup(channel: ChannelEntity, program: EpgProgramEntity) {
+        if (program.sourceId != channel.sourceId || program.feedKey == 0L) return
+        val profile = ui.value.activeProfile.id
+        val ref = CatchupRef.from(channel, program)
+        val id = ref.downloadId(profile, channel.sourceId)
+        val manager = getOrCreateManager() ?: return
+        if (activeJobs[id] != null) return
+        startDownloadJob(id) {
+            if (withContext(ioDispatcher) { db.vodDownloadDao().getById(id) } != null) return@startDownloadJob
+            val archive = currentArchive(profile, channel.sourceId, ref)
+                ?: error(strings.str(VmStringKey.ERR_CATCHUP_EXPIRED))
+            val row = withContext(ioDispatcher) {
+                manager.enqueue(
+                    downloadId = id, profileId = profile, sourceId = channel.sourceId,
+                    itemKind = VodDownloadManager.CATCHUP, itemId = ref.encode(),
+                    title = archive.program.title, subtitle = archive.channel.rawGroup,
+                    streamRef = "", containerExt = "ts",
+                )
+            }
+            refreshDownloadsSnapshotForProfile(profile)
+            notifyActiveDownloads(row.title)
+            val done = transferArchive(manager, row)
+            refreshDownloadsSnapshotForProfile(profile)
+            if (done.status == VodDownloadEntity.STATUS_COMPLETED) {
+                toasts.showToast(strings.str(VmStringKey.VOD_DOWNLOAD_COMPLETED, done.title))
+            } else if (done.status == VodDownloadEntity.STATUS_FAILED) {
+                toasts.showToast(strings.str(VmStringKey.VOD_DOWNLOAD_FAILED))
+            }
+        }
+    }
+
+    private suspend fun transferArchive(manager: VodDownloadManager, row: VodDownloadEntity): VodDownloadEntity {
+        val ref = CatchupRef.decode(row.itemId) ?: error(strings.str(VmStringKey.ERR_CATCHUP_EXPIRED))
+        val archive = currentArchive(row.profileId, row.sourceId, ref)
+            ?: error(strings.str(VmStringKey.ERR_CATCHUP_EXPIRED))
+        val owner = Any()
+        val job = currentCoroutineContext()[Job]!!
+        // Acquisition and release share the player's dispatcher. A recorder may preempt this
+        // low-priority viewer. Never evict an existing viewer to start an offline transfer.
+        return withContext(mainImmediate) {
+            val state = ui.value
+            if (row.downloadId != ref.downloadId(row.profileId, row.sourceId) ||
+                !OfflineDownloadPolicy.canMutate(row, state) || state.isMutationRestricted
+            ) error(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE))
+            val quota = ProviderQuota.forSource(row.sourceId, state.sources, state.multiViewBudget.accountBySource)
+            val capacity = StreamCapacity.device
+            if (!capacity.watch(owner, quota, { false }) {
+                    val close = manager.detachPreemptedTransfer(row.downloadId)
+                    job.cancel()
+                    if (close != null) scope.launch(ioDispatcher) { close() }
+                }) error(strings.str(VmStringKey.ERR_MULTIVIEW_ACCOUNT_LIMIT, archive.channel.title))
+            try {
+                manager.download(row.downloadId, archive.resolved, maxStorageBytes = platform.maxOfflineStorageBytes())
+            } finally {
+                capacity.release(owner)
+                if (job.isCancelled) withContext(NonCancellable) {
+                    refreshDownloadsSnapshotForProfile(row.profileId)
+                }
+            }
+        }
+    }
+
     fun enqueueVodDownload(
         sourceId: String,
         itemKind: String,
@@ -173,6 +282,7 @@ class VodDownloadController(
         userIdentity: String = "",
         markersJson: String = "[]",
     ): String {
+        if (itemKind == VodDownloadManager.CATCHUP) return ""
         val st = ui.value
         if (!OfflineDownloadPolicy.allowsEnqueue(subtitle, contentRating, st)) {
             toasts.showToast(strings.str(VmStringKey.ERR_VOD_DOWNLOADS_PARENTAL))
@@ -842,7 +952,9 @@ class VodDownloadController(
                     (existing.streamRef.isBlank() ||
                         "/video/:/transcode/universal/start" in existing.streamRef ||
                         existing.streamRef.contains(".m3u8", ignoreCase = true))
-                val done = if (isPlexTranscode) {
+                val done = if (existing.itemKind == VodDownloadManager.CATCHUP) {
+                    transferArchive(manager, existing)
+                } else if (isPlexTranscode) {
                     val transcoder = getOrCreateTranscodeDownloader()
                     if (cfg == null || route == null || transcoder == null) {
                         toasts.showToast(strings.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE))

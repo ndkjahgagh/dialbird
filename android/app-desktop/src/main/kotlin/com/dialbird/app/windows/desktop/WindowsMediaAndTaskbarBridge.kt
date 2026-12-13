@@ -25,8 +25,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * indicator (`SetProgressState` + `SetProgressValue` via COM vtable on a dedicated STA thread)
  * for active VOD downloads, active DVR recordings, and playback progress.
  *
- * Hardware media keys are handled cleanly in-process via `Win32MediaKeyHook` (`WH_KEYBOARD`)
- * without spawning any external PowerShell / `csc.exe` subprocesses.
+ * Hardware media keys are handled in-process without external PowerShell / `csc.exe` subprocesses: the focused
+ * window's `Win32MediaKeyHook` (`WH_KEYBOARD`), system-wide [DesktopGlobalMediaKeys] while a player is open, and the
+ * OS media session (SMTC flyout / lock screen buttons) in [WindowsSystemMediaControls].
  */
 class WindowsMediaAndTaskbarBridge(
     private val isWindowsHost: () -> Boolean = { Platform.isWindows() },

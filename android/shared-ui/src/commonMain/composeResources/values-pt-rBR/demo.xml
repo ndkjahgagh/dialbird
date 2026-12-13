@@ -1,0 +1,10 @@
+<resources>
+    <string name="demo_try">Ver demo</string>
+    <string name="demo_title">Demonstração do Dialbird</string>
+    <string name="demo_info">Abra o guia de exemplo e reproduza um vídeo curto offline. Suas configurações e seu histórico não serão alterados.</string>
+    <string name="demo_source">Fonte de exemplo · 1 canal</string>
+    <string name="demo_channel">01   Dialbird Natureza</string>
+    <string name="demo_summary">Pássaros sobrevoam um lago nas montanhas ao pôr do sol.</string>
+    <string name="demo_clip">Pôr do sol no lago</string>
+    <string name="demo_error">Não foi possível reproduzir o vídeo de exemplo.</string>
+</resources>

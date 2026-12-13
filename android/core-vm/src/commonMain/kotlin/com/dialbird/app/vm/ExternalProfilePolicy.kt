@@ -4,6 +4,7 @@ import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.recording.Recording
@@ -28,6 +29,17 @@ class ExternalProfilePolicy private constructor(
         return channel.visibility != "hidden" && pref?.hidden != true &&
             ParentalGate.allowsChannel(channel, rules, pref?.customGroup) &&
             ProfileController.allowsChannel(channel, current, pref?.customGroup, source?.sourceType)
+    }
+
+    /**
+     * Same decision as [allowsChannel] from already-loaded rows, for bulk background passes (headless
+     * Auto-DVR evaluation) that would otherwise issue two queries per channel.
+     */
+    fun allowsChannelSnapshot(channel: ChannelEntity, pref: ChannelPrefEntity?, sourceType: String?): Boolean {
+        val current = profile ?: return false
+        return channel.visibility != "hidden" && pref?.hidden != true &&
+            ParentalGate.allowsChannel(channel, rules, pref?.customGroup) &&
+            ProfileController.allowsChannel(channel, current, pref?.customGroup, sourceType)
     }
 
     suspend fun allowsRecording(channelId: String, title: String): Boolean {

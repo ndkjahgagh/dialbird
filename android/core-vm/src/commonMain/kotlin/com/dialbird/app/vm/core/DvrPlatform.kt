@@ -2,6 +2,7 @@ package com.dialbird.app.vm.core
 
 import com.dialbird.app.data.config.CommercialSkipMode
 import com.dialbird.app.data.config.SmbDvrConfig
+import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingRemoveResult
 import com.dialbird.app.recording.ScheduledWindowTrim
@@ -25,6 +26,56 @@ data class PendingNasManifestRemoval(
                 recordingId = raw.substring(last + 1),
             )
         }
+    }
+}
+
+/** Why a platform scheduler rejected a recording; mapped to localized text by [com.dialbird.app.vm.DvrController]. */
+enum class DvrScheduleErrorReason {
+    WINDOW_ENDED,
+    SOURCE_DISABLED,
+    CHANNEL_SLOT_TAKEN,
+    CONNECTION_OVERLAP,
+    DEVICE_LIMIT,
+    MODULE_DISABLED,
+    OS_SCHEDULER_FAILED,
+}
+
+/** Typed scheduling failure: [message] stays English for logs, the UI localizes [reason] instead. */
+interface DvrScheduleFailure {
+    val reason: DvrScheduleErrorReason
+
+    /** Format argument for [DvrScheduleErrorReason.DEVICE_LIMIT] (the concurrent-recording cap). */
+    val limit: Int
+}
+
+/** Request-level rejection (conflict, ended window, disabled source). */
+class DvrScheduleRejectedException(
+    override val reason: DvrScheduleErrorReason,
+    message: String,
+    override val limit: Int = 0,
+) : IllegalArgumentException(message), DvrScheduleFailure
+
+/** Scheduler/environment failure (module disabled, OS task could not be created or started). */
+class DvrScheduleUnavailableException(
+    override val reason: DvrScheduleErrorReason,
+    message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause), DvrScheduleFailure {
+    override val limit: Int get() = 0
+}
+
+/**
+ * D-45: typed failure for a LAN DVR Companion error `code` (a [DvrScheduleErrorReason] name), so remote scheduling
+ * failures are localized like local ones; null for an absent or unknown code (older companions, untyped errors).
+ */
+fun dvrScheduleFailureForCode(code: String?, message: String): Exception? {
+    val reason = code?.trim()?.let { raw -> DvrScheduleErrorReason.entries.firstOrNull { it.name == raw } } ?: return null
+    return when (reason) {
+        DvrScheduleErrorReason.MODULE_DISABLED,
+        DvrScheduleErrorReason.OS_SCHEDULER_FAILED,
+        -> DvrScheduleUnavailableException(reason, message)
+        DvrScheduleErrorReason.DEVICE_LIMIT -> DvrScheduleRejectedException(reason, message, limit = ProviderQuota.DEVICE_LIMIT)
+        else -> DvrScheduleRejectedException(reason, message)
     }
 }
 

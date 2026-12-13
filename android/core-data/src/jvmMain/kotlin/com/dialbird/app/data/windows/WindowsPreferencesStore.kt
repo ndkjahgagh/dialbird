@@ -2,6 +2,7 @@ package com.dialbird.app.data.windows
 
 import com.dialbird.app.data.config.PreferencesEditor
 import com.dialbird.app.data.config.PreferencesStore
+import com.sun.jna.Platform
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -13,14 +14,51 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
+
+/** Encrypts and authenticates the sealed parental store payload (Windows DPAPI in production, fakes in tests). */
+internal interface PrefsPayloadProtector {
+    fun protect(plaintext: ByteArray): ByteArray
+    fun unprotect(ciphertext: ByteArray): ByteArray
+}
+
+/** Windows DPAPI, CurrentUser scope, with Dialbird-specific entropy so other apps' blobs never decrypt here. */
+internal object DpapiParentalPayloadProtector : PrefsPayloadProtector {
+    private val entropy = "Dialbird.ParentalPrefs.v1".encodeToByteArray()
+    override fun protect(plaintext: ByteArray): ByteArray =
+        WindowsDpapi.protect(plaintext, entropy, "Dialbird parental controls")
+
+    override fun unprotect(ciphertext: ByteArray): ByteArray = WindowsDpapi.unprotect(ciphertext, entropy)
+}
+
+/**
+ * D-43 sealing for the parental store: [protector] encrypts the file (null = plaintext, non-Windows) and the
+ * sealed marker, kept in the main `prefs.json`, records that a PIN-protected store exists so that deleting,
+ * replacing or editing the parental file fails closed instead of silently turning Parental Controls off.
+ */
+internal class ParentalStoreSeal(
+    val protector: PrefsPayloadProtector?,
+    val isSealed: () -> Boolean,
+    val setSealed: (Boolean) -> Unit,
+)
 
 /**
  * Atomic JSON-backed [PreferencesStore] persisted under `LocalState\Dialbird\prefs.json`
  * with cross-process advisory locking, mtime refresh, and change-listener notification.
+ *
+ * The parental store ([openParentalStore]) is sealed: on Windows its contents are DPAPI-protected, a legacy
+ * plaintext file is migrated on first read, and a store that was sealed but is now missing, unreadable, replaced
+ * with plaintext or stripped of its PIN verifier is treated as "Parental Controls on, locked, PIN unknown" (fail
+ * closed). A local administrator (or the same Windows user) can still reset it by removing both the parental file
+ * and the `parental_store_sealed` key from `prefs.json`; that is deliberate, DPAPI cannot stop file deletion.
  */
-class WindowsPreferencesStore(
+class WindowsPreferencesStore internal constructor(
     val prefsFile: File,
+    private val seal: ParentalStoreSeal?,
 ) : PreferencesStore {
+
+    constructor(prefsFile: File) : this(prefsFile, null)
 
     constructor(paths: WindowsPlatformPaths) : this(paths.prefsFile)
 
@@ -38,7 +76,17 @@ class WindowsPreferencesStore(
     private data class StoredPrefsFile(
         val version: Int = 1,
         val entries: Map<String, StoredEntry> = emptyMap(),
+        /** Sealed parental store only: [PROTECTION_DPAPI] with the protected inner file in [payload]. */
+        val protection: String? = null,
+        val payload: String? = null,
     )
+
+    /** Result of reading a sealed parental store from disk. */
+    private sealed class SealedRead {
+        /** [rewrite]: re-write the store (migrate plaintext to DPAPI) and/or restore the sealed marker. */
+        class Loaded(val entries: Map<String, StoredEntry>, val rewrite: Boolean) : SealedRead()
+        object Tampered : SealedRead()
+    }
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -58,25 +106,142 @@ class WindowsPreferencesStore(
         reloadFromDisk(notifyOnChange = false)
     }
 
-    fun openParentalStore(paths: WindowsPlatformPaths): WindowsPreferencesStore {
+    /**
+     * Opens the dedicated, sealed parental store (`parental-prefs.json`), first moving any legacy parental keys out
+     * of this shared store. DPAPI-protected on Windows; plaintext plus the sealed marker elsewhere.
+     */
+    fun openParentalStore(paths: WindowsPlatformPaths): WindowsPreferencesStore =
+        openParentalStore(paths, if (Platform.isWindows()) DpapiParentalPayloadProtector else null)
+
+    internal fun openParentalStore(paths: WindowsPlatformPaths, protector: PrefsPayloadProtector?): WindowsPreferencesStore {
         require(prefsFile.absoluteFile == paths.prefsFile.absoluteFile)
+        require(seal == null) { "openParentalStore must be called on the shared prefs store" }
         val target = paths.parentalPrefsFile
+        migrateLegacyParentalKeys(target)
+        return WindowsPreferencesStore(
+            target,
+            ParentalStoreSeal(
+                protector = protector,
+                isSealed = { readDiskEntryLockedFile(KEY_PARENTAL_STORE_SEALED)?.boolVal == true },
+                setSealed = { sealed ->
+                    edit(commit = true) {
+                        if (sealed) putBoolean(KEY_PARENTAL_STORE_SEALED, true) else remove(KEY_PARENTAL_STORE_SEALED)
+                    }
+                },
+            ),
+        )
+    }
+
+    /**
+     * Moves pre-split parental keys from this shared file into [target]. Never holds the shared-file lock while
+     * taking the parental lock: the sealed parental store takes the parental lock first and then this file's lock
+     * (sealed marker), so nesting the other way could deadlock across the app and the DVR agent.
+     */
+    private fun migrateLegacyParentalKeys(target: File) {
+        val legacy = WindowsDpapi.withLockedFile(prefsFile) { readStoredFileFromDisk(prefsFile) } ?: return
+        if ("verifier" !in legacy.entries) return
+        val parental = legacy.entries.filterKeys { it in parentalKeys }
+        WindowsDpapi.withLockedFile(target) {
+            if (!target.exists()) {
+                // Written as plaintext; the sealed store DPAPI-protects it on first read (when not yet sealed).
+                WindowsDpapi.writeUtf8Atomic(target, json.encodeToString(StoredPrefsFile.serializer(), StoredPrefsFile(entries = parental)))
+            }
+        }
         WindowsDpapi.withLockedFile(prefsFile) {
-            if (!prefsFile.isFile) return@withLockedFile
-            val raw = prefsFile.readText(Charsets.UTF_8)
-            if (raw.isBlank()) return@withLockedFile
-            val shared = json.decodeFromString(StoredPrefsFile.serializer(), raw)
-            if ("verifier" !in shared.entries) return@withLockedFile
-            val parental = shared.entries.filterKeys { it in parentalKeys }
-            WindowsDpapi.withLockedFile(target) {
-                if (!target.exists()) {
-                    WindowsDpapi.writeUtf8Atomic(target, json.encodeToString(StoredPrefsFile.serializer(), shared.copy(entries = parental)))
-                }
-                WindowsDpapi.writeUtf8Atomic(prefsFile, json.encodeToString(StoredPrefsFile.serializer(), shared.copy(entries = shared.entries - parental.keys)))
+            val current = readStoredFileFromDisk(prefsFile) ?: return@withLockedFile
+            val remaining = current.entries.filterKeys { it !in parentalKeys }
+            if (remaining.size != current.entries.size) {
+                WindowsDpapi.writeUtf8Atomic(prefsFile, json.encodeToString(StoredPrefsFile.serializer(), current.copy(entries = remaining)))
                 inProcessGenerationFor(prefsPath).incrementAndGet()
             }
         }
-        return WindowsPreferencesStore(target)
+    }
+
+    private fun readStoredFileFromDisk(file: File): StoredPrefsFile? {
+        if (!file.isFile) return null
+        val raw = file.readText(Charsets.UTF_8)
+        if (raw.isBlank()) return null
+        return json.decodeFromString(StoredPrefsFile.serializer(), raw)
+    }
+
+    /** Reads one entry straight from disk under the file lock, without touching this instance's cache/listeners. */
+    private fun readDiskEntryLockedFile(key: String): StoredEntry? =
+        WindowsDpapi.withLockedFile(prefsFile) { readStoredFileFromDisk(prefsFile)?.entries?.get(key) }
+
+    /** Current on-disk entries; caller holds the file lock. Sealed stores decrypt/verify and may fail closed. */
+    private fun readDiskEntriesLocked(): HashMap<String, StoredEntry> {
+        val sealing = seal ?: return HashMap(readStoredFileFromDisk(prefsFile)?.entries.orEmpty())
+        return when (val read = readSealedLocked(sealing)) {
+            is SealedRead.Loaded -> {
+                if (read.rewrite) writeSealedLocked(sealing, read.entries)
+                HashMap(read.entries)
+            }
+            SealedRead.Tampered -> {
+                System.err.println(
+                    "Dialbird: parental controls store ${prefsFile.name} is missing, unreadable or was modified outside " +
+                        "Dialbird; Parental Controls stay on and locked.",
+                )
+                HashMap(failClosedEntries)
+            }
+        }
+    }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    private fun readSealedLocked(sealing: ParentalStoreSeal): SealedRead {
+        val sealed = runCatching { sealing.isSealed() }.getOrDefault(true)
+        val raw = runCatching { if (prefsFile.isFile) prefsFile.readText(Charsets.UTF_8) else "" }.getOrNull()
+            ?: return SealedRead.Tampered
+        if (raw.isBlank()) {
+            return if (sealed) SealedRead.Tampered else SealedRead.Loaded(emptyMap(), rewrite = false)
+        }
+        val outer = runCatching { json.decodeFromString(StoredPrefsFile.serializer(), raw) }.getOrNull()
+            ?: return SealedRead.Tampered
+        if (outer.protection != null) {
+            if (outer.protection != PROTECTION_DPAPI) return SealedRead.Tampered
+            val protector = sealing.protector ?: return SealedRead.Tampered
+            val inner = runCatching {
+                val clear = protector.unprotect(Base64.Default.decode(outer.payload.orEmpty()))
+                json.decodeFromString(StoredPrefsFile.serializer(), clear.decodeToString())
+            }.getOrNull() ?: return SealedRead.Tampered
+            if (inner.protection != null) return SealedRead.Tampered
+            val hasVerifier = "verifier" in inner.entries
+            if (sealed && !hasVerifier) return SealedRead.Tampered
+            // A valid protected store with a PIN but no marker (marker removed or a crash between writes): re-seal.
+            return SealedRead.Loaded(inner.entries, rewrite = hasVerifier && !sealed)
+        }
+        val hasVerifier = "verifier" in outer.entries
+        if (sealed) {
+            // A sealed DPAPI store was replaced with plaintext, or its PIN verifier was stripped.
+            if (sealing.protector != null || !hasVerifier) return SealedRead.Tampered
+            return SealedRead.Loaded(outer.entries, rewrite = false)
+        }
+        // Legacy plaintext: migrate to DPAPI (Windows) and/or record the marker once a PIN exists.
+        return SealedRead.Loaded(outer.entries, rewrite = sealing.protector != null || hasVerifier)
+    }
+
+    /**
+     * Persists sealed entries; caller holds this file's lock. The marker is set only after the store with a PIN
+     * is on disk and cleared before a store without one is written, so a crash in between never fails closed
+     * on a legitimately disabled store.
+     */
+    @OptIn(ExperimentalEncodingApi::class)
+    private fun writeSealedLocked(sealing: ParentalStoreSeal, staged: Map<String, StoredEntry>) {
+        val hasVerifier = "verifier" in staged
+        if (!hasVerifier) sealing.setSealed(false)
+        val inner = json.encodeToString(StoredPrefsFile.serializer(), StoredPrefsFile(version = 1, entries = staged.toSortedMap()))
+        val encoded = when (val protector = sealing.protector) {
+            null -> inner
+            else -> json.encodeToString(
+                StoredPrefsFile.serializer(),
+                StoredPrefsFile(
+                    version = 2,
+                    protection = PROTECTION_DPAPI,
+                    payload = Base64.Default.encode(protector.protect(inner.encodeToByteArray())),
+                ),
+            )
+        }
+        WindowsDpapi.writeUtf8Atomic(prefsFile, encoded)
+        if (hasVerifier) sealing.setSealed(true)
     }
 
     fun addListener(listener: (Set<String>) -> Unit) {
@@ -101,13 +266,7 @@ class WindowsPreferencesStore(
 
     private fun loadCurrentEntriesLocked() {
         WindowsDpapi.withLockedFile(prefsFile) {
-            val loaded = if (prefsFile.exists()) {
-                val raw = prefsFile.readText(Charsets.UTF_8)
-                if (raw.isBlank()) StoredPrefsFile() else json.decodeFromString(StoredPrefsFile.serializer(), raw)
-            } else {
-                StoredPrefsFile()
-            }
-            entries = HashMap(loaded.entries)
+            entries = readDiskEntriesLocked()
             lastLoadedStamp = currentFileStamp()
             lastSeenInProcessGen = inProcessGenerationFor(prefsPath).get()
             lastStatMonoNs = System.nanoTime()
@@ -183,13 +342,7 @@ class WindowsPreferencesStore(
     override fun edit(commit: Boolean, block: PreferencesEditor.() -> Unit): Boolean {
         val changedKeys = synchronized(inProcessLock) {
             WindowsDpapi.withLockedFile(prefsFile) {
-                val diskEntries = if (!prefsFile.exists()) {
-                    HashMap()
-                } else {
-                    val raw = prefsFile.readText(Charsets.UTF_8)
-                    if (raw.isBlank()) HashMap()
-                    else HashMap(json.decodeFromString(StoredPrefsFile.serializer(), raw).entries)
-                }
+                val diskEntries = readDiskEntriesLocked()
                 val staged = HashMap(diskEntries)
                 val editor = object : PreferencesEditor {
                     override fun putBoolean(key: String, value: Boolean) = apply {
@@ -219,11 +372,16 @@ class WindowsPreferencesStore(
                 editor.block()
                 val diff = (diskEntries.keys + staged.keys).filter { k -> diskEntries[k] != staged[k] }.toSet()
                 if (diff.isNotEmpty() || !prefsFile.exists()) {
-                    val encoded = json.encodeToString(
-                        StoredPrefsFile.serializer(),
-                        StoredPrefsFile(version = 1, entries = staged.toSortedMap()),
-                    )
-                    WindowsDpapi.writeUtf8Atomic(prefsFile, encoded)
+                    val sealing = seal
+                    if (sealing != null) {
+                        writeSealedLocked(sealing, staged)
+                    } else {
+                        val encoded = json.encodeToString(
+                            StoredPrefsFile.serializer(),
+                            StoredPrefsFile(version = 1, entries = staged.toSortedMap()),
+                        )
+                        WindowsDpapi.writeUtf8Atomic(prefsFile, encoded)
+                    }
                 }
                 entries = staged
                 lastLoadedStamp = currentFileStamp()
@@ -239,6 +397,17 @@ class WindowsPreferencesStore(
     }
 
     companion object {
+        /** Main-prefs marker: the parental store holds a PIN and is sealed (D-43). Never part of backups. */
+        const val KEY_PARENTAL_STORE_SEALED = "parental_store_sealed"
+        private const val PROTECTION_DPAPI = "dpapi-v1"
+
+        /** Sentinel verifier that never matches a PIN (no salt), so a tampered store stays locked. */
+        internal const val FAIL_CLOSED_VERIFIER = com.dialbird.app.data.config.ParentalControls.INTEGRITY_FAILED_VERIFIER
+        private val failClosedEntries: Map<String, StoredEntry> = mapOf(
+            "verifier" to StoredEntry(type = "str", strVal = FAIL_CLOSED_VERIFIER),
+            "blockAdult" to StoredEntry(type = "bool", boolVal = true),
+        )
+
         private val parentalKeys = setOf("salt", "verifier", "channels", "groups", "replays", "blockAdult", "maxRating",
             "attempts", "lockoutLevel", "lockoutDurationMs", "retry", "retryElapsed", "retryBoot")
         private const val STAT_COALESCE_NS = 50_000_000L // 50 ms

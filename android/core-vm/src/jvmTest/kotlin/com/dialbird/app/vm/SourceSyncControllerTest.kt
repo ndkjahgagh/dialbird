@@ -567,6 +567,44 @@ class SourceSyncControllerTest {
         assertFalse(metered.ui.value.isSyncing)
     }
 
+    /** D-04: desktop in-process periodic refresh honors the toggle/interval and defers (not skips) while busy. */
+    @Test
+    fun v343_periodicRefreshHonorsSettingsAndDefersWhileBusy() = runTest(dispatcher) {
+        val dir = Files.createTempDirectory("dialbird-periodic-refresh-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
+        try {
+            val synced13hAgo = source("a").copy(lastSyncEpochSec = NOW_SEC - 13L * 3600L)
+            db.playlistSourceDao().upsert(synced13hAgo)
+
+            val disabled = env(MainUiState(bgSyncEnabled = false), database = db)
+            assertEquals(PeriodicRefreshOutcome.DISABLED, disabled.c.runPeriodicRefresh(allowWhileBusy = false))
+
+            val notDue = env(MainUiState(epgRefreshIntervalHours = 24), database = db)
+            assertEquals(PeriodicRefreshOutcome.NOT_DUE, notDue.c.runPeriodicRefresh(allowWhileBusy = false))
+
+            val playing = env(MainUiState(epgRefreshIntervalHours = 12), database = db)
+            playing.platform.playbackActive = true
+            assertEquals(PeriodicRefreshOutcome.DEFERRED_BUSY, playing.c.runPeriodicRefresh(allowWhileBusy = false))
+            assertEquals(0, playing.repoFactoryCalls())
+
+            val recording = env(MainUiState(epgRefreshIntervalHours = 12), database = db)
+            recording.platform.recordingsRunning = true
+            assertEquals(PeriodicRefreshOutcome.DEFERRED_BUSY, recording.c.runPeriodicRefresh(allowWhileBusy = false))
+
+            // Once the caller's deferral budget is spent the refresh runs even though playback continues.
+            assertEquals(PeriodicRefreshOutcome.STARTED, playing.c.runPeriodicRefresh(allowWhileBusy = true))
+            advanceUntilIdle()
+            assertEquals(1, playing.repoFactoryCalls())
+
+            val offline = env(MainUiState(epgRefreshIntervalHours = 12), database = db)
+            offline.platform.internet = false
+            assertEquals(PeriodicRefreshOutcome.OFFLINE, offline.c.runPeriodicRefresh(allowWhileBusy = false))
+        } finally {
+            db.close()
+            dir.deleteRecursively()
+        }
+    }
+
     @Test
     fun dispatcharrWatcherOnlyRunsInForegroundAndChecksEnabledUnrestrictedSources() = runTest(dispatcher) {
         val e = env(MainUiState(sources = listOf(source("m3u"))))

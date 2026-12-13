@@ -270,7 +270,7 @@ desktop_linux_package:
       allow_failure: true
   before_script:
     - |
-      apt-get update -qq && apt-get install -y -qq binutils fakeroot dpkg rpm patchelf python3 libfontconfig1 libfreetype6 >/dev/null
+      apt-get update -qq && apt-get install -y -qq binutils fakeroot dpkg rpm rpm2cpio cpio patchelf python3 libfontconfig1 libfreetype6 >/dev/null
     - chmod +x android/gradlew
   script:
     - |
@@ -281,7 +281,8 @@ desktop_linux_package:
     - cd android
     - |
       # Fail-closed LGPL libmpv preflight: require staged LGPL libmpv.so.2 (via DIALBIRD_MPV_DIR or linux/.tools/mpv-lgpl).
-      ./gradlew --no-daemon --max-workers=2 :app-desktop:packageDeb :app-desktop:createDistributable
+      # packageRpm also runs the --normalize-rpm rebuild (rpm2cpio | cpio, then rpmbuild) on the built package.
+      ./gradlew --no-daemon --max-workers=2 :app-desktop:packageDeb :app-desktop:packageRpm :app-desktop:createDistributable
     - |
       deb_file="$(find app-desktop/build/compose/binaries/main/deb -maxdepth 2 -name '*.deb' 2>/dev/null | head -n 1)"
       if [ -z "$deb_file" ]; then
@@ -306,7 +307,8 @@ desktop_linux_package:
       fi
       python3 scripts/linux-native-closure.py --verify "$(dirname "$staged_mpv")"
       extracted_deb="$(mktemp -d)"
-      trap 'rm -rf -- "$extracted_deb"' EXIT
+      extracted_rpm="$(mktemp -d)"
+      trap 'rm -rf -- "$extracted_deb" "$extracted_rpm"' EXIT
       dpkg-deb -x "$deb_file" "$extracted_deb"
       deb_mpv="$(find "$extracted_deb" -name 'libmpv.so.2' -o -name 'libmpv.so' | head -n 1)"
       if [ -z "$deb_mpv" ]; then
@@ -314,11 +316,83 @@ desktop_linux_package:
         exit 1
       fi
       python3 scripts/linux-native-closure.py --verify "$(dirname "$deb_mpv")" --deb-package "$deb_file"
+    - |
+      rpm_file="$(find app-desktop/build/compose/binaries/main/rpm -maxdepth 2 -name '*.rpm' 2>/dev/null | head -n 1)"
+      if [ -z "$rpm_file" ]; then
+        echo "ERROR: Expected .rpm package under android/app-desktop/build/compose/binaries/main/rpm/"
+        exit 1
+      fi
+      # Only the portable soname Requires (plus scriptlet interpreters) may survive normalization.
+      python3 scripts/linux-native-closure.py --rpm-requires | tr ',' '\n' | sort -u > "$extracted_rpm.expected"
+      rpm -qpR --nosignature --nodigest "$rpm_file" | awk '{print $1}' | grep -v '^rpmlib(' | grep -vx '/bin/sh' | sort -u > "$extracted_rpm.actual"
+      if ! diff -u "$extracted_rpm.expected" "$extracted_rpm.actual"; then
+        echo "ERROR: $rpm_file Requires differ from the portable set"
+        exit 1
+      fi
+      echo "Verified .rpm Requires: $(tr '\n' ' ' < "$extracted_rpm.actual")"
+      rpm_abs="$(pwd)/$rpm_file"
+      (cd "$extracted_rpm" && rpm2cpio "$rpm_abs" | cpio -idm --quiet --no-absolute-filenames)
+      rpm_mpv="$(find "$extracted_rpm" -name 'libmpv.so.2' -o -name 'libmpv.so' | head -n 1)"
+      if [ -z "$rpm_mpv" ]; then
+        echo "ERROR: Expected libmpv in the .rpm payload"
+        exit 1
+      fi
+      python3 scripts/linux-native-closure.py --verify "$(dirname "$rpm_mpv")" --rpm-package "$rpm_file"
   artifacts:
     expire_in: 30 days
     paths:
       - android/app-desktop/build/compose/binaries/main/deb/
+      - android/app-desktop/build/compose/binaries/main/rpm/
       - android/app-desktop/build/compose/binaries/main/app/
+
+desktop_linux_rpm_fedora:
+  # Re-runs the RPM normalization with a current rpmbuild (rpm >= 4.20 buildroot handling) and proves the
+  # normalized Requires resolve and the bundled libmpv closure loads on an RPM distribution.
+  stage: package
+  image: fedora:42
+  needs:
+    - job: desktop_linux_package
+      artifacts: true
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
+      when: manual
+      allow_failure: true
+    - if: $CI_PIPELINE_SOURCE == "web"
+      when: manual
+      allow_failure: true
+  before_script:
+    - dnf install -y -q rpm-build cpio binutils python3 diffutils findutils glibc-common >/dev/null
+  script:
+    - cd android
+    - |
+      rpm_file="$(find app-desktop/build/compose/binaries/main/rpm -maxdepth 2 -name '*.rpm' | head -n 1)"
+      if [ -z "$rpm_file" ]; then
+        echo "ERROR: desktop_linux_package produced no .rpm artifact"
+        exit 1
+      fi
+      work="$(mktemp -d)"
+      trap 'rm -rf -- "$work"' EXIT
+      cp "$rpm_file" "$work/dialbird.rpm"
+      python3 scripts/linux-native-closure.py --normalize-rpm "$work/dialbird.rpm"
+      python3 scripts/linux-native-closure.py --rpm-requires | tr ',' '\n' | sort -u > "$work/expected"
+      rpm -qpR --nosignature --nodigest "$work/dialbird.rpm" | awk '{print $1}' | grep -v '^rpmlib(' | grep -vx '/bin/sh' | sort -u > "$work/actual"
+      if ! diff -u "$work/expected" "$work/actual"; then
+        echo "ERROR: Fedora rpmbuild normalization produced unexpected Requires"
+        exit 1
+      fi
+      rpm -qplv --nosignature --nodigest "$rpm_file" | awk '{print $1, $NF}' | sort > "$work/files-before"
+      rpm -qplv --nosignature --nodigest "$work/dialbird.rpm" | awk '{print $1, $NF}' | sort > "$work/files-after"
+      if ! diff -u "$work/files-before" "$work/files-after"; then
+        echo "ERROR: Normalization changed the packaged file list or modes"
+        exit 1
+      fi
+      dnf install -y -q "$work/dialbird.rpm"
+      installed_mpv="$(rpm -qlp --nosignature --nodigest "$work/dialbird.rpm" | grep -E '/libmpv\.so(\.2)?$' | head -n 1)"
+      if [ -z "$installed_mpv" ] || [ ! -f "$installed_mpv" ]; then
+        echo "ERROR: Installed package has no libmpv"
+        exit 1
+      fi
+      python3 scripts/linux-native-closure.py --verify "$(dirname "$installed_mpv")" --rpm-package "$work/dialbird.rpm"
 
 apple_self_hosted_macos:
   stage: verify

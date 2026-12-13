@@ -37,10 +37,19 @@ final class DialbirdAppleTests: XCTestCase {
         )
         XCTAssertNil(rejected)
 
-        // Invalid key length must return nil from both seal and open.
-        let badKey = AppleCryptoBridge.shared.randomBytes(count: 16)
-        XCTAssertNil(AppleCryptoBridge.shared.seal(keyBytes: badKey, iv: ivBytes, plaintext: plaintext))
-        XCTAssertNil(AppleCryptoBridge.shared.open(keyBytes: badKey, iv: ivBytes, ciphertextWithTag: sealed))
+        // Invalid key lengths (16-byte AES-128, 24-byte AES-192) and bad IV lengths must return nil from both seal and open.
+        let badKey16 = AppleCryptoBridge.shared.randomBytes(count: 16)
+        let badKey24 = AppleCryptoBridge.shared.randomBytes(count: 24)
+        let badIv8 = AppleCryptoBridge.shared.randomBytes(count: 8)
+        let badIv16 = AppleCryptoBridge.shared.randomBytes(count: 16)
+        XCTAssertNil(AppleCryptoBridge.shared.seal(keyBytes: badKey16, iv: ivBytes, plaintext: plaintext))
+        XCTAssertNil(AppleCryptoBridge.shared.open(keyBytes: badKey16, iv: ivBytes, ciphertextWithTag: sealed))
+        XCTAssertNil(AppleCryptoBridge.shared.seal(keyBytes: badKey24, iv: ivBytes, plaintext: plaintext))
+        XCTAssertNil(AppleCryptoBridge.shared.open(keyBytes: badKey24, iv: ivBytes, ciphertextWithTag: sealed))
+        XCTAssertNil(AppleCryptoBridge.shared.seal(keyBytes: keyBytes, iv: badIv8, plaintext: plaintext))
+        XCTAssertNil(AppleCryptoBridge.shared.open(keyBytes: keyBytes, iv: badIv8, ciphertextWithTag: sealed))
+        XCTAssertNil(AppleCryptoBridge.shared.seal(keyBytes: keyBytes, iv: badIv16, plaintext: plaintext))
+        XCTAssertNil(AppleCryptoBridge.shared.open(keyBytes: keyBytes, iv: badIv16, ciphertextWithTag: sealed))
 
         // Verify KMP StreamFieldCipher fails closed when sealed payload is tampered.
         let keyB64 = StreamFieldCipher.Companion.shared.newKey()
@@ -91,6 +100,24 @@ final class DialbirdAppleTests: XCTestCase {
         XCTAssertNotNil(first)
         XCTAssertEqual(first?.size, 32)
         XCTAssertEqual(first.map { Data(kotlinByteArray: $0) }, second.map { Data(kotlinByteArray: $0) })
+
+        // Invalid PBKDF2 parameters must fail closed (return nil) instead of clamping.
+        XCTAssertNil(AppleCryptoBridge.shared.pbkdf2HmacSha256(password: "pass", salt: salt, iterations: 0, keyBitLen: 256))
+        XCTAssertNil(AppleCryptoBridge.shared.pbkdf2HmacSha256(password: "pass", salt: salt, iterations: -10, keyBitLen: 256))
+        XCTAssertNil(AppleCryptoBridge.shared.pbkdf2HmacSha256(password: "pass", salt: salt, iterations: 1000, keyBitLen: 0))
+        XCTAssertNil(AppleCryptoBridge.shared.pbkdf2HmacSha256(password: "pass", salt: salt, iterations: 1000, keyBitLen: -128))
+        XCTAssertNil(AppleCryptoBridge.shared.pbkdf2HmacSha256(password: "pass", salt: salt, iterations: 1000, keyBitLen: 250))
+
+        // Empty password and/or empty salt must pass valid non-null pointers and derive deterministically.
+        let emptySalt = KotlinByteArray(size: 0)
+        let emptyPassDerived = AppleCryptoBridge.shared.pbkdf2HmacSha256(password: "", salt: salt, iterations: 1000, keyBitLen: 256)
+        let emptySaltDerived = AppleCryptoBridge.shared.pbkdf2HmacSha256(password: "passphrase-test", salt: emptySalt, iterations: 1000, keyBitLen: 256)
+        let bothEmptyA = AppleCryptoBridge.shared.pbkdf2HmacSha256(password: "", salt: emptySalt, iterations: 1000, keyBitLen: 256)
+        let bothEmptyB = AppleCryptoBridge.shared.pbkdf2HmacSha256(password: "", salt: emptySalt, iterations: 1000, keyBitLen: 256)
+        XCTAssertEqual(emptyPassDerived?.size, 32)
+        XCTAssertEqual(emptySaltDerived?.size, 32)
+        XCTAssertEqual(bothEmptyA?.size, 32)
+        XCTAssertEqual(bothEmptyA.map { Data(kotlinByteArray: $0) }, bothEmptyB.map { Data(kotlinByteArray: $0) })
     }
 
     func testDialbirdFormatStringAndStringsBridge() throws {
@@ -143,9 +170,11 @@ final class DialbirdAppleTests: XCTestCase {
         XCTAssertFalse(CompanionPinnedSessionDelegate(expectedFingerprintHex: "A1B2C3D4").evaluateCertificateFingerprintDecision(observedSha256Hex: validFp))
         XCTAssertFalse(CompanionPinnedSessionDelegate(expectedFingerprintHex: validFp).evaluateCertificateFingerprintDecision(observedSha256Hex: mismatchedFp))
 
-        // Exact match or >= 32 hex prefix match succeeds.
+        // Full 64-hex SHA-256 constant-time match succeeds; truncated 32-char prefix is rejected.
         XCTAssertTrue(CompanionPinnedSessionDelegate(expectedFingerprintHex: validFp).evaluateCertificateFingerprintDecision(observedSha256Hex: validFp))
-        XCTAssertTrue(CompanionPinnedSessionDelegate(expectedFingerprintHex: String(validFp.prefix(32))).evaluateCertificateFingerprintDecision(observedSha256Hex: validFp))
+        XCTAssertTrue(CompanionPinnedSessionDelegate(expectedFingerprintHex: validFp.lowercased()).evaluateCertificateFingerprintDecision(observedSha256Hex: validFp))
+        XCTAssertFalse(CompanionPinnedSessionDelegate(expectedFingerprintHex: String(validFp.prefix(32))).evaluateCertificateFingerprintDecision(observedSha256Hex: validFp))
+        XCTAssertFalse(CompanionPinnedSessionDelegate(expectedFingerprintHex: String(validFp.prefix(63))).evaluateCertificateFingerprintDecision(observedSha256Hex: validFp))
 
         // Explicit TOFU probe allows unpinned certificate capture.
         XCTAssertTrue(CompanionPinnedSessionDelegate(expectedFingerprintHex: nil, allowTrustOnFirstUseProbe: true).evaluateCertificateFingerprintDecision(observedSha256Hex: validFp))
@@ -272,7 +301,7 @@ final class DialbirdAppleTests: XCTestCase {
             dbPath: tmpDb,
             playbackEngine: engine,
             isTvDevice: false,
-            appVersion: "3.2.0",
+            appVersion: "3.5.4",
             supportsPip: true,
             deviceModelName: "iPhoneTest",
             keychainStore: keychain,
@@ -312,7 +341,7 @@ final class DialbirdAppleTests: XCTestCase {
             dbPath: tmpDb,
             playbackEngine: ApplePlaybackEngine(),
             isTvDevice: false,
-            appVersion: "3.4.0",
+            appVersion: "3.5.4",
             supportsPip: true,
             deviceModelName: "iPhoneTest",
             keychainStore: AppleKeychainStore(service: "com.dialbird.test.\(UUID().uuidString)"),
@@ -605,7 +634,10 @@ final class DialbirdAppleTests: XCTestCase {
             paddedBlob: " news hd ",
             sortOrder: 0,
             drmScheme: "",
-            drmLicenseRef: ""
+            drmLicenseRef: "",
+            tvgShiftMinutes: 0,
+            catchupCorrectionMinutes: 0,
+            streamHeadersRef: ""
         )
 
         let resolved = StreamUrlResolver.shared.resolveManualArchivePlayback(
@@ -676,7 +708,10 @@ final class DialbirdAppleTests: XCTestCase {
             paddedBlob: " us cartoons hd ",
             sortOrder: 0,
             drmScheme: "",
-            drmLicenseRef: ""
+            drmLicenseRef: "",
+            tvgShiftMinutes: 0,
+            catchupCorrectionMinutes: 0,
+            streamHeadersRef: ""
         )
         let sportsChannel = ChannelEntity(
             channelId: "ch-sports",
@@ -707,7 +742,10 @@ final class DialbirdAppleTests: XCTestCase {
             paddedBlob: " us sports live ",
             sortOrder: 1,
             drmScheme: "",
-            drmLicenseRef: ""
+            drmLicenseRef: "",
+            tvgShiftMinutes: 0,
+            catchupCorrectionMinutes: 0,
+            streamHeadersRef: ""
         )
 
         XCTAssertTrue(ProfileController.Companion.shared.allowsChannel(channel: kidsChannel, profile: kidsProfile, customGroup: nil, sourceType: nil))
@@ -1173,7 +1211,8 @@ final class DialbirdAppleTests: XCTestCase {
                 codec: "srt",
                 url: "https://plex.example.com/sub.srt",
                 isDefault: true,
-                isForced: false
+                isForced: false,
+                isHearingImpaired: false
             )
         ]
         _ = try mgr.savePlexSubtitleSidecarsManifest(downloadId: "plex_dl_1", sidecars: sidecars)
@@ -1391,7 +1430,7 @@ final class DialbirdAppleTests: XCTestCase {
             "X-Plex-Token": "plex-secret-token",
             "X-Emby-Token": "emby-secret-token",
             "X-Custom-Auth": "custom-secret-value",
-            "User-Agent": "Dialbird/3.4.0"
+            "User-Agent": "Dialbird/3.5.4"
         ]
         let customAuthSet: Set<String> = ["X-Custom-Auth"]
 
@@ -1407,7 +1446,7 @@ final class DialbirdAppleTests: XCTestCase {
         XCTAssertEqual(sameOriginReq.value(forHTTPHeaderField: "X-Plex-Token"), "plex-secret-token")
         XCTAssertEqual(sameOriginReq.value(forHTTPHeaderField: "X-Emby-Token"), "emby-secret-token")
         XCTAssertEqual(sameOriginReq.value(forHTTPHeaderField: "X-Custom-Auth"), "custom-secret-value")
-        XCTAssertEqual(sameOriginReq.value(forHTTPHeaderField: "User-Agent"), "Dialbird/3.4.0")
+        XCTAssertEqual(sameOriginReq.value(forHTTPHeaderField: "User-Agent"), "Dialbird/3.5.4")
         XCTAssertEqual(sameOriginReq.value(forHTTPHeaderField: "Range"), "bytes=0-1023")
 
         let crossOriginUpstreamReq = AppleStreamSecurity.buildUpstreamRequest(
@@ -1420,7 +1459,7 @@ final class DialbirdAppleTests: XCTestCase {
         XCTAssertNil(crossOriginUpstreamReq.value(forHTTPHeaderField: "X-Plex-Token"))
         XCTAssertNil(crossOriginUpstreamReq.value(forHTTPHeaderField: "X-Emby-Token"))
         XCTAssertNil(crossOriginUpstreamReq.value(forHTTPHeaderField: "X-Custom-Auth"))
-        XCTAssertEqual(crossOriginUpstreamReq.value(forHTTPHeaderField: "User-Agent"), "Dialbird/3.4.0")
+        XCTAssertEqual(crossOriginUpstreamReq.value(forHTTPHeaderField: "User-Agent"), "Dialbird/3.5.4")
 
         // Exercise URLSessionTaskDelegate redirect handler directly.
         let delegate = AppleOriginBoundRedirectDelegate()
@@ -1477,7 +1516,7 @@ final class DialbirdAppleTests: XCTestCase {
             XCTAssertNil(crossResult?.value(forHTTPHeaderField: "X-Plex-Token"))
             XCTAssertNil(crossResult?.value(forHTTPHeaderField: "X-Emby-Token"))
             XCTAssertNil(crossResult?.value(forHTTPHeaderField: "X-Custom-Auth"))
-            XCTAssertEqual(crossResult?.value(forHTTPHeaderField: "User-Agent"), "Dialbird/3.4.0")
+            XCTAssertEqual(crossResult?.value(forHTTPHeaderField: "User-Agent"), "Dialbird/3.5.4")
         }
 
         // 3. Redirect to non-HTTP(S) scheme is rejected outright.
@@ -1743,7 +1782,8 @@ final class DialbirdAppleTests: XCTestCase {
             videoDecoderOverride: nil,
             loudnessMode: .off,
             backupDnsAttempted: false,
-            externalSubtitles: []
+            externalSubtitles: [],
+            subtitlesDisabled: false
         )
         let resumed = ApplePlexSmbPlaybackPlanner.copyConfig(baseCfg, resumePositionMs: 42_000)
         XCTAssertEqual(resumed.startPositionMs?.int64Value, 42_000)
@@ -2262,7 +2302,10 @@ final class DialbirdAppleTests: XCTestCase {
             paddedBlob: " ",
             sortOrder: 0,
             drmScheme: "",
-            drmLicenseRef: ""
+            drmLicenseRef: "",
+            tvgShiftMinutes: 0,
+            catchupCorrectionMinutes: 0,
+            streamHeadersRef: ""
         )
         let pref = ChannelPrefEntity(
             channelId: ch.channelId,
@@ -2577,5 +2620,277 @@ final class DialbirdAppleTests: XCTestCase {
         XCTAssertEqual(fourTileBudget.maxTilesForLayout(layout: "TWO_SIDE_BY_SIDE"), 2)
         XCTAssertEqual(fourTileBudget.maxTilesForLayout(layout: "PIP"), 2)
         XCTAssertEqual(fourTileBudget.maxTilesForLayout(layout: "2x2"), 4)
+    }
+
+    func testAppleStringsBridgeRuntimeLocaleSwitchingAndPlurals() throws {
+        XCTAssertEqual(DialbirdLocales.supported.count, 18)
+        XCTAssertEqual(DialbirdLocales.normalizedTag("zh-CN"), "zh-Hans")
+        XCTAssertEqual(DialbirdLocales.normalizedTag("zh"), "zh-Hans")
+        XCTAssertEqual(DialbirdLocales.normalizedTag("pt"), "pt-BR")
+        XCTAssertEqual(DialbirdLocales.normalizedTag("es_MX"), "es")
+        XCTAssertEqual(DialbirdLocales.displayLabel(for: "", systemDefaultLabel: "System Default"), "System Default")
+        XCTAssertEqual(DialbirdLocales.displayLabel(for: "fr", systemDefaultLabel: "System Default"), "Français")
+
+        let loctable: [String: [String: Any]] = [
+            "en": [
+                "nav_tv_guide": "TV Guide",
+                "sources": [
+                    "NSStringLocalizedFormatKey": "%#@count@",
+                    "count": [
+                        "one": "%1$lld source",
+                        "other": "%1$lld sources"
+                    ]
+                ],
+                "onboarding_source_channels": [
+                    "variations": [
+                        "plural": [
+                            "one": ["stringUnit": ["value": "%1$@ · %2$lld channel"]],
+                            "other": ["stringUnit": ["value": "%1$@ · %2$lld channels"]]
+                        ]
+                    ]
+                ]
+            ],
+            "es": [
+                "nav_tv_guide": "Guía de TV",
+                "sources": [
+                    "one": "%1$lld fuente",
+                    "other": "%1$lld fuentes"
+                ]
+            ],
+            "ru": [
+                "nav_tv_guide": "Телепрограмма",
+                "sources": [
+                    "one": "%1$lld источник",
+                    "few": "%1$lld источника",
+                    "many": "%1$lld источников",
+                    "other": "%1$lld источника"
+                ]
+            ],
+            "ar": [
+                "nav_tv_guide": "دليل التلفزيون",
+                "sources": [
+                    "zero": "لا توجد مصادر",
+                    "one": "مصدر واحد",
+                    "two": "مصدران",
+                    "few": "%1$lld مصادر",
+                    "many": "%1$lld مصدراً",
+                    "other": "%1$lld مصدر"
+                ]
+            ]
+        ]
+
+        let bridge = AppleStringsBridge(loctableOverride: loctable)
+
+        bridge.setLanguageTag("en")
+        XCTAssertEqual(bridge.currentLanguageTag, "en")
+        XCTAssertEqual(bridge.string(forKey: "nav_tv_guide"), "TV Guide")
+        XCTAssertEqual(bridge.pluralString(forKey: "sources", count: 1), "1 source")
+        XCTAssertEqual(bridge.pluralString(forKey: "sources", count: 5), "5 sources")
+        XCTAssertEqual(bridge.pluralString(forKey: "onboarding_source_channels", count: 1, args: ["Home"]), "Home · 1 channel")
+        XCTAssertEqual(bridge.pluralString(forKey: "onboarding_source_channels", count: 8, args: ["Home"]), "Home · 8 channels")
+
+        // Instant runtime switch to Spanish without .lproj bundles.
+        bridge.setLanguageTag("es")
+        XCTAssertEqual(bridge.currentLanguageTag, "es")
+        XCTAssertEqual(bridge.string(forKey: "nav_tv_guide"), "Guía de TV")
+        XCTAssertEqual(bridge.pluralString(forKey: "sources", count: 1), "1 fuente")
+        XCTAssertEqual(bridge.pluralString(forKey: "sources", count: 4), "4 fuentes")
+
+        // Russian CLDR one / few / many plural rules.
+        bridge.setLanguageTag("ru")
+        XCTAssertEqual(bridge.string(forKey: "nav_tv_guide"), "Телепрограмма")
+        XCTAssertEqual(bridge.pluralString(forKey: "sources", count: 1), "1 источник")
+        XCTAssertEqual(bridge.pluralString(forKey: "sources", count: 3), "3 источника")
+        XCTAssertEqual(bridge.pluralString(forKey: "sources", count: 12), "12 источников")
+
+        // Arabic CLDR zero / one / two / few / many plural rules.
+        bridge.setLanguageTag("ar")
+        XCTAssertEqual(bridge.pluralString(forKey: "sources", count: 0), "لا توجد مصادر")
+        XCTAssertEqual(bridge.pluralString(forKey: "sources", count: 1), "مصدر واحد")
+        XCTAssertEqual(bridge.pluralString(forKey: "sources", count: 2), "مصدران")
+        XCTAssertEqual(bridge.pluralString(forKey: "sources", count: 5), "5 مصادر")
+        XCTAssertEqual(bridge.pluralString(forKey: "sources", count: 15), "15 مصدراً")
+
+        // Reset back to system default cleanly.
+        bridge.setLanguageTag("")
+        XCTAssertEqual(bridge.currentLanguageTag, "")
+    }
+
+    func testAppleDvrBridgeCompanionDeletePropagationAndPlayableStatusGating() throws {
+        let keychain = AppleKeychainStore(service: "com.dialbird.test.dvr.unpaired.\(UUID().uuidString)")
+        defer { keychain.setString(key: LanDvrCompanionClient.keychainKey, value: nil) }
+        let unpairedClient = LanDvrCompanionClient(keychain: keychain)
+        let bridge = AppleDvrBridge(
+            companion: unpairedClient,
+            originLabel: "Apple TV",
+            smbSecretProvider: { nil }
+        )
+
+        func makeRec(id: String, status: String, originDevice: String?, smbPath: String? = nil) -> Recording {
+            Recording(
+                id: id,
+                channelId: "ch-1",
+                sourceId: "src-1",
+                channelTitle: "News",
+                groupKey: "grp",
+                feedKey: "feed",
+                title: "Evening News",
+                startMs: 1_000,
+                endMs: 2_000,
+                status: status,
+                detail: "",
+                safDocumentUri: nil,
+                prePaddingMinutes: 0,
+                postPaddingMinutes: 0,
+                detailCode: nil,
+                smbRelativePath: smbPath,
+                adMarkersJson: nil,
+                failoverCount: 0,
+                originDevice: originDevice,
+                smbTargetId: nil
+            )
+        }
+
+        // Apple-scheduled Companion rows store originDevice="Apple TV" (not "Companion").
+        // Deleting while unpaired must propagate StorageDeleteFailed instead of silently deleting locally.
+        let appleOriginRec = makeRec(id: "rec-apple-1", status: Recording.Companion.shared.COMPLETE, originDevice: "Apple TV")
+        let failedDelete = bridge.removeRecording(item: appleOriginRec, forceRemoveRowOnly: false)
+        let failedTyped = try XCTUnwrap(failedDelete as? RecordingRemoveResult.StorageDeleteFailed)
+        XCTAssertEqual(failedTyped.storage, "Companion")
+
+        // Explicit forceRemoveRowOnly still succeeds so users can clear orphaned rows intentionally.
+        let forcedDelete = bridge.removeRecording(item: appleOriginRec, forceRemoveRowOnly: true)
+        XCTAssertTrue(forcedDelete is RecordingRemoveResult.Removed)
+
+        // RecordingsView must gate Play strictly on playable statuses (COMPLETE/PARTIAL/ACTIVE), never SCHEDULED/FAILED.
+        let scheduled = makeRec(id: "rec-sched", status: Recording.Companion.shared.SCHEDULED, originDevice: "Apple TV", smbPath: "DialbirdDVR/sched.ts")
+        let failed = makeRec(id: "rec-fail", status: Recording.Companion.shared.FAILED, originDevice: "Windows Companion", smbPath: "DialbirdDVR/fail.ts")
+        let partial = makeRec(id: "rec-part", status: Recording.Companion.shared.PARTIAL, originDevice: "Apple TV")
+        let active = makeRec(id: "rec-act", status: Recording.Companion.shared.ACTIVE, originDevice: "Apple TV")
+        XCTAssertFalse(RecordingsView.hasPlayableMediaSource(scheduled, hasPairedCompanion: true))
+        XCTAssertFalse(RecordingsView.hasPlayableMediaSource(failed, hasPairedCompanion: true))
+        XCTAssertTrue(RecordingsView.hasPlayableMediaSource(partial, hasPairedCompanion: true))
+        XCTAssertTrue(RecordingsView.hasPlayableMediaSource(active, hasPairedCompanion: true))
+    }
+
+    func testApplePlaybackEngineDecoderOverrideAndOpenGenerationHelpers() throws {
+        // Clearing a per-stream override (override == nil) must restore the configured defaultMode (including .software).
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.effectiveVideoDecoderMode(override: nil, defaultMode: .software),
+            .software
+        )
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.effectiveVideoDecoderMode(override: nil, defaultMode: .hardware),
+            .hardware
+        )
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.effectiveVideoDecoderMode(override: nil, defaultMode: nil),
+            .hardware
+        )
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.effectiveVideoDecoderMode(override: .software, defaultMode: .hardware),
+            .software
+        )
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.effectiveVideoDecoderMode(override: .hardware, defaultMode: .software),
+            .hardware
+        )
+
+        let engine = ApplePlaybackEngine()
+        let rawSlot = engine.acquireSlot(slotId: 0)
+        defer { engine.releaseSlot(slotId: 0) }
+        let slot = try XCTUnwrap(rawSlot as? ApplePlayerSlotHandle)
+
+        // Initial idle state reports inactive backends and monotonic openGeneration across stop() calls.
+        XCTAssertFalse(engine.isMpvBackendActive(slotId: 0))
+        XCTAssertFalse(engine.isPictureInPictureActive(slotId: 0))
+
+        let gen0 = slot.currentOpenGeneration()
+        slot.stop()
+        let gen1 = slot.currentOpenGeneration()
+        slot.stop()
+        let gen2 = slot.currentOpenGeneration()
+        XCTAssertGreaterThan(gen1, gen0)
+        XCTAssertGreaterThan(gen2, gen1)
+
+        // Setting/clearing per-slot decoder override and volume must execute safely without crashing on idle slots.
+        slot.setVideoDecoderOverride(mode: .software)
+        slot.setVideoDecoderOverride(mode: nil)
+        engine.setSlotVolume(0.45, slotId: 0)
+    }
+
+    func testAppleDispatcharrRefreshScheduleBoundaries() {
+        let now: Int64 = 1_700_000_000
+
+        // Empty or non-active/non-scheduled rows require no polling.
+        XCTAssertNil(AppleDispatcharrRefreshSchedule.nextRefreshSeconds(entries: [], nowSec: now))
+        XCTAssertNil(AppleDispatcharrRefreshSchedule.nextRefreshSeconds(
+            entries: [AppleDispatcharrRefreshSchedule.Entry(status: .other, startEpochSec: now + 30, endEpochSec: now + 90)],
+            nowSec: now
+        ))
+
+        // Future scheduled start boundary adds +3s buffer and caps at 3600 + 3s.
+        XCTAssertEqual(
+            AppleDispatcharrRefreshSchedule.nextRefreshSeconds(
+                entries: [AppleDispatcharrRefreshSchedule.Entry(status: .scheduled, startEpochSec: now + 60, endEpochSec: now + 3660)],
+                nowSec: now
+            ),
+            63
+        )
+        XCTAssertEqual(
+            AppleDispatcharrRefreshSchedule.nextRefreshSeconds(
+                entries: [AppleDispatcharrRefreshSchedule.Entry(status: .scheduled, startEpochSec: now + 7200, endEpochSec: now + 10800)],
+                nowSec: now
+            ),
+            3603
+        )
+
+        // Bounded retry windows after a boundary: 0..-120s -> 10s, -121..-300s -> 30s, <-300s -> nil (stops polling).
+        XCTAssertEqual(
+            AppleDispatcharrRefreshSchedule.nextRefreshSeconds(
+                entries: [AppleDispatcharrRefreshSchedule.Entry(status: .recording, startEpochSec: now - 3600, endEpochSec: now)],
+                nowSec: now
+            ),
+            10
+        )
+        XCTAssertEqual(
+            AppleDispatcharrRefreshSchedule.nextRefreshSeconds(
+                entries: [AppleDispatcharrRefreshSchedule.Entry(status: .recording, startEpochSec: now - 3600, endEpochSec: now - 120)],
+                nowSec: now
+            ),
+            10
+        )
+        XCTAssertEqual(
+            AppleDispatcharrRefreshSchedule.nextRefreshSeconds(
+                entries: [AppleDispatcharrRefreshSchedule.Entry(status: .recording, startEpochSec: now - 3600, endEpochSec: now - 121)],
+                nowSec: now
+            ),
+            30
+        )
+        XCTAssertEqual(
+            AppleDispatcharrRefreshSchedule.nextRefreshSeconds(
+                entries: [AppleDispatcharrRefreshSchedule.Entry(status: .recording, startEpochSec: now - 3600, endEpochSec: now - 300)],
+                nowSec: now
+            ),
+            30
+        )
+        XCTAssertNil(
+            AppleDispatcharrRefreshSchedule.nextRefreshSeconds(
+                entries: [AppleDispatcharrRefreshSchedule.Entry(status: .recording, startEpochSec: now - 3600, endEpochSec: now - 301)],
+                nowSec: now
+            )
+        )
+
+        // Multiple entries choose the earliest upcoming boundary.
+        XCTAssertEqual(
+            AppleDispatcharrRefreshSchedule.nextRefreshSeconds(
+                entries: [
+                    AppleDispatcharrRefreshSchedule.Entry(status: .scheduled, startEpochSec: now + 500, endEpochSec: now + 4100),
+                    AppleDispatcharrRefreshSchedule.Entry(status: .recording, startEpochSec: now - 1800, endEpochSec: now + 20)
+                ],
+                nowSec: now
+            ),
+            23
+        )
     }
 }

@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$Publisher = "CN=DialbirdDev",
-    [string]$Version = "3.4.1.0",
+    # Empty = derive "<dialbirdVersionName>.0" from android/gradle.properties (single source of truth).
+    [string]$Version = "",
     [string]$OutputMsixPath = "",
     [string]$CertPfxPath = "",
     [string]$CertPassword = "",
@@ -21,6 +22,16 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $windowsDir = Split-Path -Parent $scriptDir
 $repoRoot = Split-Path -Parent $windowsDir
 $androidDir = Join-Path $repoRoot "android"
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $gradlePropsPath = Join-Path $androidDir "gradle.properties"
+    $versionLine = Get-Content -LiteralPath $gradlePropsPath -Encoding UTF8 |
+        Where-Object { $_ -match '^\s*dialbirdVersionName\s*=' } |
+        Select-Object -First 1
+    if (-not $versionLine) {
+        throw "dialbirdVersionName missing from $gradlePropsPath; pass -Version A.B.C.D explicitly."
+    }
+    $Version = (($versionLine -split '=', 2)[1]).Trim() + ".0"
+}
 $buildDir = Join-Path $windowsDir "build"
 $distDir = Join-Path $windowsDir "dist"
 New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
@@ -161,6 +172,22 @@ $mainJar = Get-ChildItem $jpackageInputDir -Filter "app-desktop*.jar" | Select-O
 if (-not $mainJar) {
     throw "Could not find app-desktop*.jar in $jpackageInputDir"
 }
+# Packaging gate: the desktop jar must carry the shared assets copied from android/app/src/main/assets
+# (sports/markets config for Cities & Leagues, and the LAN playlist editor page).
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$mainJarPath = Join-Path $jpackageInputDir $mainJar
+$jarZip = [System.IO.Compression.ZipFile]::OpenRead($mainJarPath)
+try {
+    foreach ($requiredAsset in @("dialbird/default_sports_config.json", "dialbird/lan_editor.html")) {
+        $assetEntry = $jarZip.GetEntry($requiredAsset)
+        if ($null -eq $assetEntry -or $assetEntry.Length -le 0) {
+            throw "REFUSING TO PACKAGE: $mainJar is missing bundled asset $requiredAsset"
+        }
+    }
+} finally {
+    $jarZip.Dispose()
+}
+Write-Host "Bundled desktop assets verified in $mainJar."
 
 # 3. Build dual-launcher app-image (`DialbirdDesktop.exe` + `dialbird-dvr-agent.exe`) via jpackage.
 $appImageParent = Join-Path $buildDir "app-image-out"
@@ -183,7 +210,7 @@ if (Test-Path $customRuntime) {
 }
 Write-Host "Building trimmed JVM runtime with jlink..."
 & $jlinkExe `
-    --add-modules "java.base,java.desktop,java.logging,java.management,java.naming,java.net.http,java.security.jgss,java.sql,java.xml,jdk.charsets,jdk.crypto.ec,jdk.localedata,jdk.unsupported" `
+    --add-modules "java.base,java.desktop,java.logging,java.management,java.naming,java.net.http,java.security.jgss,java.sql,java.xml,jdk.accessibility,jdk.charsets,jdk.crypto.ec,jdk.crypto.mscapi,jdk.localedata,jdk.unsupported" `
     --strip-debug `
     --no-header-files `
     --no-man-pages `
@@ -210,6 +237,26 @@ if ($assemblyExceptionText -notmatch 'Classpath') {
 if (-not (Test-Path -LiteralPath $javaBaseLicenseFile -PathType Leaf) -or (Get-Item -LiteralPath $javaBaseLicenseFile).Length -le 0) {
     throw "REFUSING TO PACKAGE: OpenJDK legal LICENSE missing after jlink: $javaBaseLicenseFile"
 }
+
+# Windows trust store (SunMSCAPI "Windows-ROOT") and Java Access Bridge must be present in the runtime.
+$runtimeReleaseFile = Join-Path $customRuntime "release"
+$runtimeModulesLine = (Get-Content -LiteralPath $runtimeReleaseFile -Encoding UTF8 | Where-Object { $_ -like "MODULES=*" } | Select-Object -First 1)
+foreach ($requiredModule in @("jdk.crypto.mscapi", "jdk.accessibility")) {
+    if (-not $runtimeModulesLine -or ($runtimeModulesLine -notmatch "(^|[`" ])$([regex]::Escape($requiredModule))([`" ]|$)")) {
+        throw "REFUSING TO PACKAGE: jlink runtime is missing module $requiredModule ($runtimeReleaseFile)"
+    }
+}
+$accessBridgeDll = Join-Path $customRuntime "bin\windowsaccessbridge-64.dll"
+if (-not (Test-Path -LiteralPath $accessBridgeDll -PathType Leaf)) {
+    throw "REFUSING TO PACKAGE: Java Access Bridge DLL missing from jlink runtime: $accessBridgeDll"
+}
+# Enable the Access Bridge for the bundled runtime so screen readers work without `jabswitch -enable`.
+$runtimeConfDir = Join-Path $customRuntime "conf"
+New-Item -ItemType Directory -Path $runtimeConfDir -Force | Out-Null
+@(
+    "assistive_technologies=com.sun.java.accessibility.AccessBridge"
+    "screen_magnifier_present=true"
+) | Set-Content -Path (Join-Path $runtimeConfDir "accessibility.properties") -Encoding ASCII
 
 $iconFile = Join-Path $windowsDir "packaging\Assets\DialbirdDesktop.ico"
 $jpkgArgs = @(

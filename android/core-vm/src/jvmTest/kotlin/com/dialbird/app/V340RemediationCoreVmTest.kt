@@ -334,7 +334,9 @@ class V340RemediationCoreVmTest {
 
             // Switch back to default so lockedAdult can be deleted, then verify deleteProfile invokes onPurgeProfileDownloads
             assertTrue(restartedController.switchProfile(UserProfileEntity.DEFAULT_ID, pinInput = "9999"))
-            assertTrue(restartedController.deleteProfile(lockedAdult.id))
+            // D-18: deleting a PIN-protected profile needs its PIN or the admin PIN.
+            assertFalse(restartedController.deleteProfile(lockedAdult.id))
+            assertTrue(restartedController.deleteProfile(lockedAdult.id, authPin = "9999"))
             assertTrue(lockedAdult.id in purgedProfileIds)
             assertNull(db.userProfileDao().getById(lockedAdult.id))
 

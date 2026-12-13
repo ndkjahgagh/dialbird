@@ -232,6 +232,9 @@
     <string name="err_stream_ended_repeatedly">频道视频流反复中断 — 暂不可用</string>
     <string name="err_replay_finished">回放已结束</string>
     <string name="err_provider_https_stream">请向您的服务商索取 HTTPS 流地址。</string>
+    <string name="err_stream_target_blocked">此流已被阻止，因为它试图访问专用网络地址或不安全的地址。</string>
+    <string name="err_drm_unsupported">此频道使用的 DRM 保护在此设备上不受支持。</string>
+    <string name="err_player_engine_unavailable">无法启动视频播放器。请重新安装 Dialbird，或确认杀毒软件没有隔离其播放器文件。</string>
     <string name="err_http_refused">服务商拒绝了此频道请求。请检查播放源或尝试其他线路。</string>
     <string name="err_http_not_found">服务商已不再在保存的地址提供此流。请刷新播放源。</string>
     <string name="err_http_rate_limit">已达服务商连接数或速率限制。请待空闲后再试。</string>
@@ -394,6 +397,7 @@
     <string name="err_backup_plaintext_creds_blocked">不允许恢复未加密的凭据备份。请使用带密码短语的加密备份。</string>
     <string name="err_backup_invalid_json">备份文件不是有效的 JSON 或使用了不受支持的版本。</string>
     <string name="err_limit_autodvr_rules">已达到 %1$d 条自动录制规则上限。</string>
+    <string name="dvr_my_teams_none_enabled">请先在“我的球队”中关注至少一支球队，才能自动录制你的球队。</string>
     <string name="err_limit_extra_epg_sources">已达到 %1$d 个额外 EPG 源上限。</string>
     <string name="err_limit_multiview_presets">已达到 %1$d 个多画面预设上限。</string>
     <string name="cast_reject_dns_blocked">Chromecast 播放目标未通过私有网络安全检查。</string>

@@ -101,6 +101,7 @@
     <string name="common_back">वापस</string>
     <string name="common_done">पूर्ण</string>
     <string name="common_save">सहेजें</string>
+    <string name="common_open_file">फ़ाइल खोलें</string>
     <string name="common_delete">हटाएँ</string>
     <string name="common_edit">संपादित करें</string>
     <string name="common_clear">साफ़ करें</string>
@@ -230,6 +231,7 @@
     <string name="onboarding_teams_search_label">टीमें खोजें</string>
     <string name="onboarding_teams_all_count">सभी टीमें (%1$d)</string>
     <string name="onboarding_teams_empty">इन फ़िल्टर से कोई टीम मेल नहीं खाती।</string>
+    <string name="onboarding_sports_data_unavailable">इस डिवाइस पर शहर, लीग और टीमें लोड नहीं हो सकीं। आप यह चरण छोड़ सकते हैं; स्थानीय चैनल डिफ़ॉल्ट समूहन का उपयोग करेंगे।</string>
     <string name="onboarding_playlist_prompt_tv">यहाँ प्रदाता जोड़ें, या अपने फ़ोन से पेयर करें।</string>
     <string name="onboarding_playlist_prompt_handheld">M3U प्लेलिस्ट, Xtream Codes खाता या Stalker पोर्टल चुनें। आप बाद में सेटिंग्स में भी प्रदाता जोड़ सकते हैं।</string>
     <string name="onboarding_add_xtream">+ Xtream Codes</string>
@@ -742,6 +744,7 @@
     <string name="settings_stats_subtitle">प्लेबैक के दौरान लाइव वीडियो कोडेक, रिज़ॉल्यूशन, फ़्रेमरेट, बिटरेट, ड्रॉप फ़्रेम और बफ़र टेलीमेट्री दिखाएँ</string>
     <string name="settings_bg_audio_title">बैकग्राउंड लाइव ऑडियो</string>
     <string name="settings_bg_audio_subtitle">फ़ोन और टैबलेट पर मीडिया सूचना नियंत्रणों के साथ लाइव टीवी ऑडियो बैकग्राउंड में चालू रखें</string>
+    <string name="settings_bg_audio_subtitle_desktop">विंडो को सिस्टम ट्रे में बंद करने पर लाइव टीवी ऑडियो चालू रखें।</string>
     <string name="settings_controls_subtitles_title">नियंत्रण और सबटाइटल</string>
     <string name="settings_controls_subtitles_subtitle">टीवी रिमोट के रंगीन/लॉन्ग-प्रेस बटन और क्लोज़्ड कैप्शन की दिखावट कस्टमाइज़ करें</string>
     <string name="settings_remote_key_mapping">रिमोट कंट्रोल कुंजी मैपिंग</string>
@@ -982,6 +985,8 @@
     <string name="parental_card_disabled_sub">सेटिंग्स सुरक्षित करें और चुनें कि किन चैनलों और समूहों के लिए PIN आवश्यक हो।</string>
     <string name="parental_restricted_content">प्रतिबंधित सामग्री</string>
     <string name="parental_lock_now">अभी लॉक करें</string>
+    <string name="settings_parental_idle_relock_title">निष्क्रिय होने पर स्वतः फिर से लॉक करें</string>
+    <string name="settings_parental_idle_relock_sub">इतने समय तक कीबोर्ड या माउस का उपयोग न होने पर पैरेंटल कंट्रोल और किड्स सेटिंग्स फिर से लॉक करें। वीडियो चलना गतिविधि माना जाता है।</string>
     <string name="parental_turn_off_pin">PIN बंद करें</string>
     <string name="parental_set_pin">पैरेंट PIN सेट करें</string>
     <string name="parental_biometric_title">पैरेंटल कंट्रोल अनलॉक करें</string>
@@ -1004,12 +1009,18 @@
     <string name="parental_biometric_not_set_sub">फ़िंगरप्रिंट या फ़ेस अनलॉक सक्षम करने के लिए Android सेटिंग्स में बायोमेट्रिक्स सेट अप करें।</string>
     <string name="parental_replay_controls_note">रीप्ले नियंत्रण लाइब्रेरी, गाइड कैच-अप और शुरू से देखें पर लागू होते हैं।</string>
     <string name="parental_lock_sports_replays">खेल रीप्ले लॉक करें</string>
+    <string name="parental_block_adult_title">वयस्क सामग्री ब्लॉक करें</string>
+    <string name="parental_block_adult_sub">लॉक रहने पर वयस्क लगने वाले चैनल, समूह और ऑन-डिमांड श्रेणियाँ (जैसे XXX, 18+ या NSFW) छिपाएँ</string>
+    <string name="parental_max_rating_title">अधिकतम रेटिंग</string>
+    <string name="parental_max_rating_sub">लॉक रहने पर इससे ऊँची रेटिंग वाले Plex, Jellyfin और ऑन-डिमांड शीर्षक छिपे रहते हैं। बिना रेटिंग वाले शीर्षक भी छिपे रहते हैं।</string>
+    <string name="parental_max_rating_off">कोई सीमा नहीं</string>
     <string name="parental_filter_list">सूची फ़िल्टर करें</string>
     <string name="parental_locked_item">लॉक · %1$s</string>
     <string name="parental_allowed_item">अनुमत · %1$s</string>
     <string name="parental_already_enabled">पैरेंटल कंट्रोल पहले से सक्षम हैं।</string>
     <string name="parental_pin_digit_requirement">4 से 8 अंक उपयोग करें।</string>
     <string name="parental_incorrect_pin">गलत PIN।</string>
+    <string name="parental_store_integrity_failed">इस कंप्यूटर पर अभिभावक नियंत्रण डेटा सत्यापित नहीं किया जा सका (इसे स्थानांतरित किया गया, किसी अन्य Windows खाते या PC से कॉपी किया गया, या Dialbird के बाहर बदला गया), इसलिए कोई भी PIN इसे अनलॉक नहीं कर सकता। अभिभावक नियंत्रण रीसेट करने के लिए Dialbird बंद करें, Dialbird डेटा फ़ोल्डर में parental-prefs.json हटाएँ और prefs.json से parental_store_sealed प्रविष्टि हटाएँ, फिर नया PIN सेट करें।</string>
     <string name="parental_update_failed">पैरेंटल कंट्रोल अपडेट नहीं किए जा सके।</string>
     <string name="parental_access_required">पैरेंट एक्सेस आवश्यक है।</string>
     <string name="parental_access_required_channel">इस चैनल के लिए पैरेंट एक्सेस आवश्यक है।</string>
@@ -1035,6 +1046,13 @@
     <string name="remote_action_default">डिफ़ॉल्ट</string>
     <string name="remote_action_disabled">अक्षम</string>
     <string name="remote_action_mini_guide">मिनी-गाइड</string>
+    <string name="remote_action_feeds">वैकल्पिक स्ट्रीम</string>
+    <string name="channel_digits_overflow">ज़्यादा से ज़्यादा छह अंक डालें</string>
+    <string name="settings_search_controls">सेटिंग खोजें</string>
+    <string name="settings_no_results">दिख रही कोई भी सेटिंग मेल नहीं खाती</string>
+    <string name="recordings_watch_capture">रिकॉर्डिंग से देखें</string>
+    <string name="recordings_watch_capture_detail">लोकल रिकॉर्डिंग शुरू होते समय लाइव प्लेबैक कुछ देर के लिए रुकेगा। प्लेयर से बाहर निकलने पर भी रिकॉर्डिंग जारी रहेगी।</string>
+    <string name="settings_target_unavailable">यह सेटिंग अब उपलब्ध नहीं है।</string>
     <string name="remote_action_recents">हाल के चैनल</string>
     <string name="remote_action_audio_captions">ऑडियो और कैप्शन</string>
     <string name="remote_action_start_over">शुरू से देखें</string>
@@ -1186,6 +1204,10 @@
     <string name="err_external_insecure_creds">किसी अन्य प्लेयर में क्रेडेंशियल वाली स्ट्रीम खोलने के लिए HTTPS स्रोत उपयोग करें।</string>
     <string name="err_external_unavailable">कोई संगत बाहरी वीडियो प्लेयर उपलब्ध नहीं है।</string>
     <string name="err_external_disclosure_required">इस स्ट्रीम को किसी अन्य ऐप में खोलने से पहले बाहरी प्लेयर सूचना की पुष्टि करें।</string>
+    <string name="settings_afr_subtitle_desktop">Windows पर मॉनिटर की रीफ़्रेश रेट को वीडियो से मिलाएँ। केवल सहज मौजूदा रिज़ॉल्यूशन पर सिर्फ़ रीफ़्रेश रेट बदलता है, और तभी जब मौजूदा रेट से झटके आएँ; हमेशा मिलाएँ हमेशा सबसे नज़दीकी रेट पर बदलता है।</string>
+    <string name="err_external_player_not_found_desktop">कोई mpv या VLC प्लेयर नहीं मिला। इनमें से एक इंस्टॉल करें, या स्ट्रीम का पता कॉपी करके अपने प्लेयर में खोलें।</string>
+    <string name="external_player_copy_url">URL कॉपी करें</string>
+    <string name="external_player_url_copied">स्ट्रीम का पता क्लिपबोर्ड पर कॉपी किया गया। इसमें आपके प्रोवाइडर का लॉगिन हो सकता है।</string>
     <string name="err_sleep_timer_cleared">स्लीप टाइमर साफ़ किया गया</string>
     <string name="err_sleep_timer_set">स्लीप टाइमर %1$d मिनट के लिए सेट किया गया</string>
     <string name="err_sleep_timer_finished">स्लीप टाइमर समाप्त — प्लेबैक बंद किया जा रहा है</string>
@@ -1194,6 +1216,9 @@
     <string name="err_stream_ended_repeatedly">चैनल स्ट्रीम बार-बार समाप्त हुई — अनुपलब्ध</string>
     <string name="err_replay_finished">रीप्ले समाप्त हुआ</string>
     <string name="err_provider_https_stream">अपने प्रदाता से HTTPS स्ट्रीम URL मांगें।</string>
+    <string name="err_stream_target_blocked">यह स्ट्रीम ब्लॉक कर दी गई, क्योंकि इसने किसी निजी नेटवर्क या असुरक्षित पते तक पहुँचने की कोशिश की।</string>
+    <string name="err_drm_unsupported">यह चैनल DRM सुरक्षा का उपयोग करता है जो इस डिवाइस पर समर्थित नहीं है।</string>
+    <string name="err_player_engine_unavailable">वीडियो प्लेयर शुरू नहीं हो सका। Dialbird को फिर से इंस्टॉल करें या सुनिश्चित करें कि एंटीवायरस ने इसकी प्लेयर फ़ाइलों को क्वारंटाइन नहीं किया है।</string>
     <string name="err_http_refused">प्रदाता ने यह चैनल अस्वीकार कर दिया। अपना स्रोत जाँचें या कोई अन्य फ़ीड आज़माएँ।</string>
     <string name="err_http_not_found">प्रदाता अब इस स्ट्रीम को उसके सहेजे गए पते पर सूचीबद्ध नहीं करता। स्रोत रीफ़्रेश करें।</string>
     <string name="err_http_rate_limit">प्रदाता की कनेक्शन या दर सीमा पूरी हो गई है। कोई स्ट्रीम खाली होने पर पुनः प्रयास करें।</string>
@@ -1322,7 +1347,8 @@
     <string name="guide_ctx_backup_choose">बैकअप फ़ीड चुनें</string>
     <string name="guide_ctx_backup_cleared">बैकअप फ़ीड स्वचालित पर रीसेट हो गई।</string>
     <string name="guide_ctx_backup_saved">बैकअप फ़ीड %1$s पर सेट की गई।</string>
-    <string name="guide_ctx_backup_search">बैकअप चैनल खोजें</string>
+    <string name="guide_ctx_backup_search">चैनल या प्रदाता के नाम से खोजें</string>
+    <string name="guide_ctx_backup_provider">प्रदाता</string>
     <string name="onboarding_add_hdhomerun">HDHomeRun OTA जोड़ें</string>
     <string name="player_jump_to_live">लाइव पर जाएँ</string>
     <string name="recordings_ad_jump_min">+%1$d मि. विज्ञापन छोड़ें</string>
@@ -1438,6 +1464,7 @@
     <string name="settings_bg_sync_desktop_subtitle">स्रोत रीफ़्रेश और प्रदाताओं को भेजे जाने वाले यूज़र एजेंट का प्रबंधन करें।</string>
     <string name="settings_bg_sync_enable_title">बैकग्राउंड ऑटो-रिफ्रेश</string>
     <string name="settings_bg_sync_enable_subtitle">Android WorkManager के ज़रिए बैकग्राउंड में स्रोतों को नियमित रूप से रिफ्रेश करें।</string>
+    <string name="settings_bg_sync_enable_subtitle_desktop">Dialbird चलते समय, सिस्टम ट्रे में छिपे होने पर भी, तय अंतराल पर स्रोतों को रिफ्रेश करें।</string>
     <string name="settings_bg_sync_scope_title">बैकग्राउंड रिफ्रेश का दायरा</string>
     <string name="settings_bg_sync_scope_subtitle">केवल EPG गाइड पूरी प्लेलिस्ट दोबारा डाउनलोड किए बिना प्रोग्राम सूची तेज़ी से रिफ्रेश करता है और डेटा बचाता है।</string>
     <string name="settings_bg_sync_scope_full">प्लेलिस्ट, चैनल और EPG</string>
@@ -1570,6 +1597,7 @@
     <string name="err_backup_invalid_json">बैकअप फ़ाइल मान्य JSON नहीं है या असमर्थित संस्करण का उपयोग करती है।</string>
     <string name="err_backup_restore_generic">बैकअप पुनर्स्थापित नहीं किया जा सका। फ़ाइल की जाँच करें और पुनः प्रयास करें।</string>
     <string name="err_limit_autodvr_rules">%1$d Auto-DVR नियमों की अधिकतम सीमा पूरी हो गई है।</string>
+    <string name="dvr_my_teams_none_enabled">अपनी टीमों को ऑटो-रिकॉर्ड करने के लिए मेरी टीमें में कम से कम एक टीम फ़ॉलो करें।</string>
     <string name="err_limit_extra_epg_sources">%1$d अतिरिक्त EPG स्रोतों की अधिकतम सीमा पूरी हो गई है।</string>
     <string name="err_limit_multiview_presets">%1$d Multi-View प्रीसेट की अधिकतम सीमा पूरी हो गई है।</string>
     <string name="settings_extra_epg_host_hidden">डिवाइस पर सुरक्षित रूप से सहेजा गया</string>
@@ -1711,7 +1739,7 @@
     <string name="source_dispatcharr_xc_hint">केवल तब ज़रूरी है जब Dispatcharr उपयोगकर्ता खाता माँगे, जैसे रिमोट एक्सेस के लिए। दोनों दर्ज करें या कोई नहीं।</string>
     <string name="source_dispatcharr_test">कनेक्शन जाँचें</string>
     <string name="source_dispatcharr_testing">जाँच हो रही है…</string>
-    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · %2$d ट्यूनर · %3$d चैनल</string>
+    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · %2$d ट्यूनर की जानकारी मिली · %3$d चैनल</string>
     <string name="source_dispatcharr_test_ok_no_tuners">Dispatcharr %1$s · %2$d चैनल</string>
     <string name="source_dispatcharr_find">नेटवर्क पर खोजें</string>
     <string name="source_dispatcharr_finding">खोज रहे हैं…</string>
@@ -1728,8 +1756,8 @@
     <string name="source_dispatcharr_err_lan_blocked">Dialbird ने इस पते को रोक दिया क्योंकि इसका नाम निजी नेटवर्क पते पर जाता है। इसके बजाय सर्वर का लोकल IP पता डालें, जैसे http://192.168.1.50:9191।</string>
     <string name="source_dispatcharr_err_creds_pair">XC उपयोगकर्ता नाम और पासवर्ड दोनों दर्ज करें, या दोनों खाली छोड़ें।</string>
     <string name="source_dispatcharr_connections_label">एक साथ स्ट्रीम</string>
-    <string name="source_dispatcharr_connections_auto">ऑटो (Dispatcharr से)</string>
-    <string name="source_dispatcharr_connections_auto_n">ऑटो (Dispatcharr से %1$d)</string>
+    <string name="source_dispatcharr_connections_auto">ऐप में कोई सीमा नहीं</string>
+    <string name="source_dispatcharr_connections_hint">स्ट्रीम की उपलब्धता Dispatcharr तय करता है। डिवाइस की प्लेबैक सीमाएँ लागू रहेंगी।</string>
     <string name="source_dispatcharr_managed_note">Dispatcharr द्वारा प्रबंधित</string>
     <string name="source_hdhr_base_hint">पोर्ट और पाथ की अनुमति है, जैसे Dispatcharr के HDHomeRun एमुलेशन के लिए 192.168.1.50:9191/hdhr।</string>
     <string name="source_hdhr_dispatcharr_hint">यह ट्यूनर एक Dispatcharr सर्वर है। Dispatcharr के रूप में कनेक्ट करने से नाम, समूह, लोगो और गाइड सिंक रहते हैं।</string>
@@ -1871,6 +1899,10 @@
     <string name="profiles_delete_confirm_title">प्रोफ़ाइल हटाएँ?</string>
     <string name="profiles_delete_confirm_body">क्या %1$s और इसके स्थानीय पसंदीदा, इतिहास व ऑफ़लाइन डाउनलोड हटाएँ?</string>
     <string name="profiles_pin_invalid">PIN 4 से 8 अंकों का होना चाहिए।</string>
+    <string name="profiles_auth_pin_label">मौजूदा PIN या एडमिन PIN</string>
+    <string name="profiles_auth_pin_body">पुष्टि करने के लिए %1$s का मौजूदा PIN, या अभिभावक या एडमिन PIN दर्ज करें।</string>
+    <string name="profiles_auth_admin_pin_body">इस प्रोफ़ाइल के लिए किड्स मोड बंद करने हेतु अभिभावक या एडमिन PIN दर्ज करें।</string>
+    <string name="profiles_auth_admin_pin_scope_body">इस किड्स प्रोफ़ाइल को अधिक चैनल समूह या देश दिखाने के लिए अभिभावक या एडमिन PIN दर्ज करें।</string>
     <!-- v3.3.0 Player Catch-Up, Diagnostics, Volume Boost, Dual Engine & Intro Skip -->
     <string name="player_go_back_to">पीछे जाएँ…</string>
     <string name="player_go_back_to_title">पीछे जाएँ…</string>

@@ -115,6 +115,7 @@
     <string name="common_back">Back</string>
     <string name="common_done">Done</string>
     <string name="common_save">Save</string>
+    <string name="common_open_file">Open file</string>
     <string name="common_delete">Delete</string>
     <string name="common_edit">Edit</string>
     <string name="common_clear">Clear</string>
@@ -244,6 +245,7 @@
     <string name="onboarding_teams_search_label">Search teams</string>
     <string name="onboarding_teams_all_count">All Teams (%1$d)</string>
     <string name="onboarding_teams_empty">No teams match these filters.</string>
+    <string name="onboarding_sports_data_unavailable">Cities, leagues and teams could not be loaded on this device. You can skip this step; local channels will use the default grouping.</string>
     <string name="onboarding_playlist_prompt_tv">Add a provider here, or pair from your phone.</string>
     <string name="onboarding_playlist_prompt_handheld">Choose an M3U playlist, Xtream Codes account or Stalker portal. You can also add a provider later in Settings.</string>
     <string name="onboarding_add_xtream">+ Xtream Codes</string>
@@ -662,6 +664,8 @@
     <string name="recordings_keep_watching">Keep watching</string>
     <string name="recordings_schedule_action">Schedule</string>
     <string name="recordings_stop_and_record">Stop watching and record</string>
+    <string name="recordings_watch_capture">Watch from the recording</string>
+    <string name="recordings_watch_capture_detail">Live playback will pause briefly while the local recording starts. Exiting the player keeps the recording running.</string>
     <string name="recordings_record_now">Record now</string>
     <string name="recordings_err_future_time">Choose a future date and time.</string>
     <string name="recordings_err_duration_range">Enter a duration from 1 to 720 minutes.</string>
@@ -756,6 +760,7 @@
     <string name="settings_stats_subtitle">Show live video codec, resolution, framerate, bitrate, dropped frames, and buffer telemetry during playback</string>
     <string name="settings_bg_audio_title">Background Live Audio</string>
     <string name="settings_bg_audio_subtitle">Keep live TV audio playing in the background with media notification controls on phone and tablet</string>
+    <string name="settings_bg_audio_subtitle_desktop">Keep live TV audio playing when the window is closed to the system tray.</string>
     <string name="settings_controls_subtitles_title">Controls &amp; Subtitles</string>
     <string name="settings_controls_subtitles_subtitle">Customize TV remote color/long-press buttons and closed caption appearance</string>
     <string name="settings_remote_key_mapping">Remote Control Key Mapping</string>
@@ -996,6 +1001,8 @@
     <string name="parental_card_disabled_sub">Protect Settings and choose which channels and groups require a PIN.</string>
     <string name="parental_restricted_content">Restricted content</string>
     <string name="parental_lock_now">Lock now</string>
+    <string name="settings_parental_idle_relock_title">Auto re-lock when idle</string>
+    <string name="settings_parental_idle_relock_sub">Re-lock Parental Controls and Kids settings after this long without keyboard or mouse input. Video playback counts as activity.</string>
     <string name="parental_turn_off_pin">Turn off PIN</string>
     <string name="parental_set_pin">Set parent PIN</string>
     <string name="parental_biometric_title">Unlock parental controls</string>
@@ -1018,12 +1025,18 @@
     <string name="parental_biometric_not_set_sub">Set up biometrics in Android Settings to enable fingerprint or face unlock.</string>
     <string name="parental_replay_controls_note">Replay controls apply to the library, guide catch-up and Start Over.</string>
     <string name="parental_lock_sports_replays">Lock sports replays</string>
+    <string name="parental_block_adult_title">Block adult content</string>
+    <string name="parental_block_adult_sub">Hide channels, groups and on-demand categories that look adult (such as XXX, 18+ or NSFW) while locked</string>
+    <string name="parental_max_rating_title">Maximum rating</string>
+    <string name="parental_max_rating_sub">While locked, Plex, Jellyfin and on-demand titles rated above this are hidden. Unrated titles are hidden too.</string>
+    <string name="parental_max_rating_off">No limit</string>
     <string name="parental_filter_list">Filter list</string>
     <string name="parental_locked_item">Locked · %1$s</string>
     <string name="parental_allowed_item">Allowed · %1$s</string>
     <string name="parental_already_enabled">Parental controls are already enabled.</string>
     <string name="parental_pin_digit_requirement">Use 4 to 8 digits.</string>
     <string name="parental_incorrect_pin">Incorrect PIN.</string>
+    <string name="parental_store_integrity_failed">Parental Controls data on this computer could not be verified (it was moved, copied from another Windows account or PC, or changed outside Dialbird), so no PIN can unlock it. To reset Parental Controls, close Dialbird, delete parental-prefs.json and remove the parental_store_sealed entry from prefs.json in the Dialbird data folder, then set a new PIN.</string>
     <string name="parental_update_failed">Could not update parental controls.</string>
     <string name="parental_access_required">Parent access is required.</string>
     <string name="parental_access_required_channel">Parent access is required for this channel.</string>
@@ -1059,6 +1072,11 @@
     <string name="remote_action_aspect_ratio">Aspect Ratio</string>
     <string name="remote_action_last_channel">Last Channel</string>
     <string name="remote_action_tv_guide">TV Guide</string>
+    <string name="remote_action_feeds">Alternate feeds</string>
+    <string name="channel_digits_overflow">Enter up to six digits</string>
+    <string name="settings_search_controls">Find a setting</string>
+    <string name="settings_no_results">No visible settings match</string>
+    <string name="settings_target_unavailable">That setting is no longer available.</string>
     <string name="remote_step_select_button">1. Select Remote Button</string>
     <string name="remote_step_select_button_sub">Choose a TV remote shortcut button to remap during playback</string>
     <string name="remote_slot_assigned">%1$s: %2$s</string>
@@ -1200,6 +1218,10 @@
     <string name="err_external_insecure_creds">Use an HTTPS source to open a stream containing credentials in another player.</string>
     <string name="err_external_unavailable">No compatible external video player is available.</string>
     <string name="err_external_disclosure_required">Confirm the external player notice before opening this stream in another app.</string>
+    <string name="settings_afr_subtitle_desktop">Match the monitor refresh rate to the video on Windows. Seamless Only changes only the refresh rate at the current resolution, and only when the current rate would judder; Always Match always switches to the closest rate.</string>
+    <string name="err_external_player_not_found_desktop">No mpv or VLC player was found. Install one, or copy the stream address and open it in your player.</string>
+    <string name="external_player_copy_url">Copy URL</string>
+    <string name="external_player_url_copied">Stream address copied to the clipboard. It may contain your provider login.</string>
     <string name="err_sleep_timer_cleared">Sleep timer cleared</string>
     <string name="err_sleep_timer_set">Sleep timer set for %1$d min</string>
     <string name="err_sleep_timer_finished">Sleep timer finished — stopping playback</string>
@@ -1208,6 +1230,9 @@
     <string name="err_stream_ended_repeatedly">Channel stream ended repeatedly — unavailable</string>
     <string name="err_replay_finished">Replay finished</string>
     <string name="err_provider_https_stream">Ask your provider for an HTTPS stream URL.</string>
+    <string name="err_stream_target_blocked">This stream was blocked because it tried to reach a private-network or unsafe address.</string>
+    <string name="err_drm_unsupported">This channel uses DRM protection that is not supported on this device.</string>
+    <string name="err_player_engine_unavailable">The video player could not start. Reinstall Dialbird or make sure antivirus software has not quarantined its player files.</string>
     <string name="err_http_refused">The provider refused this channel. Check your source or try another feed.</string>
     <string name="err_http_not_found">The provider no longer lists this stream at its saved address. Refresh the source.</string>
     <string name="err_http_rate_limit">Provider connection or rate limit reached. Try again when a stream is free.</string>
@@ -1336,7 +1361,8 @@
     <string name="guide_ctx_backup_choose">Choose Backup Feed</string>
     <string name="guide_ctx_backup_cleared">Backup feed reset to automatic.</string>
     <string name="guide_ctx_backup_saved">Backup feed set to %1$s.</string>
-    <string name="guide_ctx_backup_search">Search backup channels</string>
+    <string name="guide_ctx_backup_search">Search by channel or provider</string>
+    <string name="guide_ctx_backup_provider">Provider</string>
     <string name="onboarding_add_hdhomerun">Add HDHomeRun OTA</string>
     <string name="player_jump_to_live">Jump to Live</string>
     <string name="recordings_ad_jump_min">+%1$dm Ad Jump</string>
@@ -1452,6 +1478,7 @@
     <string name="settings_bg_sync_desktop_subtitle">Manage source refresh and the user agent sent to providers.</string>
     <string name="settings_bg_sync_enable_title">Background Auto-Refresh</string>
     <string name="settings_bg_sync_enable_subtitle">Periodically refresh sources in the background via Android WorkManager.</string>
+    <string name="settings_bg_sync_enable_subtitle_desktop">Refresh sources on schedule while Dialbird is running, including when it is hidden in the system tray.</string>
     <string name="settings_bg_sync_scope_title">Background Refresh Scope</string>
     <string name="settings_bg_sync_scope_subtitle">EPG Guide Only skips full playlist re-downloads to refresh program listings faster and use less data.</string>
     <string name="settings_bg_sync_scope_full">Playlists, Channels &amp; EPG</string>
@@ -1584,6 +1611,7 @@
     <string name="err_backup_invalid_json">Backup file is not valid JSON or uses an unsupported version.</string>
     <string name="err_backup_restore_generic">Could not restore backup. Check the file and try again.</string>
     <string name="err_limit_autodvr_rules">Maximum of %1$d Auto-DVR rules reached.</string>
+    <string name="dvr_my_teams_none_enabled">Follow at least one team in My Teams to auto-record your teams.</string>
     <string name="err_limit_extra_epg_sources">Maximum of %1$d extra EPG sources reached.</string>
     <string name="err_limit_multiview_presets">Maximum of %1$d Multi-View presets reached.</string>
     <string name="settings_extra_epg_host_hidden">Saved securely on device</string>
@@ -1725,7 +1753,7 @@
     <string name="source_dispatcharr_xc_hint">Only needed when Dispatcharr requires a user account, for example for remote access. Enter both or neither.</string>
     <string name="source_dispatcharr_test">Test connection</string>
     <string name="source_dispatcharr_testing">Testing…</string>
-    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · %2$d tuners · %3$d channels</string>
+    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · %2$d tuners reported · %3$d channels</string>
     <string name="source_dispatcharr_test_ok_no_tuners">Dispatcharr %1$s · %2$d channels</string>
     <string name="source_dispatcharr_find">Find on network</string>
     <string name="source_dispatcharr_finding">Searching…</string>
@@ -1742,8 +1770,8 @@
     <string name="source_dispatcharr_err_lan_blocked">Dialbird blocked this address because its name resolves to a private network address. Enter the server's local IP address instead, e.g. http://192.168.1.50:9191.</string>
     <string name="source_dispatcharr_err_creds_pair">Enter both the XC username and password, or leave both blank.</string>
     <string name="source_dispatcharr_connections_label">Simultaneous streams</string>
-    <string name="source_dispatcharr_connections_auto">Auto (from Dispatcharr)</string>
-    <string name="source_dispatcharr_connections_auto_n">Auto (%1$d from Dispatcharr)</string>
+    <string name="source_dispatcharr_connections_auto">No app limit</string>
+    <string name="source_dispatcharr_connections_hint">Dispatcharr controls stream availability. Device playback limits still apply.</string>
     <string name="source_dispatcharr_managed_note">Managed by Dispatcharr</string>
     <string name="source_hdhr_base_hint">A port and path are allowed, e.g. 192.168.1.50:9191/hdhr for Dispatcharr's HDHomeRun emulation.</string>
     <string name="source_hdhr_dispatcharr_hint">This tuner is a Dispatcharr server. Connecting as Dispatcharr keeps names, groups, logos and the guide in sync.</string>
@@ -1885,6 +1913,10 @@
     <string name="profiles_delete_confirm_title">Delete profile?</string>
     <string name="profiles_delete_confirm_body">Remove %1$s and its local favorites, watch history, and offline downloads?</string>
     <string name="profiles_pin_invalid">PIN must be 4 to 8 digits.</string>
+    <string name="profiles_auth_pin_label">Current PIN or admin PIN</string>
+    <string name="profiles_auth_pin_body">Enter the current PIN for %1$s, or the parent or admin PIN, to confirm.</string>
+    <string name="profiles_auth_admin_pin_body">Enter the parent or admin PIN to turn off Kids Mode for this profile.</string>
+    <string name="profiles_auth_admin_pin_scope_body">Enter the parent or admin PIN to let this Kids profile see more channel groups or countries.</string>
     <!-- v3.3.0 Player Catch-Up, Diagnostics, Volume Boost, Dual Engine & Intro Skip -->
     <string name="player_go_back_to">Go Back To…</string>
     <string name="player_go_back_to_title">Go Back To…</string>

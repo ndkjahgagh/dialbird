@@ -7,6 +7,7 @@ import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
+import com.dialbird.app.data.config.PlexSubtitlePolicy
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
@@ -20,7 +21,8 @@ import kotlinx.coroutines.CancellationException
  *    strictly asserting `videoDecision == "copy"`, failing closed with [PlexForceDirectStreamRejectedException])
  * 4. `AUTO` (`LAN_SMB` -> `LAN_HTTP` Direct Play -> `TAILSCALE` Direct Play -> `WAN` Direct Play if within
  *    `remoteMaxBitrateKbps` -> `FORCE_DIRECT_STREAM` -> `CONTROLLED_TRANSCODE`)
- * 5. `CONTROLLED_TRANSCODE` (explicit bitrate/QSV cap, `subtitles=none`, `autoAdjustQuality=0`, client-side subtitles)
+ * 5. `CONTROLLED_TRANSCODE` (client-side subtitles unless an explicitly selected forced track
+ *    is allowed by policy and the server confirms a burn decision)
  */
 class PlexPlaybackPlanner(
     private val transcodeDecisionFetcher: suspend (decisionUrl: String, headers: Map<String, String>, allowPrivateLan: Boolean) -> PlexTranscodeDecision,
@@ -62,6 +64,7 @@ class PlexPlaybackPlanner(
         playbackId: String = PlatformCrypto.generateUuid(),
         deviceCapabilities: DeviceCapabilitySnapshot? = null,
         ffmpegAudioAvailable: Boolean = true,
+        subtitlePolicy: PlexSubtitlePolicy = PlexSubtitlePolicy.CLIENT_SIDE_NEVER_BURN,
     ): PlexPlaybackPlan {
         // 1. Offline completed file -> zero network
         val offlinePath = localOfflinePath?.trim().orEmpty()
@@ -76,7 +79,9 @@ class PlexPlaybackPlanner(
                 primaryUrl = offlinePath,
                 isDirectPlay = true,
                 isOffline = true,
-                externalSubtitles = offlineExternalSubtitles,
+                externalSubtitles = applySubtitleSelection(offlineExternalSubtitles, selectedSubtitleStreamId),
+                explicitSubtitleSelection = selectedSubtitleStreamId != null,
+                explicitAudioSelection = selectedAudioStreamId != null,
                 selectedAudioStreamId = selectedAudioStreamId,
                 selectedSubtitleStreamId = selectedSubtitleStreamId,
                 bitrateKbps = offlineMedia?.bitrateKbps ?: 0,
@@ -106,7 +111,6 @@ class PlexPlaybackPlanner(
             deviceName = deviceName,
             playbackId = playbackId,
         )
-        val clientSubtitles = buildClientSideSubtitles(baseUrl, mediaPart, token)
         val directHttpUrl = PlexClient.buildDirectFileUrl(baseUrl, mediaPart.key, token)
         val smbTarget = if (activeRoute.tier == PlexRouteTier.LAN_SMB) {
             PlexEndpointRacer.resolveSmbTarget(config, baseUrl, mediaPart.file)
@@ -121,9 +125,17 @@ class PlexPlaybackPlanner(
         val effectiveAudioStreamId = selectedAudioStreamId
             ?: mediaPart.streams.firstOrNull { it.isAudio && it.selected }?.id
         val effectiveSubtitleStreamId = selectedSubtitleStreamId
-            ?: mediaPart.streams.firstOrNull { it.isSubtitle && it.selected }?.id
+            ?: mediaPart.streams.firstOrNull { it.isSubtitle && it.selected && it.id > 0L }?.id
+        val clientSubtitles = if (effectiveSubtitleStreamId == 0L) emptyList() else {
+            applySubtitleSelection(buildClientSideSubtitles(baseUrl, mediaPart, token), effectiveSubtitleStreamId)
+        }
+        // A server default or a forced flag alone must never change the video stream.
+        val forcedBurnStreamId = selectedSubtitleStreamId?.takeIf { id ->
+            id > 0L && subtitlePolicy == PlexSubtitlePolicy.ALLOW_BURN_IF_FORCED &&
+                mediaPart.streams.any { it.id == id && it.isSubtitle && it.forced }
+        }
 
-        return when (requestedMode) {
+        val plan = when (requestedMode) {
             PlexPlaybackMode.FORCE_DIRECT_PLAY -> buildDirectPlayPlan(
                 item = item,
                 route = activeRoute,
@@ -170,6 +182,7 @@ class PlexPlaybackPlanner(
             )
 
             PlexPlaybackMode.CONTROLLED_TRANSCODE -> buildControlledTranscodePlan(
+                forcedBurnStreamId = forcedBurnStreamId,
                 deviceCapabilities = deviceCapabilities,
                 ffmpegAudioAvailable = ffmpegAudioAvailable,
                 config = config,
@@ -196,6 +209,7 @@ class PlexPlaybackPlanner(
             )
 
             PlexPlaybackMode.AUTO -> planAuto(
+                forcedBurnStreamId = forcedBurnStreamId,
                 deviceCapabilities = deviceCapabilities,
                 ffmpegAudioAvailable = ffmpegAudioAvailable,
                 config = config,
@@ -225,9 +239,14 @@ class PlexPlaybackPlanner(
                 playbackId = playbackId,
             )
         }
+        return plan.copy(
+            explicitSubtitleSelection = selectedSubtitleStreamId != null,
+            explicitAudioSelection = selectedAudioStreamId != null,
+        )
     }
 
     private suspend fun planAuto(
+        forcedBurnStreamId: Long?,
         config: PlexConfig,
         item: PlexMediaItem,
         route: PlexEndpointProbeResult,
@@ -348,6 +367,7 @@ class PlexPlaybackPlanner(
         }
 
         return buildControlledTranscodePlan(
+            forcedBurnStreamId = forcedBurnStreamId,
             deviceCapabilities = deviceCapabilities,
             ffmpegAudioAvailable = ffmpegAudioAvailable,
             config = config,
@@ -518,6 +538,7 @@ class PlexPlaybackPlanner(
     }
 
     private suspend fun buildControlledTranscodePlan(
+        forcedBurnStreamId: Long?,
         config: PlexConfig,
         item: PlexMediaItem,
         route: PlexEndpointProbeResult,
@@ -565,6 +586,7 @@ class PlexPlaybackPlanner(
             directStream = true,
             maxVideoBitrateKbps = targetBitrateKbps,
             controlledTranscode = true,
+            forcedBurnStreamId = forcedBurnStreamId,
             audioStreamId = selectedAudioStreamId,
             mediaIndex = mediaIndex,
             partIndex = partIndex,
@@ -579,6 +601,11 @@ class PlexPlaybackPlanner(
             failOpen = true,
         )
 
+        // Keep rendering locally if the server rejects the request or no decision is available.
+        val confirmedBurn = forcedBurnStreamId?.takeIf {
+            decision != null && decision.generalDecisionCode < 2000 &&
+                decision.subtitleDecision.equals("burn", ignoreCase = true)
+        }
         val startUrl = PlexClient.buildTranscodeStartUrl(
             deviceCapabilities = deviceCapabilities,
             ffmpegAudioAvailable = ffmpegAudioAvailable,
@@ -591,6 +618,7 @@ class PlexPlaybackPlanner(
             directStream = true,
             maxVideoBitrateKbps = targetBitrateKbps,
             controlledTranscode = true,
+            forcedBurnStreamId = confirmedBurn,
             audioStreamId = selectedAudioStreamId,
             mediaIndex = mediaIndex,
             partIndex = partIndex,
@@ -611,7 +639,8 @@ class PlexPlaybackPlanner(
             apiBaseUrl = baseUrl,
             token = token,
             isTranscode = true,
-            externalSubtitles = clientSubtitles,
+            subtitlesBurnedIn = confirmedBurn != null,
+            externalSubtitles = if (confirmedBurn == null) clientSubtitles else emptyList(),
             selectedAudioStreamId = selectedAudioStreamId,
             selectedSubtitleStreamId = selectedSubtitleStreamId,
             bitrateKbps = decision?.bitrateKbps?.takeIf { it in 1..targetBitrateKbps } ?: targetBitrateKbps,
@@ -647,8 +676,10 @@ class PlexPlaybackPlanner(
         failOpen: Boolean = true,
         deviceCapabilities: DeviceCapabilitySnapshot? = null,
         ffmpegAudioAvailable: Boolean = true,
+        forcedBurnStreamId: Long? = null,
     ): PlexTranscodeDecision? {
         val decisionUrl = PlexClient.buildTranscodeDecisionUrl(
+            forcedBurnStreamId = forcedBurnStreamId,
             deviceCapabilities = deviceCapabilities,
             ffmpegAudioAvailable = ffmpegAudioAvailable,
             baseUrl = baseUrl,
@@ -707,6 +738,15 @@ class PlexPlaybackPlanner(
         return 0 to 0
     }
 
+    private fun applySubtitleSelection(
+        subtitles: List<PlexExternalSubtitle>,
+        streamId: Long?,
+    ): List<PlexExternalSubtitle> = when (streamId) {
+        null -> subtitles
+        0L -> emptyList()
+        else -> subtitles.map { it.copy(isDefault = it.streamId == streamId) }
+    }
+
     private fun buildClientSideSubtitles(
         baseUrl: String,
         part: PlexMediaPart,
@@ -718,12 +758,14 @@ class PlexPlaybackPlanner(
                 PlexExternalSubtitle(
                     streamId = st.id,
                     language = st.language,
-                    languageCode = st.languageCode,
-                    displayTitle = st.displayTitle.ifBlank { st.extendedDisplayTitle }.ifBlank { st.language.ifBlank { st.codec.uppercase() } },
+                    languageCode = st.languageCode.ifBlank { st.languageTag },
+                    displayTitle = st.displayTitle.ifBlank { st.extendedDisplayTitle }.ifBlank { st.title }
+                        .ifBlank { st.language.ifBlank { st.codec.uppercase() } },
                     codec = st.codec,
                     url = PlexClient.buildSubtitleStreamUrl(baseUrl, st.key, token, codec = st.codec),
                     isDefault = st.default,
                     isForced = st.forced,
+                    isHearingImpaired = st.hearingImpaired,
                 )
             }
 

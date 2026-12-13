@@ -9,12 +9,20 @@ import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.detectDesktopOs
+import com.dialbird.app.data.net.DialbirdIpUtils
 import com.dialbird.app.data.net.LanHostAddressPolicy
+import com.dialbird.app.data.net.MulticastScope
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.player.AudioOutputMode
 import com.dialbird.app.player.BroadcastLoudnessMode
+import com.dialbird.app.player.DrmPlaybackConfig
+import com.dialbird.app.player.DrmScheme
 import com.dialbird.app.player.MediaTrackOption
+import com.dialbird.app.player.MpvTrackList
+import com.dialbird.app.player.AudioOutput
+import com.dialbird.app.player.RadioProgress
+import com.dialbird.app.player.MpvRenderSample
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.PlayerEngineConfig
@@ -58,13 +66,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Dns
 import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ColorType
 import org.jetbrains.skia.Data
@@ -72,7 +78,9 @@ import org.jetbrains.skia.Image
 import org.jetbrains.skia.ImageInfo
 import java.io.File
 import java.lang.ref.Reference
+import java.net.InetAddress
 import java.net.URI
+import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -167,6 +175,9 @@ data class SlotRenderFrame(
 ) {
     private val refCount = AtomicInteger(1)
 
+    // Identity, not a slot number: a released slot can be recreated with the same generation.
+    internal var outputOwner: Any? = null
+
     @Transient
     internal var releaseHook: (() -> Unit)? = null
 
@@ -218,6 +229,10 @@ class LibMpvPlaybackEngine(
 
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
+
+    /** Test-only hook invoked before libmpv is loaded/created, used to simulate native load or init failures. */
+    @Volatile
+    internal var nativeInitHookForTest: (() -> Unit)? = null
     private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
     override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
 
@@ -232,10 +247,10 @@ class LibMpvPlaybackEngine(
     }
 
     private val slotPlayers = ConcurrentHashMap<Int, MpvSlotPlayer>()
+    private val focusedSurfaces = ConcurrentHashMap<Int, Int>()
     private val frameFlows = ConcurrentHashMap<Int, MutableStateFlow<SlotRenderFrame?>>()
     private val nativeWidPreferredFlows = ConcurrentHashMap<Int, MutableStateFlow<Boolean>>()
     private val hdrWhiteLevelFlows = ConcurrentHashMap<Int, MutableStateFlow<Bt2408WhiteLevelMetadata>>()
-    private val trackJson = Json { ignoreUnknownKeys = true }
 
     @Volatile
     private var focusedAudioSlotId: Int = 0
@@ -336,7 +351,15 @@ class LibMpvPlaybackEngine(
                 .onSuccess { return existing }
         }
         val target = File(paths.cacheDir, "dialbird-ca-bundle.pem")
-        val result = DesktopCaBundleExporter.exportDefaultCaBundle(target)
+        val result = try {
+            DesktopCaBundleExporter.exportDefaultCaBundle(target)
+        } catch (t: Throwable) {
+            java.util.logging.Logger.getLogger("com.dialbird.app.tls")
+                .log(java.util.logging.Level.WARNING, "TLS CA bundle export failed (${t.javaClass.simpleName}: ${t.message})", t)
+            throw t
+        }
+        java.util.logging.Logger.getLogger("com.dialbird.app.tls")
+            .info("TLS CA bundle exported for libmpv: ${result.certificateCount} certificates")
         cachedCaBundleFile = result.pemFile
         result.pemFile
     }
@@ -378,6 +401,17 @@ class LibMpvPlaybackEngine(
         slotPlayers[slotId]?.updateViewportSize(widthPx, heightPx)
     }
 
+    internal fun setVideoSurfaceFocused(slotId: Int, focused: Boolean) {
+        focusedSurfaces.compute(slotId) { _, count ->
+            ((count ?: 0) + if (focused) 1 else -1).takeIf { it > 0 }
+        }
+        slotPlayers[slotId]?.interruptVideoObservation()
+    }
+
+    internal fun onVideoFrameDrawn(slotId: Int, frame: SlotRenderFrame) {
+        slotPlayers[slotId]?.onFrameDrawn(frame)
+    }
+
     @Volatile
     private var defaultSlotVolume: Float = 1.0f
 
@@ -386,6 +420,13 @@ class LibMpvPlaybackEngine(
     }
 
     fun getSlotMute(slotId: Int): Boolean = slotPlayers[slotId]?.userMuted ?: false
+
+    /**
+     * True when [slotId] would actually be heard: not user-muted, volume above zero and, in multi-view, the focused
+     * audio tile (the same rule that drives mpv's effective `mute`). Provider-capacity pre-emption uses it to prefer
+     * taking a silent tile's connection over the one the user is listening to.
+     */
+    fun isSlotEffectivelyAudible(slotId: Int): Boolean = slotPlayers[slotId]?.isEffectivelyAudible() ?: false
 
     fun setSlotMute(slotId: Int, muted: Boolean) {
         slotPlayers[slotId]?.setUserMuted(muted)
@@ -428,6 +469,11 @@ class LibMpvPlaybackEngine(
         override fun stop() = Unit
     }
 
+    override fun mediaBytesRead(slotId: Int, prepGen: Long): Long? {
+        if (_slots.value[slotId]?.prepGen != prepGen) return null
+        return slotPlayers[slotId]?.mediaBytesRead()
+    }
+
     override fun acquireSlot(slotId: Int): PlayerSlotHandle {
         if (engineReleased.get()) return ReleasedSlotHandle(slotId)
         val slot = slotPlayers.computeIfAbsent(slotId) { id ->
@@ -462,6 +508,15 @@ class LibMpvPlaybackEngine(
             runCatching { it.onPoolChanged() }
             runCatching { it.onPlaybackActivityChanged() }
         }
+    }
+
+    /**
+     * D-06: stops [slotId] and surfaces [errorCode]/[message] to listeners (used when a DVR capture pre-empts a live
+     * viewer, or when the provider's connection limit is already in use). No-op for unknown or released slots.
+     */
+    fun failSlot(slotId: Int, channelId: String?, errorCode: PlaybackErrorCode, message: String) {
+        if (engineReleased.get()) return
+        slotPlayers[slotId]?.failWithCode(channelId, errorCode, message)
     }
 
     override fun supportsSoftwareVideoDecoder(): Boolean = true
@@ -537,6 +592,8 @@ class LibMpvPlaybackEngine(
         val fpsFloat: Float,
         val aspect: Float,
         val classified: ClassifiedStreamFormats,
+        val displayWidth: Int = width,
+        val displayHeight: Int = height,
     )
 
     private inner class RasterPoolSlot(
@@ -595,6 +652,8 @@ class LibMpvPlaybackEngine(
 
         @Volatile
         private var activeProxySessionUrl: String? = null
+
+        fun mediaBytesRead(): Long? = activeProxySessionUrl?.let { playbackProxy?.mediaBytesRead(it) }
 
         private val activeSubtitleProxySessionUrls = CopyOnWriteArrayList<String>()
 
@@ -685,6 +744,14 @@ class LibMpvPlaybackEngine(
         @Volatile
         private var nativeVideoH: Int = 0
 
+        // Display (aspect-corrected, square-pixel) size used for the offscreen render target, so anamorphic
+        // SD/HDV frames are not letterboxed by mpv inside a storage-ratio FBO and then re-fitted by Compose.
+        @Volatile
+        private var displayVideoW: Int = 0
+
+        @Volatile
+        private var displayVideoH: Int = 0
+
         @Volatile
         private var cachedPositionMs: Long = 0L
 
@@ -696,6 +763,22 @@ class LibMpvPlaybackEngine(
 
         @Volatile
         private var firstFrameSeenForGen: Long = -1L
+
+        private val videoProgress = DesktopVideoProgress()
+        private val observationEpoch = AtomicLong()
+        @Volatile private var videoOutputOwner = Any()
+        @Volatile private var lastDrawnFrame = -1L
+        @Volatile private var videoTrackGen = -1L
+        @Volatile private var playingGen = -1L
+        @Volatile private var coreIdle = true
+
+        fun interruptVideoObservation() {
+            observationEpoch.incrementAndGet()
+        }
+
+        fun onFrameDrawn(frame: SlotRenderFrame) {
+            if (frame.outputOwner === videoOutputOwner) lastDrawnFrame = frame.frameNumber
+        }
 
         @Volatile
         private var pendingSmbFallbackUrl: String? = null
@@ -736,7 +819,7 @@ class LibMpvPlaybackEngine(
         }
         private val swStrideMem = Memory(8)
         private val fboMem = Memory(16)
-        private val flipYMem = Memory(4).apply { setInt(0, 1) }
+        private val flipYMem = Memory(4).apply { setInt(0, FBO_READBACK_FLIP_Y) }
 
         private fun slotDiskCacheDir(): File = File(File(paths.cacheDir, cacheSubdirName), "slot-$slotId")
 
@@ -748,6 +831,7 @@ class LibMpvPlaybackEngine(
 
         fun attachNativeWindow(hwnd: Long) {
             if (released.get() || hwnd == 0L) return
+            if (attachedNativeWid != hwnd) interruptVideoObservation()
             val shouldReinit = synchronized(surfaceAttachLock) {
                 val changed = attachedNativeWid != hwnd
                 attachedNativeWid = hwnd
@@ -764,6 +848,7 @@ class LibMpvPlaybackEngine(
             val didDetach = synchronized(surfaceAttachLock) {
                 if (expectedHwnd != 0L && attachedNativeWid != expectedHwnd) return@synchronized false
                 if (attachedNativeWid == 0L) return@synchronized false
+                interruptVideoObservation()
                 attachedNativeWid = 0L
                 attachedNativeWidFlow.value = 0L
                 mpvPtr != null && initializedInWidMode
@@ -831,6 +916,7 @@ class LibMpvPlaybackEngine(
                     if (currentWantWid == initializedInWidMode) return mpvPtr
                     teardownMpvInstanceLocked()
                 }
+                nativeInitHookForTest?.invoke()
                 val caBundleFile = runCatching { ensureCaBundleExported() }.getOrNull()
                 val api = LibMpvNative.api
                 val handle = api.mpv_create() ?: throw IllegalStateException("mpv_create returned null")
@@ -1111,14 +1197,6 @@ class LibMpvPlaybackEngine(
             val lastStepAt = lastWasapiStepAtMs.get()
             if (lastStepAt != WASAPI_STEP_TIME_UNSET && nowMs - lastStepAt < WASAPI_STEP_DEBOUNCE_MS) return
             if (!wasapiStepPending.compareAndSet(false, true)) return
-            val step = wasapiFallbackStep.incrementAndGet()
-            val next = nextWasapiExclusiveFallbackStep(step)
-            if (next == null) {
-                wasapiStepPending.set(false)
-                return
-            }
-            lastWasapiStepAtMs.set(nowMs)
-            val (channels, exclusive) = next
             val gen = openGeneration.get()
             val enqueued = commandDispatcher.enqueue {
                 try {
@@ -1126,6 +1204,13 @@ class LibMpvPlaybackEngine(
                     synchronized(handleLifecycleLock) {
                         val liveMpv = mpvPtr ?: return@synchronized
                         if (released.get() || openGeneration.get() != gen || liveMpv != mpv) return@synchronized
+                        val step = wasapiStepAfterFailure(
+                            current = wasapiFallbackStep.get(),
+                            codec = LibMpvNative.getStringProp(liveMpv, "audio-codec-name"),
+                            passthrough = LibMpvNative.getStringProp(liveMpv, "audio-spdif"),
+                        ) ?: return@synchronized
+                        val (channels, exclusive) = nextWasapiExclusiveFallbackStep(step) ?: return@synchronized
+                        wasapiFallbackStep.set(step)
                         val api = LibMpvNative.api
                         api.mpv_set_property_string(liveMpv, "audio-exclusive", if (exclusive) "yes" else "no")
                         api.mpv_set_property_string(liveMpv, "audio-channels", channels)
@@ -1157,10 +1242,106 @@ class LibMpvPlaybackEngine(
             }
         }
 
+        private fun ownsOutput(gen: Long): Boolean =
+            gen > 0 && gen == loadedOpenGen && gen == openGeneration.get() &&
+                !released.get() && !engineReleased.get() && slotPlayers[slotId] === this
+
+        private fun refreshSelectedVideo(mpv: Pointer, gen: Long) {
+            if (!ownsOutput(gen)) return
+            val active = withLiveMpvResult(mpv) {
+                LibMpvNative.getFlagProp(it, "vo-configured") == true &&
+                    (LibMpvNative.getIntProp(it, "current-tracks/video/id") ?: 0L) > 0 &&
+                    LibMpvNative.getFlagProp(it, "current-tracks/video/image") == false &&
+                    LibMpvNative.getFlagProp(it, "current-tracks/video/albumart") != true
+            } ?: return
+            if (ownsOutput(gen)) videoTrackGen = if (active) gen else -1L
+        }
+
+        private fun recordFirstVideoOutput(gen: Long) {
+            if (firstFrameSeenForGen == gen || videoTrackGen != gen || nativeVideoW <= 0 || nativeVideoH <= 0) return
+            val request = synchronized(openGenerationLock) {
+                if (!ownsOutput(gen) || firstFrameSeenForGen == gen || renderPaused ||
+                    _slots.value[slotId]?.status != SlotPlaybackStatus.READY
+                ) return
+                val request = currentRequest ?: return
+                firstFrameSeenForGen = gen
+                updateSlotState(slotId) { it.copy(firstFrameRendered = true, isConnecting = false, isRadio = false) }
+                request
+            }
+            dispatchListeners {
+                if (ownsOutput(gen) && currentRequest === request) it.onFirstVideoFrame(slotId, request.url)
+            }
+        }
+
+        private fun observingOutput(gen: Long, epoch: Long): Boolean {
+            if (!ownsOutput(gen) || epoch != observationEpoch.get() || playingGen != gen) return false
+            val state = _slots.value[slotId] ?: return false
+            return state.canObserveLiveVideo(
+                visible = focusedSurfaces.containsKey(slotId) && (!initializedInWidMode || attachedNativeWid != 0L),
+                activeVideo = videoTrackGen == gen && firstFrameSeenForGen == gen,
+                interrupted = coreIdle || isPausedState || renderPaused || backgroundAudioOnly || wasPausedForCache,
+            )
+        }
+
+        @Volatile private var audioOnlyGen = -1L
+        private val radioProgress = RadioProgress()
+
+        private fun sampleRadio(mpv: Pointer, gen: Long) {
+            val state = _slots.value[slotId] ?: return
+            if (audioOnlyGen != gen || !state.isLive || state.isRadio || state.firstFrameRendered || !ownsOutput(gen)) return
+            val trackId = state.audioTracks.firstOrNull { it.isSelected }?.trackId.orEmpty()
+            val playing = playingGen == gen && state.isPlaying && !state.isBuffering && !coreIdle && !isPausedState
+            val clock = if (playing) withLiveMpvResult(mpv) {
+                if (LibMpvNative.getStringProp(it, "current-ao").let { ao -> ao.isNullOrBlank() || ao == "null" }) null
+                else LibMpvNative.getDoubleProp(it, "audio-pts")
+            } else null
+            if (radioProgress.sample(gen, trackId, true, clock)) {
+                synchronized(openGenerationLock) {
+                    if (ownsOutput(gen) && playingGen == gen && audioOnlyGen == gen) {
+                        updateSlotState(slotId) { if (it.isPlaying && !it.firstFrameRendered) it.copy(isRadio = true) else it }
+                    }
+                }
+            }
+        }
+
+        private fun sampleVideoOutput(mpv: Pointer, nowMs: Long) {
+            val gen = openGeneration.get()
+            val epoch = observationEpoch.get()
+            val request = currentRequest ?: return
+            val channel = currentConfig.channelId
+            val frame = when {
+                !observingOutput(gen, epoch) -> null
+                initializedInWidMode -> MpvRenderSample.freshToken(withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "vo-passes") })
+                else -> lastDrawnFrame.takeIf { it >= 0L }
+            }
+            val tile = currentConfig.isMultiView
+            if (!videoProgress.sample(nowMs, channel, epoch, frame, if (tile) gen else null)) return
+            engineScope.launch {
+                if (!observingOutput(gen, epoch) || currentRequest !== request || mpvPtr !== mpv) return@launch
+                if (!initializedInWidMode && frame != lastDrawnFrame) return@launch
+                listeners.forEach { listener ->
+                    if (ownsOutput(gen)) runCatching { listener.onVideoStall(slotId, channel) }
+                }
+                // The controller owns a tile's common retry and standby budget.
+                if (tile) return@launch
+                // Reuse this slot and its existing provider lease. A user tune or stop wins the CAS.
+                if (observingOutput(gen, epoch)) {
+                    openInternal(request, currentConfig.copy(playWhenReady = true), expectedOpenGen = gen)
+                }
+            }
+        }
+
         private fun startEventLoop(mpv: Pointer, stopFlag: AtomicBoolean) {
             val thread = Thread {
                 val api = LibMpvNative.api
+                var nextSampleMs = Long.MIN_VALUE
                 while (!released.get() && !stopFlag.get() && mpvPtr == mpv) {
+                    val nowMs = System.nanoTime() / 1_000_000L
+                    if (nowMs >= nextSampleMs) {
+                        nextSampleMs = nowMs + 1_000L
+                        sampleRadio(mpv, openGeneration.get())
+                        sampleVideoOutput(mpv, nowMs)
+                    }
                     val ev = api.mpv_wait_event(mpv, 0.25) ?: continue
                     if (released.get() || stopFlag.get() || mpvPtr !== mpv) break
                     val eid = ev.event_id
@@ -1174,7 +1355,7 @@ class LibMpvPlaybackEngine(
                                 parseHttpStatusFromMpvLog(msgText)?.let { code ->
                                     lastObservedHttpError.set(openGeneration.get() to code)
                                 }
-                                if (isWasapiExclusiveFormatFailureLog(msgText)) {
+                                if (isWasapiExclusiveFormatFailureLog(msgText, log?.prefix)) {
                                     attemptWasapiExclusiveStepDown(mpv)
                                 }
                             }
@@ -1198,16 +1379,7 @@ class LibMpvPlaybackEngine(
                                 it.onPlaybackStatusChanged(slotId, SlotPlaybackStatus.READY)
                                 it.onPlaybackActivityChanged()
                             }
-                            if (initializedInWidMode) {
-                                syncVideoDimensions(mpv)
-                                if (firstFrameSeenForGen != gen && !released.get()) {
-                                    firstFrameSeenForGen = gen
-                                    val streamUrl = currentRequest?.url.orEmpty()
-                                    updateSlotState(slotId) { st -> st.copy(firstFrameRendered = true, isConnecting = false) }
-                                    dispatchListeners { it.onFirstVideoFrame(slotId, streamUrl) }
-                                }
-                            } else if (firstFrameSeenForGen != gen && !released.get()) {
-                                // Also emit frame/ready even on audio-only or before first frame so status advances cleanly.
+                            if (!initializedInWidMode && firstFrameSeenForGen != gen && !released.get()) {
                                 renderSignal.set(true)
                                 if (!submitToRenderThread(::drainRenderSignal)) {
                                     renderSignal.set(false)
@@ -1215,17 +1387,25 @@ class LibMpvPlaybackEngine(
                             }
                         }
                         LibMpvNative.MPV_EVENT_VIDEO_RECONFIG -> {
+                            interruptVideoObservation()
+                            refreshSelectedVideo(mpv, openGeneration.get())
                             syncVideoDimensions(mpv)
                             if (isPausedState) {
                                 triggerPausedFrameDrain()
                             }
                         }
                         LibMpvNative.MPV_EVENT_SEEK -> {
+                            playingGen = -1L
+                            interruptVideoObservation()
                             if (isPausedState) {
                                 triggerPausedFrameDrain()
                             }
                         }
                         LibMpvNative.MPV_EVENT_PLAYBACK_RESTART -> {
+                            val gen = openGeneration.get()
+                            if (!ownsOutput(gen)) continue
+                            playingGen = gen
+                            refreshSelectedVideo(mpv, gen)
                             updateSlotState(slotId) { st ->
                                 st.copy(
                                     isBuffering = false,
@@ -1233,11 +1413,21 @@ class LibMpvPlaybackEngine(
                                     status = if (st.hasMediaItem) SlotPlaybackStatus.READY else st.status,
                                 )
                             }
+                            if (initializedInWidMode && attachedNativeWid != 0L && videoTrackGen == gen) {
+                                syncVideoDimensions(mpv)
+                                // Playback restarted with a selected output frame, not merely an opened file.
+                                if (withLiveMpvResult(mpv) {
+                                        LibMpvNative.getFlagProp(it, "video-frame-info/interlaced")
+                                    } != null
+                                ) recordFirstVideoOutput(gen)
+                            }
                             if (isPausedState) {
                                 triggerPausedFrameDrain()
                             }
                         }
                         LibMpvNative.MPV_EVENT_END_FILE -> {
+                            playingGen = -1L
+                            interruptVideoObservation()
                             val endFile = ev.data?.let { MpvEventEndFile(it) }
                             val reason = endFile?.reason ?: 0
                             val err = endFile?.error ?: 0
@@ -1276,7 +1466,14 @@ class LibMpvPlaybackEngine(
                                     }
                                     continue
                                 }
-                                val httpCode = lastObservedHttpError.get()?.takeIf { it.first == gen }?.second
+                                val logHttpCode = lastObservedHttpError.get()?.takeIf { it.first == gen }?.second
+                                // The origin-bound proxy answers its own policy/transport failures with 403/502; ask it
+                                // whether the status mpv saw came from the provider or from the proxy itself.
+                                val proxyFailure = activeProxySessionUrl?.let { proxyUrl ->
+                                    runCatching { playbackProxy?.lastFailureForSession(proxyUrl) }.getOrNull()
+                                }
+                                val attribution = attributeProxiedPlaybackError(logHttpCode, proxyFailure)
+                                val httpCode = attribution.httpStatusCode
                                 val baseMsg = if (err < 0) {
                                     withLiveMpvResult(mpv) { api.mpv_error_string(err) } ?: "Playback error"
                                 } else {
@@ -1293,7 +1490,7 @@ class LibMpvPlaybackEngine(
                                                 isPlaying = false,
                                                 isBuffering = false,
                                                 isConnecting = false,
-                                                errorCode = PlaybackErrorCode.UNAVAILABLE,
+                                                errorCode = attribution.errorCode,
                                                 errorMessage = errMsg,
                                             )
                                         }
@@ -1301,16 +1498,24 @@ class LibMpvPlaybackEngine(
                                     }
                                 }
                                 if (committedError) {
-                                    // Surface the underlying HTTP status without fabricating a TRANSPORT_BLOCKED block,
-                                    // so DialbirdStore's failover circuit breaker and HTTP recovery hints run consistently.
+                                    // Surface the provider's HTTP status (and Retry-After) so DialbirdStore's failover circuit
+                                    // breaker and HTTP recovery hints run consistently; proxy-made failures are reported as
+                                    // network (no status) or as a TRANSPORT_BLOCKED policy block, never as a provider 403/502.
                                     val evt = SlotErrorEvent(
-                                        errorCode = PlaybackErrorCode.UNAVAILABLE,
+                                        errorCode = attribution.errorCode,
                                         rawErrorCode = err,
                                         localizedMessage = errMsg,
                                         httpStatusCode = httpCode,
-                                        transportErrorMessage = null,
+                                        retryAfterHeader = attribution.retryAfterHeader,
+                                        isTransientTransportError = proxyFailure?.proxyKind ==
+                                            OriginBoundPlaybackProxy.ProxyFailureKind.UPSTREAM_UNREACHABLE,
+                                        emptyHttpResponse = proxyFailure == null && httpCode == null &&
+                                            activeProxySessionUrl?.let { playbackProxy?.emptyHttpResponse(it) } == true,
+                                        transportErrorMessage = attribution.transportErrorMessage,
+                                        isBlockedByNetworkPolicy = attribution.isBlockedByNetworkPolicy,
                                     )
                                     dispatchListeners {
+                                        if (openGeneration.get() != gen || currentRequest !== savedReq) return@dispatchListeners
                                         it.onSlotError(slotId, evt)
                                         it.onPlaybackStatusChanged(slotId, SlotPlaybackStatus.ERROR)
                                     }
@@ -1332,6 +1537,7 @@ class LibMpvPlaybackEngine(
                                 }
                                 if (committedEnd) {
                                     dispatchListeners {
+                                        if (openGeneration.get() != eventGen || currentRequest !== savedReq) return@dispatchListeners
                                         it.onPlaybackStatusChanged(slotId, SlotPlaybackStatus.ENDED)
                                         it.onStreamEnded(slotId)
                                         it.onPlaybackActivityChanged()
@@ -1361,6 +1567,7 @@ class LibMpvPlaybackEngine(
             when (name) {
                 "pause" -> if (prop.format == LibMpvNative.MPV_FORMAT_FLAG) {
                     val paused = data.getInt(0) != 0
+                    if (isPausedState != paused) interruptVideoObservation()
                     isPausedState = paused
                     offscreenGl?.setImmediateReadbackMode(paused)
                     updateSlotState(slotId) { st -> st.copy(playWhenReady = !paused, isPlaying = !paused && !st.isBuffering && st.hasMediaItem) }
@@ -1370,17 +1577,30 @@ class LibMpvPlaybackEngine(
                     }
                 }
                 "paused-for-cache", "core-idle" -> if (prop.format == LibMpvNative.MPV_FORMAT_FLAG) {
-                    val bufFlag = withLiveMpvResult(mpv) { LibMpvNative.getIntProp(it, "paused-for-cache") == 1L } ?: return
+                    if (name == "core-idle") {
+                        coreIdle = data.getInt(0) != 0
+                        if (coreIdle) interruptVideoObservation()
+                    }
+                    val bufFlag = withLiveMpvResult(mpv) { LibMpvNative.getFlagProp(it, "paused-for-cache") } ?: return
                     val prevBuf = wasPausedForCache
                     wasPausedForCache = bufFlag
                     if (!prevBuf && bufFlag && firstFrameSeenForGen == openGeneration.get()) {
                         rebufferCounter.incrementAndGet()
                     }
-                    updateSlotState(slotId) { st ->
-                        st.copy(
-                            isBuffering = bufFlag,
-                            isPlaying = st.playWhenReady && !bufFlag && st.hasMediaItem,
-                        )
+                    val isEdge = prevBuf != bufFlag
+                    if (isEdge) interruptVideoObservation()
+                    updateSlotState(slotId) { st -> applyCacheBufferingChange(st, bufFlag, isEdge) }
+                    if (isEdge) {
+                        // Mid-stream rebuffer edges must reach DialbirdStore (spinner + stall watchdog), matching
+                        // AndroidMpvPlaybackEngine. The status is re-read at dispatch time because listener
+                        // dispatch is asynchronous and rapid BUFFERING/READY edges could otherwise arrive reordered.
+                        dispatchListeners { listener ->
+                            val cur = _slots.value[slotId]
+                            if (cur != null && isCacheBufferingDispatchable(cur)) {
+                                listener.onPlaybackStatusChanged(slotId, cur.status)
+                            }
+                            listener.onPlaybackActivityChanged()
+                        }
                     }
                     if (prevBuf && !bufFlag) {
                         triggerPausedFrameDrain()
@@ -1482,9 +1702,18 @@ class LibMpvPlaybackEngine(
                     ?.takeIf { it > 0.1f }
                     ?: (w.toFloat() / h.toFloat())
                 val classified = readClassifiedStreamFormatsLocked(liveMpv, aspect)
-                VideoDimensionsSnapshot(w, h, fpsFloat, aspect, classified)
+                val (dispW, dispH) = computeDisplayVideoSize(
+                    storageW = w,
+                    storageH = h,
+                    displayAspect = aspect,
+                    dwidth = LibMpvNative.getIntProp(liveMpv, "dwidth")?.toInt(),
+                    dheight = LibMpvNative.getIntProp(liveMpv, "dheight")?.toInt(),
+                )
+                VideoDimensionsSnapshot(w, h, fpsFloat, aspect, classified, dispW, dispH)
             } ?: return
 
+            displayVideoW = snap.displayWidth
+            displayVideoH = snap.displayHeight
             nativeVideoW = snap.width
             nativeVideoH = snap.height
             val classified = snap.classified
@@ -1542,8 +1771,9 @@ class LibMpvPlaybackEngine(
         }
 
         private fun refreshTracksFromMpv(mpv: Pointer) {
-            val raw = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "track-list") } ?: return
-            val arr: JsonArray = runCatching { trackJson.parseToJsonElement(raw).jsonArray }.getOrNull() ?: return
+            val arr = withLiveMpvResult(mpv) { handle ->
+                MpvTrackList.read { name -> LibMpvNative.getStringProp(handle, name) }
+            } ?: return
             val audioOpts = ArrayList<MediaTrackOption>()
             val subOpts = ArrayList<MediaTrackOption>()
             for ((idx, el) in arr.withIndex()) {
@@ -1575,6 +1805,7 @@ class LibMpvPlaybackEngine(
                             mimeType = codec,
                             isDefault = isDefault,
                             trackId = id.toString(),
+                            streamIndex = obj["ff-index"]?.jsonPrimitive?.intOrNull,
                         ),
                     )
                     "sub" -> subOpts.add(
@@ -1590,16 +1821,25 @@ class LibMpvPlaybackEngine(
                             mimeType = codec,
                             isDefault = isDefault,
                             trackId = id.toString(),
+                            isForced = obj["forced"]?.jsonPrimitive?.booleanOrNull == true,
+                            isHearingImpaired = obj["hearing-impaired"]?.jsonPrimitive?.booleanOrNull == true,
+                            isExternal = obj["external"]?.jsonPrimitive?.booleanOrNull == true,
+                            streamIndex = obj["ff-index"]?.jsonPrimitive?.intOrNull,
                         ),
                     )
                 }
             }
-            updateSlotState(slotId) { st -> st.copy(audioTracks = audioOpts, subtitleTracks = subOpts) }
+            val subtitles = MpvTrackList.attachSidecarRoles(subOpts, currentConfig.activeSubtitles)
+            val audioOnly = MpvTrackList.audioOnly(arr)
+            audioOnlyGen = if (audioOnly) openGeneration.get() else -1L
+            updateSlotState(slotId) { st ->
+                st.copy(audioTracks = audioOpts, subtitleTracks = subtitles, isRadio = st.isRadio && audioOnly)
+            }
             dispatchListeners { it.onTracksChanged(slotId) }
         }
 
         private fun applyQueuedExternalSubtitles(mpv: Pointer, expectedGen: Long) {
-            val subs = currentConfig.externalSubtitles
+            val subs = currentConfig.activeSubtitles
             if (subs.isEmpty()) return
             val req = currentRequest
             val mainVerifiedLocal = currentMainIsVerifiedLocal
@@ -1627,11 +1867,11 @@ class LibMpvPlaybackEngine(
                             continue
                         }
                         val subOrigin = OriginBoundPlaybackProxy.OriginKey.fromUrl(rawSubUrl)
-                        val subHeaders = if (mainOrigin != null && subOrigin == mainOrigin) {
-                            baseHeaders
-                        } else {
-                            StreamUrlResolver.stripSensitiveAuthHeaders(baseHeaders)
-                        }
+                        val subHeaders = OriginBoundPlaybackProxy.externalSubtitleSessionHeaders(
+                            mainHeaders = baseHeaders,
+                            mainOrigin = mainOrigin,
+                            subtitleOrigin = subOrigin,
+                        )
                         val proxy = runCatching { getOrCreatePlaybackProxy() }.getOrNull() ?: continue
                         val proxiedSubUrl = runCatching {
                             proxy.registerExternalSubtitleSession(
@@ -1680,18 +1920,15 @@ class LibMpvPlaybackEngine(
         }
 
         private fun chooseRenderTargetSize(): Pair<Int, Int> {
-            val vw = viewportW.coerceIn(160, 3840)
-            val vh = viewportH.coerceIn(90, 2160)
-            val nw = nativeVideoW
-            val nh = nativeVideoH
-            if (nw <= 0 || nh <= 0) return vw to vh
-            // Scale smoothly to fit inside viewport while capping Multi-View tiles so 4 streams stay lock-free.
-            val capW = if (currentConfig.isMultiView) minOf(vw, 1280) else minOf(vw, 3840)
-            val capH = if (currentConfig.isMultiView) minOf(vh, 720) else minOf(vh, 2160)
-            val scale = minOf(capW.toFloat() / nw.toFloat(), capH.toFloat() / nh.toFloat(), 1f)
-            val targetW = ((nw * scale).roundToInt()).coerceAtLeast(64) and 0x7FFFFFFE // even width
-            val targetH = ((nh * scale).roundToInt()).coerceAtLeast(64) and 0x7FFFFFFE
-            return targetW to targetH
+            val dw = displayVideoW
+            val dh = displayVideoH
+            return computeRenderTargetSize(
+                viewportW = viewportW,
+                viewportH = viewportH,
+                videoW = if (dw > 0 && dh > 0) dw else nativeVideoW,
+                videoH = if (dw > 0 && dh > 0) dh else nativeVideoH,
+                isMultiView = currentConfig.isMultiView,
+            )
         }
 
         private fun createRasterSlot(w: Int, h: Int): RasterPoolSlot {
@@ -1767,6 +2004,9 @@ class LibMpvPlaybackEngine(
             renderSignal.set(false)
             val forceRedraw = forceRedrawPending
             forceRedrawPending = false
+            val gen = openGeneration.get()
+            val owner = videoOutputOwner
+            val hasFrame: Boolean
             val api = LibMpvNative.api
             var renderedWidth = 0
             var renderedHeight = 0
@@ -1779,7 +2019,7 @@ class LibMpvPlaybackEngine(
                 if (released.get() || renderPaused || initializedInWidMode) return
                 val rCtx = renderCtxPtr ?: return
                 val flags = api.mpv_render_context_update(rCtx)
-                val hasFrame = (flags and LibMpvNative.MPV_RENDER_UPDATE_FRAME) != 0L
+                hasFrame = (flags and LibMpvNative.MPV_RENDER_UPDATE_FRAME) != 0L
                 if (!hasFrame && !(forceRedraw && nativeVideoW > 0)) return
 
                 val (w, h) = chooseRenderTargetSize()
@@ -1859,25 +2099,31 @@ class LibMpvPlaybackEngine(
                     }
                 }
             }
-            if (released.get()) {
-                frame.release()
-                return
+            val videoFrame = hasFrame && videoTrackGen == gen
+            synchronized(openGenerationLock) {
+                if (!ownsOutput(gen) || videoOutputOwner !== owner) {
+                    frame.release()
+                    return
+                }
+                if (videoFrame) frame.outputOwner = owner
+                publishRenderFrame(frame)
             }
-            publishRenderFrame(frame)
-
-            val gen = openGeneration.get()
-            if (firstFrameSeenForGen != gen && nativeVideoW > 0 && nativeVideoH > 0) {
-                firstFrameSeenForGen = gen
-                val streamUrl = currentRequest?.url.orEmpty()
-                updateSlotState(slotId) { st -> st.copy(firstFrameRendered = true, isConnecting = false) }
-                dispatchListeners { it.onFirstVideoFrame(slotId, streamUrl) }
-            }
+            if (videoFrame) recordFirstVideoOutput(gen)
         }
 
-        private fun emitOpenError(channelId: String, message: String) {
+        private fun emitOpenError(
+            channelId: String,
+            message: String,
+            drmUnsupported: Boolean = false,
+            engineUnavailable: Boolean = false,
+            engineLibraryUnavailable: Boolean = false,
+        ) {
             val evt = SlotErrorEvent(
                 errorCode = PlaybackErrorCode.UNAVAILABLE,
                 localizedMessage = message,
+                isDrmUnsupported = drmUnsupported,
+                isEngineUnavailable = engineUnavailable,
+                isEngineLibraryUnavailable = engineUnavailable && engineLibraryUnavailable,
             )
             updateSlotState(slotId) {
                 it.copy(
@@ -1890,6 +2136,33 @@ class LibMpvPlaybackEngine(
             dispatchListeners {
                 it.onSlotError(slotId, evt)
                 it.onPlaybackStatusChanged(slotId, SlotPlaybackStatus.ERROR)
+            }
+        }
+
+        /**
+         * D-06: stops this slot and reports [errorCode] the way Android's `failActiveHolder` does, so the store shows
+         * the reason (recording hand-off or provider connection limit) instead of retrying the stream.
+         */
+        fun failWithCode(channelId: String?, errorCode: PlaybackErrorCode, message: String) {
+            if (released.get()) return
+            stop()
+            updateSlotState(slotId) {
+                it.copy(
+                    channelId = channelId ?: it.channelId,
+                    status = SlotPlaybackStatus.ERROR,
+                    playWhenReady = false,
+                    isPlaying = false,
+                    isBuffering = false,
+                    isConnecting = false,
+                    errorCode = errorCode,
+                    errorMessage = message,
+                )
+            }
+            val evt = SlotErrorEvent(errorCode = errorCode, localizedMessage = message)
+            dispatchListeners {
+                it.onPlaybackStatusChanged(slotId, SlotPlaybackStatus.ERROR)
+                it.onSlotError(slotId, evt)
+                it.onStreamUnavailable(slotId, errorCode, message)
             }
         }
 
@@ -2026,6 +2299,12 @@ class LibMpvPlaybackEngine(
                     emitOpenError(config.channelId, "Blocked playback URL scheme.")
                     return@withLock
                 }
+                val drmPlan = resolveDesktopDrmPlan(resolvedReq.drmConfig)
+                if (drmPlan is DesktopDrmPlan.Unsupported) {
+                    emitOpenError(config.channelId, "DRM not supported on Desktop (${drmPlan.reason}).", drmUnsupported = true)
+                    return@withLock
+                }
+                val drmDemuxerLavfOpts = (drmPlan as? DesktopDrmPlan.ClearKey)?.demuxerLavfOptions.orEmpty()
                 val smbFallbackUrl = extractSmbFallbackHeader(resolvedReq.headers)
                 if (smbFallbackUrl != null && !isAllowedPlaybackUrl(smbFallbackUrl, isVerifiedLocalFile = false)) {
                     emitOpenError(config.channelId, "Blocked fallback playback URL scheme.")
@@ -2096,11 +2375,10 @@ class LibMpvPlaybackEngine(
                     loadTargetUrl.startsWith("https://", ignoreCase = true)
                 val scheme = SCHEME_PREFIX_RE.find(loadTargetUrl)?.groupValues?.get(1)?.lowercase(Locale.ROOT)
                 if (scheme in NATIVE_NETWORK_SCHEMES) {
-                    val authority = runCatching { URI(loadTargetUrl).rawAuthority }.getOrNull()
-                    val endpoint = authority?.takeUnless { '@' in it }?.let { "http://$it/".toParsedHttpUrlOrNull() }
-                    val allowed = endpoint != null && OriginBoundPlaybackProxy.isAllowedTargetUrl(
-                        endpoint.toString(), resolvedReq.allowPrivateLan, allowLoopback = false,
-                    ) && withContext(Dispatchers.IO) { OriginBoundPlaybackProxy.isDnsZoneAllowed(endpoint, resolvedReq.allowPrivateLan) }
+                    val allowed = withContext(Dispatchers.IO) {
+                        isAllowedNativeNetworkTarget(loadTargetUrl, resolvedReq.allowPrivateLan)
+                    }
+                    if (released.get() || openGeneration.get() != gen) return@withLock
                     if (!allowed) {
                         emitOpenError(config.channelId, "Blocked network playback target.")
                         return@withLock
@@ -2141,13 +2419,30 @@ class LibMpvPlaybackEngine(
                     if (released.get() || openGeneration.get() != gen) return@withLock
                 }
 
-                val mpv = withContext(Dispatchers.IO) { ensureInitialized(isMultiView = config.isMultiView) }
+                val mpv = try {
+                    withContext(Dispatchers.IO) { ensureInitialized(isMultiView = config.isMultiView) }
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    // libmpv load (missing/quarantined/non-LGPL DLL), mpv_create/mpv_initialize or render-context
+                    // init failures must surface as a slot error instead of escaping to the caller's dispatcher.
+                    if (released.get() || openGeneration.get() != gen) return@withLock
+                    emitOpenError(
+                        config.channelId,
+                        describeEngineInitFailure(t, LibMpvNative.lastLoadDiagnostic),
+                        engineUnavailable = true,
+                        // Only a library that cannot be loaded raises the persistent D-25 status; mpv_create,
+                        // mpv_initialize or render-context failures of this instance stay a per-slot error.
+                        engineLibraryUnavailable = isEngineLibraryLoadFailure(t),
+                    )
+                    return@withLock
+                }
                 if (released.get() || openGeneration.get() != gen || mpv == null) return@withLock
 
                 unregisterAllProxySessions()
                 val effectiveLoadUrl: String
                 val effectiveMpvHeaders: Map<String, String>
-                val effectiveLavfOpts: String
+                val verifyHostLavfOpt: String
                 if (isHttpTarget) {
                     val proxy = getOrCreatePlaybackProxy()
                     val proxiedUrl = runCatching {
@@ -2165,16 +2460,27 @@ class LibMpvPlaybackEngine(
                     activeProxySessionUrl = proxiedUrl
                     effectiveLoadUrl = proxiedUrl
                     effectiveMpvHeaders = emptyMap()
-                    effectiveLavfOpts = ""
+                    verifyHostLavfOpt = ""
                 } else {
                     effectiveLoadUrl = loadTargetUrl
                     effectiveMpvHeaders = emptyMap()
-                    effectiveLavfOpts = if (!verifyHost.isNullOrBlank()) {
+                    verifyHostLavfOpt = if (!verifyHost.isNullOrBlank()) {
                         "verifyhost=${LibMpvNative.stripCrlfAndControl(verifyHost)}"
                     } else {
                         ""
                     }
                 }
+                // Per-target FFmpeg protocol_whitelist (stream + demuxer level), merged with the ClearKey options, so
+                // a manifest or redirect can never make FFmpeg open file:/concat:/subfile: or an unexpected transport.
+                val protocolWhitelist = ffmpegProtocolWhitelist(effectiveLoadUrl, isVerifiedLocalFile = targetVerifiedLocal)
+                val effectiveLavfOpts = joinLavfOptions(
+                    verifyHostLavfOpt,
+                    protocolWhitelistLavfOption(ffmpegStreamProtocolWhitelist(protocolWhitelist)),
+                )
+                val effectiveDemuxerLavfOpts = joinLavfOptions(
+                    protocolWhitelistLavfOption(protocolWhitelist),
+                    drmDemuxerLavfOpts,
+                )
 
                 val clampedGain = config.engineConfig.clampedAudioGainPercent
                 val stateCommitted = synchronized(openGenerationLock) {
@@ -2190,8 +2496,15 @@ class LibMpvPlaybackEngine(
                         pendingSmbFallbackResumePosMs = nextPendingSmbFallbackResumePosMs
 
                         firstFrameSeenForGen = -1L
+                        interruptVideoObservation()
+                        videoOutputOwner = Any()
+                        lastDrawnFrame = -1L
+                        videoTrackGen = -1L
+                        playingGen = -1L
                         nativeVideoW = 0
                         nativeVideoH = 0
+                        displayVideoW = 0
+                        displayVideoH = 0
                         cachedPositionMs = 0L
                         cachedDurationMs = 0L
                         rebufferCounter.set(0)
@@ -2260,6 +2573,9 @@ class LibMpvPlaybackEngine(
                         for (key in RUNTIME_NETWORK_OPTION_KEYS) {
                             api.mpv_set_property_string(mpv, key, runtimeNetworkOpts[key] ?: "")
                         }
+                        // Always replaced as a whole so ClearKey material never leaks into the next channel's demuxer
+                        // and the previous target's protocol whitelist never carries over.
+                        api.mpv_set_property_string(mpv, "demuxer-lavf-o", effectiveDemuxerLavfOpts)
                         applyDecoderModeLocked(mpv, config.videoDecoderOverride ?: config.engineConfig.videoDecoderMode)
                         applyEngineConfigLocked(mpv, config.engineConfig, config.isLive)
                         applyAspectModeLocked(mpv, latestAspectMode)
@@ -2277,6 +2593,7 @@ class LibMpvPlaybackEngine(
                         }
 
                         loadedOpenGen = gen
+                        config.mpvSubtitleSelection?.let { sid -> api.mpv_set_property_string(mpv, "sid", sid) }
                         LibMpvNative.command(mpv, "loadfile", effectiveLoadUrl, "replace")
                     }
                 }
@@ -2428,9 +2745,16 @@ class LibMpvPlaybackEngine(
             LibMpvNative.setDoubleProp(mpv, "audio-delay", delayMs / 1000.0)
         }
 
+        fun isEffectivelyAudible(): Boolean = isAudibleSlot(
+            userMuted = userMuted,
+            userVolume = userVolume,
+            isMultiView = currentConfig.isMultiView,
+            slotId = slotId,
+            focusedAudioSlotId = focusedAudioSlotId,
+        )
+
         private fun syncEffectiveAudioMuteLocked(mpv: Pointer) {
-            val isMultiView = currentConfig.isMultiView
-            val effectiveMute = userMuted || userVolume <= 0.001f || (isMultiView && slotId != focusedAudioSlotId)
+            val effectiveMute = !isEffectivelyAudible()
             LibMpvNative.setFlagProp(mpv, "mute", effectiveMute)
             val effectiveVolume = (userVolume.coerceIn(0f, 1.5f) * audioGainPercent.toDouble())
                 .coerceIn(0.0, PlaybackConstants.MAX_AUDIO_GAIN_PERCENT.toDouble())
@@ -2445,6 +2769,7 @@ class LibMpvPlaybackEngine(
         }
 
         fun setVideoRenderPaused(paused: Boolean) {
+            if (renderPaused != paused) interruptVideoObservation()
             renderPaused = paused
         }
 
@@ -2547,6 +2872,7 @@ class LibMpvPlaybackEngine(
         }
 
         override fun pause() {
+            interruptVideoObservation()
             val gen = openGeneration.get()
             withLiveMpv(expectedGen = gen) { mpv -> LibMpvNative.setFlagProp(mpv, "pause", true) }
         }
@@ -2556,6 +2882,7 @@ class LibMpvPlaybackEngine(
         }
 
         override fun seekTo(positionMs: Long) {
+            interruptVideoObservation()
             val gen = openGeneration.get()
             val secs = String.format(Locale.US, "%.3f", positionMs.coerceAtLeast(0L) / 1000.0)
             withLiveMpv(expectedGen = gen) { mpv ->
@@ -2590,6 +2917,8 @@ class LibMpvPlaybackEngine(
                 cachedBufferSec = 0.0
                 nativeVideoW = 0
                 nativeVideoH = 0
+                displayVideoW = 0
+                displayVideoH = 0
                 firstFrameSeenForGen = -1L
                 wasPausedForCache = false
                 forceRedrawPending = false
@@ -2712,12 +3041,14 @@ class LibMpvPlaybackEngine(
             } else {
                 "SW (${activeRenderMode.name})"
             }
-            val audioPathSuffix = when {
-                aoFmt.startsWith("spdif") || "iec61937" in aoFmt -> " · IEC61937"
-                currentConfig.engineConfig.audioOutputMode == AudioOutputMode.SOFTWARE_PCM -> " · FFmpeg 7.1 LPCM"
-                else -> ""
-            }
-            val decLabel = baseDecLabel + audioPathSuffix
+            val currentAo = LibMpvNative.getStringProp(mpv, "current-ao")
+            val audioOutput = if (ownsOutput(playingGen) && !currentAo.isNullOrBlank() && currentAo != "null") {
+                AudioOutput.mpv(
+                    aoFmt,
+                    LibMpvNative.getIntProp(mpv, "audio-out-params/channel-count")?.toInt(),
+                    LibMpvNative.getIntProp(mpv, "audio-out-params/samplerate")?.toInt(),
+                )
+            } else null
             val classified = readClassifiedStreamFormatsLocked(mpv, aspect)
             val slotState = slots.value[slotId]
             val effectiveHdr = classified.hdrFormat.takeIf { it != "SDR" } ?: (slotState?.hdrFormat ?: "SDR")
@@ -2737,7 +3068,8 @@ class LibMpvPlaybackEngine(
                 audioSampleRateHz = aRate,
                 bufferedDurationMs = bufMs,
                 droppedFrames = drops,
-                decoderMode = decLabel,
+                decoderMode = baseDecLabel,
+                audioOutput = audioOutput,
                 isLive = currentConfig.isLive,
                 playbackSpeed = currentSpeed,
                 hdrFormat = effectiveHdr,
@@ -2992,6 +3324,24 @@ class LibMpvPlaybackEngine(
 
     companion object {
         const val BACKEND_NAME = "libmpv"
+
+        /**
+         * `MPV_RENDER_PARAM_FLIP_Y` for the offscreen FBO + `glReadPixels` readback path (Win32 WGL, Linux EGL,
+         * macOS CGL via [GlFboPboPipeline]). mpv's unflipped output puts the top video row at FBO row 0, and
+         * `glReadPixels(0, 0, w, h)` returns rows from y = 0 upward, so 0 yields the top-down BGRA rows Skia's
+         * raster expects. 1 is only right for drawing straight to a default (window) framebuffer; on this path it
+         * produced upside-down video. The `sw` fallback writes top-down rows itself and takes no flip parameter.
+         */
+        internal const val FBO_READBACK_FLIP_Y = 0
+
+        /** mpv's effective-mute rule: a multi-view tile is only heard while it owns the focused audio slot. */
+        internal fun isAudibleSlot(
+            userMuted: Boolean,
+            userVolume: Float,
+            isMultiView: Boolean,
+            slotId: Int,
+            focusedAudioSlotId: Int,
+        ): Boolean = !(userMuted || userVolume <= 0.001f || (isMultiView && slotId != focusedAudioSlotId))
         const val PLEX_SMB_FALLBACK_URL_HEADER = "X-Dialbird-Smb-Fallback-Url"
         const val WASAPI_AUDIO_CATEGORY = "AudioCategory_Media"
         const val WASAPI_AUDIO_CATEGORY_ID = 11
@@ -3044,11 +3394,19 @@ class LibMpvPlaybackEngine(
             "video-params/scene-max-g" to LibMpvNative.MPV_FORMAT_DOUBLE,
             "video-params/scene-max-b" to LibMpvNative.MPV_FORMAT_DOUBLE,
             "video-codec" to LibMpvNative.MPV_FORMAT_STRING,
+            // D-29: display size / aspect can change mid-stream (DVB 4:3 <-> 16:9 SAR switch) without the storage
+            // width/height changing; observing them resizes the offscreen surface to the new display aspect.
+            "dwidth" to LibMpvNative.MPV_FORMAT_INT64,
+            "dheight" to LibMpvNative.MPV_FORMAT_INT64,
+            "video-params/aspect" to LibMpvNative.MPV_FORMAT_DOUBLE,
         )
 
         internal val VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES: Set<String> = setOf(
             "width",
             "height",
+            "dwidth",
+            "dheight",
+            "video-params/aspect",
             "estimated-vf-fps",
             "video-params/colormatrix",
             "video-params/primaries",
@@ -3077,6 +3435,182 @@ class LibMpvPlaybackEngine(
         )
 
         private val NATIVE_NETWORK_SCHEMES = ALLOWED_REMOTE_PLAYBACK_SCHEMES - setOf("http", "https", "smb", "plexsmb")
+        private val MULTICAST_CAPABLE_SCHEMES = setOf("udp", "rtp")
+        private val HEX_128_BIT_KEY_RE = Regex("^[0-9a-fA-F]{32}$")
+
+        /**
+         * SSRF gate for non-HTTP network targets handed directly to libmpv/FFmpeg (`udp`, `rtp`, `rtsp`,
+         * `rtmp`, `srt`, ...), mirroring Android `MpvStreamSecurity`:
+         * - userinfo (`rtsp://user:pass@cam.lan/`, VLC-style `udp://@239.1.1.1:1234`) is stripped before
+         *   validating the host instead of rejecting the URL;
+         * - `udp`/`rtp` literal multicast groups (IPv4 224.0.0.0/4, IPv6 ff00::/8) skip the unicast host/DNS
+         *   checks (multicast is blocked for HTTP by design, but is the transport of ISP IPTV) when they are
+         *   routed groups; local-network scopes (see [classifyMulticastScope]) are treated like private LAN and
+         *   need `allowPrivateLan`, and node/interface-local scopes are always rejected (like loopback);
+         * - every other host must pass the HTTP host policy and DNS-zone policy (`allowPrivateLan` aware).
+         */
+        internal fun isAllowedNativeNetworkTarget(
+            rawUrl: String,
+            allowPrivateLan: Boolean,
+            dns: Dns = OriginBoundPlaybackProxy.guardedDns,
+        ): Boolean {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty() || trimmed.any { it.code < 0x20 || it == '\u007F' || it == '\\' }) return false
+            val schemeSep = trimmed.indexOf("://")
+            if (schemeSep <= 0) return false
+            val scheme = trimmed.substring(0, schemeSep).lowercase(Locale.ROOT)
+            if (scheme !in NATIVE_NETWORK_SCHEMES) return false
+            val afterScheme = trimmed.substring(schemeSep + 3)
+            val authority = runCatching { URI(trimmed).rawAuthority }.getOrNull()
+                ?: afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+            val hostPort = authority.substringAfterLast('@')
+            val host: String
+            val portText: String
+            if (hostPort.startsWith("[")) {
+                val close = hostPort.indexOf(']')
+                if (close <= 1) return false
+                host = hostPort.substring(1, close)
+                val rest = hostPort.substring(close + 1)
+                if (rest.isNotEmpty() && !rest.startsWith(":")) return false
+                portText = rest.removePrefix(":")
+            } else {
+                if (hostPort.count { it == ':' } > 1) return false
+                host = hostPort.substringBefore(':')
+                portText = hostPort.substringAfter(':', "")
+            }
+            if (host.isBlank()) return false
+            if (portText.isNotEmpty() && (portText.length > 5 || !portText.all { it in '0'..'9' } || portText.toInt() !in 1..65535)) {
+                return false
+            }
+            if (scheme in MULTICAST_CAPABLE_SCHEMES) {
+                val literal = DialbirdIpUtils.parseIpLiteralBytes(host)
+                    ?.let { bytes -> runCatching { InetAddress.getByAddress(bytes) }.getOrNull() }
+                if (literal?.isMulticastAddress == true) {
+                    return DialbirdIpUtils.isMulticastScopeAllowed(classifyMulticastScope(literal.address), allowPrivateLan)
+                }
+            }
+            val bracketedHost = if (':' in host) "[$host]" else host
+            val portSuffix = if (portText.isNotEmpty()) ":$portText" else ""
+            val endpoint = "http://$bracketedHost$portSuffix/".toParsedHttpUrlOrNull() ?: return false
+            if (!OriginBoundPlaybackProxy.isAllowedTargetUrl(endpoint.toString(), allowPrivateLan, allowLoopback = false)) {
+                return false
+            }
+            return OriginBoundPlaybackProxy.isDnsZoneAllowed(endpoint, allowPrivateLan, dns)
+        }
+
+        /** Shared with Android `MpvStreamSecurity` (see [DialbirdIpUtils.classifyMulticastScope]). */
+        internal fun classifyMulticastScope(address: ByteArray): MulticastScope =
+            DialbirdIpUtils.classifyMulticastScope(address)
+
+        /** Desktop (libmpv/FFmpeg) handling decided for a request's [DrmPlaybackConfig]. */
+        internal sealed class DesktopDrmPlan {
+            /** No DRM: play normally. */
+            data object None : DesktopDrmPlan()
+
+            /** Static ClearKey (CENC) keys passed to FFmpeg's MP4/DASH demuxers via `demuxer-lavf-o`. */
+            class ClearKey(val demuxerLavfOptions: String) : DesktopDrmPlan() {
+                override fun toString(): String = "ClearKey([redacted])"
+            }
+
+            /** Widevine, license-server ClearKey or malformed key material: cannot be played on Desktop. */
+            data class Unsupported(val reason: String) : DesktopDrmPlan()
+        }
+
+        /**
+         * Maps a resolved [DrmPlaybackConfig] onto what libmpv can do on Desktop. Only static ClearKey
+         * `kid:key` pairs are playable (FFmpeg CENC decryption); Widevine and license-server ClearKey need a
+         * CDM/license exchange that libmpv does not have, so they are reported as unsupported instead of
+         * failing later with a generic decode error.
+         */
+        internal fun resolveDesktopDrmPlan(drm: DrmPlaybackConfig?): DesktopDrmPlan {
+            if (drm == null || drm.scheme == DrmScheme.NONE) return DesktopDrmPlan.None
+            return when (drm.scheme) {
+                DrmScheme.NONE -> DesktopDrmPlan.None
+                DrmScheme.WIDEVINE -> DesktopDrmPlan.Unsupported("Widevine")
+                DrmScheme.CLEARKEY -> {
+                    if (drm.clearKeyPairs.isEmpty()) {
+                        DesktopDrmPlan.Unsupported("ClearKey license server")
+                    } else {
+                        val keys = drm.clearKeyPairs.entries.map { (kid, key) ->
+                            normalizeClearKeyHex(kid) to normalizeClearKeyHex(key)
+                        }
+                        if (keys.any { it.first == null || it.second == null }) {
+                            DesktopDrmPlan.Unsupported("invalid ClearKey key material")
+                        } else {
+                            DesktopDrmPlan.ClearKey(buildClearKeyDemuxerLavfOptions(keys.map { it.first!! to it.second!! }))
+                        }
+                    }
+                }
+            }
+        }
+
+        /**
+         * `decryption_key` (MP4/fMP4 demuxer) and `cenc_decryption_key` (DASH demuxer) take a single hex key;
+         * `decryption_keys` (KID-indexed, newer FFmpeg) is added for multi-key streams. FFmpeg ignores
+         * options a demuxer does not define, so the union is safe across builds.
+         */
+        internal fun buildClearKeyDemuxerLavfOptions(kidKeyHexPairs: List<Pair<String, String>>): String {
+            require(kidKeyHexPairs.isNotEmpty())
+            val firstKey = kidKeyHexPairs.first().second
+            val opts = mutableListOf("decryption_key=$firstKey", "cenc_decryption_key=$firstKey")
+            if (kidKeyHexPairs.size > 1) {
+                opts += "decryption_keys=" + kidKeyHexPairs.joinToString(":") { (kid, key) -> "$kid=$key" }
+            }
+            return opts.joinToString(",")
+        }
+
+        /** Normalizes a 128-bit ClearKey KID/key given as hex (dashes allowed) or base64url (W3C JSON form). */
+        internal fun normalizeClearKeyHex(raw: String): String? {
+            val trimmed = raw.trim()
+            val dehyphenated = trimmed.replace("-", "")
+            if (HEX_128_BIT_KEY_RE.matches(dehyphenated)) return dehyphenated.lowercase(Locale.ROOT)
+            val b64 = trimmed.replace('-', '+').replace('_', '/').trimEnd('=')
+            if (b64.isEmpty() || b64.length > 24) return null
+            val padded = b64 + "=".repeat((4 - b64.length % 4) % 4)
+            val bytes = runCatching { Base64.getDecoder().decode(padded) }.getOrNull() ?: return null
+            if (bytes.size != 16) return null
+            return bytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+        }
+
+        /** Builds the slot error text for a libmpv load/initialization failure (never includes URLs or keys). */
+        /**
+         * True if [t] means the libmpv library itself could not be loaded or bound (missing, quarantined or rejected
+         * non-LGPL binary, missing symbol): a [LinkageError] anywhere in the cause chain. Transient per-instance
+         * failures (mpv_create/mpv_initialize, render-context init timeout) are not.
+         */
+        internal fun isEngineLibraryLoadFailure(t: Throwable): Boolean =
+            generateSequence(t) { it.cause }.take(8).any { it is LinkageError }
+
+        internal fun describeEngineInitFailure(t: Throwable, loadDiagnostic: String?): String {
+            val detail = if (t is LinkageError && !loadDiagnostic.isNullOrBlank()) {
+                loadDiagnostic
+            } else {
+                t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+            }
+            return "Video engine (libmpv) failed to start: $detail"
+        }
+
+        /**
+         * Applies a `paused-for-cache` change to slot state. Status only flips BUFFERING/READY on a real edge
+         * once the stream has connected (FILE_LOADED clears `isConnecting`), and never overrides ERROR/ENDED/IDLE.
+         */
+        internal fun applyCacheBufferingChange(st: PlayerSlotState, buffering: Boolean, isEdge: Boolean): PlayerSlotState {
+            val updated = st.copy(
+                isBuffering = buffering,
+                isPlaying = st.playWhenReady && !buffering && st.hasMediaItem,
+            )
+            if (!isEdge || !isCacheBufferingDispatchable(st)) return updated
+            val status = when {
+                buffering -> SlotPlaybackStatus.BUFFERING
+                st.hasMediaItem -> SlotPlaybackStatus.READY
+                else -> st.status
+            }
+            return updated.copy(status = status)
+        }
+
+        /** Whether a slot is in a state where cache-driven BUFFERING/READY transitions should be reported. */
+        internal fun isCacheBufferingDispatchable(st: PlayerSlotState): Boolean =
+            !st.isConnecting && (st.status == SlotPlaybackStatus.BUFFERING || st.status == SlotPlaybackStatus.READY)
 
         val ALLOWED_PLAYBACK_SCHEMES: Set<String> = ALLOWED_REMOTE_PLAYBACK_SCHEMES + "file"
 
@@ -3142,20 +3676,81 @@ class LibMpvPlaybackEngine(
 
         /**
          * Builds security-hardening `libmpv` options, always enforcing `tls-verify=yes`,
-         * `load-unsafe-playlists=no`, `input-default-bindings=no`, `ytdl=no`, and setting
-         * `tls-ca-file` when a validated pure PEM CA bundle is supplied.
+         * `load-unsafe-playlists=no`, `input-default-bindings=no`, `ytdl=no`, a fail-closed FFmpeg
+         * `protocol_whitelist` (loopback-proxy HTTP only) for both the stream and demuxer layers until
+         * an open installs the per-target whitelist, and setting `tls-ca-file` when a validated pure
+         * PEM CA bundle is supplied.
          */
         fun buildMpvSecurityOptions(caBundleFile: File? = null): Map<String, String> {
-            val opts = LinkedHashMap<String, String>(5)
+            val opts = LinkedHashMap<String, String>(7)
             opts["tls-verify"] = "yes"
             opts["load-unsafe-playlists"] = "no"
             opts["input-default-bindings"] = "no"
             opts["ytdl"] = "no"
+            val defaultWhitelist = protocolWhitelistLavfOption(PROXIED_HTTP_PROTOCOLS)
+            opts["stream-lavf-o"] = defaultWhitelist
+            opts["demuxer-lavf-o"] = defaultWhitelist
             if (caBundleFile != null) {
                 opts["tls-ca-file"] = caBundleFile.absolutePath
             }
             return opts
         }
+
+        /**
+         * FFmpeg protocols reachable through the loopback origin-bound proxy: plain `http` (+`tcp`) to
+         * `127.0.0.1`, `crypto` for AES-128 HLS segments/keys (`crypto+http://`) and inline `data:` URIs.
+         * No `https`/`tls`: every HTTP(S) target is proxied, so a direct TLS fetch would bypass the proxy.
+         */
+        private val PROXIED_HTTP_PROTOCOLS = listOf("http", "tcp", "crypto", "data")
+
+        /** Verified local recordings/downloads (incl. LAN UNC): local HLS segments, AES keys, inline data only. */
+        private val LOCAL_FILE_PROTOCOLS = listOf("file", "crypto", "data")
+
+        /** Transports FFmpeg needs for each native (non-proxied) network scheme; never `file`/`concat`/`subfile`. */
+        private val NATIVE_SCHEME_PROTOCOLS: Map<String, List<String>> = mapOf(
+            "udp" to listOf("udp"),
+            "rtp" to listOf("rtp", "udp"),
+            "rtsp" to listOf("rtsp", "rtp", "udp", "tcp"),
+            "rtsps" to listOf("rtsps", "rtsp", "rtp", "srtp", "udp", "tcp", "tls"),
+            "rtmp" to listOf("rtmp", "tcp"),
+            "rtmps" to listOf("rtmps", "rtmp", "tls", "tcp"),
+            "srt" to listOf("srt"),
+            "smb" to listOf("smb"),
+        )
+
+        /**
+         * Demuxer-level FFmpeg `protocol_whitelist` for the URL actually handed to `loadfile`:
+         * verified local files get [LOCAL_FILE_PROTOCOLS] (the dedicated saved-recording/local path), proxied
+         * HTTP(S) gets [PROXIED_HTTP_PROTOCOLS], native schemes get only their own transports. `file`, `concat`
+         * and `subfile` are never allowed for a network target.
+         */
+        internal fun ffmpegProtocolWhitelist(loadUrl: String, isVerifiedLocalFile: Boolean): List<String> {
+            if (isVerifiedLocalFile) return LOCAL_FILE_PROTOCOLS
+            val scheme = SCHEME_PREFIX_RE.find(loadUrl.trim())?.groupValues?.get(1)?.lowercase(Locale.ROOT)
+            return when (scheme) {
+                "http" -> PROXIED_HTTP_PROTOCOLS
+                "https" -> listOf("https", "tls") + PROXIED_HTTP_PROTOCOLS
+                // Unverified scheme-less paths never reach loadfile (isAllowedPlaybackUrl); fail closed regardless.
+                null -> emptyList()
+                else -> NATIVE_SCHEME_PROTOCOLS[scheme] ?: listOf(scheme).filter { it !in LOCAL_ONLY_PROTOCOLS }
+            }
+        }
+
+        /**
+         * Stream-level (`stream-lavf-o`) whitelist: the demuxer set plus loopback-proxy `http`/`tcp`, because
+         * external subtitles are always added (`sub-add`) through the origin-bound proxy whatever the main target.
+         */
+        internal fun ffmpegStreamProtocolWhitelist(demuxerWhitelist: List<String>): List<String> =
+            (demuxerWhitelist + listOf("http", "tcp")).distinct()
+
+        private val LOCAL_ONLY_PROTOCOLS = setOf("file", "concat", "concatf", "subfile", "pipe", "fd")
+
+        /** `protocol_whitelist=[a,b]`: mpv key/value lists need `[...]` quoting for a value containing commas. */
+        internal fun protocolWhitelistLavfOption(protocols: List<String>): String =
+            "protocol_whitelist=[${protocols.joinToString(",")}]"
+
+        internal fun joinLavfOptions(vararg parts: String): String =
+            parts.filter { it.isNotBlank() }.joinToString(",")
 
         private val PLEX_STABILITY_OPTIONS: Map<String, String> = linkedMapOf(
             "audio-fallback-to-null" to "yes",
@@ -3178,17 +3773,30 @@ class LibMpvPlaybackEngine(
         /**
          * Kodi clean-room WASAPI Exclusive `7.1 -> 5.1 -> stereo -> shared` fallback step-down sequence.
          */
+        private const val SHARED_PCM_STEP = 3
+
+        // Changing PCM channel layouts cannot repair a rejected encoded bitstream. A single
+        // WASAPI error may be all mpv sends, so recover on that event instead of waiting for more.
+        internal fun wasapiStepAfterFailure(current: Int, codec: String?, passthrough: String?): Int? {
+            if (current >= SHARED_PCM_STEP) return null
+            val encoded = !codec.isNullOrBlank() && passthrough.orEmpty().split(',').any {
+                it == codec || (codec == "dts" && it == "dts-hd")
+            }
+            return if (encoded) SHARED_PCM_STEP else current + 1
+        }
+
         fun nextWasapiExclusiveFallbackStep(stepIndex: Int): Pair<String, Boolean>? = when (stepIndex) {
             0 -> "7.1,5.1,stereo" to true
             1 -> "5.1,stereo" to true
             2 -> "stereo" to true
-            3 -> "7.1,5.1,stereo" to false
+            SHARED_PCM_STEP -> "7.1,5.1,stereo" to false
             else -> null
         }
 
-        internal fun isWasapiExclusiveFormatFailureLog(text: String): Boolean {
+        internal fun isWasapiExclusiveFormatFailureLog(text: String, prefix: String? = null): Boolean {
             val lower = text.lowercase(Locale.ROOT)
-            val isWasapi = "wasapi" in lower || "ao/" in lower || "audclnt" in lower
+            val isWasapi = prefix.equals("ao/wasapi", ignoreCase = true) ||
+                "wasapi" in lower || "ao/" in lower || "audclnt" in lower
             if (!isWasapi) return false
             return "unsupported format" in lower ||
                 "audclnt_e_unsupported_format" in lower ||
@@ -3415,6 +4023,54 @@ class LibMpvPlaybackEngine(
             )
             base["vf"] = vf
             return base
+        }
+
+        /**
+         * Display (square-pixel) size of a decoded frame. mpv's `width`/`height` are the storage size before the
+         * sample aspect ratio is applied (720x576 for 16:9 DVB SD, 1440x1080 for HDV); `dwidth`/`dheight` (or the
+         * storage size stretched to `video-params/aspect`) give the size the picture is actually shown at.
+         */
+        internal fun computeDisplayVideoSize(
+            storageW: Int,
+            storageH: Int,
+            displayAspect: Float?,
+            dwidth: Int? = null,
+            dheight: Int? = null,
+        ): Pair<Int, Int> {
+            if (storageW <= 0 || storageH <= 0) return storageW to storageH
+            if (dwidth != null && dheight != null && dwidth > 0 && dheight > 0) return dwidth to dheight
+            val aspect = displayAspect?.takeIf { it.isFinite() && it > 0.1f && it < 10f } ?: return storageW to storageH
+            val storageAspect = storageW.toFloat() / storageH.toFloat()
+            if (kotlin.math.abs(aspect - storageAspect) < 0.005f) return storageW to storageH
+            // Like mpv, keep one storage dimension and stretch the other so no resolution is thrown away.
+            return if (aspect > storageAspect) {
+                (storageH * aspect).roundToInt() to storageH
+            } else {
+                storageW to (storageW / aspect).roundToInt()
+            }
+        }
+
+        /**
+         * Offscreen render-target (FBO / SW buffer) size: the display-size frame scaled down to fit the viewport,
+         * capped for Multi-View tiles so four streams stay lock-free. Its ratio is the display aspect, so mpv
+         * fills it edge to edge and Compose applies the aspect mode exactly once.
+         */
+        internal fun computeRenderTargetSize(
+            viewportW: Int,
+            viewportH: Int,
+            videoW: Int,
+            videoH: Int,
+            isMultiView: Boolean,
+        ): Pair<Int, Int> {
+            val vw = viewportW.coerceIn(160, 3840)
+            val vh = viewportH.coerceIn(90, 2160)
+            if (videoW <= 0 || videoH <= 0) return vw to vh
+            val capW = if (isMultiView) minOf(vw, 1280) else minOf(vw, 3840)
+            val capH = if (isMultiView) minOf(vh, 720) else minOf(vh, 2160)
+            val scale = minOf(capW.toFloat() / videoW.toFloat(), capH.toFloat() / videoH.toFloat(), 1f)
+            val targetW = ((videoW * scale).roundToInt()).coerceAtLeast(64) and 0x7FFFFFFE // even width
+            val targetH = ((videoH * scale).roundToInt()).coerceAtLeast(64) and 0x7FFFFFFE
+            return targetW to targetH
         }
 
         internal data class AspectMpvOptions(
@@ -3703,6 +4359,53 @@ internal fun parseHttpStatusFromMpvLog(text: String): Int? {
         if (code != null && code in 400..599) return code
     }
     return null
+}
+
+/** How an END_FILE playback error of a proxied load is reported to DialbirdStore. */
+internal data class ProxiedPlaybackErrorAttribution(
+    val errorCode: PlaybackErrorCode,
+    val httpStatusCode: Int?,
+    val retryAfterHeader: String?,
+    val transportErrorMessage: String?,
+    val isBlockedByNetworkPolicy: Boolean,
+)
+
+/**
+ * Combines the HTTP status parsed from the mpv log with the origin-bound proxy's record of the session's last
+ * failed response, so proxy-synthesised 403/502 answers are not classified as provider refusals/server errors
+ * and an upstream Retry-After reaches the failover circuit breaker.
+ */
+internal fun attributeProxiedPlaybackError(
+    logHttpCode: Int?,
+    proxyFailure: OriginBoundPlaybackProxy.SessionFailure?,
+): ProxiedPlaybackErrorAttribution {
+    val plain = ProxiedPlaybackErrorAttribution(
+        errorCode = PlaybackErrorCode.UNAVAILABLE,
+        httpStatusCode = logHttpCode,
+        retryAfterHeader = null,
+        transportErrorMessage = null,
+        isBlockedByNetworkPolicy = false,
+    )
+    if (proxyFailure == null) return plain
+    // A different status in the mpv log belongs to some other response; keep the log's view.
+    if (logHttpCode != null && logHttpCode != proxyFailure.httpStatus) return plain
+    return when (proxyFailure.proxyKind) {
+        null -> plain.copy(httpStatusCode = proxyFailure.httpStatus, retryAfterHeader = proxyFailure.retryAfter)
+        OriginBoundPlaybackProxy.ProxyFailureKind.BLOCKED_HTTPS_DOWNGRADE -> plain.copy(
+            errorCode = PlaybackErrorCode.TRANSPORT_BLOCKED,
+            httpStatusCode = null,
+            transportErrorMessage = "",
+        )
+        OriginBoundPlaybackProxy.ProxyFailureKind.BLOCKED_BY_POLICY -> plain.copy(
+            errorCode = PlaybackErrorCode.TRANSPORT_BLOCKED,
+            httpStatusCode = null,
+            transportErrorMessage = "",
+            isBlockedByNetworkPolicy = true,
+        )
+        OriginBoundPlaybackProxy.ProxyFailureKind.UPSTREAM_UNREACHABLE,
+        OriginBoundPlaybackProxy.ProxyFailureKind.UPSTREAM_INVALID,
+        -> plain.copy(httpStatusCode = null)
+    }
 }
 
 /**

@@ -1,5 +1,7 @@
 package com.dialbird.app.windows.desktop
 
+import com.dialbird.app.DialbirdBuildConstants
+import com.dialbird.app.DialbirdStoreKeys
 import com.dialbird.app.data.config.DiscoveredCloneTv
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.LanOnboardingEndpoint
@@ -11,6 +13,7 @@ import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.QrMatrix
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.StartupCacheStats
+import com.dialbird.app.data.config.StartupCatalogCache
 import com.dialbird.app.data.config.StartupCatalogSnapshot
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.DialbirdDatabase
@@ -18,24 +21,39 @@ import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.DesktopPlatformPaths
 import com.dialbird.app.data.desktop.detectDesktopOs
+import com.dialbird.app.data.ingest.FileLocalDocumentOpener
 import com.dialbird.app.data.ingest.GuideHealthStore
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.ingest.SyncMessageResolver
 import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.windows.WindowsPlatformPaths
+import com.dialbird.app.i18n.DesktopAppLocale
 import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
+import com.dialbird.app.player.PlaybackErrorCode
+import com.dialbird.app.player.PlaybackFailureCategory
+import com.dialbird.app.player.StreamDiagnosticsSnapshot
+import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.VerifiedStreamStats
 import com.dialbird.app.player.VerifiedStreamStatsFormatter
+import com.dialbird.app.player.VerifiedStreamStatsStore
+import com.dialbird.app.player.VodTrackPreferenceEntry
+import com.dialbird.app.player.VodTrackPreferenceStore
 import com.dialbird.app.player.api.PlaybackEngine
+import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDetailCodes
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.sports.EspnClient
 import com.dialbird.app.sports.EspnFetchSnapshot
+import com.dialbird.app.sports.SportsConfigLoader
+import com.dialbird.app.ui.settings.FeedbackEvents
+import com.dialbird.app.ui.settings.redactFeedbackText
 import com.dialbird.app.vm.core.EspnFetcher
+import com.dialbird.app.vm.core.InProcessPeriodicSyncScheduler
 import com.dialbird.app.vm.core.JvmStorePlatformHost
 import com.dialbird.app.vm.core.LanOnboardingCallbacks
 import com.dialbird.app.vm.core.LanPlatform
@@ -46,10 +64,11 @@ import com.dialbird.app.vm.core.SourceSyncPlatform
 import com.dialbird.app.vm.core.StorePlatformHost
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import com.dialbird.app.vm.core.buildJvmLanOnboardingEndpoint
+import com.dialbird.app.vod.IptvVodRepository
+import com.dialbird.app.windows.agent.DesktopDvrAgentLauncher
 import com.dialbird.app.windows.agent.DesktopDvrScheduler
 import com.dialbird.app.windows.agent.DesktopDvrSchedulers
-import com.dialbird.app.windows.agent.LinuxSystemdScheduler
-import com.dialbird.app.windows.agent.MacOsLaunchdScheduler
+import com.dialbird.app.windows.agent.DesktopRecordingRecovery
 import com.dialbird.app.windows.agent.WindowsRecordingStorage
 import com.dialbird.app.windows.agent.WindowsTaskScheduler
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
@@ -58,7 +77,10 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.TimeZone
@@ -67,7 +89,6 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.security.SecureRandom
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 
 class WindowsLocaleHost(
     private val prefs: PreferencesStore,
@@ -79,6 +100,9 @@ class WindowsLocaleHost(
 
     override fun writeStoredLanguageTag(normalizedTag: String) {
         prefs.edit { putString(PREF_APP_LANGUAGE, normalizedTag) }
+        // D-07: switch the JVM default locale before recomposition so stringResource()/getString()
+        // and locale-sensitive formatting resolve in the newly selected language.
+        DesktopAppLocale.apply(normalizedTag)
         onLanguageChanged(normalizedTag)
     }
 
@@ -86,9 +110,10 @@ class WindowsLocaleHost(
         DialbirdLocales.normalizeTag(tag)
 
     override fun activeLocaleTag(): String =
-        readStoredLanguageTag().ifBlank { Locale.getDefault().toLanguageTag() }
+        readStoredLanguageTag().ifBlank { DesktopAppLocale.systemLocale.toLanguageTag() }
 
     override fun applyApplicationLocale(normalizedTag: String) {
+        DesktopAppLocale.apply(normalizedTag)
         onLanguageChanged(normalizedTag)
     }
 
@@ -108,7 +133,34 @@ class WindowsStorePlatformHost(
     private val dbProvider: (() -> DialbirdDatabase)? = null,
     private val onShutdownJellyfinImageLoader: () -> Unit = {},
     private val outOfProcessRecordingLauncher: ((String) -> Boolean)? = null,
+    private val syncMessageResolver: SyncMessageResolver? = null,
+    private val extraEpgScopePrefs: PreferencesStore? = null,
 ) : StorePlatformHost by defaults {
+
+    init {
+        // Earlier builds persisted Android's process-death SavedState into prefs.json, so every cold start replayed
+        // the last search filter / bucket / section and auto-played the last channel (bypassing auto-resume).
+        purgeLegacyPersistedSavedState(prefs)
+    }
+
+    /**
+     * Desktop ships `default_sports_config.json` (single source: android/app/src/main/assets) as the classpath
+     * resource [SPORTS_CONFIG_RESOURCE]; without this override the shared provider-less default yields an empty
+     * bundle, leaving cities/markets, leagues, teams and the DMA directory blank on Windows/Linux/macOS.
+     */
+    override fun createSportsConfigLoader(prefs: PreferencesStore): SportsConfigLoader =
+        SportsConfigLoader(
+            rawConfigProvider = { readBundledSportsConfig() },
+            prefs = prefs,
+            seedVersion = DialbirdBuildConstants.VERSION_CODE,
+            onDecodeFailure = { exc ->
+                java.util.logging.Logger.getLogger("com.dialbird.app.sports").log(
+                    java.util.logging.Level.WARNING,
+                    "Bundled sports config $SPORTS_CONFIG_RESOURCE could not be loaded; cities, leagues and teams will be empty",
+                    exc,
+                )
+            },
+        )
 
     override fun createSyncRepository(
         db: DialbirdDatabase,
@@ -118,8 +170,21 @@ class WindowsStorePlatformHost(
         db = db,
         secretProvider = secretProvider,
         httpClient = httpClient,
+        // Local playlists from "Open playlist file" (file: URIs) or typed absolute paths are read from disk;
+        // OkHttp only accepts http/https, so without this every sync of a local M3U fails.
+        localDocumentOpener = localPlaylistOpener,
         guideHealthStore = GuideHealthStore(File(paths.rootDir, GuideHealthStore.FILE_NAME)),
+        // Persisted extra-EPG cache scope (ETag reuse survives restarts) and localized sync status/error messages.
+        extraEpgScopePrefs = extraEpgScopePrefs,
+        messageResolver = syncMessageResolver,
     )
+
+    override fun createVodRepository(httpClient: IptvHttpClient): IptvVodRepository =
+        IptvVodRepository.withLocalSourceOpener(httpClient = httpClient) { uri ->
+            if (localPlaylistOpener.handles(uri)) localPlaylistOpener.openBufferedSource(uri) else null
+        }
+
+    private val localPlaylistOpener = FileLocalDocumentOpener()
 
     private val startNs = System.nanoTime()
     val bootSessionToken: Int = SecureRandom().nextInt(Int.MAX_VALUE - 1) + 1
@@ -132,34 +197,122 @@ class WindowsStorePlatformHost(
 
     override fun supportsHandheldPip(): Boolean = false
 
-    override fun appVersionName(): String = "3.4.1"
+    override fun appVersionName(): String = DialbirdBuildConstants.VERSION_NAME
 
     override fun elapsedRealtimeMs(): Long = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
 
-    override fun savedStateGetString(key: String): String? =
-        prefs.getString("saved_state_$key")
+    /**
+     * The savedState* hooks model Android's SavedStateHandle, which only survives process death, never a normal
+     * relaunch. A desktop process is never killed and restored by the OS, so this state lives for the process only.
+     */
+    private val savedStateStrings = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val savedStateLists = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+
+    override fun savedStateGetString(key: String): String? = savedStateStrings[key]
 
     override fun savedStateSetString(key: String, value: String?) {
-        prefs.edit {
-            if (value == null) remove("saved_state_$key")
-            else putString("saved_state_$key", value)
-        }
+        if (value == null) savedStateStrings.remove(key) else savedStateStrings[key] = value
     }
 
-    override fun savedStateGetStringList(key: String): List<String>? {
-        val raw = prefs.getString("saved_state_list_$key") ?: return null
-        return raw.split('\u0001').filter { it.isNotEmpty() }
-    }
+    override fun savedStateGetStringList(key: String): List<String>? = savedStateLists[key]
 
     override fun savedStateSetStringList(key: String, value: List<String>?) {
-        prefs.edit {
-            if (value == null) remove("saved_state_list_$key")
-            else putString("saved_state_list_$key", value.joinToString("\u0001"))
-        }
+        if (value == null) savedStateLists.remove(key) else savedStateLists[key] = value.toList()
     }
 
     override fun formatVerifiedBadge(stats: VerifiedStreamStats): String =
         VerifiedStreamStatsFormatter.formatBadge(stats)
+
+    /**
+     * D-34: persist the resolution / fps / HDR libmpv actually decoded per channel (same bounded LRU JSON store
+     * Android uses), so "1080p60 verified" badges and quality-based duplicate-feed ranking work on desktop.
+     */
+    private val verifiedStreamStatsStore by lazy {
+        VerifiedStreamStatsStore(File(paths.rootDir, VerifiedStreamStatsStore.FILE_NAME), asyncPersist = true)
+    }
+
+    override fun readVerifiedStreamStats(): Map<String, VerifiedStreamStats> =
+        verifiedStreamStatsStore.load()
+
+    override fun recordVerifiedStreamStats(
+        channelId: String,
+        title: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+        hdrFormat: String,
+    ): Boolean = verifiedStreamStatsStore.record(channelId, title, width, height, fps, hdrFormat)
+
+    override fun snapshotVerifiedStreamStats(): Map<String, VerifiedStreamStats> =
+        verifiedStreamStatsStore.snapshot()
+
+    /** D-14: per-title / per-series VOD audio and subtitle choices (no URLs or credentials are stored). */
+    private val vodTrackPrefStore by lazy {
+        VodTrackPreferenceStore(File(paths.rootDir, VodTrackPreferenceStore.FILE_NAME), asyncPersist = true)
+    }
+
+    override fun getVodTrackPref(scopeKey: String): VodTrackPreferenceEntry? =
+        vodTrackPrefStore.get(scopeKey)
+
+    override fun saveVodAudioPref(scopeKey: String, option: MediaTrackOption) {
+        vodTrackPrefStore.saveAudio(scopeKey, option)
+    }
+
+    override fun saveVodSubtitlePref(scopeKey: String, option: MediaTrackOption?) {
+        vodTrackPrefStore.saveSubtitle(scopeKey, option)
+    }
+
+    override fun resetVodSubtitlePref(scopeKey: String) = vodTrackPrefStore.resetSubtitle(scopeKey)
+
+    /** D-35: startup catalog snapshot under the per-user cache dir (shared with [WindowsSourceSyncPlatform]). */
+    val startupCatalogStore: DesktopStartupCatalogStore by lazy {
+        DesktopStartupCatalogStore(File(paths.cacheDir, StartupCatalogCache.FILE_NAME), prefs)
+    }
+
+    override fun loadStartupCatalog(enabled: Boolean, parentalEnabled: Boolean): Pair<StartupCatalogSnapshot?, StartupCacheStats> =
+        startupCatalogStore.load(enabled, parentalEnabled)
+
+    override fun clearStartupCatalogCache() {
+        startupCatalogStore.clear()
+    }
+
+    /** D-40: feed sync outcomes into the feedback diagnostics ring buffer (parity with Android). */
+    override fun recordSyncFeedbackEvent(completed: Boolean) {
+        FeedbackEvents.record(
+            if (completed) FeedbackEvents.Event.SYNC_COMPLETED else FeedbackEvents.Event.SYNC_FAILED,
+        )
+    }
+
+    /**
+     * D-41: besides the generic endpoint/credential scrub, strip every value of the user's configured
+     * credentials (Xtream/M3U/EPG/Plex/Jellyfin/SMB, incl. URL-encoded variants), as Android and Apple do.
+     */
+    override fun redactDiagnosticText(raw: String): String =
+        redactFeedbackText(defaults.redactDiagnosticText(raw))
+
+    // Explicit override: the `by defaults` delegate would otherwise bind its own (secret-less) redactor.
+    override fun formatRedactedPlaybackDiagnostics(
+        appVersion: String,
+        category: PlaybackFailureCategory,
+        errorCode: PlaybackErrorCode,
+        httpStatusCode: Int?,
+        errorSummary: String?,
+        diag: StreamDiagnosticsSnapshot?,
+        fallbackDecoderMode: String,
+        audioOutputMode: String,
+        loudnessMode: String,
+    ): String = PlaybackDiagnosticsClipboardFormatter.formatRedactedSummary(
+        appVersion = appVersion,
+        category = category,
+        errorCode = errorCode,
+        httpStatusCode = httpStatusCode,
+        errorSummary = errorSummary,
+        diag = diag,
+        fallbackDecoderMode = fallbackDecoderMode,
+        audioOutputMode = audioOutputMode,
+        loudnessMode = loudnessMode,
+        redactor = ::redactDiagnosticText,
+    )
 
     override fun deviceCapabilities(): DeviceCapabilitySnapshot = DeviceCapabilitySnapshot(
         videoCodecs = setOf("h264", "hevc", "vp9", "vp8", "av1", "mpeg2video"),
@@ -169,12 +322,19 @@ class WindowsStorePlatformHost(
 
     override fun shutdownJellyfinImageLoader() = onShutdownJellyfinImageLoader()
 
-    override fun hasPersistedReadUriPermission(uriString: String): Boolean {
-        val f = runCatching {
-            if (uriString.startsWith("file:", ignoreCase = true)) File(java.net.URI(uriString)) else File(uriString)
-        }.getOrNull() ?: return false
-        return f.exists() && f.canRead()
-    }
+    private val localDocumentGrants = DesktopLocalDocumentGrants(prefs)
+
+    // Only consulted when validating a restored backup (untrusted input). Like Android's persisted content:// grants,
+    // only a reference the user picked or typed in the source editor on this machine qualifies; anything else is
+    // refused WITHOUT touching the file system (no existence oracle, no SMB session to a UNC / file://host target,
+    // including percent-encoded ones). Only a granted reference is resolved on disk to confirm it is still readable;
+    // that includes a network-share playlist the user typed themselves (sync already reads that share).
+    override fun hasPersistedReadUriPermission(uriString: String): Boolean =
+        localDocumentGrants.isGranted(uriString) &&
+            FileLocalDocumentOpener.resolveReadableFile(uriString) != null
+
+    // Exact-string lookup in the recorded editor choices: no file-system access, so it is safe for remote shares.
+    override fun hasRecordedLocalDocumentChoice(uriString: String): Boolean = localDocumentGrants.isGranted(uriString)
 
     override suspend fun reconcileAlarmsAndRecordings() {
         if (!ModuleGatingPolicy.isDvrModuleEnabledInPrefs(prefs)) return
@@ -186,58 +346,66 @@ class WindowsStorePlatformHost(
                 val now = System.currentTimeMillis()
                 val dueSchedules = LinkedHashMap<String, Long>()
                 val futureSchedules = LinkedHashMap<String, Long>()
+                val scheduleEnds = HashMap<String, Long>()
                 try {
                     val dao = activeDb.recordingDao()
                     val pending = dao.pending()
+                    val smbConfigProvider = { creds.getSmbDvrConfig() }
                     for (rec in pending) {
                         when (rec.status) {
                             Recording.ACTIVE -> {
-                                if (WindowsRecordingStorage.isRecordingLockHeld(paths, rec.id)) {
-                                    continue
+                                val outcome = DesktopRecordingRecovery.recoverInterruptedActive(
+                                    rec = rec,
+                                    dao = dao,
+                                    paths = paths,
+                                    prefs = prefs,
+                                    smbConfigProvider = smbConfigProvider,
+                                    nowMs = now,
+                                )
+                                when (outcome) {
+                                    // D-24: the capture died mid-window; hand the remainder to a new agent run.
+                                    DesktopRecordingRecovery.Outcome.RESUME -> {
+                                        dueSchedules[rec.id] = rec.startMs
+                                        scheduleEnds[rec.id] = rec.endMs
+                                    }
+                                    DesktopRecordingRecovery.Outcome.FINALIZED -> {
+                                        WindowsRecordingStorage.deleteCompanionStreamFallback(paths, rec.id)
+                                        runCatching { scheduler.deleteRecordingTask(rec.id) }
+                                    }
+                                    DesktopRecordingRecovery.Outcome.STILL_RUNNING,
+                                    DesktopRecordingRecovery.Outcome.UNCHANGED,
+                                    -> Unit
                                 }
-                                val smbCfg = creds.getSmbDvrConfig()
-                                val hasLocal = WindowsRecordingStorage.localMediaBytes(rec, paths, prefs) >= Recording.MIN_VALID_TS_BYTES
-                                val hasSmb = rec.smbRelativePath?.let { rel ->
-                                    smbCfg.isConfigured && rec.matchesSmbConfig(smbCfg) &&
-                                        (runCatching { SmbRecordingStorage.recordingByteSize(smbCfg, rel) }.getOrNull() ?: 0L) >= Recording.MIN_VALID_TS_BYTES
-                                } ?: false
-                                val updated = if (hasLocal || hasSmb) {
-                                    dao.transitionWithCode(
-                                        id = rec.id,
-                                        expected = Recording.ACTIVE,
-                                        next = Recording.PARTIAL,
-                                        detail = "Recovered partial recording after restart.",
-                                        detailCode = RecordingDetailCodes.INTERRUPTED,
-                                    )
-                                } else {
-                                    dao.transitionWithCode(
-                                        id = rec.id,
-                                        expected = Recording.ACTIVE,
-                                        next = Recording.FAILED,
-                                        detail = "Recording was interrupted before capturing media.",
-                                        detailCode = RecordingDetailCodes.INTERRUPTED,
-                                    )
-                                }
-                                if (updated == 0) continue
-                                WindowsRecordingStorage.deleteCompanionStreamFallback(paths, rec.id)
-                                runCatching { scheduler.deleteRecordingTask(rec.id) }
                             }
                             Recording.SCHEDULED -> {
                                 if (rec.endMs <= now) {
-                                    val updated = dao.transitionWithCode(
-                                        id = rec.id,
-                                        expected = Recording.SCHEDULED,
-                                        next = Recording.FAILED,
-                                        detail = "Scheduled recording window elapsed while PC was offline.",
-                                        detailCode = RecordingDetailCodes.MISSED_WINDOW,
-                                    )
+                                    val updated = if (rec.detailCode == RecordingDetailCodes.INTERRUPTED_RESUMED) {
+                                        DesktopRecordingRecovery.finalizeInterrupted(
+                                            rec = rec,
+                                            expected = Recording.SCHEDULED,
+                                            dao = dao,
+                                            paths = paths,
+                                            prefs = prefs,
+                                            smbConfigProvider = smbConfigProvider,
+                                        )
+                                    } else {
+                                        dao.transitionWithCode(
+                                            id = rec.id,
+                                            expected = Recording.SCHEDULED,
+                                            next = Recording.FAILED,
+                                            detail = "",
+                                            detailCode = RecordingDetailCodes.MISSED_WINDOW,
+                                        )
+                                    }
                                     if (updated == 0) continue
                                     WindowsRecordingStorage.deleteCompanionStreamFallback(paths, rec.id)
                                     runCatching { scheduler.deleteRecordingTask(rec.id) }
                                 } else if (rec.startMs <= now + 5_000L) {
                                     dueSchedules[rec.id] = rec.startMs
+                                    scheduleEnds[rec.id] = rec.endMs
                                 } else {
                                     futureSchedules[rec.id] = rec.startMs
+                                    scheduleEnds[rec.id] = rec.endMs
                                 }
                             }
                         }
@@ -254,7 +422,9 @@ class WindowsStorePlatformHost(
                 val reconcileRes = runCatching {
                     scheduler.reconcileRecordingTasks(
                         desiredSchedules = desiredSchedules,
+                        activeRecordingIds = emptySet(),
                         wakeToRun = true,
+                        desiredEnds = scheduleEnds,
                     )
                 }.onFailure { err ->
                     System.err.println(
@@ -300,45 +470,8 @@ class WindowsStorePlatformHost(
         outOfProcessRecordingLauncher?.let { launcher ->
             return launcher(recordingId)
         }
-        val (command, baseArgs) = resolveNativeAgentCommandForFallback() ?: return false
-        val cmd = ArrayList<String>(baseArgs.size + 3).apply {
-            add(command)
-            addAll(baseArgs)
-            add("--record")
-            add(recordingId)
-        }
-        return runCatching {
-            paths.ensureDirectories()
-            val logFile = File(paths.dvrLogsDir, "agent-fallback-$recordingId.log")
-            val proc = ProcessBuilder(cmd)
-                .redirectErrorStream(true)
-                .redirectOutput(ProcessBuilder.Redirect.appendTo(logFile))
-                .start()
-            runCatching { proc.outputStream.close() }
-            val exitedEarly = proc.waitFor(50L, TimeUnit.MILLISECONDS)
-            !exitedEarly || proc.exitValue() == 0
-        }.onFailure { err ->
-            System.err.println(
-                "Out-of-process DVR agent fallback launch failed for $recordingId: ${schedulerFailureReason(err)}",
-            )
-        }.getOrDefault(false)
+        return DesktopDvrAgentLauncher.launchRecording(paths, scheduler, recordingId)
     }
-
-    private fun resolveNativeAgentCommandForFallback(): Pair<String, List<String>>? = runCatching {
-        val targetScheduler = when (scheduler) {
-            is WindowsTaskScheduler, is LinuxSystemdScheduler, is MacOsLaunchdScheduler -> scheduler
-            else -> DesktopDvrSchedulers.forCurrentOs(paths)
-        }
-        when (targetScheduler) {
-            is WindowsTaskScheduler -> targetScheduler.resolveAgentCommand(allowJvmFallback = false)
-                .let { it.command to it.baseArguments }
-            is LinuxSystemdScheduler -> targetScheduler.resolveAgentCommand(allowJvmFallback = false)
-                .let { it.command to it.baseArguments }
-            is MacOsLaunchdScheduler -> targetScheduler.resolveAgentCommand(allowJvmFallback = false)
-                .let { it.command to it.baseArguments }
-            else -> null
-        }
-    }.getOrNull()
 
     private fun schedulerFailureReason(error: Throwable): String =
         PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(error.message.orEmpty())
@@ -349,13 +482,31 @@ class WindowsStorePlatformHost(
         val providedDb = dbProvider?.invoke()
         val activeDb = providedDb ?: DialbirdDatabase.buildJvmDatabase(paths.databaseFile)
         try {
-            val transitioned = activeDb.recordingDao().transitionWithCode(
-                id = recordingId,
-                expected = Recording.SCHEDULED,
-                next = Recording.FAILED,
-                detail = "Scheduled recording failed to start ($cleanReason).",
-                detailCode = RecordingDetailCodes.INTERRUPTED,
-            )
+            val dao = activeDb.recordingDao()
+            val current = dao.find(recordingId)
+            val transitioned = if (current?.detailCode == RecordingDetailCodes.INTERRUPTED_RESUMED) {
+                // A resume that could not be launched still keeps the media captured before the interruption.
+                DesktopRecordingRecovery.finalizeInterrupted(
+                    rec = current,
+                    expected = Recording.SCHEDULED,
+                    dao = dao,
+                    paths = paths,
+                    prefs = prefs,
+                    smbConfigProvider = { DesktopCredentialStore(DesktopPlatformPaths.detect(paths.rootDir)).getSmbDvrConfig() },
+                )
+            } else {
+                dao.transitionWithCode(
+                    id = recordingId,
+                    expected = Recording.SCHEDULED,
+                    next = Recording.FAILED,
+                    // Blank detail: the Recordings UI shows the localized INTERRUPTED text (D-45).
+                    detail = "",
+                    detailCode = RecordingDetailCodes.INTERRUPTED,
+                )
+            }
+            if (transitioned != 0) {
+                System.err.println("DVR recording $recordingId marked failed to start: $cleanReason")
+            }
             if (transitioned == 0) return
             WindowsRecordingStorage.deleteCompanionStreamFallback(paths, recordingId)
             runCatching { scheduler.deleteRecordingTask(recordingId) }
@@ -391,6 +542,33 @@ class WindowsStorePlatformHost(
             IptvHttpClient.clearPlexArtworkAuth()
         }
         onModulesChanged(modules)
+    }
+
+    companion object {
+        /** SavedState keys that 3.4.2 and earlier wrote to prefs.json as `saved_state_<key>` / `saved_state_list_<key>`. */
+        internal val LEGACY_SAVED_STATE_KEYS = listOf(
+            DialbirdStoreKeys.KEY_NAV_SECTION,
+            DialbirdStoreKeys.KEY_SELECTED_BUCKET,
+            DialbirdStoreKeys.KEY_DIRECTORY_SEARCH,
+            DialbirdStoreKeys.KEY_PLAYER_CHANNEL_ID,
+            DialbirdStoreKeys.KEY_MV_TILE_IDS,
+        )
+
+        internal fun purgeLegacyPersistedSavedState(prefs: PreferencesStore) {
+            val stale = LEGACY_SAVED_STATE_KEYS.flatMap { listOf("saved_state_$it", "saved_state_list_$it") }
+                .filter { prefs.contains(it) }
+            if (stale.isEmpty()) return
+            runCatching { prefs.edit { stale.forEach { remove(it) } } }
+        }
+
+        /** Classpath location of the bundled sports/markets config (packaged by app-desktop processResources). */
+        const val SPORTS_CONFIG_RESOURCE = "/dialbird/${SportsConfigLoader.BUNDLED_CONFIG_FILE_NAME}"
+
+        /** Reads [SPORTS_CONFIG_RESOURCE] from the desktop classpath, or null when the resource is not packaged. */
+        fun readBundledSportsConfig(): String? =
+            WindowsStorePlatformHost::class.java.getResourceAsStream(SPORTS_CONFIG_RESOURCE)
+                ?.bufferedReader(Charsets.UTF_8)
+                ?.use { it.readText() }
     }
 }
 
@@ -502,18 +680,26 @@ class WindowsPlexPlatform(
 class WindowsSourceSyncPlatform(
     private val playbackActiveProvider: () -> Boolean,
     private val runningRecordingsProvider: () -> Boolean,
+    /** Desktop has no WorkManager: the in-process scheduler keeps playlists/EPG fresh while the app runs. */
+    private val periodicScheduler: InProcessPeriodicSyncScheduler? = null,
+    /** D-35: the same snapshot file [WindowsStorePlatformHost.loadStartupCatalog] reads on cold start. */
+    private val startupCatalogStore: DesktopStartupCatalogStore? = null,
 ) : SourceSyncPlatform {
     override fun cancelReminderAlarm(reminderId: String) = Unit
     override fun clearVodReplayCache() = Unit
-    override fun clearStartupCache() = Unit
+    override fun clearStartupCache() {
+        startupCatalogStore?.clear()
+    }
     override fun saveStartupCacheWithStats(snapshot: StartupCatalogSnapshot): Pair<Boolean, StartupCacheStats> =
-        false to StartupCacheStats()
+        startupCatalogStore?.save(snapshot) ?: (false to StartupCacheStats())
     override fun schedulePeriodicSync(
         intervalHours: Int,
         enabled: Boolean,
         allowMetered: Boolean?,
         forceUpdate: Boolean,
-    ) = Unit
+    ) {
+        periodicScheduler?.configure(intervalHours = intervalHours, enabled = enabled, forceUpdate = forceUpdate)
+    }
 
     override fun hasInternetCapability(): Boolean = true
     override fun isActiveNetworkMetered(): Boolean = false
@@ -523,7 +709,7 @@ class WindowsSourceSyncPlatform(
 
 class WindowsLanPlatform(
     private val localeHost: LocaleHost,
-    private val assetReader: (String) -> String,
+    private val assetReader: (String) -> String?,
 ) : LanPlatform {
 
     override fun resolveLocalLanIp(): String {
@@ -585,7 +771,7 @@ class WindowsLanPlatform(
         QrMatrix(width = matrix.width, height = matrix.height, bits = pixels)
     }.getOrNull()
 
-    override fun readAssetText(assetName: String): String = assetReader(assetName)
+    override fun readAssetText(assetName: String): String = assetReader(assetName).orEmpty()
 
     override fun storedLanguageTag(): String = localeHost.readStoredLanguageTag()
 
@@ -640,11 +826,40 @@ class DesktopVodDownloadPlatformHost(
 /**
  * Desktop [PlaybackEngine] wrapper over [LibMpvPlaybackEngine] that advertises
  * [supportsJellyfinFfmpegAudio] = `true` to match Desktop's bundled LGPL FFmpeg/`libmpv` decoding.
+ * D-06: slots hand out [CapacityLeasedSlotHandle]s so live/multi-view playback holds provider watch leases.
  */
 class DesktopPlaybackEngine(
     val delegate: LibMpvPlaybackEngine,
+    private val viewerLeases: DesktopViewerCapacityLeases = DesktopViewerCapacityLeases(),
 ) : PlaybackEngine by delegate {
+    /** Localized recording hand-off / provider connection limit messages (set by DesktopMain to the app language). */
+    @Volatile
+    var capacityMessages: DesktopCapacityMessages = DesktopCapacityMessages.English
+    private val capacityFailureScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     override fun supportsJellyfinFfmpegAudio(): Boolean = true
+
+    override fun acquireSlot(slotId: Int): PlayerSlotHandle = CapacityLeasedSlotHandle(
+        slotId = slotId,
+        inner = delegate.acquireSlot(slotId),
+        engine = delegate,
+        leases = viewerLeases,
+        messages = { capacityMessages },
+        failureScope = capacityFailureScope,
+    )
+
+    override fun releaseSlot(slotId: Int) {
+        viewerLeases.forget(slotId)
+        delegate.releaseSlot(slotId)
+    }
+
+    override fun capacityLeaseOwner(slotId: Int): Any = viewerLeases.capacityOwner(slotId)
+
+    override fun releaseAll() {
+        viewerLeases.releaseAll()
+        delegate.releaseAll()
+        capacityFailureScope.cancel()
+    }
 
     fun frameFlow(slotId: Int): StateFlow<SlotRenderFrame?> = delegate.frameFlow(slotId)
     fun setSurfaceViewportSize(slotId: Int, widthPx: Int, heightPx: Int) =

@@ -19,11 +19,13 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -36,11 +38,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,6 +52,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -55,6 +60,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.ImageLoader
@@ -66,13 +72,18 @@ import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.QrMatrix
 import com.dialbird.app.data.db.PlexDownloadRuleEntity
+import com.dialbird.app.i18n.LocaleFormatters
+import com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID
+import com.dialbird.app.plex.PLEX_WATCH_HISTORY_HUB_ID
 import com.dialbird.app.plex.PlexClient
+import com.dialbird.app.plex.PlexCollectionRoute
 import com.dialbird.app.plex.PlexHomeUser
 import com.dialbird.app.plex.PlexHub
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaStream
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.app.ui.AdaptiveDialogScaffold
+import com.dialbird.app.ui.PlatformBackHandler
 import com.dialbird.app.ui.QrMatrixCanvas
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.TvFocusRestoreScope
@@ -178,12 +189,19 @@ fun PlexPosterCard(
     imageLoader: ImageLoader,
     modifier: Modifier = Modifier,
     retryGeneration: Int = 0,
+    seriesFirst: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val path = item.thumb.ifBlank { item.parentThumb }.ifBlank { item.grandparentThumb }
+    val artworkKey = remember(plex.artworkScope, plex.artworkProfileId, plex.activeHomeUserUuid, plex.serverMachineId,
+        plex.sessionRevision, item.ratingKey, path) {
+        com.dialbird.app.PlexOwnership.artwork(plex, item, path, "poster:400x600:280x420")
+    }
     val posterUrl = remember(plex.activeBaseUrl, item.ratingKey, item.thumb, item.parentThumb, item.grandparentThumb) {
         plexItemArtworkUrl(plex, item)
     }
-    val subtitle = remember(item.type, item.grandparentTitle, item.year, item.parentIndex, item.index) {
+    val episode = if (seriesFirst) item.episodeCaption() else null
+    val subtitle = episode?.subtitle ?: remember(item.type, item.grandparentTitle, item.year, item.parentIndex, item.index) {
         when {
             item.type.equals("episode", ignoreCase = true) -> {
                 val epTag = if (item.parentIndex != null && item.index != null) {
@@ -208,14 +226,14 @@ fun PlexPosterCard(
         r?.let { String.format(Locale.US, "%.1f", it) }.orEmpty()
     }
     VodPosterCardBase(
-        title = item.title,
-        subtitle = subtitle,
+        title = episode?.title ?: item.title,
+        subtitle = if (item.type.equals("collection", true)) stringResource(Res.string.plex_collections) else subtitle,
         rating = ratingText,
         posterUrl = posterUrl,
         imageLoader = imageLoader,
         progressFraction = progress,
         retryGeneration = retryGeneration,
-        cacheKey = "plex:${plex.serverMachineId}:${item.ratingKey}:${item.thumb.hashCode()}",
+        cacheKey = artworkKey,
         modifier = modifier,
         onClick = onClick,
     )
@@ -431,9 +449,175 @@ fun PlexHomePinDialog(
             onSubmitPin = onSubmitPin,
             onSuccess = onDismiss,
             maxDigits = 4,
+            autoSubmitOnComplete = true,
             onDismiss = onDismiss,
         )
     }
+}
+
+private data class PlexCollectionAnchor(val route: String, val ratingKey: String, val title: String)
+
+internal data class PlexLibraryProfiles(
+    val choices: List<PlexHomeUser>,
+    val active: PlexHomeUser?,
+    val requiresChoice: Boolean,
+) {
+    val canChange: Boolean get() = active != null && choices.size > 1
+}
+
+internal fun plexLibraryProfiles(state: MainUiState): PlexLibraryProfiles {
+    val plex = state.plex
+    if (state.isProfileSelectionRequired) return PlexLibraryProfiles(emptyList(), null, true)
+    // Resolve the label against the permitted roster too. An old active title or an admin flag
+    // must never identify a different viewer while a local profile switch is being applied.
+    val choices = plex.homeUsers.filter { state.allowsPlexHomeSwitchTo(it.uuid) }
+        .distinctBy { it.uuid.trim().lowercase(Locale.ROOT) }
+    val active = choices.firstOrNull { it.uuid.trim().equals(plex.activeHomeUserUuid.trim(), true) }
+        ?.takeUnless { plex.homeSessionLocked }
+    // Manual servers can have no Home roster at all. The controller still owns their session gate.
+    val requiresChoice = plex.homeSessionLocked || (active == null && plex.homeUsers.isNotEmpty())
+    return PlexLibraryProfiles(choices, active, requiresChoice)
+}
+
+internal class PlexProfilePopup {
+    var expanded by mutableStateOf(false)
+    var pinUserId by mutableStateOf<String?>(null)
+    val open: Boolean get() = expanded || pinUserId != null
+}
+
+@Composable
+internal fun PlexLibraryProfileAction(
+    profiles: PlexLibraryProfiles,
+    popup: PlexProfilePopup,
+    state: MainUiState,
+    entryFocus: FocusRequester,
+    onRefresh: () -> Unit,
+    onSwitch: suspend (String, String?) -> Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val scope = rememberCoroutineScope()
+    val buttonFocus = remember { FocusRequester() }
+    val choiceFocus = remember { FocusRequester() }
+    var lastChoice by remember(popup) { mutableStateOf<String?>(null) }
+    var switching by remember(popup) { mutableStateOf(false) }
+    val pinUser = profiles.choices.firstOrNull { it.uuid == popup.pinUserId && it.protected }
+    val dialogOpen = profiles.canChange && popup.expanded
+    val busy = switching || state.plex.isBusy
+    val focusId = profiles.choices.firstOrNull { it.uuid == lastChoice }?.uuid
+        ?: profiles.active?.uuid ?: profiles.choices.firstOrNull()?.uuid
+    LaunchedEffect(profiles.canChange, pinUser, popup) {
+        if (!profiles.canChange) popup.expanded = false
+        if (pinUser == null) popup.pinUserId = null
+    }
+    fun choose(user: PlexHomeUser) {
+        if (busy || !state.allowsPlexHomeSwitchTo(user.uuid)) return
+        lastChoice = user.uuid
+        when {
+            user == profiles.active -> popup.expanded = false
+            user.protected -> popup.pinUserId = user.uuid
+            else -> {
+                switching = true
+                scope.launch {
+                    try {
+                        if (onSwitch(user.uuid, null)) popup.expanded = false
+                    } finally {
+                        switching = false
+                    }
+                }
+            }
+        }
+    }
+    @Composable
+    fun ProfileChoices() {
+        Column(
+            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).focusGroup(),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            profiles.choices.forEachIndexed { index, user ->
+                key(user.uuid) {
+                    DialbirdActionPill(
+                        label = if (user.protected) stringResource(Res.string.plex_profile_pin_required, user.title) else user.title,
+                        selected = user == profiles.active,
+                        selectable = true,
+                        accentTint = DialbirdLiveGreen,
+                        modifier = Modifier.fillMaxWidth().then(
+                            if (profiles.requiresChoice && index == 0) modifier.focusRequester(entryFocus) else Modifier,
+                        ),
+                        focusRequester = choiceFocus.takeIf { user.uuid == focusId },
+                        onClick = { choose(user) },
+                    )
+                }
+            }
+            if (profiles.choices.isEmpty()) {
+                if (state.plex.homeUsers.isNotEmpty()) {
+                    Text(stringResource(Res.string.parental_access_required), color = DialbirdTextMuted)
+                }
+                DialbirdActionPill(
+                    label = stringResource(Res.string.common_refresh),
+                    modifier = modifier,
+                    focusRequester = entryFocus,
+                    onClick = onRefresh,
+                )
+            }
+            if (busy) CircularProgressIndicator(color = DialbirdGold, modifier = Modifier.size(24.dp))
+        }
+    }
+    if (profiles.requiresChoice) {
+        Column(Modifier.widthIn(max = 460.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                stringResource(Res.string.plex_choose_profile),
+                color = DialbirdWhite,
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+                modifier = Modifier.semantics { heading() },
+            )
+            ProfileChoices()
+        }
+    } else if (profiles.canChange) {
+        val active = requireNotNull(profiles.active)
+        DialbirdActionPill(
+            label = stringResource(Res.string.plex_current_profile, active.title),
+            modifier = modifier.widthIn(max = 260.dp),
+            maxLines = 1,
+            focusRequester = buttonFocus,
+            onClick = {
+                lastChoice = active.uuid
+                popup.expanded = true
+            },
+        )
+        if (dialogOpen && pinUser == null) {
+            AdaptiveDialogScaffold(
+                title = stringResource(Res.string.plex_choose_profile),
+                onDismissRequest = { popup.expanded = false },
+                dismissEnabled = !switching,
+                initialFocusRequester = choiceFocus,
+                maxWidth = 460.dp,
+            ) { ProfileChoices() }
+        }
+    }
+    // Keep the PIN job mounted until the controller has finished validating the new session
+    // and resolving its route. On cancellation, return to the same choice in the picker.
+    pinUser?.let { target ->
+        PlexHomePinDialog(
+            user = target,
+            onSubmitPin = { pin ->
+                onSwitch(target.uuid, pin).also { success -> if (success) popup.expanded = false }
+            },
+            onDismiss = { popup.pinUserId = null },
+        )
+    }
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = profiles.requiresChoice || dialogOpen || pinUser != null,
+        restoreTarget = if (profiles.canChange) buttonFocus else entryFocus,
+        fallbackTarget = entryFocus,
+        enabled = state.isTvDevice,
+    )
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = pinUser != null,
+        restoreTarget = choiceFocus,
+        fallbackTarget = entryFocus,
+        enabled = state.isTvDevice && profiles.requiresChoice,
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -452,9 +636,9 @@ internal fun PlexLibraryBody(
 ) {
     val plex = state.plex
     val scope = rememberCoroutineScope()
-    var pendingPinUser by remember { mutableStateOf<PlexHomeUser?>(null) }
-    var searchDraft by rememberSaveable(plex.searchQuery) { mutableStateOf(plex.searchQuery) }
-    var showLocalDownloads by rememberSaveable { mutableStateOf(false) }
+    val profilePopup = remember(state.activeProfile.id, plex.serverMachineId, plex.isConfigured) { PlexProfilePopup() }
+    var searchDraft by rememberSaveable(state.activeProfile.id, plex.activeHomeUserUuid, plex.searchQuery) { mutableStateOf(plex.searchQuery) }
+    var showLocalDownloads by rememberSaveable(state.activeProfile.id, plex.activeHomeUserUuid) { mutableStateOf(false) }
 
     LaunchedEffect(plex.isConfigured, plex.activeHomeUserUuid, plex.homeSessionLocked, plex.homeUsersHydrated) {
         if (plex.isConfigured && (!plex.homeUsersHydrated || plex.homeUsers.isEmpty())) {
@@ -483,6 +667,10 @@ internal fun PlexLibraryBody(
         return
     }
 
+    val profiles = remember(
+        plex.homeUsers, plex.activeHomeUserUuid, plex.homeSessionLocked,
+        state.activeProfile, state.parent, state.kidsSettingsUnlocked,
+    ) { plexLibraryProfiles(state) }
     val routeTier = plex.activeRouteTier
     val routeBadgeText = if (routeTier != null) {
         stringResource(
@@ -513,34 +701,109 @@ internal fun PlexLibraryBody(
         }
     }
 
+    val route = plex.selectedSectionKey
+    val watchingHome = route == null && state.isHostForeground && !state.singlePlayer.isSinglePlayerOpen &&
+        !profiles.requiresChoice && plex.detailItem == null &&
+        !showLocalDownloads && plex.searchQuery.isBlank() && !profilePopup.open && plex.activeBaseUrl.isNotBlank()
+    LaunchedEffect(watchingHome, state.activeProfile.id, plex.activeHomeUserUuid, plex.serverMachineId, plex.activeBaseUrl) {
+        if (watchingHome) viewModel.observeVisiblePlexHome()
+    }
+    val sectionKey = PlexCollectionRoute.section(route)
+    val collectionIndex = remember(sectionKey) {
+        sectionKey?.let { runCatching { PlexCollectionRoute.index(it) }.getOrNull() }
+    }
+    val inCollections = PlexCollectionRoute.isIndex(route) || PlexCollectionRoute.isMembers(route)
+    // Keep only navigation context for the current viewer. A profile switch must clear the title too.
+    var collection by remember(plex.sessionRevision, state.activeProfile.id, plex.homeSessionLocked) {
+        mutableStateOf<PlexCollectionAnchor?>(null)
+    }
+    val backFocus = remember { FocusRequester() }
+    val activeSectionFocus = remember { FocusRequester() }
+    var focusParent by remember(plex.sessionRevision, state.activeProfile.id) { mutableStateOf(false) }
+    var restoreCollection by remember(plex.sessionRevision, state.activeProfile.id) { mutableStateOf<String?>(null) }
+    fun openItem(item: PlexMediaItem) {
+        if (item.type.equals("collection", true)) {
+            val origin = route.takeIf { plex.searchQuery.isBlank() }
+            val memberRoute = PlexCollectionRoute.members(origin, item.ratingKey) ?: return
+            collection = PlexCollectionAnchor(memberRoute, item.ratingKey, item.title)
+        }
+        viewModel.openPlexItemDetail(item)
+    }
+    fun navigate(section: String?) {
+        showLocalDownloads = false
+        searchDraft = ""
+        focusParent = state.isTvDevice && inCollections && section == PlexCollectionRoute.parent(route)
+        restoreCollection = collection?.takeIf { focusParent && it.route == route && PlexCollectionRoute.isIndex(section) }?.ratingKey
+        if (plex.searchQuery.isNotBlank()) viewModel.searchPlex("")
+        viewModel.selectPlexSection(section)
+    }
+    LaunchedEffect(route) {
+        if (!state.isTvDevice || profiles.requiresChoice || plex.searchQuery.isNotBlank() || showLocalDownloads) return@LaunchedEffect
+        // The previous poster or Back control has left composition. Give the remote a stable target
+        // immediately, including when a request fails or all of its results are filtered.
+        val target = when {
+            PlexCollectionRoute.isMembers(route) -> backFocus
+            !focusParent -> return@LaunchedEffect
+            inCollections -> backFocus
+            route != null -> activeSectionFocus
+            else -> entryFocusRequester
+        }
+        focusParent = false
+        withFrameNanos { }
+        runCatching { target.requestFocus() }
+    }
+    PlatformBackHandler(
+        enabled = inCollections && !showLocalDownloads && !profiles.requiresChoice &&
+            plex.detailItem == null && !profilePopup.open && !state.singlePlayer.isSinglePlayerOpen,
+    ) {
+        if (plex.searchQuery.isNotBlank()) {
+            searchDraft = ""
+            viewModel.searchPlex("")
+        } else {
+            navigate(PlexCollectionRoute.parent(route))
+        }
+    }
+
     Column(
         modifier = Modifier.fillMaxSize().focusGroup(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // Connected Header: Server + Route Badge + Play Mode Pill
+        // A locked Home replaces the library actions with the permitted profile choices.
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
-                text = plex.serverName.ifBlank { stringResource(Res.string.plex_label) },
-                color = DialbirdWhite,
-                fontSize = if (isPhoneCompact) 16.sp else 18.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.align(Alignment.CenterVertically).padding(end = 4.dp),
-            )
             val row1UpModifier = if (upFocusRequester != null) {
                 Modifier.focusProperties { up = upFocusRequester }
             } else {
                 Modifier
             }
+            if (!profiles.requiresChoice) {
+                Text(
+                    text = collection?.takeIf { it.route == route && plex.searchQuery.isBlank() && !showLocalDownloads }
+                        ?.title?.takeIf { it.isNotBlank() } ?: plex.serverName.ifBlank { stringResource(Res.string.plex_label) },
+                    color = DialbirdWhite,
+                    fontSize = if (isPhoneCompact) 16.sp else 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.align(Alignment.CenterVertically).padding(end = 4.dp),
+                )
+            }
+            PlexLibraryProfileAction(
+                profiles = profiles,
+                popup = profilePopup,
+                state = state,
+                entryFocus = entryFocusRequester,
+                onRefresh = viewModel::loadPlexHomeUsers,
+                onSwitch = viewModel::switchPlexHomeUser,
+                modifier = row1UpModifier,
+            )
+            if (profiles.requiresChoice) return@FlowRow
             DialbirdActionPill(
                 label = routeBadgeText,
                 selected = routeTier == PlexRouteTier.LAN_SMB || routeTier == PlexRouteTier.LAN_HTTP,
-                enabled = !plex.homeSessionLocked,
                 accentTint = if (routeTier == PlexRouteTier.LAN_SMB) DialbirdLiveGreen else DialbirdGold,
                 modifier = row1UpModifier,
                 onClick = { viewModel.racePlexEndpoints(forceRefresh = true) },
@@ -551,7 +814,6 @@ internal fun PlexLibraryBody(
                     stringResource(plexPlaybackModeLabelRes(plex.preferredPlaybackMode)),
                 ),
                 selected = plex.preferredPlaybackMode != PlexPlaybackMode.AUTO,
-                enabled = !plex.homeSessionLocked,
                 accentTint = DialbirdGold,
                 modifier = row1UpModifier,
                 onClick = {
@@ -562,61 +824,7 @@ internal fun PlexLibraryBody(
             )
         }
 
-        // Plex Home Profile Switcher Bar. Restricted, Kids and Plex-Home-bound profiles only see the
-        // users they may switch to (their own bound user), plus the active user for context.
-        val switchableHomeUsers = remember(plex.homeUsers, plex.activeHomeUserUuid, state.activeProfile, state.parent, state.kidsSettingsUnlocked) {
-            plex.homeUsers.filter { user ->
-                state.allowsPlexHomeSwitchTo(user.uuid) ||
-                    (plex.activeHomeUserUuid.isNotBlank() && user.uuid == plex.activeHomeUserUuid)
-            }
-        }
-        if (switchableHomeUsers.size > 1 || (plex.homeSessionLocked && switchableHomeUsers.isNotEmpty())) {
-            LazyRow(
-                modifier = Modifier.fillMaxWidth().focusGroup(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                item(key = "plex_home_lbl") {
-                    Text(
-                        text = stringResource(Res.string.plex_home_users_label),
-                        color = DialbirdTextMuted,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(end = 2.dp),
-                    )
-                }
-                itemsIndexed(switchableHomeUsers, key = { _, user -> user.uuid }) { index, user ->
-                    val isActive = user.uuid == plex.activeHomeUserUuid ||
-                        (plex.activeHomeUserUuid.isBlank() && user.admin)
-                    val label = if (user.protected) "${user.title} 🔒" else user.title
-                    DialbirdActionPill(
-                        label = label,
-                        selected = isActive,
-                        focusRequester = entryFocusRequester.takeIf { plex.homeSessionLocked && index == 0 },
-                        accentTint = DialbirdLiveGreen,
-                        onClick = {
-                            if (state.allowsPlexHomeSwitchTo(user.uuid)) {
-                                if (user.protected) {
-                                    pendingPinUser = user
-                                } else {
-                                    scope.launch { viewModel.switchPlexHomeUser(user.uuid, null) }
-                                }
-                            }
-                        },
-                    )
-                }
-            }
-        }
-
-        if (plex.homeSessionLocked) {
-            if (plex.homeUsers.isEmpty()) {
-                DialbirdActionPill(
-                    label = stringResource(Res.string.settings_plex_switch_user_btn),
-                    focusRequester = entryFocusRequester,
-                    onClick = viewModel::loadPlexHomeUsers,
-                )
-            }
-            return@Column
-        }
+        if (profiles.requiresChoice) return@Column
 
         // Section Switcher Pills (Home, Library Sections, Downloads)
         LazyRow(
@@ -632,26 +840,28 @@ internal fun PlexLibraryBody(
                     modifier = Modifier.focusProperties {
                         start = navigationFocusRequester ?: FocusRequester.Cancel
                     },
-                    onClick = {
-                        showLocalDownloads = false
-                        searchDraft = ""
-                        viewModel.searchPlex("")
-                        viewModel.selectPlexSection(null)
-                    },
+                    onClick = { navigate(null) },
                 )
             }
-            items(plex.sections, key = { "plex_sec_${it.key}" }) { sec ->
-                DialbirdActionPill(
-                    label = sec.title,
-                    selected = !showLocalDownloads && plex.selectedSectionKey == sec.key && plex.searchQuery.isBlank(),
-                    accentTint = DialbirdGold,
-                    onClick = {
-                        showLocalDownloads = false
-                        searchDraft = ""
-                        viewModel.searchPlex("")
-                        viewModel.selectPlexSection(sec.key)
-                    },
-                )
+            items(plex.sections, key = { "plex_library_${it.key}" }) { sec ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DialbirdActionPill(
+                        label = sec.title,
+                        focusRequester = activeSectionFocus.takeIf { sectionKey == sec.key },
+                        selected = !showLocalDownloads && route == sec.key && plex.searchQuery.isBlank(),
+                        accentTint = DialbirdGold,
+                        onClick = { navigate(sec.key) },
+                    )
+                    if (collectionIndex != null && sectionKey == sec.key && !showLocalDownloads && plex.searchQuery.isBlank()) {
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.plex_collections),
+                            selected = inCollections,
+                            selectable = true,
+                            accentTint = DialbirdGold,
+                            onClick = { navigate(collectionIndex) },
+                        )
+                    }
+                }
             }
             item(key = "plex_sec_downloads") {
                 DialbirdActionPill(
@@ -680,6 +890,14 @@ internal fun PlexLibraryBody(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (inCollections && plex.searchQuery.isBlank()) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.common_back),
+                        focusRequester = backFocus,
+                        onPillFocusChanged = { focused -> if (!focused) restoreCollection = null },
+                        onClick = { navigate(PlexCollectionRoute.parent(route)) },
+                    )
+                }
                 ClubhouseTextField(
                     value = searchDraft,
                     onValueChange = { searchDraft = it },
@@ -728,7 +946,8 @@ internal fun PlexLibraryBody(
                     onDelete = viewModel::deleteVodDownload,
                 )
             }
-            plex.isLoadingHome || plex.isLoadingItems -> {
+            (plex.isLoadingHome && plex.hubs.isEmpty() && route == null) ||
+                (plex.isLoadingItems && plex.searchQuery.isNotBlank()) -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = DialbirdGold)
                 }
@@ -742,30 +961,24 @@ internal fun PlexLibraryBody(
                     focusRestore = focusRestore,
                     hasMore = false,
                     onLoadMore = {},
-                    onItemClick = { item ->
-                        focusRestore.mark("plex:${item.ratingKey}")
-                        viewModel.openPlexItemDetail(item)
-                    },
+                    onItemClick = ::openItem,
                 )
             }
-            plex.selectedSectionKey != null -> {
-                PlexItemsGrid(
-                    items = plex.sectionItems,
-                    plex = plex,
-                    imageLoader = imageLoader,
-                    retryGeneration = retryGeneration,
-                    focusRestore = focusRestore,
-                    hasMore = plex.sectionHasMore,
-                    onLoadMore = {
-                        plex.selectedSectionKey?.let { key ->
-                            viewModel.loadPlexSectionItems(key, offset = plex.sectionNextOffset)
-                        }
-                    },
-                    onItemClick = { item ->
-                        focusRestore.mark("plex:${item.ratingKey}")
-                        viewModel.openPlexItemDetail(item)
-                    },
-                )
+            route != null -> {
+                key(plex.sessionRevision, state.activeProfile.id, route) {
+                    PlexItemsGrid(
+                        items = plex.sectionItems,
+                        plex = plex,
+                        imageLoader = imageLoader,
+                        retryGeneration = retryGeneration,
+                        focusRestore = focusRestore,
+                        hasMore = plex.sectionHasMore,
+                        onLoadMore = { viewModel.loadPlexSectionItems(route, offset = plex.sectionNextOffset) },
+                        onItemClick = ::openItem,
+                        restoreRatingKey = restoreCollection,
+                        onRestored = { restoreCollection = null },
+                    )
+                }
             }
             plex.hubs.isEmpty() -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -781,39 +994,22 @@ internal fun PlexLibraryBody(
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                     contentPadding = PaddingValues(bottom = 24.dp),
                 ) {
-                    items(plex.hubs.filter { it.items.isNotEmpty() }.distinctBy { it.hubIdentifier to it.title }, key = { "${it.hubIdentifier}:${it.title}" }) { hub ->
-                        if (hub.items.isNotEmpty()) {
-                            val hubKey = hub.hubIdentifier.ifBlank { hub.title }
-                            PlexHubRow(
-                                hub = hub,
-                                plex = plex,
-                                imageLoader = imageLoader,
-                                retryGeneration = retryGeneration,
-                                focusRestore = focusRestore,
-                                onItemClick = { item ->
-                                    focusRestore.mark("plex:$hubKey:${item.ratingKey}")
-                                    viewModel.openPlexItemDetail(item)
-                                },
-                            )
-                        }
+                    items(
+                        plex.hubs.filter { it.items.isNotEmpty() }.distinctBy { it.shelfKey() },
+                        key = { it.shelfKey() },
+                    ) { hub ->
+                        PlexHubRow(
+                            hub = hub,
+                            plex = plex,
+                            imageLoader = imageLoader,
+                            retryGeneration = retryGeneration,
+                            focusRestore = focusRestore,
+                            onItemClick = ::openItem,
+                        )
                     }
                 }
             }
         }
-    }
-
-    RestoreFocusOnOverlayDismiss(
-        overlayOpen = pendingPinUser != null,
-        restoreTarget = entryFocusRequester,
-        enabled = state.isTvDevice,
-    )
-
-    pendingPinUser?.let { targetUser ->
-        PlexHomePinDialog(
-            user = targetUser,
-            onSubmitPin = { pin -> viewModel.switchPlexHomeUser(targetUser.uuid, pin) },
-            onDismiss = { pendingPinUser = null },
-        )
     }
 }
 
@@ -826,10 +1022,14 @@ private fun PlexHubRow(
     focusRestore: TvFocusRestoreScope,
     onItemClick: (PlexMediaItem) -> Unit,
 ) {
-    val hubKey = hub.hubIdentifier.ifBlank { hub.title }
+    val hubKey = hub.shelfKey()
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
-            text = hub.title,
+            text = when (hub.hubIdentifier) {
+                PLEX_CONTINUE_WATCHING_HUB_ID -> stringResource(Res.string.vod_continue_watching)
+                PLEX_WATCH_HISTORY_HUB_ID -> stringResource(Res.string.plex_watch_history)
+                else -> hub.title
+            },
             color = DialbirdWhite,
             fontSize = 16.sp,
             fontWeight = FontWeight.Bold,
@@ -840,15 +1040,20 @@ private fun PlexHubRow(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             items(hub.items.distinctBy { it.ratingKey }, key = { it.ratingKey }) { item ->
+                val focusKey = "plex_hub:${hubKey.length}:$hubKey:${item.ratingKey}"
                 PlexPosterCard(
                     item = item,
                     plex = plex,
                     imageLoader = imageLoader,
                     retryGeneration = retryGeneration,
+                    seriesFirst = hub.isViewingActivity(),
                     modifier = Modifier
                         .width(if (LocalIsTvDevice.current) 144.dp else 124.dp)
-                        .focusRequester(focusRestore.rememberRequester("plex:$hubKey:${item.ratingKey}")),
-                    onClick = { onItemClick(item) },
+                        .focusRequester(focusRestore.rememberRequester(focusKey)),
+                    onClick = {
+                        focusRestore.mark(focusKey)
+                        onItemClick(item)
+                    },
                 )
             }
         }
@@ -865,38 +1070,107 @@ private fun PlexItemsGrid(
     hasMore: Boolean,
     onLoadMore: () -> Unit,
     onItemClick: (PlexMediaItem) -> Unit,
+    restoreRatingKey: String? = null,
+    onRestored: () -> Unit = {},
 ) {
-    if (items.isEmpty()) {
+    val visible = remember(items) { items.distinctBy { it.ratingKey } }
+    val gridState = rememberLazyGridState()
+    val loading = plex.isLoadingItems
+    val route = plex.selectedSectionKey.takeIf { plex.searchQuery.isBlank() }
+    val offset = plex.sectionNextOffset
+    val failed = plex.errorMessage != null
+    var autoPages by remember { mutableStateOf(0) }
+    var requestedFrom by remember { mutableStateOf<Int?>(null) }
+    var footerFocused by remember { mutableStateOf(false) }
+    fun focusKey(item: PlexMediaItem) = "plex_grid:${route ?: "search"}:${item.ratingKey}"
+    LaunchedEffect(restoreRatingKey, loading, visible.size, failed) {
+        if (restoreRatingKey == null || loading || failed || visible.isEmpty()) return@LaunchedEffect
+        // Never chase a removed/hidden title by fetching an unbounded number of pages.
+        val position = visible.indexOfFirst { it.ratingKey == restoreRatingKey }.coerceAtLeast(0)
+        gridState.scrollToItem(position)
+        withFrameNanos { }
+        runCatching { focusRestore.rememberRequester(focusKey(visible[position])).requestFocus() }
+        onRestored()
+    }
+    LaunchedEffect(loading, offset, hasMore, visible.size, failed) {
+        if (loading || route == null) return@LaunchedEffect
+        if (shouldAdvancePlexGrid(visible.size, hasMore, offset, loading, failed, autoPages)) {
+            autoPages++
+            onLoadMore()
+            return@LaunchedEffect
+        }
+        val previousSize = requestedFrom ?: return@LaunchedEffect
+        requestedFrom = null
+        if (failed || visible.isEmpty() || (visible.size <= previousSize && hasMore)) return@LaunchedEffect
+        // The footer moves with a growing list. Continue at the first appended card.
+        val target = previousSize.coerceAtMost(visible.lastIndex)
+        gridState.scrollToItem(target)
+        withFrameNanos { }
+        runCatching { focusRestore.rememberRequester(focusKey(visible[target])).requestFocus() }
+    }
+    if (visible.isEmpty() && !hasMore) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text(text = stringResource(Res.string.plex_empty_hubs), color = DialbirdTextMuted)
+            when {
+                loading -> CircularProgressIndicator(color = DialbirdGold)
+                failed && route != null -> DialbirdActionPill(
+                    label = stringResource(Res.string.common_retry),
+                    onClick = onLoadMore,
+                )
+                else -> Text(
+                    text = stringResource(
+                        if (PlexCollectionRoute.isIndex(route)) Res.string.plex_no_collections else Res.string.vod_no_items_found,
+                    ),
+                    color = DialbirdTextMuted,
+                )
+            }
         }
         return
     }
     LazyVerticalGrid(
+        state = gridState,
         columns = GridCells.Adaptive(minSize = if (LocalIsTvDevice.current) 148.dp else 124.dp),
         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
-        gridItemsIndexed(items.distinctBy { it.ratingKey }, key = { _, it -> it.ratingKey }) { _, item ->
+        gridItemsIndexed(visible, key = { _, it -> "title:${it.ratingKey}" }) { _, item ->
             PlexPosterCard(
                 item = item,
                 plex = plex,
                 imageLoader = imageLoader,
                 retryGeneration = retryGeneration,
-                modifier = Modifier.focusRequester(focusRestore.rememberRequester("plex:${item.ratingKey}")),
-                onClick = { onItemClick(item) },
+                modifier = Modifier.focusRequester(focusRestore.rememberRequester(focusKey(item))),
+                onClick = {
+                    focusRestore.mark(focusKey(item))
+                    onItemClick(item)
+                },
             )
         }
         if (hasMore) {
             item(key = "plex_load_more", span = { GridItemSpan(maxLineSpan) }) {
                 Box(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
                     DialbirdActionPill(
-                        label = stringResource(Res.string.plex_load_more),
+                        label = stringResource(
+                            when {
+                                loading -> Res.string.common_loading
+                                failed -> Res.string.common_retry
+                                else -> Res.string.plex_load_more
+                            },
+                        ),
                         selected = true,
                         accentTint = DialbirdGold,
-                        onClick = onLoadMore,
+                        // Keep the focused footer mounted while waiting for a page.
+                        onPillFocusChanged = { focused ->
+                            footerFocused = focused
+                            if (!focused && loading) requestedFrom = null
+                        },
+                        onClick = {
+                            if (!loading) {
+                                if (footerFocused) requestedFrom = visible.size
+                                onLoadMore()
+                            }
+                        },
                     )
                 }
             }
@@ -907,6 +1181,7 @@ private fun PlexItemsGrid(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PlexDetailDialog(
+    viewModel: DialbirdStore,
     item: PlexMediaItem,
     state: MainUiState,
     imageLoader: ImageLoader,
@@ -920,6 +1195,7 @@ internal fun PlexDetailDialog(
         modeOverride: PlexPlaybackMode?,
         audioId: Long?,
         subId: Long?,
+        automaticSubtitles: Boolean,
     ) -> Unit,
     onDownload: (PlexMediaItem, PlexDownloadMode) -> Unit,
     onToggleSmartRule: (PlexDownloadRuleEntity?, Boolean) -> Unit,
@@ -929,24 +1205,46 @@ internal fun PlexDetailDialog(
     val isShowOrSeason = item.type.equals("show", ignoreCase = true) ||
         item.type.equals("season", ignoreCase = true)
     val children = plex.detailChildren
-    val playableTarget = remember(item, children, isShowOrSeason) {
-        if (!isShowOrSeason) item else children.firstOrNull { it.type.equals("episode", ignoreCase = true) }
+    val threshold = state.watchedThresholdPercent
+    val originalTarget = remember(item, children, plex.hubs, threshold) {
+        val continuing = plex.hubs.firstOrNull { it.hubIdentifier == PLEX_CONTINUE_WATCHING_HUB_ID }?.items.orEmpty()
+        plexDetailTarget(item, children, continuing, threshold)
     }
+    val visibleChildren = remember(children) {
+        children.filter { it.type.equals("season", true) || it.isPlayableEpisode() }.distinctBy { it.ratingKey }
+    }
+    val episodes = remember(visibleChildren) { visibleChildren.filter { it.isPlayableEpisode() } }
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    var refreshed by remember(originalTarget?.ratingKey, plex.sessionRevision) { mutableStateOf<PlexMediaItem?>(null) }
+    val playableTarget = refreshed ?: originalTarget
     val streams = playableTarget?.primaryPart?.streams.orEmpty()
     val audioStreams = remember(streams) { streams.filter { it.isAudio } }
     val subtitleStreams = remember(streams) { streams.filter { it.isSubtitle } }
 
-    var selectedAudioId by remember(playableTarget?.ratingKey, streams) {
-        mutableStateOf(audioStreams.firstOrNull { it.selected }?.id ?: audioStreams.firstOrNull()?.id)
+    var selectedAudioId by remember(playableTarget?.ratingKey, plex.sessionRevision) {
+        mutableStateOf<Long?>(null)
     }
-    var selectedSubId by remember(playableTarget?.ratingKey, streams) {
-        mutableStateOf(subtitleStreams.firstOrNull { it.selected }?.id)
+    var automaticSubtitles by remember(playableTarget?.ratingKey, streams) { mutableStateOf(false) }
+    var selectedSubId by remember(playableTarget?.ratingKey, plex.sessionRevision) {
+        mutableStateOf<Long?>(null)
     }
     var selectedMode by remember(item.ratingKey, plex.preferredPlaybackMode) {
         mutableStateOf(plex.preferredPlaybackMode)
     }
     val primaryActionFocus = remember { FocusRequester() }
-    val hasPrimaryFocusTarget = playableTarget != null || (isShowOrSeason && children.isNotEmpty())
+    val hasPrimaryFocusTarget = playableTarget != null || (isShowOrSeason && visibleChildren.isNotEmpty())
+
+    fun play(target: PlexMediaItem, restart: Boolean = false) {
+        val selected = target.ratingKey == playableTarget?.ratingKey
+        val index = episodes.indexOfFirst { it.ratingKey == target.ratingKey }
+        val next = if (index >= 0) episodes.getOrNull(index + 1) else null
+        onPlay(
+            target, next, if (index >= 0) episodes else emptyList(), restart, selectedMode,
+            if (selected) selectedAudioId else null,
+            if (selected) selectedSubId else null,
+            selected && automaticSubtitles && selectedSubId == null,
+        )
+    }
 
     val badges = remember(playableTarget) { playableTarget?.let(::plexFormatBadges).orEmpty() }
     val seriesKey = when {
@@ -1051,30 +1349,45 @@ internal fun PlexDetailDialog(
             // Play Mode & Primary Play / Resume / Start Over Actions
             if (playableTarget != null) {
                 item(key = "plex_detail_actions") {
+                    val incomplete = (playableTarget.primaryMedia?.parts?.size ?: 0) > 1 &&
+                        com.dialbird.app.plex.PlexPartSpan.resolve(playableTarget, playableTarget.primaryPart, null) == null
+                    if (incomplete) {
+                        Text(stringResource(Res.string.plex_split_incomplete), color = DialbirdTextMuted, fontSize = 13.sp)
+                    }
+                    val resumeMs = playableTarget.detailResumeMs(threshold).takeUnless { incomplete }
+                    val episode = playableTarget.episodeCaption()
+                    if (episode != null) {
+                        Text(
+                            text = if (isShowOrSeason && playableTarget.grandparentTitle.isNotBlank()) {
+                                episode.subtitle.ifBlank { playableTarget.title }
+                            } else {
+                                listOf(episode.title, episode.subtitle).filter { it.isNotBlank() }.joinToString(" · ")
+                            },
+                            fontSize = 14.sp,
+                            color = DialbirdWhite,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(bottom = 8.dp),
+                        )
+                    }
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        val hasResume = playableTarget.viewOffsetMs > 0L
                         DialbirdActionPill(
-                            label = stringResource(if (hasResume) Res.string.common_resume else Res.string.common_play),
+                            label = if (resumeMs != null) {
+                                stringResource(Res.string.recordings_resume_at, LocaleFormatters.formatDuration(resumeMs, isRtl))
+                            } else stringResource(Res.string.common_play),
                             selected = true,
                             accentTint = DialbirdGold,
                             focusRequester = primaryActionFocus,
-                            onClick = {
-                                val idx = children.indexOfFirst { it.ratingKey == playableTarget.ratingKey }
-                                val nextEp = if (idx >= 0) children.getOrNull(idx + 1) else null
-                                onPlay(playableTarget, nextEp, children, false, selectedMode, selectedAudioId, selectedSubId)
-                            },
+                            onClick = { play(playableTarget) },
                         )
-                        if (hasResume) {
+                        if (resumeMs != null) {
                             DialbirdActionPill(
                                 label = stringResource(Res.string.player_start_over),
-                                onClick = {
-                                    val idx = children.indexOfFirst { it.ratingKey == playableTarget.ratingKey }
-                                    val nextEp = if (idx >= 0) children.getOrNull(idx + 1) else null
-                                    onPlay(playableTarget, nextEp, children, true, selectedMode, selectedAudioId, selectedSubId)
-                                },
+                                onClick = { play(playableTarget, restart = true) },
                             )
                         }
                         listOf(
@@ -1112,7 +1425,8 @@ internal fun PlexDetailDialog(
                                 val fallbackLabel = stringResource(Res.string.player_audio_track_fallback, idx + 1)
                                 DialbirdActionPill(
                                     label = formatPlexStreamLabel(st, fallbackLabel),
-                                    selected = selectedAudioId == st.id,
+                                    selected = (selectedAudioId ?: audioStreams.firstOrNull { it.selected }?.id
+                                        ?: audioStreams.firstOrNull()?.id) == st.id,
                                     accentTint = DialbirdGold,
                                     onClick = { selectedAudioId = st.id },
                                 )
@@ -1122,6 +1436,14 @@ internal fun PlexDetailDialog(
                 }
             }
 
+            if (playableTarget != null && viewModel.plexController.canFindSubtitles(playableTarget)) {
+                item(key = "plex_find_subs") {
+                    PlexFindSubtitles(viewModel, playableTarget, playableTarget.primaryPart?.id, plex.sessionRevision) { media, id ->
+                        refreshed = media
+                        selectedSubId = id
+                    }
+                }
+            }
             if (subtitleStreams.isNotEmpty()) {
                 item(key = "plex_detail_subs") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1136,15 +1458,27 @@ internal fun PlexDetailDialog(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             DialbirdActionPill(
-                                label = stringResource(Res.string.plex_subtitles_off),
+                                label = stringResource(Res.string.common_auto),
                                 selected = selectedSubId == null,
                                 accentTint = DialbirdGold,
-                                onClick = { selectedSubId = null },
+                                onClick = { selectedSubId = null; automaticSubtitles = true },
+                            )
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.plex_subtitles_off),
+                                selected = selectedSubId == PLEX_SUBTITLES_OFF,
+                                accentTint = DialbirdGold,
+                                onClick = { selectedSubId = PLEX_SUBTITLES_OFF },
                             )
                             subtitleStreams.forEachIndexed { idx, st ->
                                 val fallbackLabel = stringResource(Res.string.player_subtitle_track_fallback, idx + 1)
+                                val track = formatPlexStreamLabel(st, fallbackLabel)
+                                val forced = stringResource(Res.string.plex_track_forced)
                                 DialbirdActionPill(
-                                    label = formatPlexStreamLabel(st, fallbackLabel),
+                                    label = listOfNotNull(
+                                        track,
+                                        forced.takeIf { st.forced && !track.contains(it, true) },
+                                        "SDH".takeIf { st.hearingImpaired && !track.contains(it, true) },
+                                    ).joinToString(" · "),
                                     selected = selectedSubId == st.id,
                                     accentTint = DialbirdGold,
                                     onClick = { selectedSubId = st.id },
@@ -1216,17 +1550,23 @@ internal fun PlexDetailDialog(
 
             // Season / Episode Drill-Down
             if (isShowOrSeason && children.isNotEmpty()) {
-                val seasonsOnly = children.all { it.type.equals("season", ignoreCase = true) }
+                val seasonsOnly = visibleChildren.isNotEmpty() && visibleChildren.all { it.type.equals("season", ignoreCase = true) }
                 item(key = "plex_detail_children_hdr") {
                     Text(
-                        text = stringResource(if (seasonsOnly) Res.string.plex_seasons_heading else Res.string.plex_episodes_heading),
+                        text = stringResource(
+                            when {
+                                visibleChildren.isEmpty() -> Res.string.vod_no_episodes_found
+                                seasonsOnly -> Res.string.plex_seasons_heading
+                                else -> Res.string.plex_episodes_heading
+                            },
+                        ),
                         color = DialbirdWhite,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.semantics { heading() },
                     )
                 }
-                itemsIndexed(children, key = { idx, child -> "plex_child_${child.ratingKey}_$idx" }) { idx, child ->
+                itemsIndexed(visibleChildren, key = { idx, child -> "plex_child_${child.ratingKey}_$idx" }) { idx, child ->
                     DialbirdDoubleRingCard(
                         modifier = Modifier.fillMaxWidth().let { mod ->
                             if (playableTarget == null && idx == 0) mod.focusRequester(primaryActionFocus) else mod
@@ -1235,17 +1575,7 @@ internal fun PlexDetailDialog(
                             if (child.type.equals("season", ignoreCase = true)) {
                                 onLoadChildren(child.ratingKey)
                             } else {
-                                val nextEp = children.getOrNull(idx + 1)
-                                val isSelectedTarget = child.ratingKey == playableTarget?.ratingKey
-                                onPlay(
-                                    child,
-                                    nextEp,
-                                    children,
-                                    false,
-                                    selectedMode,
-                                    if (isSelectedTarget) selectedAudioId else null,
-                                    if (isSelectedTarget) selectedSubId else null,
-                                )
+                                play(child)
                             }
                         },
                     ) {

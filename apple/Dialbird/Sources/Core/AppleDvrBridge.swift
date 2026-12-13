@@ -67,7 +67,7 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate {
         item: Recording,
         trims: [CompanionWindowTrimPayload]
     ) -> AppleDvrScheduleResult {
-        let resultBox = LockedResultBox<Result<(Recording, [Recording]), Error>>()
+        let resultBox = LockedBox<Result<(Recording, [Recording]), Error>>()
         let semaphore = DispatchSemaphore(value: 0)
         let companion = self.companion
         let originLabel = self.originLabel
@@ -89,16 +89,24 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate {
                 resultBox.set(.failure(error))
             }
         }
-        // Core invokes this on Dispatchers.IO. The bounded requests, including reconciliation,
-        // finish before the caller can persist a result or allow a retry.
-        semaphore.wait()
+        // Core invokes this on Dispatchers.IO. Wait with a generous bounded ceiling covering
+        // both the Companion schedule POST and read-back reconciliation without risking an infinite hang.
+        if semaphore.wait(timeout: .now() + 30) == .timedOut {
+            return AppleResultFactories.shared.dvrScheduleFailed(
+                reason: "Timed out waiting for LAN DVR Companion schedule confirmation.",
+                errorCode: nil
+            )
+        }
         switch resultBox.get() {
         case .success(let (rec, appliedTrims)):
             return AppleResultFactories.shared.dvrScheduled(recording: rec, appliedTrims: appliedTrims)
         case .failure(let err):
-            return AppleResultFactories.shared.dvrScheduleFailed(reason: err.localizedDescription)
+            // The companion's machine-readable code lets the shared VM show localized text (D-45); the English
+            // server text is only the fallback for older companions and untyped errors.
+            let code = (err as NSError).userInfo[LanDvrCompanionClient.errorCodeUserInfoKey] as? String
+            return AppleResultFactories.shared.dvrScheduleFailed(reason: err.localizedDescription, errorCode: code)
         case nil:
-            return AppleResultFactories.shared.dvrScheduleFailed(reason: "LAN DVR Companion returned no response.")
+            return AppleResultFactories.shared.dvrScheduleFailed(reason: "LAN DVR Companion returned no response.", errorCode: nil)
         }
     }
 
@@ -140,7 +148,7 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate {
             safDocumentUri: nil,
             prePaddingMinutes: DvrPaddingPolicy.shared.clampPre(m: Int32(clamping: item.prePaddingMinutes ?? Int(localItem?.prePaddingMinutes ?? 0))),
             postPaddingMinutes: DvrPaddingPolicy.shared.clampPost(m: Int32(clamping: item.postPaddingMinutes ?? Int(localItem?.postPaddingMinutes ?? 0))),
-            detailCode: nil,
+            detailCode: item.detailCode,
             smbRelativePath: item.smbRelativePath,
             adMarkersJson: nil,
             failoverCount: 0,
@@ -210,43 +218,52 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate {
         if forceRemoveRowOnly {
             return AppleResultFactories.shared.recordingRemoved()
         }
-        let isCompanionOrigin = (item.originDevice?.contains("Companion") == true)
-        if isCompanionOrigin || companion.currentServer != nil {
-            guard companion.currentServer != nil else {
+        let hasSmbPath = !(item.smbRelativePath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let isNasSharedOnly = (item.sourceId == Recording.Companion.shared.NAS_SHARED_SOURCE_ID) && hasSmbPath
+        let isExplicitCompanion = (item.originDevice?.localizedCaseInsensitiveContains("Companion") == true)
+        // Recordings scheduled from iPhone/iPad/Apple TV store originDevice as the Apple device label
+        // ("Apple TV", "iPhone", "iPad"), NOT "Companion". Any non-NAS-shared row (or any row without an
+        // SMB path) is managed by the LAN DVR Companion and MUST propagate deletion failures rather than
+        // silently deleting only the local DB entry.
+        let isCompanionManaged = isExplicitCompanion || !isNasSharedOnly
+        if isCompanionManaged || companion.currentServer != nil {
+            if isCompanionManaged && companion.currentServer == nil && !hasSmbPath {
                 return AppleResultFactories.shared.recordingStorageDeleteFailed(
                     storage: "Companion",
                     reason: "LAN DVR Companion is not paired."
                 )
             }
-            if let safeId = Self.sanitizedRecordingId(item.id) {
-                let errBox = LockedResultBox<String?>()
+            if companion.currentServer != nil, let safeId = Self.sanitizedRecordingId(item.id) {
+                let errBox = LockedBox<Error>()
                 let semaphore = DispatchSemaphore(value: 0)
                 Task.detached { [weak self] in
+                    defer { semaphore.signal() }
                     guard let self else {
-                        errBox.set("DVR bridge unavailable.")
-                        semaphore.signal()
+                        errBox.set(NSError(domain: "AppleDvrBridge", code: -1, userInfo: [NSLocalizedDescriptionKey: "DVR bridge unavailable."]))
                         return
                     }
                     do {
                         try await self.companion.deleteRecording(id: safeId)
-                        errBox.set(nil)
                     } catch {
-                        errBox.set(error.localizedDescription)
+                        errBox.set(error)
                     }
-                    semaphore.signal()
                 }
-                if semaphore.wait(timeout: .now() + 8) == .timedOut {
-                    if isCompanionOrigin {
+                if semaphore.wait(timeout: .now() + 10) == .timedOut {
+                    if isCompanionManaged {
                         return AppleResultFactories.shared.recordingStorageDeleteFailed(
                             storage: "Companion",
                             reason: "Timed out deleting recording on LAN DVR Companion."
                         )
                     }
-                } else if let errMsg = errBox.get() ?? nil, isCompanionOrigin {
-                    return AppleResultFactories.shared.recordingStorageDeleteFailed(
-                        storage: "Companion",
-                        reason: errMsg
-                    )
+                } else if let err = errBox.get() {
+                    let nsErr = err as NSError
+                    let isAlreadyDeleted = (nsErr.domain == "LanCompanion" && nsErr.code == 404)
+                    if isCompanionManaged && !isAlreadyDeleted {
+                        return AppleResultFactories.shared.recordingStorageDeleteFailed(
+                            storage: "Companion",
+                            reason: err.localizedDescription
+                        )
+                    }
                 }
             }
         }
@@ -274,8 +291,17 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate {
         var uris: [String] = []
         if !isCompanionReplayLocked(),
            let safeId = Self.sanitizedRecordingId(item.id),
-           let loop = companion.playbackLoopbackUrl(recordingId: safeId, partIndex: 0) {
-            uris.append(loop)
+           let firstLoop = companion.playbackLoopbackUrl(recordingId: safeId, partIndex: 0) {
+            uris.append(firstLoop)
+            let failoverParts = max(0, min(15, Int(item.failoverCount)))
+            if failoverParts > 0 {
+                let extraParts = resolveAdditionalCompanionPartIndices(recordingId: safeId, expectedExtraParts: failoverParts)
+                for idx in extraParts {
+                    if let partUrl = companion.playbackLoopbackUrl(recordingId: safeId, partIndex: idx) {
+                        uris.append(partUrl)
+                    }
+                }
+            }
         }
         if let smbRel = item.smbRelativePath, !smbRel.isEmpty,
            let cfg = smbSecretProvider(), cfg.isConfigured,
@@ -283,6 +309,36 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate {
             uris.append(smbUrl)
         }
         return uris
+    }
+
+    private func resolveAdditionalCompanionPartIndices(recordingId: String, expectedExtraParts: Int) -> [Int] {
+        let maxProbeIndex = min(16, expectedExtraParts + 1)
+        let box = LockedBox<[Int]>()
+        let semaphore = DispatchSemaphore(value: 0)
+        let companion = self.companion
+        Task.detached(priority: .userInitiated) {
+            defer { semaphore.signal() }
+            var found: [Int] = []
+            for idx in 1...maxProbeIndex {
+                if let exists = await companion.probeRecordingPartExists(id: recordingId, partIndex: idx) {
+                    if exists {
+                        found.append(idx)
+                    } else {
+                        break
+                    }
+                } else if idx <= expectedExtraParts {
+                    // Fallback to recorded failoverCount when HEAD probe fails transiently.
+                    found.append(idx)
+                } else {
+                    break
+                }
+            }
+            box.set(found)
+        }
+        if semaphore.wait(timeout: .now() + 2.5) == .timedOut {
+            return Array(1...expectedExtraParts)
+        }
+        return box.get() ?? Array(1...expectedExtraParts)
     }
 
     func isChasePlayReady(item: Recording) -> Bool {
@@ -317,22 +373,5 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate {
             return nil
         }
         return trimmed
-    }
-}
-
-private final class LockedResultBox<T> {
-    private let lock = NSLock()
-    private var value: T?
-
-    func set(_ newValue: T) {
-        lock.lock()
-        value = newValue
-        lock.unlock()
-    }
-
-    func get() -> T? {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
     }
 }

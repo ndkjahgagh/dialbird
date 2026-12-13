@@ -232,6 +232,9 @@
     <string name="err_stream_ended_repeatedly">Le flux s\'est interrompu à répétition — indisponible</string>
     <string name="err_replay_finished">Rediffusion terminée</string>
     <string name="err_provider_https_stream">Demandez une URL de flux HTTPS à votre fournisseur.</string>
+    <string name="err_stream_target_blocked">Ce flux a été bloqué, car il tentait de joindre une adresse réseau privée ou non sécurisée.</string>
+    <string name="err_drm_unsupported">Cette chaîne utilise une protection DRM non prise en charge sur cet appareil.</string>
+    <string name="err_player_engine_unavailable">Impossible de démarrer le lecteur vidéo. Réinstallez Dialbird ou vérifiez que votre antivirus n’a pas mis ses fichiers de lecture en quarantaine.</string>
     <string name="err_http_refused">Le fournisseur a refusé cette chaîne. Vérifiez votre source ou essayez un autre flux.</string>
     <string name="err_http_not_found">Le fournisseur ne propose plus ce flux à l\'adresse enregistrée. Actualisez la source.</string>
     <string name="err_http_rate_limit">Limite de connexions ou de débit du fournisseur atteinte. Réessayez lorsqu\'un flux sera libre.</string>
@@ -394,6 +397,7 @@
     <string name="err_backup_plaintext_creds_blocked">Les sauvegardes non chiffrées avec identifiants ne sont pas autorisées. Utilisez une sauvegarde chiffrée avec phrase secrète.</string>
     <string name="err_backup_invalid_json">Le fichier de sauvegarde n\'est pas un JSON valide ou utilise une version non prise en charge.</string>
     <string name="err_limit_autodvr_rules">Limite maximale de %1$d règles Auto-DVR atteinte.</string>
+    <string name="dvr_my_teams_none_enabled">Suivez au moins une équipe dans Mes équipes pour enregistrer vos équipes automatiquement.</string>
     <string name="err_limit_extra_epg_sources">Limite maximale de %1$d sources EPG supplémentaires atteinte.</string>
     <string name="err_limit_multiview_presets">Limite maximale de %1$d préréglages Multi-View atteinte.</string>
     <string name="cast_reject_dns_blocked">La destination du flux Chromecast a échoué au contrôle de sécurité réseau privé.</string>

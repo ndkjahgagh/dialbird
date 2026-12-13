@@ -1,7 +1,7 @@
-# Dialbird Architecture (`v3.4.0`)
+# Dialbird Architecture (`v3.4.3`)
 
 **Dialbird** (`com.dialbird.app`) is a 100% standalone Live TV, EPG, Sports Hub, and DVR application for Android TV, Google TV, Android tablets, phones, and Windows Desktop (`:app-desktop`, `:dvr-agent`), built with Kotlin Multiplatform (`:core-model`, `:core-player-api`, `:core-data`, `:core-vm`, `:shared-ui`) and Apple `DialbirdCore.xcframework` compatibility.
-- Build targets: `minSdk = 29`, `targetSdk = 36`, `versionCode = 340`, `versionName = "3.4.0"`, Windows MSIX `3.4.0.0`, Room schema `v10`.
+- Build targets: `minSdk = 29`, `targetSdk = 36`, `versionCode = 343`, `versionName = "3.4.3"`, Windows MSIX `3.4.3.0`, Room schema `v11`.
 - Everything runs natively on the device, with no central proxy or developer account:
   - playlist ingestion and channel classification;
   - XMLTV EPG parsing and ESPN scoreboard matching;
@@ -14,7 +14,7 @@
 
 ## Logical module & package map
 
-Dialbird `v3.4.0` is organized across eight Gradle modules under `android/` plus `apple/` and `windows/`:
+Dialbird `v3.4.3` is organized across eight Gradle modules under `android/` plus `apple/` and `windows/`:
 
 ```text
 android/
@@ -30,7 +30,7 @@ android/
 ├── core-data/src/
 │   ├── commonMain/kotlin/com/dialbird/app/
 │   │   ├── data/config/{ConfigBackupCodec,LanOnboardingModels,LanPlaylistEditorHandler,LanTvCloneClient,ParentalControls,ParentalGate,PreferencesStore,SecretStores,StartupCatalogCache,StreamUrlResolver,UserSyncModels,UserSyncRepository,WebDavSyncTransport}.kt
-│   │   ├── data/db/{Daos,DialbirdDatabase,Entities,PlatformExpects}.kt  # Room v10 KMP (1..10.json)
+│   │   ├── data/db/{Daos,DialbirdDatabase,Entities,PlatformExpects}.kt  # Room v11 KMP (1..11.json)
 │   │   ├── data/ingest/{Dispatcharr*,GuideHealthStore,HdHomeRun*,IptvHttpClient,LanArtworkOriginPolicy,M3u*,Pure*,StalkerPortal,SyncRepository,SyncRequests,XmltvStreamParser,XtreamClient}.kt
 │   │   ├── data/mapping/{CatalogSortPolicy,CountryChannelFilter,SmartChannelMapper,SportsReplayFilter,TitleOptimizer}.kt
 │   │   ├── data/net/{DialbirdIpUtils,LanHostAddressPolicy,ParsedHttpUrl}.kt
@@ -128,7 +128,7 @@ In 3.1.0 `MainViewModel` was split into plain-Kotlin **domain controllers**; in 
      - custom captions;
      - HDMI passthrough or Stereo Downmix, and an audio sync offset;
      - HW/SW codec selection (Media3 ExoPlayer `1.11.1` + Apache-2.0 FFmpeg `9.0.1` audio decoder JNI `libffmpegJNI.so` + LGPL-2.1+ `libmpv` `0.41.0`; zero GPL/nonfree media components);
-    - Windows Desktop playback (`LibMpvPlaybackEngine` offscreen WGL FBO + async PBO, Decision A4 pure in-process `Win32MediaKeyHook` + JNA COM `ITaskbarList3` with zero `powershell.exe`/`csc.exe`, and `jlink` runtime bundling `jdk.charsets` + `jdk.localedata`).
+    - Windows Desktop playback (`LibMpvPlaybackEngine` offscreen WGL FBO + async PBO, Decision A4 pure in-process `Win32MediaKeyHook` + JNA COM `ITaskbarList3` with zero `powershell.exe`/`csc.exe`, and `jlink` runtime bundling `jdk.charsets` + `jdk.localedata` + `jdk.crypto.mscapi` (Windows `ROOT` trust store) + `jdk.accessibility` (Java Access Bridge)).
    - **Recovery:** retries are fenced by `prepGen`, and a 14 s stall watchdog catches frozen streams.
    - The primary single-player slot exposes a Media3 `MediaSession`. The opt-in handheld `MediaPlaybackService` (a `MediaSessionService`) adopts that session through `BackgroundSessionRegistry` for system media controls.
    - **Multi-View** activates when two conditions hold:
@@ -145,7 +145,7 @@ In 3.1.0 `MainViewModel` was split into plain-Kotlin **domain controllers**; in 
      3. **Internal `noBackupFilesDir`**.
    - `LiveCapture` throttles HLS media-playlist rewrites without ever stalling Chase-Play.
 6. **Security, Privacy & Play Policy Boundaries**
-   - Desktop parental PIN state is stored in `parental-prefs.json`. The desktop UI and DVR companion migrate existing parental keys from `prefs.json` before reading the policy.
+   - Desktop parental PIN state is stored in `parental-prefs.json`. The desktop UI and DVR companion migrate existing parental keys from `prefs.json` before reading the policy. On Windows the file is DPAPI-protected (current user plus Dialbird entropy); the `parental_store_sealed` marker in `prefs.json` makes a deleted, replaced or PIN-stripped store fail closed (Parental Controls on and locked). A local administrator can still reset Parental Controls by removing both the file and that marker.
    - Secrets (`dialbird_secrets`) and stream URLs (`StreamFieldCipher`) are encrypted locally with Android Keystore AES-256. `allowBackup="false"` and `data_extraction_rules.xml` keep them out of cloud backup and device-to-device transfer.
    - **Network boundaries:**
      - `StreamUrlResolver` and `IptvHttpClient` enforce SSRF and cross-zone redirect guards.

@@ -224,6 +224,21 @@ class Wave6ADesktopEngineAndWasapiTest {
     }
 
     @Test
+    fun rejectedBitstreamsUseSharedPcmWithoutWaitingForMoreWasapiErrors() {
+        assertTrue(LibMpvPlaybackEngine.isWasapiExclusiveFormatFailureLog("Unsupported format", "ao/wasapi"))
+        assertFalse(LibMpvPlaybackEngine.isWasapiExclusiveFormatFailureLog("Unsupported format", "ffmpeg"))
+        val formats = "ac3,eac3,dts-hd"
+        for (codec in listOf("ac3", "eac3", "dts")) {
+            val step = requireNotNull(LibMpvPlaybackEngine.wasapiStepAfterFailure(0, codec, formats))
+            assertEquals("7.1,5.1,stereo" to false, LibMpvPlaybackEngine.nextWasapiExclusiveFallbackStep(step))
+            assertNull(LibMpvPlaybackEngine.wasapiStepAfterFailure(step, codec, formats))
+        }
+        assertEquals(1, LibMpvPlaybackEngine.wasapiStepAfterFailure(0, "aac", formats))
+        assertEquals(1, LibMpvPlaybackEngine.wasapiStepAfterFailure(0, "ac3", "eac3"))
+        assertEquals(2, LibMpvPlaybackEngine.wasapiStepAfterFailure(1, "ac3", ""))
+    }
+
+    @Test
     fun videoEnhancementFiltersDeinterlacingDiskCacheAndPictureControlsBuildCleanly() {
         // VSR only activates when d3d11VsrEnabled && useD3d11Api (gpu-next d3d11)
         assertEquals("", LibMpvPlaybackEngine.buildDesktopVideoFilterChain(d3d11VsrEnabled = true, useD3d11Api = false, deinterlaceActive = false))

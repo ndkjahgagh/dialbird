@@ -2,11 +2,14 @@ package com.dialbird.app
 
 import android.app.Application
 import android.content.ComponentCallbacks2
+import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import androidx.work.Configuration
+import coil3.ImageLoader
 import coil3.SingletonImageLoader
+import com.dialbird.app.data.config.AndroidSharedPreferencesStore
 import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.AndroidArtworkLoaders
@@ -25,7 +28,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 
-class DialbirdApplication : Application(), Configuration.Provider {
+class DialbirdApplication : Application(), Configuration.Provider, SingletonImageLoader.Factory {
+    // Workers and memory callbacks can request artwork before the first activity exists.
+    override fun newImageLoader(context: Context): ImageLoader =
+        AndroidArtworkLoaders.createCoilImageLoader(context.applicationContext)
+
     private val networkCallbackRegistered = AtomicBoolean(false)
     private val appInitScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -34,24 +41,27 @@ class DialbirdApplication : Application(), Configuration.Provider {
 
     override fun onCreate() {
         super.onCreate()
+        // Let Android load the preferences XML while the startup hooks initialize.
+        val prefs = getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
         FeedbackEvents.appVersionName = BuildConfig.VERSION_NAME
         SyncRepository.hasRunningRecordingsHook = RecordingService::hasRunningRecordings
         SmbSharedDvrIndex.isDeletingHook = RecordingScheduler::isDeleting
         SmbSharedDvrIndex.isActivelyRecordingHook = RecordingService::isRunning
-        StreamUrlResolver.hydrateStrictHttpsPref(this)
-        // Warm DeviceMemoryTier & hardware media capability snapshot off Main thread once on startup.
-        DeviceMediaCapabilities.prewarm(this)
-        // P2-CFG-02: Prewarm Keystore / EncryptedSharedPreferences off Main thread so first tune never blocks.
+        // Apply the credential policy synchronously before workers or activities can make requests.
+        StreamUrlResolver.hydrateStrictHttpsPref(AndroidSharedPreferencesStore(prefs))
         appInitScope.launch {
             runCatching {
-                com.dialbird.app.ui.sweepStaleBackupExports(cacheDir)
                 val store = CredentialStore.getInstance(this@DialbirdApplication)
                 store.allSecrets()
                 store.getSmbDvrConfig()
                 store.getJellyfinConfig()
             }
+            // Keep cache maintenance behind first-tune warmup and isolate failures in either task.
+            runCatching { com.dialbird.app.ui.sweepStaleBackupExports(cacheDir) }
         }
-        registerDnsInvalidationCallback()
+        // Registration involves Binder calls and need not wait for the Keystore.
+        appInitScope.launch { registerDnsInvalidationCallback() }
+        DeviceMediaCapabilities.prewarm(this)
     }
 
     private fun registerDnsInvalidationCallback() {

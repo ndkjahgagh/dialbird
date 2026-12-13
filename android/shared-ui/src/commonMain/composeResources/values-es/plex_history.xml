@@ -1,0 +1,14 @@
+<resources>
+    <string name="plex_watch_history">Historial de visualización</string>
+    <string name="home_plex_watch_history">Plex · Historial de visualización</string>
+    <string name="plex_collections">Colecciones</string>
+    <string name="plex_no_collections">No se encontraron colecciones</string>
+    <string name="plex_track_forced">Forzados</string>
+    <string name="plex_sub_find">Buscar subtítulos</string>
+    <string name="plex_sub_confirm">¿Añadir estos subtítulos a este título en tu servidor Plex?</string>
+    <string name="plex_sub_unavailable">No se pudieron verificar los subtítulos. Revisa Plex antes de volver a intentarlo.</string>
+    <string name="plex_split_incomplete">Faltan archivos o duraciones. Solo se reproducirá el archivo seleccionado.</string>
+    <string name="plex_current_profile">Perfil: %1$s</string>
+    <string name="plex_choose_profile">Elige un perfil de Plex</string>
+    <string name="plex_profile_pin_required">%1$s · Se requiere PIN</string>
+</resources>

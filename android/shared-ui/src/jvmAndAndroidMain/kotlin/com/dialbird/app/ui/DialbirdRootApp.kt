@@ -110,6 +110,7 @@ import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.DialbirdWordmarkFontFamily
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.TabularTextStyle
+import com.dialbird.app.ui.theme.SystemTimeZoneRevision
 import com.dialbird.app.ui.theme.resolveDisplayTimeZone
 import kotlinx.coroutines.flow.StateFlow
 import java.util.TimeZone
@@ -122,7 +123,7 @@ fun DialbirdRootApp(
     onVideoBoundsChange: (VideoBoundsPx?) -> Unit = {},
 ) = ProvidePlatformBackHost {
     val state by viewModel.uiState.collectAsStateMultiplatform()
-    val activeTimeZone = remember(state.useDeviceLocalTimezone, state.manualTimezoneId) {
+    val activeTimeZone = remember(state.useDeviceLocalTimezone, state.manualTimezoneId, SystemTimeZoneRevision.current) {
         resolveDisplayTimeZone(state.useDeviceLocalTimezone, state.manualTimezoneId)
     }
     val handheldSections = remember(
@@ -369,7 +370,7 @@ fun DialbirdRootApp(
                     state.customSeedImportError != null ||
                     state.singlePlayer.isSinglePlayerOpen ||
                     !state.onboardingCompleted ||
-                    (state.showProfilePicker && state.profiles.size > 1 && !state.showOnboardingOverlay)
+                    (state.isProfilePickerVisible && !state.showOnboardingOverlay)
                 val showPhoneBottomBar = isPhoneCompact && !(shortWindow && keyboardVisible) && !overlayTakesFullscreen
                 LaunchedEffect(showPhoneBottomBar) { showPhoneBottomBarGlobal = showPhoneBottomBar }
                 val immersive = state.isTvDevice && state.activeSection == NavSection.MULTI_VIEW && state.multiView.tileChannels.isNotEmpty()
@@ -511,10 +512,10 @@ fun DialbirdRootApp(
             )
         }
 
-        if (state.showProfilePicker && state.profiles.size > 1 && state.onboardingCompleted && !state.showOnboardingOverlay) {
+        if (state.isProfilePickerVisible && state.onboardingCompleted && !state.showOnboardingOverlay) {
             ProfilePickerDialog(
                 state = state,
-                onSwitchProfile = { profileId, pin -> viewModel.switchProfile(profileId, pin) },
+                onSwitchProfile = { profileId, kidsExitPin, targetPin -> viewModel.switchProfile(profileId, kidsExitPin, targetPin) },
                 onCreateProfile = { name, color, isKids, groupsJson, countryJson, pin ->
                     viewModel.createProfile(
                         name = name,
@@ -526,6 +527,8 @@ fun DialbirdRootApp(
                     )
                 },
                 onDismiss = viewModel::dismissProfilePicker,
+                onVerifyKidsExitPin = { pin -> viewModel.verifyKidsExitPin(pin) },
+                pinLockoutSeconds = { gate -> viewModel.pinLockoutRemainingSeconds(gate) },
             )
         }
 
@@ -542,7 +545,7 @@ fun DialbirdRootApp(
             state.multiView.tileChannels.isNotEmpty()
         RestoreFocusOnOverlayDismiss(
             overlayOpen = state.activeReminderBanner != null ||
-                (state.showProfilePicker && state.profiles.size > 1 && state.onboardingCompleted && !state.showOnboardingOverlay),
+                (state.isProfilePickerVisible && state.onboardingCompleted && !state.showOnboardingOverlay),
             restoreTarget = activeTabRequester,
             enabled = state.isTvDevice && !state.singlePlayer.isSinglePlayerOpen && !isTvImmersiveMultiView,
         )

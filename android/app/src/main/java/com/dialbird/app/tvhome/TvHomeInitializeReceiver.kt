@@ -4,12 +4,13 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import androidx.tvprovider.media.tv.TvContractCompat
+import com.dialbird.app.data.config.AndroidSharedPreferencesStore
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.ingest.PeriodicSyncWorker
-import com.dialbird.app.data.mapping.CatalogSortPolicy
+import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.data.mapping.CountryChannelFilter
 import com.dialbird.app.data.mapping.CountryFilterConfig
 import com.dialbird.app.data.mapping.CountryFilterMode
@@ -109,17 +110,22 @@ class TvHomeInitializeReceiver : BroadcastReceiver() {
         }
         val sources = db.playlistSourceDao().getEnabled()
         val enabledSourceIds = sources.mapTo(HashSet(sources.size)) { it.id }
-        val favChannels = db.channelDao().getByIds(favIds).filter { it.sourceId in enabledSourceIds }
-        val chPrefs = if (favChannels.isEmpty()) {
+        val grouping = ChannelGrouping.read(AndroidSharedPreferencesStore(prefs), activeProfileId)
+        val projection = TvHomeFavoriteProjection(favIds, grouping)
+        val dao = db.channelDao()
+        val candidateIds = if (grouping.isEmpty) favIds else projection.candidateIds(dao.getDedupRowsForEnabledSources())
+        // IN queries do not preserve source priority, which matters for standby promotion.
+        val fetched = dao.getByIds(candidateIds).associateBy { it.channelId }
+        val candidates = candidateIds.mapNotNull { fetched[it]?.takeIf { row -> row.sourceId in enabledSourceIds } }
+        val chPrefs = if (candidates.isEmpty()) {
             emptyMap()
         } else {
             db.channelPrefDao().getAll().associateBy { it.channelId }
         }
-        val favs = if (favChannels.isEmpty()) {
+        val favs = if (candidates.isEmpty()) {
             emptyList()
         } else {
             val groupPrefs = db.groupPrefDao().getAll().associateBy { it.groupKey }
-            val hiddenGroups = groupPrefs.values.filter { it.hidden }.map { it.groupKey }.toSet()
             val allowedCountries = CountryChannelFilter.normalizeAllowedSet(
                 prefs.getStringSet("allowed_countries", emptySet()).orEmpty(),
             )
@@ -145,7 +151,7 @@ class TvHomeInitializeReceiver : BroadcastReceiver() {
                 isKidsProfile = true,
             )
             val effRules = ParentalGate.forExternalLauncher(ParentalGate.effectiveRules(rawRules, safeProfile))
-            val profileScopedFavs = favChannels.filter { ch ->
+            val permitted = candidates.filter { ch ->
                 val customGrp = chPrefs[ch.channelId]?.customGroup
                 ParentalGate.allowsChannel(ch, effRules, customGrp) && (
                     activeProfile == null ||
@@ -157,15 +163,13 @@ class TvHomeInitializeReceiver : BroadcastReceiver() {
                         )
                     )
             }
-            val (visibleFavs, _) = CatalogSortPolicy.filterAndSortVisible(
-                allEnabled = profileScopedFavs,
-                hiddenGroups = hiddenGroups,
+            projection.visibleFavorites(
+                permitted = permitted,
+                sources = sources,
                 groupPrefs = groupPrefs,
                 channelPrefs = chPrefs,
                 countryFilter = effectiveCountryFilter,
-                sourceTypeBySourceId = sourceTypeMap,
             )
-            visibleFavs
         }
         TvHomeChannelPublisher.syncHomeChannel(
             context = appCtx,

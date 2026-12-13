@@ -259,7 +259,7 @@ class IptvVodControllerTest {
         awaitUntil { e.ui.value.iptvVod.errorMessage != null }
         val vod = e.ui.value.iptvVod
         assertFalse(vod.isLoadingCategories)
-        assertEquals("Local M3U playlist requires an Android Context", vod.errorMessage)
+        assertEquals("Local M3U playlist access is unavailable on this device", vod.errorMessage)
     }
 
     @Test fun categoryResultDroppedWhenLockedWhileLoading() = runTest(dispatcher) {
@@ -385,7 +385,7 @@ class IptvVodControllerTest {
         e.vod.selectIptvVodCategory("c1", "News")
         awaitUntil { e.ui.value.iptvVod.errorMessage != null }
         assertFalse(e.ui.value.iptvVod.isLoadingItems)
-        assertEquals("Local M3U playlist requires an Android Context", e.ui.value.iptvVod.errorMessage)
+        assertEquals("Local M3U playlist access is unavailable on this device", e.ui.value.iptvVod.errorMessage)
     }
 
     @Test fun searchQueryStoredEvenWithoutCategory() = runTest(dispatcher) {

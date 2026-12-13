@@ -265,7 +265,7 @@ fun sweepStaleBackupExports(cacheDir: File, retained: String? = null) {
 
 @Composable
 actual fun rememberPlatformSaveTextDocumentLauncher(
-    onResult: (Boolean) -> Unit,
+    onResult: (DocumentSaveOutcome) -> Unit,
 ): (suggestedFileName: String, content: String) -> Unit {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -280,22 +280,25 @@ actual fun rememberPlatformSaveTextDocumentLauncher(
         pendingTempName.value = null
         val stagedFile = tempName?.takeIf { it.isNotBlank() }?.let { File(ctx.cacheDir, it) }
         scope.launch {
-            val ok = withContext(Dispatchers.IO) {
+            val outcome = withContext(Dispatchers.IO) {
                 try {
-                    if (uri == null || stagedFile == null || !stagedFile.isFile) {
-                        false
-                    } else {
-                        runCatching {
-                            ctx.contentResolver.openOutputStream(uri)?.use { out ->
-                                stagedFile.inputStream().use { input -> input.copyTo(out) }
-                            } != null
-                        }.getOrDefault(false)
+                    when {
+                        uri == null -> DocumentSaveOutcome.CANCELLED
+                        stagedFile == null || !stagedFile.isFile -> DocumentSaveOutcome.FAILED
+                        else -> {
+                            val written = runCatching {
+                                ctx.contentResolver.openOutputStream(uri)?.use { out ->
+                                    stagedFile.inputStream().use { input -> input.copyTo(out) }
+                                } != null
+                            }.getOrDefault(false)
+                            if (written) DocumentSaveOutcome.SAVED else DocumentSaveOutcome.FAILED
+                        }
                     }
                 } finally {
                     runCatching { stagedFile?.delete() }
                 }
             }
-            latestOnResult(ok)
+            latestOnResult(outcome)
         }
     }
     return remember(launcher) {
@@ -334,7 +337,7 @@ actual fun rememberPlatformSaveTextDocumentLauncher(
                     }.getOrNull()
                 }
                 if (nextName == null) {
-                    latestOnResult(false)
+                    latestOnResult(DocumentSaveOutcome.FAILED)
                 } else {
                     pendingTempName.value = nextName
                     launcher.launch(suggestedFileName)

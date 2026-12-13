@@ -34,6 +34,13 @@ interface ReminderHost {
     fun allowsChannelId(channelId: String): Boolean
     /** openChannelInSinglePlayer(channel, gameId) */
     fun tune(channel: ChannelEntity, gameId: String?)
+
+    /**
+     * True while the app keeps running but its window cannot be seen (desktop hide-to-tray or minimized).
+     * Due reminders are then delivered through [ReminderAlarms.postNotificationNow] instead of the in-app
+     * banner, and the banner countdown never auto-tunes a channel into the hidden window.
+     */
+    fun isHostWindowHidden(): Boolean = false
 }
 
 /**
@@ -68,6 +75,11 @@ class ReminderController(
 
     private val isHostForeground: Boolean get() = host.isHostForeground()
     private val savedRecordingOpen: Boolean get() = host.isSavedRecordingOpen()
+    private val hostWindowHidden: Boolean get() = host.isHostWindowHidden()
+
+    /** The in-app banner (and its auto-tune countdown) can only be presented in a visible foreground window. */
+    private val canPresentInApp: Boolean
+        get() = isHostForeground && !hostWindowHidden && !ui.value.isInPictureInPictureMode && !savedRecordingOpen
 
     private fun showToast(msg: String) = toasts.showToast(msg)
     private fun str(key: VmStringKey, vararg args: Any): String = strings.str(key, *args)
@@ -80,7 +92,8 @@ class ReminderController(
             while (isHostForeground && !ui.value.isInPictureInPictureMode) {
                 val state = ui.value
                 val now = nowMs() / 1000L
-                if (state.activeReminderBanner == null && !savedRecordingOpen) {
+                val hidden = hostWindowHidden
+                if (state.activeReminderBanner == null && (hidden || !savedRecordingOpen)) {
                     val effRules = com.dialbird.app.data.config.ParentalGate.effectiveRules(
                         state.parent,
                         state.activeProfile,
@@ -90,12 +103,18 @@ class ReminderController(
                         !state.activeProfile.countryFilterJson.isNullOrBlank()
                     val due = state.reminders.firstOrNull { reminder ->
                         !reminder.fired && reminder.triggerEpochSec in (now - 3600L)..(now + 15L) &&
+                            // While hidden only on-time reminders become notifications; missed ones wait for the window.
+                            (!hidden || reminder.triggerEpochSec >= now - 15L) &&
                             (!restrictionActive || host.hasEnabledChannel(reminder.channelId)) &&
                             host.allowsChannelId(reminder.channelId)
                     }
                     if (due != null) {
-                        val title = host.enabledChannel(due.channelId)?.title
-                        triggerReminderBanner(due, title ?: due.subtitle, missed = due.triggerEpochSec < now - 15L)
+                        if (hidden) {
+                            deliverReminderAsNotification(due)
+                        } else {
+                            val title = host.enabledChannel(due.channelId)?.title
+                            triggerReminderBanner(due, title ?: due.subtitle, missed = due.triggerEpochSec < now - 15L)
+                        }
                     }
                 }
                 delay(10_000L)
@@ -109,8 +128,7 @@ class ReminderController(
     }
 
     fun syncForegroundReminderHandler() {
-        val canHandle = isHostForeground && !ui.value.isInPictureInPictureMode && !savedRecordingOpen
-        if (canHandle) {
+        if (canPresentInApp) {
             alarms.registerForegroundEntityHandler { reminder ->
                 handleForegroundAlarmReminderSync(reminder)
             }
@@ -130,7 +148,7 @@ class ReminderController(
     }
 
     internal fun handleForegroundAlarmReminderSync(reminder: ReminderEntity): Boolean {
-        if (!isHostForeground || ui.value.isInPictureInPictureMode || savedRecordingOpen) return false
+        if (!canPresentInApp) return false
         val st = ui.value
         if (st.activeReminderBanner?.reminder?.reminderId == reminder.reminderId) return true
         if (reminder.fired || !host.allowsChannelId(reminder.channelId)) return false
@@ -150,6 +168,20 @@ class ReminderController(
         _countdown.value = null
         val reminder = activeBanner.reminder
         if (reminder.fired) return
+        postNotificationIfStillPending(reminder)
+    }
+
+    /**
+     * Hidden-window delivery: drops [reminder] from the pending list right away (so the 10 s watcher never
+     * repeats it) and posts the OS notification, mirroring the banner hand-off.
+     */
+    private fun deliverReminderAsNotification(reminder: ReminderEntity) {
+        val id = reminder.reminderId
+        ui.update { state -> state.copy(reminders = state.reminders.filterNot { it.reminderId == id }) }
+        postNotificationIfStillPending(reminder)
+    }
+
+    private fun postNotificationIfStillPending(reminder: ReminderEntity) {
         scope.launch(ioDispatcher) {
             val current = store.getById(reminder.reminderId) ?: return@launch
             if (!current.fired) {
@@ -217,7 +249,12 @@ class ReminderController(
     }
 
     fun tuneActiveReminderBanner() {
-        if (!isHostForeground || ui.value.isInPictureInPictureMode || savedRecordingOpen) return
+        if (isHostForeground && hostWindowHidden) {
+            // Never auto-tune into a window the user cannot see: hand the reminder to a notification instead.
+            handoffActiveReminderBannerToNotificationIfNeeded()
+            return
+        }
+        if (!canPresentInApp) return
         val banner = ui.value.activeReminderBanner ?: return
         dismissReminderBanner()
         if (!host.allowsChannelId(banner.reminder.channelId)) return

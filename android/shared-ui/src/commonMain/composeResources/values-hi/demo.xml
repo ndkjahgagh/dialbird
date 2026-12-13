@@ -1,0 +1,10 @@
+<resources>
+    <string name="demo_try">डेमो देखें</string>
+    <string name="demo_title">Dialbird डेमो</string>
+    <string name="demo_info">सैंपल गाइड खोलें और ऑफ़लाइन एक छोटा वीडियो चलाएँ। आपके सेटअप और देखने के इतिहास में बदलाव नहीं होगा।</string>
+    <string name="demo_source">सैंपल स्रोत · 1 चैनल</string>
+    <string name="demo_channel">01   Dialbird प्रकृति</string>
+    <string name="demo_summary">सूर्यास्त में एक पहाड़ी झील के ऊपर उड़ते पक्षी।</string>
+    <string name="demo_clip">झील पर सूर्यास्त</string>
+    <string name="demo_error">सैंपल वीडियो नहीं चल सका।</string>
+</resources>

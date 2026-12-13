@@ -24,10 +24,6 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.ActivePlaybackState
-import com.dialbird.app.DialbirdStore
-import com.dialbird.app.data.config.DoviProfile7Mode
-import com.dialbird.app.data.config.PlexAudioPassthroughCodec
-import com.dialbird.app.player.AudioOutputMode
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.PremiumFormatFormatter
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
@@ -42,24 +38,19 @@ import java.util.Locale
 
 @Composable
 internal fun StatsForNerdsOverlay(
-    viewModel: DialbirdStore,
+    diag: StreamDiagnosticsSnapshot?,
     sp: ActivePlaybackState,
-    doviProfile7Mode: DoviProfile7Mode,
     pgsHdrBrightnessPercent: Int,
     useLibassForAss: Boolean,
-    audioOutputMode: AudioOutputMode,
-    plexAudioPassthroughCodecs: Set<PlexAudioPassthroughCodec>,
     playerPoolRevision: Int,
     modifier: Modifier = Modifier,
 ) {
-    var diag by remember(sp.activeChannelId) { mutableStateOf<StreamDiagnosticsSnapshot?>(null) }
     var memorySample by remember(sp.activeChannelId) { mutableStateOf<ProcessMemorySample?>(null) }
     LaunchedEffect(sp.activeChannelId, playerPoolRevision) {
         var hasSampledPss = false
         var cachedPssMb: Int? = null
         var lastPssSampleAtMs = 0L
         while (true) {
-            diag = viewModel.captureCurrentDiagnostics(0)
             val nowMs = PlatformSystemInfo.elapsedRealtimeMs()
             val shouldSamplePss = !hasSampledPss || (nowMs - lastPssSampleAtMs) >= 10_000L
             memorySample = withContext(Dispatchers.IO) {
@@ -75,7 +66,7 @@ internal fun StatsForNerdsOverlay(
         }
     }
     val snap = diag
-    val engineName = sp.activeEngineBackend.ifBlank { "Media3" }
+    val engineName = sp.activeEngineBackend.ifBlank { "—" }
     val memoryLabel = memorySample?.let { sample ->
         val pssMb = sample.pssMb
         if (pssMb != null && pssMb > 0) {
@@ -152,7 +143,6 @@ internal fun StatsForNerdsOverlay(
                 val friendlyHdr = PremiumFormatFormatter.formatVideoHdrLabel(
                     hdrFormat = snap.hdrFormat,
                     dolbyVisionProfile = snap.dolbyVisionProfile,
-                    doviConversionMode = doviProfile7Mode.name,
                 )
                 val isHdr = !friendlyHdr.equals("SDR", ignoreCase = true)
                 val imaxSuffix = if (snap.isImaxEnhanced) " · IMAX Enhanced" else ""
@@ -165,40 +155,16 @@ internal fun StatsForNerdsOverlay(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                val selectedAudio = sp.audioTracks.firstOrNull { it.isSelected }
-                val audioCodecName = selectedAudio?.rawLabel?.ifBlank { selectedAudio.label }
-                    ?: selectedAudio?.label.orEmpty()
-                val audioPathKind = resolveStatsAudioPath(
-                    engineBackend = engineName,
-                    decoderMode = snap.decoderMode,
-                    audioOutputMode = audioOutputMode,
-                    passthroughCodecs = plexAudioPassthroughCodecs,
-                    audioMime = snap.audioMime,
-                    audioCodecName = audioCodecName,
-                )
-                val audioPath = when (audioPathKind) {
-                    StatsAudioPath.IEC61937 -> "IEC61937"
-                    StatsAudioPath.RAW_BITSTREAM -> stringResource(Res.string.player_stats_audio_raw_bitstream)
-                    StatsAudioPath.FFMPEG_LPCM -> "FFmpeg 7.1 LPCM"
-                    StatsAudioPath.AUDIO_TRACK ->
-                        if (engineName.equals("libmpv", ignoreCase = true) && PlatformSystemInfo.sdkInt == 0) {
-                            "libmpv Audio"
-                        } else {
-                            "AudioTrack"
-                        }
-                }
-                val passthroughActive = audioPathKind.isPassthrough
                 val friendlyAudio = PremiumFormatFormatter.formatAudioLabel(
                     audioMime = snap.audioMime,
-                    audioCodec = audioCodecName,
+                    audioCodec = snap.audioMime.substringAfter('/'),
                     audioChannels = snap.audioChannels,
-                    passthroughActive = passthroughActive,
                     audioObjectFormat = snap.audioObjectFormat,
                 ).ifBlank { "—" }
                 val aCh = if (snap.audioChannels > 0) "${snap.audioChannels}ch" else ""
                 val aRate = if (snap.audioSampleRateHz > 0) String.format(Locale.US, "%.1fkHz", snap.audioSampleRateHz / 1000f) else ""
                 Text(
-                    text = listOf(stringResource(Res.string.player_stats_audio_prefix, friendlyAudio), aCh, aRate, audioPath)
+                    text = listOf(stringResource(Res.string.player_stats_input_line, friendlyAudio), aCh, aRate)
                         .filter { it.isNotBlank() }
                         .joinToString(" · "),
                     color = PlayerTextMuted,
@@ -206,6 +172,11 @@ internal fun StatsForNerdsOverlay(
                     fontSize = 11.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = stringResource(Res.string.player_stats_output_line,
+                        snap.audioOutput?.label ?: stringResource(Res.string.player_stats_unknown_output)),
+                    color = PlayerAccent, style = TabularTextStyle, fontSize = 11.sp,
                 )
                 val subRenderer = resolveStatsSubtitleRendererLabel(
                     engineBackend = engineName,
@@ -262,42 +233,6 @@ internal fun formatPlexRouteTierLabel(rawTier: String): String = when (rawTier.t
     "OFFLINE" -> stringResource(Res.string.plex_route_offline)
     "WAN" -> stringResource(Res.string.plex_route_wan)
     else -> rawTier.ifBlank { stringResource(Res.string.plex_route_lan) }
-}
-
-internal enum class StatsAudioPath(val isPassthrough: Boolean) {
-    IEC61937(isPassthrough = true),
-    RAW_BITSTREAM(isPassthrough = true),
-    FFMPEG_LPCM(isPassthrough = false),
-    AUDIO_TRACK(isPassthrough = false),
-}
-
-private fun isPassthroughCandidateCodec(audioMime: String, audioCodecName: String): Boolean {
-    val norm = "${audioMime.lowercase(Locale.ROOT)} ${audioCodecName.lowercase(Locale.ROOT)}"
-    return "ac3" in norm || "ac-3" in norm || "eac3" in norm || "ec-3" in norm ||
-        "e-ac3" in norm || "truehd" in norm || "dts" in norm || "dca" in norm || "mlp" in norm
-}
-
-internal fun resolveStatsAudioPath(
-    engineBackend: String,
-    decoderMode: String,
-    audioOutputMode: AudioOutputMode,
-    passthroughCodecs: Set<PlexAudioPassthroughCodec>,
-    audioMime: String = "",
-    audioCodecName: String = "",
-): StatsAudioPath = when {
-    "IEC61937" in decoderMode -> StatsAudioPath.IEC61937
-    "Raw Bitstream" in decoderMode -> StatsAudioPath.RAW_BITSTREAM
-    "FFmpeg 7.1 LPCM" in decoderMode -> StatsAudioPath.FFMPEG_LPCM
-    engineBackend.equals("libmpv", ignoreCase = true) -> when {
-        audioOutputMode == AudioOutputMode.SOFTWARE_PCM -> StatsAudioPath.FFMPEG_LPCM
-        audioOutputMode == AudioOutputMode.HDMI_PASSTHROUGH &&
-            passthroughCodecs.isNotEmpty() &&
-            isPassthroughCandidateCodec(audioMime, audioCodecName) -> StatsAudioPath.RAW_BITSTREAM
-        else -> StatsAudioPath.AUDIO_TRACK
-    }
-    audioOutputMode == AudioOutputMode.HDMI_PASSTHROUGH -> StatsAudioPath.RAW_BITSTREAM
-    audioOutputMode == AudioOutputMode.SOFTWARE_PCM -> StatsAudioPath.FFMPEG_LPCM
-    else -> StatsAudioPath.AUDIO_TRACK
 }
 
 @Composable

@@ -8,15 +8,20 @@ import okio.Timeout
 
 /**
  * Pure-Kotlin streaming XZ (filter 0x21 LZMA2) decompressor backed by Okio [BufferedSource].
- * Matches `tukaani:xz` 64 MiB dictionary cap and streams decompressed output incrementally without
- * loading compressed archives or dictionaries into contiguous arrays.
+ * Enforces a bounded dictionary cap (default 16 MiB) with lazy allocation so crafted headers
+ * cannot trigger large upfront allocations, and verifies CRC32, CRC64, SHA-256, index CRC32,
+ * and stream footer integrity.
  */
 internal class PureXzSource(
     private val upstream: BufferedSource,
-    private val maxDictBytes: Int = 64 * 1024 * 1024,
+    private val maxDictBytes: Int = DEFAULT_MAX_DICT_BYTES,
 ) : Source {
     private val headerMagic = byteArrayOf(0xFD.toByte(), 0x37, 0x7A, 0x58, 0x5A, 0x00)
     private var streamInitialized = false
+    private var seenStream = false
+    private var streamFlagsByte0: Byte = 0
+    private var streamFlagsByte1: Byte = 0
+    private var streamBlockCount = 0L
     private var checkType = 0
     private var eof = false
     private var closed = false
@@ -58,13 +63,16 @@ internal class PureXzSource(
 
     private var crc32Acc = 0
     private var crc64Acc = 0UL
+    private var sha256Acc: StreamingSha256? = null
 
     override fun read(sink: Buffer, byteCount: Long): Long {
         if (closed) throw IOException("XZ stream closed")
-        if (byteCount <= 0L) return 0L
+        if (byteCount < 0L) throw IllegalArgumentException("byteCount < 0: $byteCount")
+        if (byteCount == 0L) return 0L
         if (eof && pendingOut.size == 0L) return -1L
 
         while (pendingOut.size == 0L && !eof) {
+            SyncRequests.checkActive()
             if (!streamInitialized) {
                 if (!readStreamHeaderOrCheckEof()) {
                     eof = true
@@ -87,10 +95,35 @@ internal class PureXzSource(
     }
 
     private fun readStreamHeaderOrCheckEof(): Boolean {
-        if (upstream.exhausted()) return false
+        var firstByte: Int? = null
+        if (seenStream) {
+            // XZ spec allows multiples of 4 zero bytes of Stream Padding between concatenated streams.
+            var padZeroCount = 0
+            while (!upstream.exhausted()) {
+                val b = upstream.readByte().toInt() and 0xFF
+                if (b == 0) {
+                    padZeroCount++
+                } else {
+                    if (padZeroCount % 4 != 0) throw IOException("Invalid XZ stream padding alignment")
+                    firstByte = b
+                    break
+                }
+            }
+            if (firstByte == null) {
+                if (padZeroCount % 4 != 0) throw IOException("Invalid XZ trailing stream padding alignment")
+                return false
+            }
+        } else {
+            if (upstream.exhausted()) return false
+        }
         val hdr = ByteArray(12)
         try {
-            upstream.readFully(hdr)
+            if (firstByte != null) {
+                hdr[0] = firstByte.toByte()
+                upstream.readByteArray(11L).copyInto(hdr, destinationOffset = 1)
+            } else {
+                upstream.readFully(hdr)
+            }
         } catch (c: kotlinx.coroutines.CancellationException) {
             throw c
         } catch (e: Exception) {
@@ -103,11 +136,15 @@ internal class PureXzSource(
         val actualCrc = crc32(hdr, 6, 2)
         if (expectedCrc != actualCrc) throw IOException("Corrupt XZ stream header CRC32")
         if (hdr[6] != 0.toByte()) throw IOException("Unsupported XZ stream flags")
+        streamFlagsByte0 = hdr[6]
+        streamFlagsByte1 = hdr[7]
         checkType = hdr[7].toInt() and 0xFF
         if (checkType != 0 && checkType != 1 && checkType != 4 && checkType != 10) {
             throw IOException("Unsupported XZ check type: $checkType")
         }
+        streamBlockCount = 0L
         streamInitialized = true
+        seenStream = true
         return true
     }
 
@@ -151,28 +188,32 @@ internal class PureXzSource(
         val (propLen, afterPropLen) = readVli(hdr, pos, headerSize - 4)
         pos = afterPropLen
         if (propLen != 1L || pos >= headerSize - 4) throw IOException("Invalid LZMA2 filter properties")
-        val dictProp = hdr[pos].toInt() and 0x3F
+        val rawDictProp = hdr[pos].toInt() and 0xFF
+        if ((rawDictProp and 0xC0) != 0 || rawDictProp > 40) {
+            throw IOException("Invalid LZMA2 dictionary property byte: 0x${rawDictProp.toString(16)}")
+        }
+        val dictProp = rawDictProp and 0x3F
         val rawDict = if (dictProp == 40) 0x7FFFFFFFL else {
             val bits = (2 or (dictProp and 1)).toLong()
             bits shl (dictProp / 2 + 11)
         }
-        if (rawDict > maxDictBytes.toLong()) {
-            throw IOException("XZ dictionary size ($rawDict) exceeds limit ($maxDictBytes)")
+        val effectiveCap = maxDictBytes.coerceIn(4096, HARD_MAX_DICT_BYTES)
+        if (rawDict > effectiveCap.toLong()) {
+            throw IOException("XZ dictionary size ($rawDict) exceeds limit ($effectiveCap)")
         }
         val effectiveDict = rawDict.toInt().coerceAtLeast(4096)
-        if (dictBuf.size != effectiveDict) {
-            dictBuf = ByteArray(effectiveDict)
-        } else {
-            dictBuf.fill(0)
+        if (dictBuf.size > effectiveDict) {
+            dictBuf = ByteArray(0)
         }
         dictSize = effectiveDict
         resetDictionary()
-        hasAnyOutput = false
         resetLzmaState(resetProps = true)
         propsSet = false
         blockCompressedBytes = 0L
         crc32Acc = 0
         crc64Acc = 0UL
+        sha256Acc = if (checkType == 10) StreamingSha256() else null
+        streamBlockCount++
         inBlock = true
         return true
     }
@@ -255,10 +296,11 @@ internal class PureXzSource(
                 if (readUint64Le(c, 0) != crc64Acc) throw IOException("XZ block CRC64 mismatch")
             }
             10 -> {
-                // Consume SHA-256 check field cleanly (stream check only skipped if block SHA-256 wasn't tracked;
-                // EPG/XMLTV files from xz CLI default to CRC64 or CRC32).
-                val c = ByteArray(32)
-                upstream.readFully(c)
+                val expected = ByteArray(32)
+                upstream.readFully(expected)
+                val actual = sha256Acc?.finish() ?: throw IOException("Missing XZ SHA-256 state")
+                if (!actual.contentEquals(expected)) throw IOException("XZ block SHA-256 mismatch")
+                sha256Acc = null
             }
         }
         inBlock = false
@@ -266,35 +308,60 @@ internal class PureXzSource(
 
     private fun readIndexAndFooter() {
         var indexBytes = 1L // leading 0x00 indicator byte already read
-        fun readIndexVli(): Long {
-            var b = upstream.readByte().toInt() and 0xFF
+        var indexCrc = crc32Step(0, 0)
+        fun readIndexByte(): Int {
+            val b = upstream.readByte().toInt() and 0xFF
             indexBytes++
+            indexCrc = crc32Step(indexCrc, b)
+            return b
+        }
+        fun readIndexVli(): Long {
+            var b = readIndexByte()
             var value = (b and 0x7F).toLong()
             var shift = 7
             while ((b and 0x80) != 0) {
                 if (shift > 56) throw IOException("XZ VLI overflow")
-                b = upstream.readByte().toInt() and 0xFF
-                indexBytes++
+                b = readIndexByte()
                 value = value or ((b and 0x7F).toLong() shl shift)
                 shift += 7
             }
             return value
         }
         val count = readIndexVli()
-        if (count < 0 || count > 10_000_000L) throw IOException("Invalid XZ index record count")
+        if (count < 0 || count != streamBlockCount || count > MAX_INDEX_RECORDS) {
+            throw IOException("Invalid XZ index record count ($count != $streamBlockCount)")
+        }
         for (i in 0 until count.toInt()) {
+            if ((i and 0xFFF) == 0) SyncRequests.checkActive()
             readIndexVli() // unpadded size
             readIndexVli() // uncompressed size
         }
         val pad = ((4 - (indexBytes % 4)) % 4).toInt()
         for (i in 0 until pad) {
-            if (upstream.readByte().toInt() != 0) throw IOException("Non-zero XZ index padding")
+            if (readIndexByte() != 0) throw IOException("Non-zero XZ index padding")
         }
-        upstream.skip(4) // index CRC32
+        val storedIndexCrcBuf = ByteArray(4)
+        upstream.readFully(storedIndexCrcBuf)
+        if (readUint32Le(storedIndexCrcBuf, 0) != indexCrc) {
+            throw IOException("Corrupt XZ index CRC32")
+        }
+        val totalIndexSize = indexBytes + 4L
         val footer = ByteArray(12)
         upstream.readFully(footer)
         if (footer[10] != 0x59.toByte() || footer[11] != 0x5A.toByte()) {
             throw IOException("Invalid XZ stream footer magic")
+        }
+        val storedFooterCrc = readUint32Le(footer, 0)
+        val calcFooterCrc = crc32(footer, 4, 6)
+        if (storedFooterCrc != calcFooterCrc) {
+            throw IOException("Corrupt XZ stream footer CRC32")
+        }
+        val backwardSize = ((readUint32Le(footer, 4).toLong() and 0xFFFFFFFFL) + 1L) * 4L
+        if (backwardSize != totalIndexSize) {
+            throw IOException("XZ stream footer backward size mismatch")
+        }
+        if (footer[8] != streamFlagsByte0 || footer[9] != streamFlagsByte1) {
+            throw IOException("XZ stream footer flags mismatch")
         }
     }
 
@@ -302,6 +369,29 @@ internal class PureXzSource(
         dictPos = 0
         dictFull = false
         totalPos = 0L
+        hasAnyOutput = false
+    }
+
+    private fun ensureDictCapacity(minRequired: Int) {
+        if (dictBuf.size >= minRequired) return
+        val cappedTarget = minOf(minRequired, dictSize)
+        var nextSize = maxOf(dictBuf.size, INITIAL_DICT_ALLOC_BYTES)
+        while (nextSize < cappedTarget && nextSize < dictSize) {
+            val doubled = nextSize * 2
+            nextSize = if (doubled <= 0 || doubled > dictSize) dictSize else doubled
+        }
+        nextSize = minOf(maxOf(nextSize, cappedTarget), dictSize)
+        val next = ByteArray(nextSize)
+        if (dictPos > 0 && dictBuf.isNotEmpty()) {
+            dictBuf.copyInto(next, destinationOffset = 0, startIndex = 0, endIndex = minOf(dictPos, dictBuf.size))
+        }
+        dictBuf = next
+    }
+
+    private fun checkDistance(distance: Int) {
+        if (distance < 0 || distance >= dictSize || (!dictFull && distance >= dictPos)) {
+            throw IOException("Invalid LZMA2 back-reference distance $distance")
+        }
     }
 
     private fun resetLzmaState(resetProps: Boolean) {
@@ -329,6 +419,9 @@ internal class PureXzSource(
     }
 
     private fun emitByte(b: Byte) {
+        if (dictPos >= dictBuf.size) {
+            ensureDictCapacity(dictPos + 1)
+        }
         dictBuf[dictPos++] = b
         if (dictPos == dictSize) {
             dictPos = 0
@@ -341,8 +434,15 @@ internal class PureXzSource(
     }
 
     private fun emitOutputBytes(src: ByteArray, off: Int, len: Int) {
+        if (len <= 0) return
+        if (!dictFull && dictPos + len > dictBuf.size) {
+            ensureDictCapacity(minOf(dictPos + len, dictSize))
+        }
         var i = 0
         while (i < len) {
+            if (dictPos >= dictBuf.size) {
+                ensureDictCapacity(dictPos + 1)
+            }
             val b = src[off + i]
             dictBuf[dictPos++] = b
             if (dictPos == dictSize) {
@@ -453,6 +553,7 @@ internal class PureXzSource(
                 val litSubIdx = (((totalPos.toInt() and lpMask) shl lc) + (prevByte ushr (8 - lc))) * 0x300
                 var symbol = 1
                 if (lzState >= 7) {
+                    checkDistance(rep0)
                     var matchByte = getDictByte(rep0).toInt() and 0xFF
                     while (symbol < 0x100) {
                         val matchBit = (matchByte ushr 7) and 1
@@ -478,6 +579,7 @@ internal class PureXzSource(
                     len = 0
                     if (decodeBit(isRepG0Probs, lzState) == 0) {
                         if (decodeBit(isRep0LongProbs, (lzState shl 4) + posState) == 0) {
+                            checkDistance(rep0)
                             lzState = if (lzState < 7) 9 else 11
                             emitByte(getDictByte(rep0))
                             outCount++
@@ -524,8 +626,9 @@ internal class PureXzSource(
                         rep0 = posSlot
                     }
                 }
-                if (rep0 < 0 || rep0 >= dictSize || (!dictFull && rep0 >= dictPos)) {
-                    throw IOException("Invalid LZMA2 back-reference distance $rep0")
+                checkDistance(rep0)
+                if (outCount + len.toLong() > uncompSize.toLong()) {
+                    throw IOException("LZMA2 match overruns chunk uncompressed size")
                 }
                 for (k in 0 until len) {
                     emitByte(getDictByte(rep0))
@@ -540,6 +643,7 @@ internal class PureXzSource(
         when (checkType) {
             1 -> crc32Acc = crc32Step(crc32Acc, b)
             4 -> crc64Acc = crc64Step(crc64Acc, b)
+            10 -> sha256Acc?.updateByte(b)
         }
     }
 
@@ -547,6 +651,7 @@ internal class PureXzSource(
         when (checkType) {
             1 -> for (i in 0 until len) crc32Acc = crc32Step(crc32Acc, src[off + i].toInt() and 0xFF)
             4 -> for (i in 0 until len) crc64Acc = crc64Step(crc64Acc, src[off + i].toInt() and 0xFF)
+            10 -> sha256Acc?.update(src, off, len)
         }
     }
 
@@ -573,7 +678,125 @@ internal class PureXzSource(
         }
     }
 
+    private class StreamingSha256 {
+        private val h = intArrayOf(
+            0x6a09e667, -0x4498517b, 0x3c6ef372, -0x5ab00ac6,
+            0x510e527f, -0x64fa9774, 0x1f83d9ab, 0x5be0cd19,
+        )
+        private val block = ByteArray(64)
+        private val w = IntArray(64)
+        private var blockPos = 0
+        private var totalBytes = 0L
+
+        fun updateByte(b: Int) {
+            block[blockPos++] = b.toByte()
+            totalBytes++
+            if (blockPos == 64) {
+                compressBlock(block, 0)
+                blockPos = 0
+            }
+        }
+
+        fun update(src: ByteArray, off: Int, len: Int) {
+            var pos = off
+            var rem = len
+            totalBytes += len.toLong()
+            if (blockPos > 0) {
+                val take = minOf(rem, 64 - blockPos)
+                src.copyInto(block, destinationOffset = blockPos, startIndex = pos, endIndex = pos + take)
+                blockPos += take
+                pos += take
+                rem -= take
+                if (blockPos == 64) {
+                    compressBlock(block, 0)
+                    blockPos = 0
+                }
+            }
+            while (rem >= 64) {
+                compressBlock(src, pos)
+                pos += 64
+                rem -= 64
+            }
+            if (rem > 0) {
+                src.copyInto(block, destinationOffset = 0, startIndex = pos, endIndex = pos + rem)
+                blockPos = rem
+            }
+        }
+
+        fun finish(): ByteArray {
+            val bitLen = totalBytes * 8L
+            block[blockPos++] = 0x80.toByte()
+            if (blockPos > 56) {
+                block.fill(0, blockPos, 64)
+                compressBlock(block, 0)
+                blockPos = 0
+            }
+            block.fill(0, blockPos, 56)
+            for (i in 0 until 8) {
+                block[56 + i] = ((bitLen ushr (56 - i * 8)) and 0xFFL).toByte()
+            }
+            compressBlock(block, 0)
+            blockPos = 0
+            return ByteArray(32).also { out ->
+                for (i in 0 until 8) {
+                    val v = h[i]
+                    out[i * 4] = (v ushr 24).toByte()
+                    out[i * 4 + 1] = (v ushr 16).toByte()
+                    out[i * 4 + 2] = (v ushr 8).toByte()
+                    out[i * 4 + 3] = v.toByte()
+                }
+            }
+        }
+
+        private fun compressBlock(data: ByteArray, off: Int) {
+            for (t in 0 until 16) {
+                val base = off + t * 4
+                w[t] = ((data[base].toInt() and 0xFF) shl 24) or
+                    ((data[base + 1].toInt() and 0xFF) shl 16) or
+                    ((data[base + 2].toInt() and 0xFF) shl 8) or
+                    (data[base + 3].toInt() and 0xFF)
+            }
+            for (t in 16 until 64) {
+                val wm15 = w[t - 15]
+                val s0 = wm15.rotateRight(7) xor wm15.rotateRight(18) xor (wm15 ushr 3)
+                val wm2 = w[t - 2]
+                val s1 = wm2.rotateRight(17) xor wm2.rotateRight(19) xor (wm2 ushr 10)
+                w[t] = w[t - 16] + s0 + w[t - 7] + s1
+            }
+            var a = h[0]; var b = h[1]; var c = h[2]; var d = h[3]
+            var e = h[4]; var f = h[5]; var g = h[6]; var hv = h[7]
+            for (t in 0 until 64) {
+                val s1 = e.rotateRight(6) xor e.rotateRight(11) xor e.rotateRight(25)
+                val ch = (e and f) xor (e.inv() and g)
+                val temp1 = hv + s1 + ch + SHA256_K[t] + w[t]
+                val s0 = a.rotateRight(2) xor a.rotateRight(13) xor a.rotateRight(22)
+                val maj = (a and b) xor (a and c) xor (b and c)
+                val temp2 = s0 + maj
+                hv = g; g = f; f = e; e = d + temp1
+                d = c; c = b; b = a; a = temp1 + temp2
+            }
+            h[0] += a; h[1] += b; h[2] += c; h[3] += d
+            h[4] += e; h[5] += f; h[6] += g; h[7] += hv
+        }
+    }
+
     private companion object {
+        private const val DEFAULT_MAX_DICT_BYTES = 16 * 1024 * 1024
+        private const val HARD_MAX_DICT_BYTES = 16 * 1024 * 1024
+        private const val INITIAL_DICT_ALLOC_BYTES = 64 * 1024
+        private const val MAX_INDEX_RECORDS = 1_000_000L
+
+        private val SHA256_K = intArrayOf(
+            0x428a2f98, 0x71374491, -0x4a3f0431, -0x164a245b, 0x3956c25b, 0x59f111f1, -0x6dc07d5c, -0x54e3a12b,
+            -0x27f85568, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, -0x7f214e02, -0x6423f959, -0x3e640e8c,
+            -0x1b64963f, -0x1041b87a, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            -0x67c1aeae, -0x57ce3993, -0x4ffcd838, -0x40a68039, -0x391ff40d, -0x2a586eb9, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, -0x7e3d36d2, -0x6d8dd37b,
+            -0x5d40175f, -0x57e599b5, -0x3db47490, -0x3893ae5d, -0x2e6d17e7, -0x2966f9dc, -0x0bf1ca7b, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, -0x7b3787ec, -0x7338fdf8, -0x6f410006, -0x5baf9315, -0x41065c09, -0x398e870e,
+        )
+
         private val CRC32_TABLE = IntArray(256) { idx ->
             var c = idx
             repeat(8) {

@@ -1,4 +1,6 @@
 import SwiftUI
+import AVFoundation
+import AVKit
 import DialbirdCore
 
 enum AppleOnboardingStepKind: Equatable, Hashable {
@@ -58,6 +60,8 @@ struct OnboardingView: View {
     @State private var xtreamPass = ""
     @State private var m3uUrl = ""
     @State private var sourceValidationError = ""
+    @State private var isSavingSource = false
+    @State private var showDemo = false
     @State private var discoveredTvs: [DiscoveredCloneTv] = []
     @State private var selectedCloneTv: DiscoveredCloneTv?
     @State private var clonePin = ""
@@ -69,28 +73,8 @@ struct OnboardingView: View {
     @State private var jfUser = ""
     @State private var jfPass = ""
 
-    private var languages: [(tag: String, label: String)] {
-        [
-            ("", model.loc("common_system_default")),
-            ("en", "English"),
-            ("es", "Español"),
-            ("fr", "Français"),
-            ("de", "Deutsch"),
-            ("it", "Italiano"),
-            ("pt-BR", "Português (Brasil)"),
-            ("nl", "Nederlands"),
-            ("pl", "Polski"),
-            ("tr", "Türkçe"),
-            ("sv", "Svenska"),
-            ("el", "Ελληνικά"),
-            ("uk", "Українська"),
-            ("ru", "Русский"),
-            ("zh-Hans", "简体中文"),
-            ("ja", "日本語"),
-            ("ko", "한국어"),
-            ("hi", "हिन्दी"),
-            ("ar", "العربية"),
-        ]
+    private var languageOptions: [DialbirdLocaleOption] {
+        DialbirdLocales.options(systemDefaultLabel: model.loc("common_system_default"))
     }
 
     var body: some View {
@@ -98,81 +82,108 @@ struct OnboardingView: View {
         let steps = AppleOnboardingPlanner.resolveSteps(modules: draftModules)
         let clampedIdx = min(max(0, stepIndex), max(0, steps.count - 1))
         let currentStep = steps[clampedIdx]
+        let canDemo = currentStep == .welcomeLanguage
+            && !st.isProfileSelectionRequired
+            && !st.showProfilePicker
+            && !st.isMutationRestricted
+            && !st.singlePlayer.isSinglePlayerOpen
+            && st.multiView.tileChannels.isEmpty
 
-        ZStack {
-            theme.canvas.opacity(0.96).ignoresSafeArea()
-            ScrollView {
-                DialbirdSurfaceCard(padding: 24) {
-                    VStack(alignment: .leading, spacing: 18) {
-                        HStack {
-                            Image("DialbirdMark")
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 36, height: 36)
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(model.loc("onboarding_title_welcome"))
-                                    .font(DialbirdTheme.font(22, weight: .bold))
-                                    .foregroundStyle(theme.textPrimary)
-                                Text(model.loc("onboarding_step_indicator", Int64(clampedIdx + 1), Int64(steps.count)))
-                                    .font(DialbirdTheme.font(12))
-                                    .foregroundStyle(theme.textMuted)
-                            }
-                            Spacer()
-                            if st.onboardingCanDismiss {
-                                Button(model.loc("common_done")) {
-                                    model.store.finishOnboarding()
+        Group {
+            if showDemo && canDemo {
+                DialbirdLocalDemoView {
+                    showDemo = false
+                }
+            } else {
+                ZStack {
+                    theme.canvas.opacity(0.96).ignoresSafeArea()
+                    ScrollView {
+                        DialbirdSurfaceCard(padding: 24) {
+                            VStack(alignment: .leading, spacing: 18) {
+                                HStack {
+                                    Image("DialbirdMark")
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: 36, height: 36)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(model.loc("onboarding_title_welcome"))
+                                            .font(DialbirdTheme.font(22, weight: .bold))
+                                            .foregroundStyle(theme.textPrimary)
+                                        Text(model.loc("onboarding_step_indicator", Int64(clampedIdx + 1), Int64(steps.count)))
+                                            .font(DialbirdTheme.font(12))
+                                            .foregroundStyle(theme.textMuted)
+                                    }
+                                    Spacer()
+                                    if st.onboardingCanDismiss {
+                                        Button(model.loc("common_done")) {
+                                            model.store.finishOnboarding()
+                                        }
+                                        .buttonStyle(.bordered)
+                                    }
                                 }
-                                .buttonStyle(.bordered)
+
+                                switch currentStep {
+                                case .welcomeLanguage:
+                                    welcomeAndLanguageStep(st)
+                                case .modules:
+                                    modulesSelectorStep
+                                case .plexSignIn:
+                                    plexSignInStep
+                                case .jellyfinSignIn:
+                                    jellyfinSignInStep(st)
+                                case .iptvSource:
+                                    sourceAndCloneStep
+                                case .countryAndSports:
+                                    countryAndSportsStep(st)
+                                case .ready:
+                                    readyStep(st)
+                                }
+
+                                HStack {
+                                    if clampedIdx > 0 {
+                                        Button(model.loc("common_back")) {
+                                            moduleValidationError = ""
+                                            stepIndex = clampedIdx - 1
+                                        }
+                                        .buttonStyle(.bordered)
+                                    } else if canDemo {
+                                        Button(model.loc("demo_try")) {
+                                            showDemo = true
+                                        }
+                                        .buttonStyle(.bordered)
+                                    }
+                                    Spacer()
+                                    if clampedIdx < steps.count - 1 {
+                                        Button(model.loc("common_continue")) {
+                                            advance(from: currentStep, currentIndex: clampedIdx, totalSteps: steps.count)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(theme.accent)
+                                    } else {
+                                        Button(model.loc("onboarding_finish_setup")) {
+                                            model.setEnabledAppModules(draftModules)
+                                            model.store.finishOnboarding()
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(theme.accent)
+                                    }
+                                }
                             }
                         }
-
-                        switch currentStep {
-                        case .welcomeLanguage:
-                            welcomeAndLanguageStep(st)
-                        case .modules:
-                            modulesSelectorStep
-                        case .plexSignIn:
-                            plexSignInStep
-                        case .jellyfinSignIn:
-                            jellyfinSignInStep(st)
-                        case .iptvSource:
-                            sourceAndCloneStep
-                        case .countryAndSports:
-                            countryAndSportsStep(st)
-                        case .ready:
-                            readyStep(st)
-                        }
-
-                        HStack {
-                            if clampedIdx > 0 {
-                                Button(model.loc("common_back")) {
-                                    moduleValidationError = ""
-                                    stepIndex = clampedIdx - 1
-                                }
-                                .buttonStyle(.bordered)
-                            }
-                            Spacer()
-                            if clampedIdx < steps.count - 1 {
-                                Button(model.loc("common_continue")) {
-                                    advance(from: currentStep, currentIndex: clampedIdx, totalSteps: steps.count)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(theme.accent)
-                            } else {
-                                Button(model.loc("onboarding_finish_setup")) {
-                                    model.setEnabledAppModules(draftModules)
-                                    model.store.finishOnboarding()
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(theme.accent)
-                            }
-                        }
+                        .frame(maxWidth: 740)
+                        .padding(24)
                     }
                 }
-                .frame(maxWidth: 740)
-                .padding(24)
             }
+        }
+        .onChange(of: canDemo) { _, allowed in
+            if !allowed {
+                showDemo = false
+            }
+        }
+        .onChange(of: st.activeProfile.id) { _, _ in
+            showDemo = false
         }
         .onAppear {
             if st.modulesConfigured {
@@ -210,13 +221,13 @@ struct OnboardingView: View {
                 .foregroundStyle(theme.textPrimary)
 
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 8)], spacing: 8) {
-                ForEach(languages, id: \.tag) { lang in
+                ForEach(languageOptions) { lang in
                     Button {
                         model.store.setAppLanguage(tag: lang.tag)
                     } label: {
-                        DialbirdPill(title: lang.label, isSelected: st.appLanguageTag == lang.tag)
+                        DialbirdPill(title: lang.nativeName, isSelected: st.appLanguageTag == lang.tag)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdPillFocus)
                 }
             }
         }
@@ -384,7 +395,7 @@ struct OnboardingView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.dialbirdFocus(cornerRadius: 14))
     }
 
     @ViewBuilder
@@ -490,11 +501,12 @@ struct OnboardingView: View {
                     .foregroundStyle(theme.error)
             }
 
-            Button(model.loc("source_save_and_sync")) {
+            Button(isSavingSource ? model.loc("common_loading") : model.loc("source_save_and_sync")) {
                 saveInitialSource()
             }
             .buttonStyle(.borderedProminent)
             .tint(theme.accent)
+            .disabled(isSavingSource)
 
             Divider().overlay(theme.cardDivider)
 
@@ -519,7 +531,7 @@ struct OnboardingView: View {
                             isSelected: selectedCloneTv?.hostIp == tv.hostIp
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdPillFocus)
                 }
 
                 if let tv = selectedCloneTv {
@@ -566,7 +578,7 @@ struct OnboardingView: View {
                     } label: {
                         DialbirdPill(title: preset.label, isSelected: active)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdPillFocus)
                 }
             }
 
@@ -584,7 +596,7 @@ struct OnboardingView: View {
                             } label: {
                                 DialbirdPill(title: region, isSelected: st.selectedRegions.contains(region))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.dialbirdPillFocus)
                         }
                     }
                 }
@@ -618,26 +630,26 @@ struct OnboardingView: View {
     }
 
     private func saveInitialSource() {
+        guard !isSavingSource else { return }
         sourceValidationError = ""
+        let trimmedName = sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            sourceValidationError = model.loc("source_err_enter_name")
+            return
+        }
         if selectedType == .xtream {
             let cleanUrl = xtreamUrl.trimmingCharacters(in: .whitespacesAndNewlines)
             let cleanUser = xtreamUser.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let parsed = URL(string: cleanUrl),
-                  let scheme = parsed.scheme?.lowercased(),
-                  (scheme == "http" || scheme == "https"),
-                  !(parsed.host ?? "").isEmpty,
+            guard StreamUrlResolver.shared.isSafeHttpUrl(url: cleanUrl),
                   !cleanUser.isEmpty,
                   !xtreamPass.isEmpty else {
-                sourceValidationError = model.loc("err_source_change_failed")
+                sourceValidationError = model.loc("source_err_xtream_fields")
                 return
             }
         } else {
             let cleanUrl = m3uUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let parsed = URL(string: cleanUrl),
-                  let scheme = parsed.scheme?.lowercased(),
-                  (scheme == "http" || scheme == "https"),
-                  !(parsed.host ?? "").isEmpty else {
-                sourceValidationError = model.loc("err_source_change_failed")
+            guard StreamUrlResolver.shared.isSafeHttpUrl(url: cleanUrl) else {
+                sourceValidationError = model.loc("source_err_m3u_url")
                 return
             }
         }
@@ -645,7 +657,7 @@ struct OnboardingView: View {
         let id = UUID().uuidString.lowercased()
         let src = AppleModelBuilders.shared.makePlaylistSource(
             id: id,
-            name: sourceName.isEmpty ? "IPTV" : sourceName,
+            name: trimmedName,
             sourceType: selectedType.name,
             classificationMode: ClassificationMode.rawProviderSmartFilter.name,
             priority: Int32(model.uiState.sources.count),
@@ -678,10 +690,23 @@ struct OnboardingView: View {
             exportHeaderName: "",
             exportHeaderValue: "",
             configuredMaxConnections: nil,
-            sharedConnectionAccount: ""
+            sharedConnectionAccount: "",
+            xtreamFallbackBaseUrls: []
         )
-        model.store.saveSourceAndSync(source: src, secrets: secrets) { _ in KotlinUnit() }
-        stepIndex += 1
+        isSavingSource = true
+        model.store.saveSourceAndSync(source: src, secrets: secrets) { saved in
+            let ok = dialbirdUnwrapBool(saved)
+            Task { @MainActor in
+                isSavingSource = false
+                if ok {
+                    sourceValidationError = ""
+                    stepIndex += 1
+                } else {
+                    sourceValidationError = model.loc("source_err_save_failed")
+                }
+            }
+            return KotlinUnit()
+        }
     }
 
     private func scanLanCloneTvs() {
@@ -717,5 +742,347 @@ struct OnboardingView: View {
             }
             isWorking = false
         }
+    }
+}
+
+/// Embedded offline TV Demo matching Android/Desktop `LocalTvDemo.kt`.
+/// Never opens a real channel or touches history, DVR, sources, or sync.
+struct DialbirdLocalDemoView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
+
+    let onExit: () -> Void
+
+    private enum DemoPage {
+        case setup
+        case guide
+        case watch
+    }
+
+    @State private var page: DemoPage = .setup
+
+    var body: some View {
+        ZStack {
+            theme.canvas.ignoresSafeArea()
+            if page == .watch {
+                DialbirdDemoPlaybackView {
+                    page = .guide
+                }
+                .padding(20)
+            } else {
+                let isSetup = (page == .setup)
+                ScrollView {
+                    DialbirdSurfaceCard(padding: 24) {
+                        VStack(alignment: .leading, spacing: 16) {
+                            HStack(spacing: 12) {
+                                Image("DialbirdMark")
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 44, height: 44)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                Text(model.loc(isSetup ? "demo_title" : "nav_tv_guide"))
+                                    .font(DialbirdTheme.font(24, weight: .bold))
+                                    .foregroundStyle(theme.textPrimary)
+                            }
+
+                            Text(model.loc(isSetup ? "demo_info" : "demo_summary"))
+                                .font(DialbirdTheme.font(14))
+                                .foregroundStyle(theme.textMuted)
+
+                            DialbirdSurfaceCard(isSelected: false, padding: 18) {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    Text(model.loc(isSetup ? "demo_source" : "demo_channel"))
+                                        .font(DialbirdTheme.font(15, weight: .semibold))
+                                        .foregroundStyle(theme.accentText)
+
+                                    if isSetup {
+                                        Text(model.loc("demo_channel"))
+                                            .font(DialbirdTheme.font(14, weight: .medium))
+                                            .foregroundStyle(theme.textPrimary)
+                                    } else {
+                                        HStack(alignment: .top, spacing: 16) {
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                Text(model.loc("common_now"))
+                                                    .font(DialbirdTheme.font(12, weight: .bold))
+                                                    .foregroundStyle(theme.liveGreen)
+                                                Text(model.loc("demo_clip"))
+                                                    .font(DialbirdTheme.font(15, weight: .bold))
+                                                    .foregroundStyle(theme.textPrimary)
+                                                Text("00:15")
+                                                    .font(DialbirdTheme.font(12))
+                                                    .foregroundStyle(theme.textMuted)
+                                            }
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                Text(model.loc("player_next_program"))
+                                                    .font(DialbirdTheme.font(12, weight: .semibold))
+                                                    .foregroundStyle(theme.textMuted)
+                                                Text(model.loc("demo_clip"))
+                                                    .font(DialbirdTheme.font(14, weight: .medium))
+                                                    .foregroundStyle(theme.textPrimary)
+                                                Text(model.loc("common_replay"))
+                                                    .font(DialbirdTheme.font(12))
+                                                    .foregroundStyle(theme.textMuted)
+                                            }
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+
+                            HStack(spacing: 12) {
+                                if !isSetup {
+                                    Button(model.loc("common_back")) {
+                                        page = .setup
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                                Spacer()
+                                Button(model.loc("common_close")) {
+                                    onExit()
+                                }
+                                .buttonStyle(.bordered)
+
+                                Button(model.loc(isSetup ? "nav_tv_guide" : "common_play")) {
+                                    page = isSetup ? .guide : .watch
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(theme.accent)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: 680)
+                    .padding(24)
+                }
+            }
+        }
+        #if os(tvOS)
+        .onExitCommand {
+            switch page {
+            case .setup: onExit()
+            case .guide: page = .setup
+            case .watch: page = .guide
+            }
+        }
+        #endif
+    }
+}
+
+private struct DialbirdDemoPlaybackView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
+
+    let onBack: () -> Void
+
+    private static let clipDurationSeconds: Double = 15.0
+
+    @State private var bundledPlayer: AVPlayer? = nil
+    @State private var isPlaying: Bool = true
+    @State private var isEnded: Bool = false
+    @State private var elapsedSec: Double = 0.0
+    @State private var playbackTask: Task<Void, Never>? = nil
+
+    var body: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Color.black
+                if let player = bundledPlayer {
+                    VideoPlayer(player: player)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                } else {
+                    sunsetLakeCanvas(progress: min(1.0, max(0.0, elapsedSec / Self.clipDurationSeconds)))
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .bottomLeading) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(model.loc("demo_channel"))
+                        .font(DialbirdTheme.font(12, weight: .bold))
+                        .foregroundStyle(theme.accentText)
+                    Text(model.loc("demo_summary"))
+                        .font(DialbirdTheme.font(13))
+                        .foregroundStyle(.white.opacity(0.9))
+                    ProgressView(value: min(Self.clipDurationSeconds, elapsedSec), total: Self.clipDurationSeconds)
+                        .tint(theme.accent)
+                }
+                .padding(14)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.black.opacity(0.55))
+                )
+                .padding(14)
+            }
+
+            HStack(spacing: 12) {
+                Text(model.loc("demo_clip"))
+                    .font(DialbirdTheme.font(16, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(1)
+                Text(String(format: "00:%02lld / 00:15", Int64(min(Self.clipDurationSeconds, elapsedSec))))
+                    .font(DialbirdTheme.font(13).monospacedDigit())
+                    .foregroundStyle(theme.textMuted)
+                Spacer()
+                Button(model.loc("common_back")) {
+                    stopPlayback()
+                    onBack()
+                }
+                .buttonStyle(.bordered)
+
+                let actionKey = isEnded ? "common_replay" : (isPlaying ? "common_pause" : "common_play")
+                Button(model.loc(actionKey)) {
+                    togglePlayPauseOrReplay()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(theme.accent)
+            }
+        }
+        .onAppear {
+            startPlayback()
+        }
+        .onDisappear {
+            stopPlayback()
+        }
+        #if os(tvOS)
+        .onPlayPauseCommand {
+            togglePlayPauseOrReplay()
+        }
+        #endif
+    }
+
+    @ViewBuilder
+    private func sunsetLakeCanvas(progress: Double) -> some View {
+        Canvas { context, size in
+            let w = size.width
+            let h = size.height
+            let horizonY = h * 0.58
+
+            // Sunset sky gradient
+            let skyRect = CGRect(x: 0, y: 0, width: w, height: horizonY)
+            let skyGradient = Gradient(colors: [
+                Color(red: 0.11, green: 0.12, blue: 0.28),
+                Color(red: 0.45, green: 0.22, blue: 0.36),
+                Color(red: 0.88, green: 0.43, blue: 0.24),
+                Color(red: 0.98, green: 0.72, blue: 0.34),
+            ])
+            context.fill(
+                Path(skyRect),
+                with: .linearGradient(skyGradient, startPoint: CGPoint(x: w / 2, y: 0), endPoint: CGPoint(x: w / 2, y: horizonY))
+            )
+
+            // Setting sun
+            let sunRadius = min(w, h) * 0.085
+            let sunX = w * 0.52
+            let sunY = horizonY - sunRadius * (0.85 - 0.55 * progress)
+            let sunRect = CGRect(x: sunX - sunRadius, y: sunY - sunRadius, width: sunRadius * 2, height: sunRadius * 2)
+            context.fill(Path(ellipseIn: sunRect), with: .color(Color(red: 1.0, green: 0.89, blue: 0.55)))
+
+            // Mountain silhouette
+            var mountains = Path()
+            mountains.move(to: CGPoint(x: 0, y: horizonY))
+            mountains.addLine(to: CGPoint(x: w * 0.16, y: horizonY - h * 0.18))
+            mountains.addLine(to: CGPoint(x: w * 0.34, y: horizonY - h * 0.07))
+            mountains.addLine(to: CGPoint(x: w * 0.52, y: horizonY - h * 0.22))
+            mountains.addLine(to: CGPoint(x: w * 0.71, y: horizonY - h * 0.10))
+            mountains.addLine(to: CGPoint(x: w * 0.87, y: horizonY - h * 0.19))
+            mountains.addLine(to: CGPoint(x: w, y: horizonY - h * 0.06))
+            mountains.addLine(to: CGPoint(x: w, y: horizonY))
+            mountains.closeSubpath()
+            context.fill(mountains, with: .color(Color(red: 0.13, green: 0.11, blue: 0.21)))
+
+            // Mountain lake reflection
+            let lakeRect = CGRect(x: 0, y: horizonY, width: w, height: h - horizonY)
+            let lakeGradient = Gradient(colors: [
+                Color(red: 0.72, green: 0.38, blue: 0.26),
+                Color(red: 0.25, green: 0.17, blue: 0.30),
+                Color(red: 0.07, green: 0.09, blue: 0.17),
+            ])
+            context.fill(
+                Path(lakeRect),
+                with: .linearGradient(lakeGradient, startPoint: CGPoint(x: w / 2, y: horizonY), endPoint: CGPoint(x: w / 2, y: h))
+            )
+
+            // Shimmering water ripples
+            for i in 0..<8 {
+                let frac = Double(i) / 8.0
+                let ry = horizonY + (h - horizonY) * (0.08 + frac * 0.78)
+                let rw = w * (0.28 - frac * 0.16)
+                let drift = sin(progress * .pi * 6.0 + Double(i) * 1.1) * 14.0
+                let ripple = CGRect(x: sunX - rw / 2 + drift, y: ry, width: rw, height: 2.5)
+                context.fill(Path(roundedRect: ripple, cornerRadius: 2), with: .color(Color(red: 1.0, green: 0.80, blue: 0.45).opacity(0.35 - frac * 0.25)))
+            }
+
+            // Gliding birds across the sunset sky
+            for b in 0..<4 {
+                let offset = Double(b) * 0.14
+                let bx = w * (0.12 + 0.76 * progress) - CGFloat(b) * 34
+                let by = horizonY * (0.28 + 0.06 * Double(b)) + sin((progress + offset) * .pi * 4.0) * 10.0
+                let flap = sin((progress * 18.0) + Double(b) * 1.7) * 5.0
+                var bird = Path()
+                bird.move(to: CGPoint(x: bx - 12, y: by + flap))
+                bird.addQuadCurve(to: CGPoint(x: bx, y: by), control: CGPoint(x: bx - 6, y: by - 6))
+                bird.addQuadCurve(to: CGPoint(x: bx + 12, y: by + flap), control: CGPoint(x: bx + 6, y: by - 6))
+                context.stroke(bird, with: .color(Color(red: 0.10, green: 0.09, blue: 0.16)), lineWidth: 2.2)
+            }
+        }
+    }
+
+    private func startPlayback() {
+        stopPlayback()
+        elapsedSec = 0.0
+        isEnded = false
+        isPlaying = true
+        if let url = Bundle.main.url(forResource: "dialbird-demo", withExtension: "mp4") {
+            let player = AVPlayer(url: url)
+            bundledPlayer = player
+            player.play()
+        }
+        startClockTask()
+    }
+
+    private func togglePlayPauseOrReplay() {
+        if isEnded {
+            elapsedSec = 0.0
+            isEnded = false
+            isPlaying = true
+            bundledPlayer?.seek(to: .zero)
+            bundledPlayer?.play()
+            startClockTask()
+        } else if isPlaying {
+            isPlaying = false
+            bundledPlayer?.pause()
+            playbackTask?.cancel()
+            playbackTask = nil
+        } else {
+            isPlaying = true
+            bundledPlayer?.play()
+            startClockTask()
+        }
+    }
+
+    private func startClockTask() {
+        playbackTask?.cancel()
+        playbackTask = Task { @MainActor in
+            while !Task.isCancelled && isPlaying {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                guard !Task.isCancelled && isPlaying else { break }
+                elapsedSec = min(Self.clipDurationSeconds, elapsedSec + 0.05)
+                if elapsedSec >= Self.clipDurationSeconds {
+                    isPlaying = false
+                    isEnded = true
+                    bundledPlayer?.pause()
+                    break
+                }
+            }
+        }
+    }
+
+    private func stopPlayback() {
+        playbackTask?.cancel()
+        playbackTask = nil
+        bundledPlayer?.pause()
+        bundledPlayer = nil
     }
 }

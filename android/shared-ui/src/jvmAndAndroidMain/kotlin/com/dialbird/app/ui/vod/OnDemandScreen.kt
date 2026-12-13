@@ -95,6 +95,7 @@ import com.dialbird.app.data.db.VodMetadataCacheEntity
 import com.dialbird.app.data.ingest.NonImageArtworkResponseException
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.jellyfin.JellyfinClient
+import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.app.vm.core.jellyfinServerHttpOrigin
 import com.dialbird.app.jellyfin.JellyfinItem
@@ -481,7 +482,15 @@ fun OnDemandScreen(
                 },
                 onClick = {
                     artworkRetryGen++
-                    viewModel.refreshActiveOnDemand()
+                    val plex = state.plex
+                    val section = plex.selectedSectionKey
+                    val refreshPlex = activeKey == "plex" && !downloadsTabSelected && !watchlistTabSelected &&
+                        plex.isConfigured && !plex.homeSessionLocked
+                    when {
+                        refreshPlex && plex.searchQuery.isNotBlank() -> viewModel.searchPlex(plex.searchQuery)
+                        refreshPlex && section != null -> viewModel.loadPlexSectionItems(section, offset = 0)
+                        else -> viewModel.refreshActiveOnDemand()
+                    }
                 },
             )
         }
@@ -589,12 +598,13 @@ fun OnDemandScreen(
     // Plex item detail modal
     state.plex.detailItem?.let { plexDetail ->
         PlexDetailDialog(
+            viewModel = viewModel,
             item = plexDetail,
             state = state,
             imageLoader = defaultImageLoader,
             retryGeneration = artworkRetryGen,
             onLoadChildren = viewModel::loadPlexChildren,
-            onPlay = { targetItem, nextEp, queue, startOver, modeOverride, audioId, subId ->
+            onPlay = { targetItem, nextEp, queue, startOver, modeOverride, audioId, subId, autoSubs ->
                 viewModel.dismissPlexDetail()
                 viewModel.openPlexPlayback(
                     item = targetItem,
@@ -602,8 +612,12 @@ fun OnDemandScreen(
                     episodeQueue = queue,
                     startOver = startOver,
                     modeOverride = modeOverride,
+                    // Use the exact timestamp on the action. The store applies the profile's rewind once.
+                    overrideStartPositionMs = targetItem.detailResumeMs(state.watchedThresholdPercent, startOver)
+                        ?: PlaybackConstants.TIME_UNSET,
                     selectedAudioStreamId = audioId,
                     selectedSubtitleStreamId = subId,
+                    automaticSubtitles = autoSubs,
                 )
             },
             onDownload = { targetItem, dlMode ->

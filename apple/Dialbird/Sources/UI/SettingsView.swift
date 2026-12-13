@@ -20,32 +20,45 @@ struct SettingsView: View {
     @State private var showProfilesManageSheet = false
     @State private var showUserSyncSheet = false
     @State private var showTmdbSheet = false
+    @State private var showProviderHealthSheet = false
+    @State private var showChannelGroupingSheet = false
+    @State private var showDemoSheet = false
     @State private var kidsUnlockPinInput = ""
     @State private var kidsUnlockPinError = ""
     @State private var selectedDiagChannelId = ""
 
-    private var languages: [(tag: String, label: String)] {
-        [
-            ("", model.loc("common_system_default")),
-            ("en", "English"),
-            ("es", "Español"),
-            ("fr", "Français"),
-            ("pt-BR", "Português (Brasil)"),
-            ("ar", "العربية"),
-            ("hi", "हिन्दी"),
-            ("zh-Hans", "简体中文"),
-            ("de", "Deutsch"),
-            ("it", "Italiano"),
-            ("nl", "Nederlands"),
-            ("pl", "Polski"),
-            ("tr", "Türkçe"),
-            ("ja", "日本語"),
-            ("ko", "한국어"),
-            ("uk", "Українська"),
-            ("sv", "Svenska"),
-            ("el", "Ελληνικά"),
-            ("ru", "Русский"),
-        ]
+    private var languages: [DialbirdLocaleOption] {
+        DialbirdLocales.options(systemDefaultLabel: model.loc("common_system_default"))
+    }
+
+    private static let manualTimezones: [(id: String, key: String)] = [
+        ("America/New_York", "settings_tz_eastern"),
+        ("America/Chicago", "settings_tz_central"),
+        ("America/Denver", "settings_tz_mountain"),
+        ("America/Los_Angeles", "settings_tz_pacific"),
+        ("America/Anchorage", "settings_tz_alaska"),
+        ("Pacific/Honolulu", "settings_tz_hawaii"),
+        ("America/Mexico_City", "settings_tz_mexico_city"),
+        ("America/Sao_Paulo", "settings_tz_sao_paulo"),
+        ("Europe/London", "settings_tz_uk_utc"),
+        ("Europe/Madrid", "settings_tz_madrid"),
+        ("Europe/Paris", "settings_tz_paris"),
+        ("Asia/Riyadh", "settings_tz_riyadh"),
+        ("Asia/Dubai", "settings_tz_dubai"),
+        ("Asia/Kolkata", "settings_tz_india_ist"),
+        ("Asia/Shanghai", "settings_tz_china_cst"),
+    ]
+
+    private static func formatMinuteOfDay(_ rawMinute: Int, use24Hour: Bool) -> String {
+        let normalized = ((rawMinute % 1440) + 1440) % 1440
+        let hour24 = normalized / 60
+        let minute = normalized % 60
+        if use24Hour {
+            return String(format: "%02lld:%02lld", Int64(hour24), Int64(minute))
+        }
+        let hour12 = (hour24 % 12 == 0) ? 12 : (hour24 % 12)
+        let suffix = hour24 >= 12 ? "PM" : "AM"
+        return String(format: "%lld:%02lld %@", Int64(hour12), Int64(minute), suffix)
     }
 
     var body: some View {
@@ -325,7 +338,7 @@ struct SettingsView: View {
                                         } label: {
                                             DialbirdPill(title: label, isSelected: Int(plex.remoteMaxBitrateKbps) == kbps)
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(.dialbirdPillFocus)
                                     }
                                 }
                             }
@@ -344,7 +357,7 @@ struct SettingsView: View {
                                         } label: {
                                             DialbirdPill(title: label, isSelected: Int(plex.transcodeMaxBitrateKbps) == kbps)
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(.dialbirdPillFocus)
                                     }
                                 }
                             }
@@ -409,7 +422,7 @@ struct SettingsView: View {
                                         } label: {
                                             DialbirdPill(title: "\(pct)%", isSelected: Int(st.pgsHdrBrightnessPercent) == pct)
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(.dialbirdPillFocus)
                                     }
                                 }
                             }
@@ -456,6 +469,16 @@ struct SettingsView: View {
                                 subtitle: countrySummary,
                                 button: model.loc("settings_country_filter_choose_btn")
                             ) { showCountrySheet = true }
+
+                            if mods.iptvLive && !st.allEnabledChannels.isEmpty {
+                                Divider().overlay(theme.cardDivider)
+
+                                actionRow(
+                                    title: model.loc("feed_group_manage"),
+                                    subtitle: model.loc("feed_group_help"),
+                                    button: model.loc("common_edit")
+                                ) { showChannelGroupingSheet = true }
+                            }
                         }
 
                         if mods.jellyfin {
@@ -529,7 +552,7 @@ struct SettingsView: View {
                 }
                 .disabled(st.isMutationRestricted)
 
-                // DVR, SMB NAS & Windows Companion
+                // DVR, SMB NAS, Padding & Windows Companion
                 if mods.effectiveDvr {
                     settingsCard(model.loc("settings_dvr_title")) {
                         actionRow(
@@ -548,15 +571,131 @@ struct SettingsView: View {
                             subtitle: compSub,
                             button: pairedServer == nil ? model.loc("companion_pair_btn") : model.loc("common_edit")
                         ) { showCompanionSheet = true }
+
+                        Divider().overlay(theme.cardDivider)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(model.loc("settings_dvr_ad_skip_title"))
+                                .font(DialbirdTheme.font(13, weight: .semibold))
+                                .foregroundStyle(theme.textPrimary)
+                            Text(model.loc("settings_dvr_ad_skip_subtitle"))
+                                .font(DialbirdTheme.font(11))
+                                .foregroundStyle(theme.textMuted)
+                            Picker(model.loc("settings_dvr_ad_skip_title"), selection: Binding(
+                                get: { st.commercialSkipMode },
+                                set: { model.store.setCommercialSkipMode(mode: $0) }
+                            )) {
+                                Text(model.loc("common_off")).tag(CommercialSkipMode.off)
+                                Text(model.loc("settings_dvr_ad_skip_prompt")).tag(CommercialSkipMode.prompt)
+                                Text(model.loc("settings_dvr_ad_skip_auto")).tag(CommercialSkipMode.autoSkip)
+                            }
+                            .pickerStyle(.segmented)
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(model.loc("settings_dvr_ad_jump_title"))
+                                .font(DialbirdTheme.font(13, weight: .semibold))
+                                .foregroundStyle(theme.textPrimary)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach([30, 60, 120, 180], id: \.self) { sec in
+                                        let label = sec < 60
+                                            ? model.loc("common_seconds_short", Int64(sec))
+                                            : model.loc("common_minutes_short", Int64(sec / 60))
+                                        Button {
+                                            model.store.setCommercialJumpSeconds(sec: Int32(sec))
+                                        } label: {
+                                            DialbirdPill(title: label, isSelected: Int(st.commercialJumpSec) == sec)
+                                        }
+                                        .buttonStyle(.dialbirdPillFocus)
+                                    }
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(model.loc("settings_dvr_pre_padding_title"))
+                                .font(DialbirdTheme.font(13, weight: .semibold))
+                                .foregroundStyle(theme.textPrimary)
+                            Text(model.loc("settings_dvr_pre_padding_sub"))
+                                .font(DialbirdTheme.font(11))
+                                .foregroundStyle(theme.textMuted)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach([0, 2, 5], id: \.self) { mins in
+                                        Button {
+                                            model.setDvrPadding(preMin: mins, postMin: Int(st.dvrPostPaddingMin))
+                                        } label: {
+                                            DialbirdPill(
+                                                title: model.loc("common_minutes_short", Int64(mins)),
+                                                isSelected: Int(st.dvrPrePaddingMin) == mins
+                                            )
+                                        }
+                                        .buttonStyle(.dialbirdPillFocus)
+                                    }
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(model.loc("settings_dvr_post_padding_title"))
+                                .font(DialbirdTheme.font(13, weight: .semibold))
+                                .foregroundStyle(theme.textPrimary)
+                            Text(model.loc("settings_dvr_post_padding_sub"))
+                                .font(DialbirdTheme.font(11))
+                                .foregroundStyle(theme.textMuted)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach([0, 5, 15, 30, 60], id: \.self) { mins in
+                                        let label = mins == 0
+                                            ? model.loc("common_minutes_short", Int64(0))
+                                            : model.loc("common_minutes_plus_short", Int64(mins))
+                                        Button {
+                                            model.setDvrPadding(preMin: Int(st.dvrPrePaddingMin), postMin: mins)
+                                        } label: {
+                                            DialbirdPill(title: label, isSelected: Int(st.dvrPostPaddingMin) == mins)
+                                        }
+                                        .buttonStyle(.dialbirdPillFocus)
+                                    }
+                                }
+                            }
+                        }
                     }
-                    .disabled(st.isKidsModeRestricted || st.parent.restricted)
+                    .disabled(st.isMutationRestricted)
                 }
 
-                // Playback & Appearance
+                // Offline Downloads Storage Cap
+                if mods.hasAnyVod || !st.vodDownloads.isEmpty {
+                    settingsCard(model.loc("settings_offline_max_storage_title")) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach([0, 2, 5, 10, 20, 50], id: \.self) { gb in
+                                    let label = gb == 0
+                                        ? model.loc("settings_offline_max_storage_unlimited")
+                                        : "\(gb) GB"
+                                    Button {
+                                        _ = model.setOfflineStorageCapGb(gb)
+                                    } label: {
+                                        DialbirdPill(title: label, isSelected: model.offlineStorageCapGb == gb)
+                                    }
+                                    .buttonStyle(.dialbirdPillFocus)
+                                }
+                            }
+                        }
+                        #if os(tvOS)
+                        Text(model.loc("vod_downloads_tvos_cache_warning"))
+                            .font(DialbirdTheme.font(11))
+                            .foregroundStyle(theme.textMuted)
+                        #endif
+                    }
+                    .disabled(st.isMutationRestricted)
+                }
+
+                // Appearance, Language & Theme Schedule
                 settingsCard(model.loc("settings_theme_mode")) {
                     Picker(model.loc("settings_theme_mode"), selection: Binding(
                         get: { st.themeMode },
-                        set: { model.store.setThemeMode(mode: $0) }
+                        set: { model.setThemeMode($0) }
                     )) {
                         Text(model.loc("theme_clubhouse_light")).tag(AppThemeMode.light)
                         Text(model.loc("theme_dark_oled")).tag(AppThemeMode.darkOled)
@@ -566,18 +705,75 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.segmented)
 
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(languages, id: \.tag) { lang in
-                                Button {
-                                    model.store.setAppLanguage(tag: lang.tag)
-                                } label: {
-                                    DialbirdPill(title: lang.label, isSelected: st.appLanguageTag == lang.tag)
+                    if st.themeMode == .scheduled {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(model.loc("settings_light_mode_start", Self.formatMinuteOfDay(Int(st.themeLightStartMin), use24Hour: st.use24HourTime)))
+                                .font(DialbirdTheme.font(13, weight: .semibold))
+                                .foregroundStyle(theme.textPrimary)
+                            Text(model.loc("settings_light_mode_subtitle"))
+                                .font(DialbirdTheme.font(11))
+                                .foregroundStyle(theme.textMuted)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach([(-60, "settings_step_minus_1h"), (-30, "settings_step_minus_30m"), (30, "settings_step_plus_30m"), (60, "settings_step_plus_1h")], id: \.0) { step in
+                                        Button {
+                                            model.setThemeLightStartMin(Int(st.themeLightStartMin) + step.0)
+                                        } label: {
+                                            DialbirdPill(title: model.loc(step.1), isSelected: false)
+                                        }
+                                        .buttonStyle(.dialbirdPillFocus)
+                                    }
                                 }
-                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(model.loc("settings_oled_dark_start", Self.formatMinuteOfDay(Int(st.themeDarkStartMin), use24Hour: st.use24HourTime)))
+                                .font(DialbirdTheme.font(13, weight: .semibold))
+                                .foregroundStyle(theme.textPrimary)
+                            Text(model.loc("settings_oled_dark_subtitle"))
+                                .font(DialbirdTheme.font(11))
+                                .foregroundStyle(theme.textMuted)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach([(-60, "settings_step_minus_1h"), (-30, "settings_step_minus_30m"), (30, "settings_step_plus_30m"), (60, "settings_step_plus_1h")], id: \.0) { step in
+                                        Button {
+                                            model.setThemeDarkStartMin(Int(st.themeDarkStartMin) + step.0)
+                                        } label: {
+                                            DialbirdPill(title: model.loc(step.1), isSelected: false)
+                                        }
+                                        .buttonStyle(.dialbirdPillFocus)
+                                    }
+                                }
                             }
                         }
                     }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(model.loc("common_language"))
+                            .font(DialbirdTheme.font(13, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(languages) { lang in
+                                    Button {
+                                        model.store.setAppLanguage(tag: lang.tag)
+                                    } label: {
+                                        DialbirdPill(title: lang.nativeName, isSelected: st.appLanguageTag == lang.tag)
+                                    }
+                                    .buttonStyle(.dialbirdPillFocus)
+                                }
+                            }
+                        }
+                    }
+                }
+                .disabled(st.isMutationRestricted)
+
+                // Video, AFR, Buffering & Decoder
+                settingsCard(model.loc("settings_playback_title")) {
+                    Text(model.loc("settings_playback_subtitle"))
+                        .font(DialbirdTheme.font(12))
+                        .foregroundStyle(theme.textMuted)
 
                     Picker(model.loc("settings_global_engine_title"), selection: Binding(
                         get: { st.playbackEnginePreference },
@@ -590,49 +786,191 @@ struct SettingsView: View {
                     .pickerStyle(.segmented)
 
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(model.loc("player_audio_boost_title"))
-                                .font(DialbirdTheme.font(14, weight: .semibold))
-                                .foregroundStyle(theme.textPrimary)
-                            Spacer()
-                            Text("\(st.audioGainPercent)%")
-                                .font(DialbirdTheme.font(13, weight: .bold))
-                                .foregroundStyle(theme.accentText)
+                        Text(model.loc("settings_decoder_title"))
+                            .font(DialbirdTheme.font(13, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        Picker(model.loc("settings_decoder_title"), selection: Binding(
+                            get: { st.videoDecoderMode },
+                            set: { model.setVideoDecoderMode($0) }
+                        )) {
+                            Text(model.loc("player_decoder_hardware")).tag(VideoDecoderMode.hardware)
+                            Text(model.loc("player_decoder_software")).tag(VideoDecoderMode.software)
                         }
-                        #if os(tvOS)
+                        .pickerStyle(.segmented)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(model.loc("settings_afr_title"))
+                            .font(DialbirdTheme.font(13, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        Text(model.loc("settings_afr_subtitle"))
+                            .font(DialbirdTheme.font(11))
+                            .foregroundStyle(theme.textMuted)
+                        Picker(model.loc("settings_afr_title"), selection: Binding(
+                            get: { st.afrMode },
+                            set: { model.setAfrMode($0) }
+                        )) {
+                            Text(model.loc("player_afr_off")).tag(AfrMode.off)
+                            Text(model.loc("player_afr_seamless_only")).tag(AfrMode.seamlessOnly)
+                            Text(model.loc("player_afr_always_match")).tag(AfrMode.alwaysMatch)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
+                    if st.afrMode != .off {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(model.loc("settings_afr_scope_title"))
+                                .font(DialbirdTheme.font(13, weight: .semibold))
+                                .foregroundStyle(theme.textPrimary)
+                            Text(model.loc("settings_afr_scope_subtitle"))
+                                .font(DialbirdTheme.font(11))
+                                .foregroundStyle(theme.textMuted)
+                            Picker(model.loc("settings_afr_scope_title"), selection: Binding(
+                                get: { st.afrScope },
+                                set: { model.setAfrScope($0) }
+                            )) {
+                                Text(model.loc("settings_afr_scope_all")).tag(AfrScope.all)
+                                Text(model.loc("settings_afr_scope_vod_only")).tag(AfrScope.vodOnly)
+                                Text(model.loc("settings_afr_scope_live_only")).tag(AfrScope.liveOnly)
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(model.loc("settings_afr_delay_title"))
+                            .font(DialbirdTheme.font(13, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        Text(model.loc("settings_afr_delay_subtitle"))
+                            .font(DialbirdTheme.font(11))
+                            .foregroundStyle(theme.textMuted)
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
-                                ForEach([100, 125, 150, 175, 200], id: \.self) { pct in
+                                ForEach([0, 1000, 2000, 3000], id: \.self) { ms in
                                     Button {
-                                        model.setAudioGainPercent(pct)
+                                        model.setAfrSwitchDelayMs(ms)
                                     } label: {
-                                        DialbirdPill(title: "\(pct)%", isSelected: Int(st.audioGainPercent) == pct)
+                                        DialbirdPill(
+                                            title: model.loc("common_seconds_short", Int64(ms / 1000)),
+                                            isSelected: Int(st.afrSwitchDelayMs) == ms
+                                        )
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.dialbirdPillFocus)
                                 }
                             }
                         }
-                        #else
-                        Slider(
-                            value: Binding(
-                                get: { Double(st.audioGainPercent) },
-                                set: { model.setAudioGainPercent(Int($0.rounded())) }
-                            ),
-                            in: 100...200,
-                            step: 5
-                        )
-                        .tint(theme.accent)
-                        #endif
                     }
 
-                    Picker(model.loc("player_decoder_hardware"), selection: Binding(
-                        get: { st.videoDecoderMode },
-                        set: { model.store.setVideoDecoderMode(mode: $0) }
-                    )) {
-                        Text(model.loc("player_decoder_hardware")).tag(VideoDecoderMode.hardware)
-                        Text(model.loc("player_decoder_software")).tag(VideoDecoderMode.software)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(model.loc("settings_live_buffer_title"))
+                            .font(DialbirdTheme.font(13, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(
+                                    [
+                                        (LiveBufferProfile.fastZap, "player_buffer_fast_zap"),
+                                        (LiveBufferProfile.normal, "player_buffer_normal"),
+                                        (LiveBufferProfile.large, "player_buffer_large"),
+                                        (LiveBufferProfile.extraLarge, "player_buffer_extra_large"),
+                                    ],
+                                    id: \.1
+                                ) { entry in
+                                    Button {
+                                        model.setLiveBufferProfile(entry.0)
+                                    } label: {
+                                        DialbirdPill(title: model.loc(entry.1), isSelected: st.liveBufferProfile == entry.0)
+                                    }
+                                    .buttonStyle(.dialbirdPillFocus)
+                                }
+                            }
+                        }
                     }
-                    .pickerStyle(.segmented)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(model.loc("settings_timeshift_title"))
+                            .font(DialbirdTheme.font(13, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        Text(model.loc("settings_timeshift_subtitle"))
+                            .font(DialbirdTheme.font(11))
+                            .foregroundStyle(theme.textMuted)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach([0, 30, 120], id: \.self) { sec in
+                                    let label: String = {
+                                        if sec == 0 { return model.loc("common_off") }
+                                        if sec < 60 { return model.loc("common_seconds_short", Int64(sec)) }
+                                        return model.loc("common_minutes_label", Int64(sec / 60))
+                                    }()
+                                    Button {
+                                        model.setLiveTimeshiftSeconds(sec)
+                                    } label: {
+                                        DialbirdPill(title: label, isSelected: Int(st.liveTimeshiftSec) == sec)
+                                    }
+                                    .buttonStyle(.dialbirdPillFocus)
+                                }
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(model.loc("settings_abr_title"))
+                            .font(DialbirdTheme.font(13, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        Picker(model.loc("settings_abr_title"), selection: Binding(
+                            get: { st.abrPolicy },
+                            set: { model.store.setAbrPolicy(policy: $0) }
+                        )) {
+                            Text(model.loc("player_abr_auto")).tag(AbrPolicy.autoAbr)
+                            Text(model.loc("player_abr_force_max")).tag(AbrPolicy.forceMax)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
+                    Divider().overlay(theme.cardDivider)
+
+                    let mvBudget = st.multiViewBudget
+                    let recCap = Int64(model.store.recommendedMultiViewDecoderCap)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(model.loc("settings_mv_cap_title", recCap))
+                            .font(DialbirdTheme.font(13, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        Text(model.loc(
+                            "settings_mv_cap_subtitle",
+                            Int64(mvBudget.sourceConnectionSum),
+                            Int64(mvBudget.deviceDecoderCap),
+                            Int64(mvBudget.maxConcurrentTiles),
+                            model.loc(mvBudget.isMultiViewSupported ? "settings_mv_unlocked" : "settings_mv_requires_two")
+                        ))
+                            .font(DialbirdTheme.font(11))
+                            .foregroundStyle(theme.textMuted)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach([1, 2, 3, 4], id: \.self) { cap in
+                                    Button {
+                                        model.store.setMultiViewDecoderCap(cap: Int32(cap))
+                                    } label: {
+                                        DialbirdPill(
+                                            title: model.loc("settings_mv_decoders_pill", Int64(cap)),
+                                            isSelected: Int(st.multiViewDecoderCap) == cap
+                                        )
+                                    }
+                                    .buttonStyle(.dialbirdPillFocus)
+                                }
+                            }
+                        }
+                    }
+
+                    Toggle(model.loc("settings_mv_smart_scaling_title"), isOn: Binding(
+                        get: { st.multiViewSmartScaling },
+                        set: { model.store.setMultiViewSmartScaling(enabled: $0) }
+                    ))
+                    .foregroundStyle(theme.textPrimary)
+                    Text(model.loc("settings_mv_smart_scaling_subtitle"))
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.textMuted)
+
+                    Divider().overlay(theme.cardDivider)
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -642,49 +980,28 @@ struct SettingsView: View {
                                 } label: {
                                     DialbirdPill(title: "UA: \(preset.label)", isSelected: st.defaultUserAgent == preset.userAgent)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.dialbirdPillFocus)
                             }
                         }
                     }
 
-                    Toggle(model.loc("settings_preview_in_guide_title"), isOn: Binding(
-                        get: { st.previewInGuide },
-                        set: { model.store.setPreviewInGuide(enabled: $0) }
+                    Toggle(model.loc("settings_auto_play_next_title"), isOn: Binding(
+                        get: { st.autoPlayNextEpisode },
+                        set: { model.store.setAutoPlayNextEpisode(enabled: $0) }
                     ))
                     .foregroundStyle(theme.textPrimary)
-                    Text(model.loc("settings_preview_in_guide_subtitle"))
+                    Text(model.loc("settings_auto_play_next_subtitle"))
                         .font(DialbirdTheme.font(11))
                         .foregroundStyle(theme.textMuted)
 
-                    Toggle(model.loc("settings_auto_preview_guide_title"), isOn: Binding(
-                        get: { st.autoPreviewInGuide },
-                        set: { model.store.setAutoPreviewInGuide(enabled: $0) }
+                    Toggle(model.loc("player_stats_for_nerds"), isOn: Binding(
+                        get: { st.showStatsForNerds },
+                        set: { model.store.setShowStatsForNerds(show: $0) }
                     ))
                     .foregroundStyle(theme.textPrimary)
-                    .disabled(!st.previewInGuide)
-                    Text(model.loc("settings_auto_preview_guide_subtitle"))
+                    Text(model.loc("settings_stats_subtitle"))
                         .font(DialbirdTheme.font(11))
                         .foregroundStyle(theme.textMuted)
-
-                    Toggle(model.loc("settings_use_24h_title"), isOn: Binding(
-                        get: { st.use24HourTime },
-                        set: { model.store.setUse24HourTime(use24h: $0) }
-                    ))
-                    .foregroundStyle(theme.textPrimary)
-
-                    Toggle(model.loc("settings_bg_audio_title", fallback: "Background Live Audio"), isOn: Binding(
-                        get: { st.bgAudioEnabled },
-                        set: { model.store.setBgAudioEnabled(enabled: $0) }
-                    ))
-                    .foregroundStyle(theme.textPrimary)
-
-                    Toggle(model.loc("settings_score_alerts_spoiler_safe_title"), isOn: Binding(
-                        get: { st.scoreAlertsSpoilerSafe },
-                        set: { model.store.setScoreAlertsSpoilerSafe(spoilerSafe: $0) }
-                    ))
-                    .foregroundStyle(theme.textPrimary)
-
-                    Divider().overlay(theme.cardDivider)
 
                     Toggle(model.loc("settings_show_format_badges"), isOn: Binding(
                         get: { st.showFormatBadges },
@@ -719,6 +1036,31 @@ struct SettingsView: View {
                     ))
                     .foregroundStyle(theme.textPrimary)
 
+                    #if !os(tvOS)
+                    Toggle(model.loc("settings_bg_audio_title"), isOn: Binding(
+                        get: { st.bgAudioEnabled },
+                        set: { model.store.setBgAudioEnabled(enabled: $0) }
+                    ))
+                    .foregroundStyle(theme.textPrimary)
+                    #endif
+
+                    Toggle(model.loc("settings_score_alerts_title"), isOn: Binding(
+                        get: { st.scoreAlertsEnabled },
+                        set: { model.store.setScoreAlertsEnabled(enabled: $0) }
+                    ))
+                    .foregroundStyle(theme.textPrimary)
+                    Text(model.loc("settings_score_alerts_subtitle"))
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.textMuted)
+
+                    if st.scoreAlertsEnabled {
+                        Toggle(model.loc("settings_score_alerts_spoiler_safe_title"), isOn: Binding(
+                            get: { st.scoreAlertsSpoilerSafe },
+                            set: { model.store.setScoreAlertsSpoilerSafe(spoilerSafe: $0) }
+                        ))
+                        .foregroundStyle(theme.textPrimary)
+                    }
+
                     VStack(alignment: .leading, spacing: 6) {
                         Text(model.loc("settings_rewind_on_resume"))
                             .font(DialbirdTheme.font(13, weight: .semibold))
@@ -734,7 +1076,7 @@ struct SettingsView: View {
                                             isSelected: Int(st.rewindOnResumeSec) == sec
                                         )
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.dialbirdPillFocus)
                                 }
                             }
                         }
@@ -755,13 +1097,22 @@ struct SettingsView: View {
                                             isSelected: Int(st.watchedThresholdPercent) == pct
                                         )
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.dialbirdPillFocus)
                                 }
                             }
                         }
                     }
 
                     Divider().overlay(theme.cardDivider)
+
+                    Toggle(model.loc("settings_strict_https_title"), isOn: Binding(
+                        get: { st.strictHttpsCredentials },
+                        set: { model.store.setStrictHttpsCredentials(enabled: $0) }
+                    ))
+                    .foregroundStyle(theme.textPrimary)
+                    Text(model.loc("settings_strict_https_subtitle"))
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.textMuted)
 
                     Toggle(model.loc("settings_doh_title"), isOn: Binding(
                         get: { st.dohEnabled },
@@ -781,14 +1132,240 @@ struct SettingsView: View {
                         .pickerStyle(.segmented)
                     }
                 }
-                .disabled(st.isKidsModeRestricted)
+                .disabled(st.isMutationRestricted)
 
-                // Network Speed Test & 30s Channel Diagnostics
-                if !st.isKidsModeRestricted {
+                // Audio: Output, Loudness, Sync Offset & Volume Boost
+                settingsCard(model.loc("settings_audio_title")) {
+                    Text(model.loc("settings_audio_subtitle"))
+                        .font(DialbirdTheme.font(12))
+                        .foregroundStyle(theme.textMuted)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(model.loc("settings_audio_output_mode"))
+                            .font(DialbirdTheme.font(13, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        Picker(model.loc("settings_audio_output_mode"), selection: Binding(
+                            get: { st.audioOutputMode },
+                            set: { model.store.setAudioOutputMode(mode: $0) }
+                        )) {
+                            Text(model.loc("player_audio_auto")).tag(AudioOutputMode.auto)
+                            Text(model.loc("player_audio_hdmi_passthrough")).tag(AudioOutputMode.hdmiPassthrough)
+                            Text(model.loc("player_audio_software_pcm")).tag(AudioOutputMode.softwarePcm)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
+                    Toggle(model.loc("settings_stereo_downmix_title"), isOn: Binding(
+                        get: { st.stereoDownmix },
+                        set: { model.store.setStereoDownmix(enabled: $0) }
+                    ))
+                    .foregroundStyle(theme.textPrimary)
+                    Text(model.loc("settings_stereo_downmix_subtitle"))
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.textMuted)
+
+                    let passthrough = st.audioOutputMode == .hdmiPassthrough
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(model.loc("player_loudness_title"))
+                            .font(DialbirdTheme.font(13, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        Text(model.loc(passthrough ? "player_loudness_passthrough_hint" : "settings_loudness_subtitle"))
+                            .font(DialbirdTheme.font(11))
+                            .foregroundStyle(theme.textMuted)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(
+                                    [
+                                        (BroadcastLoudnessMode.off, "player_loudness_off"),
+                                        (BroadcastLoudnessMode.standard, "player_loudness_standard"),
+                                        (BroadcastLoudnessMode.speech, "player_loudness_speech"),
+                                        (BroadcastLoudnessMode.night, "player_loudness_night"),
+                                    ],
+                                    id: \.1
+                                ) { entry in
+                                    Button {
+                                        model.setBroadcastLoudnessMode(entry.0)
+                                    } label: {
+                                        DialbirdPill(title: model.loc(entry.1), isSelected: st.broadcastLoudnessMode == entry.0)
+                                    }
+                                    .buttonStyle(.dialbirdPillFocus)
+                                    .disabled(passthrough)
+                                }
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(model.loc("settings_global_audio_offset", Int64(st.audioSyncOffsetMs)))
+                            .font(DialbirdTheme.font(13, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach([-200, -100, -50, 0, 50, 100, 200], id: \.self) { ms in
+                                    let label = ms > 0
+                                        ? model.loc("common_ms_plus_short", Int64(ms))
+                                        : model.loc("common_ms_short", Int64(ms))
+                                    Button {
+                                        model.setAudioSyncOffsetMs(ms)
+                                    } label: {
+                                        DialbirdPill(title: label, isSelected: Int(st.audioSyncOffsetMs) == ms)
+                                    }
+                                    .buttonStyle(.dialbirdPillFocus)
+                                }
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(model.loc("player_audio_boost_title"))
+                                .font(DialbirdTheme.font(14, weight: .semibold))
+                                .foregroundStyle(theme.textPrimary)
+                            Spacer()
+                            Text("\(st.audioGainPercent)%")
+                                .font(DialbirdTheme.font(13, weight: .bold))
+                                .foregroundStyle(theme.accentText)
+                        }
+                        #if os(tvOS)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach([100, 125, 150, 175, 200], id: \.self) { pct in
+                                    Button {
+                                        model.setAudioGainPercent(pct)
+                                    } label: {
+                                        DialbirdPill(title: "\(pct)%", isSelected: Int(st.audioGainPercent) == pct)
+                                    }
+                                    .buttonStyle(.dialbirdPillFocus)
+                                }
+                            }
+                        }
+                        #else
+                        Slider(
+                            value: Binding(
+                                get: { Double(st.audioGainPercent) },
+                                set: { model.setAudioGainPercent(Int($0.rounded())) }
+                            ),
+                            in: 100...200,
+                            step: 5
+                        )
+                        .tint(theme.accent)
+                        #endif
+                    }
+                }
+                .disabled(st.isMutationRestricted)
+
+                // Guide, Remote & Timezone Override
+                settingsCard(model.loc("settings_guide_tz_mv_title")) {
+                    Text(model.loc("settings_guide_tz_mv_subtitle"))
+                        .font(DialbirdTheme.font(12))
+                        .foregroundStyle(theme.textMuted)
+
+                    Toggle(model.loc("settings_preview_in_guide_title"), isOn: Binding(
+                        get: { st.previewInGuide },
+                        set: { model.store.setPreviewInGuide(enabled: $0) }
+                    ))
+                    .foregroundStyle(theme.textPrimary)
+                    Text(model.loc("settings_preview_in_guide_subtitle"))
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.textMuted)
+
+                    Toggle(model.loc("settings_auto_preview_guide_title"), isOn: Binding(
+                        get: { st.autoPreviewInGuide },
+                        set: { model.store.setAutoPreviewInGuide(enabled: $0) }
+                    ))
+                    .foregroundStyle(theme.textPrimary)
+                    .disabled(!st.previewInGuide)
+                    Text(model.loc("settings_auto_preview_guide_subtitle"))
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.textMuted)
+
+                    Toggle(model.loc("settings_corner_clock_title"), isOn: Binding(
+                        get: { st.showCornerClock },
+                        set: { model.store.setShowCornerClock(enabled: $0) }
+                    ))
+                    .foregroundStyle(theme.textPrimary)
+                    Text(model.loc("settings_corner_clock_subtitle"))
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.textMuted)
+
+                    Toggle(model.loc("settings_invert_zap_title"), isOn: Binding(
+                        get: { st.invertChannelUpDown },
+                        set: { model.store.setInvertChannelUpDown(enabled: $0) }
+                    ))
+                    .foregroundStyle(theme.textPrimary)
+                    Text(model.loc("settings_invert_zap_subtitle"))
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.textMuted)
+
+                    Toggle(model.loc("settings_use_24h_title"), isOn: Binding(
+                        get: { st.use24HourTime },
+                        set: { model.setUse24HourTime($0) }
+                    ))
+                    .foregroundStyle(theme.textPrimary)
+
+                    let activeTz = DialbirdTimeFormatter.resolvedTimeZone(
+                        useDeviceLocal: st.useDeviceLocalTimezone,
+                        manualId: st.manualTimezoneId
+                    )
+                    Toggle(model.loc("settings_use_device_tz_title"), isOn: Binding(
+                        get: { st.useDeviceLocalTimezone },
+                        set: { model.setUseDeviceLocalTimezone($0) }
+                    ))
+                    .foregroundStyle(theme.textPrimary)
+                    Text(
+                        st.useDeviceLocalTimezone
+                            ? model.loc("settings_using_device_tz", activeTz.identifier)
+                            : model.loc("settings_using_manual_tz", st.manualTimezoneId.isEmpty ? activeTz.identifier : st.manualTimezoneId)
+                    )
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.textMuted)
+
+                    if !st.useDeviceLocalTimezone {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(model.loc("settings_manual_tz_override"))
+                                .font(DialbirdTheme.font(13, weight: .semibold))
+                                .foregroundStyle(theme.textPrimary)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(Self.manualTimezones, id: \.id) { tz in
+                                        Button {
+                                            model.setManualTimezoneId(tz.id)
+                                        } label: {
+                                            DialbirdPill(title: model.loc(tz.key), isSelected: st.manualTimezoneId == tz.id)
+                                        }
+                                        .buttonStyle(.dialbirdPillFocus)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Toggle(model.loc("settings_auto_resume_title"), isOn: Binding(
+                        get: { st.autoResumeLastChannel },
+                        set: { model.store.setAutoResumeLastChannel(enabled: $0) }
+                    ))
+                    .foregroundStyle(theme.textPrimary)
+                    Text(model.loc("settings_auto_resume_subtitle"))
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.textMuted)
+
+                    Toggle(model.loc("settings_show_offline_title"), isOn: Binding(
+                        get: { st.showUnhealthyFeeds },
+                        set: { model.store.setShowUnhealthyFeeds(show: $0) }
+                    ))
+                    .foregroundStyle(theme.textPrimary)
+                    Text(model.loc("settings_show_offline_subtitle"))
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.textMuted)
+                }
+                .disabled(st.isMutationRestricted)
+
+                // Provider Health, Network Speed Test & 30s Channel Diagnostics
+                if !st.isMutationRestricted {
                     diagnosticsCard(st)
                 }
 
-                // Security, Clone & Backup
+                // Security, Demo Mode, Clone & Backup
                 settingsCard(model.loc("parental_card_title")) {
                     actionRow(
                         title: model.loc("parental_card_title"),
@@ -810,11 +1387,29 @@ struct SettingsView: View {
                     }
                     .disabled(st.isMutationRestricted)
 
+                    if !st.isMutationRestricted && !st.isProfileSelectionRequired {
+                        Divider().overlay(theme.cardDivider)
+
+                        actionRow(
+                            title: model.loc("demo_title"),
+                            subtitle: model.loc("demo_info"),
+                            button: model.loc("demo_try")
+                        ) { showDemoSheet = true }
+
+                        Divider().overlay(theme.cardDivider)
+
+                        actionRow(
+                            title: model.loc("settings_personalization_title"),
+                            subtitle: model.loc("settings_personalization_subtitle"),
+                            button: model.loc("settings_rerun_wizard")
+                        ) { model.store.openOnboardingWizard(startStep: 0) }
+                    }
+
                     Divider().overlay(theme.cardDivider)
 
                     actionRow(
                         title: model.loc("settings_licenses_title"),
-                        subtitle: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.4.1") · MPVKit (LGPL), AMSMB2 (MIT/LGPL), KMP",
+                        subtitle: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.5.4") · MPVKit (LGPL), AMSMB2 (MIT/LGPL), KMP",
                         button: model.loc("settings_licenses_view_text")
                     ) { showLicensesSheet = true }
                 }
@@ -845,6 +1440,11 @@ struct SettingsView: View {
         .sheet(isPresented: $showProfilesManageSheet) { ProfilePickerSheet(initialManageMode: true) }
         .sheet(isPresented: $showUserSyncSheet) { UserSyncSheet() }
         .sheet(isPresented: $showTmdbSheet) { TmdbSettingsSheet() }
+        .sheet(isPresented: $showProviderHealthSheet) { ProviderHealthSheet() }
+        .sheet(isPresented: $showChannelGroupingSheet) { ChannelGroupingSheet() }
+        .fullScreenCover(isPresented: $showDemoSheet) {
+            DialbirdLocalDemoView(onExit: { showDemoSheet = false })
+        }
         .alert(model.loc("settings_plex_disconnect_title"), isPresented: $showPlexDisconnectConfirm) {
             Button(model.loc("settings_plex_disconnect_btn"), role: .destructive) {
                 model.disconnectPlex()
@@ -870,6 +1470,9 @@ struct SettingsView: View {
             showUserSyncSheet = false
             showTmdbSheet = false
             showCountrySheet = false
+            showProviderHealthSheet = false
+            showChannelGroupingSheet = false
+            showDemoSheet = false
         }
         if !st.parent.enabled && st.isKidsModeRestricted {
             showParentalSheet = false
@@ -904,6 +1507,44 @@ struct SettingsView: View {
         }()
 
         settingsCard(model.loc("settings_diagnostics_title")) {
+            let enabledSources = st.sources.filter { $0.enabled }
+            if !enabledSources.isEmpty {
+                let failingCount = enabledSources.filter { src in
+                    let g = st.guideHealthBySource[src.id]
+                    let gErr = g?.lastGuideError.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let pErr = src.lastSyncError.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return !pErr.isEmpty || !gErr.isEmpty
+                }.count
+                let guideSummary: String = {
+                    if failingCount > 0 {
+                        return "\(model.loc("provider_health_sync_error")) · \(model.loc("provider_health_programs")) \(st.guideHealth.totalGuideProgramsKept)"
+                    }
+                    return "\(enabledSources.count) · \(model.loc("provider_health_programs")) \(st.guideHealth.totalGuideProgramsKept)"
+                }()
+
+                actionRow(
+                    title: model.loc("provider_health_title"),
+                    subtitle: guideSummary,
+                    button: model.loc("common_options")
+                ) { showProviderHealthSheet = true }
+
+                HStack(spacing: 10) {
+                    Button(model.loc(st.isSyncing ? "common_syncing" : "settings_refresh_epg_only_btn")) {
+                        model.store.syncEpgOnlyNow()
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(st.isSyncing)
+
+                    Button(model.loc(st.isSyncing ? "common_syncing" : "settings_sync_all")) {
+                        model.store.syncAllSources()
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(st.isSyncing)
+                }
+
+                Divider().overlay(theme.cardDivider)
+            }
+
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text(model.loc("settings_speed_test_title"))
@@ -1065,16 +1706,26 @@ struct SourcesManagerSheet: View {
     @State private var userAgentField = ""
     @State private var dispatcharrProfileField = ""
     @State private var dispatcharrTokenField = ""
+    @State private var exportHeaderNameField = ""
+    @State private var exportHeaderValueField = ""
+    @State private var sharedConnectionAccountField = ""
+    @State private var manualExpiryDateField = ""
+    @State private var includeUnmatchedGroups = false
+    @State private var includeSportsReplayVod = true
+    @State private var saveError: String?
+    @State private var isSaving = false
     @State private var editingId: String?
     @State private var editingSource: PlaylistSourceEntity?
     @State private var editingSecrets: SourceSecrets?
     @State private var groupEditSourceId: String?
+    @State private var groupEditSourceName = ""
     @State private var availableGroups: [SourceGroupSummary] = []
     @State private var selectedGroups: Set<String> = []
     @State private var loadingGroups = false
 
     var body: some View {
         let sourcesTitle = model.pluralLoc("sources", count: model.uiState.sources.count)
+        let restricted = model.uiState.isMutationRestricted
         NavigationStack {
             List {
                 Section(sourcesTitle) {
@@ -1085,42 +1736,57 @@ struct SourcesManagerSheet: View {
                                 Spacer()
                                 Text(src.sourceType).font(.caption).foregroundStyle(.secondary)
                             }
+                            if !src.lastSyncError.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Text(src.lastSyncError)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                                    .lineLimit(3)
+                            }
                             HStack(spacing: 10) {
                                 Button(model.loc("common_edit")) {
                                     beginEditing(src)
                                 }
                                 .buttonStyle(.bordered)
+                                .disabled(restricted)
                                 Button(src.enabled ? model.loc("common_hide") : model.loc("common_show")) {
+                                    guard !model.uiState.isMutationRestricted else { return }
                                     model.store.toggleSourceEnabled(source: src, enabled: !src.enabled)
                                 }
                                 .buttonStyle(.bordered)
+                                .disabled(restricted)
                                 Button(model.loc("source_groups_filter_btn")) {
                                     openGroupFilter(src)
                                 }
                                 .buttonStyle(.bordered)
+                                .disabled(restricted)
                                 Button(model.loc("common_delete"), role: .destructive) {
+                                    guard !model.uiState.isMutationRestricted else { return }
                                     if editingId == src.id {
                                         resetEditor()
                                     }
                                     model.store.deleteSource(sourceId: src.id)
                                 }
                                 .buttonStyle(.bordered)
+                                .disabled(restricted)
                             }
                         }
                     }
                 }
 
                 if groupEditSourceId != nil {
-                    Section(model.loc("source_groups_dialog_title")) {
+                    Section(model.loc("source_groups_dialog_title", groupEditSourceName)) {
                         if loadingGroups {
                             ProgressView()
                         } else {
                             Button(model.loc("source_groups_import_all")) {
+                                guard !model.uiState.isMutationRestricted else { return }
                                 if let gid = groupEditSourceId {
                                     model.store.updateSourceIncludedGroups(sourceId: gid, selectedGroups: [])
                                 }
                                 groupEditSourceId = nil
+                                groupEditSourceName = ""
                             }
+                            .disabled(restricted)
                             ForEach(availableGroups, id: \.groupName) { grp in
                                 let chosen = selectedGroups.contains(grp.groupName)
                                 Button {
@@ -1132,14 +1798,18 @@ struct SourcesManagerSheet: View {
                                         if chosen { Image(systemName: "checkmark") }
                                     }
                                 }
+                                .disabled(restricted)
                             }
                             Button(model.loc("source_groups_save_sync")) {
+                                guard !model.uiState.isMutationRestricted else { return }
                                 if let gid = groupEditSourceId {
                                     model.store.updateSourceIncludedGroups(sourceId: gid, selectedGroups: Array(selectedGroups))
                                 }
                                 groupEditSourceId = nil
+                                groupEditSourceName = ""
                             }
                             .buttonStyle(.borderedProminent)
+                            .disabled(restricted)
                         }
                     }
                 }
@@ -1179,6 +1849,10 @@ struct SourcesManagerSheet: View {
                         TextField(model.loc("source_dispatcharr_profile_label"), text: $dispatcharrProfileField).autocorrectionDisabled()
                         SecureField(model.loc("source_dispatcharr_api_token_label"), text: $dispatcharrTokenField)
                     }
+                    if type == .m3uPlaylist || type == .dispatcharr {
+                        TextField(model.loc("source_header_name_label"), text: $exportHeaderNameField).autocorrectionDisabled()
+                        SecureField(model.loc("source_header_value_label"), text: $exportHeaderValueField)
+                    }
                     TextField(model.loc("source_field_epg_url"), text: $epgUrlField).autocorrectionDisabled()
                     TextField(model.loc("source_epg_offset_label"), text: $epgOffsetField)
                     #if os(tvOS)
@@ -1197,24 +1871,89 @@ struct SourcesManagerSheet: View {
                     #else
                     Stepper("\(model.loc("source_field_max_connections")): \(maxConnections)", value: $maxConnections, in: 1...16)
                     #endif
-                    Picker(model.loc("source_classification_mode_label"), selection: $classificationMode) {
-                        Text(model.loc("source_mode_smart_classifier")).tag(ClassificationMode.rawProviderSmartFilter)
-                        Text(model.loc("source_mode_playlist_groups")).tag(ClassificationMode.curatedPassthrough)
+                    TextField(model.loc("source_shared_conn_label"), text: $sharedConnectionAccountField).autocorrectionDisabled()
+                    Text(model.loc("source_shared_conn_hint"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if type != .dispatcharr {
+                        Picker(model.loc("source_classification_mode_label"), selection: $classificationMode) {
+                            Text(model.loc("source_mode_smart_classifier")).tag(ClassificationMode.rawProviderSmartFilter)
+                            Text(model.loc("source_mode_playlist_groups")).tag(ClassificationMode.curatedPassthrough)
+                        }
+                        if classificationMode == .rawProviderSmartFilter {
+                            Toggle(model.loc("source_other_groups_title"), isOn: $includeUnmatchedGroups)
+                            Text(model.loc("source_other_groups_sub"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Toggle(model.loc("source_sports_replays_title"), isOn: $includeSportsReplayVod)
+                        Text(model.loc(type == .m3uPlaylist ? "source_sports_replays_m3u_sub" : "source_sports_replays_provider_sub"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(model.loc("source_expiry_date_label"))
+                            .font(.subheadline)
+                        TextField(model.loc("source_expiry_date_placeholder"), text: $manualExpiryDateField)
+                            .autocorrectionDisabled()
+                        Text(model.loc("source_expiry_date_hint"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                Button(model.loc("source_expiry_preset_30d")) {
+                                    applyExpiryPreset(days: 30, months: 0, years: 0)
+                                }
+                                .buttonStyle(.bordered)
+                                Button(model.loc("source_expiry_preset_90d")) {
+                                    applyExpiryPreset(days: 90, months: 0, years: 0)
+                                }
+                                .buttonStyle(.bordered)
+                                Button(model.loc("source_expiry_preset_6m")) {
+                                    applyExpiryPreset(days: 0, months: 6, years: 0)
+                                }
+                                .buttonStyle(.bordered)
+                                Button(model.loc("source_expiry_preset_1y")) {
+                                    applyExpiryPreset(days: 0, months: 0, years: 1)
+                                }
+                                .buttonStyle(.bordered)
+                                if !manualExpiryDateField.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Button(model.loc("common_clear")) {
+                                        manualExpiryDateField = ""
+                                        saveError = nil
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                            }
+                        }
+                    }
+
                     TextField(model.loc("source_ua_override_label"), text: $userAgentField).autocorrectionDisabled()
+
+                    if let err = saveError, !err.isEmpty {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+
                     HStack {
-                        Button(model.loc("source_save_and_sync")) {
+                        Button(model.loc(isSaving ? "source_saving" : "source_save_and_sync")) {
                             saveSource()
                         }
                         .buttonStyle(.borderedProminent)
+                        .disabled(isSaving || restricted)
                         if editingId != nil {
                             Button(model.loc("common_cancel")) {
                                 resetEditor()
                             }
                             .buttonStyle(.bordered)
+                            .disabled(isSaving)
                         }
                     }
                 }
+                .disabled(restricted)
             }
             .navigationTitle(sourcesTitle)
             .toolbar {
@@ -1234,12 +1973,70 @@ struct SourcesManagerSheet: View {
         }
     }
 
+    private var activeEditorTimeZone: TimeZone {
+        DialbirdTimeFormatter.resolvedTimeZone(
+            useDeviceLocal: model.uiState.useDeviceLocalTimezone,
+            manualId: model.uiState.manualTimezoneId
+        )
+    }
+
+    private func formatExpiryIsoDate(_ epochSec: Int64?) -> String {
+        guard let epochSec, epochSec > 0 else { return "" }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = activeEditorTimeZone
+        let comps = cal.dateComponents([.year, .month, .day], from: Date(timeIntervalSince1970: TimeInterval(epochSec)))
+        guard let y = comps.year, let m = comps.month, let d = comps.day else { return "" }
+        return String(format: "%04lld-%02lld-%02lld", Int64(y), Int64(m), Int64(d))
+    }
+
+    private func parseExpiryIsoDate(_ raw: String) -> Int64? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
+              let year = Int(parts[0]), (2000...2100).contains(year),
+              let month = Int(parts[1]), (1...12).contains(month),
+              let day = Int(parts[2]), (1...31).contains(day) else {
+            return nil
+        }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = activeEditorTimeZone
+        var comps = DateComponents()
+        comps.calendar = cal
+        comps.timeZone = activeEditorTimeZone
+        comps.year = year
+        comps.month = month
+        comps.day = day
+        comps.hour = 23
+        comps.minute = 59
+        comps.second = 59
+        guard let date = cal.date(from: comps) else { return nil }
+        let check = cal.dateComponents([.year, .month, .day], from: date)
+        guard check.year == year, check.month == month, check.day == day else { return nil }
+        return Int64(date.timeIntervalSince1970)
+    }
+
+    private func applyExpiryPreset(days: Int, months: Int, years: Int) {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = activeEditorTimeZone
+        var delta = DateComponents()
+        delta.day = days
+        delta.month = months
+        delta.year = years
+        guard let target = cal.date(byAdding: delta, to: Date()) else { return }
+        let comps = cal.dateComponents([.year, .month, .day], from: target)
+        guard let y = comps.year, let m = comps.month, let d = comps.day else { return }
+        manualExpiryDateField = String(format: "%04lld-%02lld-%02lld", Int64(y), Int64(m), Int64(d))
+        saveError = nil
+    }
+
     private func beginEditing(_ src: PlaylistSourceEntity) {
         guard !model.uiState.isMutationRestricted else { return }
         let sec = model.container.secretStore.getSecrets(sourceId: src.id)
         editingId = src.id
         editingSource = src
         editingSecrets = sec
+        saveError = nil
         name = src.name
         type = SourceType.companion.fromString(raw: src.sourceType)
         classificationMode = ClassificationMode.companion.fromString(raw: src.classificationMode)
@@ -1252,6 +2049,12 @@ struct SourcesManagerSheet: View {
         fallbackUrlsModified = false
         dispatcharrProfileField = sec.dispatcharrProfile
         dispatcharrTokenField = sec.dispatcharrApiToken
+        exportHeaderNameField = sec.exportHeaderName
+        exportHeaderValueField = sec.exportHeaderValue
+        sharedConnectionAccountField = sec.sharedConnectionAccount
+        manualExpiryDateField = formatExpiryIsoDate(src.manualExpiryEpochSec?.int64Value)
+        includeUnmatchedGroups = src.includeUnmatchedGroups
+        includeSportsReplayVod = src.includeSportsReplayVod
         switch type {
         case .m3uPlaylist:
             urlField = sec.playlistUrl
@@ -1287,6 +2090,8 @@ struct SourcesManagerSheet: View {
         editingId = nil
         editingSource = nil
         editingSecrets = nil
+        saveError = nil
+        isSaving = false
         name = ""
         urlField = ""
         backupUrlField = ""
@@ -1301,10 +2106,18 @@ struct SourcesManagerSheet: View {
         userAgentField = ""
         dispatcharrProfileField = ""
         dispatcharrTokenField = ""
+        exportHeaderNameField = ""
+        exportHeaderValueField = ""
+        sharedConnectionAccountField = ""
+        manualExpiryDateField = ""
+        includeUnmatchedGroups = false
+        includeSportsReplayVod = true
     }
 
     private func openGroupFilter(_ src: PlaylistSourceEntity) {
+        guard !model.uiState.isMutationRestricted else { return }
         groupEditSourceId = src.id
+        groupEditSourceName = src.name
         selectedGroups = Set(SourceGroupFilter.shared.parseDisplayGroups(includedGroupsJson: src.includedGroupsJson))
         loadingGroups = true
         Task {
@@ -1319,26 +2132,73 @@ struct SourcesManagerSheet: View {
     }
 
     private func saveSource() {
+        guard !model.uiState.isMutationRestricted else {
+            saveError = model.loc("parental_access_required")
+            return
+        }
+        guard !isSaving else { return }
+
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanUrl = urlField.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanEpgUrl = epgUrlField.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanHeaderName = exportHeaderNameField.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sanitizedHeaderValue = StreamUrlResolver.shared.sanitizeHeaderValue(rawValue: exportHeaderValueField)
+        let trimmedOffset = epgOffsetField.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedExpiry = manualExpiryDateField.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if (type == .m3uPlaylist || type == .xtream) && !StreamUrlResolver.shared.isSafeHttpUrl(url: cleanUrl) {
+            saveError = model.loc("source_err_m3u_url")
+            return
+        }
+        if !cleanEpgUrl.isEmpty && !StreamUrlResolver.shared.isSafeHttpUrl(url: cleanEpgUrl) {
+            saveError = model.loc("source_err_xmltv_http")
+            return
+        }
+        if type == .m3uPlaylist || type == .dispatcharr {
+            if !exportHeaderValueField.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && sanitizedHeaderValue.isEmpty {
+                saveError = model.loc("source_err_header_value")
+                return
+            }
+            if !cleanHeaderName.isEmpty && !StreamUrlResolver.shared.isValidCustomHeaderName(rawName: cleanHeaderName) {
+                saveError = model.loc("source_err_header_name")
+                return
+            }
+        }
+        if !trimmedOffset.isEmpty {
+            guard let parsedOffset = Int(trimmedOffset), (-720...720).contains(parsedOffset) else {
+                saveError = model.loc("source_err_epg_offset")
+                return
+            }
+        }
+        var parsedExpiry: KotlinLong? = nil
+        if !trimmedExpiry.isEmpty {
+            guard let epochSec = parseExpiryIsoDate(trimmedExpiry) else {
+                saveError = model.loc("source_err_expiry_date")
+                return
+            }
+            parsedExpiry = KotlinLong(value: epochSec)
+        }
+
         let id = editingId ?? UUID().uuidString.lowercased()
         let prev = editingSource
         let prevSec = editingSecrets
         let clampedOffset = Self.parseClampedEpgOffsetMinutes(epgOffsetField)
+        let isDispatcharr = type == .dispatcharr
         let src = AppleModelBuilders.shared.makePlaylistSource(
             id: id,
-            name: name.isEmpty ? type.name : name,
+            name: trimmedName.isEmpty ? type.name : trimmedName,
             sourceType: type.name,
-            classificationMode: classificationMode.name,
+            classificationMode: isDispatcharr ? ClassificationMode.curatedPassthrough.name : classificationMode.name,
             priority: prev?.priority ?? Int32(model.uiState.sources.count),
             maxConnections: Int32(max(1, maxConnections)),
-            includeUnmatchedGroups: prev?.includeUnmatchedGroups ?? false,
-            includeSportsReplayVod: prev?.includeSportsReplayVod ?? true,
+            includeUnmatchedGroups: isDispatcharr ? true : includeUnmatchedGroups,
+            includeSportsReplayVod: isDispatcharr ? false : includeSportsReplayVod,
             userAgent: userAgentField.trimmingCharacters(in: .whitespacesAndNewlines),
             epgOffsetMinutes: clampedOffset,
             enabled: prev?.enabled ?? true,
-            includedGroupsJson: prev?.includedGroupsJson,
-            manualExpiryEpochSec: prev?.manualExpiryEpochSec
+            includedGroupsJson: isDispatcharr ? nil : prev?.includedGroupsJson,
+            manualExpiryEpochSec: parsedExpiry
         )
-        let cleanUrl = urlField.trimmingCharacters(in: .whitespacesAndNewlines)
         let previousXtream = prev?.sourceType == SourceType.xtream.name ? prevSec : nil
         let xtreamEndpoints = type == .xtream ? StreamUrlResolver.shared.resolveXtreamEditorEndpoints(
             previous: previousXtream,
@@ -1350,10 +2210,10 @@ struct SourcesManagerSheet: View {
                 ? StreamUrlResolver.shared.parseXtreamEditorFallbackUrls(text: fallbackUrlsField)
                 : previousXtream?.xtreamFallbackBaseUrls ?? []
         ) : nil
-        let sameTypeAsPrev = prev?.sourceType == type.name
+        let allowExportHeaders = type == .m3uPlaylist || type == .dispatcharr
         let secrets = AppleModelBuilders.shared.makeSourceSecrets(
             playlistUrl: type == .m3uPlaylist ? cleanUrl : "",
-            epgUrl: epgUrlField.trimmingCharacters(in: .whitespacesAndNewlines),
+            epgUrl: cleanEpgUrl,
             xtreamBaseUrl: xtreamEndpoints?.primaryBaseUrl ?? "",
             xtreamBackupBaseUrl: xtreamEndpoints?.backupBaseUrl ?? "",
             xtreamUsername: type == .xtream ? userField : "",
@@ -1368,14 +2228,27 @@ struct SourcesManagerSheet: View {
             dispatcharrApiUsername: type == .dispatcharr ? userField : "",
             dispatcharrApiPassword: type == .dispatcharr ? passField : "",
             dispatcharrApiToken: type == .dispatcharr ? dispatcharrTokenField.trimmingCharacters(in: .whitespacesAndNewlines) : "",
-            exportHeaderName: sameTypeAsPrev ? (prevSec?.exportHeaderName ?? "") : "",
-            exportHeaderValue: sameTypeAsPrev ? (prevSec?.exportHeaderValue ?? "") : "",
+            exportHeaderName: allowExportHeaders ? cleanHeaderName : "",
+            exportHeaderValue: allowExportHeaders ? sanitizedHeaderValue : "",
             configuredMaxConnections: KotlinInt(value: Int32(max(1, maxConnections))),
-            sharedConnectionAccount: prevSec?.sharedConnectionAccount ?? "",
+            sharedConnectionAccount: sharedConnectionAccountField.trimmingCharacters(in: .whitespacesAndNewlines),
             xtreamFallbackBaseUrls: xtreamEndpoints?.fallbackBaseUrls ?? []
         )
-        model.store.saveSourceAndSync(source: src, secrets: secrets) { _ in KotlinUnit() }
-        resetEditor()
+        saveError = nil
+        isSaving = true
+        model.store.saveSourceAndSync(source: src, secrets: secrets) { saved in
+            let ok = dialbirdUnwrapBool(saved)
+            Task { @MainActor in
+                isSaving = false
+                if ok {
+                    saveError = nil
+                    resetEditor()
+                } else {
+                    saveError = model.loc("source_err_save_failed")
+                }
+            }
+            return KotlinUnit()
+        }
     }
 }
 
@@ -1524,6 +2397,8 @@ private struct CompanionPairingSheet: View {
     @State private var status = ""
     @State private var busy = false
     @State private var scanTask: Task<Void, Never>? = nil
+    @State private var probeTask: Task<Void, Never>? = nil
+    @State private var pairTask: Task<Void, Never>? = nil
 
     var body: some View {
         NavigationStack {
@@ -1588,12 +2463,22 @@ private struct CompanionPairingSheet: View {
                             status = model.loc("parental_access_required")
                             return
                         }
+                        probeTask?.cancel()
                         busy = true
-                        Task {
+                        probeTask = Task {
                             do {
-                                fingerprint = try await model.companionClient.probe(host: host, port: Int(port) ?? 44789)
-                                status = fingerprint
+                                let probed = try await model.companionClient.probe(host: host, port: Int(port) ?? 44789)
+                                guard !Task.isCancelled else {
+                                    busy = false
+                                    return
+                                }
+                                fingerprint = probed
+                                status = probed
                             } catch {
+                                guard !Task.isCancelled else {
+                                    busy = false
+                                    return
+                                }
                                 status = error.localizedDescription
                             }
                             busy = false
@@ -1607,8 +2492,9 @@ private struct CompanionPairingSheet: View {
                             status = model.loc("parental_access_required")
                             return
                         }
+                        pairTask?.cancel()
                         busy = true
-                        Task {
+                        pairTask = Task {
                             do {
                                 _ = try await model.companionClient.pair(
                                     host: host,
@@ -1617,12 +2503,21 @@ private struct CompanionPairingSheet: View {
                                     expectedFingerprint: fingerprint,
                                     friendlyName: friendlyName
                                 )
+                                guard !Task.isCancelled else {
+                                    busy = false
+                                    return
+                                }
                                 model.refreshCompanionStatus()
+                                busy = false
                                 dismiss()
                             } catch {
+                                guard !Task.isCancelled else {
+                                    busy = false
+                                    return
+                                }
                                 status = error.localizedDescription
+                                busy = false
                             }
-                            busy = false
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -1641,6 +2536,10 @@ private struct CompanionPairingSheet: View {
             .onDisappear {
                 scanTask?.cancel()
                 scanTask = nil
+                probeTask?.cancel()
+                probeTask = nil
+                pairTask?.cancel()
+                pairTask = nil
                 busy = false
             }
         }
@@ -1701,6 +2600,47 @@ private struct ParentalSheet: View {
                                 )
                             }
                         ))
+                        // D-44: content limits enforced by ParentalGate while locked.
+                        Toggle(model.loc("parental_block_adult_title"), isOn: Binding(
+                            get: { p.blockAdult },
+                            set: { val in
+                                model.store.changeParentRules(
+                                    rules: ParentRules(
+                                        enabled: p.enabled,
+                                        unlocked: p.unlocked,
+                                        channels: p.channels,
+                                        groups: p.groups,
+                                        lockReplays: p.lockReplays,
+                                        blockAdult: val,
+                                        maxRating: p.maxRating
+                                    )
+                                )
+                            }
+                        ))
+                        Text(model.loc("parental_block_adult_sub")).font(.caption).foregroundStyle(.secondary)
+                        Picker(model.loc("parental_max_rating_title"), selection: Binding<String>(
+                            get: { ParentalGate.shared.normalizeMaxRatingChoice(raw: p.maxRating) ?? "" },
+                            set: { val in
+                                model.store.changeParentRules(
+                                    rules: ParentRules(
+                                        enabled: p.enabled,
+                                        unlocked: p.unlocked,
+                                        channels: p.channels,
+                                        groups: p.groups,
+                                        lockReplays: p.lockReplays,
+                                        blockAdult: p.blockAdult,
+                                        maxRating: val.isEmpty ? nil : val
+                                    )
+                                )
+                            }
+                        )) {
+                            Text(model.loc("parental_max_rating_off")).tag("")
+                            Text("G / TV-G").tag("G")
+                            Text("PG / TV-PG").tag("PG")
+                            Text("PG-13 / TV-14").tag("PG-13")
+                            Text("R / TV-MA").tag("R")
+                        }
+                        Text(model.loc("parental_max_rating_sub")).font(.caption).foregroundStyle(.secondary)
                         Button(model.loc("parental_lock_now")) {
                             model.store.lockParentalControls()
                             dismiss()
@@ -1809,39 +2749,67 @@ private struct BackupAndCloneSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var includeCreds = false
-    @State private var passphrase = ""
+    @State private var exportPassphrase = ""
+    @State private var restorePassphrase = ""
     @State private var backupText = ""
     @State private var status = ""
 
     var body: some View {
+        let restricted = model.uiState.isMutationRestricted
         NavigationStack {
             Form {
-                Section(model.loc("settings_backup_title")) {
+                Section(model.loc("settings_backup_export_settings")) {
                     Toggle(model.loc("settings_backup_export_creds"), isOn: $includeCreds)
+                        .disabled(restricted)
                     if includeCreds {
-                        SecureField(model.loc("settings_backup_passphrase_label"), text: $passphrase)
+                        SecureField(model.loc("settings_backup_passphrase_label"), text: $exportPassphrase)
+                            .disabled(restricted)
                     }
                     Button(model.loc("settings_backup_export_settings")) {
+                        guard !model.uiState.isMutationRestricted else {
+                            status = model.loc("parental_access_required")
+                            return
+                        }
                         Task {
                             do {
-                                backupText = try await model.store.exportBackupJson(includeCredentials: includeCreds, passphrase: passphrase.isEmpty ? nil : passphrase)
+                                backupText = try await model.store.exportBackupJson(
+                                    includeCredentials: includeCreds,
+                                    passphrase: exportPassphrase.isEmpty ? nil : exportPassphrase
+                                )
                                 status = model.loc("settings_backup_exported")
                             } catch {
                                 status = error.localizedDescription
                             }
                         }
                     }
+                    .disabled(restricted)
+                }
+
+                Section(model.loc("settings_backup_restore_action")) {
                     #if !os(tvOS)
                     TextEditor(text: $backupText).frame(minHeight: 120)
                     #else
                     TextField(model.loc("settings_backup_json_label"), text: $backupText)
                     #endif
-                    Button(model.loc("settings_backup_restore_btn")) {
+                    // Always expose a dedicated Restore passphrase field regardless of the Export toggle
+                    // so encrypted backups can always be decrypted on restore (VP1-APP-10).
+                    SecureField(model.loc("settings_backup_passphrase_label"), text: $restorePassphrase)
+                        .disabled(restricted)
+                    Button(model.loc("settings_backup_restore_action")) {
+                        guard !model.uiState.isMutationRestricted else {
+                            status = model.loc("parental_access_required")
+                            return
+                        }
+                        let trimmedJson = backupText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmedJson.isEmpty else {
+                            status = model.loc("settings_backup_paste_first")
+                            return
+                        }
                         Task {
                             do {
                                 status = try await model.store.importBackupJson(
-                                    rawJson: backupText,
-                                    passphrase: passphrase.isEmpty ? nil : passphrase,
+                                    rawJson: trimmedJson,
+                                    passphrase: restorePassphrase.isEmpty ? nil : restorePassphrase,
                                     allowPlaintextCredentials: false
                                 )
                             } catch {
@@ -1849,6 +2817,8 @@ private struct BackupAndCloneSheet: View {
                             }
                         }
                     }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(restricted)
                     if !status.isEmpty {
                         Text(status).font(.caption).foregroundStyle(.secondary)
                     }
@@ -2041,7 +3011,7 @@ struct LicensesSheet: View {
                             .multilineTextAlignment(.leading)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdFocus(cornerRadius: 8, focusedScale: 1.01))
                     #else
                     Text(model.loc("settings_licenses_intro"))
                         .font(.subheadline)
@@ -2055,7 +3025,7 @@ struct LicensesSheet: View {
                                 .font(.headline)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.dialbirdFocus(cornerRadius: 8, focusedScale: 1.01))
                         #else
                         Text(entry.file)
                             .font(.headline)
@@ -2069,7 +3039,7 @@ struct LicensesSheet: View {
                                     .multilineTextAlignment(.leading)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.dialbirdFocus(cornerRadius: 8, focusedScale: 1.01))
                             #else
                             Text(chunk.text)
                                 .font(.caption2.monospaced())
@@ -2385,7 +3355,7 @@ private struct PlexSmbSettingsSheet: View {
                     Toggle(model.loc("settings_plex_smb_fallback_title"), isOn: $allowUnencrypted)
                 }
 
-                Section(model.loc("settings_plex_smb_mappings_title", plex.smbMappings.count)) {
+                Section(model.loc("settings_plex_smb_mappings_title", Int64(plex.smbMappings.count))) {
                     ForEach(plex.smbMappings, id: \.id) { mapping in
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
@@ -2564,6 +3534,426 @@ private struct PlexHomeSwitchSheet: View {
             )) {
                 if let user = pinChallengeUser {
                     PlexHomePinSheet(user: user)
+                }
+            }
+        }
+    }
+}
+
+private struct ProviderHealthSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedSourceId = ""
+
+    private func sanitizedProviderName(_ src: PlaylistSourceEntity) -> String {
+        let trimmed = src.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? model.loc("provider_health_fallback") : trimmed
+    }
+
+    private func checkStatusKey(_ status: ProviderCheckStatus) -> String {
+        switch status {
+        case .checking: return "provider_health_checking"
+        case .active: return "provider_health_active"
+        case .inactive: return "provider_health_inactive"
+        case .playlist: return "provider_health_playlist"
+        case .unsupported: return "provider_health_unsupported"
+        case .failed: return "provider_health_failed"
+        case .timeout: return "provider_health_timeout"
+        default: return "provider_health_failed"
+        }
+    }
+
+    private func outcomeKey(_ outcome: StreamOutcome) -> String {
+        switch outcome {
+        case .picture: return "provider_health_rendered"
+        case .audio: return "player_radio_station_badge"
+        case .interrupted: return "provider_health_interrupted"
+        case .stalled: return "provider_health_stalled"
+        case .refused: return "provider_health_refused"
+        case .busy: return "provider_health_busy"
+        case .unavailable: return "provider_health_unavailable"
+        default: return "provider_health_unavailable"
+        }
+    }
+
+    var body: some View {
+        let st = model.uiState
+        let enabledSources = st.sources.filter { $0.enabled }
+        let selectedSource = enabledSources.first(where: { $0.id == selectedSourceId }) ?? enabledSources.first
+
+        NavigationStack {
+            List {
+                if enabledSources.isEmpty {
+                    Section {
+                        Text(model.loc("provider_health_none"))
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Section(model.loc("provider_health_title")) {
+                        Text(model.loc("provider_health_hint"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(enabledSources, id: \.id) { src in
+                                    Button {
+                                        selectedSourceId = src.id
+                                    } label: {
+                                        DialbirdPill(
+                                            title: sanitizedProviderName(src),
+                                            isSelected: selectedSource?.id == src.id
+                                        )
+                                    }
+                                    .buttonStyle(.dialbirdPillFocus)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+
+                    if let src = selectedSource {
+                        let health = model.providerHealthBySource[src.id]
+                        let guide = st.guideHealthBySource[src.id]
+                        let sourceRecs = st.recordings.filter { $0.sourceId == src.id }
+                        let srcType = SourceType.companion.fromString(raw: src.sourceType)
+
+                        Section(sanitizedProviderName(src)) {
+                            if let check = health?.check {
+                                let elapsed = check.elapsedMs.map { " · \($0.int64Value) ms" } ?? ""
+                                Text(model.loc(checkStatusKey(check.status)) + elapsed)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(
+                                        (check.status == .active || check.status == .playlist) ? theme.liveGreen
+                                            : (check.status == .failed || check.status == .timeout || check.status == .inactive) ? theme.error
+                                            : theme.accentText
+                                    )
+                            }
+
+                            let guideLineParts: [String] = {
+                                var parts = ["\(model.loc("provider_health_channels")) \(src.lastSyncChannelCount)"]
+                                if let g = guide, g.epgConfigured {
+                                    parts.append("\(model.loc("provider_health_programs")) \(g.programsKept)")
+                                }
+                                let hasSyncErr = !src.lastSyncError.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    || !(guide?.lastGuideError.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                                if hasSyncErr {
+                                    parts.append(model.loc("provider_health_sync_error"))
+                                }
+                                return parts
+                            }()
+                            Text(guideLineParts.joined(separator: "  ·  "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+
+                            let avail = model.store.recordingAvailability(sourceId: src.id)
+                            let availKey: String = {
+                                if avail == .free { return "provider_health_free" }
+                                if avail == .wouldPause { return "provider_health_pause" }
+                                return "provider_health_full"
+                            }()
+                            let activeCount = sourceRecs.filter { $0.status == Recording.Companion.shared.ACTIVE }.count
+                            let scheduledCount = sourceRecs.filter { $0.status == Recording.Companion.shared.SCHEDULED }.count
+                            Text([
+                                model.loc(availKey),
+                                "\(model.loc("provider_health_recording")) \(activeCount)",
+                                "\(model.loc("provider_health_scheduled")) \(scheduledCount)",
+                            ].joined(separator: "  ·  "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+
+                            if let health, !health.samples.isEmpty {
+                                let total = health.samples.count
+                                let successes = Int(health.successes)
+                                let stalls = health.samples.filter { $0.outcome == .stalled }.count
+                                let denied = health.samples.filter { $0.outcome == .refused || $0.outcome == .busy }.count
+                                let other = max(0, total - successes - stalls - denied)
+                                let relScore = health.reliability?.intValue ?? 0
+                                let relParts: [String] = {
+                                    var items = ["\(model.loc("provider_health_reliability")) \(relScore)% (\(successes)/\(total))"]
+                                    if let median = health.medianStartMs {
+                                        items.append("\(model.loc("provider_health_picture")) \(median.int64Value) ms")
+                                    }
+                                    return items
+                                }()
+                                Text(relParts.joined(separator: "  ·  "))
+                                    .font(.caption.weight(.semibold))
+                                Text([
+                                    "\(model.loc("provider_health_stalls")) \(stalls)",
+                                    "\(model.loc("provider_health_refusals")) \(denied)",
+                                    "\(model.loc("provider_health_other")) \(other)",
+                                ].joined(separator: "  ·  "))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+
+                                Text(model.loc("provider_health_latest"))
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(theme.accentText)
+
+                                ForEach(Array(health.samples.suffix(5).reversed().enumerated()), id: \.offset) { _, sample in
+                                    let sampleParts: [String] = {
+                                        var items = [model.loc(outcomeKey(sample.outcome))]
+                                        if let backend = sample.backend, !backend.isEmpty {
+                                            items.append(backend)
+                                        }
+                                        if let firstPic = sample.firstPictureMs {
+                                            items.append("\(firstPic.int64Value) ms")
+                                        }
+                                        if let bytes = sample.bytesRead {
+                                            let b = bytes.int64Value
+                                            items.append(b < 1024 ? "\(b) B" : "\(b / 1024) KiB")
+                                        }
+                                        return items
+                                    }()
+                                    Text(sampleParts.joined(separator: "  ·  "))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } else {
+                                Text(model.loc("provider_health_none"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Section {
+                            if srcType == .m3uPlaylist || srcType == .xtream {
+                                Button(model.loc("provider_health_run")) {
+                                    model.checkProvider(sourceId: src.id)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(health?.check?.status == .checking || st.isMutationRestricted)
+                            }
+
+                            Button(model.loc(st.isSyncing ? "common_syncing" : "settings_refresh_epg_only_btn")) {
+                                model.store.syncEpgOnlyNow()
+                            }
+                            .disabled(st.isSyncing || st.isMutationRestricted)
+
+                            Button(model.loc(st.isSyncing ? "common_syncing" : "settings_sync_all")) {
+                                model.store.syncAllSources()
+                            }
+                            .disabled(st.isSyncing || st.isMutationRestricted)
+
+                            if !model.providerHealthBySource.isEmpty {
+                                Button(model.loc("common_clear"), role: .destructive) {
+                                    model.clearProviderHealth()
+                                }
+                                .disabled(st.isMutationRestricted)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(model.loc("provider_health_title"))
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(model.loc("common_done")) { dismiss() }
+                }
+            }
+            .onAppear {
+                model.refreshGuideHealth()
+            }
+        }
+    }
+}
+
+private struct ChannelGroupingSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var channelQuery = ""
+    @State private var peerQuery = ""
+    @State private var selectedPrimaryId: String? = nil
+    @State private var pendingChoice: AppleChannelGroupingChoice? = nil
+    @State private var pendingResetChannelId: String? = nil
+
+    private func providerDisplayName(sourceId: String, sourcesById: [String: String]) -> String {
+        let name = sourcesById[sourceId]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? model.loc("provider_health_fallback") : name
+    }
+
+    var body: some View {
+        let st = model.uiState
+        let restricted = st.isMutationRestricted
+        let grouping = st.channelGrouping
+        let eligibleSources = ChannelGrouping.Companion.shared.eligibleSources(sources: st.sources)
+        let sourceNameById = Dictionary(
+            st.sources.map { ($0.id, $0.name) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let eligibleChannels = st.allEnabledChannels.filter { ch in
+            grouping.isManaged(id: ch.channelId)
+                || ChannelGrouping.Companion.shared.eligible(row: ch, sources: eligibleSources)
+        }
+        let filteredPrimaries: [ChannelEntity] = {
+            let q = channelQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let base = q.isEmpty
+                ? eligibleChannels
+                : eligibleChannels.filter {
+                    $0.title.lowercased().contains(q)
+                        || $0.bucket.lowercased().contains(q)
+                }
+            return Array(base.prefix(80))
+        }()
+        let activePrimary = selectedPrimaryId.flatMap { pid in
+            eligibleChannels.first(where: { $0.channelId == pid })
+        }
+
+        NavigationStack {
+            List {
+                Section {
+                    Text(model.loc("feed_group_help"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField(model.loc("guide_ctx_backup_search"), text: $channelQuery)
+                }
+
+                if let primary = activePrimary {
+                    let isManaged = grouping.isManaged(id: primary.channelId)
+                    let canManage = grouping.canBePrimary(id: primary.channelId) && st.allEnabledChannels.count > 1
+
+                    Section(primary.title) {
+                        if isManaged {
+                            Text(model.loc(grouping.isSplit(id: primary.channelId) ? "feed_group_split_status" : "feed_group_merged_status"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(theme.accentText)
+
+                            if pendingResetChannelId == primary.channelId {
+                                HStack(spacing: 10) {
+                                    Button(model.loc("common_cancel")) {
+                                        pendingResetChannelId = nil
+                                    }
+                                    .buttonStyle(.bordered)
+                                    Button(model.loc("common_confirm"), role: .destructive) {
+                                        guard !model.uiState.isMutationRestricted else { return }
+                                        pendingResetChannelId = nil
+                                        model.resetChannelGrouping(channelId: primary.channelId)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(restricted)
+                                }
+                            } else {
+                                Button(model.loc("feed_group_reset"), role: .destructive) {
+                                    pendingChoice = nil
+                                    pendingResetChannelId = primary.channelId
+                                }
+                                .disabled(restricted)
+                            }
+                        }
+
+                        if canManage {
+                            TextField(model.loc("guide_ctx_backup_search"), text: $peerQuery)
+                            let pq = peerQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            let peerChoices: [(ChannelEntity, AppleChannelGroupingChoice)] = st.allEnabledChannels.compactMap { peer in
+                                guard peer.channelId != primary.channelId else { return nil }
+                                if !pq.isEmpty {
+                                    let prov = providerDisplayName(sourceId: peer.sourceId, sourcesById: sourceNameById).lowercased()
+                                    guard peer.title.lowercased().contains(pq)
+                                        || peer.bucket.lowercased().contains(pq)
+                                        || prov.contains(pq) else {
+                                        return nil
+                                    }
+                                }
+                                guard let choice = model.channelGroupingChoice(primary: primary, peer: peer) else {
+                                    return nil
+                                }
+                                return (peer, choice)
+                            }
+                            let cappedPeers = Array(peerChoices.prefix(40))
+                            if cappedPeers.isEmpty {
+                                Text(model.loc("feed_group_empty"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                ForEach(cappedPeers, id: \.0.channelId) { peer, choice in
+                                    let peerLabel = "\(peer.title) · \(providerDisplayName(sourceId: peer.sourceId, sourcesById: sourceNameById))"
+                                    let actionKey: String = {
+                                        switch choice {
+                                        case .split: return "feed_group_split"
+                                        case .merge: return "feed_group_merge"
+                                        }
+                                    }()
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Button(model.loc(actionKey, peerLabel)) {
+                                            pendingResetChannelId = nil
+                                            pendingChoice = choice
+                                        }
+                                        .disabled(restricted)
+
+                                        if pendingChoice == choice {
+                                            HStack(spacing: 10) {
+                                                Button(model.loc("common_cancel")) {
+                                                    pendingChoice = nil
+                                                }
+                                                .buttonStyle(.bordered)
+                                                Button(model.loc("common_confirm")) {
+                                                    guard !model.uiState.isMutationRestricted else { return }
+                                                    pendingChoice = nil
+                                                    model.applyChannelGroupingChoice(choice)
+                                                }
+                                                .buttonStyle(.borderedProminent)
+                                                .disabled(restricted)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Button(model.loc("common_hide")) {
+                            selectedPrimaryId = nil
+                            peerQuery = ""
+                            pendingChoice = nil
+                            pendingResetChannelId = nil
+                        }
+                    }
+                }
+
+                Section(model.loc("nav_all_channels")) {
+                    if filteredPrimaries.isEmpty {
+                        Text(model.loc("feed_group_empty"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(filteredPrimaries, id: \.channelId) { ch in
+                            let managed = grouping.isManaged(id: ch.channelId)
+                            Button {
+                                selectedPrimaryId = ch.channelId
+                                peerQuery = ""
+                                pendingChoice = nil
+                                pendingResetChannelId = nil
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(ch.title)
+                                            .font(.subheadline.weight(.semibold))
+                                        Text("\(ch.bucket) · \(providerDisplayName(sourceId: ch.sourceId, sourcesById: sourceNameById))")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if managed {
+                                        Text(model.loc(grouping.isSplit(id: ch.channelId) ? "feed_group_split_status" : "feed_group_merged_status"))
+                                            .font(.caption2)
+                                            .foregroundStyle(theme.accentText)
+                                    }
+                                    if selectedPrimaryId == ch.channelId {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(theme.accent)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(model.loc("feed_group_manage"))
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(model.loc("common_done")) { dismiss() }
                 }
             }
         }

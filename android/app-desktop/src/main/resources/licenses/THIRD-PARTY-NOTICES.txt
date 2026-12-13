@@ -129,7 +129,7 @@ SIL Open Font License 1.1 (see OFL-IBM-Plex-Sans.txt)
 
 MIT License
 -----------
-- SLF4J (slf4j-nop) - Copyright (c) 2004-2024 QOS.ch Sarl (Switzerland)
+- SLF4J (slf4j-api, slf4j-jdk14) - Copyright (c) 2004-2024 QOS.ch Sarl (Switzerland)
 - MBassador - Copyright (c) 2012 Benjamin Diedrichsen (used by SMBJ)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of

@@ -56,9 +56,10 @@ interface ProfileHost {
  * Household user profiles and dedicated Kids Mode controller.
  *
  * Manages profile CRUD, startup profile picker visibility (shown automatically only when
- * more than one profile exists), PBKDF2-HMAC-SHA256 profile PIN verification, persistent
- * failed-attempt lockout backoff, and the parental / admin PIN gate required to leave
- * Kids Mode or unlock Settings while in Kids Mode.
+ * more than one profile exists, and mandatory when the restored profile is PIN-protected),
+ * PBKDF2-HMAC-SHA256 profile PIN verification, persistent failed-attempt lockout backoff,
+ * the parental / admin PIN gate required to leave Kids Mode or unlock Settings while in
+ * Kids Mode, and the PIN needed to change protected profiles.
  */
 class ProfileController(
     parent: CoroutineScope,
@@ -75,6 +76,8 @@ class ProfileController(
     private val elapsedMs: () -> Long = { vmElapsedRealtimeMs() },
     private val bootCount: () -> Int = { DEFAULT_BOOT_SESSION_TOKEN },
     private val strings: Strings = KeyTokenStrings,
+    /** PBKDF2 hash of a new PIN; injectable so tests can observe when the 210k-iteration hash runs. */
+    private val pinHasher: (String) -> String = { pin -> hashPin(pin) },
 ) : DomainController(parent) {
     private val db: DialbirdDatabase get() = dbProvider()
     private val mutex = Mutex()
@@ -90,7 +93,39 @@ class ProfileController(
         val ok: Boolean,
         val matchedAdmin: Boolean = false,
         val lockoutMessage: String? = null,
+        /** True when success should clear the shared profile-PIN lockout counter (a profile hash was involved). */
+        val resetsProfileLockout: Boolean = false,
     )
+
+    /** PIN steps the UI must collect before [switchProfile] can succeed (D-19 two-step Kids exit). */
+    data class ProfileSwitchPinSteps(
+        /** Step 1: parent or admin (Default profile) PIN to leave Kids Mode. */
+        val kidsExitPin: Boolean,
+        /** Step 2: the target profile's own PIN. */
+        val targetPin: Boolean,
+    ) {
+        val requiresAnyPin: Boolean get() = kidsExitPin || targetPin
+    }
+
+    /** Which PIN authorizes a sensitive profile edit or delete (D-18). */
+    enum class ProfileManageAuth {
+        /** No PIN needed (nothing protected, or the parent PIN was already verified this session). */
+        NONE,
+        /** The target profile's current PIN, the admin (Default) PIN or the parent PIN. */
+        TARGET_OR_ADMIN,
+        /** Only the admin (Default) PIN or the parent PIN; the target's own PIN is not enough. */
+        ADMIN_ONLY,
+    }
+
+    /** PIN gate a prompt answers, for its inline lockout countdown ([pinLockoutRemainingSeconds]). */
+    enum class PinGate {
+        /** Leaving Kids Mode / unlocking Kids settings: the admin (Default) PIN or the parent PIN. */
+        KIDS_EXIT,
+        /** A profile's own PIN (switch step 2, or a plain switch to a PIN-protected profile). */
+        TARGET_PROFILE,
+        /** Authorizing a profile edit or delete: a profile PIN or the parent PIN (D-18). */
+        PROFILE_MANAGEMENT,
+    }
 
     suspend fun initialize() {
         mutex.withLock {
@@ -130,13 +165,36 @@ class ProfileController(
             val resolvedActive = loaded.firstOrNull { it.id == savedId }
                 ?: loaded.firstOrNull { it.id == UserProfileEntity.DEFAULT_ID }
                 ?: loaded.first()
+            runCatching { migrateLegacyLastChannelId(resolvedActive.id) }
+            val firstEvaluation = !startupPickerEvaluated
+            startupPickerEvaluated = true
+            // D-17: a restored PIN-protected (non-Kids) profile is never re-activated without its PIN. Start on a
+            // locked placeholder with a non-dismissible picker instead; Kids profiles stay (leaving them is gated).
+            val requiresPinVerification = resolvedActive.pinHash.isNotBlank() &&
+                !resolvedActive.isKidsProfile &&
+                (firstEvaluation || ui.value.activeProfile.id == LOCKED_PROFILE_ID)
+            if (requiresPinVerification) {
+                val locked = lockedPlaceholderProfile()
+                withContext(mainImmediate) {
+                    ui.update { cur ->
+                        cur.copy(
+                            profiles = loaded,
+                            activeProfile = locked,
+                            showProfilePicker = true,
+                            kidsSettingsUnlocked = false,
+                            lastChannelId = null,
+                        )
+                    }
+                }
+                return
+            }
             runCatching { prefs.edit(commit = true) { putActiveProfileCacheMeta(resolvedActive) } }
-            val shouldShowPicker = if (!startupPickerEvaluated) {
-                startupPickerEvaluated = true
+            val shouldShowPicker = if (firstEvaluation) {
                 loaded.size > 1
             } else {
                 ui.value.showProfilePicker && loaded.size > 1
             }
+            val restoredLastChannelId = readLastChannelId(resolvedActive.id)
             withContext(mainImmediate) {
                 ui.update { cur ->
                     cur.copy(
@@ -144,11 +202,30 @@ class ProfileController(
                         activeProfile = resolvedActive,
                         showProfilePicker = shouldShowPicker,
                         kidsSettingsUnlocked = if (resolvedActive.isKidsProfile) cur.kidsSettingsUnlocked else false,
+                        lastChannelId = restoredLastChannelId,
                     )
                 }
             }
         }
     }
+
+    /** D-42: moves the pre-3.4.3 global `last_channel_id` onto the profile that was active when it was written. */
+    private fun migrateLegacyLastChannelId(profileId: String) {
+        val legacy = prefs.getString(LEGACY_PREF_LAST_CHANNEL_ID, null) ?: return
+        val key = lastChannelPrefKey(profileId)
+        val hasScoped = !prefs.getString(key, null).isNullOrBlank()
+        prefs.edit(commit = true) {
+            if (!hasScoped && legacy.isNotBlank()) putString(key, legacy)
+            remove(LEGACY_PREF_LAST_CHANNEL_ID)
+        }
+    }
+
+    private fun readLastChannelId(profileId: String): String? =
+        if (profileId == LOCKED_PROFILE_ID) {
+            null
+        } else {
+            runCatching { prefs.getString(lastChannelPrefKey(profileId), null) }.getOrNull()?.takeIf { it.isNotBlank() }
+        }
 
     private fun MainUiState.forProfile(next: UserProfileEntity): MainUiState {
         if (activeProfile == next) return this
@@ -166,6 +243,7 @@ class ProfileController(
             favoriteChannelIds = emptySet(), favoriteOrderIds = emptyList(), recentChannelIds = emptyList(),
             epgSearchResults = emptyList(), epgByChannelId = emptyMap(), ftsSearchChannelIds = null,
             guidePreviewChannelId = null,
+            lastChannelId = readLastChannelId(next.id),
         )
     }
 
@@ -174,6 +252,13 @@ class ProfileController(
             val prevActive = ui.value.activeProfile
             val loaded = withContext(ioDispatcher) {
                 ensureDefaultAndLoadProfiles()
+            }
+            if (prevActive.id == LOCKED_PROFILE_ID) {
+                // D-17: still waiting for a verified profile pick; a reload must not fall back to Default.
+                withContext(mainImmediate) {
+                    ui.update { cur -> cur.copy(profiles = loaded, showProfilePicker = true) }
+                }
+                return@withLock prevActive to prevActive
             }
             val resolved = loaded.firstOrNull { it.id == prevActive.id }
                 ?: loaded.firstOrNull { it.id == UserProfileEntity.DEFAULT_ID }
@@ -198,7 +283,14 @@ class ProfileController(
         }
     }
 
-    suspend fun switchProfile(profileId: String, pinInput: String? = null): Boolean {
+    /**
+     * Switches the active profile.
+     *
+     * [pinInput] answers the Kids-exit gate (parent or admin PIN) when leaving a Kids profile, otherwise the
+     * target profile's PIN. [targetPinInput] is the second step of a two-step switch (D-19): the target
+     * profile's own PIN while leaving Kids Mode; when null, [pinInput] is used for both gates (legacy callers).
+     */
+    suspend fun switchProfile(profileId: String, pinInput: String? = null, targetPinInput: String? = null): Boolean {
         val cleanId = profileId.trim()
         if (cleanId.isEmpty()) return false
 
@@ -222,8 +314,10 @@ class ProfileController(
                 }
                 return@withLock null
             }
-            val leavingKids = current.isKidsProfile && !target.isKidsProfile
-            val adminPinHash = if (leavingKids) {
+            val leavingKids = isLeavingKids(current, target)
+            // AND-3: leaving the locked startup placeholder also accepts the admin (Default) PIN, like the
+            // Kids-exit and profile-management gates, so a forgotten profile PIN never locks the whole app.
+            val adminPinHash = if (leavingKids || current.id == LOCKED_PROFILE_ID) {
                 loaded.firstOrNull { it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile }
                     ?.pinHash
                     .orEmpty()
@@ -243,35 +337,51 @@ class ProfileController(
         }
 
         // Offload 210,000-iteration PBKDF2 PIN verification to defaultDispatcher outside mutex.
-        var matchedAdminForKidsExit = false
+        // D-19: each gate checks only its own PIN, and the shared profile-PIN lockout counter is cleared only
+        // after every gate passed, so retrying step 2 cannot reset the lockout via a correct step-1 PIN.
+        var resetProfileLockout = false
         if (snap.leavingKids) {
             val gateOutcome = withContext(defaultDispatcher) {
                 verifyKidsExitGate(
                     pinInput = pinInput,
                     adminPinHash = snap.adminPinHash,
+                    resetOnSuccess = false,
                 )
             }
             if (!gateOutcome.ok) {
                 toasts.showToast(gateOutcome.lockoutMessage ?: strings.str(VmStringKey.PROFILE_ERR_KIDS_EXIT_PIN))
                 return false
             }
-            matchedAdminForKidsExit = gateOutcome.matchedAdmin
+            resetProfileLockout = gateOutcome.resetsProfileLockout
         }
         if (snap.targetPinHash.isNotBlank()) {
-            val alreadyVerifiedAdmin = matchedAdminForKidsExit &&
+            // The Kids-exit gate (parent or admin PIN) already authorizes the admin (Default) profile itself.
+            val coveredByKidsExitGate = snap.leavingKids &&
                 snap.target.id == UserProfileEntity.DEFAULT_ID &&
-                !snap.target.isKidsProfile &&
-                snap.targetPinHash == snap.adminPinHash
-            if (!alreadyVerifiedAdmin) {
+                !snap.target.isKidsProfile
+            if (!coveredByKidsExitGate) {
+                val targetInput = targetPinInput ?: pinInput
                 val pinOutcome = withContext(defaultDispatcher) {
-                    verifyTargetProfilePin(pinInput, snap.targetPinHash)
+                    if (snap.current.id == LOCKED_PROFILE_ID) {
+                        // The target's own PIN, the admin (Default) PIN or the enabled parent PIN.
+                        verifyManageGate(
+                            pinInput = targetInput,
+                            targetPinHash = snap.targetPinHash,
+                            adminPinHash = snap.adminPinHash,
+                            allowTargetPin = true,
+                        )
+                    } else {
+                        verifyTargetProfilePin(targetInput, snap.targetPinHash, resetOnSuccess = false)
+                    }
                 }
                 if (!pinOutcome.ok) {
                     toasts.showToast(pinOutcome.lockoutMessage ?: strings.str(VmStringKey.PROFILE_ERR_INCORRECT_PIN))
                     return false
                 }
+                resetProfileLockout = true
             }
         }
+        if (resetProfileLockout) resetProfilePinLockout()
 
         val transition: Pair<UserProfileEntity, UserProfileEntity>? = mutex.withLock {
             val loaded = withContext(ioDispatcher) {
@@ -285,8 +395,8 @@ class ProfileController(
                 }
                 return@withLock null
             }
-            val reloadedLeavingKids = reloadedCurrent.isKidsProfile && !reloadedTarget.isKidsProfile
-            val reloadedAdminPinHash = if (reloadedLeavingKids) {
+            val reloadedLeavingKids = isLeavingKids(reloadedCurrent, reloadedTarget)
+            val reloadedAdminPinHash = if (reloadedLeavingKids || reloadedCurrent.id == LOCKED_PROFILE_ID) {
                 loaded.firstOrNull { it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile }
                     ?.pinHash
                     .orEmpty()
@@ -296,6 +406,8 @@ class ProfileController(
             // Reject commit if PIN/Kids-gate hashes changed concurrently while off-mutex.
             if ((reloadedLeavingKids && !snap.leavingKids) ||
                 (reloadedLeavingKids && reloadedAdminPinHash != snap.adminPinHash) ||
+                ((reloadedCurrent.id == LOCKED_PROFILE_ID) != (snap.current.id == LOCKED_PROFILE_ID)) ||
+                (reloadedCurrent.id == LOCKED_PROFILE_ID && reloadedAdminPinHash != snap.adminPinHash) ||
                 reloadedTarget.pinHash != snap.targetPinHash
             ) {
                 return@withLock null
@@ -334,7 +446,7 @@ class ProfileController(
         val cleanName = name.trim().take(40).ifBlank { "Profile" }
         val cleanColor = normalizeAvatarColor(avatarColor)
         val cleanPinHash = pin?.takeIf { it.isNotEmpty() }?.let {
-            withContext(defaultDispatcher) { hashPin(it) }
+            withContext(defaultDispatcher) { pinHasher(it) }
         }.orEmpty()
         val id = "prof_${PlatformCrypto.generateUuid().replace("-", "").take(12)}"
         val entity = UserProfileEntity(
@@ -375,6 +487,7 @@ class ProfileController(
         clearCountryFilter: Boolean = false,
         plexHomeUserUuid: String? = null,
         clearPlexHomeUserUuid: Boolean = false,
+        authPin: String? = null,
     ): UserProfileEntity? {
         val cleanId = profileId.trim()
         if (cleanId.isEmpty()) return null
@@ -382,15 +495,45 @@ class ProfileController(
         require(!(cleanId == UserProfileEntity.DEFAULT_ID && isKidsProfile == true)) {
             "Default admin profile cannot be converted to a Kids profile"
         }
-        val preHashedPin = if (!clearPin && !pin.isNullOrEmpty()) {
-            withContext(defaultDispatcher) { hashPin(pin) }
-        } else {
-            null
+        val newPin = pin?.takeIf { !clearPin && it.isNotEmpty() }
+        // Cheap format check up front; the 210k-iteration hash of the new PIN runs only once authorized.
+        if (newPin != null && !PIN_RE.matches(newPin.trim())) {
+            throw ParentalPinFormatException("PIN must be 4 to 8 digits")
         }
+        // D-18: changing/clearing a protected PIN or turning Kids Mode off needs the target's current PIN or
+        // the admin / parent PIN (Kids-off accepts only the latter).
+        val widens: (UserProfileEntity) -> Boolean = { current ->
+            widensKidsScope(
+                existing = current,
+                allowedGroupsJson = allowedGroupsJson,
+                countryFilterJson = countryFilterJson,
+                clearAllowedGroups = clearAllowedGroups,
+                clearCountryFilter = clearCountryFilter,
+            )
+        }
+        val authorized = authorizeProfileManagement(
+            profileId = cleanId,
+            changesPin = clearPin || newPin != null,
+            turnsOffKids = isKidsProfile == false,
+            deleting = false,
+            authPin = authPin,
+            widensKidsScope = widens,
+        ) ?: return null
+        if (!authorized.ok) {
+            throw IllegalStateException(authorized.lockoutMessage ?: strings.str(VmStringKey.PROFILE_ERR_INCORRECT_PIN))
+        }
+        val preHashedPin = newPin?.let { withContext(defaultDispatcher) { pinHasher(it) } }
         val updatedResult = mutex.withLock {
             check(!ui.value.isMutationRestricted) { strings.str(VmStringKey.PROFILE_ERR_UNLOCK_MANAGE) }
             val existing = withContext(ioDispatcher) { db.userProfileDao().getById(cleanId) }
                 ?: return@withLock null
+            // Reject if the protection changed while PIN verification ran off-mutex.
+            check(existing.pinHash == authorized.pinHash && existing.isKidsProfile == authorized.isKids) {
+                strings.str(VmStringKey.PROFILE_ERR_INCORRECT_PIN)
+            }
+            check(authorized.allowsWidening || !widens(existing)) {
+                strings.str(VmStringKey.PROFILE_ERR_INCORRECT_PIN)
+            }
             val nextPinHash = when {
                 clearPin -> ""
                 preHashedPin != null -> preHashedPin
@@ -458,11 +601,23 @@ class ProfileController(
         return next
     }
 
-    suspend fun deleteProfile(profileId: String): Boolean {
+    /** Deletes a profile; a PIN-protected profile needs its own PIN or the admin / parent PIN in [authPin] (D-18). */
+    suspend fun deleteProfile(profileId: String, authPin: String? = null): Boolean {
         if (ui.value.isMutationRestricted) return false
         val cleanId = profileId.trim()
         if (cleanId.isEmpty() || cleanId == UserProfileEntity.DEFAULT_ID) return false
         if (ui.value.activeProfile.id == cleanId) return false
+        val authorized = authorizeProfileManagement(
+            profileId = cleanId,
+            changesPin = false,
+            turnsOffKids = false,
+            deleting = true,
+            authPin = authPin,
+        ) ?: return false
+        if (!authorized.ok) {
+            toasts.showToast(authorized.lockoutMessage ?: strings.str(VmStringKey.PROFILE_ERR_INCORRECT_PIN))
+            return false
+        }
         val loaded = mutex.withLock {
             if (ui.value.isMutationRestricted) return@withLock null
             val existing = withContext(ioDispatcher) { db.userProfileDao().getById(cleanId) }
@@ -470,6 +625,7 @@ class ProfileController(
             if (existing.id == UserProfileEntity.DEFAULT_ID || ui.value.activeProfile.id == cleanId) {
                 return@withLock null
             }
+            if (existing.pinHash != authorized.pinHash) return@withLock null
             host.onPurgeProfileDownloads(cleanId)
             withContext(ioDispatcher) {
                 db.runInWriteTransaction {
@@ -484,6 +640,7 @@ class ProfileController(
                 ensureDefaultAndLoadProfiles()
             }
         } ?: return false
+        runCatching { prefs.edit { remove(lastChannelPrefKey(cleanId)) } }
         withContext(mainImmediate) {
             ui.update { cur ->
                 cur.copy(
@@ -501,11 +658,63 @@ class ProfileController(
     }
 
     fun dismissProfilePicker() {
-        ui.update { it.copy(showProfilePicker = false) }
+        // D-17: the startup picker for a PIN-protected restored profile cannot be dismissed.
+        ui.update { if (it.isProfileSelectionRequired) it.copy(showProfilePicker = true) else it.copy(showProfilePicker = false) }
     }
+
+    /**
+     * D-19 step 1: checks the Kids-exit (parent or admin) PIN without switching profiles. A wrong PIN counts
+     * toward the lockout like any other attempt; a correct one does not clear the shared profile-PIN lockout
+     * (only a completed switch does), so step 2 cannot be retried past a lockout via step 1.
+     */
+    suspend fun verifyKidsExitPin(pinInput: String?): Boolean {
+        val cur = ui.value
+        // The locked cold-start placeholder is not a real Kids profile: there is no Kids-exit gate to pass.
+        if (cur.activeProfile.id == LOCKED_PROFILE_ID || !cur.activeProfile.isKidsProfile) return false
+        val outcome = withContext(defaultDispatcher) {
+            verifyKidsExitGate(
+                pinInput = pinInput,
+                adminPinHash = adminPinHashOf(cur.profiles),
+                resetOnSuccess = false,
+            )
+        }
+        if (!outcome.ok) {
+            toasts.showToast(outcome.lockoutMessage ?: strings.str(VmStringKey.PROFILE_ERR_KIDS_EXIT_PIN))
+        }
+        return outcome.ok
+    }
+
+    /**
+     * Seconds until a PIN can be tried again at [gate], or null when at least one accepted PIN can be tried now
+     * (for example the parent PIN while only the profile-PIN counter is locked out). Drives inline countdowns.
+     */
+    suspend fun pinLockoutRemainingSeconds(gate: PinGate): Int? = withContext(ioDispatcher) {
+        // AND-3: from the locked startup placeholder the parent PIN also opens the target profile.
+        val parentalEnabled = (gate != PinGate.TARGET_PROFILE || ui.value.activeProfile.id == LOCKED_PROFILE_ID) &&
+            parental.rules().enabled
+        val profilePinAccepted = when (gate) {
+            PinGate.KIDS_EXIT -> adminPinHashOf(ui.value.profiles).isNotBlank()
+            PinGate.TARGET_PROFILE, PinGate.PROFILE_MANAGEMENT -> true
+        }
+        val profileLock = if (profilePinAccepted) checkProfilePinLockoutSeconds() else null
+        val parentalLock = if (parentalEnabled) parental.lockoutRemainingSeconds() else null
+        combinedLockoutSeconds(
+            profilePinAccepted = profilePinAccepted,
+            profileLockSeconds = profileLock,
+            parentPinAccepted = parentalEnabled,
+            parentLockSeconds = parentalLock,
+        )
+    }
+
+    private fun adminPinHashOf(profiles: List<UserProfileEntity>): String =
+        profiles.firstOrNull { it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile }
+            ?.pinHash
+            .orEmpty()
 
     suspend fun unlockKidsSettings(pinInput: String?): Boolean {
         val cur = ui.value
+        // The locked cold-start placeholder (D-17) never unlocks Kids settings: a profile must be picked first.
+        if (cur.activeProfile.id == LOCKED_PROFILE_ID) return false
         if (!cur.activeProfile.isKidsProfile) {
             ui.update { it.copy(kidsSettingsUnlocked = true) }
             return true
@@ -645,17 +854,21 @@ class ProfileController(
     private fun verifyKidsExitGate(
         pinInput: String?,
         adminPinHash: String,
+        resetOnSuccess: Boolean = true,
     ): PinVerifyOutcome {
         val parentalEnabled = parental.rules().enabled
-        val hasAnyPin = parentalEnabled || adminPinHash.isNotBlank()
-        if (!hasAnyPin) return PinVerifyOutcome(ok = true)
-        if (adminPinHash.isNotBlank()) {
-            checkProfilePinLockoutSeconds()?.let { secs ->
-                return PinVerifyOutcome(ok = false, lockoutMessage = formatTryAgainSeconds(secs))
-            }
-        }
+        val hasAdmin = adminPinHash.isNotBlank()
+        if (!parentalEnabled && !hasAdmin) return PinVerifyOutcome(ok = true)
+        val profileLockSecs = if (hasAdmin) checkProfilePinLockoutSeconds() else null
         val raw = pinInput?.trim().orEmpty()
-        if (raw.isEmpty()) return PinVerifyOutcome(ok = false)
+        if (raw.isEmpty()) {
+            return PinVerifyOutcome(ok = false, lockoutMessage = profileLockSecs?.let(::formatTryAgainSeconds))
+        }
+        // D-19: try the admin (Default) PIN first, so a correct admin PIN never counts as a parental failure.
+        if (hasAdmin && profileLockSecs == null && verifyPinHash(raw, adminPinHash)) {
+            if (resetOnSuccess) resetProfilePinLockout()
+            return PinVerifyOutcome(ok = true, matchedAdmin = true, resetsProfileLockout = true)
+        }
         var parentalLockoutMsg: String? = null
         if (parentalEnabled) {
             val matchedParental = try {
@@ -665,14 +878,13 @@ class ProfileController(
                 false
             }
             if (matchedParental) {
-                if (adminPinHash.isNotBlank()) resetProfilePinLockout()
-                return PinVerifyOutcome(ok = true, matchedAdmin = false)
+                if (hasAdmin && resetOnSuccess) resetProfilePinLockout()
+                return PinVerifyOutcome(ok = true, matchedAdmin = false, resetsProfileLockout = hasAdmin)
             }
         }
-        if (adminPinHash.isNotBlank()) {
-            if (verifyPinHash(raw, adminPinHash)) {
-                resetProfilePinLockout()
-                return PinVerifyOutcome(ok = true, matchedAdmin = true)
+        if (hasAdmin) {
+            if (profileLockSecs != null) {
+                return PinVerifyOutcome(ok = false, lockoutMessage = formatTryAgainSeconds(profileLockSecs))
             }
             val lockoutSecs = recordProfilePinFailure()
             return PinVerifyOutcome(
@@ -683,7 +895,11 @@ class ProfileController(
         return PinVerifyOutcome(ok = false, lockoutMessage = parentalLockoutMsg)
     }
 
-    private fun verifyTargetProfilePin(pinInput: String?, targetPinHash: String): PinVerifyOutcome {
+    private fun verifyTargetProfilePin(
+        pinInput: String?,
+        targetPinHash: String,
+        resetOnSuccess: Boolean = true,
+    ): PinVerifyOutcome {
         if (targetPinHash.isBlank()) return PinVerifyOutcome(ok = true)
         checkProfilePinLockoutSeconds()?.let { secs ->
             return PinVerifyOutcome(ok = false, lockoutMessage = formatTryAgainSeconds(secs))
@@ -691,16 +907,338 @@ class ProfileController(
         val raw = pinInput?.trim().orEmpty()
         if (raw.isEmpty()) return PinVerifyOutcome(ok = false)
         return if (verifyPinHash(raw, targetPinHash)) {
-            resetProfilePinLockout()
-            PinVerifyOutcome(ok = true)
+            if (resetOnSuccess) resetProfilePinLockout()
+            PinVerifyOutcome(ok = true, resetsProfileLockout = true)
         } else {
             val lockoutSecs = recordProfilePinFailure()
             PinVerifyOutcome(ok = false, lockoutMessage = lockoutSecs?.let(::formatTryAgainSeconds))
         }
     }
 
+    private data class ManageAuthOutcome(
+        val ok: Boolean,
+        val pinHash: String,
+        val isKids: Boolean,
+        val lockoutMessage: String? = null,
+        /** Whether this authorization also covers widening a Kids profile's allowed groups / country filter. */
+        val allowsWidening: Boolean = true,
+    )
+
+    /** D-18: returns null when the profile no longer exists. */
+    private suspend fun authorizeProfileManagement(
+        profileId: String,
+        changesPin: Boolean,
+        turnsOffKids: Boolean,
+        deleting: Boolean,
+        authPin: String?,
+        widensKidsScope: (UserProfileEntity) -> Boolean = { false },
+    ): ManageAuthOutcome? {
+        val (existing, adminPinHash) = withContext(ioDispatcher) {
+            val target = db.userProfileDao().getById(profileId)
+            val admin = db.userProfileDao().getById(UserProfileEntity.DEFAULT_ID)
+                ?.takeIf { !it.isKidsProfile }
+                ?.pinHash
+                .orEmpty()
+            target to admin
+        }
+        if (existing == null) return null
+        val adminPinSet = adminPinHash.isNotBlank()
+        val parentalEnabled = parental.rules().enabled
+        val parentPinVerified = ui.value.isParentPinVerified
+        val widens = widensKidsScope(existing)
+        val requirement = manageAuthRequirement(
+            existing = existing,
+            changesPin = changesPin,
+            turnsOffKids = turnsOffKids,
+            widensKidsScope = widens,
+            deleting = deleting,
+            adminPinSet = adminPinSet,
+            parentalEnabled = parentalEnabled,
+            parentPinVerified = parentPinVerified,
+        )
+        // Re-checked under the mutex: a concurrent edit must not turn an authorized narrowing into a widening.
+        val allowsWidening = widens || requirement == ProfileManageAuth.ADMIN_ONLY ||
+            manageAuthRequirement(
+                existing = existing,
+                changesPin = changesPin,
+                turnsOffKids = turnsOffKids,
+                widensKidsScope = true,
+                deleting = deleting,
+                adminPinSet = adminPinSet,
+                parentalEnabled = parentalEnabled,
+                parentPinVerified = parentPinVerified,
+            ) == requirement
+        if (requirement == ProfileManageAuth.NONE) {
+            return ManageAuthOutcome(
+                ok = true,
+                pinHash = existing.pinHash,
+                isKids = existing.isKidsProfile,
+                allowsWidening = allowsWidening,
+            )
+        }
+        val outcome = withContext(defaultDispatcher) {
+            verifyManageGate(
+                pinInput = authPin,
+                targetPinHash = existing.pinHash,
+                adminPinHash = adminPinHash,
+                allowTargetPin = requirement == ProfileManageAuth.TARGET_OR_ADMIN,
+            )
+        }
+        return ManageAuthOutcome(
+            ok = outcome.ok,
+            pinHash = existing.pinHash,
+            isKids = existing.isKidsProfile,
+            lockoutMessage = outcome.lockoutMessage,
+            allowsWidening = allowsWidening,
+        )
+    }
+
+    private fun verifyManageGate(
+        pinInput: String?,
+        targetPinHash: String,
+        adminPinHash: String,
+        allowTargetPin: Boolean,
+    ): PinVerifyOutcome {
+        val profileHashes = buildList {
+            if (allowTargetPin && targetPinHash.isNotBlank()) add(targetPinHash)
+            if (adminPinHash.isNotBlank()) add(adminPinHash)
+        }.distinct()
+        val profileLockSecs = if (profileHashes.isNotEmpty()) checkProfilePinLockoutSeconds() else null
+        val raw = pinInput?.trim().orEmpty()
+        if (raw.isEmpty()) {
+            return PinVerifyOutcome(ok = false, lockoutMessage = profileLockSecs?.let(::formatTryAgainSeconds))
+        }
+        if (profileLockSecs == null && profileHashes.any { verifyPinHash(raw, it) }) {
+            resetProfilePinLockout()
+            return PinVerifyOutcome(ok = true, resetsProfileLockout = true)
+        }
+        var parentalLockoutMsg: String? = null
+        if (parental.rules().enabled) {
+            val matchedParental = try {
+                parental.verify(raw)
+            } catch (e: ParentalLockoutException) {
+                parentalLockoutMsg = e.message
+                false
+            }
+            if (matchedParental) {
+                if (profileHashes.isNotEmpty()) resetProfilePinLockout()
+                return PinVerifyOutcome(ok = true, resetsProfileLockout = profileHashes.isNotEmpty())
+            }
+        }
+        if (profileHashes.isNotEmpty()) {
+            if (profileLockSecs != null) {
+                return PinVerifyOutcome(ok = false, lockoutMessage = formatTryAgainSeconds(profileLockSecs))
+            }
+            val lockoutSecs = recordProfilePinFailure()
+            return PinVerifyOutcome(
+                ok = false,
+                lockoutMessage = lockoutSecs?.let(::formatTryAgainSeconds) ?: parentalLockoutMsg,
+            )
+        }
+        return PinVerifyOutcome(ok = false, lockoutMessage = parentalLockoutMsg)
+    }
+
     companion object {
         const val PREF_ACTIVE_PROFILE_ID = "active_profile_id"
+
+        /** D-17: id of the synthetic placeholder active while a PIN-protected restored profile awaits its PIN. */
+        const val LOCKED_PROFILE_ID = "__profile_locked__"
+
+        /** Pre-3.4.3 global last-tuned channel key (migrated per profile on first start). */
+        const val LEGACY_PREF_LAST_CHANNEL_ID = "last_channel_id"
+        private const val PREF_LAST_CHANNEL_ID_PREFIX = "last_channel_id_"
+
+        /** D-42: last tuned live channel is stored per profile. */
+        fun lastChannelPrefKey(profileId: String): String =
+            PREF_LAST_CHANNEL_ID_PREFIX + profileId.trim().ifEmpty { UserProfileEntity.DEFAULT_ID }
+
+        /**
+         * Restrictive placeholder (Kids rules apply, no data) used until the user picks a profile and enters
+         * its PIN. Never persisted and never listed among [MainUiState.profiles].
+         */
+        fun lockedPlaceholderProfile(): UserProfileEntity = UserProfileEntity(
+            id = LOCKED_PROFILE_ID,
+            name = "",
+            isKidsProfile = true,
+        )
+
+        /** Leaving the locked placeholder is not "leaving Kids Mode": only the target profile's own PIN applies. */
+        fun isLeavingKids(current: UserProfileEntity, target: UserProfileEntity): Boolean =
+            current.isKidsProfile && current.id != LOCKED_PROFILE_ID && !target.isKidsProfile
+
+        /**
+         * Lockout of a gate that accepts a profile PIN and/or the parent PIN: null while any accepted PIN can be
+         * tried now, otherwise the seconds until the first of them reopens.
+         */
+        fun combinedLockoutSeconds(
+            profilePinAccepted: Boolean,
+            profileLockSeconds: Int?,
+            parentPinAccepted: Boolean,
+            parentLockSeconds: Int?,
+        ): Int? {
+            if (!profilePinAccepted && !parentPinAccepted) return null
+            if (profilePinAccepted && profileLockSeconds == null) return null
+            if (parentPinAccepted && parentLockSeconds == null) return null
+            return listOfNotNull(
+                profileLockSeconds.takeIf { profilePinAccepted },
+                parentLockSeconds.takeIf { parentPinAccepted },
+            ).minOrNull()
+        }
+
+        /** D-19: which PIN steps switching from the active profile to [target] needs. */
+        fun profileSwitchPinSteps(state: MainUiState, target: UserProfileEntity): ProfileSwitchPinSteps {
+            if (target.id == state.activeProfile.id) return ProfileSwitchPinSteps(kidsExitPin = false, targetPin = false)
+            val leavingKids = isLeavingKids(state.activeProfile, target)
+            val adminPinSet = state.profiles.any {
+                it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile && it.pinHash.isNotBlank()
+            }
+            val kidsExit = leavingKids && (state.parent.enabled || adminPinSet)
+            val coveredByKidsExit = kidsExit && target.id == UserProfileEntity.DEFAULT_ID && !target.isKidsProfile
+            return ProfileSwitchPinSteps(
+                kidsExitPin = kidsExit,
+                targetPin = target.pinHash.isNotBlank() && !coveredByKidsExit,
+            )
+        }
+
+        /** D-18: PIN needed to edit [existing] (PIN change/clear, Kids Mode off) or to delete it. */
+        fun manageAuthRequirement(
+            existing: UserProfileEntity,
+            changesPin: Boolean,
+            turnsOffKids: Boolean,
+            deleting: Boolean,
+            adminPinSet: Boolean,
+            parentalEnabled: Boolean,
+            parentPinVerified: Boolean,
+        ): ProfileManageAuth = manageAuthRequirement(
+            existing = existing,
+            changesPin = changesPin,
+            turnsOffKids = turnsOffKids,
+            widensKidsScope = false,
+            deleting = deleting,
+            adminPinSet = adminPinSet,
+            parentalEnabled = parentalEnabled,
+            parentPinVerified = parentPinVerified,
+        )
+
+        /**
+         * D-18: PIN needed to edit [existing] (PIN change/clear, Kids Mode off, widening a Kids profile's allowed
+         * groups or country filter, see [widensKidsScope]) or to delete it. Turning Kids Mode off and widening a
+         * Kids profile need the admin (Default) or parent PIN; the Kids profile's own PIN is not enough.
+         */
+        fun manageAuthRequirement(
+            existing: UserProfileEntity,
+            changesPin: Boolean,
+            turnsOffKids: Boolean,
+            widensKidsScope: Boolean,
+            deleting: Boolean,
+            adminPinSet: Boolean,
+            parentalEnabled: Boolean,
+            parentPinVerified: Boolean,
+        ): ProfileManageAuth {
+            // A Kids-settings unlock only proves the parent when a parent/admin PIN actually exists.
+            if (parentPinVerified && (adminPinSet || parentalEnabled)) return ProfileManageAuth.NONE
+            if ((turnsOffKids || widensKidsScope) && existing.isKidsProfile && (adminPinSet || parentalEnabled)) {
+                return ProfileManageAuth.ADMIN_ONLY
+            }
+            if ((changesPin || deleting) && existing.pinHash.isNotBlank()) return ProfileManageAuth.TARGET_OR_ADMIN
+            return ProfileManageAuth.NONE
+        }
+
+        /** UI convenience for [manageAuthRequirement] using the current [state]. */
+        fun manageAuthRequirement(
+            state: MainUiState,
+            existing: UserProfileEntity,
+            changesPin: Boolean,
+            turnsOffKids: Boolean,
+            deleting: Boolean,
+        ): ProfileManageAuth = manageAuthRequirement(
+            existing = existing,
+            changesPin = changesPin,
+            turnsOffKids = turnsOffKids,
+            deleting = deleting,
+            adminPinSet = state.profiles.any {
+                it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile && it.pinHash.isNotBlank()
+            },
+            parentalEnabled = state.parent.enabled,
+            parentPinVerified = state.isParentPinVerified,
+        )
+
+        /** UI convenience for [manageAuthRequirement] (with Kids-scope widening) using the current [state]. */
+        fun manageAuthRequirement(
+            state: MainUiState,
+            existing: UserProfileEntity,
+            changesPin: Boolean,
+            turnsOffKids: Boolean,
+            widensKidsScope: Boolean,
+            deleting: Boolean,
+        ): ProfileManageAuth = manageAuthRequirement(
+            existing = existing,
+            changesPin = changesPin,
+            turnsOffKids = turnsOffKids,
+            widensKidsScope = widensKidsScope,
+            deleting = deleting,
+            adminPinSet = state.profiles.any {
+                it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile && it.pinHash.isNotBlank()
+            },
+            parentalEnabled = state.parent.enabled,
+            parentPinVerified = state.isParentPinVerified,
+        )
+
+        /** Swift-friendly: whether the edit/delete described needs an authorizing PIN (see [manageAuthRequirement]). */
+        fun manageAuthPinRequired(
+            state: MainUiState,
+            existing: UserProfileEntity,
+            changesPin: Boolean,
+            turnsOffKids: Boolean,
+            deleting: Boolean,
+        ): Boolean = manageAuthRequirement(state, existing, changesPin, turnsOffKids, deleting) != ProfileManageAuth.NONE
+
+        /** Swift-friendly [manageAuthPinRequired] that also covers widening a Kids profile ([widensKidsScope]). */
+        fun manageAuthPinRequired(
+            state: MainUiState,
+            existing: UserProfileEntity,
+            changesPin: Boolean,
+            turnsOffKids: Boolean,
+            widensKidsScope: Boolean,
+            deleting: Boolean,
+        ): Boolean = manageAuthRequirement(
+            state = state,
+            existing = existing,
+            changesPin = changesPin,
+            turnsOffKids = turnsOffKids,
+            widensKidsScope = widensKidsScope,
+            deleting = deleting,
+        ) != ProfileManageAuth.NONE
+
+        /**
+         * AND-6: whether an edit of the Kids profile [existing] (same arguments as [updateProfile]) lets it see
+         * more: allowed groups cleared or gaining a group, or an active country filter cleared or changed.
+         * Narrowing (adding a first allow-list or removing groups) stays free. Non-Kids profiles never widen.
+         */
+        fun widensKidsScope(
+            existing: UserProfileEntity,
+            allowedGroupsJson: String?,
+            countryFilterJson: String?,
+            clearAllowedGroups: Boolean,
+            clearCountryFilter: Boolean,
+        ): Boolean {
+            if (!existing.isKidsProfile) return false
+            val currentGroups = parseAllowedGroups(existing.allowedGroupsJson)
+            val nextGroupsJson = when {
+                clearAllowedGroups -> null
+                allowedGroupsJson != null -> allowedGroupsJson.trim().takeIf { it.isNotEmpty() }
+                else -> existing.allowedGroupsJson
+            }
+            val nextGroups = parseAllowedGroups(nextGroupsJson)
+            val groupsWiden = currentGroups.isNotEmpty() &&
+                (nextGroups.isEmpty() || !currentGroups.containsAll(nextGroups))
+            val currentCountry = parseCountryFilter(existing.countryFilterJson)
+            val nextCountry = parseCountryFilter(
+                mergeCountryFilterJson(existing.countryFilterJson, countryFilterJson, clearCountryFilter),
+            )
+            val countryWidens = currentCountry != null && nextCountry != currentCountry
+            return groupsWiden || countryWidens
+        }
         private const val PREF_PIN_ATTEMPTS = "profile_pin_attempts"
         private const val PREF_PIN_RETRY_WALL = "profile_pin_retry"
         private const val PREF_PIN_RETRY_ELAPSED = "profile_pin_retry_elapsed"

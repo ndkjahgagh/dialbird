@@ -51,6 +51,8 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable {
     var localBytes: Int64 = 0
     var streamReady: Bool = false
     var appliedTrims: [CompanionRecordingItem]? = nil
+    /// D-45: `RecordingDetailCodes` value; the UI localizes it when `detail` is empty (nil from older companions).
+    var detailCode: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -70,6 +72,7 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable {
         case localBytes
         case streamReady
         case appliedTrims
+        case detailCode
     }
 
     init(
@@ -89,7 +92,8 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable {
         smbRelativePath: String? = nil,
         localBytes: Int64 = 0,
         streamReady: Bool = false,
-        appliedTrims: [CompanionRecordingItem]? = nil
+        appliedTrims: [CompanionRecordingItem]? = nil,
+        detailCode: String? = nil
     ) {
         self.id = id
         self.channelId = channelId
@@ -108,6 +112,7 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable {
         self.localBytes = localBytes
         self.streamReady = streamReady
         self.appliedTrims = appliedTrims
+        self.detailCode = detailCode
     }
 
     init(from decoder: Decoder) throws {
@@ -129,6 +134,7 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable {
         localBytes = try c.decodeIfPresent(Int64.self, forKey: .localBytes) ?? 0
         streamReady = try c.decodeIfPresent(Bool.self, forKey: .streamReady) ?? false
         appliedTrims = try c.decodeIfPresent([CompanionRecordingItem].self, forKey: .appliedTrims)
+        detailCode = try c.decodeIfPresent(String.self, forKey: .detailCode)
     }
 }
 
@@ -153,6 +159,8 @@ private struct CompanionPairReply: Decodable {
 
 private struct CompanionErrorReply: Decodable {
     var error: String?
+    /// D-45: machine-readable reason (a `DvrScheduleErrorReason` name) the app localizes instead of `error`.
+    var code: String?
 }
 
 struct CompanionSchedulePayload: Codable, Equatable {
@@ -177,6 +185,8 @@ struct CompanionSchedulePayload: Codable, Equatable {
 final class LanDvrCompanionClient: NSObject {
     static let keychainKey = "dialbird.lan_companion_server_v1"
     static let bonjourServiceType = "_dialbird-dvr._tcp"
+    /// `NSError.userInfo` key carrying the companion's machine-readable error `code`, when it sent one.
+    static let errorCodeUserInfoKey = "LanCompanionErrorCode"
     private static let scheduleRequestDeadline: TimeInterval = 10
 
     private let keychain: AppleKeychainStore
@@ -277,8 +287,8 @@ final class LanDvrCompanionClient: NSObject {
         }
         let cleanHost = Self.stripBrackets(host)
         let cleanPin = expectedFingerprint.filter { $0.isHexDigit }.uppercased()
-        guard cleanPin.count >= 32 else {
-            throw NSError(domain: "LanCompanion", code: -5, userInfo: [NSLocalizedDescriptionKey: "Expected server fingerprint must be at least 32 hex chars"])
+        guard cleanPin.count == 64 else {
+            throw NSError(domain: "LanCompanion", code: -5, userInfo: [NSLocalizedDescriptionKey: "Expected server SHA-256 fingerprint must be 64 hex chars"])
         }
         guard let url = URL(string: "https://\(urlHost):\(port)/api/dvr/pair") else {
             throw NSError(domain: "LanCompanion", code: -2)
@@ -490,6 +500,27 @@ final class LanDvrCompanionClient: NSObject {
         _ = try await authorizedRequest(server: server, path: "/api/dvr/recordings/\(encId)", method: "DELETE")
     }
 
+    /// Probes whether a specific Companion recording part index exists (`200`/`206` -> `true`, `404` -> `false`,
+    /// unreachable/network failure -> `nil`) using a short bounded `HEAD` request.
+    func probeRecordingPartExists(id: String, partIndex: Int) async -> Bool? {
+        guard partIndex >= 0, let server = currentServer, let encId = Self.encodedPathId(id) else { return nil }
+        do {
+            _ = try await authorizedRequest(
+                server: server,
+                path: "/api/dvr/recordings/\(encId)/stream?part=\(partIndex)",
+                method: "HEAD",
+                resourceTimeout: 2.0
+            )
+            return true
+        } catch {
+            let ns = error as NSError
+            if ns.domain == "LanCompanion" && ns.code == 404 {
+                return false
+            }
+            return nil
+        }
+    }
+
     func revokeLoopbackStreams() {
         lock.lock()
         let proxy = loopbackProxy
@@ -578,9 +609,13 @@ final class LanDvrCompanionClient: NSObject {
         }
         guard (200...299).contains(http.statusCode) else {
             let decodedErr = try? JSONDecoder().decode(CompanionErrorReply.self, from: data)
-            let msg = decodedErr?.error?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let reason = (msg?.isEmpty == false) ? msg! : "Companion HTTP \(http.statusCode)"
-            throw NSError(domain: "LanCompanion", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: reason])
+            let trimmedMsg = decodedErr?.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let reason = trimmedMsg.isEmpty ? "Companion HTTP \(http.statusCode)" : trimmedMsg
+            var userInfo: [String: Any] = [NSLocalizedDescriptionKey: reason]
+            if let code = decodedErr?.code?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
+                userInfo[Self.errorCodeUserInfoKey] = code
+            }
+            throw NSError(domain: "LanCompanion", code: http.statusCode, userInfo: userInfo)
         }
         return (data, http)
     }
@@ -603,68 +638,25 @@ final class LanDvrCompanionClient: NSObject {
     }
 
     static func validatedLanHostForUrl(_ rawHost: String) -> String? {
-        let clean = stripBrackets(rawHost)
-        guard !clean.isEmpty,
-              !clean.contains("/"),
-              !clean.contains("\\"),
-              !clean.contains("?"),
-              !clean.contains("#"),
-              !clean.contains("@"),
-              !clean.contains(" ") else {
-            return nil
-        }
-        // Reject raw public internet IPv4 literals; allow RFC1918/link-local/loopback/ULA/mDNS/hostnames.
-        if isIpv4Literal(clean) && !isPrivateOrLocalIpv4(clean) {
-            return nil
-        }
-        if clean.contains(":") {
-            guard isPrivateOrLocalIpv6(clean) else { return nil }
-            return "[\(clean)]"
-        }
-        return clean
-    }
-
-    private static func isIpv4Literal(_ s: String) -> Bool {
-        var addr = in_addr()
-        return inet_pton(AF_INET, s, &addr) == 1
-    }
-
-    private static func isPrivateOrLocalIpv4(_ s: String) -> Bool {
-        let parts = s.split(separator: ".").compactMap { Int($0) }
-        guard parts.count == 4 else { return false }
-        let a = parts[0], b = parts[1]
-        if a == 10 { return true }
-        if a == 172 && (16...31).contains(b) { return true }
-        if a == 192 && b == 168 { return true }
-        if a == 169 && b == 254 { return true }
-        if a == 127 { return true }
-        return false
-    }
-
-    private static func isPrivateOrLocalIpv6(_ s: String) -> Bool {
-        let bare = s.split(separator: "%").first.map(String.init) ?? s
-        var addr = in6_addr()
-        guard inet_pton(AF_INET6, bare, &addr) == 1 else { return false }
-        let bytes = withUnsafeBytes(of: addr) { Array($0) }
-        guard bytes.count == 16 else { return false }
-        // Loopback ::1
-        if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 { return true }
-        // Link-local fe80::/10
-        if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 { return true }
-        // Unique local fc00::/7
-        if (bytes[0] & 0xfe) == 0xfc { return true }
-        return false
+        AppleNetworkAddressPolicy.validatedLanHostForUrl(rawHost, allowLoopback: true)
     }
 }
 
-/// Fail-closed certificate-fingerprint-pinning `URLSessionDelegate`.
-/// Requires a valid >= 32 hex char SHA-256 fingerprint on all authenticated calls;
-/// only allows unpinned certificate capture when `allowTrustOnFirstUseProbe == true`.
-final class CompanionPinnedSessionDelegate: NSObject, URLSessionDelegate {
+/// Fail-closed certificate-fingerprint-pinning `URLSessionDelegate` & `URLSessionTaskDelegate`.
+/// Requires a full 64-hex-char SHA-256 leaf fingerprint (constant-time comparison) on all authenticated
+/// calls, refuses all HTTP redirects (preventing 302 cleartext pinning bypass), and only allows unpinned
+/// certificate capture when `allowTrustOnFirstUseProbe == true`.
+final class CompanionPinnedSessionDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
     private let expectedNormalizedHex: String?
     private let allowTrustOnFirstUseProbe: Bool
     private let lock = NSLock()
-    private(set) var observedFingerprintHex: String?
+    private var _observedFingerprintHex: String?
+
+    var observedFingerprintHex: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _observedFingerprintHex
+    }
 
     init(expectedFingerprintHex: String?, allowTrustOnFirstUseProbe: Bool = false) {
         if let expectedFingerprintHex {
@@ -675,6 +667,18 @@ final class CompanionPinnedSessionDelegate: NSObject, URLSessionDelegate {
         }
         self.allowTrustOnFirstUseProbe = allowTrustOnFirstUseProbe
         super.init()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        // Unconditionally refuse HTTP redirects on pinned Companion TLS sessions so a 302 to
+        // http:// or an unpinned host can never bypass certificate pinning or leak Bearer tokens.
+        completionHandler(nil)
     }
 
     func urlSession(
@@ -693,7 +697,7 @@ final class CompanionPinnedSessionDelegate: NSObject, URLSessionDelegate {
         let digest = SHA256.hash(data: der)
         let hex = digest.map { String(format: "%02X", $0) }.joined()
         lock.lock()
-        observedFingerprintHex = hex
+        _observedFingerprintHex = hex
         lock.unlock()
 
         if evaluateCertificateFingerprintDecision(observedSha256Hex: hex) {
@@ -705,12 +709,10 @@ final class CompanionPinnedSessionDelegate: NSObject, URLSessionDelegate {
 
     func evaluateCertificateFingerprintDecision(observedSha256Hex: String) -> Bool {
         let hex = observedSha256Hex.filter { $0.isHexDigit }.uppercased()
-        guard hex.count >= 32 else { return false }
+        guard hex.count == 64 else { return false }
         if let expected = expectedNormalizedHex {
-            guard expected.count >= 32, hex.hasPrefix(expected) || expected.hasPrefix(hex) else {
-                return false
-            }
-            return true
+            guard expected.count == 64 else { return false }
+            return AppleNetworkAddressPolicy.constantTimeEqual(expected, hex)
         }
         // Fail closed unless caller explicitly opted into unauthenticated TOFU certificate probing.
         return allowTrustOnFirstUseProbe
@@ -751,6 +753,7 @@ private final class BonjourServiceDiscovery {
     private let queue = DispatchQueue(label: "com.dialbird.bonjour.browser")
     private var browser: NWBrowser?
     private var activeResolutions: [NWConnection] = []
+    private var seenEndpoints: Set<NWEndpoint> = []
     private var discovered: [DiscoveredCompanionServer] = []
     private var state: State = .idle
     private var timeoutWorkItem: DispatchWorkItem?
@@ -790,8 +793,8 @@ private final class BonjourServiceDiscovery {
         self.timeoutWorkItem = timeoutItem
         lock.unlock()
 
-        nwBrowser.browseResultsChangedHandler = { [weak self] results, _ in
-            self?.handleResults(results)
+        nwBrowser.browseResultsChangedHandler = { [weak self] _, changes in
+            self?.handleChanges(changes)
         }
         nwBrowser.stateUpdateHandler = { [weak self] browserState in
             if case .failed = browserState {
@@ -806,17 +809,30 @@ private final class BonjourServiceDiscovery {
         finish()
     }
 
-    private func handleResults(_ results: Set<NWBrowser.Result>) {
-        for result in results {
+    private func handleChanges(_ changes: Set<NWBrowser.Result.Change>) {
+        var addedResults: [NWBrowser.Result] = []
+        for change in changes {
+            switch change {
+            case .added(let result):
+                addedResults.append(result)
+            case .changed(old: _, new: let result, flags: _):
+                addedResults.append(result)
+            case .removed, .identical:
+                break
+            @unknown default:
+                break
+            }
+        }
+        for result in addedResults {
             guard case let .service(name: svcName, type: _, domain: _, interface: _) = result.endpoint else {
                 continue
             }
-            let conn = NWConnection(to: result.endpoint, using: .tcp)
             lock.lock()
-            if state == .finished {
+            if state == .finished || !seenEndpoints.insert(result.endpoint).inserted {
                 lock.unlock()
-                return
+                continue
             }
+            let conn = NWConnection(to: result.endpoint, using: .tcp)
             activeResolutions.append(conn)
             lock.unlock()
 
@@ -886,43 +902,62 @@ private final class BonjourServiceDiscovery {
 /// Loopback-only HTTP relay on 127.0.0.1 translating unauthenticated local player HEAD/Range requests
 /// into certificate-fingerprint-pinned + Bearer-authenticated incremental HTTPS streams to the Windows PC.
 private final class CompanionLoopbackStreamProxy {
+    private static let maxRegisteredRoutes = 32
+    private static let maxConcurrentConnections = 16
+    private static let maxHeaderBytes = 16 * 1024
+    private static let headerReadTimeoutSec: TimeInterval = 5.0
+
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "com.dialbird.companion.proxy")
     private var port: UInt16 = 0
     private var isStopped = false
     private let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
     private var targets: [String: (server: CompanionServerRecord, recordingId: String, partIndex: Int)] = [:]
+    private var targetOrder: [String] = []
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private var activeRelays: [ObjectIdentifier: CompanionStreamingRelayDelegate] = [:]
-    private let lock = NSLock()
+    private let condition = NSCondition()
 
     func start() {
-        lock.lock()
+        condition.lock()
         guard !isStopped, listener == nil else {
-            lock.unlock()
+            condition.unlock()
             return
         }
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
         guard let nwListener = try? NWListener(using: params) else {
-            lock.unlock()
+            condition.unlock()
             return
         }
         listener = nwListener
-        lock.unlock()
+        condition.unlock()
 
         nwListener.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
-            if case .ready = state, let actual = nwListener.port?.rawValue {
-                self.lock.lock()
+            switch state {
+            case .ready:
+                let actual = nwListener.port?.rawValue ?? 0
+                self.condition.lock()
                 let stopped = self.isStopped
-                if !stopped {
+                if !stopped && self.listener === nwListener {
                     self.port = actual
                 }
-                self.lock.unlock()
+                self.condition.broadcast()
+                self.condition.unlock()
                 if stopped {
                     nwListener.cancel()
                 }
+            case .failed, .cancelled:
+                self.condition.lock()
+                if self.listener === nwListener {
+                    self.listener = nil
+                    self.port = 0
+                }
+                self.condition.broadcast()
+                self.condition.unlock()
+            default:
+                break
             }
         }
         nwListener.newConnectionHandler = { [weak self] conn in
@@ -932,17 +967,19 @@ private final class CompanionLoopbackStreamProxy {
     }
 
     func stop() {
-        lock.lock()
+        condition.lock()
         isStopped = true
         let activeListener = listener
         listener = nil
         port = 0
         targets.removeAll()
+        targetOrder.removeAll()
         let relays = Array(activeRelays.values)
         activeRelays.removeAll()
         let conns = Array(activeConnections.values)
         activeConnections.removeAll()
-        lock.unlock()
+        condition.broadcast()
+        condition.unlock()
 
         activeListener?.cancel()
         relays.forEach { $0.cancelRelay() }
@@ -950,44 +987,61 @@ private final class CompanionLoopbackStreamProxy {
     }
 
     func registerStreamUrl(server: CompanionServerRecord, recordingId: String, partIndex: Int) -> String? {
-        for _ in 0..<20 {
-            lock.lock()
-            let p = port
-            let stopped = isStopped
-            lock.unlock()
-            if stopped || p != 0 { break }
-            Thread.sleep(forTimeInterval: 0.025)
+        // Recover cleanly if iOS background suspension cancelled/failed the previous NWListener.
+        start()
+
+        let deadline = Date().addingTimeInterval(1.0)
+        condition.lock()
+        while !isStopped && port == 0 && listener != nil {
+            if !condition.wait(until: deadline) {
+                break
+            }
         }
-        lock.lock()
         let p = port
         guard !isStopped, p != 0 else {
-            lock.unlock()
+            condition.unlock()
             return nil
         }
         let key = "\(token)/\(recordingId)/\(partIndex)"
+        if targets[key] == nil {
+            while targetOrder.count >= Self.maxRegisteredRoutes {
+                let eldest = targetOrder.removeFirst()
+                targets.removeValue(forKey: eldest)
+            }
+            targetOrder.append(key)
+        }
         targets[key] = (server, recordingId, partIndex)
-        lock.unlock()
+        condition.unlock()
         return "http://127.0.0.1:\(p)/\(key)/stream.ts"
     }
 
     private func removeTrackedConnection(_ connId: ObjectIdentifier) {
-        lock.lock()
+        condition.lock()
         activeConnections.removeValue(forKey: connId)
         let relay = activeRelays.removeValue(forKey: connId)
-        lock.unlock()
+        condition.unlock()
         relay?.cancelRelay()
     }
 
     private func handleConnection(_ conn: NWConnection) {
         let connId = ObjectIdentifier(conn)
-        lock.lock()
+        condition.lock()
         if isStopped {
-            lock.unlock()
+            condition.unlock()
             conn.cancel()
             return
         }
+        if activeConnections.count >= Self.maxConcurrentConnections {
+            condition.unlock()
+            conn.start(queue: queue)
+            let busy = Data("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\n\r\n".utf8)
+            conn.send(content: busy, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+            return
+        }
         activeConnections[connId] = conn
-        lock.unlock()
+        condition.unlock()
 
         conn.stateUpdateHandler = { [weak self] state in
             switch state {
@@ -998,44 +1052,100 @@ private final class CompanionLoopbackStreamProxy {
             }
         }
         conn.start(queue: queue)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, _, _ in
-            guard let self, let data, let raw = String(data: data, encoding: .utf8) else {
+        let timeoutWork = DispatchWorkItem { [weak conn] in
+            conn?.cancel()
+        }
+        queue.asyncAfter(deadline: .now() + Self.headerReadTimeoutSec, execute: timeoutWork)
+        receiveHeaderBlock(conn: conn, connId: connId, accumulated: Data(), timeoutWork: timeoutWork)
+    }
+
+    private func receiveHeaderBlock(
+        conn: NWConnection,
+        connId: ObjectIdentifier,
+        accumulated: Data,
+        timeoutWork: DispatchWorkItem
+    ) {
+        let delimiter = Data("\r\n\r\n".utf8)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: Self.maxHeaderBytes) { [weak self] data, _, isComplete, error in
+            guard let self else {
+                timeoutWork.cancel()
                 conn.cancel()
                 return
             }
-            let lines = raw.components(separatedBy: "\r\n")
-            guard let requestLine = lines.first?.split(separator: " "), requestLine.count >= 2 else {
+            if error != nil {
+                timeoutWork.cancel()
                 conn.cancel()
                 return
             }
-            let method = String(requestLine[0]).uppercased()
-            let reqPath = String(requestLine[1]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let key = reqPath.replacingOccurrences(of: "/stream.ts", with: "")
-            self.lock.lock()
-            let stopped = self.isStopped
-            let entry = stopped ? nil : self.targets[key]
-            self.lock.unlock()
-            guard let entry, (method == "GET" || method == "HEAD") else {
-                let status = entry == nil ? "404 Not Found" : "405 Method Not Allowed"
-                conn.send(content: Data("HTTP/1.1 \(status)\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in
+            var buffer = accumulated
+            if let data {
+                buffer.append(data)
+            }
+            if buffer.count > Self.maxHeaderBytes {
+                timeoutWork.cancel()
+                conn.send(content: Data("HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in
                     conn.cancel()
                 })
                 return
             }
-            let rangeHeader = lines.first(where: { $0.lowercased().hasPrefix("range:") })?
-                .split(separator: ":", maxSplits: 1)
-                .last?
-                .trimmingCharacters(in: .whitespaces)
-            self.relayRemoteStream(
-                conn: conn,
-                connId: connId,
-                method: method,
-                server: entry.server,
-                recordingId: entry.recordingId,
-                partIndex: entry.partIndex,
-                rangeHeader: rangeHeader
-            )
+            if let range = buffer.range(of: delimiter) {
+                timeoutWork.cancel()
+                self.dispatchParsedRequest(conn: conn, connId: connId, headerData: Data(buffer[..<range.lowerBound]))
+                return
+            }
+            if isComplete {
+                timeoutWork.cancel()
+                conn.cancel()
+                return
+            }
+            self.receiveHeaderBlock(conn: conn, connId: connId, accumulated: buffer, timeoutWork: timeoutWork)
         }
+    }
+
+    private func dispatchParsedRequest(conn: NWConnection, connId: ObjectIdentifier, headerData: Data) {
+        guard let raw = String(data: headerData, encoding: .utf8) else {
+            conn.cancel()
+            return
+        }
+        let lines = raw.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first?.split(separator: " "), requestLine.count >= 2 else {
+            conn.cancel()
+            return
+        }
+        let method = String(requestLine[0]).uppercased()
+        let reqPath = String(requestLine[1]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let pathParts = reqPath.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        guard pathParts.count >= 2, AppleNetworkAddressPolicy.constantTimeEqual(pathParts[0], token) else {
+            conn.send(content: Data("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+            return
+        }
+        let key = reqPath.replacingOccurrences(of: "/stream.ts", with: "")
+        condition.lock()
+        let stopped = isStopped
+        let entry = stopped ? nil : targets[key]
+        condition.unlock()
+        guard let entry, (method == "GET" || method == "HEAD") else {
+            let status = entry == nil ? "404 Not Found" : "405 Method Not Allowed"
+            conn.send(content: Data("HTTP/1.1 \(status)\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+            return
+        }
+        let rangeHeader = lines.first(where: { $0.lowercased().hasPrefix("range:") })?
+            .split(separator: ":", maxSplits: 1)
+            .last?
+            .trimmingCharacters(in: .whitespaces)
+        relayRemoteStream(
+            conn: conn,
+            connId: connId,
+            method: method,
+            server: entry.server,
+            recordingId: entry.recordingId,
+            partIndex: entry.partIndex,
+            rangeHeader: rangeHeader
+        )
     }
 
     private func relayRemoteStream(
@@ -1062,14 +1172,14 @@ private final class CompanionLoopbackStreamProxy {
             conn: conn,
             expectedFingerprintHex: server.serverFingerprint
         )
-        lock.lock()
+        condition.lock()
         if isStopped {
-            lock.unlock()
+            condition.unlock()
             relay.cancelRelay()
             return
         }
         activeRelays[connId] = relay
-        lock.unlock()
+        condition.unlock()
 
         let session = URLSession(configuration: .ephemeral, delegate: relay, delegateQueue: nil)
         let task = session.dataTask(with: req)
@@ -1125,6 +1235,22 @@ private final class CompanionStreamingRelayDelegate: NSObject, URLSessionDataDel
         activeTask?.cancel()
         activeSession?.invalidateAndCancel()
         conn.cancel()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        pinDelegate.urlSession(
+            session,
+            task: task,
+            willPerformHTTPRedirection: response,
+            newRequest: request,
+            completionHandler: completionHandler
+        )
     }
 
     func urlSession(

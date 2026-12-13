@@ -34,6 +34,9 @@ val debugAppIdSuffix = providers.gradleProperty("dialbirdDebugAppIdSuffix").orNu
 val customSeedFilePath = providers.gradleProperty("dialbirdCustomSeedFile").orNull?.trim().orEmpty()
 val allowCustomSeedApk = providers.gradleProperty("dialbirdAllowCustomSeedApk").orNull?.equals("true", ignoreCase = true) == true
 val customSeedAssetsDir = layout.buildDirectory.dir("generated/customSeedAssets")
+// Single source of truth (android/gradle.properties); also feeds core-model DialbirdBuildConstants and the desktop packageVersion.
+val dialbirdVersionName: String = providers.gradleProperty("dialbirdVersionName").get().trim()
+val dialbirdVersionCode: Int = providers.gradleProperty("dialbirdVersionCode").get().trim().toInt()
 
 android {
     namespace = "com.dialbird.app"
@@ -46,8 +49,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         minSdk = 29
         targetSdk = 36
-        versionCode = 341
-        versionName = "3.4.1"
+        versionCode = dialbirdVersionCode
+        versionName = dialbirdVersionName
         buildConfigField("boolean", "HAS_CUSTOM_SEED", customSeedFilePath.isNotEmpty().toString())
 
         if (!enableAbiSplits) {
@@ -113,6 +116,19 @@ android {
                     abiFilters += "arm64-v8a"
                     abiFilters += "x86_64"
                 }
+            }
+        }
+
+        // Exercise the production optimizer on test devices without changing release signing
+        // or the app ID and data directory of an existing local candidate installation.
+        if (providers.gradleProperty("dialbirdBuildCandidate").orNull == "true") {
+            create("candidate") {
+                initWith(getByName("release"))
+                applicationIdSuffix = ".candidate"
+                signingConfig = signingConfigs.getByName("debug")
+                matchingFallbacks += "release"
+                isDebuggable = false
+                if (!enableAbiSplits) ndk.abiFilters += "x86_64"
             }
         }
     }

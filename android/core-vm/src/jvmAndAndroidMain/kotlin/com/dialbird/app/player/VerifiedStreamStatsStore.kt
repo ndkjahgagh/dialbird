@@ -1,6 +1,5 @@
 package com.dialbird.app.player
 
-import android.content.Context
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -10,23 +9,15 @@ import java.io.File
  * resolution, frame rate, and HDR/Dolby Vision metadata per channel. Entries invalidate automatically
  * when a channel's title changes or exceed 30 days without playback.
  */
-class VerifiedStreamStatsStore private constructor(
-    private val storageFile: File?,
-    private val asyncPersist: Boolean,
+class VerifiedStreamStatsStore(
+    private val storageFile: File? = null,
+    /** Persist on a background writer thread (production hosts); tests write synchronously. */
+    private val asyncPersist: Boolean = false,
 ) {
-    constructor(storageFile: File? = null) : this(storageFile, asyncPersist = false)
-
-    constructor(context: Context) : this(
-        storageFile = File(context.applicationContext.filesDir, FILE_NAME),
-        asyncPersist = true,
-    )
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val lock = Any()
-    private val entries = object : LinkedHashMap<String, VerifiedStreamStats>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, VerifiedStreamStats>?): Boolean =
-            size > MAX_ENTRIES
-    }
+    private val entries = BoundedLruMap<VerifiedStreamStats>(MAX_ENTRIES)
     @Volatile
     private var loaded = false
 
@@ -133,7 +124,7 @@ class VerifiedStreamStatsStore private constructor(
             }
         }
         if (evicted) persistLocked()
-        return LinkedHashMap(entries)
+        return entries.toMap()
     }
 
     private fun persistLocked() {

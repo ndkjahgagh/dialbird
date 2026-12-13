@@ -1,56 +1,114 @@
 import Foundation
 import DialbirdCore
 
-/// Localized runtime string resolver backed by `Localizable.xcstrings` across 18 languages,
-/// with dynamic bundle override so language changes take effect immediately across shared screens.
+/// Localized runtime string resolver backed by compiled `Localizable.xcstrings` (`Localizable.loctable`)
+/// across 18 languages, supporting instant in-app locale switching and CLDR plural resolution across all
+/// 27 plural keys without relying on legacy `.lproj` or `.stringsdict` bundles.
 final class AppleStringsBridge: NSObject, AppleStringsDelegate {
+    private static let missingSentinel = "\u{0000}__DIALBIRD_MISSING_LOC_KEY__"
+    private static let pluralVarRegex = try? NSRegularExpression(pattern: #"%#@([^@]+)@"#)
+    private static let positionalIndexRegex = try? NSRegularExpression(pattern: #"%(\d+)\$"#)
+    private static let sequentialSpecRegex = try? NSRegularExpression(pattern: #"(?<!%)%[0-9.\-+]*[a-zA-Z@]+"#)
+    private static let firstStringPosRegex = try? NSRegularExpression(pattern: #"%1\$[0-9.\-+]*([@s])"#)
+    private static let firstSeqSpecRegex = try? NSRegularExpression(pattern: #"(?<!%)%[0-9.\-+]*([a-zA-Z@]+)"#)
+
     private let lock = NSLock()
+    private let rootBundle: Bundle
     private var activeLanguageTag: String = ""
-    private var activeBundle: Bundle = .main
+    private var activeBundle: Bundle
+    private var activeLocale: Locale = .autoupdatingCurrent
+    private var loctableLoaded = false
+    private var cachedLoctable: [String: [String: Any]]?
     private var cachedStringsDict: [String: Any]?
     private var cachedStringsDictBundlePath: String?
 
-    func setLanguageTag(_ tag: String) {
-        let clean = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+    init(bundle: Bundle = .main, loctableOverride: [String: [String: Any]]? = nil) {
+        self.rootBundle = bundle
+        self.activeBundle = bundle
+        if let loctableOverride {
+            self.cachedLoctable = loctableOverride
+            self.loctableLoaded = true
+        }
+        super.init()
+    }
+
+    var currentLanguageTag: String {
         lock.lock()
         defer { lock.unlock() }
-        if clean == activeLanguageTag && (clean.isEmpty || activeBundle != .main) {
+        return activeLanguageTag
+    }
+
+    func setLanguageTag(_ tag: String) {
+        let normalized = DialbirdLocales.normalizedTag(tag)
+        lock.lock()
+        defer { lock.unlock() }
+        if normalized == activeLanguageTag {
             return
         }
-        activeLanguageTag = clean
-        if clean.isEmpty {
-            activeBundle = .main
+        activeLanguageTag = normalized
+        if normalized.isEmpty {
+            activeLocale = .autoupdatingCurrent
+            activeBundle = rootBundle
             return
         }
+        activeLocale = Locale(identifier: normalized)
+        // Also support legacy .lproj bundles if ever present alongside .loctable.
         let candidates = [
-            clean,
-            clean == "zh-CN" || clean == "zh" ? "zh-Hans" : clean,
-            clean == "pt" ? "pt-BR" : clean,
-            String(clean.prefix(2)),
+            normalized,
+            normalized.replacingOccurrences(of: "-", with: "_"),
+            String(normalized.prefix(2)),
         ]
         for candidate in candidates {
-            if let path = Bundle.main.path(forResource: candidate, ofType: "lproj"),
+            if let path = rootBundle.path(forResource: candidate, ofType: "lproj"),
                let bundle = Bundle(path: path) {
                 activeBundle = bundle
                 return
             }
         }
-        activeBundle = .main
+        activeBundle = rootBundle
     }
 
     func string(forKey resourceKey: String, fallback: String? = nil, args: [Any] = []) -> String {
-        let (bundle, _) = currentBundleAndLang()
-        let template = bundle.localizedString(forKey: resourceKey, value: fallback ?? resourceKey, table: "Localizable")
-        return dialbirdFormatString(template, args: args)
+        let (bundle, langTag, locale) = currentSnapshot()
+
+        // 1. Primary path: compiled Localizable.loctable (from Localizable.xcstrings) with exact runtime locale.
+        if let loctable = loadLoctable() {
+            let localeKeys = Self.resolveLocaleKeys(languageTag: langTag, availableKeys: Set(loctable.keys))
+            for locKey in localeKeys {
+                if let raw = loctable[locKey]?[resourceKey] as? String {
+                    return dialbirdFormatString(raw, args: args)
+                }
+            }
+        }
+
+        // 2. Native iOS/tvOS 16+ String Catalog locale lookup.
+        let nativeLocalized = String(
+            localized: String.LocalizationValue(stringLiteral: resourceKey),
+            defaultValue: String.LocalizationValue(stringLiteral: Self.missingSentinel),
+            table: "Localizable",
+            bundle: bundle,
+            locale: locale
+        )
+        if nativeLocalized != Self.missingSentinel {
+            return dialbirdFormatString(nativeLocalized, args: args)
+        }
+
+        // 3. Legacy bundle fallback.
+        let legacy = bundle.localizedString(forKey: resourceKey, value: Self.missingSentinel, table: "Localizable")
+        if legacy != Self.missingSentinel {
+            return dialbirdFormatString(legacy, args: args)
+        }
+        return dialbirdFormatString(fallback ?? resourceKey, args: args)
     }
 
     func pluralString(forKey resourceKey: String, count: Int, args: [Any] = []) -> String {
-        let (bundle, langTag) = currentBundleAndLang()
+        let (bundle, langTag, locale) = currentSnapshot()
         let template = resolvePluralTemplate(
             bundle: bundle,
             resourceKey: resourceKey,
             count: count,
-            languageTag: langTag
+            languageTag: langTag,
+            locale: locale
         )
         return Self.formatPluralTemplate(template, count: count, args: args)
     }
@@ -79,10 +137,44 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate {
         pluralString(forKey: key.name.lowercased(), count: Int(count), args: args)
     }
 
-    private func currentBundleAndLang() -> (Bundle, String) {
+    private func currentSnapshot() -> (Bundle, String, Locale) {
         lock.lock()
         defer { lock.unlock() }
-        return (activeBundle, activeLanguageTag)
+        return (activeBundle, activeLanguageTag, activeLocale)
+    }
+
+    private func loadLoctable() -> [String: [String: Any]]? {
+        lock.lock()
+        if loctableLoaded {
+            let cached = cachedLoctable
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        var loaded: [String: [String: Any]]? = nil
+        if let url = rootBundle.url(forResource: "Localizable", withExtension: "loctable"),
+           let data = try? Data(contentsOf: url),
+           let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+            var parsed: [String: [String: Any]] = [:]
+            for (locKey, value) in plist {
+                if let table = value as? [String: Any] {
+                    parsed[locKey] = table
+                }
+            }
+            if !parsed.isEmpty {
+                loaded = parsed
+            }
+        }
+
+        lock.lock()
+        if !loctableLoaded {
+            cachedLoctable = loaded
+            loctableLoaded = true
+        }
+        let result = cachedLoctable
+        lock.unlock()
+        return result
     }
 
     private func loadStringsDict(for bundle: Bundle) -> [String: Any]? {
@@ -96,7 +188,7 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate {
         lock.unlock()
 
         let url = bundle.url(forResource: "Localizable", withExtension: "stringsdict")
-            ?? Bundle.main.url(forResource: "Localizable", withExtension: "stringsdict")
+            ?? rootBundle.url(forResource: "Localizable", withExtension: "stringsdict")
         let loaded = url.flatMap { NSDictionary(contentsOf: $0) as? [String: Any] }
 
         lock.lock()
@@ -106,29 +198,68 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate {
         return loaded
     }
 
-    private func resolvePluralTemplate(
-        bundle: Bundle,
-        resourceKey: String,
-        count: Int,
-        languageTag: String
-    ) -> String {
-        if let dict = loadStringsDict(for: bundle),
-           let entry = dict[resourceKey] as? [String: Any],
-           let formatKey = entry["NSStringLocalizedFormatKey"] as? String {
-            let category = Self.cldrPluralCategory(for: count, languageTag: languageTag)
+    static func resolveLocaleKeys(languageTag: String, availableKeys: Set<String>) -> [String] {
+        guard !availableKeys.isEmpty else { return [] }
+        let availableList = Array(availableKeys)
+        var ordered: [String] = []
+        func appendUnique(_ key: String) {
+            if availableKeys.contains(key), !ordered.contains(key) {
+                ordered.append(key)
+            }
+        }
+        func matchCaseInsensitive(_ candidate: String) {
+            let dash = candidate.replacingOccurrences(of: "_", with: "-")
+            let under = candidate.replacingOccurrences(of: "-", with: "_")
+            if let exact = availableKeys.first(where: { $0.caseInsensitiveCompare(dash) == .orderedSame }) {
+                appendUnique(exact)
+            }
+            if let exactUnder = availableKeys.first(where: { $0.caseInsensitiveCompare(under) == .orderedSame }) {
+                appendUnique(exactUnder)
+            }
+        }
+
+        let clean = DialbirdLocales.normalizedTag(languageTag)
+        if !clean.isEmpty {
+            matchCaseInsensitive(clean)
+            for pref in Bundle.preferredLocalizations(from: availableList, forPreferences: [clean, languageTag]) {
+                appendUnique(pref)
+            }
+            let base = clean.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? ""
+            if !base.isEmpty {
+                matchCaseInsensitive(base)
+            }
+        } else {
+            let prefs = Locale.preferredLanguages
+            for pref in Bundle.preferredLocalizations(from: availableList, forPreferences: prefs) {
+                appendUnique(pref)
+            }
+            for pref in prefs {
+                let norm = DialbirdLocales.normalizedTag(pref)
+                if !norm.isEmpty {
+                    matchCaseInsensitive(norm)
+                }
+            }
+        }
+        matchCaseInsensitive("en")
+        return ordered
+    }
+
+    /// Resolves a compiled `.loctable` / `.stringsdict` plural dictionary entry (or `.xcstrings`
+    /// `variations.plural` structure) into a concrete localized format template for `count`.
+    static func resolvePluralEntry(_ entry: [String: Any], count: Int, languageTag: String) -> String? {
+        let category = cldrPluralCategory(for: count, languageTag: languageTag)
+
+        // Case 1: Compiled .loctable / .stringsdict NSStringLocalizedFormatKey with %#@var@ substitutions.
+        if let formatKey = entry["NSStringLocalizedFormatKey"] as? String {
             var resolved = formatKey
-            let pattern = #"%#@([^@]+)@"#
-            if let regex = try? NSRegularExpression(pattern: pattern) {
+            if let regex = pluralVarRegex {
                 let matches = regex.matches(in: formatKey, range: NSRange(formatKey.startIndex..., in: formatKey))
                 for match in matches.reversed() {
                     guard let fullRange = Range(match.range, in: formatKey),
                           let varRange = Range(match.range(at: 1), in: formatKey) else { continue }
                     let varName = String(formatKey[varRange])
                     if let varDict = entry[varName] as? [String: Any] {
-                        let chosen = (varDict[category] as? String)
-                            ?? (varDict["other"] as? String)
-                            ?? (varDict["one"] as? String)
-                            ?? ""
+                        let chosen = extractCategoryString(from: varDict, category: category) ?? ""
                         resolved.replaceSubrange(fullRange, with: chosen)
                     }
                 }
@@ -137,8 +268,78 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate {
                 return resolved
             }
         }
-        let raw = bundle.localizedString(forKey: resourceKey, value: resourceKey, table: "Localizable")
-        return raw
+
+        // Case 2: Nested variations.plural dictionary.
+        if let variations = entry["variations"] as? [String: Any],
+           let plural = variations["plural"] as? [String: Any],
+           let chosen = extractCategoryString(from: plural, category: category) {
+            return chosen
+        }
+
+        // Case 3: Flat plural-category dictionary ({"one": "...", "other": "..."}).
+        if let chosen = extractCategoryString(from: entry, category: category) {
+            return chosen
+        }
+        return nil
+    }
+
+    private static func extractCategoryString(from dict: [String: Any], category: String) -> String? {
+        let fallbackOrder = [category, "other", "one", "many", "few", "two", "zero"]
+        for key in fallbackOrder {
+            if let s = dict[key] as? String {
+                return s
+            }
+            if let nested = dict[key] as? [String: Any],
+               let unit = nested["stringUnit"] as? [String: Any],
+               let val = unit["value"] as? String {
+                return val
+            }
+        }
+        return nil
+    }
+
+    private func resolvePluralTemplate(
+        bundle: Bundle,
+        resourceKey: String,
+        count: Int,
+        languageTag: String,
+        locale: Locale
+    ) -> String {
+        // 1. Primary path: compiled Localizable.loctable from Localizable.xcstrings.
+        if let loctable = loadLoctable() {
+            let localeKeys = Self.resolveLocaleKeys(languageTag: languageTag, availableKeys: Set(loctable.keys))
+            for locKey in localeKeys {
+                guard let value = loctable[locKey]?[resourceKey] else { continue }
+                let effectiveTag = languageTag.isEmpty ? locKey : languageTag
+                if let dict = value as? [String: Any],
+                   let resolved = Self.resolvePluralEntry(dict, count: count, languageTag: effectiveTag) {
+                    return resolved
+                }
+                if let flat = value as? String, !flat.isEmpty {
+                    return flat
+                }
+            }
+        }
+
+        // 2. Legacy Localizable.stringsdict fallback.
+        if let dict = loadStringsDict(for: bundle),
+           let entry = dict[resourceKey] as? [String: Any],
+           let resolved = Self.resolvePluralEntry(entry, count: count, languageTag: languageTag) {
+            return resolved
+        }
+
+        // 3. Native iOS/tvOS 16+ String Catalog fallback.
+        let native = String(
+            localized: String.LocalizationValue(stringLiteral: resourceKey),
+            defaultValue: String.LocalizationValue(stringLiteral: Self.missingSentinel),
+            table: "Localizable",
+            bundle: bundle,
+            locale: locale
+        )
+        if native != Self.missingSentinel {
+            return native
+        }
+        return bundle.localizedString(forKey: resourceKey, value: resourceKey, table: "Localizable")
     }
 
     static func cldrPluralCategory(for count: Int, languageTag: String) -> String {
@@ -180,7 +381,7 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate {
     }
 
     private static func highestPlaceholderPosition(in template: String) -> Int {
-        guard let regex = try? NSRegularExpression(pattern: #"%(\d+)\$"#) else { return 0 }
+        guard let regex = positionalIndexRegex else { return 0 }
         let matches = regex.matches(in: template, range: NSRange(template.startIndex..., in: template))
         var maxPos = 0
         for m in matches {
@@ -188,18 +389,18 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate {
                 maxPos = max(maxPos, v)
             }
         }
-        if maxPos == 0, let seqRegex = try? NSRegularExpression(pattern: #"(?<!%)%[0-9.\-+]*[a-zA-Z@]+"#) {
+        if maxPos == 0, let seqRegex = sequentialSpecRegex {
             return seqRegex.numberOfMatches(in: template, range: NSRange(template.startIndex..., in: template))
         }
         return maxPos
     }
 
     private static func firstPlaceholderIsString(in template: String) -> Bool {
-        if let regex = try? NSRegularExpression(pattern: #"%1\$[0-9.\-+]*([@s])"#),
+        if let regex = firstStringPosRegex,
            regex.firstMatch(in: template, range: NSRange(template.startIndex..., in: template)) != nil {
             return true
         }
-        if let seq = try? NSRegularExpression(pattern: #"(?<!%)%[0-9.\-+]*([a-zA-Z@]+)"#),
+        if let seq = firstSeqSpecRegex,
            let m = seq.firstMatch(in: template, range: NSRange(template.startIndex..., in: template)),
            let r = Range(m.range(at: 1), in: template) {
             let spec = template[r]

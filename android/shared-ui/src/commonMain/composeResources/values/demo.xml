@@ -1,0 +1,10 @@
+<resources>
+    <string name="demo_try">Try demo</string>
+    <string name="demo_title">Dialbird demo</string>
+    <string name="demo_info">Open the sample guide and play a short clip offline. Your setup and viewing history stay unchanged.</string>
+    <string name="demo_source">Sample source · 1 channel</string>
+    <string name="demo_channel">01   Dialbird Nature</string>
+    <string name="demo_summary">Birds glide over a mountain lake at sunset.</string>
+    <string name="demo_clip">Sunset Lake</string>
+    <string name="demo_error">Could not play the sample clip.</string>
+</resources>

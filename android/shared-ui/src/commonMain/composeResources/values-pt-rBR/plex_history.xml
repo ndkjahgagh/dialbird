@@ -1,0 +1,14 @@
+<resources>
+    <string name="plex_watch_history">Histórico de exibição</string>
+    <string name="home_plex_watch_history">Plex · Histórico de exibição</string>
+    <string name="plex_collections">Coleções</string>
+    <string name="plex_no_collections">Nenhuma coleção encontrada</string>
+    <string name="plex_track_forced">Forçadas</string>
+    <string name="plex_sub_find">Buscar legendas</string>
+    <string name="plex_sub_confirm">Adicionar estas legendas a este título no seu servidor Plex?</string>
+    <string name="plex_sub_unavailable">Não foi possível verificar as legendas. Confira no Plex antes de tentar novamente.</string>
+    <string name="plex_split_incomplete">Alguns arquivos ou durações estão indisponíveis. Só o arquivo selecionado será reproduzido.</string>
+    <string name="plex_current_profile">Perfil: %1$s</string>
+    <string name="plex_choose_profile">Escolha um perfil do Plex</string>
+    <string name="plex_profile_pin_required">%1$s · PIN necessário</string>
+</resources>

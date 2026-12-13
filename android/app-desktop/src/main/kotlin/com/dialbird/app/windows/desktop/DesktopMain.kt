@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -47,6 +48,9 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpSize
@@ -63,18 +67,25 @@ import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.CrossProcessRecordingInvalidator
 import com.dialbird.app.data.desktop.DesktopCredentialStore
+import com.dialbird.app.data.desktop.DesktopDiagnosticsLogging
 import com.dialbird.app.data.desktop.DesktopPlatformPaths
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.data.windows.WindowsTlsKeyStore
 import com.dialbird.app.i18n.ComposeResourceStrings
+import com.dialbird.app.i18n.ComposeSyncMessageResolver
+import com.dialbird.app.i18n.DesktopAppLocale
+import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.recording.Recording
+import com.dialbird.app.recording.ProviderQuota
+import com.dialbird.app.recording.forSource
 import com.dialbird.app.ui.DialbirdRootApp
 import com.dialbird.app.ui.JvmPlatformArtworkHost
 import com.dialbird.app.ui.LocalDesktopMuteToggle
@@ -89,6 +100,7 @@ import com.dialbird.app.ui.LocalToggleFullscreen
 import com.dialbird.app.ui.PlatformSavedRecordingPlayer
 import com.dialbird.app.ui.SavedRecordingPlayerFactory
 import com.dialbird.app.ui.VideoBoundsPx
+import com.dialbird.app.ui.settings.FeedbackEvents
 import com.dialbird.app.ui.theme.AppThemeMode
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.DialbirdGold
@@ -97,16 +109,20 @@ import com.dialbird.app.ui.theme.LocalCanForceOrientation
 import com.dialbird.app.ui.theme.LocalDialbirdLocale
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.LocalMinuteClockEpoch
+import com.dialbird.app.ui.theme.SystemTimeZoneRevision
 import com.dialbird.app.ui.theme.resolveDialbirdPalette
 import com.dialbird.app.ui.theme.resolveDisplayTimeZone
 import com.dialbird.app.vm.core.JvmJellyfinPlatform
 import com.dialbird.app.vm.core.JvmMultiViewPlatform
-import com.dialbird.app.vm.core.JvmReminderAlarms
+import com.dialbird.app.vm.ParentalIdleRelockPolicy
+import com.dialbird.app.vm.PeriodicRefreshOutcome
+import com.dialbird.app.vm.core.InProcessPeriodicSyncScheduler
 import com.dialbird.app.vm.core.LazyRoomReminderStore
 import com.dialbird.app.vm.core.PlaybackServiceHook
 import com.dialbird.app.vm.core.PreferencesSportsPrefs
 import com.dialbird.app.vm.core.PreferencesSyncPrefs
 import com.dialbird.app.vm.core.TvHomeHook
+import com.dialbird.app.windows.agent.DesktopDvrAgentLauncher
 import com.dialbird.app.windows.agent.DesktopDvrSchedulers
 import com.dialbird.app.windows.agent.WindowsRecordingStorage
 import com.dialbird.app.windows.desktop.player.LibMpvNative
@@ -124,8 +140,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -138,8 +158,8 @@ import java.awt.Toolkit
 import java.awt.event.AWTEventListener
 import java.awt.event.WindowStateListener
 import java.io.File
-import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.SwingUtilities
 import kotlin.math.roundToInt
@@ -161,6 +181,10 @@ private const val PREF_WIN_Y = "win_bounds_y"
 private const val PREF_WIN_W = "win_bounds_w"
 private const val PREF_WIN_H = "win_bounds_h"
 private const val PREF_WIN_MAX = "win_bounds_maximized"
+/** Per-extra-EPG cache scope (ETag reuse across restarts), kept out of the main prefs file like Android does. */
+private const val EXTRA_EPG_SCOPE_PREFS_FILE = "extra-epg-scope.json"
+private const val DESKTOP_AUTO_DVR_INITIAL_DELAY_MS = 10L * 60_000L
+private const val DESKTOP_AUTO_DVR_INTERVAL_MS = 6L * 60L * 60_000L
 
 private val desktopProbeJson = Json { prettyPrint = false }
 
@@ -195,6 +219,8 @@ fun main(args: Array<String>) {
         }
         return
     }
+    // GUI-subsystem launcher: without this, stderr diagnostics, SLF4J output and crashes are lost.
+    DesktopDiagnosticsLogging.install(desktopPaths.logsDir, DesktopDiagnosticsLogging.DESKTOP_LOG_BASE_NAME)
 
     val pendingRaiseBeforeUiReady = AtomicBoolean(false)
     val raiseExistingWindowCallback = AtomicReference<(() -> Unit)?>(null)
@@ -231,6 +257,17 @@ fun main(args: Array<String>) {
             name = "dialbird-single-instance-release"
         },
     )
+    // Cross-process guide/catalog sync lease shared with the DVR agent daemon: taken before the store exists, so a
+    // daemon guide refresh still in flight finishes before this GUI syncs anything (no concurrent sync on the DB).
+    val guiSyncLease = DesktopGuiSyncLease(paths.rootDir)
+    guiSyncLease.start(CoroutineScope(SupervisorJob() + Dispatchers.IO))
+    // Also keeps the lease (and its FileChannel) strongly reachable for the whole process lifetime.
+    Runtime.getRuntime().addShutdownHook(
+        Thread { runCatching { guiSyncLease.close() } }.apply {
+            isDaemon = true
+            name = "dialbird-sync-lease-release"
+        },
+    )
 
     val tlsStore = WindowsTlsKeyStore(desktopPaths).registerGlobally()
     // The pairing secret only serves the optional LAN DVR companion: fail closed for that feature (no tray copy
@@ -246,18 +283,48 @@ fun main(args: Array<String>) {
     val creds = DesktopCredentialStore(desktopPaths)
     val plexSecretStore = WindowsPlexSecretStore(creds)
     val taskScheduler = DesktopDvrSchedulers.forCurrentOs(paths)
+    // The LAN DVR Companion server, mDNS advertiser and the closed-app due-recording / Auto-DVR loop only run in
+    // `dialbird-dvr-agent --daemon`. MSIX also launches it from its StartupTask, but only at logon; portable/unpackaged
+    // installs (and Linux/macOS) have no such launcher. Start it here whenever DVR is on and a native agent exists
+    // (D-21); the daemon's own instance lock rejects duplicates. Dev runs have no native agent: nothing is spawned.
+    val dvrAgentCommand = DesktopDvrAgentLauncher.resolveNativeAgentCommand(paths, taskScheduler)
+    val dvrAgentAvailable = paths.isPackaged || dvrAgentCommand != null
+    fun startDvrDaemonIfNeeded(dvrEnabled: Boolean) {
+        val result = runCatching {
+            DesktopDvrAgentLauncher.startDaemonIfNeeded(paths, dvrEnabled, commandResolver = { dvrAgentCommand })
+        }.getOrDefault(DesktopDvrAgentLauncher.DaemonStartResult.FAILED)
+        when (result) {
+            DesktopDvrAgentLauncher.DaemonStartResult.UNAVAILABLE -> System.err.println(
+                "DialbirdDesktop: no native dialbird-dvr-agent launcher (development run); LAN DVR companion daemon not started.",
+            )
+            DesktopDvrAgentLauncher.DaemonStartResult.FAILED -> System.err.println(
+                "DialbirdDesktop: the DVR agent daemon could not be started (packaged=${paths.isPackaged}).",
+            )
+            else -> Unit
+        }
+    }
     // Register logon DVR recovery silently without UAC when the DVR module is enabled.
     if (ModuleGatingPolicy.isDvrModuleEnabledInPrefs(prefs)) {
-        Thread { runCatching { taskScheduler.registerLogonRecoveryTask() } }.apply {
+        Thread {
+            runCatching { taskScheduler.registerLogonRecoveryTask() }
+            startDvrDaemonIfNeeded(dvrEnabled = true)
+        }.apply {
             isDaemon = true
             name = "dialbird-logon-task-sync"
         }.start()
     }
 
     var dbInstance: DialbirdDatabase? = null
+    var dbInvalidator: CrossProcessRecordingInvalidator? = null
     val dbLock = Any()
+    val dbWatchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     fun getDb(): DialbirdDatabase = synchronized(dbLock) {
-        dbInstance ?: DialbirdDatabase.buildJvmDatabase(paths.databaseFile).also { dbInstance = it }
+        dbInstance ?: DialbirdDatabase.buildJvmDatabase(paths.databaseFile).also { db ->
+            dbInstance = db
+            // D-05: the DVR agent writes recording status from its own process; replay those writes into this
+            // process's Room observers so Recordings, tray counts and taskbar progress follow the capture.
+            dbInvalidator = CrossProcessRecordingInvalidator(db, paths.databaseFile).also { it.start(dbWatchScope) }
+        }
     }
 
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -272,6 +339,10 @@ fun main(args: Array<String>) {
     val httpClient = IptvHttpClient()
 
     val languageTagState = mutableStateOf(prefs.getString(WindowsLocaleHost.PREF_APP_LANGUAGE).orEmpty())
+    // D-07: capture the OS locale, then apply the stored in-app language before any UI composes.
+    DesktopAppLocale.apply(languageTagState.value)
+    // D-40: diagnostics ring buffer gets the app-open marker (Android records it in MainActivity.onCreate).
+    FeedbackEvents.record(FeedbackEvents.Event.APP_OPENED)
     val localeHost = WindowsLocaleHost(prefs) { nextTag ->
         languageTagState.value = nextTag
     }
@@ -287,31 +358,54 @@ fun main(args: Array<String>) {
     appScope.launch(Dispatchers.IO) {
         runSuspendCatching { dvrPlatform.cancelScheduledDvrWorkIfDisabled() }
     }
+    var storePlatformRef: WindowsStorePlatformHost? = null
+    val lastDvrModuleEnabled = AtomicBoolean(ModuleGatingPolicy.isDvrModuleEnabledInPrefs(prefs))
     val storePlatform = WindowsStorePlatformHost(
         paths = paths,
         prefs = prefs,
         scheduler = taskScheduler,
         onModulesChanged = { modules ->
+            val wasDvrEnabled = lastDvrModuleEnabled.getAndSet(modules.effectiveDvr)
             if (!modules.effectiveDvr) {
                 appScope.launch(Dispatchers.IO) {
                     runSuspendCatching { dvrPlatform.cancelScheduledDvrWorkIfDisabled() }
+                }
+            } else if (!wasDvrEnabled) {
+                // D-23: disabling DVR deleted every \Dialbird\DVR_<id> task but kept the rows SCHEDULED, and the
+                // daemon exits while DVR is off. Turning it back on must re-arm them now, not at the next restart.
+                appScope.launch(Dispatchers.IO) {
+                    runCatching { taskScheduler.registerLogonRecoveryTask() }
+                    runSuspendCatching { storePlatformRef?.reconcileAlarmsAndRecordings() }
+                    startDvrDaemonIfNeeded(dvrEnabled = true)
                 }
             }
         },
         dbProvider = ::getDb,
         onShutdownJellyfinImageLoader = { artworkHost.shutdownJellyfinImageLoader() },
+        syncMessageResolver = ComposeSyncMessageResolver { languageTagState.value },
+        extraEpgScopePrefs = WindowsPreferencesStore(File(paths.rootDir, EXTRA_EPG_SCOPE_PREFS_FILE)),
     )
+    storePlatformRef = storePlatform
     val plexPlatform = WindowsPlexPlatform(storePlatform = storePlatform)
     val lanPlatform = WindowsLanPlatform(
         localeHost = localeHost,
         assetReader = { name -> WindowsPlatformUiBridge.readBundledResourceText(name) },
     )
     var storeRef: DialbirdStore? = null
+    // No WorkManager on desktop: refresh playlists/EPG in-process on the Settings interval while the app runs (tray too).
+    val periodicSyncScheduler = InProcessPeriodicSyncScheduler(
+        scope = appScope,
+        refresh = { allowWhileBusy ->
+            storeRef?.runInProcessPeriodicRefresh(allowWhileBusy) ?: PeriodicRefreshOutcome.DISABLED
+        },
+    )
     val sourceSyncPlatform = WindowsSourceSyncPlatform(
         playbackActiveProvider = { playbackEngine.hasActivePlayback() },
         runningRecordingsProvider = {
             storeRef?.uiState?.value?.recordings?.any { it.status == Recording.ACTIVE } == true
         },
+        periodicScheduler = periodicSyncScheduler,
+        startupCatalogStore = storePlatform.startupCatalogStore,
     )
 
     val espnFetcher = createDesktopEspnFetcher(
@@ -319,6 +413,7 @@ fun main(args: Array<String>) {
         isSportsModuleEnabled = { storeRef?.uiState?.value?.enabledModules?.effectiveSports != false },
     )
 
+    val trayManager = DesktopTrayManager(prefs = prefs)
     val parentalControls = ParentalControls(
         prefs = parentalPrefs,
         elapsed = storePlatform::elapsedRealtimeMs,
@@ -347,7 +442,18 @@ fun main(args: Array<String>) {
         sourceSyncPlatform = sourceSyncPlatform,
         syncPrefs = PreferencesSyncPrefs(prefs),
         multiViewPlatform = JvmMultiViewPlatform(prefs, storePlatform, playbackEngine),
-        reminderAlarms = JvmReminderAlarms(parentalControls),
+        reminderAlarms = DesktopReminderAlarms(
+            parental = parentalControls,
+            languageTagProvider = { languageTagState.value },
+            notifier = { caption, body, reminder ->
+                trayManager.showNotification(caption, body) {
+                    appScope.launch {
+                        raiseExistingWindowCallback.get()?.invoke()
+                        storeRef?.handleReminderDeepLink(reminder.reminderId, reminder.channelId, reminder.gameId)
+                    }
+                }
+            },
+        ),
         reminderStore = LazyRoomReminderStore(::getDb),
         sportsPrefs = PreferencesSportsPrefs(prefs),
         espnFetcher = espnFetcher,
@@ -357,11 +463,55 @@ fun main(args: Array<String>) {
         mainImmediate = Dispatchers.Main.immediate,
     )
     storeRef = store
+    // D-22: no WorkManager on desktop. Re-run Auto-DVR rules on a timer while the app (or tray) is open, so new
+    // airings beyond the first batch (5 per rule, 7-day window) keep getting scheduled even without a sync.
+    appScope.launch {
+        delay(DESKTOP_AUTO_DVR_INITIAL_DELAY_MS)
+        while (isActive) {
+            store.evaluateAutoDvrRules()
+            delay(DESKTOP_AUTO_DVR_INTERVAL_MS)
+        }
+    }
+    // D-06: live/multi-view slots hold provider watch leases; mirror the out-of-process DVR agent's captures into the
+    // same StreamCapacity so a starting recording pauses the contended viewer (RECORDING_HANDOFF) like Android, new
+    // viewers respect the provider limit, and recordingWillInterruptViewing counts running captures.
+    playbackEngine.capacityMessages = DesktopCapacityMessages.forLanguage { languageTagState.value }
+    val recordingCapacityMirror = DesktopRecordingCapacityMirror()
+    appScope.launch {
+        combine(
+            getDb().recordingDao().observe(),
+            store.uiState
+                .map { Triple(it.sources, it.multiViewBudget.accountBySource, it.enabledModules.effectiveDvr) }
+                .distinctUntilChanged(),
+        ) { recordings, quotaInputs -> recordings to quotaInputs }
+            .collectLatest { (recordings, quotaInputs) ->
+                val (sources, accountBySource, dvrEnabled) = quotaInputs
+                while (true) {
+                    val now = System.currentTimeMillis()
+                    val nextBoundary = recordingCapacityMirror.sync(
+                        recordings = if (dvrEnabled) recordings else emptyList(),
+                        nowMs = now,
+                    ) { sourceId -> ProviderQuota.forSource(sourceId, sources, accountBySource) } ?: break
+                    delay((nextBoundary - now).coerceIn(250L, 60_000L))
+                }
+            }
+    }
+    // Surface a missing/quarantined/non-LGPL libmpv at startup (persistent banner, D-25) instead of only when the
+    // first stream fails or as a toast that disappears.
+    appScope.launch(Dispatchers.IO) {
+        if (!LibMpvNative.isAvailable()) {
+            System.err.println("Dialbird: libmpv unavailable: ${LibMpvNative.lastLoadDiagnostic.orEmpty()}")
+            withContext(Dispatchers.Main) {
+                store.setPlayerEngineUnavailable(true)
+            }
+        }
+    }
 
     val uiBridge = WindowsPlatformUiBridge(
         localeHost = localeHost,
         playbackEngine = rawPlaybackEngine,
         initialDirProvider = { WindowsRecordingStorage.resolveConfiguredRootDir(paths, prefs) },
+        demoRoot = paths.downloadsDir,
         prefs = prefs,
     )
     uiBridge.syncSlotVolume(0)
@@ -390,7 +540,6 @@ fun main(args: Array<String>) {
         )
     }
 
-    val trayManager = DesktopTrayManager(prefs = prefs)
     val savedBounds = loadInitialWindowBounds(prefs)
     val traySupported = !GraphicsEnvironment.isHeadless() && SystemTray.isSupported()
     val startMinimized = args.contains("--minimized") && traySupported
@@ -428,14 +577,24 @@ fun main(args: Array<String>) {
         LaunchedEffect(isVisible, popOutMultiViewWorkspace, poppedOutTileIndices) {
             if (isVisible) {
                 rawPlaybackEngine.setBackgroundAudioOnly(false)
+                store.onHostWindowShownFromTray()
+                // Restored from the tray: the guide may be stale and the OS time zone may have changed meanwhile.
+                DesktopTimeZoneRefresher.refresh()
+                periodicSyncScheduler.nudge()
             } else {
-                store.stopGuidePreview()
-                if (store.uiState.value.parent.unlocked) {
-                    store.lockParentalControls()
-                }
-                rawPlaybackEngine.setBackgroundAudioOnly(
-                    !popOutMultiViewWorkspace && poppedOutTileIndices.isEmpty(),
-                )
+                val playbackVisibleElsewhere = popOutMultiViewWorkspace || poppedOutTileIndices.isNotEmpty()
+                // Background Live Audio + parental lock decide (store.shouldContinueBackgroundLiveAudio); reminders,
+                // LAN onboarding, periodic sync and EPG refresh keep running while hidden in the tray.
+                store.onHostWindowHiddenToTray(playbackVisibleElsewhere = playbackVisibleElsewhere)
+                rawPlaybackEngine.setBackgroundAudioOnly(!playbackVisibleElsewhere)
+            }
+        }
+        // Reminders become tray notifications (never auto-tune) while the window is hidden or minimized.
+        LaunchedEffect(isVisible, windowState.isMinimized) {
+            store.setHostWindowHidden((!isVisible || windowState.isMinimized) && trayManager.isInstalled)
+            if (isVisible && !windowState.isMinimized) {
+                DesktopTimeZoneRefresher.refresh()
+                periodicSyncScheduler.nudge()
             }
         }
 
@@ -476,6 +635,15 @@ fun main(args: Array<String>) {
             }
         }
 
+        // D-20: locking the Windows session (Win+L, idle lock, user switch) re-locks Parental Controls and Kids
+        // settings without stopping playback the locked rules still allow.
+        DisposableEffect(Unit) {
+            val sessionLockMonitor = WindowsSessionLockMonitor.start {
+                SwingUtilities.invokeLater { store.relockOnHostDeactivated() }
+            }
+            onDispose { sessionLockMonitor?.close() }
+        }
+
         fun shutdownUiKeepDvrActive() {
             if (!shuttingDown.compareAndSet(false, true)) return
             isVisible = false
@@ -494,6 +662,7 @@ fun main(args: Array<String>) {
                 runCatching { rawPlaybackEngine.removeListener(volumeSyncListener) }
                 runCatching { uiBridge.close() }
                 runCatching { trayManager.finishPreferenceWrites() }
+                runCatching { periodicSyncScheduler.stop() }
                 runCatching { store.onCleared() }
                 runCatching { appScope.cancel() }
                 runCatching { dvrPlatform.close() }
@@ -502,6 +671,11 @@ fun main(args: Array<String>) {
                 runCatching { powerInhibitor.close() }
                 runCatching { artworkHost.shutdown() }
                 synchronized(dbLock) {
+                    // Wait for a poll/nudge in flight before closing the database it writes through (the poller never
+                    // takes dbLock, so awaiting it here cannot deadlock).
+                    runCatching { dbInvalidator?.closeAndAwait() }
+                    dbInvalidator = null
+                    runCatching { dbWatchScope.cancel() }
                     runCatching { dbInstance?.close() }
                     dbInstance = null
                 }
@@ -588,12 +762,74 @@ fun main(args: Array<String>) {
                 }
         }
 
+        // D-38: slot 0 is really playing (engine state, not just "player open"): a paused VOD or a live channel that
+        // hide-to-tray stopped (D-16) is not, so it neither holds the global media keys nor publishes Playing.
+        val slot0ActivelyPlaying = DesktopGlobalMediaKeys.isSlotActivelyPlaying(
+            slot = playbackSlots[0],
+            isPaused = uiState.singlePlayer.isPaused,
+        )
+        val latestSlot0ActivelyPlaying by rememberUpdatedState(slot0ActivelyPlaying)
+        val latestWindowVisible by rememberUpdatedState(isVisible)
+        // D-38: claim the hardware media keys system-wide only while playback is running, so Play/Pause/Next/Prev
+        // keep working when another app has focus or the window is hidden to the tray with background live audio,
+        // and other media apps get their keys back as soon as Dialbird pauses, stops or is suspended.
+        val globalMediaKeys = remember {
+            DesktopGlobalMediaKeys.createForCurrentOs { vkCode ->
+                appScope.launch { DesktopMediaKeys.dispatch(store, vkCode) }
+            }
+        }
+        DisposableEffect(globalMediaKeys) {
+            onDispose { globalMediaKeys.close() }
+        }
+        LaunchedEffect(globalMediaKeys) {
+            snapshotFlow {
+                DesktopGlobalMediaKeys.shouldHoldMediaKeys(
+                    isSinglePlayerOpen = uiState.singlePlayer.isSinglePlayerOpen,
+                    isCasting = uiState.cast.isConnected,
+                    isActivelyPlaying = latestSlot0ActivelyPlaying,
+                )
+            }
+                .distinctUntilChanged()
+                .collect { hold -> withContext(Dispatchers.IO) { globalMediaKeys.setActive(hold) } }
+        }
+        // D-38: OS media session (Windows SMTC): title in the media flyout / lock screen and its Play, Pause,
+        // Stop, Next and Previous buttons (also Bluetooth headsets) routed back into the player.
+        val systemMediaControls = remember {
+            WindowsSystemMediaControls(
+                onButton = { button ->
+                    appScope.launch {
+                        WindowsSystemMediaControls.dispatch(
+                            store,
+                            button,
+                            isPlaying = latestSlot0ActivelyPlaying,
+                            allowStart = DesktopGlobalMediaKeys.allowsStartFromMediaButton(
+                                windowVisible = latestWindowVisible,
+                                isActivelyPlaying = latestSlot0ActivelyPlaying,
+                            ),
+                        )
+                    }
+                },
+            )
+        }
+        DisposableEffect(systemMediaControls) {
+            onDispose { systemMediaControls.close() }
+        }
+        val mediaSessionState = WindowsSystemMediaControls.MediaState(
+            active = uiState.singlePlayer.isSinglePlayerOpen && !uiState.cast.isConnected,
+            title = uiState.singlePlayer.title,
+            subtitle = uiState.singlePlayer.currentProgramTitle.ifBlank { uiState.singlePlayer.subtitle },
+            isPlaying = slot0ActivelyPlaying,
+            canSkip = uiState.singlePlayer.isLiveStream,
+        )
+        LaunchedEffect(systemMediaControls, primaryWindow, mediaSessionState) {
+            systemMediaControls.update(primaryWindow, mediaSessionState)
+        }
+
         // Sync Windows Display Auto Frame Rate (AFR) off-EDT; keep matched rate across brief pause/resume.
         val currentAfrRequest by rememberUpdatedState(
             WindowsDisplayAfrManager.AfrUpdateRequest(
                 afrMode = uiState.afrMode,
                 afrScope = uiState.afrScope,
-                windowsAfrPrefEnabled = false,
                 videoActive = uiState.singlePlayer.isSinglePlayerOpen &&
                     uiState.singlePlayer.errorMessage == null,
                 isLiveStream = uiState.singlePlayer.isLiveStream,
@@ -616,8 +852,7 @@ fun main(args: Array<String>) {
             snapshotFlow { currentAfrRequest }
                 .distinctUntilChanged()
                 .collect { req ->
-                    val enabled = withContext(Dispatchers.IO) { WindowsDisplayAfrManager.isWindowsAfrPrefEnabled(prefs) }
-                    afrManager.updateForPlaybackAsync(req.copy(windowsAfrPrefEnabled = enabled))
+                    afrManager.updateForPlaybackAsync(req)
                 }
         }
 
@@ -681,14 +916,21 @@ fun main(args: Array<String>) {
                 }
         }
 
-        val activeTimeZone = remember(uiState.useDeviceLocalTimezone, uiState.manualTimezoneId) {
+        val activeTimeZone = remember(uiState.useDeviceLocalTimezone, uiState.manualTimezoneId, SystemTimeZoneRevision.current) {
             resolveDisplayTimeZone(uiState.useDeviceLocalTimezone, uiState.manualTimezoneId)
         }
         var systemDark by remember { mutableStateOf(true) }
         var minuteClockEpochMs by remember { mutableStateOf(System.currentTimeMillis()) }
         LaunchedEffect(Unit) {
+            var lastTickMs = System.currentTimeMillis()
             while (true) {
                 val now = System.currentTimeMillis()
+                if (now - lastTickMs > 3L * 60_000L || now < lastTickMs) {
+                    // Wall clock jumped (resume from sleep/hibernate or clock change): re-check zone and guide freshness.
+                    withContext(Dispatchers.IO) { DesktopTimeZoneRefresher.refresh() }
+                    periodicSyncScheduler.nudge()
+                }
+                lastTickMs = now
                 minuteClockEpochMs = now
                 val toNextMinute = (60_000L - (now % 60_000L)).coerceIn(1_000L, 60_000L)
                 delay(toNextMinute)
@@ -728,8 +970,7 @@ fun main(args: Array<String>) {
             )
         }
         val activeLocale = remember(languageTagState.value) {
-            val tag = languageTagState.value.ifBlank { Locale.getDefault().toLanguageTag() }
-            DialbirdLocales.resolveLocaleForTag(tag)
+            DesktopAppLocale.resolve(languageTagState.value)
         }
 
         val activeCount = uiState.recordings.count { it.status == Recording.ACTIVE }
@@ -745,12 +986,14 @@ fun main(args: Array<String>) {
                 onToggleNativeHdrSurface = { enabled ->
                     preferNativeHdrSurface = Platform.isWindows() && enabled
                 },
-                onCopyPairingSecret = if (companionPairingSecret != null) {
+                // Only offer pairing when a DVR agent daemon can actually serve the LAN companion (D-21).
+                onCopyPairingSecret = if (companionPairingSecret != null && dvrAgentAvailable) {
                     { DesktopTrayManager.copyTextToClipboard(companionPairingSecret) }
                 } else {
                     null
                 },
                 initialLanguageTag = activeLocale.toLanguageTag(),
+                copyPairingSecretVisible = uiState.enabledModules.effectiveDvr,
             )
             if (!installed && !isVisible) {
                 isVisible = true
@@ -762,6 +1005,10 @@ fun main(args: Array<String>) {
         }
         LaunchedEffect(activeCount, scheduledCount) {
             trayManager.updateDvrSummary(activeCount, scheduledCount)
+        }
+        // The daemon (and so LAN pairing) stops while DVR is off: keep the tray item in step with the module toggle.
+        LaunchedEffect(uiState.enabledModules.effectiveDvr) {
+            trayManager.setCopyPairingSecretVisible(uiState.enabledModules.effectiveDvr)
         }
         LaunchedEffect(
             uiState.singlePlayer.isSinglePlayerOpen,
@@ -844,14 +1091,28 @@ fun main(args: Array<String>) {
                 store.onForegroundStart()
             }
 
-            // Optional minimize-to-tray when explicitly enabled and tray is available.
+            // A Windows/macOS time-zone change is only picked up when the JVM re-reads it: do that on focus.
+            DisposableEffect(window) {
+                val focusListener = object : java.awt.event.WindowAdapter() {
+                    override fun windowGainedFocus(e: java.awt.event.WindowEvent?) {
+                        DesktopTimeZoneRefresher.refresh()
+                    }
+                }
+                window.addWindowFocusListener(focusListener)
+                onDispose { window.removeWindowFocusListener(focusListener) }
+            }
+
+            // Optional minimize-to-tray when explicitly enabled and tray is available. A plain minimize keeps playing
+            // but re-locks Parental Controls and Kids settings (D-20); hide-to-tray re-locks in onHostWindowHiddenToTray.
             DisposableEffect(window) {
                 val stateListener = WindowStateListener { e ->
-                    val iconified = (e.newState and Frame.ICONIFIED) != 0
+                    val iconified = (e.newState and Frame.ICONIFIED) != 0 && (e.oldState and Frame.ICONIFIED) == 0
                     if (iconified && trayManager.isInstalled && trayManager.isMinimizeToTrayEnabled()) {
                         SwingUtilities.invokeLater {
                             isVisible = false
                         }
+                    } else if (iconified) {
+                        store.relockOnHostDeactivated()
                     }
                 }
                 window.addWindowStateListener(stateListener)
@@ -919,19 +1180,54 @@ fun main(args: Array<String>) {
                 }
             }
 
+            // D-20: re-lock an unlocked parental / Kids-settings session after Settings > Parental Controls >
+            // "Auto re-lock when idle" without keyboard or mouse input in any Dialbird window (default 10 min,
+            // Off available). Video that is playing counts as activity; minimize, hide-to-tray and session lock re-lock
+            // immediately regardless of this setting.
+            val lastUserActivityMs = remember { AtomicLong(monotonicNowMs()) }
+            DisposableEffect(Unit) {
+                if (GraphicsEnvironment.isHeadless()) {
+                    onDispose { }
+                } else {
+                    val toolkit = Toolkit.getDefaultToolkit()
+                    val activityListener = AWTEventListener { lastUserActivityMs.set(monotonicNowMs()) }
+                    toolkit.addAWTEventListener(
+                        activityListener,
+                        AWTEvent.MOUSE_EVENT_MASK or
+                            AWTEvent.MOUSE_MOTION_EVENT_MASK or
+                            AWTEvent.MOUSE_WHEEL_EVENT_MASK or
+                            AWTEvent.KEY_EVENT_MASK,
+                    )
+                    onDispose { toolkit.removeAWTEventListener(activityListener) }
+                }
+            }
+            val idleRelockUnlocked = ParentalIdleRelockPolicy.hasUnlockedState(
+                parentUnlocked = uiState.parent.unlocked,
+                kidsSettingsUnlocked = uiState.kidsSettingsUnlocked,
+                activeProfileIsKids = uiState.activeProfile.isKidsProfile,
+            )
+            // Only video that is actually playing holds the timer off: a paused, failed or stalled player (or a
+            // Multi-View page whose tiles all failed) still re-locks, counting from when playback stopped.
+            val idleRelockVideoPlaying = ParentalIdleRelockPolicy.isVideoPlaying(uiState)
+            LaunchedEffect(uiState.parentalIdleRelockMinutes, idleRelockUnlocked, idleRelockVideoPlaying) {
+                // Unlocking, changing the delay and pausing or ending playback all count as activity.
+                lastUserActivityMs.set(monotonicNowMs())
+                ParentalIdleRelockPolicy.runTimer(
+                    minutes = uiState.parentalIdleRelockMinutes,
+                    hasUnlockedState = idleRelockUnlocked,
+                    playbackActive = idleRelockVideoPlaying,
+                    nowMs = ::monotonicNowMs,
+                    lastActivityMs = lastUserActivityMs::get,
+                    relock = store::relockOnHostDeactivated,
+                )
+            }
+
             // Focused-window Win32 WH_KEYBOARD hook for hardware media keys (Play/Pause/Stop/Next/Prev),
             // since AWT maps Win32 VK_MEDIA_* (0xB0..0xB3) to VK_UNDEFINED rather than 176..179.
             DisposableEffect(window, store, isVisible) {
                 val mediaHook = if (Platform.isWindows() && isVisible) {
                     Win32MediaKeyHook.install(window) { vkCode ->
-                        appScope.launch {
-                            when (vkCode) {
-                                Win32MediaKeyHook.VK_MEDIA_PLAY_PAUSE -> store.togglePauseSinglePlayer()
-                                Win32MediaKeyHook.VK_MEDIA_STOP -> if (store.uiState.value.singlePlayer.isSinglePlayerOpen) store.closeSinglePlayer()
-                                Win32MediaKeyHook.VK_MEDIA_NEXT_TRACK -> if (store.uiState.value.singlePlayer.isSinglePlayerOpen) store.zapChannel(1)
-                                Win32MediaKeyHook.VK_MEDIA_PREV_TRACK -> if (store.uiState.value.singlePlayer.isSinglePlayerOpen) store.zapChannel(-1)
-                            }
-                        }
+                        appScope.launch { DesktopMediaKeys.dispatch(store, vkCode) }
                     }
                 } else {
                     null
@@ -1027,7 +1323,7 @@ fun main(args: Array<String>) {
                 LocalMinuteClockEpoch provides minuteClockEpochMs,
                 LocalDialbirdLocale provides activeLocale,
             ) {
-                key(activeLocale.toLanguageTag()) {
+                ProvideAppResourceLocale(activeLocale) {
                     DialbirdAppTheme(
                         palette = activePalette,
                         locale = activeLocale,
@@ -1047,6 +1343,18 @@ fun main(args: Array<String>) {
                                 },
                         ) {
                             DialbirdRootApp(viewModel = store)
+
+                            if (uiState.playerEngineUnavailable) {
+                                val engineUnavailableText = remember(activeLocale) {
+                                    strings.str(com.dialbird.app.vm.core.VmStringKey.ERR_PLAYER_ENGINE_UNAVAILABLE)
+                                }
+                                DesktopPlayerEngineUnavailableBanner(
+                                    message = engineUnavailableText,
+                                    modifier = Modifier
+                                        .align(Alignment.TopCenter)
+                                        .padding(top = 12.dp, start = 16.dp, end = 16.dp),
+                                )
+                            }
 
                             if (uiState.activeSection == NavSection.MULTI_VIEW &&
                                 uiState.multiView.tileChannels.isNotEmpty() &&
@@ -1105,7 +1413,7 @@ fun main(args: Array<String>) {
                     }
                 }
                 CompositionLocalProvider(LocalDialbirdLocale provides activeLocale) {
-                    key(activeLocale.toLanguageTag()) {
+                    ProvideAppResourceLocale(activeLocale) {
                         DialbirdAppTheme(palette = activePalette, locale = activeLocale) {
                             PopOutMultiViewWorkspaceContent(
                                 tileChannels = mv.tileChannels,
@@ -1154,7 +1462,7 @@ fun main(args: Array<String>) {
                             }
                         }
                         CompositionLocalProvider(LocalDialbirdLocale provides activeLocale) {
-                            key(activeLocale.toLanguageTag()) {
+                            ProvideAppResourceLocale(activeLocale) {
                                 DialbirdAppTheme(palette = activePalette, locale = activeLocale) {
                                     PopOutMultiViewTileContent(
                                         tileIndex = tileIdx,
@@ -1372,6 +1680,31 @@ private fun DesktopVolumeOsdPill(
                     .background(DialbirdGold),
             )
         }
+    }
+}
+
+/** D-25: persistent (non-expiring) notice that the libmpv video engine could not be loaded/started. */
+@Composable
+private fun DesktopPlayerEngineUnavailableBanner(
+    message: String,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(10.dp)
+    Box(
+        modifier = modifier
+            .widthIn(max = 760.dp)
+            .clip(shape)
+            .background(Color(0xF0301010))
+            .border(1.dp, Color(0xAAE57373), shape)
+            .semantics { liveRegion = LiveRegionMode.Polite }
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+    ) {
+        Text(
+            text = message,
+            color = Color.White,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
     }
 }
 
@@ -1752,3 +2085,6 @@ private class Win32MediaKeyHook private constructor(
         }
     }
 }
+
+/** Monotonic milliseconds (immune to wall-clock changes) for inactivity timers. */
+private fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L

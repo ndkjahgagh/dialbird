@@ -38,7 +38,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
         assertEquals("surround_mix_level=1", opts["audio-swresample-o"])
         assertEquals("lavrresample:o=[surround_mix_level=1]", opts["af-defaults"])
         assertEquals("58", opts["sub-margin-y"])
-        assertEquals("protocol_whitelist=http,https,tls,tcp,crypto", opts["demuxer-lavf-o"])
+        assertEquals("protocol_whitelist=[http,https,tls,tcp,crypto,data]", opts["demuxer-lavf-o"])
     }
 
     @Test

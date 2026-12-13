@@ -1,0 +1,13 @@
+<resources>
+    <string name="guide_saved_searches">Saved searches</string>
+    <string name="guide_search_name">Search name</string>
+    <string name="guide_search_update">Update search</string>
+    <string name="guide_search_category">Program category (optional)</string>
+    <string name="guide_search_any_time">Any time</string>
+    <string name="guide_search_weeknights">Mon–Fri from 6 pm</string>
+    <string name="guide_search_weekends">Weekends</string>
+    <string name="guide_search_skip_dvr">Hide scheduled and recorded programs</string>
+    <string name="guide_search_info">Select a search to run it. Saving never schedules a recording.</string>
+    <string name="guide_search_full">Delete a search before saving another.</string>
+    <string name="guide_search_error">Could not change the saved searches.</string>
+</resources>

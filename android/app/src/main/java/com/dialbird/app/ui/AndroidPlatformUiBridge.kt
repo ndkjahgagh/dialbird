@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
+import com.dialbird.app.data.config.LocalPlaylistReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -66,6 +67,9 @@ class AndroidPlatformUiBridge(
     private val viewModel: MainViewModel,
 ) : PlatformUiBridge {
     private val appContext: Context = context.applicationContext
+    override fun createDemoClipFile(): java.io.File =
+        java.io.File.createTempFile("dialbird-demo-", ".mp4", appContext.cacheDir)
+
     private val audioManager: AudioManager? =
         appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val initialWindowBrightness: Float =
@@ -101,18 +105,20 @@ class AndroidPlatformUiBridge(
         return clip.getItemAt(0)?.coerceToText(appContext)?.toString().orEmpty()
     }
 
+    // Only SAF `content://` documents with a persisted read grant qualify. Android sync reads local playlists
+    // exclusively through the ContentResolver (AndroidSyncRepository), so a typed `file:` URI or filesystem path
+    // could never be read and must not be accepted as a "local document" (it used to pass unconditionally).
     override fun hasPersistedReadPermission(uriString: String): Boolean {
-        if (uriString.isBlank()) return false
-        if (uriString.startsWith("file:", ignoreCase = true)) return true
-        val parsed = runCatching { Uri.parse(uriString) }.getOrNull() ?: return false
+        if (!isGrantableDocumentReference(uriString)) return false
+        val parsed = runCatching { Uri.parse(uriString.trim()) }.getOrNull() ?: return false
         return runCatching {
             appContext.contentResolver.persistedUriPermissions.any { it.uri == parsed && it.isReadPermission }
         }.getOrDefault(false)
     }
 
     override fun takePersistableReadPermission(uriString: String): Boolean {
-        if (uriString.startsWith("file:", ignoreCase = true)) return true
-        val parsed = runCatching { Uri.parse(uriString) }.getOrNull() ?: return false
+        if (!isGrantableDocumentReference(uriString)) return false
+        val parsed = runCatching { Uri.parse(uriString.trim()) }.getOrNull() ?: return false
         return runCatching {
             appContext.contentResolver.takePersistableUriPermission(parsed, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             true
@@ -150,6 +156,13 @@ class AndroidPlatformUiBridge(
     }
 
     companion object {
+        /**
+         * Only SAF `content://` documents can carry a (persisted) read grant that Android sync can use; typed `file:`
+         * URIs and filesystem paths are never treated as readable local documents.
+         */
+        internal fun isGrantableDocumentReference(uriString: String): Boolean =
+            uriString.isNotBlank() && LocalPlaylistReference.isContentUri(uriString)
+
         internal fun validateExternalHttpUrl(url: String): String? {
             val trimmed = url.trim()
             if (trimmed.isEmpty()) return null

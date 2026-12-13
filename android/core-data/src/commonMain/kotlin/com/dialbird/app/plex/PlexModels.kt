@@ -131,6 +131,7 @@ data class PlexMediaPart(
     val streams: List<PlexMediaStream> = emptyList(),
     val accessible: Boolean = true,
     val exists: Boolean = true,
+    val hasPreviewIndex: Boolean = false,
 )
 
 @Serializable
@@ -203,6 +204,8 @@ data class PlexMediaItem(
     val markers: List<PlexMarker> = emptyList(),
     val chapters: List<PlexChapter> = emptyList(),
     val editionTitle: String = "",
+    /** Plex reports playback activity as Unix seconds, not playback offsets. */
+    val lastViewedAt: Long = 0L,
 ) {
     val isWatched: Boolean get() = viewCount > 0 && viewOffsetMs <= 0L
     val primaryMedia: PlexMediaVersion? get() = media.firstOrNull { it.selected } ?: media.firstOrNull()
@@ -230,6 +233,7 @@ data class PlexExternalSubtitle(
     val url: String,
     val isDefault: Boolean = false,
     val isForced: Boolean = false,
+    val isHearingImpaired: Boolean = false,
 )
 
 @Serializable
@@ -283,7 +287,18 @@ data class PlexPlaybackPlan(
     val allowPrivateLan: Boolean = false,
     val headers: Map<String, String> = emptyMap(),
     val playbackId: String = "",
-)
+    val subtitlesBurnedIn: Boolean = false,
+    val explicitSubtitleSelection: Boolean = false,
+    val explicitAudioSelection: Boolean = false,
+    val partSpan: PlexPartSpan? = null,
+    val activePartId: Long? = null,
+    val clientIdentifier: String = "",
+    val trackScope: String? = null,
+    val automaticSubtitles: Boolean = false,
+) {
+    /** Plex uses 0 for explicit Off. null keeps automatic track selection. */
+    val clientSubtitlesDisabled: Boolean get() = selectedSubtitleStreamId == 0L || subtitlesBurnedIn
+}
 
 class PlexForceDirectStreamRejectedException(
     val videoDecision: String,

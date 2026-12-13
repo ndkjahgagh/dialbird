@@ -2,7 +2,9 @@ package com.dialbird.app
 
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.ingest.DispatcharrConnectionBudget
+import com.dialbird.app.data.ingest.withDispatcharrConnectionPolicy
 import com.dialbird.app.data.ingest.DispatcharrFailoverPolicy
 import com.dialbird.app.data.ingest.DispatcharrRefreshAction
 import com.dialbird.app.data.ingest.DispatcharrRefreshPolicy
@@ -15,25 +17,42 @@ import org.junit.Test
 class DispatcharrPoliciesTest {
 
     @Test
-    fun connectionBudgetTable() {
-        // TunerCount above the device limit is Dispatcharr's aggregate over all provider profiles (or 10 + custom
-        // streams when one is unlimited), not a per-channel capacity: Auto stays conservative.
-        assertEquals(DispatcharrConnectionBudget.UNKNOWN_DEFAULT, DispatcharrConnectionBudget.effective(null, 101, 1))
-        assertEquals(DispatcharrConnectionBudget.UNKNOWN_DEFAULT, DispatcharrConnectionBudget.effective(null, 101, 5))
-        assertEquals(DispatcharrConnectionBudget.UNKNOWN_DEFAULT, DispatcharrConnectionBudget.effective(null, 6, null))
-        assertEquals(4, DispatcharrConnectionBudget.effective(4, 101, 1))
-        assertEquals(3, DispatcharrConnectionBudget.effective(null, 3, 1))
-        assertEquals(5, DispatcharrConnectionBudget.effective(null, 5, 1))
-        assertEquals(null, DispatcharrConnectionBudget.usableTunerCount(101))
-        assertEquals(null, DispatcharrConnectionBudget.usableTunerCount(0))
-        assertEquals(3, DispatcharrConnectionBudget.usableTunerCount(3))
-        assertEquals(2, DispatcharrConnectionBudget.effective(2, 101, 1))
-        assertEquals(3, DispatcharrConnectionBudget.effective(4, 3, 1))
-        assertEquals(3, DispatcharrConnectionBudget.effective(null, null, 3))
-        assertEquals(2, DispatcharrConnectionBudget.effective(null, null, null))
-        assertEquals(5, DispatcharrConnectionBudget.effective(9, null, null))
-        assertEquals(1, DispatcharrConnectionBudget.effective(0, null, null))
-        assertEquals(5, DispatcharrConnectionBudget.effective(null, null, 40))
+    fun onlyManualOverridesSetASourceLimit() {
+        assertEquals(DispatcharrConnectionBudget.SERVER_MANAGED, DispatcharrConnectionBudget.effective(null))
+        assertEquals(1, DispatcharrConnectionBudget.effective(0))
+        assertEquals(2, DispatcharrConnectionBudget.effective(2))
+        assertEquals(5, DispatcharrConnectionBudget.effective(9))
+    }
+
+    private val legacy = PlaylistSourceEntity(
+        id = "tv", name = "TV", sourceType = "DISPATCHARR",
+        classificationMode = "CURATED_PASSTHROUGH", maxConnections = 2,
+    )
+    private val auto = SourceSecrets(dispatcharrUrl = "http://dispatcharr.local")
+
+    @Test
+    fun savedAutoRowsForgetDerivedLimitsWithoutNeedingDiscovery() {
+        for (oldLimit in listOf(null, 1, 2, 5, 9, 101)) {
+            val row = legacy.copy(providerConnectionLimit = oldLimit)
+            val upgraded = row.withDispatcharrConnectionPolicy { auto }
+            assertEquals(legacy.copy(maxConnections = DispatcharrConnectionBudget.SERVER_MANAGED), upgraded)
+            assertEquals(upgraded, upgraded.withDispatcharrConnectionPolicy { auto })
+            assertEquals(legacy, upgraded.withDispatcharrConnectionPolicy { auto.copy(configuredMaxConnections = 2) })
+        }
+    }
+
+    @Test
+    fun upgradePreservesManualLimitsAndUnavailableAccounts() {
+        val manual = auto.copy(configuredMaxConnections = 2)
+        assertEquals(legacy, legacy.withDispatcharrConnectionPolicy { manual })
+        val clamped = legacy.copy(providerConnectionLimit = 2)
+        assertEquals(legacy.copy(maxConnections = 4), clamped.withDispatcharrConnectionPolicy {
+            manual.copy(configuredMaxConnections = 4)
+        })
+        assertEquals(legacy, legacy.withDispatcharrConnectionPolicy { error("locked") })
+        assertEquals(legacy, legacy.withDispatcharrConnectionPolicy { SourceSecrets() })
+        val other = legacy.copy(sourceType = "XTREAM", providerConnectionLimit = 2)
+        assertEquals(other, other.withDispatcharrConnectionPolicy { auto })
     }
 
     @Test

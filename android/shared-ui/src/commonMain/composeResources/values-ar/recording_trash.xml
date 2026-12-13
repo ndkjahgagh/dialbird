@@ -1,0 +1,9 @@
+<resources>
+    <string name="recordings_trash">سلة المهملات</string>
+    <string name="recordings_move_to_trash">نقل إلى سلة المهملات</string>
+    <string name="recordings_restore">استعادة</string>
+    <string name="recordings_permanent_delete">حذف نهائي</string>
+    <string name="recordings_trash_explanation">تخفي سلة المهملات التسجيلات عن هذا الملف الشخصي على هذا الجهاز. تظل الملفات تشغل مساحة تخزين. يمكنك استعادتها ما دام الملف وتفاصيل التسجيل موجودين على الجهاز.</string>
+    <string name="recordings_trash_empty">سلة المهملات فارغة.</string>
+    <string name="recordings_trash_error">تعذر تحديث سلة المهملات. تأكد من حفظ التسجيل على هذا الجهاز وحاول مجددًا.</string>
+</resources>

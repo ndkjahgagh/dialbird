@@ -34,7 +34,7 @@ work = "2.10.5"
 coil3 = "3.2.0"
 zxing = "3.5.3"
 smbj = "0.13.0"
-slf4jNop = "2.0.16"
+slf4j = "2.0.16"
 tukaaniXz = "1.10"
 jna = "5.17.0"
 junit = "4.13.2"
@@ -91,7 +91,8 @@ coil3-compose = { group = "io.coil-kt.coil3", name = "coil-compose", version.ref
 coil3-network-okhttp = { group = "io.coil-kt.coil3", name = "coil-network-okhttp", version.ref = "coil3" }
 zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxing" }
 smbj = { group = "com.hierynomus", name = "smbj", version.ref = "smbj" }
-slf4j-nop = { group = "org.slf4j", name = "slf4j-nop", version.ref = "slf4jNop" }
+slf4j-nop = { group = "org.slf4j", name = "slf4j-nop", version.ref = "slf4j" }
+slf4j-jdk14 = { group = "org.slf4j", name = "slf4j-jdk14", version.ref = "slf4j" }
 tukaani-xz = { group = "org.tukaani", name = "xz", version.ref = "tukaaniXz" }
 jna = { group = "net.java.dev.jna", name = "jna", version.ref = "jna" }
 jna-platform = { group = "net.java.dev.jna", name = "jna-platform", version.ref = "jna" }

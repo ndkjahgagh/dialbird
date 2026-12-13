@@ -44,6 +44,7 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.DISPATCHARR_DVR_ERR_SCHEDULE_FAILED -> Res.string.dispatcharr_dvr_err_schedule_failed
     VmStringKey.DISPATCHARR_DVR_SCHEDULED_TOAST -> Res.string.dispatcharr_dvr_scheduled_toast
     VmStringKey.DISPATCHARR_DVR_STOPPED_TOAST -> Res.string.dispatcharr_dvr_stopped_toast
+    VmStringKey.DVR_MY_TEAMS_NONE_ENABLED -> Res.string.dvr_my_teams_none_enabled
     VmStringKey.ERR_ARCHIVE_UNAVAILABLE -> Res.string.err_archive_unavailable
     VmStringKey.ERR_ASPECT_RATIO_SET -> Res.string.err_aspect_ratio_set
     VmStringKey.ERR_AUDIO_TRACK_SET -> Res.string.err_audio_track_set
@@ -107,6 +108,7 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.ERR_CHANNEL_UNAVAILABLE -> Res.string.err_channel_unavailable
     VmStringKey.ERR_CHANNEL_UNAVAILABLE_REFRESH -> Res.string.err_channel_unavailable_refresh
     VmStringKey.ERR_DEFAULT_UA_UPDATED -> Res.string.err_default_ua_updated
+    VmStringKey.ERR_DRM_UNSUPPORTED -> Res.string.err_drm_unsupported
     VmStringKey.ERR_DVR_EXTERNAL_STORAGE_LABEL -> Res.string.err_dvr_external_storage_label
     VmStringKey.ERR_DVR_FOLDER_INVALID -> Res.string.err_dvr_folder_invalid
     VmStringKey.ERR_DVR_FOLDER_NOT_WRITABLE -> Res.string.err_dvr_folder_not_writable
@@ -152,8 +154,10 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.ERR_OFFLINE_DOWNLOAD_NOT_READY -> Res.string.err_offline_download_not_ready
     VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE -> Res.string.err_offline_download_unavailable_profile
     VmStringKey.ERR_PREV_STREAM_CLOSING -> Res.string.err_prev_stream_closing
+    VmStringKey.ERR_PLAYER_ENGINE_UNAVAILABLE -> Res.string.err_player_engine_unavailable
     VmStringKey.ERR_PROGRAM_OUTSIDE_CATCHUP -> Res.string.err_program_outside_catchup
     VmStringKey.ERR_PROVIDER_HTTPS_STREAM -> Res.string.err_provider_https_stream
+    VmStringKey.ERR_STREAM_TARGET_BLOCKED -> Res.string.err_stream_target_blocked
     VmStringKey.ERR_RATE_LIMIT_RETRYING -> Res.string.err_rate_limit_retrying
     VmStringKey.ERR_RECORDING_HANDOFF -> Res.string.err_recording_handoff
     VmStringKey.ERR_RECORDING_SCHEDULE_FAILED -> Res.string.err_recording_schedule_failed
@@ -249,6 +253,11 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.PROFILE_ERR_UNLOCK_MANAGE -> Res.string.profile_err_unlock_manage
     VmStringKey.RECORDINGS_ALARM_PERMISSION_PROMPT -> Res.string.recordings_alarm_permission_prompt
     VmStringKey.RECORDINGS_DELETE_BLOCKED_ACTIVE -> Res.string.recordings_delete_blocked_active
+    VmStringKey.RECORDINGS_ERR_CONNECTION_OVERLAP -> Res.string.recordings_err_connection_overlap
+    VmStringKey.RECORDINGS_ERR_DEVICE_LIMIT -> Res.string.recordings_err_device_limit
+    VmStringKey.RECORDINGS_ERR_DUPLICATE_TIME -> Res.string.recordings_err_duplicate_time
+    VmStringKey.RECORDINGS_ERR_ENABLE_SOURCE -> Res.string.recordings_err_enable_source
+    VmStringKey.RECORDINGS_ERR_WINDOW_ENDED -> Res.string.recordings_err_window_ended
     VmStringKey.RECORDINGS_NAS_SYNC_EMPTY -> Res.string.recordings_nas_sync_empty
     VmStringKey.RECORDINGS_NAS_SYNC_FAILED -> Res.string.recordings_nas_sync_failed
     VmStringKey.RECORDINGS_NAS_SYNC_NOT_CONFIGURED -> Res.string.recordings_nas_sync_not_configured
@@ -381,6 +390,14 @@ class ComposeResourceStrings(
                 DensityQualifier::class.java,
             ).apply { isAccessible = true }
         }
+
+        @OptIn(InternalResourceApi::class)
+        internal fun newEnvironment(
+            language: LanguageQualifier,
+            region: RegionQualifier,
+            theme: ThemeQualifier,
+            density: DensityQualifier,
+        ): ResourceEnvironment = resourceEnvCtor.newInstance(language, region, theme, density)
 
         @OptIn(InternalResourceApi::class)
         fun environmentForTag(normalizedTag: String): ResourceEnvironment {

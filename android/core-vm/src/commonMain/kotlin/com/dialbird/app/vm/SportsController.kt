@@ -235,8 +235,11 @@ class SportsController(
         cachedSportsMatcher = null
         val leagues = sportsBundle.scoreboards.map { LeagueMeta(it.key, it.label) }
         val regions = sportsBundle.regions.map { it.region }.filter { it.isNotBlank() }.distinct()
+        // Leagues are only known once the bundle loaded; only then is it safe to drop an empty enabled_leagues
+        // that a bundle-less build or its backup persisted (it would otherwise disable every league).
+        val repairedEmptyLeagues = leagues.isNotEmpty() && prefs.repairEmptyEnabledLeaguesOnce()
         val curEnabledLeagues = ui.value.enabledLeagues
-        val effectiveLeagues = if (!prefs.hasEnabledLeagues()) {
+        val effectiveLeagues = if (repairedEmptyLeagues || !prefs.hasEnabledLeagues()) {
             leagues.map { it.key }.toSet()
         } else {
             curEnabledLeagues
@@ -290,6 +293,7 @@ class SportsController(
     }
 
     fun toggleLeagueSelection(leagueKey: String) {
+        if (ui.value.availableLeagues.isEmpty()) return
         val updated = ui.value.enabledLeagues.toMutableSet()
         if (!updated.add(leagueKey)) updated.remove(leagueKey)
         setEnabledLeagues(updated)
@@ -297,6 +301,9 @@ class SportsController(
 
     fun setEnabledLeagues(leagues: Set<String>) {
         if (ui.value.isMutationRestricted) return
+        // With no leagues available (sports bundle not loaded) any write would persist an empty enabled_leagues
+        // that later disables every league, here and on devices that import this install's backup.
+        if (ui.value.availableLeagues.isEmpty()) return
         prefs.putEnabledLeagues(leagues)
         ui.update { cur ->
             val nextSelected = if (cur.selectedLeague in leagues || cur.selectedLeague == "all") {

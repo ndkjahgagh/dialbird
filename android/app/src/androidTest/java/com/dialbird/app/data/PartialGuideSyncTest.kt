@@ -31,10 +31,12 @@ class PartialGuideSyncTest {
         val end = format.format(now.plusSeconds(3600)) + " +0000"
         var revision = "old"
         var failB = false
+        var moveA = false
         val http = OkHttpClient.Builder().addInterceptor { chain ->
             val req = chain.request()
             val name = req.url.encodedPath.substringAfterLast('/')
             val status = if (name == "b" && failB) 503 else 200
+            val actualStart = if (moveA && name == "a") format.format(now.plusSeconds(240)) + " +0000" else start
             val body = if (name == "playlist") {
                 """#EXTM3U x-tvg-url="https://fixture.example/a,https://fixture.example/b"
                     |#EXTINF:-1 tvg-id="a" group-title="Sports",Sports A
@@ -42,7 +44,7 @@ class PartialGuideSyncTest {
                     |#EXTINF:-1 tvg-id="b" group-title="Sports",Sports B
                     |https://fixture.example/live/b
                 """.trimMargin()
-            } else """<tv><programme channel="$name" start="$start" stop="$end"><title>$name $revision</title></programme></tv>"""
+            } else """<tv><programme channel="$name" start="$actualStart" stop="$end"><title>$name $revision</title></programme></tv>"""
             Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(status).message("fixture").body(body.toResponseBody()).build()
         }.build()
         try {
@@ -60,6 +62,11 @@ class PartialGuideSyncTest {
             assertNotNull(repo.syncSingleSource("fixture"))
             assertEquals(listOf("a new", "b old"), titles())
             assertTrue(SyncRepository.epgRevision.value > publishedRevision)
+            moveA = true
+            assertNotNull(repo.syncSingleSource("fixture"))
+            assertEquals(listOf("a new", "b old"), titles())
+            val scheduled = db.epgProgramDao().searchProgramsForAutoDvrFtsRaw("new", now.epochSecond - 600, now.epochSecond + 4000)
+            assertEquals(now.epochSecond + 240, scheduled.single().startEpochSec)
             val partialRevision = SyncRepository.epgRevision.value
             failB = false
             assertNull(repo.syncSingleSource("fixture"))

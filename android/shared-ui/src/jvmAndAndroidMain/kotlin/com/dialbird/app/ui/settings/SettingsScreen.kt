@@ -31,6 +31,7 @@ import com.dialbird.app.data.db.ExtraEpgSourceEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.db.hasServerManagedConnections
 import com.dialbird.app.data.ingest.DohProvider
 import com.dialbird.app.data.ingest.SourceGroupFilter
 import com.dialbird.app.data.mapping.CountryChannelFilter
@@ -62,6 +63,9 @@ import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.app.ui.ProfileAvatarBadge
 import com.dialbird.app.ui.ProfileEditorDialog
 import com.dialbird.app.ui.ProfilePinPromptDialog
+import com.dialbird.app.ui.ProfileSwitchPinFlow
+import com.dialbird.app.vm.ParentalIdleRelockPolicy
+import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.ui.QrMatrixCanvas
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.requiresPinForKidsUnlock
@@ -71,6 +75,7 @@ import com.dialbird.app.ui.dialbirdRepeatCount
 import com.dialbird.app.ui.isConfirmKey
 import com.dialbird.app.ui.isDpadDownKey
 import com.dialbird.app.ui.isDpadUpKey
+import com.dialbird.app.ui.DocumentSaveOutcome
 import com.dialbird.app.ui.rememberPlatformOpenTextDocumentLauncher
 import com.dialbird.app.ui.rememberPlatformSaveTextDocumentLauncher
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
@@ -98,6 +103,7 @@ import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.dialbirdSwitchColors
 import com.dialbird.app.ui.theme.formatMinuteOfDay
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
+import com.dialbird.app.ui.theme.SystemTimeZoneRevision
 import com.dialbird.app.ui.theme.resolveDisplayTimeZone
 import com.dialbird.shared.ui.generated.resources.*
 import androidx.compose.foundation.LocalIndication
@@ -137,6 +143,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -197,6 +204,14 @@ import java.util.Locale
 import java.util.TimeZone
 
 private const val MAX_BACKUP_FILE_BYTES = ConfigBackupCodec.MAX_BACKUP_BYTES
+
+/**
+ * D-39: the "Tunneled Video Playback (Android TV)" toggle only applies to Android's MediaCodec path.
+ * Hidden on Desktop (sdkInt == 0); shown on Android TV, and on other Android devices only while
+ * the flag is already on so it can still be turned off.
+ */
+internal fun showTunneledPlaybackToggle(sdkInt: Int, isTvDevice: Boolean, tunneledPlayback: Boolean): Boolean =
+    sdkInt > 0 && (isTvDevice || tunneledPlayback)
 private val SettingsCardShape = RoundedCornerShape(16.dp)
 private val SettingsInsetShape = RoundedCornerShape(10.dp)
 private val SettingsSwitchRingShape = RoundedCornerShape(20.dp)
@@ -279,7 +294,8 @@ fun SettingsScreen(
     var editingProfileTarget by remember { mutableStateOf<UserProfileEntity?>(null) }
     var pendingDeleteProfile by remember { mutableStateOf<UserProfileEntity?>(null) }
     var pendingSwitchPinProfile by remember { mutableStateOf<UserProfileEntity?>(null) }
-    val activeTimeZone = remember(state.useDeviceLocalTimezone, state.manualTimezoneId) {
+    var pendingDeleteAuthProfile by remember { mutableStateOf<UserProfileEntity?>(null) }
+    val activeTimeZone = remember(state.useDeviceLocalTimezone, state.manualTimezoneId, SystemTimeZoneRevision.current) {
         resolveDisplayTimeZone(state.useDeviceLocalTimezone, state.manualTimezoneId)
     }
     val activeLocale = rememberActiveDialbirdLocale()
@@ -298,7 +314,7 @@ fun SettingsScreen(
         filterGroupsSource != null || showTvCloneImport || showTvCloneShareDialog ||
         state.lanSetup.isActive || confirmDisablePin || showAllHiddenDialog ||
         showKidsUnlockPinDialog || showCreateProfileDialog || editingProfileTarget != null ||
-        pendingDeleteProfile != null || pendingSwitchPinProfile != null
+        pendingDeleteProfile != null || pendingSwitchPinProfile != null || pendingDeleteAuthProfile != null
     RestoreFocusOnOverlayDismiss(
         overlayOpen = anyModalOpen,
         restoreTargetProvider = { focusRestore.restoreTarget() },
@@ -337,6 +353,7 @@ fun SettingsScreen(
             editingProfileTarget = null
             pendingDeleteProfile = null
             pendingSwitchPinProfile = null
+            pendingDeleteAuthProfile = null
         }
     }
 
@@ -348,6 +365,7 @@ fun SettingsScreen(
             onSubmitPin = { pin -> viewModel.unlockKidsSettings(pin) },
             onSuccess = { showKidsUnlockPinDialog = false },
             onDismiss = { showKidsUnlockPinDialog = false },
+            lockoutSeconds = { viewModel.pinLockoutRemainingSeconds(ProfileController.PinGate.KIDS_EXIT) },
         )
     }
     if (state.parent.restricted) {
@@ -435,6 +453,41 @@ fun SettingsScreen(
     val anchorCardRequesters = remember(categoryAnchors) {
         categoryAnchors.associate { it.second to FocusRequester() }
     }
+    val targets = remember(state.activeProfile.id) { SettingTarget.entries.associateWith { FocusRequester() } }
+    var searchOpen by remember(targets) { mutableStateOf(false) }
+    var searchQuery by remember(targets) { mutableStateOf("") }
+    var unavailable by remember(targets) { mutableStateOf(false) }
+    var pendingJump by remember(targets) { mutableStateOf<SettingTarget?>(null) }
+    val passthrough = state.audioOutputMode == AudioOutputMode.HDMI_PASSTHROUGH
+    if (searchOpen) {
+        SettingsSearchDialog(
+            modules = state.enabledModules,
+            passthrough = passthrough,
+            query = searchQuery,
+            unavailable = unavailable,
+            onQuery = { searchQuery = it; unavailable = false },
+            onSelect = { searchOpen = false; pendingJump = it; unavailable = false },
+            onDismiss = { searchOpen = false; searchQuery = ""; unavailable = false },
+        )
+    }
+    LaunchedEffect(pendingJump, state.enabledModules, targets, passthrough) {
+        val target = pendingJump ?: return@LaunchedEffect
+        val focused = target.available(state.enabledModules, passthrough) && withTimeoutOrNull(900L) {
+            gridState.scrollToItem(target.card)
+            snapshotFlow { gridState.layoutInfo.visibleItemsInfo.any { it.index == target.card } }.first { it }
+            // Wait for the dialog to release focus and the destination's focus node to attach.
+            do {
+                delay(32L)
+                val acquired = runCatching { targets.getValue(target).requestFocus() }.getOrDefault(false)
+            } while (!acquired)
+            true
+        } == true
+        pendingJump = null
+        if (!focused) {
+            unavailable = true
+            searchOpen = true
+        }
+    }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         val cappedWidth = PlayQualityPolicies.largeScreenContentMaxWidthDp(state.isTvDevice, maxWidth.value)
@@ -446,11 +499,18 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             // UI-P3-02: Lightweight quick-jump category chip rail; derivedStateOf eliminates per-frame scroll recompositions.
+            // An adaptive grid can put two categories on the same row. Scrolling to
+            // the right-hand card still reports the left-hand card as first visible.
+            var requestedCategory by remember { mutableStateOf<Int?>(null) }
             val activeAnchorTarget by remember(gridState, categoryAnchors) {
                 derivedStateOf {
                     val lastTarget = categoryAnchors.last().second
                     val visibleItems = gridState.layoutInfo.visibleItemsInfo
-                    if (!gridState.canScrollForward && visibleItems.any { it.index >= lastTarget }) {
+                    val first = visibleItems.firstOrNull { it.index == gridState.firstVisibleItemIndex }
+                    val requested = visibleItems.firstOrNull { it.index == requestedCategory }
+                    if (requested != null && (requested.row == first?.row || !gridState.canScrollForward)) {
+                        requested.index
+                    } else if (!gridState.canScrollForward && visibleItems.any { it.index >= lastTarget }) {
                         lastTarget
                     } else {
                         val currentFirst = gridState.firstVisibleItemIndex
@@ -463,6 +523,9 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth().focusGroup().selectableGroup(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    item(key = "settings_search") {
+                        DialbirdActionPill(label = stringResource(Res.string.settings_search_controls)) { searchOpen = true }
+                    }
                     items(categoryAnchors, key = { "cat_${it.second}_${it.first.key}" }, contentType = { "settings_cat" }) { (labelRes, targetIndex) ->
                         DialbirdActionPill(
                             label = stringResource(labelRes),
@@ -478,6 +541,7 @@ fun SettingsScreen(
                             },
                         ) {
                             jumpScope.launch {
+                                requestedCategory = targetIndex
                                 gridState.animateScrollToItem(targetIndex)
                                 withTimeoutOrNull(450L) {
                                     snapshotFlow {
@@ -492,6 +556,7 @@ fun SettingsScreen(
                 }
                 Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
             }
+            CompositionLocalProvider(LocalSettingRequesters provides targets) {
             LazyVerticalGrid(
                 state = gridState,
                 columns = gridColumns,
@@ -668,14 +733,19 @@ fun SettingsScreen(
         // 3: Background Refresh & Fast Startup Cache
         item(key = "card_bg_sync") {
             val supportsBackgroundSync = PlatformSystemInfo.sdkInt > 0
+            // Desktop refreshes in-process on the same interval/scope settings (no WorkManager there).
+            val isDesktopHost = !supportsBackgroundSync
             SettingsCard(
                 title = stringResource(if (supportsBackgroundSync) Res.string.settings_bg_sync_card_title else Res.string.common_refresh),
                 subtitle = stringResource(if (supportsBackgroundSync) Res.string.settings_bg_sync_card_subtitle else Res.string.settings_bg_sync_desktop_subtitle),
             ) {
-                if (supportsBackgroundSync) {
+                run {
                     SettingToggleRow(
                         title = stringResource(Res.string.settings_bg_sync_enable_title),
-                        subtitle = stringResource(Res.string.settings_bg_sync_enable_subtitle),
+                        subtitle = stringResource(
+                            if (isDesktopHost) Res.string.settings_bg_sync_enable_subtitle_desktop
+                            else Res.string.settings_bg_sync_enable_subtitle,
+                        ),
                         checked = state.bgSyncEnabled,
                         onCheckedChange = viewModel::setBgSyncEnabled,
                     )
@@ -716,6 +786,7 @@ fun SettingsScreen(
                     }
                 }
                 SettingToggleRow(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Launch],
                     title = stringResource(Res.string.settings_sync_on_launch_title),
                     subtitle = stringResource(Res.string.settings_sync_on_launch_subtitle),
                     checked = state.syncOnLaunch,
@@ -729,6 +800,10 @@ fun SettingsScreen(
                         checked = state.syncOnMetered,
                         onCheckedChange = viewModel::setSyncOnMetered,
                     )
+                }
+                // Startup catalog cache is backed on Android, Apple and Desktop (D-35), so it is not gated on
+                // WorkManager background-sync support.
+                run {
                     val cacheSubtitle = when {
                         state.parent.enabled -> stringResource(Res.string.settings_startup_cache_parental_sub)
                         !state.startupCatalogCacheEnabled -> stringResource(Res.string.settings_startup_cache_disabled_sub)
@@ -763,7 +838,7 @@ fun SettingsScreen(
                             onClick = { viewModel.syncEpgOnlyNow() },
                         )
                     }
-                    if (supportsBackgroundSync && cacheStats.exists) {
+                    if (cacheStats.exists) {
                         DialbirdActionPill(
                             label = stringResource(Res.string.settings_startup_cache_clear_btn),
                             onClick = { viewModel.clearStartupCatalogCache() },
@@ -785,6 +860,7 @@ fun SettingsScreen(
                 modifier = Modifier.focusRequester(anchorCardRequesters.getValue(4)).focusGroup(),
             ) {
                 OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Language],
                     title = stringResource(Res.string.common_language),
                     subtitle = stringResource(Res.string.settings_language_subtitle),
                 ) {
@@ -805,7 +881,9 @@ fun SettingsScreen(
                         )
                     }
                 }
-                OptionChipGroup(title = stringResource(Res.string.settings_theme_mode)) {
+                OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Theme],
+                    title = stringResource(Res.string.settings_theme_mode)) {
                     AppThemeMode.entries.forEach { mode ->
                         DialbirdActionPill(
                             label = stringResource(if (state.isTvDevice && mode == AppThemeMode.LIGHT) Res.string.theme_daylight_tv else mode.labelRes()),
@@ -910,6 +988,7 @@ fun SettingsScreen(
                     }
                 }
                 OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.AdSkip],
                     title = stringResource(Res.string.settings_dvr_ad_skip_title),
                     subtitle = stringResource(Res.string.settings_dvr_ad_skip_subtitle),
                 ) {
@@ -923,6 +1002,7 @@ fun SettingsScreen(
                     }
                 }
                 OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.AdJump],
                     title = stringResource(Res.string.settings_dvr_ad_jump_title),
                     subtitle = stringResource(Res.string.settings_dvr_ad_jump_subtitle),
                 ) {
@@ -938,6 +1018,7 @@ fun SettingsScreen(
                     }
                 }
                 OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.PrePad],
                     title = stringResource(Res.string.settings_dvr_pre_padding_title),
                     subtitle = stringResource(Res.string.settings_dvr_pre_padding_sub),
                 ) {
@@ -949,6 +1030,7 @@ fun SettingsScreen(
                     }
                 }
                 OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.PostPad],
                     title = stringResource(Res.string.settings_dvr_post_padding_title),
                     subtitle = stringResource(Res.string.settings_dvr_post_padding_sub),
                 ) {
@@ -1001,6 +1083,28 @@ fun SettingsScreen(
                 }
                 if (PlatformSystemInfo.sdkInt > 0) {
                     BiometricParentalToggleRow(state = state, store = viewModel)
+                } else {
+                    // D-20 (Desktop): re-lock an unlocked parental / Kids-settings session after inactivity.
+                    OptionChipGroup(
+                        title = stringResource(Res.string.settings_parental_idle_relock_title),
+                        subtitle = stringResource(Res.string.settings_parental_idle_relock_sub),
+                    ) {
+                        ParentalIdleRelockPolicy.OPTIONS_MIN.forEach { mins ->
+                            val lbl = if (mins == ParentalIdleRelockPolicy.OFF) {
+                                stringResource(Res.string.common_off)
+                            } else {
+                                stringResource(Res.string.common_minutes_short, mins)
+                            }
+                            DialbirdActionPill(
+                                lbl,
+                                selected = state.parentalIdleRelockMinutes == mins,
+                                accentTint = DialbirdGold,
+                                selectable = true,
+                            ) {
+                                viewModel.setParentalIdleRelockMinutes(mins)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1113,6 +1217,7 @@ fun SettingsScreen(
         item(key = "card_help_privacy") {
             SettingsCard(title = stringResource(Res.string.settings_help_title), subtitle = stringResource(Res.string.settings_help_subtitle)) {
                 SettingToggleRow(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Https],
                     title = stringResource(Res.string.settings_strict_https_title),
                     subtitle = stringResource(Res.string.settings_strict_https_subtitle),
                     checked = state.strictHttpsCredentials,
@@ -1169,8 +1274,13 @@ fun SettingsScreen(
                     }
                 }
                 OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Refresh],
                     title = stringResource(Res.string.settings_afr_title),
-                    subtitle = stringResource(Res.string.settings_afr_subtitle),
+                    // D-15: Windows maps Seamless Only to a refresh-only, judder-only switch; say so on Desktop.
+                    subtitle = stringResource(
+                        if (PlatformSystemInfo.sdkInt > 0) Res.string.settings_afr_subtitle
+                        else Res.string.settings_afr_subtitle_desktop,
+                    ),
                 ) {
                     AfrMode.entries.forEach { mode ->
                         DialbirdActionPill(stringResource(mode.labelRes()), selected = state.afrMode == mode, accentTint = DialbirdGold, selectable = true) {
@@ -1197,7 +1307,9 @@ fun SettingsScreen(
                     }
                 }
 
-                OptionChipGroup(title = stringResource(Res.string.settings_afr_delay_title), subtitle = stringResource(Res.string.settings_afr_delay_subtitle)) {
+                OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Delay],
+                    title = stringResource(Res.string.settings_afr_delay_title), subtitle = stringResource(Res.string.settings_afr_delay_subtitle)) {
                     SETTINGS_AFR_DELAY_OPTIONS_MS.forEach { ms ->
                         DialbirdActionPill(stringResource(Res.string.common_seconds_short, ms / 1000), selected = state.afrSwitchDelayMs == ms, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setAfrSwitchDelayMs(ms)
@@ -1205,7 +1317,9 @@ fun SettingsScreen(
                     }
                 }
 
-                OptionChipGroup(title = stringResource(Res.string.settings_live_buffer_title)) {
+                OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Buffer],
+                    title = stringResource(Res.string.settings_live_buffer_title)) {
                     LiveBufferProfile.entries.forEach { prof ->
                         DialbirdActionPill(stringResource(prof.labelRes()), selected = state.liveBufferProfile == prof, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setLiveBufferProfile(prof)
@@ -1214,6 +1328,7 @@ fun SettingsScreen(
                 }
 
                 OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Timeshift],
                     title = stringResource(Res.string.settings_timeshift_title),
                     subtitle = stringResource(Res.string.settings_timeshift_subtitle),
                 ) {
@@ -1229,7 +1344,9 @@ fun SettingsScreen(
                     }
                 }
 
-                OptionChipGroup(title = stringResource(Res.string.settings_decoder_title)) {
+                OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Decode],
+                    title = stringResource(Res.string.settings_decoder_title)) {
                     VideoDecoderMode.entries.forEach { mode ->
                         DialbirdActionPill(stringResource(mode.labelRes()), selected = state.videoDecoderMode == mode, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setVideoDecoderMode(mode)
@@ -1237,7 +1354,9 @@ fun SettingsScreen(
                     }
                 }
 
-                OptionChipGroup(title = stringResource(Res.string.settings_abr_title)) {
+                OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Bitrate],
+                    title = stringResource(Res.string.settings_abr_title)) {
                     AbrPolicy.entries.forEach { pol ->
                         DialbirdActionPill(stringResource(pol.labelRes()), selected = state.abrPolicy == pol, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setAbrPolicy(pol)
@@ -1245,14 +1364,19 @@ fun SettingsScreen(
                     }
                 }
 
-                SettingToggleRow(
-                    title = stringResource(Res.string.settings_tunneled_title),
-                    subtitle = stringResource(Res.string.settings_tunneled_subtitle),
-                    checked = state.tunneledPlayback,
-                    onCheckedChange = viewModel::setTunneledPlayback,
-                )
+                // D-39: tunneled playback is an Android TV MediaCodec feature; libmpv (Desktop) ignores it.
+                // Non-TV Android still shows the row while the flag is on so it can be switched off.
+                if (showTunneledPlaybackToggle(PlatformSystemInfo.sdkInt, state.isTvDevice, state.tunneledPlayback)) {
+                    SettingToggleRow(
+                        title = stringResource(Res.string.settings_tunneled_title),
+                        subtitle = stringResource(Res.string.settings_tunneled_subtitle),
+                        checked = state.tunneledPlayback,
+                        onCheckedChange = viewModel::setTunneledPlayback,
+                    )
+                }
 
                 SettingToggleRow(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Autoplay],
                     title = stringResource(Res.string.settings_auto_play_next_title),
                     subtitle = stringResource(Res.string.settings_auto_play_next_subtitle),
                     checked = state.autoPlayNextEpisode,
@@ -1260,6 +1384,7 @@ fun SettingsScreen(
                 )
 
                 SettingToggleRow(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Stats],
                     title = stringResource(Res.string.player_stats_for_nerds),
                     subtitle = stringResource(Res.string.settings_stats_subtitle),
                     checked = state.showStatsForNerds,
@@ -1267,6 +1392,7 @@ fun SettingsScreen(
                 )
 
                 SettingToggleRow(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Badges],
                     title = stringResource(Res.string.player_format_badges_title),
                     subtitle = stringResource(Res.string.player_format_badges_subtitle),
                     checked = state.showFormatBadges,
@@ -1274,6 +1400,7 @@ fun SettingsScreen(
                 )
 
                 SettingToggleRow(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Margins],
                     title = stringResource(Res.string.player_sub_use_margins_title),
                     subtitle = stringResource(Res.string.player_sub_use_margins_subtitle),
                     checked = state.subUseMargins,
@@ -1281,6 +1408,7 @@ fun SettingsScreen(
                 )
 
                 SettingToggleRow(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.SimpleTv],
                     title = stringResource(Res.string.settings_simple_tv_title),
                     subtitle = stringResource(Res.string.settings_simple_tv_subtitle),
                     checked = state.simpleTvMode,
@@ -1288,6 +1416,7 @@ fun SettingsScreen(
                 )
 
                 OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Rewind],
                     title = stringResource(Res.string.settings_rewind_on_resume_title),
                     subtitle = stringResource(Res.string.settings_rewind_on_resume_subtitle),
                 ) {
@@ -1304,6 +1433,7 @@ fun SettingsScreen(
                 }
 
                 OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Watched],
                     title = stringResource(Res.string.settings_watched_threshold_title),
                     subtitle = stringResource(Res.string.settings_watched_threshold_subtitle),
                 ) {
@@ -1338,13 +1468,17 @@ fun SettingsScreen(
                 if (!state.isTvDevice) {
                     SettingToggleRow(
                         title = stringResource(Res.string.settings_bg_audio_title),
-                        subtitle = stringResource(Res.string.settings_bg_audio_subtitle),
+                        subtitle = stringResource(
+                            if (PlatformSystemInfo.sdkInt > 0) Res.string.settings_bg_audio_subtitle
+                            else Res.string.settings_bg_audio_subtitle_desktop,
+                        ),
                         checked = state.bgAudioEnabled,
                         onCheckedChange = viewModel::setBgAudioEnabled,
                     )
                 }
 
                 OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Controls],
                     title = stringResource(Res.string.settings_controls_subtitles_title),
                     subtitle = stringResource(Res.string.settings_controls_subtitles_subtitle),
                     isRadioGroup = false,
@@ -1375,7 +1509,9 @@ fun SettingsScreen(
                 title = stringResource(Res.string.settings_audio_title),
                 subtitle = stringResource(Res.string.settings_audio_subtitle),
             ) {
-                OptionChipGroup(title = stringResource(Res.string.settings_audio_output_mode)) {
+                OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Output],
+                    title = stringResource(Res.string.settings_audio_output_mode)) {
                     AudioOutputMode.entries.forEach { mode ->
                         DialbirdActionPill(stringResource(mode.labelRes()), selected = state.audioOutputMode == mode, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setAudioOutputMode(mode)
@@ -1383,12 +1519,14 @@ fun SettingsScreen(
                     }
                 }
                 SettingToggleRow(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Stereo],
                     title = stringResource(Res.string.settings_stereo_downmix_title),
                     subtitle = stringResource(Res.string.settings_stereo_downmix_subtitle),
                     checked = state.stereoDownmix,
                     onCheckedChange = viewModel::setStereoDownmix,
                 )
                 OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Loudness],
                     title = stringResource(Res.string.player_loudness_title),
                     subtitle = stringResource(
                         if (state.audioOutputMode == AudioOutputMode.HDMI_PASSTHROUGH) {
@@ -1431,6 +1569,7 @@ fun SettingsScreen(
                     }
                 }
                 OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.AudioLanguage],
                     title = stringResource(Res.string.settings_preferred_vod_audio_title),
                     subtitle = stringResource(Res.string.settings_preferred_vod_audio_subtitle),
                 ) {
@@ -1446,6 +1585,7 @@ fun SettingsScreen(
                     }
                 }
                 OptionChipGroup(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.CaptionLanguage],
                     title = stringResource(Res.string.settings_preferred_vod_subtitle_title),
                     subtitle = stringResource(Res.string.settings_preferred_vod_subtitle_subtitle),
                 ) {
@@ -1566,6 +1706,7 @@ fun SettingsScreen(
                 )
 
                 SettingToggleRow(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Optimize],
                     title = stringResource(Res.string.settings_title_optimizer_title),
                     subtitle = stringResource(Res.string.settings_title_optimizer_subtitle),
                     checked = state.titleOptimizerEnabled,
@@ -1611,6 +1752,7 @@ fun SettingsScreen(
                 modifier = Modifier.focusRequester(anchorCardRequesters.getValue(14)).focusGroup(),
             ) {
                 SettingToggleRow(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Preview],
                     title = stringResource(Res.string.settings_preview_in_guide_title),
                     subtitle = stringResource(Res.string.settings_preview_in_guide_subtitle),
                     checked = state.previewInGuide,
@@ -1624,31 +1766,35 @@ fun SettingsScreen(
                     onCheckedChange = viewModel::setAutoPreviewInGuide,
                 )
                 SettingToggleRow(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Clock],
                     title = stringResource(Res.string.settings_corner_clock_title),
                     subtitle = stringResource(Res.string.settings_corner_clock_subtitle),
                     checked = state.showCornerClock,
                     onCheckedChange = viewModel::setShowCornerClock,
                 )
                 SettingToggleRow(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Zap],
                     title = stringResource(Res.string.settings_invert_zap_title),
                     subtitle = stringResource(Res.string.settings_invert_zap_subtitle),
                     checked = state.invertChannelUpDown,
                     onCheckedChange = viewModel::setInvertChannelUpDown,
                 )
                 SettingToggleRow(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.TimeFormat],
                     title = stringResource(Res.string.settings_use_24h_title),
                     subtitle = stringResource(Res.string.settings_use_24h_subtitle),
                     checked = state.use24HourTime,
                     onCheckedChange = viewModel::setUse24HourTime,
                 )
                 SettingToggleRow(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.TimeZone],
                     title = stringResource(Res.string.settings_use_device_tz_title),
                     subtitle = if (state.useDeviceLocalTimezone) {
-                        stringResource(Res.string.settings_using_device_tz, LocaleFormatters.bidiWrap(java.util.TimeZone.getDefault().id, isRtl))
+                        stringResource(Res.string.settings_using_device_tz, LocaleFormatters.bidiWrap(activeTimeZone.id, isRtl))
                     } else {
                         stringResource(
                             Res.string.settings_using_manual_tz,
-                            LocaleFormatters.bidiWrap(state.manualTimezoneId.ifBlank { java.util.TimeZone.getDefault().id }, isRtl),
+                            LocaleFormatters.bidiWrap(state.manualTimezoneId.ifBlank { activeTimeZone.id }, isRtl),
                         )
                     },
                     checked = state.useDeviceLocalTimezone,
@@ -1664,12 +1810,14 @@ fun SettingsScreen(
                     }
                 }
                 SettingToggleRow(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Resume],
                     title = stringResource(Res.string.settings_auto_resume_title),
                     subtitle = stringResource(Res.string.settings_auto_resume_subtitle),
                     checked = state.autoResumeLastChannel,
                     onCheckedChange = viewModel::setAutoResumeLastChannel,
                 )
                 SettingToggleRow(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Offline],
                     title = stringResource(Res.string.settings_show_offline_title),
                     subtitle = stringResource(Res.string.settings_show_offline_subtitle),
                     checked = state.showUnhealthyFeeds,
@@ -1698,6 +1846,7 @@ fun SettingsScreen(
                 }
 
                 SettingToggleRow(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Scaling],
                     title = stringResource(Res.string.settings_mv_smart_scaling_title),
                     subtitle = stringResource(Res.string.settings_mv_smart_scaling_subtitle),
                     checked = state.multiViewSmartScaling,
@@ -1711,13 +1860,14 @@ fun SettingsScreen(
             SettingsCard(
                 title = stringResource(Res.string.settings_on_demand_title),
                 subtitle = stringResource(Res.string.settings_on_demand_subtitle),
+                modifier = Modifier.focusRequester(anchorCardRequesters.getValue(15)).focusGroup(),
             ) {
                 SettingToggleRow(
+                    focusRequester = LocalSettingRequesters.current[SettingTarget.Vod],
                     title = stringResource(Res.string.settings_iptv_vod_title),
                     subtitle = stringResource(Res.string.settings_iptv_vod_subtitle),
                     checked = state.iptvVodEnabled,
                     onCheckedChange = viewModel::setIptvVodEnabled,
-                    focusRequester = anchorCardRequesters.getValue(15),
                     modifier = Modifier.focusProperties {
                         down = focusRestore.rememberRequester("jellyfin_cfg")
                     },
@@ -1866,6 +2016,7 @@ fun SettingsScreen(
             }
         }
             }
+        }
         }
     }
 
@@ -2129,7 +2280,7 @@ fun SettingsScreen(
         } else {
             PlexHomeUserSwitcherDialog(
                 users = switchableHomeUsers,
-                activeUserUuid = state.plex.activeHomeUserUuid,
+                activeUserUuid = state.plex.activeHomeUserUuid.takeUnless { state.plex.homeSessionLocked }.orEmpty(),
                 onSwitchUser = viewModel::switchPlexHomeUser,
                 onDismiss = { showPlexHomeSwitcherModal = false },
             )
@@ -2208,7 +2359,7 @@ fun SettingsScreen(
         ProfileEditorDialog(
             existing = null,
             availableGroups = state.buckets + state.availableCustomGroups,
-            onSave = { name, color, isKids, groupsJson, countryJson, pin, _, _, _ ->
+            onSave = { name, color, isKids, groupsJson, countryJson, pin, _, _, _, _ ->
                 viewModel.createProfile(
                     name = name,
                     avatarColor = color,
@@ -2227,7 +2378,7 @@ fun SettingsScreen(
         ProfileEditorDialog(
             existing = target,
             availableGroups = state.buckets + state.availableCustomGroups,
-            onSave = { name, color, isKids, groupsJson, countryJson, pin, clearPinFlag, clearGroupsFlag, clearCountryFlag ->
+            onSave = { name, color, isKids, groupsJson, countryJson, pin, clearPinFlag, clearGroupsFlag, clearCountryFlag, authPin ->
                 viewModel.updateProfile(
                     profileId = target.id,
                     name = name,
@@ -2239,10 +2390,21 @@ fun SettingsScreen(
                     clearPin = clearPinFlag,
                     clearAllowedGroups = clearGroupsFlag,
                     clearCountryFilter = clearCountryFlag,
+                    authPin = authPin,
                 )
                 editingProfileTarget = null
             },
             onDismiss = { editingProfileTarget = null },
+            authRequirement = { changesPin, turnsOffKids, widensKidsScope ->
+                ProfileController.manageAuthRequirement(
+                    state = state,
+                    existing = target,
+                    changesPin = changesPin,
+                    turnsOffKids = turnsOffKids,
+                    widensKidsScope = widensKidsScope,
+                    deleting = false,
+                )
+            },
         )
     }
 
@@ -2256,26 +2418,46 @@ fun SettingsScreen(
             onConfirm = {
                 val id = target.id
                 pendingDeleteProfile = null
-                jumpScope.launch { viewModel.deleteProfile(id) }
+                // D-18: a PIN-protected profile needs its own PIN or the admin/parent PIN to be deleted.
+                val authRequired = ProfileController.manageAuthRequirement(
+                    state = state,
+                    existing = target,
+                    changesPin = false,
+                    turnsOffKids = false,
+                    deleting = true,
+                ) != ProfileController.ProfileManageAuth.NONE
+                if (authRequired) {
+                    pendingDeleteAuthProfile = target
+                } else {
+                    jumpScope.launch { viewModel.deleteProfile(id) }
+                }
             },
             onDismiss = { pendingDeleteProfile = null },
         )
     }
 
-    pendingSwitchPinProfile?.let { target ->
-        val exitingKids = state.activeProfile.isKidsProfile && !target.isKidsProfile
+    pendingDeleteAuthProfile?.let { target ->
         ProfilePinPromptDialog(
-            title = stringResource(
-                if (exitingKids) Res.string.profiles_kids_exit_pin_title else Res.string.profiles_pin_prompt_title,
-            ),
-            subtitle = if (exitingKids) {
-                stringResource(Res.string.profiles_kids_exit_pin_body)
-            } else {
-                stringResource(Res.string.profiles_pin_prompt_body, target.name)
+            title = stringResource(Res.string.profiles_delete_confirm_title),
+            subtitle = stringResource(Res.string.profiles_auth_pin_body, target.name),
+            onSubmitPin = { pin -> viewModel.deleteProfile(target.id, pin) },
+            onSuccess = { pendingDeleteAuthProfile = null },
+            onDismiss = { pendingDeleteAuthProfile = null },
+            lockoutSeconds = { viewModel.pinLockoutRemainingSeconds(ProfileController.PinGate.PROFILE_MANAGEMENT) },
+        )
+    }
+
+    pendingSwitchPinProfile?.let { target ->
+        ProfileSwitchPinFlow(
+            state = state,
+            target = target,
+            onSwitchProfile = { profileId, kidsExitPin, targetPin ->
+                viewModel.switchProfile(profileId, kidsExitPin, targetPin)
             },
-            onSubmitPin = { pin -> viewModel.switchProfile(target.id, pin) },
             onSuccess = { pendingSwitchPinProfile = null },
             onDismiss = { pendingSwitchPinProfile = null },
+            onVerifyKidsExitPin = { pin -> viewModel.verifyKidsExitPin(pin) },
+            pinLockoutSeconds = { gate -> viewModel.pinLockoutRemainingSeconds(gate) },
         )
     }
 }
@@ -2379,10 +2561,12 @@ internal fun OptionChipGroup(
     title: String,
     subtitle: String? = null,
     isRadioGroup: Boolean = true,
+    focusRequester: FocusRequester? = null,
     content: @Composable () -> Unit,
 ) {
     Column(
         modifier = Modifier
+            .then(if (focusRequester == null) Modifier else Modifier.focusRequester(focusRequester).focusGroup())
             .fillMaxWidth()
             .clip(SettingsInsetShape)
             .background(DialbirdDrawerBlack)
@@ -2513,7 +2697,11 @@ private fun SourceEntryCard(
                         }
                     }
                 }
-                val capacity = pluralStringResource(Res.plurals.source_max_streams, source.maxConnections, source.maxConnections)
+                val capacity = if (source.hasServerManagedConnections) {
+                    stringResource(Res.string.source_dispatcharr_connections_auto)
+                } else {
+                    pluralStringResource(Res.plurals.source_max_streams, source.maxConnections, source.maxConnections)
+                }
                 Text("$modeLabel · $capacity", color = DialbirdTextMuted, style = TabularTextStyle, fontSize = 13.sp)
                 val replaySummary = if (replayCount > 0) " · ${pluralStringResource(Res.plurals.source_replay_count, replayCount, replayCount)}" else ""
                 val readPrefix = if (source.lastSyncReadCount >= 0) "${stringResource(Res.string.source_meta_read_count, source.lastSyncReadCount)} · " else ""
@@ -2735,8 +2923,13 @@ private fun BackupRestoreDialog(
     fun jsonHasSensitiveSecrets(raw: String): Boolean =
         jsonHasPlaintextSecrets(raw) || ConfigBackupCodec.isEncryptedEnvelope(raw)
 
-    val saveFileLauncher = rememberPlatformSaveTextDocumentLauncher { ok ->
-        updateStatus(if (ok) Res.string.settings_backup_saved_file else Res.string.settings_backup_write_failed)
+    val saveFileLauncher = rememberPlatformSaveTextDocumentLauncher { outcome ->
+        when (outcome) {
+            DocumentSaveOutcome.SAVED -> updateStatus(Res.string.settings_backup_saved_file)
+            DocumentSaveOutcome.FAILED -> updateStatus(Res.string.settings_backup_write_failed)
+            // D-39: dismissing the save dialog is not an error; leave the status untouched.
+            DocumentSaveOutcome.CANCELLED -> Unit
+        }
     }
     val openFileLauncher = rememberPlatformOpenTextDocumentLauncher(MAX_BACKUP_FILE_BYTES) { content ->
         if (content != null) {
@@ -4750,6 +4943,7 @@ private fun NetworkDiagnosticsSettingsCard(
         subtitle = stringResource(Res.string.settings_doh_subtitle),
         modifier = cardModifier,
     ) {
+        ProviderDiagnosticsPanel(state, viewModel)
         SettingToggleRow(
             title = stringResource(Res.string.settings_doh_title),
             subtitle = stringResource(Res.string.settings_doh_subtitle),

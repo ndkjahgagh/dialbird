@@ -385,6 +385,232 @@ final class AppleTransportSafetyTests: XCTestCase {
         XCTAssertEqual(completed.wait(timeout: .now() + 2), .success)
     }
 
+    func testStreamSecurityBlocksIpv4MappedIpv6ZoneIdsAndAmbiguousNumericIpv4() throws {
+        // IPv4-mapped IPv6 loopback, cloud metadata, and RFC1918 addresses must be detected.
+        XCTAssertTrue(AppleStreamSecurity.isLoopbackOrMetadataHost("[::ffff:127.0.0.1]"))
+        XCTAssertTrue(AppleStreamSecurity.isLoopbackOrMetadataHost("::ffff:127.0.0.1"))
+        XCTAssertTrue(AppleStreamSecurity.isLoopbackOrMetadataHost("[::ffff:169.254.169.254]"))
+        XCTAssertTrue(AppleStreamSecurity.isLoopbackOrMetadataHost("::ffff:169.254.169.254"))
+        XCTAssertTrue(AppleStreamSecurity.isPrivateOrLanUrl(try XCTUnwrap(URL(string: "http://[::ffff:127.0.0.1]/live.ts"))))
+        XCTAssertTrue(AppleStreamSecurity.isPrivateOrLanUrl(try XCTUnwrap(URL(string: "http://[::ffff:169.254.169.254]/latest/meta-data"))))
+        XCTAssertTrue(AppleStreamSecurity.isPrivateOrLanUrl(try XCTUnwrap(URL(string: "http://[::ffff:192.168.1.1]/stream.m3u8"))))
+        XCTAssertTrue(AppleStreamSecurity.isLoopbackOrMetadataHost("64:ff9b::127.0.0.1"))
+        XCTAssertTrue(AppleNetworkAddressPolicy.isPrivateOrLanHost("64:ff9b::192.168.1.1"))
+
+        // IPv6 %zone identifiers must be stripped before address classification.
+        XCTAssertTrue(AppleStreamSecurity.isLoopbackOrMetadataHost("[fe80::1%25en0]"))
+        XCTAssertTrue(AppleStreamSecurity.isLoopbackOrMetadataHost("fe80::1%en0"))
+        XCTAssertTrue(AppleStreamSecurity.isPrivateOrLanUrl(try XCTUnwrap(URL(string: "http://[fe80::1%25en0]/live.ts"))))
+
+        // Ambiguous decimal / hex / octal / shorthand IPv4 literals must be blocked.
+        XCTAssertTrue(AppleNetworkAddressPolicy.isAmbiguousNumericIpv4Literal("2130706433"))
+        XCTAssertTrue(AppleNetworkAddressPolicy.isAmbiguousNumericIpv4Literal("0x7f000001"))
+        XCTAssertTrue(AppleNetworkAddressPolicy.isAmbiguousNumericIpv4Literal("0177.0.0.1"))
+        XCTAssertTrue(AppleNetworkAddressPolicy.isAmbiguousNumericIpv4Literal("127.1"))
+        XCTAssertFalse(AppleNetworkAddressPolicy.isAmbiguousNumericIpv4Literal("192.168.1.50"))
+        XCTAssertTrue(AppleStreamSecurity.isLoopbackOrMetadataHost("2130706433"))
+        XCTAssertTrue(AppleStreamSecurity.isLoopbackOrMetadataHost("0x7f000001"))
+        XCTAssertTrue(AppleStreamSecurity.isPrivateOrLanUrl(try XCTUnwrap(URL(string: "http://2130706433/live.ts"))))
+        XCTAssertTrue(AppleStreamSecurity.isPrivateOrLanUrl(try XCTUnwrap(URL(string: "http://0x7f000001/live.ts"))))
+
+        // Canonical public IPv4/IPv6 remains permitted.
+        XCTAssertFalse(AppleStreamSecurity.isLoopbackOrMetadataHost("93.184.216.34"))
+        XCTAssertFalse(AppleStreamSecurity.isPrivateOrLanUrl(try XCTUnwrap(URL(string: "https://93.184.216.34/live.m3u8"))))
+    }
+
+    func testHlsRewriterHandlesCaseInsensitiveAndUnquotedUriOrphanedExtinfAndDashMpd() throws {
+        let playlistUrl = try XCTUnwrap(URL(string: "http://cdn.example/live/master.m3u8"))
+        let hls = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-KEY:METHOD=AES-128,uri="keys/lower.key"
+        #EXT-X-MAP:URI=http://cdn.example/init/unquoted.mp4,BYTERANGE="100@0"
+        #EXT-X-KEY:METHOD=AES-128,URI=http://127.0.0.1/blocked.key
+        #EXTINF:6.0,Blocked Metadata Segment
+        http://[::ffff:169.254.169.254]/meta.ts
+        #EXTINF:6.0,Valid Segment
+        segments/good.ts
+        #EXT-X-ENDLIST
+        """
+
+        let rewritten = AppleOriginBoundAuthProxy.rewriteHlsPlaylist(hls, playlistUrl: playlistUrl) { target in
+            URL(string: "http://127.0.0.1/relay" + target.path)
+        }
+        XCTAssertTrue(rewritten.contains("uri=\"http://127.0.0.1/relay/live/keys/lower.key\""))
+        XCTAssertTrue(rewritten.contains("URI=http://127.0.0.1/relay/init/unquoted.mp4,BYTERANGE=\"100@0\""))
+        XCTAssertFalse(rewritten.contains("127.0.0.1/blocked.key"))
+        XCTAssertFalse(rewritten.contains("169.254.169.254"))
+        // Orphaned #EXTINF preceding the blocked segment must be removed while keeping the valid segment's #EXTINF.
+        XCTAssertFalse(rewritten.contains("Blocked Metadata Segment"))
+        XCTAssertTrue(rewritten.contains("#EXTINF:6.0,Valid Segment"))
+        XCTAssertTrue(rewritten.contains("http://127.0.0.1/relay/live/segments/good.ts"))
+
+        // DASH .mpd manifest rewriting covers BaseURL, Location, initialization, templated media, unsafe stripping, and XXE rejection.
+        let mpdUrl = try XCTUnwrap(URL(string: "https://cdn.example/dash/stream.mpd"))
+        let mpd = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <MPD type="static">
+          <Location>https://cdn.example/dash/updated.mpd</Location>
+          <BaseURL>https://cdn.example/dash/media/</BaseURL>
+          <BaseURL>http://127.0.0.1/evil/</BaseURL>
+          <Period>
+            <AdaptationSet>
+              <SegmentTemplate initialization="init.mp4" media="chunk_$Number$.m4s" />
+            </AdaptationSet>
+          </Period>
+        </MPD>
+        """
+        let rewrittenMpd = try XCTUnwrap(
+            AppleOriginBoundAuthProxy.rewriteDashManifest(mpd, manifestUrl: mpdUrl) { target in
+                URL(string: "http://127.0.0.1/relay" + target.path)
+            }
+        )
+        XCTAssertTrue(rewrittenMpd.contains("http://127.0.0.1/relay/dash/updated.mpd"))
+        XCTAssertTrue(rewrittenMpd.contains("<BaseURL>http://127.0.0.1/relay/dash/media"))
+        XCTAssertTrue(rewrittenMpd.contains("initialization=\"http://127.0.0.1/relay/dash/media/init.mp4\""))
+        XCTAssertTrue(rewrittenMpd.contains("media=\"http://127.0.0.1/relay/dash/media/chunk_$Number$.m4s\""))
+        XCTAssertFalse(rewrittenMpd.contains("127.0.0.1/evil"))
+
+        // DTD / XXE manifests must be rejected outright.
+        let xxeMpd = "<!DOCTYPE MPD [ <!ENTITY xxe SYSTEM \"file:///etc/passwd\"> ]><MPD>&xxe;</MPD>"
+        XCTAssertNil(AppleOriginBoundAuthProxy.rewriteDashManifest(xxeMpd, manifestUrl: mpdUrl) { $0 })
+    }
+
+    func testCompanionPinnedSessionDelegateRejectsHttpRedirectsAndRequiresFull64HexPin() throws {
+        let fullPin = "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90"
+        let delegate = CompanionPinnedSessionDelegate(expectedFingerprintHex: fullPin)
+
+        // Full 64-hex pin matches; truncated 32-char prefix fails closed.
+        XCTAssertTrue(delegate.evaluateCertificateFingerprintDecision(observedSha256Hex: fullPin))
+        XCTAssertFalse(CompanionPinnedSessionDelegate(expectedFingerprintHex: String(fullPin.prefix(32))).evaluateCertificateFingerprintDecision(observedSha256Hex: fullPin))
+
+        // CompanionPinnedSessionDelegate must unconditionally reject HTTP 302 redirects (preventing pinning bypass).
+        let sourceUrl = try XCTUnwrap(URL(string: "https://192.168.1.50:44789/api/dvr/recordings"))
+        let redirectTarget = try XCTUnwrap(URL(string: "http://192.168.1.50:80/downgraded"))
+        let response302 = try XCTUnwrap(
+            HTTPURLResponse(url: sourceUrl, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: ["Location": redirectTarget.absoluteString])
+        )
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let dummyTask = session.dataTask(with: sourceUrl)
+        defer { dummyTask.cancel() }
+
+        let exp = expectation(description: "Companion delegate rejects 302 redirect")
+        var redirectedRequest: URLRequest? = URLRequest(url: redirectTarget)
+        delegate.urlSession(
+            session,
+            task: dummyTask,
+            willPerformHTTPRedirection: response302,
+            newRequest: URLRequest(url: redirectTarget)
+        ) { req in
+            redirectedRequest = req
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 2.0)
+        XCTAssertNil(redirectedRequest)
+
+        // OriginScopedRedirectDelegate blocks HTTPS->HTTP downgrade, strips X-Plex-Token cross-origin,
+        // and blocks LAN -> public -> LAN zone re-entry.
+        let httpsOriginUrl = try XCTUnwrap(URL(string: "https://plex.example/library/thumb"))
+        let httpsOrigin = try XCTUnwrap(AppleStreamSecurity.NormalizedOrigin(url: httpsOriginUrl))
+        let downgradeReq = URLRequest(url: try XCTUnwrap(URL(string: "http://plex.example/library/thumb")))
+        XCTAssertNil(
+            OriginScopedRedirectDelegate.evaluateRedirect(
+                from: httpsOriginUrl,
+                initialOrigin: httpsOrigin,
+                initialTargetIsLan: false,
+                stillSameOrigin: true,
+                leftLanZone: false,
+                newRequest: downgradeReq
+            ).request
+        )
+
+        var crossOriginReq = URLRequest(url: try XCTUnwrap(URL(string: "https://cdn.example/image.jpg")))
+        crossOriginReq.setValue("plex-secret-token", forHTTPHeaderField: "X-Plex-Token")
+        crossOriginReq.setValue("Bearer tok-123", forHTTPHeaderField: "Authorization")
+        let crossEval = OriginScopedRedirectDelegate.evaluateRedirect(
+            from: httpsOriginUrl,
+            initialOrigin: httpsOrigin,
+            initialTargetIsLan: false,
+            stillSameOrigin: true,
+            leftLanZone: false,
+            newRequest: crossOriginReq
+        )
+        XCTAssertNotNil(crossEval.request)
+        XCTAssertNil(crossEval.request?.value(forHTTPHeaderField: "X-Plex-Token"))
+        XCTAssertNil(crossEval.request?.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertFalse(crossEval.nextSameOrigin)
+
+        // LAN -> public -> LAN re-entry must be blocked once leftLanZone == true.
+        let lanInitialUrl = try XCTUnwrap(URL(string: "https://192.168.1.50/live/master.m3u8"))
+        let lanOrigin = try XCTUnwrap(AppleStreamSecurity.NormalizedOrigin(url: lanInitialUrl))
+        let lanReentryReq = URLRequest(url: try XCTUnwrap(URL(string: "https://192.168.1.50/internal")))
+        XCTAssertNil(
+            OriginScopedRedirectDelegate.evaluateRedirect(
+                from: try XCTUnwrap(URL(string: "https://cdn.example/hop")),
+                initialOrigin: lanOrigin,
+                initialTargetIsLan: true,
+                stillSameOrigin: false,
+                leftLanZone: true,
+                newRequest: lanReentryReq
+            ).request
+        )
+    }
+
+    func testLanDvrCompanionValidatedLanHostRejectsControlCharsDecimalIpv4MetadataAndPublicHosts() {
+        // Control chars and URL injection delimiters rejected.
+        XCTAssertNil(LanDvrCompanionClient.validatedLanHostForUrl("192.168.1.50\r\nX-Injected: 1"))
+        XCTAssertNil(LanDvrCompanionClient.validatedLanHostForUrl("192.168.1.50\t"))
+        XCTAssertNil(LanDvrCompanionClient.validatedLanHostForUrl("192.168.1.50\0"))
+        XCTAssertNil(LanDvrCompanionClient.validatedLanHostForUrl("user@192.168.1.50"))
+        XCTAssertNil(LanDvrCompanionClient.validatedLanHostForUrl("192.168.1.50/evil"))
+
+        // Decimal / hex / octal IPv4 literals rejected.
+        XCTAssertNil(LanDvrCompanionClient.validatedLanHostForUrl("2130706433"))
+        XCTAssertNil(LanDvrCompanionClient.validatedLanHostForUrl("3232235826"))
+        XCTAssertNil(LanDvrCompanionClient.validatedLanHostForUrl("0x7f000001"))
+        XCTAssertNil(LanDvrCompanionClient.validatedLanHostForUrl("0xc0a80132"))
+        XCTAssertNil(LanDvrCompanionClient.validatedLanHostForUrl("0177.0.0.1"))
+
+        // Cloud metadata IPs (including IPv4-mapped IPv6) rejected.
+        XCTAssertNil(LanDvrCompanionClient.validatedLanHostForUrl("169.254.169.254"))
+        XCTAssertNil(LanDvrCompanionClient.validatedLanHostForUrl("169.254.170.2"))
+        XCTAssertNil(LanDvrCompanionClient.validatedLanHostForUrl("100.100.100.200"))
+        XCTAssertNil(LanDvrCompanionClient.validatedLanHostForUrl("::ffff:169.254.169.254"))
+
+        // Public hostnames and public IPv4 rejected.
+        XCTAssertNil(LanDvrCompanionClient.validatedLanHostForUrl("evil.example"))
+        XCTAssertNil(LanDvrCompanionClient.validatedLanHostForUrl("api.example.com"))
+        XCTAssertNil(LanDvrCompanionClient.validatedLanHostForUrl("8.8.8.8"))
+        XCTAssertNil(LanDvrCompanionClient.validatedLanHostForUrl("192.0.2.10"))
+
+        // Legitimate private LAN IPs, ULA IPv6, and local hostnames accepted.
+        XCTAssertEqual(LanDvrCompanionClient.validatedLanHostForUrl("192.168.1.50"), "192.168.1.50")
+        XCTAssertEqual(LanDvrCompanionClient.validatedLanHostForUrl("10.0.0.12"), "10.0.0.12")
+        XCTAssertEqual(LanDvrCompanionClient.validatedLanHostForUrl("fd12:3456:789a::1"), "[fd12:3456:789a::1]")
+        XCTAssertEqual(LanDvrCompanionClient.validatedLanHostForUrl("livingroom.local"), "livingroom.local")
+        XCTAssertEqual(LanDvrCompanionClient.validatedLanHostForUrl("dvr-server"), "dvr-server")
+    }
+
+    func testAllowedNetworkMediaURLRejectsFileAndDataSchemes() throws {
+        XCTAssertTrue(AppleStreamSecurity.isAllowedNetworkMediaURLString("https://cdn.example/live/master.m3u8"))
+        XCTAssertTrue(AppleStreamSecurity.isAllowedNetworkMediaURLString("http://192.168.1.50:9191/stream.ts"))
+        XCTAssertTrue(AppleStreamSecurity.isAllowedNetworkMediaURL(try XCTUnwrap(URL(string: "https://cdn.example/sub.vtt"))))
+
+        // file://, data:, javascript:, smb:// must be rejected by network media URL validators.
+        XCTAssertFalse(AppleStreamSecurity.isAllowedNetworkMediaURLString("file:///etc/passwd"))
+        XCTAssertFalse(AppleStreamSecurity.isAllowedNetworkMediaURLString("data:text/plain;base64,SGVsbG8="))
+        XCTAssertFalse(AppleStreamSecurity.isAllowedNetworkMediaURLString("javascript:alert(1)"))
+        XCTAssertFalse(AppleStreamSecurity.isAllowedNetworkMediaURLString("smb://192.168.1.50/share/video.mkv"))
+        XCTAssertFalse(AppleStreamSecurity.isAllowedNetworkMediaURL(try XCTUnwrap(URL(string: "file:///var/mobile/secret.db"))))
+        XCTAssertFalse(AppleStreamSecurity.isAllowedNetworkMediaURL(try XCTUnwrap(URL(string: "data:image/png;base64,AAAA"))))
+
+        // Local media file URL check permits files strictly inside allowed container roots and rejects /etc/passwd.
+        let allowedTempFile = FileManager.default.temporaryDirectory.appendingPathComponent("dialbird-test-clip.mp4")
+        XCTAssertTrue(AppleStreamSecurity.isAllowedLocalMediaFileURL(allowedTempFile))
+        XCTAssertFalse(AppleStreamSecurity.isAllowedLocalMediaFileURL(URL(fileURLWithPath: "/etc/passwd")))
+    }
+
 }
 
 private final class AppleRangeOriginFixture: URLProtocol, @unchecked Sendable {

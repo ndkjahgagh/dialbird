@@ -70,6 +70,17 @@ class PreferencesSportsPrefs(private val prefs: PreferencesStore) : SportsPrefs 
     override fun putEnabledLeagues(leagues: Set<String>) {
         prefs.edit { putStringSet("enabled_leagues", leagues.toHashSet()) }
     }
+
+    override fun repairEmptyEnabledLeaguesOnce(): Boolean {
+        if (prefs.getBoolean(SportsPrefKeys.EMPTY_LEAGUES_REPAIR_DONE, false)) return false
+        val poisoned = prefs.contains(SportsPrefKeys.ENABLED_LEAGUES) &&
+            prefs.getStringSet(SportsPrefKeys.ENABLED_LEAGUES, emptySet()).isEmpty()
+        prefs.edit {
+            if (poisoned) remove(SportsPrefKeys.ENABLED_LEAGUES)
+            putBoolean(SportsPrefKeys.EMPTY_LEAGUES_REPAIR_DONE, true)
+        }
+        return poisoned
+    }
 }
 
 class JvmSourceSyncPlatform(

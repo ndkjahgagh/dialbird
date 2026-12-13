@@ -61,6 +61,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -109,6 +110,8 @@ import com.dialbird.app.ui.dialbirdRepeatCount
 import com.dialbird.app.ui.isBackOrEscapeKey
 import com.dialbird.app.ui.isConfirmKey
 import com.dialbird.app.ui.isDpadDownKey
+import com.dialbird.app.ui.isDpadLeftKey
+import com.dialbird.app.ui.isDpadRightKey
 import com.dialbird.app.ui.isDpadUpKey
 import com.dialbird.app.ui.rememberPlatformFoldingState
 import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
@@ -461,8 +464,9 @@ fun MultiViewScreen(
                     val tvSafeY = if (state.isTvDevice) com.dialbird.app.ui.PlayQualityPolicies.tvOverscanVerticalDp(maxHeight.value, immersive = false).dp else 0.dp
                     val density = LocalDensity.current
                     val capacity = minOf(effectiveMaxTiles, tileFocus.size)
-                    val primaryIdx = mv.primaryTileIndex.coerceIn(0, (mv.tileChannels.size - 1).coerceAtLeast(0))
                     val tileCount = minOf(mv.tileChannels.size, capacity)
+                    val primaryIdx = mv.primaryTileIndex.coerceIn(0, (tileCount - 1).coerceAtLeast(0))
+                    val pipPair = mv.layoutPreset == MultiViewLayoutPreset.PIP && tileCount == 2
                     val containerWidthPx = constraints.maxWidth
                     val containerHeightPx = constraints.maxHeight
                     val gapPx = with(density) { 4.dp.roundToPx() }
@@ -489,7 +493,7 @@ fun MultiViewScreen(
                         layoutKey = mv.layout,
                         modifier = Modifier.fillMaxSize(),
                         separating = fold,
-                        primaryTileIndex = mv.primaryTileIndex,
+                        primaryTileIndex = primaryIdx,
                         zoomedTileIndex = mv.zoomedTileIndex,
                     ) {
                         mv.tileChannels.take(capacity).forEachIndexed { i, channel ->
@@ -503,17 +507,14 @@ fun MultiViewScreen(
                             val overlayStartInset = if (isRtl) (if (touchesRight) tvSafeX else 0.dp) else (if (touchesLeft) tvSafeX else 0.dp)
                             val overlayEndInset = if (isRtl) (if (touchesLeft) tvSafeX else 0.dp) else (if (touchesRight) tvSafeX else 0.dp)
                             val overlayBottomInset = if (touchesBottom) tvSafeY else 0.dp
-                            val isPipSecondary = mv.layoutPreset == MultiViewLayoutPreset.PIP &&
-                                mv.zoomedTileIndex == null &&
-                                mv.tileChannels.size > 1 &&
-                                i != primaryIdx
+                            val isPipSecondary = pipPair && mv.zoomedTileIndex == null && i != primaryIdx
                             val isZoomedOutHidden = mv.zoomedTileIndex != null && mv.zoomedTileIndex != i
                             MultiViewGridTile(
                                 tileIndex = i,
                                 channel = channel,
                                 isFocusedTile = mv.focusedTileIndex == i,
                                 isAudioPlaying = mv.audioPlayingTileIndex == i && i !in mv.tileErrors,
-                                isPipSecondary = isPipSecondary,
+                                pipPair = pipPair,
                                 isZoomedTile = mv.zoomedTileIndex == i,
                                 isZoomedOutHidden = isZoomedOutHidden,
                                 errorMessage = mv.tileErrors[i],
@@ -542,6 +543,10 @@ fun MultiViewScreen(
                                 onSwap = { swapTargetTileIndex = i },
                                 modifier = Modifier.fillMaxSize()
                                     .let { mod -> if (isPipSecondary) mod.zIndex(2f) else if (mv.zoomedTileIndex == i) mod.zIndex(3f) else mod }
+                                    .pipPeerNavigation(
+                                        peer = if (pipPair && mv.zoomedTileIndex == null) tileFocus[1 - i] else null,
+                                        hasErrorActions = i in mv.tileErrors,
+                                    )
                                     .onKeyEvent { event ->
                                         if (isTopRow && event.type == KeyEventType.KeyDown && event.isDpadUpKey()) {
                                             mvFlags.suppressHudOnNextTileFocus = false
@@ -839,6 +844,20 @@ fun MultiViewScreen(
     }
 }
 
+/** The inset sits inside the main tile, so spatial focus search cannot reliably reach it. */
+internal fun Modifier.pipPeerNavigation(peer: FocusRequester?, hasErrorActions: Boolean): Modifier {
+    if (peer == null) return this
+    return onKeyEvent { event ->
+        // Keep Up for the toolbar and horizontal keys for the Retry / Swap actions.
+        val move = event.isDpadDownKey() || (!hasErrorActions && (event.isDpadLeftKey() || event.isDpadRightKey()))
+        if (!move) return@onKeyEvent false
+        val repeats = event.dialbirdRepeatCount // Desktop also tracks releases to re-arm the same key.
+        if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+        if (repeats == 0) peer.requestFocus()
+        true
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MultiViewGridTile(
@@ -846,7 +865,7 @@ private fun MultiViewGridTile(
     channel: ChannelEntity,
     isFocusedTile: Boolean,
     isAudioPlaying: Boolean,
-    isPipSecondary: Boolean = false,
+    pipPair: Boolean = false,
     isZoomedTile: Boolean = false,
     isZoomedOutHidden: Boolean = false,
     errorMessage: String?,
@@ -939,6 +958,7 @@ private fun MultiViewGridTile(
     Box(
         modifier = modifier
             .zIndex(if (dpadFocused) 1f else 0f)
+            .then(if (isZoomedOutHidden) Modifier.graphicsLayer(alpha = 0f).clearAndSetSemantics { } else Modifier)
             .then(
                 if (!isTv && motionEnabled) {
                     Modifier.graphicsLayer {
@@ -1002,19 +1022,21 @@ private fun MultiViewGridTile(
             } else {
                 Modifier.fillMaxWidth().aspectRatio(safeDar, matchHeightConstraintsFirst = false)
             }
-            if (!isZoomedOutHidden) {
+            // Both PiP players retain their TextureView across swaps and explicit zoom.
+            // Other TV layouts keep their lower-overhead SurfaceViews.
+            if (!isZoomedOutHidden || pipPair) {
                 PlatformVideoSurface(
                     slotId = tileIndex,
                     aspectMode = VideoAspectMode.FIT,
-                    useTextureView = !isTv || isPipSecondary,
-                    isOverlaySurface = isPipSecondary || isZoomedTile,
+                    useTextureView = !isTv || pipPair,
+                    isOverlaySurface = pipPair || isZoomedTile,
                     modifier = videoMod,
                 )
             }
             if (!showPicture || errorMessage != null || isZoomedOutHidden) Box(Modifier.matchParentSize().background(Color.Black))
         }
 
-        if (errorMessage != null) {
+        if (errorMessage != null && !isZoomedOutHidden) {
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -1040,7 +1062,7 @@ private fun MultiViewGridTile(
 
         // UI-P0-09: Keep inline Fullscreen pill strictly for touch devices so TV D-pad never bounces into a nested pill.
         // Anchored TopEnd (and hidden while top HUD already shows Fullscreen) so the bottom scorebug strip stays slim on 2x2 phones.
-        if (!isTv && isFocusedTile && errorMessage == null && showHudInlineFullscreen) {
+        if (!isTv && !isZoomedOutHidden && isFocusedTile && errorMessage == null && showHudInlineFullscreen) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -1498,7 +1520,7 @@ private fun AdaptiveTileLayout(
     }
 }
 
-private fun computeMultiViewTileRegions(
+internal fun computeMultiViewTileRegions(
     layout: String,
     width: Int,
     height: Int,
@@ -1511,13 +1533,14 @@ private fun computeMultiViewTileRegions(
 ): List<IntRect> {
     if (count <= 0) return emptyList()
     val full = IntRect(0, 0, width, height)
-    if (zoomedTileIndex != null && zoomedTileIndex in 0 until count) {
+    val preset = MultiViewLayoutPreset.fromLayoutId(layout)
+    // Keep the hidden PiP texture measured at its inset size so zoom need not detach it.
+    if (preset != MultiViewLayoutPreset.PIP && zoomedTileIndex != null && zoomedTileIndex in 0 until count) {
         return List(count) { idx -> if (idx == zoomedTileIndex) full else IntRect(0, 0, 0, 0) }
     }
-    val preset = MultiViewLayoutPreset.fromLayoutId(layout)
     if (preset == MultiViewLayoutPreset.PIP) {
         if (count == 1) return listOf(full)
-        val primary = primaryTileIndex.coerceIn(0, count - 1)
+        val primary = (zoomedTileIndex ?: primaryTileIndex).coerceIn(0, count - 1)
         if (width <= 0 || height <= 0) {
             return List(count) { idx -> if (idx == primary) full else IntRect(0, 0, 0, 0) }
         }

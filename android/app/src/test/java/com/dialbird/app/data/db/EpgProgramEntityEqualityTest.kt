@@ -44,7 +44,7 @@ class EpgProgramEntityEqualityTest {
             setOf(
                 "id", "sourceId", "tvgIdLower", "startEpochSec", "endEpochSec", "title", "subtitle",
                 "description", "category", "isLive", "isNew", "iconUrl", "normBlob", "isSpecificMatchup",
-                "displayOffsetSeconds",
+                "displayOffsetSeconds", "feedKey",
             ),
             fields,
         )

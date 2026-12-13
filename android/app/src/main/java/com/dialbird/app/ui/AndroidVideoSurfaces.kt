@@ -67,6 +67,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import java.lang.ref.WeakReference
 import kotlin.math.roundToInt
 
 internal data class SinglePlayerAspectInfo(
@@ -416,12 +417,16 @@ fun AndroidPlatformVideoSurface(
             update = { view ->
                 val needsAttach = textureRef.value !== view || attachedTexturePlayerRef.value !== player
                 textureRef.value = view
+                if (slot?.isMultiViewMode == true && slot.tileView?.get() !== view) {
+                    slot.tileView = WeakReference(view)
+                }
                 if (needsAttach && player != null) {
                     player.safeSetVideoTextureView(view, isSlotReleased())
                     attachedTexturePlayerRef.value = player
                 }
             },
             onRelease = { view ->
+                if (slot != null && slot.tileView?.get() === view) slot.tileView = null
                 player?.safeClearVideoTextureView(view, isSlotReleased())
                 if (textureRef.value === view) {
                     textureRef.value = null
@@ -474,12 +479,16 @@ fun AndroidPlatformVideoSurface(
             update = { view ->
                 val needsAttach = surfaceRef.value !== view || attachedBypassPlayerRef.value !== player
                 surfaceRef.value = view
+                if (slot?.isMultiViewMode == true && slot.tileView?.get() !== view) {
+                    slot.tileView = WeakReference(view)
+                }
                 if (needsAttach && player != null) {
                     player.safeSetVideoSurfaceView(view, isSlotReleased())
                     attachedBypassPlayerRef.value = player
                 }
             },
             onRelease = { view ->
+                if (slot != null && slot.tileView?.get() === view) slot.tileView = null
                 player?.safeClearVideoSurfaceView(view, isSlotReleased())
                 if (surfaceRef.value === view) {
                     surfaceRef.value = null

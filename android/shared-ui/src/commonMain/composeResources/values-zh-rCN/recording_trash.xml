@@ -1,0 +1,9 @@
+<resources>
+    <string name="recordings_trash">回收站</string>
+    <string name="recordings_move_to_trash">移至回收站</string>
+    <string name="recordings_restore">恢复</string>
+    <string name="recordings_permanent_delete">永久删除</string>
+    <string name="recordings_trash_explanation">回收站仅对本设备上的当前用户隐藏录像。文件仍占用存储空间。只要设备上保留着录像文件和相关记录，就可以恢复。</string>
+    <string name="recordings_trash_empty">回收站为空。</string>
+    <string name="recordings_trash_error">无法更新回收站。请确认录像已保存在此设备上，然后重试。</string>
+</resources>

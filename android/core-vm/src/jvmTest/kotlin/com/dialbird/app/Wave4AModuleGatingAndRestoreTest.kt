@@ -482,6 +482,68 @@ class Wave4AModuleGatingAndRestoreTest {
     }
 
     @Test
+    fun restoreRemovesEmptyEnabledLeaguesAndKeepsMarketsWhileNoBundleIsLoaded() = runBlocking {
+        // D-02 / D-32: a backup with no league list (older or bundle-less desktop backups) must not persist an
+        // empty enabled_leagues; markets are kept verbatim while this install has no metros to validate against.
+        val (db, dir) = createTempDb()
+        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "v343-sports-restore-main") }
+        val mainDisp = mainExecutor.asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        try {
+            val backupJson = ConfigBackupCodec.exportJson(
+                sources = emptyList(),
+                secretProvider = InMemorySecretStore(),
+                favoriteIds = emptyList(),
+                groupPrefs = emptyList(),
+                myTeams = emptyList(),
+                settings = BackupPlaybackSettings(
+                    onboardingCompleted = true,
+                    selectedRegions = listOf("Northeast"),
+                    selectedMetros = listOf("BOSTON"),
+                    enabledLeagues = emptyList(),
+                ),
+                includeCredentials = false,
+            )
+            val prefs = InMemoryPreferencesStore().apply {
+                edit(commit = true) { putStringSet("enabled_leagues", setOf("nfl")) }
+            }
+            val secrets = InMemorySecretStore()
+            val store = DialbirdStore(
+                parentScope = scope,
+                prefs = prefs,
+                secretStore = secrets,
+                smbSecretStore = secrets,
+                jellyfinSecretStore = secrets,
+                plexSecretStore = secrets,
+                httpClient = IptvHttpClient(okhttp3.OkHttpClient.Builder().addInterceptor { throw java.io.IOException("Offline test") }.build()),
+                dbProvider = { db },
+                playbackEngine = LocalFakePlaybackEngine(),
+                espnFetcher = noOpEspnCounter(AtomicInteger(0)),
+                ioDispatcher = Dispatchers.IO,
+                defaultDispatcher = Dispatchers.Default,
+                mainImmediate = mainDisp,
+                autoStartStartupLoads = false,
+            )
+            try {
+                store.importBackupJson(backupJson, allowPlaintextCredentials = false)
+                assertFalse("empty league list must remove enabled_leagues", prefs.contains("enabled_leagues"))
+                assertEquals(setOf("BOSTON"), prefs.getStringSet("selected_metros", emptySet()))
+                assertEquals(setOf("Northeast"), prefs.getStringSet("selected_regions", emptySet()))
+                assertEquals(setOf("BOSTON"), store.uiState.value.selectedMetros)
+            } finally {
+                withContext(NonCancellable) {
+                    store.onCleared()
+                    scope.coroutineContext[Job]?.cancelAndJoin()
+                }
+            }
+        } finally {
+            db.close()
+            dir.deleteRecursively()
+            mainExecutor.shutdownNow()
+        }
+    }
+
+    @Test
     fun plexSmbPlaybackHookReturnsStructuredMetadataProbesOffMainAndFailsOverToHttp() = runBlocking {
         val (db, dir) = createTempDb()
         val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "wave4a-smb-main") }

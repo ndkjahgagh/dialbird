@@ -1,6 +1,7 @@
 ﻿package com.dialbird.app.data.ingest
 
 import com.dialbird.app.data.SynchronizedHashMap
+import com.dialbird.app.data.config.LocalPlaylistReference
 import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.SourceSecretProvider
@@ -42,6 +43,8 @@ import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
 interface LocalDocumentOpener {
+    /** True when this opener reads [uriString] (Android: `content://`; Desktop: `file:` URIs and absolute paths). */
+    fun handles(uriString: String): Boolean = LocalPlaylistReference.isContentUri(uriString)
     fun hasPersistedReadPermission(uriString: String): Boolean = true
     fun openBufferedSource(uriString: String): BufferedSource?
 }
@@ -132,6 +135,14 @@ class SyncRepository(
     private val messageResolver: SyncMessageResolver? = null,
 ) {
     private val effectiveGuideHealthStore: GuideHealthStore = guideHealthStore ?: GuideHealthStore()
+
+    /**
+     * A playlist location that must be read as a local document (`content://`, `file:` URI or absolute path)
+     * instead of over HTTP. Unhandled local references fail with a localized error rather than reaching OkHttp.
+     */
+    private fun isLocalPlaylistDocument(url: String): Boolean =
+        localDocumentOpener?.handles(url) == true || LocalPlaylistReference.isLocal(url)
+
     private val xtreamClient = XtreamClient(httpClient)
     private val hdHomeRunClient = HdHomeRunClient(httpClient)
     private val dispatcharrClient = DispatcharrClient(httpClient)
@@ -748,19 +759,14 @@ class SyncRepository(
                     .filter { it.isNotEmpty() }
                     .distinct()
                     .joinToString(" · ")
-                db.playlistSourceDao().updateSyncMeta(
+                db.playlistSourceDao().updateGuideMeta(
                     id = src.id,
                     epochSec = if (epgSucceeded) nowSec else src.lastSyncEpochSec,
                     channelCount = visCount,
                     epgCount = if (epgSucceeded) epgOutcome.keptCount else src.lastSyncEpgCount,
                     error = effectiveError,
-                    maxConnections = src.maxConnections,
-                    expiryEpochSec = src.accountExpiryEpochSec,
-                    playlistEtag = src.playlistEtag,
-                    playlistLastModified = src.playlistLastModified,
                     epgEtag = epgOutcome.etag,
                     epgLastModified = epgOutcome.lastModified,
-                    serverTimezone = src.serverTimezone,
                 )
                 effectiveGuideHealthStore.recordGuideResult(
                     sourceId = src.id,
@@ -1017,8 +1023,9 @@ class SyncRepository(
                     val url = secrets.playlistUrl.trim()
                     val tokenCtx = StreamUrlResolver.buildRedactionContext(source.id, secrets)
                     val allowLanM3u = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.M3U_PLAYLIST, secrets)
-                    if (url.startsWith("content://")) {
-                        val opener = localDocumentOpener ?: throw IOException(msg(SyncStringKey.ERR_LOCAL_DOC_UNAVAILABLE, "Local document access unavailable"))
+                    if (isLocalPlaylistDocument(url)) {
+                        val opener = localDocumentOpener?.takeIf { it.handles(url) }
+                            ?: throw IOException(msg(SyncStringKey.ERR_LOCAL_DOC_UNAVAILABLE, "Local document access unavailable"))
                         opener.openBufferedSource(url)?.use { stream ->
                             M3uStreamParser.parseStreaming(stream, tokenCtx, includeSportsReplayVod = false, allowPrivateLan = allowLanM3u) { cand ->
                                 tally(cand.rawGroup)
@@ -1541,8 +1548,9 @@ class SyncRepository(
                             throw e
                         }
                     }
-                    val result = if (url.startsWith("content://")) {
-                        val opener = localDocumentOpener ?: throw IOException(msg(SyncStringKey.ERR_LOCAL_DOC_UNAVAILABLE, "Local document access unavailable"))
+                    val result = if (isLocalPlaylistDocument(url)) {
+                        val opener = localDocumentOpener?.takeIf { it.handles(url) }
+                            ?: throw IOException(msg(SyncStringKey.ERR_LOCAL_DOC_UNAVAILABLE, "Local document access unavailable"))
                         require(opener.hasPersistedReadPermission(url)) {
                             msg(SyncStringKey.ERR_SELECT_DOC_AGAIN, "Select the playlist document again to grant read access")
                         }
@@ -1603,7 +1611,7 @@ class SyncRepository(
                         )
                     } else {
                         val (stats, visible) = result
-                        if (stats.insecureLiveEntries > 0) replayWarning = pluralMsg(
+                        if (stats.insecureLiveEntries > 0 && StreamUrlResolver.isStrictHttpsCredentialsEnabled()) replayWarning = pluralMsg(
                             SyncStringKey.PLURAL_INSECURE_LIVE_ENTRIES,
                             stats.insecureLiveEntries,
                             "Playback requires HTTPS for ${stats.insecureLiveEntries} credentialed channel addresses. Ask your provider for secure stream URLs.",
@@ -1637,13 +1645,6 @@ class SyncRepository(
                     val allowLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.DISPATCHARR, storedSecrets)
                     val cipher = StreamFieldCipher(storedSecrets.streamStorageKey)
                     val tokenContext = StreamUrlResolver.buildRedactionContext(source.id, storedSecrets)
-                    val discover = try {
-                        dispatcharrClient.fetchDiscoverAsync(cfg, ua)
-                    } catch (c: CancellationException) {
-                        throw c
-                    } catch (_: Exception) {
-                        null
-                    }
                     val bytes = prefetchedDispatcharrPlaylist ?: dispatcharrClient.fetchPlaylistBytesAsync(cfg, ua)
                     val fp = DispatcharrIngest.fingerprint(cfg, bytes)
                     val sampleRef = if (hasExistingChannels && !keyRotated) db.channelDao().sampleSealedStreamRef(source.id) else null
@@ -1685,6 +1686,7 @@ class SyncRepository(
                                             streamRef = cipher.seal(ent.streamRef),
                                             streamReferer = cipher.seal(ent.streamReferer),
                                             drmLicenseRef = cipher.seal(ent.drmLicenseRef),
+                                            streamHeadersRef = cipher.seal(ent.streamHeadersRef),
                                         ),
                                     )
                                     if (batch.size >= 500) {
@@ -1750,16 +1752,9 @@ class SyncRepository(
                     }
                     newPlaylistEtag = fp
                     newPlaylistLastMod = ""
-                    // Budget = min(user override, Dispatcharr TunerCount), device-clamped. configuredMaxConnections is
-                    // never written back for DISPATCHARR: null means "Auto (from Dispatcharr)". TunerCount is an
-                    // aggregate over all provider profiles; above the device limit it says nothing about real
-                    // capacity, so Auto stays conservative and no "verified" limit is shown for it.
-                    val rawTuner = discover?.tunerCount
-                    effectiveMaxConn = DispatcharrConnectionBudget.effective(secrets.configuredMaxConnections, rawTuner, source.maxConnections)
-                    val usableTuner = DispatcharrConnectionBudget.usableTunerCount(rawTuner)
-                    if (usableTuner != null) {
-                        db.playlistSourceDao().saveVerifiedLimit(source.id, usableTuner, effectiveMaxConn)
-                    } else if (rawTuner != null) {
+                    // Discovery describes aggregate tuners, not account capacity. Only probe on demand.
+                    effectiveMaxConn = DispatcharrConnectionBudget.effective(secrets.configuredMaxConnections)
+                    if (source.providerConnectionLimit != null || source.maxConnections != effectiveMaxConn) {
                         db.playlistSourceDao().clearVerifiedLimit(source.id, effectiveMaxConn)
                     }
                 }
@@ -1849,6 +1844,7 @@ class SyncRepository(
             )
             val updatedSrc = source.copy(
                 maxConnections = effectiveMaxConn,
+                providerConnectionLimit = source.providerConnectionLimit.takeUnless { sType == SourceType.DISPATCHARR },
                 accountExpiryEpochSec = accountExpiry,
                 playlistEtag = newPlaylistEtag,
                 playlistLastModified = newPlaylistLastMod,
@@ -2021,6 +2017,8 @@ class SyncRepository(
         val winEnd = nowSec + 48L * 3600L + 14L * 3600L
         val stagingId = "${source.id}__staging"
         val feedStagingId = "${source.id}__staging_feed"
+        val keys = GuideFeedKeys.forSource(source.id, epgUrls)
+        val pendingIds = mutableMapOf<Long, Map<String, String>>()
 
         return runCatching {
             val singleFeed = epgUrls.size == 1
@@ -2043,6 +2041,7 @@ class SyncRepository(
                 condRes: ConditionalBufferedResult.Modified,
                 targetStaging: String,
                 promoteToParentStaging: Boolean,
+                feedKey: Long,
             ): XmltvParseStats {
                 val stats = condRes.response.use { resp ->
                     XmltvStreamParser.parseAndStreamBatchesAsync(
@@ -2056,36 +2055,43 @@ class SyncRepository(
                         batchSize = 500,
                         fallbackCharsetName = resp.charsetName,
                         fallbackTargets = fallbackTargets,
+                        deferCatchupPublication = true,
                     ) { batch ->
-                        db.epgProgramDao().insertBatch(batch)
+                        db.epgProgramDao().insertBatch(batch.map { it.copy(feedKey = feedKey) })
                     }
                 }
                 if (promoteToParentStaging) {
                     if (stats.programsKept > 0) {
+                        if (pendingIds.isNotEmpty()) {
+                            db.epgProgramDao().removeLowerPriorityListings(feedStagingId, stagingId)
+                        }
                         db.epgProgramDao().promoteStagingPrograms(feedStagingId, stagingId)
                     } else {
                         db.epgProgramDao().deleteBySource(feedStagingId)
                     }
                 }
+                if (stats.programsKept > 0) pendingIds[feedKey] = stats.catchupIdsByProgramKey
                 return stats
             }
 
-            suspend fun commitStagedEpgLocked(stagedCount: Int, partialSuccess: Boolean): Int {
+            suspend fun commitStagedEpgLocked(stagedCount: Int): Int {
                 if (stagedCount == 0) {
                     db.epgProgramDao().deleteBySource(stagingId)
                     db.epgProgramDao().deleteBySource(feedStagingId)
                     return 0
                 }
-                if (partialSuccess && existingCount > 0) {
+                if (existingCount > 0) {
                     return db.epgProgramDao().commitStagingProgramsPreservingUnrefreshed(
                         stagingSourceId = stagingId,
                         liveSourceId = source.id,
                         winStart = winStart,
                         winEnd = winEnd,
+                        configuredKeys = keys.values.toList(),
+                        partialRefresh = pendingIds.size < keys.size,
                     )
                 }
                 db.epgProgramDao().commitStagingPrograms(stagingId, source.id)
-                return stagedCount
+                return if (singleFeed) stagedCount else db.epgProgramDao().countForSource(source.id)
             }
 
             suspend fun fetchAndStageFeedWithFallback(
@@ -2139,10 +2145,10 @@ class SyncRepository(
                                     anyFeedSucceeded = true
                                 }
                                 is ConditionalBufferedResult.Modified -> {
-                                    val stats = ingestModifiedFeed(condRes, targetStaging, promoteToParentStaging)
+                                    val stats = ingestModifiedFeed(condRes, targetStaging, promoteToParentStaging, keys.getValue(epgUrl))
                                     val kept = if (commitSingleFeed) {
                                         db.runWithDeferredFtsRebuild(deferEpgFts = true) {
-                                            commitStagedEpgLocked(stats.programsKept, partialSuccess = false)
+                                            commitStagedEpgLocked(stats.programsKept)
                                         }
                                     } else {
                                         stats.programsKept
@@ -2188,7 +2194,7 @@ class SyncRepository(
                 try {
                     db.epgProgramDao().deleteBySource(stagingId)
                     db.epgProgramDao().deleteBySource(feedStagingId)
-                    for (epgUrl in epgUrls) {
+                    for (epgUrl in keys.keys) {
                         val feedRes = runCatching {
                             fetchAndStageFeedWithFallback(
                                 epgUrl = epgUrl,
@@ -2203,7 +2209,7 @@ class SyncRepository(
                         }
                     }
                     totalKept = db.runWithDeferredFtsRebuild(deferEpgFts = true) {
-                        commitStagedEpgLocked(totalKept, emptyXmltvFeedCount > 0 || feedErrors.isNotEmpty())
+                        commitStagedEpgLocked(totalKept)
                     }
                 } catch (c: CancellationException) {
                     runCatching {
@@ -2217,6 +2223,7 @@ class SyncRepository(
             }
 
             if (totalKept > 0) {
+                StreamUrlResolver.publishProgrammeIds(source.id, pendingIds)
                 val partialSuccess = emptyXmltvFeedCount > 0 || feedErrors.isNotEmpty()
                 guidePublications.update { it + 1 }
                 val latestEpgSecrets = secretProvider.getSecrets(source.id)
@@ -2327,6 +2334,7 @@ class SyncRepository(
 
                     // D-M1: Only reuse ETag validator when the rolling day window, active IDs, and aliases match.
                     val scope = epgScope(url, nowSec / 86_400L, maxCatchupDays, activeTvgIdsLower, displayNameToTvgIdLower, fallbackTargets)
+                    val feedKey = GuideFeedKeys.forSource(src.id, listOf(url)).getValue(url)
                     val reuseEtag = existingCount > 0 && readExtraEpgScope(src.id) == scope
                     val stagingId = "${src.id}__staging"
                     val extraAllowsLan = StreamUrlResolver.isPrivateLanHostString(url.toParsedHttpUrlOrNull()?.host.orEmpty())
@@ -2363,14 +2371,19 @@ class SyncRepository(
                                         batchSize = 500,
                                         fallbackCharsetName = resp.charsetName,
                                         fallbackTargets = fallbackTargets,
+                                        deferCatchupPublication = true,
                                     ) { batch ->
-                                        db.epgProgramDao().insertBatch(batch)
+                                        db.epgProgramDao().insertBatch(batch.map { it.copy(feedKey = feedKey) })
                                     }
                                 }
                                 if (stats.programsKept > 0) {
                                     db.runWithDeferredFtsRebuild(deferEpgFts = true) {
-                                        db.epgProgramDao().commitStagingPrograms(stagingId, src.id)
+                                        db.epgProgramDao().commitStagingProgramsPreservingUnrefreshed(
+                                            stagingId, src.id, winStart, winEnd, listOf(feedKey),
+                                            partialRefresh = false,
+                                        )
                                     }
+                                    StreamUrlResolver.publishProgrammeIds(src.id, mapOf(feedKey to stats.catchupIdsByProgramKey))
                                     saveExtraEpgScope(src.id, scope)
                                     anyPublished = true
                                     ExtraEpgResult(

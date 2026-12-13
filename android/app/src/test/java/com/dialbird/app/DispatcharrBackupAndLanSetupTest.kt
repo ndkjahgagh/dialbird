@@ -220,7 +220,7 @@ class DispatcharrBackupAndLanSetupTest {
         assertTrue(e.includeUnmatchedGroups)
         assertFalse(e.includeSportsReplayVod)
         assertNull(e.includedGroupsJson)
-        assertEquals(2, e.maxConnections)
+        assertEquals(com.dialbird.app.data.ingest.DispatcharrConnectionBudget.SERVER_MANAGED, e.maxConnections)
         assertEquals("Dispatcharr Server (LAN or remote)", e.name)
 
         val s = res.secrets

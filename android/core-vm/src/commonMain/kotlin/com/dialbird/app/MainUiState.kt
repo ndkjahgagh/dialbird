@@ -45,6 +45,7 @@ import com.dialbird.app.data.ingest.DispatcharrServerRecording
 import com.dialbird.app.data.ingest.DohProvider
 import com.dialbird.app.data.ingest.GuideHealthSummary
 import com.dialbird.app.data.ingest.SourceGuideHealthEntry
+import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.data.mapping.TitleOptimizer
 import com.dialbird.app.jellyfin.JellyfinItem
@@ -246,6 +247,7 @@ data class JellyfinTrickplayTileSpec(
     val gridColumns: Int,
     val gridRows: Int,
     val offsetInTileMs: Long,
+    val sessionOnly: Boolean = false,
 )
 
 enum class JellyfinSkipSegmentMode {
@@ -587,6 +589,9 @@ data class PlexUiState(
     val isRacingEndpoint: Boolean = false,
     val isBusy: Boolean = false,
     val errorMessage: String? = null,
+    val accountScope: String? = null,
+    val artworkScope: String = "",
+    val artworkProfileId: String = "",
 )
 
 data class IptvVodUiState(
@@ -638,6 +643,8 @@ data class MainUiState(
     val groupPrefs: Map<String, GroupPrefEntity> = emptyMap(),
     val hiddenGroups: Set<String> = emptySet(),
     val channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
+    val channelGrouping: ChannelGrouping = ChannelGrouping.EMPTY,
+    val channelGroupingProfileId: String? = null,
     val favoriteChannelIds: Set<String> = emptySet(),
     val favoriteOrderIds: List<String> = emptyList(),
     val recentChannelIds: List<String> = emptyList(),
@@ -747,6 +754,8 @@ data class MainUiState(
     val tvPipEnabled: Boolean = false,
     val bgAudioEnabled: Boolean = false,
     val biometricParentalEnabled: Boolean = false,
+    /** D-20 (Desktop): minutes without input before an unlocked parental/Kids-settings session re-locks; 0 = off. */
+    val parentalIdleRelockMinutes: Int = com.dialbird.app.vm.ParentalIdleRelockPolicy.DEFAULT_MINUTES,
     val autoDvrRules: List<AutoDvrRuleEntity> = emptyList(),
     val smbDvr: SmbDvrUiState = SmbDvrUiState(),
     val commercialSkipMode: CommercialSkipMode = CommercialSkipMode.PROMPT,
@@ -817,21 +826,39 @@ data class MainUiState(
     val channelDiagnostics30s: ChannelDiagnostics30sState = ChannelDiagnostics30sState(),
     val sports: SportsHubUiState = SportsHubUiState(),
     val isHostForeground: Boolean = true,
+    /**
+     * D-25: the native video engine (Desktop libmpv) is missing, quarantined or failed to start. Drives a
+     * persistent banner until playback succeeds again; never set on platforms without a loadable engine library.
+     */
+    val playerEngineUnavailable: Boolean = false,
 ) {
     val effectiveParentRules: ParentRules get() = ParentalGate.effectiveRules(parent, activeProfile)
 
+    /** The locked cold-start placeholder (D-17) stays restricted even if a Kids-settings unlock slipped through. */
     val isKidsModeRestricted: Boolean
-        get() = activeProfile.isKidsProfile && !kidsSettingsUnlocked
+        get() = activeProfile.isKidsProfile && (!kidsSettingsUnlocked || isProfileSelectionRequired)
 
     val isMutationRestricted: Boolean
         get() = parent.restricted || isKidsModeRestricted
+
+    /**
+     * D-17: cold start restored a PIN-protected profile, so a locked placeholder is active and the profile
+     * picker must stay open (non-dismissible) until a profile is picked and its PIN entered.
+     */
+    val isProfileSelectionRequired: Boolean
+        get() = activeProfile.id == com.dialbird.app.vm.ProfileController.LOCKED_PROFILE_ID
+
+    /** Whether the profile picker overlay is presented (it needs another profile to pick, unless required). */
+    val isProfilePickerVisible: Boolean
+        get() = showProfilePicker && (profiles.size > 1 || isProfileSelectionRequired)
 
     /**
      * Parent PIN verified this session: parental controls are enabled and unlocked, or a Kids
      * profile's settings were unlocked with the admin PIN.
      */
     val isParentPinVerified: Boolean
-        get() = (parent.enabled && parent.unlocked) || (activeProfile.isKidsProfile && kidsSettingsUnlocked)
+        get() = (parent.enabled && parent.unlocked) ||
+            (activeProfile.isKidsProfile && kidsSettingsUnlocked && !isProfileSelectionRequired)
 
     /**
      * Whether the active profile may switch Plex Home to [targetUuid]. Switching to the profile's own

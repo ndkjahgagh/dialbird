@@ -1,5 +1,6 @@
 package com.dialbird.app.windows.agent
 
+import com.dialbird.app.DialbirdBuildConstants
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import kotlinx.coroutines.runBlocking
@@ -26,7 +27,7 @@ class Wave6CDvrAgentHardeningTest {
 
     @Test
     fun dvrAgentProbeAndVersionReport340() {
-        assertEquals("3.4.1", DvrAgentRunner.AGENT_VERSION)
+        assertEquals(DialbirdBuildConstants.VERSION_NAME, DvrAgentRunner.AGENT_VERSION)
 
         val tempDir = Files.createTempDirectory("dialbird-wave6c-probe-").toFile()
         val origOut = System.out
@@ -40,14 +41,14 @@ class Wave6CDvrAgentHardeningTest {
             val obj = Json.parseToJsonElement(probeText).jsonObject
             assertTrue(obj["ok"]!!.jsonPrimitive.boolean)
             assertEquals("dialbird-dvr-agent", obj["app"]!!.jsonPrimitive.content)
-            assertEquals("3.4.1", obj["version"]!!.jsonPrimitive.content)
+            assertEquals(DialbirdBuildConstants.VERSION_NAME, obj["version"]!!.jsonPrimitive.content)
 
             val verBuf = ByteArrayOutputStream()
             System.setOut(PrintStream(verBuf, true, Charsets.UTF_8))
             val verCode = DvrAgentRunner.runCli(arrayOf("--version"))
             assertEquals(0, verCode)
             val verText = verBuf.toString(Charsets.UTF_8).trim()
-            assertTrue("Expected 3.4.1 in --version output: $verText", verText.contains("3.4.1"))
+            assertTrue("Expected ${DialbirdBuildConstants.VERSION_NAME} in --version output: $verText", verText.contains(DialbirdBuildConstants.VERSION_NAME))
 
             assertEquals(2, DvrAgentRunner.runCli(arrayOf("--probe", "--version")))
         } finally {

@@ -237,7 +237,7 @@ $argsXml
         val args = buildList {
             add(resolved.command)
             addAll(resolved.baseArguments)
-            add("--recover")
+            add(logonAgentModeArgument(paths))
         }
         val plistXml = buildLogonRecoveryPlist(args)
         return installAndLoadPlist(RECOVERY_LABEL, plistXml)

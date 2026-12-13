@@ -54,6 +54,17 @@
     <string>$(CURRENT_PROJECT_VERSION)</string>
     <key>ITSAppUsesNonExemptEncryption</key>
     <false/>
+    <!--
+        ATS: NSAllowsArbitraryLoads=true is required WITHOUT NSAllowsLocalNetworking or
+        NSAllowsArbitraryLoadsForMedia (adding either causes iOS/tvOS 10+ to ignore
+        NSAllowsArbitraryLoads) because user-configured IPTV M3U/Xtream/XMLTV endpoints
+        and origin-bound playback proxy hops execute over URLSession to arbitrary http://
+        provider hosts. Transport security is enforced in code: HTTPS->HTTP downgrades,
+        cross-origin credential stripping, SSRF filtering, and redirect refusal on pinned
+        Companion TLS sessions are enforced by OriginScopedRedirectDelegate,
+        AppleOriginBoundRedirectDelegate, CompanionPinnedSessionDelegate, and KMP
+        IptvHttpClient.apple.kt.
+    -->
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoads</key>

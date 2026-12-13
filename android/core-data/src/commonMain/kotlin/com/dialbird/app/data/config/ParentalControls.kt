@@ -253,6 +253,24 @@ class ParentalControls(
         false
     }
 
+    /**
+     * Seconds until [verify] accepts another attempt, or null when it is not locked out. Read-only: never
+     * changes the attempt counter or the lockout anchors (UI countdowns only).
+     */
+    fun lockoutRemainingSeconds(): Int? = synchronized(lock) {
+        val eval = ParentalLockoutPolicy.evaluateLockout(
+            nowMs = wall(),
+            uptimeMs = elapsed(),
+            boot = bootCount(),
+            retryEndElapsedMs = prefs.getLong("retryElapsed", 0L),
+            storedRetryBoot = prefs.getInt("retryBoot", -2),
+            retryWallMs = prefs.getLong("retry", 0L),
+            activeLockoutMs = prefs.getLong("lockoutDurationMs", LOCKOUT_DURATIONS_MS[0])
+                .coerceIn(LOCKOUT_DURATIONS_MS[0], MAX_LOCKOUT_MS),
+        )
+        if (eval.waitMs > 0L) ((eval.waitMs + 999L) / 1000L).toInt().coerceAtLeast(1) else null
+    }
+
     fun save(rules: ParentRules) = synchronized(lock) {
         check(
             prefs.edit(commit = true) {
@@ -266,6 +284,14 @@ class ParentalControls(
         )
     }
 
+    /**
+     * D-43: true when the platform store failed closed (desktop: a DPAPI-sealed parental store that is
+     * missing, unreadable or was modified), so no PIN can match until the store is reset.
+     */
+    fun integrityFailed(): Boolean = synchronized(lock) {
+        prefs.getString("verifier", null) == INTEGRITY_FAILED_VERIFIER
+    }
+
     fun disable() = synchronized(lock) {
         check(prefs.edit(commit = true) { clear() })
     }
@@ -277,6 +303,8 @@ class ParentalControls(
         PlatformCrypto.pbkdf2HmacSha256(pin.toCharArray(), salt, 210_000, 256)
 
     companion object {
+        /** Sentinel verifier a fail-closed store reports; it never matches a PIN (there is no salt). */
+        const val INTEGRITY_FAILED_VERIFIER = "!parental-store-integrity-failed"
         private val PIN_RE = Regex("[0-9]{4,8}")
         private val LOCKOUT_DURATIONS_MS = longArrayOf(60_000L, 5 * 60_000L, 30 * 60_000L)
         private val MAX_LOCKOUT_MS = LOCKOUT_DURATIONS_MS.last()

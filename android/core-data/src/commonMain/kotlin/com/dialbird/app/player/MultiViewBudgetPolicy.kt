@@ -3,6 +3,7 @@ package com.dialbird.app.player
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.deviceConnectionBudget
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.recording.ProviderQuota
@@ -72,7 +73,7 @@ object MultiViewBudgetPolicy {
         val limit = ProviderQuota.DEVICE_LIMIT
         val eligibleCounts = eligibleChannels?.groupingBy { accountBySource[it.sourceId] ?: it.sourceId }?.eachCount()
         val rawConnSum = enabledSources.groupBy { accountBySource[it.id] ?: it.id }.entries.sumOf { (account, aliases) ->
-            val accountCap = aliases.minOf { it.maxConnections.coerceIn(1, limit) }
+            val accountCap = aliases.minOf { it.deviceConnectionBudget }
             if (eligibleCounts == null) accountCap else minOf(accountCap, eligibleCounts[account] ?: 0)
         }
         val connSum = rawConnSum
@@ -107,7 +108,7 @@ object MultiViewBudgetPolicy {
         fun account(sourceId: String): String = accountBySource[sourceId] ?: sourceId
         val deviceLimit = ProviderQuota.DEVICE_LIMIT
         val limits = sourcesById.values.groupBy { account(it.id) }
-            .mapValues { (_, group) -> group.minOf { it.maxConnections.coerceIn(1, deviceLimit) } }
+            .mapValues { (_, group) -> group.minOf { it.deviceConnectionBudget } }
         val used = HashMap<String, Int>()
         var totalUsed = 0
         for ((acct, count) in reservedByAccount) {
@@ -238,9 +239,9 @@ object MultiViewBudgetPolicy {
         if (!smartScalingEnabled || tileCount <= 1) {
             return MultiViewTileVideoCap(1920, 1080, 60, Int.MAX_VALUE)
         }
-        val isHeroPrimary = (layout == "1+3" && tileIndex == 0) ||
-            (layout == "2-split" && tileIndex == focusedTileIndex)
         val isFocused = tileIndex == focusedTileIndex
+        // For 1+3 and PiP, the controller supplies the large picture's actual player slot.
+        val isHeroPrimary = isFocused && (layout == "1+3" || layout == "2-split")
         return when {
             isHeroPrimary -> {
                 if (memoryTier == DeviceMemoryTier.LOW && tileCount >= 3) {

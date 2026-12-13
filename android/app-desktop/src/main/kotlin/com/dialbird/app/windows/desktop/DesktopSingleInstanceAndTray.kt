@@ -106,7 +106,8 @@ class DesktopSingleInstanceCoordinator private constructor(
     }
 
     companion object {
-        private const val LOCK_FILE_NAME = "desktop-ui.lock"
+        // Shared with the DVR agent daemon, which probes it to leave guide refreshes to a running GUI (D-22).
+        private const val LOCK_FILE_NAME = com.dialbird.app.windows.agent.DesktopUiPresence.LOCK_FILE_NAME
         private const val WAKEUP_FILE_NAME = "desktop-ui.wakeup"
         private const val STARTUP_SIGNAL_RETRY_BUDGET_MS = 1_500L
         private const val STARTUP_SIGNAL_RETRY_INTERVAL_MS = 60L
@@ -358,10 +359,16 @@ class DesktopTrayManager(
     @Volatile private var popOutMvItem: MenuItem? = null
     @Volatile private var dvrStatusItem: MenuItem? = null
     @Volatile private var copySecretItemRef: MenuItem? = null
+    @Volatile private var popupRef: PopupMenu? = null
+
+    /** LAN DVR pairing is only served while the DVR module (and with it the agent daemon) is enabled. */
+    @Volatile private var copySecretVisible: Boolean = true
     @Volatile private var closeToTrayCheckbox: CheckboxMenuItem? = null
     @Volatile private var minimizeToTrayCheckbox: CheckboxMenuItem? = null
     @Volatile private var nativeHdrCheckbox: CheckboxMenuItem? = null
     @Volatile private var quitItemRef: MenuItem? = null
+    @Volatile private var pendingNotificationAction: (() -> Unit)? = null
+    @Volatile private var pendingNotificationAtMs: Long = 0L
 
     @Volatile private var currentLanguageTag: String = Locale.getDefault().toLanguageTag()
     @Volatile private var lastPlayerOpen: Boolean = false
@@ -426,7 +433,9 @@ class DesktopTrayManager(
         onToggleNativeHdrSurface: (Boolean) -> Unit = {},
         onCopyPairingSecret: (() -> Unit)? = null,
         initialLanguageTag: String = Locale.getDefault().toLanguageTag(),
+        copyPairingSecretVisible: Boolean = true,
     ): Boolean {
+        copySecretVisible = copyPairingSecretVisible
         if (!isTraySupportedProvider()) {
             trayInstalled.set(false)
             return false
@@ -479,7 +488,7 @@ class DesktopTrayManager(
             popup.add(popMvItem)
             popup.addSeparator()
             popup.add(dvrStatus)
-            if (copySecretItem != null) {
+            if (copySecretItem != null && copySecretVisible) {
                 popup.add(copySecretItem)
             }
             popup.add(closeTrayItem)
@@ -492,7 +501,11 @@ class DesktopTrayManager(
 
             val icon = TrayIcon(img, strings.trayDefaultTooltip, popup).apply {
                 isImageAutoSize = true
-                addActionListener { onOpen() }
+                // Clicking a just-shown notification (or the icon right after it) runs its action, e.g. watch a reminder.
+                addActionListener {
+                    val action = takePendingNotificationAction()
+                    if (action != null) action() else onOpen()
+                }
             }
             SystemTray.getSystemTray().add(icon)
             openItemRef = openItem
@@ -500,6 +513,7 @@ class DesktopTrayManager(
             popOutMvItem = popMvItem
             dvrStatusItem = dvrStatus
             copySecretItemRef = copySecretItem
+            popupRef = popup
             closeToTrayCheckbox = closeTrayItem
             minimizeToTrayCheckbox = minimizeTrayItem
             nativeHdrCheckbox = nativeHdrItem
@@ -510,6 +524,28 @@ class DesktopTrayManager(
             trayInstalled.set(false)
             false
         }
+    }
+
+    /**
+     * Shows a native tray notification (Windows toast / balloon, macOS/Linux notification). A click on it, or on the
+     * tray icon within [NOTIFICATION_CLICK_WINDOW_MS], runs [onClick] instead of only opening the window.
+     * Returns false when the tray is not installed, so the caller knows nothing was shown.
+     */
+    fun showNotification(caption: String, text: String, onClick: (() -> Unit)? = null): Boolean {
+        val icon = trayIcon ?: return false
+        if (!isInstalled) return false
+        pendingNotificationAction = onClick
+        pendingNotificationAtMs = System.currentTimeMillis()
+        SwingUtilities.invokeLater {
+            runCatching { icon.displayMessage(caption, text, TrayIcon.MessageType.INFO) }
+        }
+        return true
+    }
+
+    internal fun takePendingNotificationAction(nowMs: Long = System.currentTimeMillis()): (() -> Unit)? {
+        val action = pendingNotificationAction ?: return null
+        pendingNotificationAction = null
+        return action.takeIf { nowMs - pendingNotificationAtMs in 0L..NOTIFICATION_CLICK_WINDOW_MS }
     }
 
     fun updateLocale(languageTag: String) {
@@ -564,6 +600,28 @@ class DesktopTrayManager(
         }
     }
 
+    /** Whether "Copy LAN DVR Pairing Secret" is offered; follows the DVR module toggle while the tray is installed. */
+    val isCopyPairingSecretVisible: Boolean
+        get() = copySecretVisible
+
+    fun setCopyPairingSecretVisible(visible: Boolean) {
+        copySecretVisible = visible
+        if (!isInstalled) return
+        SwingUtilities.invokeLater { syncCopySecretItemOnEdt() }
+    }
+
+    private fun syncCopySecretItemOnEdt() {
+        val popup = popupRef ?: return
+        val item = copySecretItemRef ?: return
+        val present = (0 until popup.itemCount).any { popup.getItem(it) === item }
+        if (copySecretVisible && !present) {
+            val anchor = (0 until popup.itemCount).firstOrNull { popup.getItem(it) === dvrStatusItem }
+            if (anchor != null) popup.insert(item, anchor + 1) else popup.add(item)
+        } else if (!copySecretVisible && present) {
+            popup.remove(item)
+        }
+    }
+
     fun updateDvrSummary(activeCount: Int, scheduledCount: Int) {
         hasDvrSummary = true
         lastActiveDvr = activeCount
@@ -585,11 +643,13 @@ class DesktopTrayManager(
             runCatching { SystemTray.getSystemTray().remove(icon) }
         }
         trayIcon = null
+        pendingNotificationAction = null
         openItemRef = null
         playPauseItem = null
         popOutMvItem = null
         dvrStatusItem = null
         copySecretItemRef = null
+        popupRef = null
         closeToTrayCheckbox = null
         minimizeToTrayCheckbox = null
         nativeHdrCheckbox = null
@@ -606,6 +666,8 @@ class DesktopTrayManager(
         const val PREF_CLOSE_TO_TRAY = "desktop_close_to_tray"
         const val PREF_MINIMIZE_TO_TRAY = "desktop_minimize_to_tray"
         const val PREF_NATIVE_HDR_SURFACE = "desktop_native_hdr_surface"
+        /** How long after a notification a tray click is treated as a click on that notification. */
+        const val NOTIFICATION_CLICK_WINDOW_MS = 5L * 60_000L
 
         internal fun resolvePlayPauseLabel(
             strings: DesktopTrayAndDialogStrings,

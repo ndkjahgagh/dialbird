@@ -1,5 +1,6 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.config.LocalPlaylistReference
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
@@ -90,7 +91,7 @@ object LanArtworkOriginPolicy : LanArtworkOriginPolicyBase() {
 
     private fun configuredOriginOf(raw: String): Pin? {
         val trimmed = raw.trim()
-        if (trimmed.isEmpty() || trimmed.startsWith("content://", ignoreCase = true)) return null
+        if (trimmed.isEmpty() || LocalPlaylistReference.isLocal(trimmed)) return null
         val withScheme = if ("://" in trimmed) trimmed else "http://$trimmed"
         val parsed = withScheme.toParsedHttpUrlOrNull() ?: return null
         val host = normalizeHost(parsed.host)

@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -32,6 +33,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -72,6 +74,9 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.jetbrains.compose.resources.stringResource
+import org.jetbrains.compose.resources.pluralStringResource
+import kotlinx.coroutines.delay
+import androidx.compose.runtime.withFrameNanos
 
 internal val PROFILE_AVATAR_COLORS: List<String> = listOf(
     "#38BDF8",
@@ -130,16 +135,7 @@ fun ProfileAvatarBadge(
 internal fun requiresPinForProfileSwitch(
     state: MainUiState,
     target: UserProfileEntity,
-): Boolean {
-    if (target.id == state.activeProfile.id) return false
-    if (target.pinHash.isNotBlank()) return true
-    val leavingKids = state.activeProfile.isKidsProfile && !target.isKidsProfile
-    if (!leavingKids) return false
-    val adminPinSet = state.profiles.any {
-        it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile && it.pinHash.isNotBlank()
-    }
-    return state.parent.enabled || adminPinSet
-}
+): Boolean = ProfileController.profileSwitchPinSteps(state, target).requiresAnyPin
 
 /** Checks whether unlocking Kids Settings requires a PIN prompt. */
 internal fun requiresPinForKidsUnlock(state: MainUiState): Boolean {
@@ -154,7 +150,7 @@ internal fun requiresPinForKidsUnlock(state: MainUiState): Boolean {
 @Composable
 fun ProfilePickerDialog(
     state: MainUiState,
-    onSwitchProfile: suspend (profileId: String, pin: String?) -> Boolean,
+    onSwitchProfile: suspend (profileId: String, kidsExitPin: String?, targetPin: String?) -> Boolean,
     onCreateProfile: (suspend (
         name: String,
         avatarColor: String,
@@ -164,15 +160,21 @@ fun ProfilePickerDialog(
         pin: String?,
     ) -> Unit)? = null,
     onDismiss: () -> Unit,
+    /** D-19 step 1 check without switching; see [ProfileSwitchPinFlow]. */
+    onVerifyKidsExitPin: (suspend (pin: String) -> Boolean)? = null,
+    /** Inline lockout countdown source for the PIN prompts. */
+    pinLockoutSeconds: (suspend (ProfileController.PinGate) -> Int?)? = null,
 ) {
     val profiles = state.profiles
+    // D-17: a PIN-protected profile restored at launch must be picked again; the picker cannot be dismissed.
+    val selectionRequired = state.isProfileSelectionRequired
     val currentDismiss = rememberUpdatedState(onDismiss)
-    LaunchedEffect(profiles.size) {
-        if (profiles.size <= 1) {
+    LaunchedEffect(profiles.size, selectionRequired) {
+        if (profiles.size <= 1 && !selectionRequired) {
             currentDismiss.value()
         }
     }
-    if (profiles.size <= 1) return
+    if (profiles.size <= 1 && !selectionRequired) return
 
     val scope = rememberCoroutineScope()
     val firstFocus = remember { FocusRequester() }
@@ -184,9 +186,9 @@ fun ProfilePickerDialog(
 
     AdaptiveDialogScaffold(
         title = stringResource(Res.string.profiles_picker_title),
-        onDismissRequest = { if (!busy) onDismiss() },
+        onDismissRequest = { if (!busy && !selectionRequired) onDismiss() },
         maxWidth = 560.dp,
-        dismissEnabled = !busy,
+        dismissEnabled = !busy && !selectionRequired,
         initialFocusRequester = firstFocus,
         footer = {
             FlowRow(
@@ -203,11 +205,13 @@ fun ProfilePickerDialog(
                         showCreateEditor = true
                     }
                 }
-                DialbirdActionPill(
-                    label = stringResource(Res.string.common_dismiss),
-                    enabled = !busy,
-                    onClick = onDismiss,
-                )
+                if (!selectionRequired) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.common_dismiss),
+                        enabled = !busy,
+                        onClick = onDismiss,
+                    )
+                }
             }
         },
     ) {
@@ -248,7 +252,7 @@ fun ProfilePickerDialog(
                             busy = true
                             scope.launch {
                                 val ok = try {
-                                    onSwitchProfile(profile.id, null)
+                                    onSwitchProfile(profile.id, null, null)
                                 } catch (c: CancellationException) {
                                     throw c
                                 } catch (t: Throwable) {
@@ -328,22 +332,17 @@ fun ProfilePickerDialog(
     }
 
     pendingPinTarget?.let { target ->
-        val exitingKids = state.activeProfile.isKidsProfile && !target.isKidsProfile
-        ProfilePinPromptDialog(
-            title = stringResource(
-                if (exitingKids) Res.string.profiles_kids_exit_pin_title else Res.string.profiles_pin_prompt_title,
-            ),
-            subtitle = if (exitingKids) {
-                stringResource(Res.string.profiles_kids_exit_pin_body)
-            } else {
-                stringResource(Res.string.profiles_pin_prompt_body, target.name)
-            },
-            onSubmitPin = { pin -> onSwitchProfile(target.id, pin) },
+        ProfileSwitchPinFlow(
+            state = state,
+            target = target,
+            onSwitchProfile = onSwitchProfile,
             onSuccess = {
                 pendingPinTarget = null
                 onDismiss()
             },
             onDismiss = { pendingPinTarget = null },
+            onVerifyKidsExitPin = onVerifyKidsExitPin,
+            pinLockoutSeconds = pinLockoutSeconds,
         )
     }
 
@@ -351,7 +350,7 @@ fun ProfilePickerDialog(
         ProfileEditorDialog(
             existing = null,
             availableGroups = state.buckets + state.availableCustomGroups,
-            onSave = { name, color, isKids, groupsJson, countryJson, pin, _, _, _ ->
+            onSave = { name, color, isKids, groupsJson, countryJson, pin, _, _, _, _ ->
                 onCreateProfile(name, color, isKids, groupsJson, countryJson, pin)
                 showCreateEditor = false
             },
@@ -360,6 +359,90 @@ fun ProfilePickerDialog(
     }
 }
 
+/**
+ * D-19: PIN prompts for switching to [target]. Leaving Kids Mode for a PIN-protected profile other than
+ * Default asks for the parent/admin PIN first, then for the target profile's own PIN; each PIN is checked
+ * only against its own gate. Step 1 is checked on its own through [onVerifyKidsExitPin] (no switch), so a
+ * failed step 2 stays on the target-PIN step with its inline error; Back on step 2 returns to step 1. Without
+ * [onVerifyKidsExitPin] a failed switch restarts at step 1 and carries the error over.
+ */
+@Composable
+fun ProfileSwitchPinFlow(
+    state: MainUiState,
+    target: UserProfileEntity,
+    onSwitchProfile: suspend (profileId: String, kidsExitPin: String?, targetPin: String?) -> Boolean,
+    onSuccess: () -> Unit,
+    onDismiss: () -> Unit,
+    onVerifyKidsExitPin: (suspend (pin: String) -> Boolean)? = null,
+    pinLockoutSeconds: (suspend (ProfileController.PinGate) -> Int?)? = null,
+) {
+    val steps = remember(state.activeProfile, state.profiles, state.parent.enabled, target) {
+        ProfileController.profileSwitchPinSteps(state, target)
+    }
+    var capturedKidsExitPin by remember(target.id) { mutableStateOf<String?>(null) }
+    var carriedError by remember(target.id) { mutableStateOf<String?>(null) }
+    var switched by remember(target.id) { mutableStateOf(false) }
+    val askingKidsExitPin = steps.kidsExitPin && capturedKidsExitPin == null
+    val incorrectPinText = stringResource(Res.string.parental_incorrect_pin)
+    val gate = if (askingKidsExitPin || !steps.targetPin) {
+        ProfileController.PinGate.KIDS_EXIT
+    } else {
+        ProfileController.PinGate.TARGET_PROFILE
+    }
+    ProfilePinPromptDialog(
+        title = stringResource(
+            if (askingKidsExitPin) Res.string.profiles_kids_exit_pin_title else Res.string.profiles_pin_prompt_title,
+        ),
+        subtitle = if (askingKidsExitPin) {
+            stringResource(Res.string.profiles_kids_exit_pin_body)
+        } else {
+            stringResource(Res.string.profiles_pin_prompt_body, target.name)
+        },
+        onSubmitPin = { pin ->
+            if (askingKidsExitPin && steps.targetPin) {
+                val verified = onVerifyKidsExitPin?.invoke(pin) ?: true
+                if (verified) {
+                    carriedError = null
+                    capturedKidsExitPin = pin
+                }
+                verified
+            } else {
+                val kidsExitPin = if (steps.kidsExitPin) capturedKidsExitPin ?: pin else null
+                val targetPin = if (steps.targetPin) pin else null
+                val ok = onSwitchProfile(target.id, kidsExitPin, targetPin)
+                if (ok) {
+                    switched = true
+                } else if (capturedKidsExitPin != null && onVerifyKidsExitPin == null) {
+                    // Step 1 was never checked on its own, so either PIN may be wrong: restart at step 1.
+                    carriedError = incorrectPinText
+                    capturedKidsExitPin = null
+                }
+                ok
+            }
+        },
+        onSuccess = { if (switched) onSuccess() },
+        onDismiss = onDismiss,
+        stepKey = askingKidsExitPin,
+        initialError = carriedError,
+        onBack = if (steps.kidsExitPin && !askingKidsExitPin) {
+            {
+                carriedError = null
+                capturedKidsExitPin = null
+            }
+        } else {
+            null
+        },
+        lockoutSeconds = pinLockoutSeconds?.let { provider -> { provider(gate) } },
+    )
+}
+
+/**
+ * PIN entry dialog (text field, or an on-screen keypad on TV). [stepKey] identifies the current step of a
+ * multi-step flow: a new key clears the entry, shows [initialError] and moves focus to the PIN entry (TV
+ * keypad or text field) without recreating the dialog window. [onBack], when set, handles Back/Escape (for
+ * example to return to a previous step) while Cancel still dismisses. [lockoutSeconds] reports how long the
+ * gate is locked out; the countdown is shown inline and submitting is disabled until it ends.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProfilePinPromptDialog(
@@ -369,22 +452,65 @@ fun ProfilePinPromptDialog(
     onSuccess: () -> Unit,
     maxDigits: Int = 8,
     onDismiss: () -> Unit,
+    stepKey: Any? = null,
+    initialError: String? = null,
+    onBack: (() -> Unit)? = null,
+    lockoutSeconds: (suspend () -> Int?)? = null,
+    autoSubmitOnComplete: Boolean = false,
 ) {
     val isTv = LocalIsTvDevice.current
-    var pin by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
+    var pin by remember(stepKey) { mutableStateOf("") }
+    var error by remember(stepKey) { mutableStateOf(initialError) }
     var busy by remember { mutableStateOf(false) }
+    var lockoutCheck by remember { mutableStateOf(0) }
+    var lockoutRemaining by remember { mutableStateOf<Int?>(null) }
     val scope = rememberCoroutineScope()
     val initialFocus = remember { FocusRequester() }
     val incorrectPinText = stringResource(Res.string.parental_incorrect_pin)
+    val lockedOut = (lockoutRemaining ?: 0) > 0
+
+    fun focusPinEntry() {
+        try {
+            initialFocus.requestFocus()
+        } catch (_: IllegalStateException) {
+            // Entry not attached (dialog closing); nothing to focus.
+        }
+    }
+
+    // Move focus to the PIN entry of a new step (the first composition is handled by the dialog scaffold).
+    var focusedStepKey by remember { mutableStateOf(stepKey) }
+    LaunchedEffect(stepKey) {
+        if (stepKey != focusedStepKey) {
+            focusedStepKey = stepKey
+            withFrameNanos { }
+            focusPinEntry()
+        }
+    }
+
+    LaunchedEffect(lockoutCheck, stepKey) {
+        val provider = lockoutSeconds
+        if (provider == null) {
+            lockoutRemaining = null
+            return@LaunchedEffect
+        }
+        var remaining = provider()
+        while (remaining != null && remaining > 0) {
+            lockoutRemaining = remaining
+            delay(1_000L)
+            remaining -= 1
+            if (remaining <= 0) remaining = provider()
+        }
+        lockoutRemaining = null
+    }
 
     fun submitNow() {
-        if (busy || pin.length < 4) return
+        val candidate = pin
+        if (busy || lockedOut || candidate.length !in 4..maxDigits) return
         busy = true
         error = null
         scope.launch {
             val ok = try {
-                onSubmitPin(pin)
+                onSubmitPin(candidate)
             } catch (c: CancellationException) {
                 throw c
             } catch (_: Throwable) {
@@ -397,7 +523,35 @@ fun ProfilePinPromptDialog(
             } else {
                 error = incorrectPinText
                 pin = ""
+                lockoutCheck++
             }
+        }
+    }
+
+    // Trigger the request from an input event, never from recomposition or a restored value.
+    fun editPin(next: String) {
+        if (busy || next == pin || next.length > maxDigits) return
+        pin = next
+        error = null
+        if (autoSubmitOnComplete && next.length == maxDigits) submitNow()
+    }
+
+    fun handlePinKey(ev: KeyEvent): Boolean {
+        val digit = ev.dialbirdDigitCharOrNull()
+        if (digit == null && !ev.isDeleteKey()) return false
+        val repeat = ev.dialbirdRepeatCount
+        if (!isTv) return digit != null && repeat > 0
+        if (ev.type == KeyEventType.KeyDown && repeat == 0 && !busy) {
+            editPin(if (digit != null) pin + digit else pin.dropLast(1))
+        }
+        return true
+    }
+
+    // The keypad is disabled while the request runs. Wait for the enabled keys to be mounted.
+    LaunchedEffect(lockoutCheck, stepKey, lockedOut) {
+        if (lockoutCheck > 0 && !lockedOut && !busy && pin.isEmpty()) {
+            withFrameNanos { }
+            focusPinEntry()
         }
     }
 
@@ -414,41 +568,32 @@ fun ProfilePinPromptDialog(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 DialbirdActionPill(stringResource(Res.string.common_cancel), enabled = !busy, onClick = onDismiss)
-                DialbirdActionPill(
-                    label = stringResource(Res.string.parental_unlock),
-                    selected = true,
-                    accentTint = DialbirdGold,
-                    enabled = !busy && pin.length >= 4,
-                    onClick = ::submitNow,
-                )
+                if (autoSubmitOnComplete) {
+                    if (busy) CircularProgressIndicator(Modifier.size(24.dp), color = DialbirdGold)
+                } else {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.parental_unlock),
+                        selected = true,
+                        accentTint = DialbirdGold,
+                        enabled = !busy && !lockedOut && pin.length >= 4,
+                        onClick = ::submitNow,
+                    )
+                }
             }
         },
     ) {
         PlatformDialogWindowEffect(secure = true)
+        // Inside the dialog's own back host (Android dialog window / desktop dialog registry), so it runs before
+        // the dialog's dismiss-on-back.
+        if (onBack != null) {
+            PlatformBackHandler(enabled = !busy) { onBack() }
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .onPreviewKeyEvent { ev ->
-                    if (!isTv || ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                    val digit = ev.dialbirdDigitCharOrNull()
-                    when {
-                        digit != null -> {
-                            if (!busy && pin.length < maxDigits) {
-                                error = null
-                                pin += digit
-                            }
-                            true
-                        }
-                        ev.isDeleteKey() -> {
-                            if (!busy && pin.isNotEmpty()) {
-                                error = null
-                                pin = pin.dropLast(1)
-                            }
-                            true
-                        }
-                        else -> false
-                    }
+                    (isTv || autoSubmitOnComplete) && handlePinKey(ev)
                 },
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -489,8 +634,7 @@ fun ProfilePinPromptDialog(
                                     focusRequester = if (rowIdx == 0 && colIdx == 0) initialFocus else null,
                                     modifier = Modifier.weight(1f),
                                 ) {
-                                    error = null
-                                    if (pin.length < maxDigits) pin += digit
+                                    editPin(pin + digit)
                                 }
                             }
                         }
@@ -505,16 +649,14 @@ fun ProfilePinPromptDialog(
                             enabled = !busy && pin.isNotEmpty(),
                             modifier = Modifier.weight(1f),
                         ) {
-                            error = null
-                            if (pin.isNotEmpty()) pin = pin.dropLast(1)
+                            editPin(pin.dropLast(1))
                         }
                         DialbirdActionPill(
                             label = stringResource(Res.string.common_clear),
                             enabled = !busy && pin.isNotEmpty(),
                             modifier = Modifier.weight(1f),
                         ) {
-                            error = null
-                            pin = ""
+                            editPin("")
                         }
                     }
                 }
@@ -522,10 +664,13 @@ fun ProfilePinPromptDialog(
                 ClubhouseTextField(
                     forceLtr = true,
                     value = pin,
+                    enabled = !busy,
                     onValueChange = { input ->
-                        input.normalizedPinOrNull(maxDigits)?.let {
-                            pin = it
-                            error = null
+                        input.normalizedPinOrNull(maxDigits)?.let { next ->
+                            if (autoSubmitOnComplete) editPin(next) else {
+                                pin = next
+                                error = null
+                            }
                         }
                     },
                     label = { Text(stringResource(Res.string.parental_pin_label)) },
@@ -543,6 +688,13 @@ fun ProfilePinPromptDialog(
                     color = DialbirdRose,
                     fontSize = 13.sp,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+            lockoutRemaining?.takeIf { it > 0 }?.let { secs ->
+                Text(
+                    text = pluralStringResource(Res.plurals.parental_try_again_seconds, secs, secs),
+                    color = DialbirdRose,
+                    fontSize = 13.sp,
                 )
             }
         }
@@ -564,8 +716,16 @@ fun ProfileEditorDialog(
         clearPin: Boolean,
         clearAllowedGroups: Boolean,
         clearCountryFilter: Boolean,
+        authPin: String?,
     ) -> Unit,
     onDismiss: () -> Unit,
+    /** D-18: PIN needed to save a PIN change/clear, Kids Mode off or a wider Kids allow-list for [existing]. */
+    authRequirement: (
+        changesPin: Boolean,
+        turnsOffKids: Boolean,
+        widensKidsScope: Boolean,
+    ) -> ProfileController.ProfileManageAuth =
+        { _, _, _ -> ProfileController.ProfileManageAuth.NONE },
 ) {
     val scope = rememberCoroutineScope()
     val firstFocus = remember { FocusRequester() }
@@ -574,6 +734,7 @@ fun ProfileEditorDialog(
     var isKidsProfile by remember(existing?.id) { mutableStateOf(existing?.isKidsProfile ?: false) }
     var pinDraft by remember(existing?.id) { mutableStateOf("") }
     var clearPin by remember(existing?.id) { mutableStateOf(false) }
+    var authPinDraft by remember(existing?.id) { mutableStateOf("") }
     val initialGroups = remember(existing?.id, existing?.allowedGroupsJson) {
         ProfileController.parseAllowedGroups(existing?.allowedGroupsJson)
     }
@@ -587,6 +748,30 @@ fun ProfileEditorDialog(
 
     val pinInvalidMsg = stringResource(Res.string.profiles_pin_invalid)
     val genericSaveErrMsg = stringResource(Res.string.recordings_status_failed)
+    val turnsOffKids = existing != null && existing.isKidsProfile && !isKidsProfile
+    // AND-6: clearing or growing a Kids profile's allowed groups / country filter is admin-gated like Kids-off.
+    val widensKidsScope = existing != null && ProfileController.widensKidsScope(
+        existing = existing,
+        allowedGroupsJson = if (selectedGroups.isEmpty()) null else Json.encodeToString(selectedGroups.sorted()),
+        countryFilterJson = ProfileController.encodeCountryFilter(initialCountryFilter.copy(allowedCountries = selectedCountries)),
+        clearAllowedGroups = selectedGroups.isEmpty(),
+        clearCountryFilter = selectedCountries.isEmpty(),
+    )
+    val authRequired = if (existing == null) {
+        ProfileController.ProfileManageAuth.NONE
+    } else {
+        authRequirement(pinDraft.isNotEmpty() || clearPin, turnsOffKids, widensKidsScope)
+    }
+    val authHint = when (authRequired) {
+        ProfileController.ProfileManageAuth.NONE -> null
+        ProfileController.ProfileManageAuth.TARGET_OR_ADMIN ->
+            stringResource(Res.string.profiles_auth_pin_body, existing?.name.orEmpty())
+        ProfileController.ProfileManageAuth.ADMIN_ONLY -> if (turnsOffKids) {
+            stringResource(Res.string.profiles_auth_admin_pin_body)
+        } else {
+            stringResource(Res.string.profiles_auth_admin_pin_scope_body)
+        }
+    }
     val groupCandidates = remember(availableGroups, selectedGroups) {
         (availableGroups + listOf("Kids", "Movies", "Sports", "News", "Documentary", "Entertainment") + selectedGroups)
             .map { it.trim() }
@@ -620,6 +805,11 @@ fun ProfileEditorDialog(
                             error = pinInvalidMsg
                             return@DialbirdActionPill
                         }
+                        val cleanAuthPin = authPinDraft.trim()
+                        if (authHint != null && cleanAuthPin.length !in 4..8) {
+                            error = authHint
+                            return@DialbirdActionPill
+                        }
                         busy = true
                         error = null
                         val groupsJson = if (selectedGroups.isEmpty()) null else Json.encodeToString(selectedGroups.sorted())
@@ -636,6 +826,7 @@ fun ProfileEditorDialog(
                                     clearPin && cleanPin.isEmpty(),
                                     selectedGroups.isEmpty(),
                                     selectedCountries.isEmpty(),
+                                    cleanAuthPin.takeIf { authHint != null && it.isNotEmpty() },
                                 )
                             } catch (c: CancellationException) {
                                 throw c
@@ -712,6 +903,24 @@ fun ProfileEditorDialog(
                     selected = clearPin,
                     accentTint = DialbirdRose,
                     onClick = { clearPin = !clearPin },
+                )
+            }
+            if (authHint != null) {
+                Text(authHint, color = DialbirdTextMuted, fontSize = 12.sp)
+                ClubhouseTextField(
+                    value = authPinDraft,
+                    onValueChange = { input ->
+                        input.normalizedPinOrNull(8)?.let {
+                            authPinDraft = it
+                            error = null
+                        }
+                    },
+                    label = { Text(stringResource(Res.string.profiles_auth_pin_label)) },
+                    singleLine = true,
+                    forceLtr = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
 

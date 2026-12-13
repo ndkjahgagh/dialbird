@@ -1,0 +1,34 @@
+<resources>
+    <string name="provider_health_title">प्रदाता की स्थिति</string>
+    <string name="provider_health_fallback">प्रदाता</string>
+    <string name="provider_health_hint">केवल इस सत्र के लिए। जाँच में स्ट्रीम नहीं चलती। रिकॉर्डिंग क्षमता इस डिवाइस की है।</string>
+    <string name="provider_health_run">प्रदाता जाँचें</string>
+    <string name="provider_health_checking">जाँच जारी है…</string>
+    <string name="provider_health_active">खाता सक्रिय है</string>
+    <string name="provider_health_inactive">खाता निष्क्रिय या अस्वीकृत</string>
+    <string name="provider_health_playlist">प्लेलिस्ट हेडर मिला</string>
+    <string name="provider_health_failed">जाँच विफल</string>
+    <string name="provider_health_timeout">जाँच का समय समाप्त</string>
+    <string name="provider_health_unsupported">जाँच उपलब्ध नहीं</string>
+    <string name="provider_health_none">लाइव प्लेबैक के नमूने अभी नहीं हैं</string>
+    <string name="provider_health_reliability">स्थिर शुरुआत</string>
+    <string name="provider_health_picture">पहले चित्र का माध्य समय</string>
+    <string name="provider_health_stalls">फ़्रीज़</string>
+    <string name="provider_health_refusals">पहुँच या सीमा की त्रुटियाँ</string>
+    <string name="provider_health_other">अन्य विफलताएँ</string>
+    <string name="provider_health_free">रिकॉर्डिंग स्लॉट उपलब्ध</string>
+    <string name="provider_health_pause">रिकॉर्डिंग से प्लेबैक रुकेगा</string>
+    <string name="provider_health_full">रिकॉर्डिंग सीमा पूरी</string>
+    <string name="provider_health_recording">रिकॉर्ड हो रहे हैं</string>
+    <string name="provider_health_scheduled">शेड्यूल किए गए</string>
+    <string name="provider_health_channels">सिंक हुए चैनल</string>
+    <string name="provider_health_programs">गाइड प्रविष्टियाँ</string>
+    <string name="provider_health_sync_error">पिछले सिंक में त्रुटियाँ</string>
+    <string name="provider_health_latest">हाल की स्ट्रीम · सबसे नई पहले</string>
+    <string name="provider_health_rendered">चित्र मिला</string>
+    <string name="provider_health_interrupted">स्ट्रीम समाप्त</string>
+    <string name="provider_health_stalled">वीडियो रुका</string>
+    <string name="provider_health_refused">पहुँच अस्वीकृत</string>
+    <string name="provider_health_busy">कनेक्शन सीमा</string>
+    <string name="provider_health_unavailable">स्ट्रीम उपलब्ध नहीं</string>
+</resources>

@@ -649,7 +649,7 @@ class Wave7ACoreDataUxAndPvrTest {
                     if (stmt.step()) stmt.getInt(0) else 0
                 }
             }
-            assertEquals(10, dbVersion) // Confirm Room stays strictly at v10!
+            assertEquals(12, dbVersion) // Room v12 adds guide feed provenance.
             val storage = LinkedHashMap<String, String>()
             val transport = WebDavSyncTransport(
                 rawExecutor = { spec ->

@@ -24,6 +24,7 @@ import com.dialbird.app.data.ingest.DiscoveredHdHomeRunTuner
 import com.dialbird.app.data.ingest.DispatcharrClient
 import com.dialbird.app.data.ingest.DispatcharrConfig
 import com.dialbird.app.data.ingest.DispatcharrConnectionBudget
+import com.dialbird.app.data.ingest.withDispatcharrConnectionPolicy
 import com.dialbird.app.data.ingest.fromSecrets
 import com.dialbird.app.data.ingest.DispatcharrDvrClient
 import com.dialbird.app.data.ingest.DispatcharrDvrPrivilege
@@ -236,6 +237,20 @@ class SourceSyncController(
         return out
     }
 
+    suspend fun migrateDispatcharrConnections() {
+        configMutex.withLock {
+            val dao = db.playlistSourceDao()
+            for (row in dao.getAll()) {
+                val updated = row.withDispatcharrConnectionPolicy(secretStore::getSecrets)
+                if (updated != row) {
+                    // Source edits and restores take configMutex. A concurrent sync derives
+                    // the same budget. Never overwrite unrelated playlist or guide metadata.
+                    dao.clearVerifiedLimit(row.id, updated.maxConnections)
+                }
+            }
+        }
+    }
+
     suspend fun migrateLegacyExtraEpgUrlsLocked() {
         configMutex.withLock {
             runSuspendCatching {
@@ -287,6 +302,46 @@ class SourceSyncController(
                     LaunchSyncAction.NONE -> Unit
                 }
             }
+        }
+    }
+
+    /**
+     * One in-process periodic refresh check for hosts without an OS background scheduler (Desktop, where
+     * [SourceSyncPlatform.schedulePeriodicSync] cannot use WorkManager). Honors Background Auto-Refresh, the refresh
+     * interval and scope exactly like [maybeSyncOnLaunch]'s staleness rule ([LaunchSyncPolicy]), but instead of
+     * skipping while something is playing or recording it reports [PeriodicRefreshOutcome.DEFERRED_BUSY] so the
+     * caller can retry later; [allowWhileBusy] lets the caller force the refresh once a deferral has lasted too long.
+     */
+    suspend fun runPeriodicRefresh(allowWhileBusy: Boolean): PeriodicRefreshOutcome {
+        val st = ui.value
+        if (!st.bgSyncEnabled || !st.enabledModules.iptvLive) return PeriodicRefreshOutcome.DISABLED
+        if (syncJob?.isActive == true) return PeriodicRefreshOutcome.ALREADY_SYNCING
+        if (!platform.hasInternetCapability()) return PeriodicRefreshOutcome.OFFLINE
+        if (!st.syncOnMetered && platform.isActiveNetworkMetered()) return PeriodicRefreshOutcome.OFFLINE
+        val (enabled, extraEnabled) = withContext(ioDispatcher) {
+            db.playlistSourceDao().getEnabled() to db.extraEpgSourceDao().getEnabled()
+        }
+        if (enabled.isEmpty() && extraEnabled.isEmpty()) return PeriodicRefreshOutcome.NOT_DUE
+        val cur = ui.value
+        val action = LaunchSyncPolicy.decide(
+            enabled = enabled,
+            extraEnabled = extraEnabled,
+            nowSec = nowMs() / 1000L,
+            intervalHours = cur.epgRefreshIntervalHours,
+            scope = cur.bgSyncScope,
+        )
+        if (action == LaunchSyncAction.NONE) return PeriodicRefreshOutcome.NOT_DUE
+        if (!allowWhileBusy && (platform.isPlaybackActiveOrRecent() || platform.hasRunningRecordings())) {
+            return PeriodicRefreshOutcome.DEFERRED_BUSY
+        }
+        return withContext(mainImmediate) {
+            if (syncJob?.isActive == true) return@withContext PeriodicRefreshOutcome.ALREADY_SYNCING
+            when (action) {
+                LaunchSyncAction.FULL_SYNC -> syncAllSources()
+                LaunchSyncAction.EPG_ONLY -> syncEpgOnlyNow()
+                LaunchSyncAction.NONE -> Unit
+            }
+            PeriodicRefreshOutcome.STARTED
         }
     }
 
@@ -853,14 +908,7 @@ class SourceSyncController(
                 val keepEpgCache = sameEpg && sameFilterSettings
                 val knownLimit = existing?.providerConnectionLimit?.takeIf { sameXtream }
                 val requested = (cleanIncomingSecrets.configuredMaxConnections ?: source.maxConnections).coerceIn(1, ProviderQuota.DEVICE_LIMIT)
-                // DISPATCHARR: configuredMaxConnections null = Auto (follow Dispatcharr's TunerCount at each sync).
                 val dispatcharrOverride = cleanIncomingSecrets.configuredMaxConnections?.coerceIn(1, ProviderQuota.DEVICE_LIMIT)
-                val dispatcharrTunerLimit = existing?.providerConnectionLimit?.takeIf { isDispatcharr && samePlaylist }
-                val dispatcharrMax = DispatcharrConnectionBudget.effective(
-                    dispatcharrOverride,
-                    dispatcharrTunerLimit,
-                    existing?.maxConnections?.takeIf { samePlaylist },
-                )
                 val reboundEndpoints = if (srcTypeEnum == SourceType.XTREAM && existing?.sourceType == SourceType.XTREAM.name && !sameXtream) {
                     StreamUrlResolver.resolveXtreamEditorEndpoints(
                         previous = previous,
@@ -887,15 +935,11 @@ class SourceSyncController(
                     try {
                         db.playlistSourceDao().upsert(source.copy(
                             maxConnections = when {
-                                isDispatcharr -> dispatcharrMax
+                                isDispatcharr -> DispatcharrConnectionBudget.effective(dispatcharrOverride)
                                 source.sourceType == SourceType.XTREAM.name -> minOf(requested, knownLimit ?: 1)
                                 else -> requested
                             },
-                            providerConnectionLimit = if (isDispatcharr) {
-                                dispatcharrTunerLimit
-                            } else {
-                                knownLimit.takeIf { source.sourceType == SourceType.XTREAM.name }
-                            },
+                            providerConnectionLimit = knownLimit.takeIf { srcTypeEnum == SourceType.XTREAM },
                             lastSyncEpochSec = if (samePlaylist) existing?.lastSyncEpochSec ?: 0L else 0L,
                             lastSyncReadCount = if (samePlaylist) existing?.lastSyncReadCount ?: -1 else -1,
                             lastSyncChannelCount = if (samePlaylist) existing?.lastSyncChannelCount ?: 0 else 0,
@@ -1165,7 +1209,11 @@ class SourceSyncController(
         startupCacheSaveJob = scope.launch(ioDispatcher) {
             delay(1_500L)
             val st = ui.value
+            // PAR-01: the D-17 locked placeholder is a Kids-rules stand-in, not a Kids profile: keep (never clear or
+            // overwrite) the restored profile's cache until its PIN is verified.
+            if (st.isProfileSelectionRequired) return@launch
             val profileCacheDisallowed = st.activeProfile.isKidsProfile ||
+                !st.channelGrouping.isEmpty ||
                 !st.activeProfile.allowedGroupsJson.isNullOrBlank() ||
                 !st.activeProfile.countryFilterJson.isNullOrBlank()
             if (st.parent.enabled || profileCacheDisallowed || !st.startupCatalogCacheEnabled || st.sources.isEmpty()) {
@@ -1253,6 +1301,22 @@ class SourceSyncController(
 }
 
 internal enum class LaunchSyncAction { NONE, FULL_SYNC, EPG_ONLY }
+
+/** Result of [SourceSyncController.runPeriodicRefresh]. */
+enum class PeriodicRefreshOutcome {
+    /** Background Auto-Refresh is off, the IPTV module is disabled, or the store is not ready yet. */
+    DISABLED,
+    /** Nothing is older than the refresh interval. */
+    NOT_DUE,
+    /** A refresh is due but playback or a recording is active; try again later. */
+    DEFERRED_BUSY,
+    /** A sync launched elsewhere is already running. */
+    ALREADY_SYNCING,
+    /** No usable network (or metered network while metered refresh is off). */
+    OFFLINE,
+    /** A full or EPG-only refresh was started. */
+    STARTED,
+}
 
 /**
  * The stale/never-synced decision of [SourceSyncController.maybeSyncOnLaunch], kept pure so it can be

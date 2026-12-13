@@ -7,6 +7,7 @@ import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
+import com.dialbird.app.cast.CastErrorReason
 import com.dialbird.app.cast.CastPlanResult
 import com.dialbird.app.cast.CastPlaybackProgress
 import com.dialbird.app.cast.CastRejectReason
@@ -35,10 +36,35 @@ import com.dialbird.app.vod.VodEpisodeItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.UUID
+
+/** Only two increasing positions from the same verified remote load count as watching. */
+internal class CastLiveHistoryGate(private val expected: CastTargetRef) {
+    private var lastPosition: Long? = null
+
+    fun advanced(playing: Boolean, positionMs: Long, remote: CastTargetRef?, remoteHash: String?): Boolean {
+        val previous = lastPosition
+        lastPosition = null
+        if (!playing || positionMs < 0L || expected.type != "live") return false
+        if (remote != null && (remote.type != "live" ||
+                remote.channelId.isNotBlank() && remote.channelId != expected.channelId ||
+                remote.sourceId.isNotBlank() && remote.sourceId != expected.sourceId ||
+                remote.contentHash.isNotBlank() && remote.contentHash != expected.contentHash)
+        ) return false
+        if (!remoteHash.isNullOrBlank() && remoteHash != expected.contentHash) return false
+        // A conflicting nonce must win over a matching URL, e.g. two consecutive loads of one channel.
+        if (!remote?.loadNonce.isNullOrBlank()) {
+            if (remote?.loadNonce != expected.loadNonce) return false
+        } else if (expected.contentHash.isBlank() || remoteHash != expected.contentHash) return false
+        lastPosition = positionMs
+        return previous != null && positionMs > previous
+    }
+}
 
 /**
  * Android Google Cast implementation of [CastBridge] wrapping [CastSessionController] and
@@ -284,12 +310,6 @@ class AndroidCastBridge(
         when (target) {
             is ActivePlaybackTarget.LiveChannel -> {
                 val ch = target.channel
-                val prevId = st.singlePlayer.activeChannelId.takeIf { it.isNotBlank() && it != ch.channelId }
-                    ?: st.lastChannelId?.takeIf { it != ch.channelId }
-                if (prevId != null) ops.previousPlayedChannelId = prevId
-                if (recordRecents) {
-                    ops.recordRecentChannelAsync(ch.channelId)
-                }
                 val nowSec = System.currentTimeMillis() / 1000L
                 val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(
                     st.epgByChannelId[ch.channelId].orEmpty(),
@@ -303,7 +323,6 @@ class AndroidCastBridge(
                 ops.ui.update { cur ->
                     cur.copy(
                         guidePreviewChannelId = null,
-                        lastChannelId = ch.channelId,
                         lastReturnedChannelId = ch.channelId,
                         lastReturnedGameId = target.gameId,
                         lastReturnedTeamKey = target.originTeamKey,
@@ -659,6 +678,31 @@ class AndroidCastBridge(
         }
     }
 
+    /** Runs inside castLoadJob, so switching targets or disconnecting cancels the observer. */
+    private suspend fun confirmLiveCast(target: ActivePlaybackTarget.LiveChannel, ref: CastTargetRef) {
+        val sessionId = castDevice.currentSessionId()
+        val gate = CastLiveHistoryGate(ref)
+        combine(castDevice.state, castDevice.progress) { _, _ -> Unit }.first {
+            val remote = castDevice.state.value
+            val state = ops.ui.value
+            if (!remote.isConnected || remote.errorReason != CastErrorReason.NONE ||
+                controller.activeCastTarget !== target || ops.activeTarget !== target ||
+                state.activeProfile.id != ref.localOwnerProfileId || state.isProfileSelectionRequired ||
+                (sessionId != null && castDevice.currentSessionId() != sessionId) ||
+                !isTargetAllowedByRules(target, state.parent)
+            ) return@first true
+            val playing = remote.isLive && !remote.isPaused && !remote.isBuffering &&
+                castDevice.hasActiveRemoteMedia() && !castDevice.isRemoteMediaIdle()
+            if (!gate.advanced(
+                    playing, castDevice.progress.value.positionMs,
+                    castDevice.currentRemoteTargetRef(), castDevice.currentRemoteContentHash(),
+                )
+            ) return@first false
+            ops.recordRecentChannelAsync(target.channel.channelId)
+            true
+        }
+    }
+
     override fun executeCastTarget(target: ActivePlaybackTarget, startPositionMs: Long) {
         val st = ops.ui.value
         if (st.isTvDevice || !castDevice.state.value.isConnected) return
@@ -949,7 +993,7 @@ class AndroidCastBridge(
                     )
                     val stampedPayload = verifiedPayload.copy(targetRef = stampedRef.copy(localOwnerProfileId = null))
                     controller.updateActiveCastTarget(resolvedTarget, stampedRef)
-                    commitCastSinglePlayerState(resolvedTarget, recordRecents = true)
+                    commitCastSinglePlayerState(resolvedTarget, recordRecents = false)
                     val loaded = castDevice.load(stampedPayload)
                     if (!loaded) {
                         ops.stopActiveJellyfinSessionIfNeeded(
@@ -974,6 +1018,8 @@ class AndroidCastBridge(
                         if (ops.ui.value.singlePlayer.isSinglePlayerOpen) {
                             ops.playback.closeSinglePlayer()
                         }
+                    } else if (resolvedTarget is ActivePlaybackTarget.LiveChannel) {
+                        confirmLiveCast(resolvedTarget, stampedRef)
                     } else if (resolvedTarget is ActivePlaybackTarget.PlexItemTarget) {
                         val durFallback = resolvedTarget.item.primaryPart?.durationMs?.takeIf { it > 0L }
                             ?: resolvedTarget.item.durationMs

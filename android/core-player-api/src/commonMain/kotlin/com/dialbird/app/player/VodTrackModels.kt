@@ -8,6 +8,8 @@ data class SavedTrackDescriptor(
     val label: String = "",
     val channelCount: Int = 0,
     val mimeType: String = "",
+    val isForced: Boolean? = null,
+    val isHearingImpaired: Boolean? = null,
 )
 
 @Serializable
@@ -197,6 +199,9 @@ object VodTrackMatcher {
             }
             if (saved.channelCount > 0 && opt.channelCount == saved.channelCount) score += 20
             if (targetMime.isNotEmpty() && optMime == targetMime) score += 10
+            // Distinguish otherwise identical subtitles. Old saved preferences have no role flags.
+            if (score > 0 && saved.isForced == opt.isForced) score += 40
+            if (score > 0 && saved.isHearingImpaired == opt.isHearingImpaired) score += 40
             if (opt.isDefault) score += 2
 
             if (score > bestScore) {

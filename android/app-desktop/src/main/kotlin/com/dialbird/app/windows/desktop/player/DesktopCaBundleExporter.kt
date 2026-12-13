@@ -2,6 +2,7 @@ package com.dialbird.app.windows.desktop.player
 
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.detectDesktopOs
+import com.dialbird.app.data.net.DesktopSystemTrust
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -14,6 +15,8 @@ import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.Base64
 import java.util.concurrent.TimeUnit
+import java.util.logging.Level
+import java.util.logging.Logger
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
@@ -27,6 +30,7 @@ import javax.net.ssl.X509TrustManager
 internal object DesktopCaBundleExporter {
     private const val MAX_PEM_BYTES = 16 * 1024 * 1024
     private const val PROCESS_TIMEOUT_SEC = 10L
+    private val log: Logger = Logger.getLogger("com.dialbird.app.tls")
     private val PEM_BLOCK_RE = Regex("""-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----""", RegexOption.DOT_MATCHES_ALL)
 
     data class ExportResult(
@@ -53,11 +57,16 @@ internal object DesktopCaBundleExporter {
     ): ExportResult {
         val collected = ArrayList<X509Certificate>()
         collected.addAll(trustManagerCertsProvider())
-        when (os) {
-            DesktopOs.WINDOWS -> collected.addAll(windowsRootCertsProvider())
-            DesktopOs.MACOS -> collected.addAll(macKeychainCertsProvider())
-            DesktopOs.LINUX -> collected.addAll(linuxCaCertsProvider())
+        val osCerts = when (os) {
+            DesktopOs.WINDOWS -> windowsRootCertsProvider()
+            DesktopOs.MACOS -> macKeychainCertsProvider()
+            DesktopOs.LINUX -> linuxCaCertsProvider()
         }
+        if (osCerts.isEmpty()) {
+            // Not fatal (the JDK roots are still exported), but OS-only roots will not verify in libmpv.
+            log.warning("CA bundle export: no OS trust-store roots found for $os; exporting JDK roots only")
+        }
+        collected.addAll(osCerts)
 
         val uniqueCerts = deduplicateAndValidate(collected)
         if (uniqueCerts.isEmpty()) {
@@ -198,9 +207,13 @@ internal object DesktopCaBundleExporter {
         tmf.trustManagers
             .filterIsInstance<X509TrustManager>()
             .flatMap { it.acceptedIssuers.toList() }
-    }.getOrElse { emptyList() }
+    }.getOrElse { t ->
+        log.log(Level.WARNING, "CA bundle export: JDK default trust manager unavailable (${t.javaClass.simpleName})")
+        emptyList()
+    }
 
-    private fun loadWindowsRootCerts(): List<X509Certificate> = loadKeyStoreCerts("Windows-ROOT")
+    /** SunMSCAPI `Windows-ROOT` (module `jdk.crypto.mscapi`); failures are logged by [DesktopSystemTrust]. */
+    private fun loadWindowsRootCerts(): List<X509Certificate> = DesktopSystemTrust.loadWindowsRootCertificates()
 
     private fun loadMacKeychainCerts(): List<X509Certificate> {
         val out = ArrayList<X509Certificate>()
@@ -259,7 +272,10 @@ internal object DesktopCaBundleExporter {
             (ks.getCertificate(alias) as? X509Certificate)?.let(out::add)
         }
         out
-    }.getOrElse { emptyList() }
+    }.getOrElse { t ->
+        log.log(Level.WARNING, "CA bundle export: KeyStore $type unavailable (${t.javaClass.simpleName}: ${t.message})")
+        emptyList()
+    }
 
     private fun extractPemCertificatesLenient(pemText: String): List<X509Certificate> {
         val cf = CertificateFactory.getInstance("X.509")

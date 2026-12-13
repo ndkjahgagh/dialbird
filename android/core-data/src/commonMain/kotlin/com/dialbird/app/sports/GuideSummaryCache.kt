@@ -99,7 +99,8 @@ class GuideSummaryCache(private val channels: List<ChannelEntity>) {
                     ?: ch.tvgIdLower
                 if (effTvg.isEmpty()) continue
                 val rawProgs = bySourceAndTvg[ch.sourceId to effTvg] ?: byTvg[effTvg] ?: continue
-                val chOffMin = pref?.epgOffsetMinutes ?: 0
+                // Playlist tvg-shift is a per-channel guide display offset stacked on the user override.
+                val chOffMin = (pref?.epgOffsetMinutes ?: 0) + ch.tvgShiftMinutes
                 val shifted = ArrayList<EpgProgramEntity>(rawProgs.size)
                 for (p in rawProgs) {
                     val srcOffMin = sourcesById[p.sourceId]?.epgOffsetMinutes ?: 0

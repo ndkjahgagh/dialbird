@@ -1,0 +1,34 @@
+<resources>
+    <string name="provider_health_title">Provider health</string>
+    <string name="provider_health_fallback">Provider</string>
+    <string name="provider_health_hint">This session only. Checks do not play a stream. DVR capacity is local to this device.</string>
+    <string name="provider_health_run">Check provider</string>
+    <string name="provider_health_checking">Checking…</string>
+    <string name="provider_health_active">Account active</string>
+    <string name="provider_health_inactive">Account inactive or rejected</string>
+    <string name="provider_health_playlist">Playlist header received</string>
+    <string name="provider_health_failed">Check failed</string>
+    <string name="provider_health_timeout">Check timed out</string>
+    <string name="provider_health_unsupported">Check unavailable</string>
+    <string name="provider_health_none">No live playback samples yet</string>
+    <string name="provider_health_reliability">Reliable starts</string>
+    <string name="provider_health_picture">Median time to picture</string>
+    <string name="provider_health_stalls">Freezes</string>
+    <string name="provider_health_refusals">Access or limit errors</string>
+    <string name="provider_health_other">Other failures</string>
+    <string name="provider_health_free">DVR slot available</string>
+    <string name="provider_health_pause">Recording would pause viewing</string>
+    <string name="provider_health_full">Recording limit reached</string>
+    <string name="provider_health_recording">Recording now</string>
+    <string name="provider_health_scheduled">Scheduled</string>
+    <string name="provider_health_channels">Channels synced</string>
+    <string name="provider_health_programs">Guide entries</string>
+    <string name="provider_health_sync_error">Last sync had errors</string>
+    <string name="provider_health_latest">Recent streams · newest first</string>
+    <string name="provider_health_rendered">Picture received</string>
+    <string name="provider_health_interrupted">Stream ended</string>
+    <string name="provider_health_stalled">Video froze</string>
+    <string name="provider_health_refused">Access denied</string>
+    <string name="provider_health_busy">Connection limit</string>
+    <string name="provider_health_unavailable">Stream unavailable</string>
+</resources>

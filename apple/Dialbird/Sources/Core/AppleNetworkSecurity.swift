@@ -1,0 +1,676 @@
+import Foundation
+import Darwin
+
+/// Thread-safe box for transferring values across async/callback boundaries without data races.
+final class LockedBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T?
+
+    init(_ initial: T? = nil) {
+        self.value = initial
+    }
+
+    func set(_ newValue: T) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+
+    func get() -> T? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func take() -> T? {
+        lock.lock()
+        defer { lock.unlock() }
+        let snapshot = value
+        value = nil
+        return snapshot
+    }
+}
+
+/// Unified host/IP validation, embedded-IPv4 extraction (`::ffff:`, NAT64, 6to4, Teredo, ISATAP),
+/// IPv6 zone stripping, ambiguous numeric IPv4 rejection, DNS resolution, and constant-time
+/// secret comparison shared across `AppleLocalTransportProxy`, `LanDvrCompanionClient`,
+/// `AppleSmbClient`, `OriginScopedRedirectDelegate`, and `TopShelfContentProvider`.
+enum AppleNetworkAddressPolicy {
+    struct Ipv4Classification {
+        let isLoopbackOrMetadata: Bool
+        let isPrivateOrLan: Bool
+        let isLoopback: Bool
+        let isCloudMetadata: Bool
+    }
+
+    static func constantTimeEqual(_ lhs: Data, _ rhs: Data) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        var diff: UInt8 = 0
+        for (a, b) in zip(lhs, rhs) {
+            diff |= (a ^ b)
+        }
+        return diff == 0
+    }
+
+    static func constantTimeEqual(_ lhs: String, _ rhs: String) -> Bool {
+        constantTimeEqual(Data(lhs.utf8), Data(rhs.utf8))
+    }
+
+    static func hasControlOrInjectionChars(_ raw: String) -> Bool {
+        if raw.isEmpty { return true }
+        for scalar in raw.unicodeScalars {
+            if scalar.value < 0x20 || scalar.value == 0x7F { return true }
+            if CharacterSet.controlCharacters.contains(scalar) { return true }
+        }
+        return raw.contains("/") ||
+            raw.contains("\\") ||
+            raw.contains("?") ||
+            raw.contains("#") ||
+            raw.contains("@") ||
+            raw.contains(" ") ||
+            raw.contains("\t")
+    }
+
+    static func stripBrackets(_ raw: String) -> String {
+        var h = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if h.hasPrefix("[") && h.hasSuffix("]") && h.count >= 2 {
+            h = String(h.dropFirst().dropLast())
+        }
+        return h
+    }
+
+    static func stripIpv6Zone(_ raw: String) -> String {
+        let h = stripBrackets(raw)
+        if let pct = h.firstIndex(of: "%") {
+            return String(h[..<pct])
+        }
+        return h
+    }
+
+    /// Detects non-canonical numeric IPv4 forms (`2130706433`, `0x7f000001`, `0177.0.0.1`, `127.1`)
+    /// that `inet_aton` / OS resolvers can interpret as IPv4 addresses while bypassing `inet_pton`.
+    static func isAmbiguousNumericIpv4Literal(_ rawHost: String) -> Bool {
+        let host = stripBrackets(rawHost).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let noTrailingDot = host.hasSuffix(".") ? String(host.dropLast()) : host
+        guard !noTrailingDot.isEmpty, !noTrailingDot.contains(":") else { return false }
+
+        let parts = noTrailingDot.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        guard (1...4).contains(parts.count), parts.allSatisfy({ !$0.isEmpty }) else { return false }
+
+        let allNumericParts = parts.allSatisfy { part -> Bool in
+            if part.hasPrefix("0x") {
+                let hex = part.dropFirst(2)
+                return !hex.isEmpty && hex.allSatisfy(\.isHexDigit)
+            }
+            return part.allSatisfy(\.isNumber)
+        }
+        guard allNumericParts else { return false }
+
+        if parts.count == 4 {
+            let isCanonical = parts.allSatisfy { part -> Bool in
+                if part.hasPrefix("0x") { return false }
+                if part.count > 1 && part.hasPrefix("0") { return false }
+                guard let val = Int(part), (0...255).contains(val) else { return false }
+                return true
+            }
+            if isCanonical { return false }
+        }
+        return true
+    }
+
+    static func parseCanonicalIpv4(_ rawHost: String) -> UInt32? {
+        let host = stripBrackets(rawHost).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, !isAmbiguousNumericIpv4Literal(host) else { return nil }
+        var addr4 = in_addr()
+        guard inet_pton(AF_INET, host, &addr4) == 1 else { return nil }
+        return UInt32(bigEndian: addr4.s_addr)
+    }
+
+    static func parseIpv6Bytes(_ rawHost: String) -> [UInt8]? {
+        let bare = stripIpv6Zone(rawHost)
+        guard !bare.isEmpty else { return nil }
+        var addr6 = in6_addr()
+        guard inet_pton(AF_INET6, bare, &addr6) == 1 else { return nil }
+        let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+        return bytes.count == 16 ? bytes : nil
+    }
+
+    static func classifyIpv4(_ ip: UInt32) -> Ipv4Classification {
+        let a = (ip >> 24) & 0xFF
+        let b = (ip >> 16) & 0xFF
+        let c = (ip >> 8) & 0xFF
+        let d = ip & 0xFF
+        let isLoopback = (a == 127)
+        let isLinkLocal = (a == 169 && b == 254)
+        let isZeroNet = (a == 0)
+        let isMulticastOrReserved = (a >= 224)
+        let isCloudMetadata =
+            (a == 169 && b == 254 && c == 169 && d == 254) ||
+            (a == 169 && b == 254 && c == 170 && (d == 2 || d == 23)) ||
+            (a == 100 && b == 100 && c == 100 && d == 200)
+        let isAlibabaMetadataNet = (a == 100 && b == 100 && c == 100)
+        let isIetfProtocol = (a == 192 && b == 0 && c == 0)
+        let isLoopbackOrMeta = isLoopback || isLinkLocal || isZeroNet || isMulticastOrReserved || isAlibabaMetadataNet || isIetfProtocol
+        let isRfc1918 = (a == 10) || (a == 172 && (16...31).contains(b)) || (a == 192 && b == 168)
+        let isCgnat = (a == 100 && (64...127).contains(b))
+        let isPrivate = isLoopbackOrMeta || isRfc1918 || isCgnat
+        return Ipv4Classification(
+            isLoopbackOrMetadata: isLoopbackOrMeta,
+            isPrivateOrLan: isPrivate,
+            isLoopback: isLoopback,
+            isCloudMetadata: isCloudMetadata
+        )
+    }
+
+    /// Extracts an embedded IPv4 address from IPv4-mapped (`::ffff:0:0/96`), IPv4-compatible,
+    /// IPv4-translated (`::ffff:0:0:0/96`), NAT64 (`64:ff9b::/96` & `64:ff9b:1::/48`),
+    /// 6to4 (`2002::/16`), Teredo (`2001:0000::/32`), or ISATAP (`*::0:5efe:a.b.c.d`) IPv6 addresses.
+    static func extractEmbeddedIpv4(fromIpv6Bytes bytes: [UInt8]) -> UInt32? {
+        guard bytes.count == 16 else { return nil }
+        // ::ffff:a.b.c.d (IPv4-mapped)
+        if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
+            return packIpv4(bytes[12], bytes[13], bytes[14], bytes[15])
+        }
+        // ::ffff:0:a.b.c.d (IPv4-translated RFC 2765)
+        if bytes[0..<8].allSatisfy({ $0 == 0 }) && bytes[8] == 0xFF && bytes[9] == 0xFF && bytes[10] == 0 && bytes[11] == 0 {
+            return packIpv4(bytes[12], bytes[13], bytes[14], bytes[15])
+        }
+        // ::a.b.c.d (deprecated IPv4-compatible, excluding :: and ::1)
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) {
+            let tail = packIpv4(bytes[12], bytes[13], bytes[14], bytes[15])
+            if tail > 1 { return tail }
+        }
+        // 64:ff9b::/96 (NAT64 well-known prefix RFC 6052)
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B &&
+            bytes[4..<12].allSatisfy({ $0 == 0 }) {
+            return packIpv4(bytes[12], bytes[13], bytes[14], bytes[15])
+        }
+        // 64:ff9b:1::/48 (NAT64 local-use prefix RFC 8215)
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B &&
+            bytes[4] == 0x00 && bytes[5] == 0x01 {
+            return packIpv4(bytes[12], bytes[13], bytes[14], bytes[15])
+        }
+        // 2002::/16 (6to4)
+        if bytes[0] == 0x20 && bytes[1] == 0x02 {
+            return packIpv4(bytes[2], bytes[3], bytes[4], bytes[5])
+        }
+        // 2001:0000::/32 (Teredo: last 4 bytes XOR 0xFF)
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00 {
+            return packIpv4(bytes[12] ^ 0xFF, bytes[13] ^ 0xFF, bytes[14] ^ 0xFF, bytes[15] ^ 0xFF)
+        }
+        // ISATAP (RFC 5214): interface identifier 0000:5efe / 0200:5efe / 0300:5efe
+        if (bytes[8] & 0xFC) == 0 && bytes[9] == 0x00 && bytes[10] == 0x5E && bytes[11] == 0xFE {
+            return packIpv4(bytes[12], bytes[13], bytes[14], bytes[15])
+        }
+        return nil
+    }
+
+    private static func packIpv4(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> UInt32 {
+        (UInt32(a) << 24) | (UInt32(b) << 16) | (UInt32(c) << 8) | UInt32(d)
+    }
+
+    static func isLoopbackOrMetadataHost(_ rawHost: String) -> Bool {
+        let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !hasControlOrInjectionChars(trimmed) else { return true }
+        let unbracketed = stripBrackets(trimmed).lowercased()
+        let bare = stripIpv6Zone(unbracketed)
+        let normalized = bare.hasSuffix(".") ? String(bare.dropLast()) : bare
+        guard !normalized.isEmpty else { return true }
+
+        if normalized == "localhost" ||
+            normalized == "localhost.localdomain" ||
+            normalized.hasSuffix(".localhost") ||
+            normalized == "0.0.0.0" ||
+            normalized == "::" ||
+            normalized == "::1" ||
+            normalized == "metadata" ||
+            normalized == "metadata.google.internal" ||
+            normalized == "169.254.169.254" ||
+            normalized == "169.254.170.2" ||
+            normalized == "169.254.170.23" ||
+            normalized == "100.100.100.200" {
+            return true
+        }
+
+        if isAmbiguousNumericIpv4Literal(normalized) {
+            return true
+        }
+
+        if let ip4 = parseCanonicalIpv4(normalized) {
+            return classifyIpv4(ip4).isLoopbackOrMetadata
+        }
+
+        if let bytes = parseIpv6Bytes(unbracketed) {
+            if let embedded = extractEmbeddedIpv4(fromIpv6Bytes: bytes),
+               classifyIpv4(embedded).isLoopbackOrMetadata {
+                return true
+            }
+            let isAllZero = bytes.allSatisfy { $0 == 0 }
+            let isLoopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+            let isLinkLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80
+            let isMulticast = bytes[0] == 0xFF
+            let isDiscard = bytes[0] == 0x01 && bytes[1] == 0x00 && bytes[2..<8].allSatisfy { $0 == 0 }
+            if isAllZero || isLoopback || isLinkLocal || isMulticast || isDiscard {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func isPrivateOrLanHost(_ rawHost: String) -> Bool {
+        let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !hasControlOrInjectionChars(trimmed) else { return true }
+        if isLoopbackOrMetadataHost(trimmed) { return true }
+        let unbracketed = stripBrackets(trimmed).lowercased()
+        let bare = stripIpv6Zone(unbracketed)
+        let normalized = bare.hasSuffix(".") ? String(bare.dropLast()) : bare
+
+        if normalized.hasSuffix(".local") ||
+            normalized.hasSuffix(".lan") ||
+            normalized.hasSuffix(".home") ||
+            normalized.hasSuffix(".home.arpa") ||
+            normalized.hasSuffix(".arpa") ||
+            normalized.hasSuffix(".internal") ||
+            normalized.hasSuffix(".localdomain") {
+            return true
+        }
+        if let ip4 = parseCanonicalIpv4(normalized) {
+            return classifyIpv4(ip4).isPrivateOrLan
+        }
+        if let bytes = parseIpv6Bytes(unbracketed) {
+            if let embedded = extractEmbeddedIpv4(fromIpv6Bytes: bytes) {
+                return classifyIpv4(embedded).isPrivateOrLan
+            }
+            let isUla = (bytes[0] & 0xFE) == 0xFC
+            let isSiteLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0
+            if isUla || isSiteLocal { return true }
+        }
+        return false
+    }
+
+    private static func isAllowedLanIpv4(_ ip4: UInt32, allowLoopback: Bool) -> Bool {
+        let c = classifyIpv4(ip4)
+        if c.isCloudMetadata { return false }
+        if c.isLoopback { return allowLoopback }
+        // Reject non-loopback special/metadata/link-local ranges except non-metadata RFC1918 / CGNAT (Tailscale).
+        let a = (ip4 >> 24) & 0xFF
+        let b = (ip4 >> 16) & 0xFF
+        let cOctet = (ip4 >> 8) & 0xFF
+        if a == 100 && b == 100 && cOctet == 100 { return false }
+        let isRfc1918 = (a == 10) || (a == 172 && (16...31).contains(b)) || (a == 192 && b == 168)
+        let isCgnat = (a == 100 && (64...127).contains(b))
+        let isSafeLinkLocal = (a == 169 && b == 254 && cOctet != 169 && cOctet != 170)
+        return isRfc1918 || isCgnat || isSafeLinkLocal
+    }
+
+    /// Strict LAN host validator for Companion DVR and SMB NAS connections.
+    /// Rejects control/URL-injection chars, ambiguous numeric IPv4 literals, cloud metadata IPs,
+    /// public IPs, and public DNS domains; allows RFC1918/CGNAT/ULA/mDNS/single-label LAN hostnames
+    /// (and optionally loopback when `allowLoopback == true`).
+    static func validatedLanHostForUrl(_ rawHost: String, allowLoopback: Bool = true) -> String? {
+        let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !hasControlOrInjectionChars(trimmed) else { return nil }
+        let clean = stripBrackets(trimmed)
+        guard !clean.isEmpty, !hasControlOrInjectionChars(clean) else { return nil }
+        let lower = clean.lowercased()
+
+        if isAmbiguousNumericIpv4Literal(lower) {
+            return nil
+        }
+
+        // Canonical IPv4 literal
+        if let ip4 = parseCanonicalIpv4(lower) {
+            return isAllowedLanIpv4(ip4, allowLoopback: allowLoopback) ? clean : nil
+        }
+
+        // IPv6 literal
+        if clean.contains(":") {
+            let bare = stripIpv6Zone(clean)
+            guard !clean.contains("%"), let bytes = parseIpv6Bytes(bare) else { return nil }
+            // Inspect embedded IPv4 (::ffff:, NAT64, 6to4, Teredo, ISATAP) BEFORE generic ULA/link-local check.
+            if let embedded = extractEmbeddedIpv4(fromIpv6Bytes: bytes) {
+                return isAllowedLanIpv4(embedded, allowLoopback: allowLoopback) ? "[\(bare)]" : nil
+            }
+            let isLoopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+            if isLoopback {
+                return allowLoopback ? "[\(bare)]" : nil
+            }
+            let isLinkLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80
+            let isUla = (bytes[0] & 0xFE) == 0xFC
+            if isLinkLocal || isUla {
+                return "[\(bare)]"
+            }
+            return nil
+        }
+
+        // Reject percent signs or invalid hostname characters
+        guard !clean.contains("%") else { return nil }
+        let noTrailingDot = lower.hasSuffix(".") ? String(lower.dropLast()) : lower
+        guard !noTrailingDot.isEmpty else { return nil }
+
+        let labels = noTrailingDot.split(separator: ".", omittingEmptySubsequences: false)
+        let validLabels = labels.allSatisfy { label -> Bool in
+            guard !label.isEmpty, label.count <= 63 else { return false }
+            guard !label.hasPrefix("-"), !label.hasSuffix("-") else { return false }
+            return label.allSatisfy { ch in
+                ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-")
+            }
+        }
+        guard validLabels else { return nil }
+
+        if noTrailingDot == "localhost" || noTrailingDot == "localhost.localdomain" {
+            return allowLoopback ? clean : nil
+        }
+        if noTrailingDot == "metadata" || noTrailingDot == "metadata.google.internal" {
+            return nil
+        }
+
+        // Single-label LAN hostname (e.g. "livingroom-pc", "synology") or local/LAN domain suffix.
+        if labels.count == 1 {
+            return clean
+        }
+        let allowedSuffixes = [
+            ".local", ".lan", ".home", ".home.arpa", ".internal",
+            ".localdomain", ".corp", ".ts.net", ".plex.direct"
+        ]
+        if allowedSuffixes.contains(where: { noTrailingDot.hasSuffix($0) }) {
+            if noTrailingDot.hasSuffix(".plex.direct") {
+                guard let first = labels.first else { return nil }
+                let octets = first.split(separator: "-").map(String.init)
+                guard octets.count == 4,
+                      let ip = parseCanonicalIpv4(octets.joined(separator: ".")),
+                      isAllowedLanIpv4(ip, allowLoopback: allowLoopback) else {
+                    return nil
+                }
+            }
+            return clean
+        }
+        return nil
+    }
+
+    static func hasUrlCredentials(_ url: URL) -> Bool {
+        if url.user != nil || url.password != nil { return true }
+        guard let query = url.query?.lowercased(), !query.isEmpty else { return false }
+        let sensitiveQueryTokens = [
+            "x-plex-token=", "api_key=", "apikey=", "token=", "access_token=",
+            "auth=", "password=", "pass=", "pwd=", "secret=", "signature="
+        ]
+        return sensitiveQueryTokens.contains(where: { query.contains($0) })
+    }
+
+    /// Resolves `host` via `getaddrinfo` (or returns the literal IP if already canonical) and filters
+    /// addresses according to `allowPrivateLan`, rejecting loopback/metadata always and rejecting
+    /// private LAN IPs when `allowPrivateLan == false`.
+    static func resolveAndValidateUpstreamIPs(
+        host rawHost: String,
+        allowPrivateLan: Bool
+    ) -> [String]? {
+        let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !hasControlOrInjectionChars(trimmed) else { return nil }
+        let bare = stripIpv6Zone(stripBrackets(trimmed))
+        guard !bare.isEmpty, !isLoopbackOrMetadataHost(bare) else { return nil }
+        if !allowPrivateLan && isPrivateOrLanHost(bare) { return nil }
+
+        if parseCanonicalIpv4(bare) != nil || parseIpv6Bytes(bare) != nil {
+            return [bare]
+        }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var resPtr: UnsafeMutablePointer<addrinfo>?
+        let rc = getaddrinfo(bare, nil, &hints, &resPtr)
+        guard rc == 0, let first = resPtr else { return nil }
+        defer { freeaddrinfo(first) }
+
+        var ipv4List: [String] = []
+        var ipv6List: [String] = []
+        var seen = Set<String>()
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let current = cursor {
+            defer { cursor = current.pointee.ai_next }
+            guard let sa = current.pointee.ai_addr else { continue }
+            var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let gni = getnameinfo(
+                sa,
+                socklen_t(current.pointee.ai_addrlen),
+                &hostBuf,
+                socklen_t(hostBuf.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            )
+            guard gni == 0 else { continue }
+            let ipLiteral = stripIpv6Zone(String(cString: hostBuf))
+            guard !ipLiteral.isEmpty, !isLoopbackOrMetadataHost(ipLiteral) else { continue }
+            if !allowPrivateLan && isPrivateOrLanHost(ipLiteral) { continue }
+            if seen.insert(ipLiteral).inserted {
+                if current.pointee.ai_family == AF_INET {
+                    ipv4List.append(ipLiteral)
+                } else if current.pointee.ai_family == AF_INET6 {
+                    ipv6List.append(ipLiteral)
+                }
+            }
+        }
+        let ordered = ipv4List + ipv6List
+        return ordered.isEmpty ? nil : ordered
+    }
+}
+
+/// Shared `URLSessionTaskDelegate` enforcing:
+/// - `http`/`https` scheme allowlist (blocks `file://`, `data:`, etc.)
+/// - HTTPS -> HTTP downgrade blocking
+/// - Loopback / cloud metadata SSRF blocking (including IPv4-mapped IPv6, NAT64, ISATAP, zone IDs, decimal/hex IPv4)
+/// - Multi-hop LAN zone isolation (`public -> LAN` and `LAN -> public -> LAN` blocked)
+/// - Multi-hop origin-scoped credential stripping (`Authorization`, `X-Plex-Token`, `X-Emby-Token`,
+///   `Cookie`, and custom headers are stripped once a redirect leaves the initial origin and never re-attached).
+final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    static let shared = OriginScopedRedirectDelegate()
+
+    struct RedirectEvaluation {
+        let request: URLRequest?
+        let nextSameOrigin: Bool
+        let nextLeftLanZone: Bool
+    }
+
+    private struct HopState {
+        let initialOrigin: AppleStreamSecurity.NormalizedOrigin?
+        let initialTargetIsLan: Bool
+        var stillSameOrigin: Bool
+        var leftLanZone: Bool
+        var redirectCount: Int
+    }
+
+    private let customAuthHeaderNames: Set<String>
+    private let allowRedirects: Bool
+    private let maxRedirects: Int
+    private let blockHttpsDowngrade: Bool
+    private let lock = NSLock()
+    /// Keyed by `ObjectIdentifier(task)` so `shared` can safely serve multiple `URLSession` instances
+    /// without per-session `taskIdentifier` collisions.
+    private var hopStates: [ObjectIdentifier: HopState] = [:]
+
+    init(
+        customAuthHeaderNames: Set<String> = [],
+        allowRedirects: Bool = true,
+        maxRedirects: Int = 10,
+        blockHttpsDowngrade: Bool = true
+    ) {
+        self.customAuthHeaderNames = customAuthHeaderNames
+        self.allowRedirects = allowRedirects
+        self.maxRedirects = max(0, maxRedirects)
+        self.blockHttpsDowngrade = blockHttpsDowngrade
+        super.init()
+    }
+
+    static func makeEphemeralSession(
+        timeoutIntervalForRequest: TimeInterval = 12,
+        customAuthHeaderNames: Set<String> = [],
+        allowRedirects: Bool = true
+    ) -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.timeoutIntervalForRequest = timeoutIntervalForRequest
+        let delegate: OriginScopedRedirectDelegate
+        if customAuthHeaderNames.isEmpty && allowRedirects {
+            delegate = OriginScopedRedirectDelegate.shared
+        } else {
+            delegate = OriginScopedRedirectDelegate(
+                customAuthHeaderNames: customAuthHeaderNames,
+                allowRedirects: allowRedirects
+            )
+        }
+        return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+    }
+
+    static func evaluateRedirect(
+        from currentUrl: URL?,
+        initialOrigin: AppleStreamSecurity.NormalizedOrigin?,
+        initialTargetIsLan: Bool,
+        stillSameOrigin: Bool,
+        leftLanZone: Bool,
+        newRequest redirectedRequest: URLRequest,
+        customAuthHeaderNames: Set<String> = [],
+        blockHttpsDowngrade: Bool = true
+    ) -> RedirectEvaluation {
+        guard let targetUrl = redirectedRequest.url,
+              let targetScheme = targetUrl.scheme?.lowercased(),
+              targetScheme == "http" || targetScheme == "https" else {
+            return RedirectEvaluation(request: nil, nextSameOrigin: false, nextLeftLanZone: true)
+        }
+
+        // Never follow redirects containing embedded userinfo credentials.
+        if targetUrl.user != nil || targetUrl.password != nil {
+            return RedirectEvaluation(request: nil, nextSameOrigin: false, nextLeftLanZone: true)
+        }
+
+        // Block HTTPS -> HTTP downgrade when enabled or whenever URL-level credentials are present.
+        let currentIsHttps = currentUrl?.scheme?.lowercased() == "https"
+        let initialIsHttps = initialOrigin?.scheme == "https"
+        if (currentIsHttps || initialIsHttps) && targetScheme == "http" {
+            let urlHasCreds = AppleNetworkAddressPolicy.hasUrlCredentials(targetUrl) ||
+                (currentUrl.map(AppleNetworkAddressPolicy.hasUrlCredentials) ?? false)
+            if blockHttpsDowngrade || urlHasCreds {
+                return RedirectEvaluation(request: nil, nextSameOrigin: false, nextLeftLanZone: true)
+            }
+        }
+
+        let targetHost = targetUrl.host ?? ""
+        if AppleNetworkAddressPolicy.isLoopbackOrMetadataHost(targetHost) {
+            return RedirectEvaluation(request: nil, nextSameOrigin: false, nextLeftLanZone: true)
+        }
+
+        let targetIsLan = AppleNetworkAddressPolicy.isPrivateOrLanHost(targetHost)
+        // Block public -> LAN pivot AND LAN -> public -> LAN re-entry.
+        if !initialTargetIsLan && targetIsLan {
+            return RedirectEvaluation(request: nil, nextSameOrigin: false, nextLeftLanZone: true)
+        }
+        if initialTargetIsLan && leftLanZone && targetIsLan {
+            return RedirectEvaluation(request: nil, nextSameOrigin: false, nextLeftLanZone: true)
+        }
+        let nextLeftLanZone = leftLanZone || (initialTargetIsLan && !targetIsLan)
+
+        let targetOrigin = AppleStreamSecurity.NormalizedOrigin(url: targetUrl)
+        let nextSameOrigin = stillSameOrigin && (initialOrigin != nil) && (targetOrigin == initialOrigin)
+        if nextSameOrigin {
+            return RedirectEvaluation(
+                request: redirectedRequest,
+                nextSameOrigin: true,
+                nextLeftLanZone: nextLeftLanZone
+            )
+        }
+
+        var cleaned = redirectedRequest
+        if let existingFields = cleaned.allHTTPHeaderFields {
+            for key in existingFields.keys where AppleStreamSecurity.isAuthOrCustomSensitiveHeader(
+                key,
+                customAuthHeaderNames: customAuthHeaderNames
+            ) {
+                cleaned.setValue(nil, forHTTPHeaderField: key)
+            }
+        }
+        for authHeader in AppleStreamSecurity.standardAuthHeaders {
+            cleaned.setValue(nil, forHTTPHeaderField: authHeader)
+        }
+        for customHeader in customAuthHeaderNames {
+            cleaned.setValue(nil, forHTTPHeaderField: customHeader)
+        }
+        return RedirectEvaluation(
+            request: cleaned,
+            nextSameOrigin: false,
+            nextLeftLanZone: nextLeftLanZone
+        )
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard allowRedirects else {
+            completionHandler(nil)
+            return
+        }
+
+        let taskKey = ObjectIdentifier(task)
+        lock.lock()
+        var state: HopState
+        if let existing = hopStates[taskKey] {
+            state = existing
+        } else {
+            let origUrl = task.originalRequest?.url
+            let origOrigin = origUrl.flatMap(AppleStreamSecurity.NormalizedOrigin.init(url:))
+            let origIsLan = origUrl?.host.map(AppleNetworkAddressPolicy.isPrivateOrLanHost) ?? false
+            state = HopState(
+                initialOrigin: origOrigin,
+                initialTargetIsLan: origIsLan,
+                stillSameOrigin: true,
+                leftLanZone: false,
+                redirectCount: 0
+            )
+        }
+        state.redirectCount += 1
+        if state.redirectCount > maxRedirects {
+            hopStates.removeValue(forKey: taskKey)
+            lock.unlock()
+            completionHandler(nil)
+            return
+        }
+        let snapshot = state
+        lock.unlock()
+
+        let eval = Self.evaluateRedirect(
+            from: response.url ?? task.currentRequest?.url ?? task.originalRequest?.url,
+            initialOrigin: snapshot.initialOrigin,
+            initialTargetIsLan: snapshot.initialTargetIsLan,
+            stillSameOrigin: snapshot.stillSameOrigin,
+            leftLanZone: snapshot.leftLanZone,
+            newRequest: request,
+            customAuthHeaderNames: customAuthHeaderNames,
+            blockHttpsDowngrade: blockHttpsDowngrade
+        )
+
+        lock.lock()
+        if eval.request != nil {
+            state.stillSameOrigin = eval.nextSameOrigin
+            state.leftLanZone = eval.nextLeftLanZone
+            hopStates[taskKey] = state
+        } else {
+            hopStates.removeValue(forKey: taskKey)
+        }
+        lock.unlock()
+
+        completionHandler(eval.request)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        hopStates.removeValue(forKey: ObjectIdentifier(task))
+        lock.unlock()
+    }
+}

@@ -27,14 +27,20 @@ import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.plex.PlexClient
+import com.dialbird.app.plex.PlexCollectionRoute
+import com.dialbird.app.plex.choosePlexServer
 import com.dialbird.app.plex.PlexEndpointProbeResult
 import com.dialbird.app.plex.PlexEndpointRacer
+import com.dialbird.app.plex.PlexHub
 import com.dialbird.app.plex.PlexMarker
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaPart
 import com.dialbird.app.plex.PlexOfflineOutboxSyncer
 import com.dialbird.app.plex.PlexPlaybackPlan
 import com.dialbird.app.plex.PlexPlaybackPlanner
+import com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID
+import com.dialbird.app.plex.buildPlexHomeRows
+import com.dialbird.app.plex.fetchWatchHistory
 import com.dialbird.app.vm.core.DomainController
 import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.PlexPlatform
@@ -50,13 +56,17 @@ import com.dialbird.app.vod.VodDownloadManager
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import com.dialbird.app.plex.observeRemoteStops
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -128,7 +138,23 @@ class PlexController(
 
     @Volatile private var plexClientInstance: PlexClient? = null
     @Volatile private var activeEndpoint: PlexEndpointProbeResult? = null
-    @Volatile var plexHomeStale: Boolean = false
+    private val routeMutex = Mutex()
+    private val rosterLock = SynchronizedObject()
+    private var rosterRequestSession: Long? = null
+    @Volatile private var activeProbe: Job? = null
+    private val networkEpoch = VmAtomicLong(0L)
+    private val routeRevision = VmAtomicLong(0L)
+    // A stop/scrobble can land while a previous Home request is in flight.
+    // Only acknowledge the revision that was actually requested.
+    private val homeRevision = VmAtomicLong(0L)
+    private val loadedHomeRevision = VmAtomicLong(0L)
+    private val homeLoadedAtMs = VmAtomicLong(0L)
+    val plexHomeStale: Boolean
+        get() {
+            val last = homeLoadedAtMs.get()
+            return homeRevision.get() != loadedHomeRevision.get() ||
+                (last != 0L && clock() - last >= HOME_ACTIVITY_TTL_MS)
+        }
 
     private var pinAuthJob: Job? = null
     private var raceJob: Job? = null
@@ -227,6 +253,7 @@ class PlexController(
     private suspend fun lockHomeForMissingToken(expectedSession: Long, cfg: PlexConfig) {
         configMutex.withLock {
             val current = withContext(ioDispatcher) { runCatching { secretStore.getPlexConfig() }.getOrNull() }
+            if (plexSessionGen.get() != expectedSession || !isPlexModuleEnabled()) return
             if (current != null && current != cfg) return
             val lockedCfg = if (current != null && (!current.homeSessionLocked || current.activeHomeUserUuid.isNotEmpty() || current.activeHomeUserTitle.isNotEmpty())) {
                 val next = current.copy(
@@ -244,7 +271,7 @@ class PlexController(
             withContext(mainImmediate) {
                 if (plexSessionGen.get() != expectedSession || !isPlexModuleEnabled()) return@withContext
                 plexSessionGen.incrementAndGet()
-                plexHomeStale = true
+                homeRevision.incrementAndGet()
                 plexClientInstance?.clearCache()
                 clearTrackedPartAndStreamSelections()
                 platform.clearPlexArtworkAuth()
@@ -384,6 +411,18 @@ class PlexController(
         return synchronized(transcodeSessionLock) { selectedStreamsByPartId[partId]?.second }
     }
 
+    /** A native track change is local. Null clears one old selection, 0 means captions Off. */
+    internal fun rememberLocalTrackChoice(partId: Long, subtitles: Boolean, streamId: Long?) {
+        if (partId <= 0L || (streamId != null && (streamId < 0L || (!subtitles && streamId == 0L)))) return
+        synchronized(transcodeSessionLock) {
+            val previous = selectedStreamsByPartId[partId]
+            val audio = if (subtitles) previous?.first else streamId
+            val caption = if (subtitles) streamId else previous?.second
+            if (audio == null && caption == null) selectedStreamsByPartId.remove(partId)
+            else putBounded(selectedStreamsByPartId, partId, audio to caption)
+        }
+    }
+
     private fun applySelectionToDetailItem(
         ratingKey: String?,
         partId: Long,
@@ -494,8 +533,13 @@ class PlexController(
         }
     }
 
+    private val artworkSession = PlatformCrypto.generateUuid()
+
     fun plexConfigToUiState(cfg: PlexConfig, prev: PlexUiState = PlexUiState()): PlexUiState =
         prev.copy(
+            accountScope = com.dialbird.app.PlexOwnership.account(cfg),
+            artworkScope = com.dialbird.app.PlexOwnership.account(cfg) ?: artworkSession,
+            artworkProfileId = ui.value.activeProfile.id,
             isConfigured = cfg.isConfigured,
             username = cfg.username,
             serverName = cfg.serverName,
@@ -541,15 +585,63 @@ class PlexController(
             }
     }
 
-    private fun isPlexSessionLocked(cfg: PlexConfig, state: MainUiState = ui.value): Boolean =
-        state.plex.homeSessionLocked ||
-            cfg.homeSessionLocked ||
-            mustLockStoredHomeSession(cfg, state.activeProfile, state.plex)
+    // Both device linking and an explicit Home user switch authenticate a live session.
+    // Never persist the grant or accept a stored token as a substitute on cold start.
+    private data class InteractiveHomeSession(
+        val profileId: String,
+        val generation: Long,
+        val serverId: String,
+        val homeUser: String,
+        val explicitSwitch: Boolean = false,
+    )
+
+    @Volatile private var interactiveHomeSession: InteractiveHomeSession? = null
+
+    private fun hasInteractiveSession(cfg: PlexConfig, state: MainUiState): Boolean {
+        val session = interactiveHomeSession ?: return false
+        val profile = state.activeProfile
+        return session.generation == plexSessionGen.get() && session.profileId == profile.id &&
+            !state.isProfileSelectionRequired &&
+            (if (session.explicitSwitch) state.allowsPlexHomeSwitchTo(session.homeUser)
+             else !profile.isKidsProfile && profile.plexHomeUserUuid.isNullOrBlank()) &&
+            !state.plex.homeSessionLocked && !cfg.homeSessionLocked &&
+            session.serverId.isNotBlank() && cfg.serverMachineId == session.serverId &&
+            state.plex.serverMachineId == session.serverId && session.homeUser.isNotBlank() &&
+            cfg.activeHomeUserUuid == session.homeUser && state.plex.activeHomeUserUuid == session.homeUser &&
+            cfg.effectiveTokenForUser(strict = true).isNotBlank()
+    }
+
+    private fun isPlexSessionLocked(cfg: PlexConfig, state: MainUiState = ui.value): Boolean {
+        if (state.plex.homeSessionLocked || cfg.homeSessionLocked) return true
+        if (hasInteractiveSession(cfg, state)) return false
+        return mustLockStoredHomeSession(cfg, state.activeProfile, state.plex)
+    }
+
+    /** Drop a temporary parent-authorized Home selection as soon as that access ends. */
+    suspend fun onParentAccessRevoked() {
+        val session = interactiveHomeSession ?: return
+        val state = ui.value
+        if (!session.explicitSwitch || session.generation != plexSessionGen.get() ||
+            session.profileId != state.activeProfile.id || !isPlexModuleEnabled(state) ||
+            state.allowsPlexHomeSwitchTo(session.homeUser)) return
+        val cfg = withContext(ioDispatcher) { runCatching { secretStore.getPlexConfig() }.getOrNull() }
+        if (session != interactiveHomeSession || ui.value.allowsPlexHomeSwitchTo(session.homeUser)) return
+        if (cfg != null) {
+            lockHomeForMissingToken(session.generation, cfg)
+        } else withContext(mainImmediate) {
+            if (session.generation != plexSessionGen.get()) return@withContext
+            interactiveHomeSession = null
+            plexSessionGen.incrementAndGet()
+            platform.clearPlexArtworkAuth()
+            ui.update { it.lockPlexHome() }
+        }
+    }
 
     /** Initial state is exposed before Plex initialization can validate and rebind the saved session. */
     fun plexConfigToStartupUiState(cfg: PlexConfig, previous: PlexUiState): PlexUiState {
         val next = plexConfigToUiState(cfg, previous)
-        if (!mustLockStoredHomeSession(cfg, ui.value.activeProfile, previous)) return next
+        val state = ui.value
+        if (hasInteractiveSession(cfg, state) || !mustLockStoredHomeSession(cfg, state.activeProfile, previous)) return next
         return next.copy(activeHomeUserUuid = "", activeHomeUserTitle = "", homeSessionLocked = true)
     }
 
@@ -589,8 +681,8 @@ class PlexController(
             if (!isPlexModuleEnabled(state) || plexCredentialGen.get() != expectedCredGen ||
                 plexSessionGen.get() != expectedSession || state.activeProfile != profile
             ) return@withContext null
-            val needsLock = mustLockStoredHomeSession(cfg, profile, state.plex)
             val initialPlex = plexConfigToStartupUiState(cfg, state.plex).copy(smartRules = smartRules)
+            val needsLock = initialPlex.homeSessionLocked
             ui.update { cur ->
                 val loaded = cur.copy(plex = initialPlex)
                 if (needsLock) loaded.lockPlexHome() else loaded
@@ -627,6 +719,7 @@ class PlexController(
         }
         pinAuthJob?.cancel()
         val attemptGen = plexAuthAttemptGen.incrementAndGet()
+        val requestingProfile = ui.value.activeProfile.id
         val expectedCredGen = plexCredentialGen.get()
         ui.update { cur ->
             cur.copy(
@@ -751,9 +844,10 @@ class PlexController(
                         }
                         return@launch
                     }
-                    val primaryServer = servers.firstOrNull { it.owned && it.connections.isNotEmpty() }
-                        ?: servers.firstOrNull { it.connections.isNotEmpty() }
-                        ?: servers.firstOrNull()
+                    val adminUser = users.firstOrNull { it.admin }
+                    val sameAccount = existingCfg.ownerUserUuid.isNotBlank() &&
+                        existingCfg.ownerUserUuid == adminUser?.uuid
+                    val primaryServer = choosePlexServer(servers, existingCfg.serverMachineId, sameAccount)
                     if (primaryServer == null) {
                         if (plexAuthAttemptGen.get() == attemptGen) {
                             ui.update { cur ->
@@ -768,11 +862,37 @@ class PlexController(
                         }
                         return@launch
                     }
-                    val adminUser = users.firstOrNull { it.admin } ?: users.firstOrNull()
+                    // Never replace an existing working login with an unverified endpoint.
+                    // A new PIN can return a new token, so validate using tokenless identity.
+                    if (existingCfg.isConfigured) {
+                        val routes = existingCfg.copy(
+                            serverMachineId = primaryServer.clientIdentifier,
+                            lanBaseUrls = primaryServer.lanBaseUrls,
+                            tailscaleBaseUrls = primaryServer.tailscaleBaseUrls,
+                            wanBaseUrls = primaryServer.wanBaseUrls,
+                            allowSmbDirectPath = false,
+                        )
+                        val verified = withContext(ioDispatcher) {
+                            runSuspendCatching {
+                                PlexEndpointRacer(plexClient).raceBestEndpoint(routes, token = "")
+                            }.getOrNull()
+                        }
+                        if (verified == null || !verified.machineIdentifier.equals(primaryServer.clientIdentifier, true)) {
+                            if (plexAuthAttemptGen.get() == attemptGen) {
+                                ui.update { cur -> cur.copy(plex = cur.plex.copy(
+                                    isSigningIn = false,
+                                    pinCode = "",
+                                    errorMessage = str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE),
+                                )) }
+                            }
+                            return@launch
+                        }
+                    }
                     val committed = withContext(NonCancellable + ioDispatcher) {
                         configMutex.withLock {
                             if (plexCredentialGen.get() != expectedCredGen ||
                                 plexAuthAttemptGen.get() != attemptGen ||
+                                ui.value.activeProfile.id != requestingProfile || ui.value.isMutationRestricted ||
                                 !isPlexModuleEnabled()
                             ) {
                                 return@withLock null
@@ -808,13 +928,16 @@ class PlexController(
                             secretStore.setPlexConfig(updated)
                             host.refreshActiveConfiguredSecrets()
                             val committedCredGen = plexCredentialGen.incrementAndGet()
-                            plexSessionGen.incrementAndGet()
+                            interactiveHomeSession = InteractiveHomeSession(
+                                requestingProfile, plexSessionGen.incrementAndGet(), updated.serverMachineId, updated.activeHomeUserUuid,
+                            )
                             updated to committedCredGen
                         }
                     } ?: return@launch
 
                     val (savedCfg, committedCredGen) = committed
                     plexClient.clearCache()
+                    clearTrackedPartAndStreamSelections()
                     activeEndpoint = null
                     withContext(mainImmediate) {
                         if (plexCredentialGen.get() != committedCredGen) return@withContext
@@ -885,6 +1008,12 @@ class PlexController(
         if (!isPlexModuleEnabled()) return
         val sessionGen = plexSessionGen.get()
         val plexClient = getOrCreateClient()
+        // The library and startup controller can ask for the same roster on the same frame.
+        // A new session never waits on, or consumes, a previous user's request.
+        synchronized(rosterLock) {
+            if (plexSessionGen.get() != sessionGen || rosterRequestSession == sessionGen) return
+            rosterRequestSession = sessionGen
+        }
         scope.launch {
             val usersRes = withContext(ioDispatcher) {
                 runSuspendCatching {
@@ -907,6 +1036,7 @@ class PlexController(
                 var reevaluateProfile: UserProfileEntity? = null
                 withContext(mainImmediate) {
                     ui.update { cur ->
+                        if (plexSessionGen.get() != sessionGen || !isPlexModuleEnabled(cur)) return@update cur
                         val hydrated = users.isNotEmpty()
                         val nextState = cur.copy(
                             plex = cur.plex.copy(
@@ -919,7 +1049,9 @@ class PlexController(
                             val boundUuid = prof.plexHomeUserUuid?.trim().orEmpty()
                             val activeUuid = cfg.activeHomeUserUuid.trim()
                             val isSingletonOwner = isVerifiedUnboundHomeOwner(cfg, prof, nextState.plex)
-                            val shouldReevaluate = boundUuid.isEmpty() && when {
+                            val stillAuthorized = hasInteractiveSession(cfg, nextState) &&
+                                users.any { it.uuid.equals(activeUuid, ignoreCase = true) }
+                            val shouldReevaluate = boundUuid.isEmpty() && !stillAuthorized && when {
                                 nextState.plex.homeSessionLocked -> isSingletonOwner
                                 users.size > 1 || users.any { it.protected || it.restricted } -> true
                                 cfg.hasTrackedHomeUsers ->
@@ -931,7 +1063,13 @@ class PlexController(
                         nextState
                     }
                 }
-                reevaluateProfile?.let { onAppProfileSwitched(it) }
+                reevaluateProfile?.let {
+                    if (plexSessionGen.get() == sessionGen && ui.value.activeProfile.id == it.id) onAppProfileSwitched(it)
+                }
+            }
+        }.invokeOnCompletion {
+            synchronized(rosterLock) {
+                if (rosterRequestSession == sessionGen) rosterRequestSession = null
             }
         }
     }
@@ -953,10 +1091,12 @@ class PlexController(
         val cleanUuid = userUuid.trim()
         if (cleanUuid.isEmpty() || !isPlexModuleEnabled()) return false
         val gateProfileId = ui.value.activeProfile.id
+        val profileGeneration = profileSwitchGen.get()
         fun switchAllowed(): Boolean {
+            if (profileSwitchGen.get() != profileGeneration) return false
             if (profileBindingSwitch) return true
             val st = ui.value
-            return st.activeProfile.id == gateProfileId && st.allowsPlexHomeSwitchTo(cleanUuid)
+            return !st.isProfileSelectionRequired && st.activeProfile.id == gateProfileId && st.allowsPlexHomeSwitchTo(cleanUuid)
         }
         val allowedUpFront = profileBindingSwitch || configMutex.withLock { switchAllowed() }
         if (!allowedUpFront) {
@@ -970,7 +1110,7 @@ class PlexController(
         withContext(mainImmediate) {
             ui.update { cur -> cur.copy(plex = cur.plex.copy(isBusy = true, errorMessage = null)) }
         }
-        val savedCfg = try {
+        val (savedCfg, committedSession) = try {
             val switchRes = withContext(ioDispatcher) {
                 runSuspendCatching {
                     val cfg = secretStore.getPlexConfig()
@@ -985,6 +1125,9 @@ class PlexController(
                         device = plexDevice(),
                         deviceName = plexDeviceName(),
                     )
+                    check(switchedUser.uuid.equals(cleanUuid, ignoreCase = true) && userToken.isNotBlank()) {
+                        str(VmStringKey.PLEX_ERR_HOME_SWITCH_FAILED)
+                    }
                     configMutex.withLock {
                         if (plexSessionGen.get() != sessionGen || !isPlexModuleEnabled() || !switchAllowed()) {
                             return@withLock null
@@ -993,15 +1136,21 @@ class PlexController(
                         val next = latest.copy(
                             ownerUserUuid = if (switchedUser.admin && latest.ownerUserUuid.isBlank()) switchedUser.uuid else latest.ownerUserUuid,
                             activeHomeUserUuid = switchedUser.uuid,
-                            activeHomeUserTitle = switchedUser.title,
+                            activeHomeUserTitle = switchedUser.title.ifBlank {
+                                ui.value.plex.homeUsers.firstOrNull { it.uuid.equals(cleanUuid, ignoreCase = true) }?.title.orEmpty()
+                            },
                             homeUserTokens = latest.homeUserTokens + (switchedUser.uuid to userToken),
                             homeSessionLocked = false,
                         )
                         secretStore.setPlexConfig(next)
                         host.refreshActiveConfiguredSecrets()
                         plexCredentialGen.incrementAndGet()
-                        plexSessionGen.incrementAndGet()
-                        next
+                        val committed = plexSessionGen.incrementAndGet()
+                        interactiveHomeSession = if (profileBindingSwitch) null else InteractiveHomeSession(
+                            gateProfileId, committed, next.serverMachineId, next.activeHomeUserUuid,
+                            explicitSwitch = true,
+                        )
+                        next to committed
                     }
                 }
             }
@@ -1023,10 +1172,12 @@ class PlexController(
                 }
             }
         }
-        plexClient.clearCache()
-        clearTrackedPartAndStreamSelections()
-        plexHomeStale = true
-        withContext(mainImmediate) {
+        fun stillCurrent() = plexSessionGen.get() == committedSession && isPlexModuleEnabled() && switchAllowed()
+        val published = withContext(mainImmediate) {
+            if (!stillCurrent()) return@withContext false
+            plexClient.clearCache()
+            clearTrackedPartAndStreamSelections()
+            homeRevision.incrementAndGet()
             syncPlexArtworkAuth(savedCfg)
             ui.update { cur ->
                 cur.copy(
@@ -1042,15 +1193,19 @@ class PlexController(
                         sectionNextOffset = 0,
                         detailItem = null,
                         detailChildren = emptyList(),
+                        searchQuery = "",
                         searchResults = emptyList(),
                         sessionRevision = cur.plex.sessionRevision + 1,
                     ),
                 )
             }
+            true
         }
+        if (!published) return false
         if (activeEndpoint == null) {
             raceEndpoints(forceRefresh = false)
         }
+        if (!stillCurrent()) return false
         if (activeEndpoint != null) {
             loadHomeHubs(forceRefresh = true)
         }
@@ -1060,6 +1215,9 @@ class PlexController(
     /** Called by [ProfileController] via [ProfileHost.onProfileSwitched] when the Dialbird profile changes. */
     suspend fun onAppProfileSwitched(next: UserProfileEntity) {
         if (!isPlexModuleEnabled()) return
+        interactiveHomeSession = null
+        activeProbe?.cancel()
+        clearTrackedPartAndStreamSelections()
         val switchGen = profileSwitchGen.incrementAndGet()
         val entryActiveProfileId = ui.value.activeProfile.id
         fun isProfileSwitchSuperseded(): Boolean {
@@ -1074,7 +1232,11 @@ class PlexController(
         }
         if (isProfileSwitchSuperseded()) return
         withContext(mainImmediate) {
-            ui.update { cur -> cur.copy(plex = cur.plex.copy(smartRules = smartRules)) }
+            ui.update { cur -> cur.copy(plex = cur.plex.copy(
+                smartRules = smartRules,
+                artworkScope = cur.plex.accountScope ?: PlatformCrypto.generateUuid(),
+                artworkProfileId = next.id,
+            )) }
         }
         val cfg = withContext(ioDispatcher) {
             runCatching { secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
@@ -1215,7 +1377,7 @@ class PlexController(
         detailJob?.cancel()
         plexClientInstance?.clearCache()
         clearTrackedPartAndStreamSelections()
-        plexHomeStale = true
+        homeRevision.incrementAndGet()
         val shouldLockUnbound = targetHomeUuid != null ||
             !rosterHydrated ||
             currentPlexUi.homeUsers.size > 1 ||
@@ -1477,7 +1639,7 @@ class PlexController(
         plexClient.clearCache()
         if (resetIdentityAndRoutes) {
             clearTrackedPartAndStreamSelections()
-            plexHomeStale = true
+            homeRevision.incrementAndGet()
         }
         activeEndpoint = probe
         withContext(mainImmediate) {
@@ -1549,7 +1711,14 @@ class PlexController(
                     host.refreshActiveConfiguredSecrets()
                 }
                 if (bumpSessionGen) {
-                    plexSessionGen.incrementAndGet()
+                    // SMB route edits invalidate pending requests, but do not change Plex identity.
+                    val grant = interactiveHomeSession?.takeIf {
+                        hasInteractiveSession(cur, ui.value) && cur.serverMachineId == next.serverMachineId &&
+                            cur.activeHomeUserUuid == next.activeHomeUserUuid && !next.homeSessionLocked &&
+                            cur.effectiveTokenForUser(strict = true) == next.effectiveTokenForUser(strict = true)
+                    }
+                    val generation = plexSessionGen.incrementAndGet()
+                    interactiveHomeSession = grant?.copy(generation = generation)
                 }
             }
             next
@@ -1821,15 +1990,28 @@ class PlexController(
         forceRefresh: Boolean = false,
         sampleServerFilePath: String? = null,
     ): PlexEndpointProbeResult? {
-        if (!isPlexModuleEnabled()) return null
-        if (!forceRefresh) {
-            activeEndpoint?.let { return it }
+        val epoch = networkEpoch.get()
+        val session = plexSessionGen.get()
+        val requested = routeRevision.get()
+        return routeMutex.withLock {
+            if (epoch != networkEpoch.get() || session != plexSessionGen.get()) return@withLock null
+            if (routeRevision.get() != requested && sampleServerFilePath == null) return@withLock activeEndpoint
+            raceCurrentEndpoints(forceRefresh, sampleServerFilePath, epoch, session)
         }
-        val sessionGen = plexSessionGen.get()
+    }
+
+    private suspend fun raceCurrentEndpoints(
+        forceRefresh: Boolean, sampleServerFilePath: String?, epoch: Long, sessionGen: Long,
+    ): PlexEndpointProbeResult? {
+        if (!isPlexModuleEnabled() || ui.value.plex.homeSessionLocked) return null
         val cfg = withContext(ioDispatcher) {
             runCatching { secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
         }
-        if (!cfg.isConfigured || !isPlexModuleEnabled() || plexSessionGen.get() != sessionGen) return null
+        if (!cfg.isConfigured || !isPlexModuleEnabled() || plexSessionGen.get() != sessionGen ||
+            networkEpoch.get() != epoch || isPlexSessionLocked(cfg, ui.value)) return null
+        if (!forceRefresh) {
+            activeEndpoint?.takeIf { cfg.hasConfiguredBaseUrl(it.baseUrl) }?.let { return it }
+        }
 
         withContext(mainImmediate) {
             ui.update { cur -> cur.copy(plex = cur.plex.copy(isRacingEndpoint = true)) }
@@ -1846,18 +2028,33 @@ class PlexController(
                 plexClient = plexClient,
                 smbProbe = { host, share, rel -> platform.probeSmbShare(cfg, host, share, rel) },
             )
-            val winner = withContext(ioDispatcher) {
-                runSuspendCatching {
-                    racer.raceBestEndpoint(
-                        config = cfg,
-                        token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers || cfg.homeSessionLocked),
-                        sampleServerFilePath = effectiveSamplePath,
-                    )
-                }.getOrNull()
+            val winner = coroutineScope {
+                val operation = async(ioDispatcher) {
+                    runSuspendCatching {
+                        racer.raceBestEndpoint(
+                            config = cfg,
+                            token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers || cfg.homeSessionLocked),
+                            sampleServerFilePath = effectiveSamplePath,
+                        )
+                    }.getOrNull()
+                }
+                activeProbe = operation
+                try {
+                    if (networkEpoch.get() != epoch || plexSessionGen.get() != sessionGen) operation.cancel()
+                    operation.await()
+                } catch (cancel: CancellationException) {
+                    if (!isActive) throw cancel
+                    null
+                } finally {
+                    activeProbe = null
+                }
             }
             if (!isPlexModuleEnabled() || plexSessionGen.get() != sessionGen) return null
-            activeEndpoint = winner
             withContext(mainImmediate) {
+                if (networkEpoch.get() != epoch || plexSessionGen.get() != sessionGen ||
+                    isPlexSessionLocked(cfg, ui.value) || !isPlexModuleEnabled()) return@withContext
+                activeEndpoint = winner
+                routeRevision.incrementAndGet()
                 if (winner != null) {
                     syncPlexArtworkAuth(cfg, winner.baseUrl)
                 } else {
@@ -1874,7 +2071,7 @@ class PlexController(
                     )
                 }
             }
-            winner
+            winner.takeIf { networkEpoch.get() == epoch && plexSessionGen.get() == sessionGen }
         } finally {
             withContext(NonCancellable + mainImmediate) {
                 ui.update { cur ->
@@ -1885,6 +2082,10 @@ class PlexController(
     }
 
     fun onNetworkConnectivityChanged() {
+        val epoch = networkEpoch.incrementAndGet()
+        val session = plexSessionGen.get()
+        activeProbe?.cancel()
+        activeEndpoint = null
         if (!ui.value.enabledModules.plex || ui.value.plex.homeSessionLocked) return
         scope.launch {
             val cfg = withContext(ioDispatcher) {
@@ -1893,7 +2094,15 @@ class PlexController(
             val state = ui.value
             if (!cfg.isConfigured || !isPlexModuleEnabled(state) || isPlexSessionLocked(cfg, state)) return@launch
             val winner = raceEndpoints(forceRefresh = true)
-            if (winner != null) {
+            if (winner != null && networkEpoch.get() == epoch && plexSessionGen.get() == session) {
+                // A startup network callback can cancel the very first library probe.
+                // Populate the visible Home as soon as its replacement succeeds.
+                val current = ui.value
+                if (current.activeSection == NavSection.VOD_LIBRARY && current.isHostForeground &&
+                    !current.singlePlayer.isSinglePlayerOpen && current.plex.selectedSectionKey == null &&
+                    current.plex.searchQuery.isBlank() && current.plex.detailItem == null &&
+                    !current.plex.isLoadingHome && (current.plex.hubs.isEmpty() || plexHomeStale)
+                ) loadHomeHubs(forceRefresh = false)
                 flushOfflineProgressOutbox()
             }
         }
@@ -1920,12 +2129,28 @@ class PlexController(
     // ---- Browsing, Detail, Markers & Playback ----
 
     private suspend fun requireReachableEndpoint(): Pair<PlexConfig, PlexEndpointProbeResult>? {
+        val generation = plexSessionGen.get()
         val cfg = withContext(ioDispatcher) {
             runCatching { secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
         }
-        if (!cfg.isConfigured) return null
+        if (!cfg.isConfigured || generation != plexSessionGen.get()) return null
+        if (isPlexSessionLocked(cfg)) {
+            // Show the Home picker instead of treating missing authorization as a network outage.
+            if (!cfg.homeSessionLocked && cfg.effectiveTokenForUser(strict = true).isBlank()) {
+                lockHomeForMissingToken(generation, cfg)
+            } else withContext(mainImmediate) {
+                val current = ui.value
+                if (generation == plexSessionGen.get() && !current.plex.homeSessionLocked && isPlexSessionLocked(cfg, current)) {
+                    platform.clearPlexArtworkAuth()
+                    ui.update { it.lockPlexHome() }
+                    platform.publishWatchNext(emptyList(), cfg)
+                }
+            }
+            return null
+        }
         val ep = activeEndpoint ?: raceEndpoints(forceRefresh = false)
-        return if (ep != null && cfg.hasConfiguredBaseUrl(ep.baseUrl)) cfg to ep else null
+        return if (ep != null && generation == plexSessionGen.get() && !isPlexSessionLocked(cfg) &&
+            cfg.hasConfiguredBaseUrl(ep.baseUrl)) cfg to ep else null
     }
 
     private fun clearLoadingItemsIfCurrent(loadSeq: Long) {
@@ -1946,23 +2171,99 @@ class PlexController(
         }
     }
 
+    private fun visibleHomeRows(
+        state: MainUiState,
+        hubs: List<PlexHub>,
+        history: List<PlexMediaItem>,
+    ): List<PlexHub> {
+        fun visible(item: PlexMediaItem) = allowsCategory(item.librarySectionTitle, state, item.contentRating)
+        val filtered = hubs.mapNotNull { hub ->
+            val items = hub.items.filter(::visible)
+            if (items.isEmpty()) null else hub.copy(items = items)
+        }
+        return buildPlexHomeRows(filtered, history.filter(::visible))
+    }
+
+    // The visible Home composition owns the socket. Refresh with the active user's
+    // credentials instead of applying positions or titles from other sessions.
+    suspend fun observeVisibleHome() = coroutineScope {
+        val initial = ui.value
+        val endpoint = activeEndpoint ?: return@coroutineScope
+        val generation = plexSessionGen.get()
+        fun stillVisible(): Boolean {
+            val current = ui.value
+            return current.isHostForeground && !current.singlePlayer.isSinglePlayerOpen &&
+                current.plex.selectedSectionKey == null && current.plex.searchQuery.isBlank() &&
+                !current.isProfileSelectionRequired && !current.plex.homeSessionLocked &&
+                current.activeProfile.id == initial.activeProfile.id &&
+                current.plex.activeHomeUserUuid == initial.plex.activeHomeUserUuid &&
+                current.plex.serverMachineId == initial.plex.serverMachineId &&
+                activeEndpoint?.baseUrl == endpoint.baseUrl && plexSessionGen.get() == generation &&
+                isPlexModuleEnabled(current)
+        }
+        if (!stillVisible()) return@coroutineScope
+        val changes = Channel<Unit>(Channel.CONFLATED)
+        val client = getOrCreateClient()
+        val listener = launch(ioDispatcher) {
+            var retry = 5_000L
+            while (isActive && stillVisible()) {
+                val cfg = runSuspendCatching { secretStore.getPlexConfig() }.getOrNull() ?: break
+                if (!cfg.hasConfiguredBaseUrl(endpoint.baseUrl) || isPlexSessionLocked(cfg) ||
+                    cfg.activeHomeUserUuid != initial.plex.activeHomeUserUuid ||
+                    cfg.serverMachineId != endpoint.machineIdentifier || !stillVisible()
+                ) break
+                val token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)
+                if (token.isBlank()) break
+                runSuspendCatching {
+                    client.observeRemoteStops(endpoint.baseUrl, token, cfg.clientIdentifier) {
+                        changes.trySend(Unit)
+                    }
+                }
+                delay(retry)
+                retry = (retry * 2).coerceAtMost(120_000L)
+            }
+        }
+        try {
+            while (isActive && stillVisible()) {
+                val event = withTimeoutOrNull(HOME_ACTIVITY_TTL_MS) { changes.receive() } != null
+                if (event) {
+                    delay(1_000)
+                    changes.tryReceive()
+                }
+                if (!stillVisible()) break
+                if (event) homeRevision.incrementAndGet()
+                if (plexHomeStale) loadHomeHubs(forceRefresh = false)
+            }
+        } finally {
+            listener.cancel()
+            changes.close()
+        }
+    }
+
     fun loadHomeHubs(forceRefresh: Boolean = false) {
         val st = ui.value
         val effRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
         if (!isPlexModuleEnabled(st) || !st.plex.isConfigured || st.plex.homeSessionLocked || (effRules.restricted && effRules.lockReplays)) return
         if (!forceRefresh && st.plex.isLoadingHome) return
         val myHomeSeq = homeLoadSeq.incrementAndGet()
-        browseLoadSeq.incrementAndGet()
-        browseJob?.cancel()
+        val requestedRevision = homeRevision.get()
+        val refreshActivity = forceRefresh || plexHomeStale
+        // Home refresh and library paging have separate jobs. A foreground
+        // refresh must preserve the selected library, search and focus.
         val sessionGen = plexSessionGen.get()
         val plexClient = getOrCreateClient()
+        fun canPublish(current: MainUiState): Boolean {
+            if (homeLoadSeq.get() != myHomeSeq || plexSessionGen.get() != sessionGen ||
+                current.activeProfile.id != st.activeProfile.id || current.plex.homeSessionLocked ||
+                !isPlexModuleEnabled(current)) return false
+            val rules = ParentalGate.effectiveRules(current.parent, current.activeProfile)
+            return !rules.restricted || !rules.lockReplays
+        }
         ui.update { cur ->
             cur.copy(
                 plex = cur.plex.copy(
                     isLoadingHome = true,
-                    isLoadingItems = false,
-                    errorMessage = null,
-                    selectedSectionKey = null,
+                    errorMessage = if (cur.plex.selectedSectionKey == null) null else cur.plex.errorMessage,
                 ),
             )
         }
@@ -1970,8 +2271,9 @@ class PlexController(
             try {
                 val pair = requireReachableEndpoint()
                 if (pair == null) {
-                    if (plexSessionGen.get() == sessionGen && isPlexModuleEnabled()) {
+                    if (canPublish(ui.value)) {
                         ui.update { cur ->
+                            if (!canPublish(cur)) return@update cur
                             cur.copy(
                                 plex = cur.plex.copy(
                                     isLoadingHome = false,
@@ -2000,32 +2302,47 @@ class PlexController(
                                 clientIdentifier = cfg.clientIdentifier,
                                 forceRefresh = forceRefresh,
                             )
-                            val hubs = plexClient.fetchHomeHubs(
-                                baseUrl = ep.baseUrl,
-                                token = token,
-                                clientIdentifier = cfg.clientIdentifier,
-                                forceRefresh = forceRefresh,
-                            )
-                            sections to hubs
+                            coroutineScope {
+                                val history = async {
+                                    plexClient.fetchWatchHistory(
+                                        baseUrl = ep.baseUrl,
+                                        token = token,
+                                        clientIdentifier = cfg.clientIdentifier,
+                                        sections = sections.filter { allowsCategory(it.title, st) },
+                                    )
+                                }
+                                val hubs = plexClient.fetchHomeHubs(
+                                    baseUrl = ep.baseUrl,
+                                    token = token,
+                                    clientIdentifier = cfg.clientIdentifier,
+                                    forceRefresh = refreshActivity,
+                                )
+                                // Avoid blocking a cold start on slow history sections.
+                                // Publish once on a fast connection, then enrich only if needed.
+                                val recent = withTimeoutOrNull(HISTORY_GRACE_MS) { history.await() }
+                                if (recent == null && st.plex.hubs.isEmpty()) {
+                                    ui.update { cur ->
+                                        if (!canPublish(cur) || cur.plex.hubs.isNotEmpty()) return@update cur
+                                        cur.copy(plex = cur.plex.copy(
+                                            sections = sections.filter { allowsCategory(it.title, cur) },
+                                            hubs = visibleHomeRows(cur, hubs, emptyList()),
+                                        ))
+                                    }
+                                }
+                                Triple(sections, hubs, recent ?: history.await())
+                            }
                         }
                     }
                 }
                 val postSt = ui.value
-                val postEffRules = ParentalGate.effectiveRules(postSt.parent, postSt.activeProfile)
-                if (plexSessionGen.get() != sessionGen || postSt.plex.homeSessionLocked || !isPlexModuleEnabled(postSt) || (postEffRules.restricted && postEffRules.lockReplays)) {
-                    return@launch
-                }
-                res.onSuccess { (sections, hubs) ->
-                    plexHomeStale = false
+                if (!canPublish(postSt)) return@launch
+                res.onSuccess { (sections, hubs, history) ->
                     val allowedSections = sections.filter { allowsCategory(it.title, postSt) }
-                    val allowedHubs = hubs.mapNotNull { hub ->
-                        val filteredItems = hub.items.filter { allowsCategory(it.librarySectionTitle, postSt, it.contentRating) }
-                        if (filteredItems.isEmpty()) null else hub.copy(items = filteredItems)
-                    }
-                    val continueItems = allowedHubs.firstOrNull {
-                        it.hubIdentifier.contains("continue", ignoreCase = true) ||
-                            it.hubIdentifier.contains("onDeck", ignoreCase = true)
-                    }?.items.orEmpty()
+                    val allowedHubs = visibleHomeRows(postSt, hubs, history)
+                    val continueItems = allowedHubs.firstOrNull { it.hubIdentifier == PLEX_CONTINUE_WATCHING_HUB_ID }
+                        ?.items.orEmpty()
+                    loadedHomeRevision.set(requestedRevision)
+                    homeLoadedAtMs.set(clock())
                     platform.publishWatchNext(continueItems, cfg)
                     ui.update { cur ->
                         if (cur.plex.homeSessionLocked || plexSessionGen.get() != sessionGen) return@update cur
@@ -2034,7 +2351,7 @@ class PlexController(
                                 isLoadingHome = false,
                                 sections = allowedSections,
                                 hubs = allowedHubs,
-                                errorMessage = null,
+                                errorMessage = if (cur.plex.selectedSectionKey == null) null else cur.plex.errorMessage,
                             ),
                         )
                     }
@@ -2075,6 +2392,7 @@ class PlexController(
         val effRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
         if (!isPlexModuleEnabled(st) || !st.plex.isConfigured || st.plex.homeSessionLocked || (effRules.restricted && effRules.lockReplays)) return
         if (sectionKey == null) {
+            if (st.plex.isLoadingHome && st.plex.selectedSectionKey == null) return
             browseLoadSeq.incrementAndGet()
             browseJob?.cancel()
             ui.update { cur ->
@@ -2088,15 +2406,19 @@ class PlexController(
                     ),
                 )
             }
-            if (st.plex.hubs.isEmpty()) loadHomeHubs(forceRefresh = false)
+            if (st.plex.hubs.isEmpty() || plexHomeStale) loadHomeHubs(forceRefresh = false)
             return
         }
-        val target = st.plex.sections.firstOrNull { it.key == sectionKey }
+        val baseSection = PlexCollectionRoute.section(sectionKey)
+        val target = st.plex.sections.firstOrNull { it.key == baseSection }
+        if (baseSection != null && sectionKey != baseSection && target == null) return
         if (target != null && !allowsCategory(target.title, st)) return
         ui.update { cur ->
             cur.copy(
                 plex = cur.plex.copy(
                     selectedSectionKey = sectionKey,
+                    searchQuery = "",
+                    searchResults = emptyList(),
                     sectionItems = emptyList(),
                     sectionHasMore = false,
                     sectionNextOffset = 0,
@@ -2165,7 +2487,16 @@ class PlexController(
                 val postSt = ui.value
                 if (browseLoadSeq.get() != myBrowseSeq || plexSessionGen.get() != sessionGen || !isPlexModuleEnabled(postSt)) return@launch
                 res.onSuccess { items ->
-                    val allowed = items.filter { allowsCategory(it.librarySectionTitle, postSt, it.contentRating) }
+                    val section = postSt.plex.sections.firstOrNull { it.key == PlexCollectionRoute.section(sectionKey) }
+                    val allowed = items.mapNotNull { item ->
+                        val title = item.librarySectionTitle.ifBlank { section?.title.orEmpty() }
+                        if (!allowsCategory(title, postSt, item.contentRating)) return@mapNotNull null
+                        if (PlexCollectionRoute.isIndex(sectionKey) && !item.type.equals("collection", true)) return@mapNotNull null
+                        if (PlexCollectionRoute.isMembers(sectionKey) &&
+                            item.type.lowercase() !in setOf("movie", "show", "season", "episode")) return@mapNotNull null
+                        if (section == null || (item.librarySectionTitle.isNotBlank() && item.librarySectionId.isNotBlank())) item
+                        else item.copy(librarySectionTitle = title, librarySectionId = item.librarySectionId.ifBlank { section.key })
+                    }
                     ui.update { cur ->
                         if (cur.plex.homeSessionLocked || plexSessionGen.get() != sessionGen) return@update cur
                         val merged = if (append) (cur.plex.sectionItems + allowed).distinctBy { it.ratingKey } else allowed
@@ -2300,6 +2631,12 @@ class PlexController(
             st.plex.homeSessionLocked ||
             !allowsCategory(inheritedSection, st, inheritedRating)
         ) return
+        if (item.type.equals("collection", ignoreCase = true)) {
+            val origin = st.plex.selectedSectionKey.takeIf { st.plex.searchQuery.isBlank() }
+            val route = PlexCollectionRoute.members(origin, item.ratingKey) ?: return
+            selectSection(route)
+            return
+        }
         val item = if ((item.contentRating.isBlank() && inheritedRating.isNotBlank()) ||
             (item.librarySectionTitle.isBlank() && inheritedSection.isNotBlank())
         ) {
@@ -2554,6 +2891,87 @@ class PlexController(
         }
     }
 
+    private val subtitleWriteLock = Mutex()
+    private val subtitleClaims = linkedMapOf<String, Long>()
+
+    fun canFindSubtitles(item: PlexMediaItem): Boolean {
+        val state = ui.value
+        if (!isPlexModuleEnabled(state) || state.plex.homeSessionLocked || state.isMutationRestricted ||
+            state.plex.accountScope == null || state.plex.activeBaseUrl.isBlank() ||
+            !allowsCategory(item.librarySectionTitle, state, item.contentRating) ||
+            item.ratingKey.toLongOrNull()?.let { it > 0L } != true ||
+            !(item.type.equals("movie", true) || item.type.equals("episode", true))) return false
+        return state.plex.homeUsers.any { it.uuid == state.plex.activeHomeUserUuid && it.admin && !it.restricted }
+    }
+
+    class SubtitleOffer internal constructor(
+        val match: com.dialbird.app.plex.PlexSubtitleMatch, internal val session: Long,
+        internal val route: Long, internal val profile: String, internal val issued: Long,
+    )
+
+    private fun isCurrentOffer(item: PlexMediaItem, offer: SubtitleOffer): Boolean =
+        offer.session == plexSessionGen.get() && offer.route == routeRevision.get() &&
+            offer.profile == ui.value.activeProfile.id && offer.match.ratingKey == item.ratingKey &&
+            clock() - offer.issued in 0L..300_000L && canFindSubtitles(item)
+
+    private suspend fun subtitleAccess(item: PlexMediaItem): Triple<PlexConfig, String, String> {
+        val cfg = secretStore.getPlexConfig()
+        val ep = activeEndpoint ?: error("Plex unavailable")
+        check(canFindSubtitles(item) && cfg.ownerUserUuid == cfg.activeHomeUserUuid &&
+            cfg.serverMachineId.isNotBlank() && ep.machineIdentifier.equals(cfg.serverMachineId, true) &&
+            cfg.hasConfiguredBaseUrl(ep.baseUrl) && !isPlexSessionLocked(cfg) &&
+            com.dialbird.app.PlexOwnership.account(cfg) == ui.value.plex.accountScope)
+        val token = cfg.effectiveTokenForUser(strict = true)
+        check(token.isNotBlank())
+        return Triple(cfg, ep.baseUrl, token)
+    }
+
+    suspend fun findSubtitles(item: PlexMediaItem, language: String, forced: Boolean, sdh: Boolean) =
+        withContext(ioDispatcher) {
+            val session = plexSessionGen.get()
+            val route = routeRevision.get()
+            val profile = ui.value.activeProfile.id
+            val (cfg, base, token) = subtitleAccess(item)
+            getOrCreateClient().findSubtitles(base, token, cfg.clientIdentifier, item.ratingKey, language, forced, sdh)
+                .map { SubtitleOffer(it, session, route, profile, clock()) }
+                .filter { isCurrentOffer(item, it) }
+        }
+
+    /** One explicit mutation. An uncertain result is reconciled by reads, never by replaying the PUT. */
+    suspend fun addSubtitle(item: PlexMediaItem, partId: Long?, offer: SubtitleOffer): Pair<PlexMediaItem, Long> =
+        withContext(ioDispatcher) {
+            subtitleWriteLock.withLock {
+                val (cfg, base, token) = subtitleAccess(item)
+                val client = getOrCreateClient()
+                suspend fun fresh(): PlexMediaItem {
+                    check(isCurrentOffer(item, offer))
+                    val result = client.fetchMetadataDetail(base, token, cfg.clientIdentifier, item.ratingKey, forceRefresh = true)
+                    check(result != null && result.ratingKey == item.ratingKey && canFindSubtitles(result))
+                    return result
+                }
+                val before = fresh()
+                val original = if (partId == null) before.primaryPart else before.media.flatMap { it.parts }.singleOrNull { it.id == partId }
+                check(original != null && original.id > 0 && isCurrentOffer(item, offer))
+                val m = offer.match
+                val claim = listOf(offer.session, m.ratingKey, m.provider, m.language, m.codec,
+                    m.forced, m.hearingImpaired, m.title).joinToString("|")
+                subtitleClaims.entries.removeAll { clock() - it.value > 300_000L }
+                check(claim !in subtitleClaims && subtitleClaims.size < 128)
+                subtitleClaims[claim] = clock()
+                runSuspendCatching { client.addSubtitle(base, token, cfg.clientIdentifier, m) }
+                withTimeoutOrNull(12_000L) {
+                    repeat(12) {
+                        delay(650L)
+                        val updated = fresh()
+                        val part = updated.media.flatMap { it.parts }.singleOrNull { it.id == original.id }
+                        val stream = part?.let { m.addedStream(original, it) }
+                        if (stream != null && isCurrentOffer(item, offer)) return@withTimeoutOrNull updated to stream.id
+                    }
+                    null
+                } ?: error("Subtitle unavailable")
+            }
+        }
+
     fun search(query: String) {
         val st = ui.value
         val effRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
@@ -2800,6 +3218,10 @@ class PlexController(
         registerActiveSession: Boolean = true,
         deviceCapabilities: DeviceCapabilitySnapshot? = null,
         ffmpegAudioAvailable: Boolean = true,
+        positionForItem: ((PlexMediaItem) -> Long?)? = null,
+        savedTracks: com.dialbird.app.player.VodTrackPreferenceEntry? = null,
+        automaticSubtitles: Boolean = false,
+        previousPart: PlexMediaPart? = null,
     ): Pair<PlexMediaItem, PlexPlaybackPlan> {
         val cfg = withContext(ioDispatcher) { secretStore.getPlexConfig() }
         val profileId = ui.value.activeProfile.id
@@ -2829,14 +3251,15 @@ class PlexController(
                 item
             }
             val offlinePart = resolveTargetPart(item, mergedItem, part)
-            if (offlinePart != null && offlinePart.id > 0L) {
+            if (registerActiveSession && offlinePart != null && offlinePart.id > 0L) {
                 recordSelectedPart(mergedItem.ratingKey, offlinePart.id, explicit = false)
+                recordSelectedStreams(offlinePart.id, selectedAudioStreamId, selectedSubtitleStreamId)
             }
             val (rememberedAudio, rememberedSub) = synchronized(transcodeSessionLock) {
                 offlinePart?.id?.takeIf { it > 0L }?.let { selectedStreamsByPartId[it] } ?: (null to null)
             }
             val effAudio = selectedAudioStreamId ?: rememberedAudio
-            val effSub = selectedSubtitleStreamId ?: rememberedSub
+            val effSub = if (automaticSubtitles) null else selectedSubtitleStreamId ?: rememberedSub
             val plan = planner.planPlayback(
                 deviceCapabilities = deviceCapabilities,
                 ffmpegAudioAvailable = ffmpegAudioAvailable,
@@ -2849,6 +3272,7 @@ class PlexController(
                 offlineExternalSubtitles = sidecars,
                 selectedAudioStreamId = effAudio,
                 selectedSubtitleStreamId = effSub,
+                subtitlePolicy = ui.value.plexSubtitlePolicy,
                 canDirectPlay = true,
                 userUuid = cfg.activeHomeUserUuid.takeIf { it.isNotBlank() },
                 platform = plexPlatformName(),
@@ -2868,7 +3292,7 @@ class PlexController(
             } else {
                 mergedItem
             }
-            return updatedOfflineItem to plan
+            return updatedOfflineItem to plan.copy(activePartId = offlinePart?.id, automaticSubtitles = automaticSubtitles)
         }
 
         if (!cfg.isConfigured) {
@@ -2901,18 +3325,36 @@ class PlexController(
         } else {
             item
         }
-        val targetPart = resolveTargetPart(item, resolvedItem, part)
-        if (targetPart != null && targetPart.id > 0L) {
+        val selected = resolveTargetPart(item, resolvedItem, part)
+        val span = com.dialbird.app.plex.PlexPartSpan.resolve(resolvedItem, selected, positionForItem?.invoke(resolvedItem))
+        val targetPart = if (span == null) selected else resolvedItem.media.asSequence()
+            .flatMap { it.parts.asSequence() }.first { it.id == span.partId }
+        if (registerActiveSession && targetPart != null && targetPart.id > 0L) {
             val partDiffersFromPrimary = part != null && part.id > 0L && part.id != item.primaryPart?.id
             recordSelectedPart(resolvedItem.ratingKey, targetPart.id, explicit = partDiffersFromPrimary)
         }
         val (rememberedAudio, rememberedSub) = synchronized(transcodeSessionLock) {
             targetPart?.id?.takeIf { it > 0L }?.let { selectedStreamsByPartId[it] } ?: (null to null)
         }
-        val effAudio = selectedAudioStreamId ?: rememberedAudio
-        val effSub = selectedSubtitleStreamId ?: rememberedSub
-        val hasExplicitStreamChange = (selectedAudioStreamId != null && selectedAudioStreamId > 0L) ||
-            (selectedSubtitleStreamId != null && selectedSubtitleStreamId >= 0L)
+        val matcher = com.dialbird.app.PlexTrackMatcher
+        fun mapped(id: Long?, subtitles: Boolean): Long? {
+            if (id == null || id == 0L) return id
+            val source = previousPart ?: selected
+            if (source?.id == targetPart?.id) return id
+            val stream = source?.streams?.firstOrNull { it.id == id } ?: return null
+            val d = matcher.descriptor(stream)
+            return matcher.rematch(targetPart, com.dialbird.app.player.SavedTrackDescriptor(
+                language = d.language, label = d.label, channelCount = d.channelCount,
+                isForced = d.isForced, isHearingImpaired = d.isHearingImpaired,
+            ), subtitles)
+        }
+        val effAudio = mapped(selectedAudioStreamId, false) ?: rememberedAudio ?:
+            matcher.rematch(targetPart, savedTracks?.audio, false)
+        val effSub = if (automaticSubtitles) null else mapped(selectedSubtitleStreamId, true) ?: rememberedSub ?:
+            if (savedTracks?.subtitleMode == com.dialbird.app.player.SavedSubtitleMode.OFF) 0L
+            else matcher.rematch(targetPart, savedTracks?.subtitle, true)
+        val hasExplicitStreamChange = registerActiveSession && ((selectedAudioStreamId != null && selectedAudioStreamId > 0L) ||
+            (selectedSubtitleStreamId != null && selectedSubtitleStreamId >= 0L))
         if (hasExplicitStreamChange && targetPart != null && targetPart.id > 0L) {
             recordSelectedStreams(targetPart.id, selectedAudioStreamId, selectedSubtitleStreamId)
             withContext(ioDispatcher) {
@@ -2924,7 +3366,7 @@ class PlexController(
                         partId = targetPart.id,
                         audioStreamId = selectedAudioStreamId?.takeIf { it > 0L },
                         subtitleStreamId = selectedSubtitleStreamId?.takeIf { it >= 0L },
-                        allParts = true,
+                        allParts = false,
                         platform = plexPlatformName(),
                         platformVersion = plexPlatformVersion(),
                         device = plexDevice(),
@@ -2968,6 +3410,7 @@ class PlexController(
                 modeOverride = modeOverride,
                 selectedAudioStreamId = effAudio,
                 selectedSubtitleStreamId = effSub,
+                subtitlePolicy = ui.value.plexSubtitlePolicy,
                 canDirectPlay = canDirectPlay,
                 userUuid = cfg.activeHomeUserUuid.takeIf { it.isNotBlank() },
                 platform = plexPlatformName(),
@@ -3003,7 +3446,34 @@ class PlexController(
         } else {
             resolvedItem
         }
-        return finalItem to plan
+        return finalItem to plan.copy(partSpan = span, activePartId = targetPart?.id,
+            clientIdentifier = cfg.clientIdentifier, automaticSubtitles = automaticSubtitles)
+    }
+
+    /** Only the store may adopt a prepared session, after its profile and handoff checks. */
+    internal fun settlePlayback(plan: PlexPlaybackPlan, accept: Boolean, audioPick: Long?, subtitlePick: Long?) {
+        val next = if (!plan.isOffline && (plan.isDirectStream || plan.isTranscode)) {
+            ActiveTranscodeSession(plan.sessionIdentifier, plan.apiBaseUrl, plan.token, plan.clientIdentifier, plan.playbackId)
+        } else null
+        val retired = if (accept) replaceActiveTranscodeSession(next) else next
+        if (retired != null) scope.launch(ioDispatcher) { stopTranscodeSessionBestEffort(getOrCreateClient(), retired) }
+        if (!accept) return
+        rememberPlaybackId(plan.sessionIdentifier, plan.playbackId)
+        val partId = plan.activePartId ?: return
+        recordSelectedPart(plan.ratingKey, partId, explicit = false)
+        if (plan.automaticSubtitles) rememberLocalTrackChoice(partId, true, null)
+        if (audioPick != null || subtitlePick != null) {
+            recordSelectedStreams(partId, audioPick, subtitlePick)
+            if (plan.isOffline) return
+            val generation = plexSessionGen.get()
+            scope.launch(ioDispatcher) {
+                if (generation != plexSessionGen.get() || ui.value.plex.homeSessionLocked || !isPlexModuleEnabled()) return@launch
+                runSuspendCatching {
+                    getOrCreateClient().selectPartStreams(plan.apiBaseUrl, plan.token, plan.clientIdentifier,
+                        partId, audioPick, subtitlePick, allParts = false, platform = plexPlatformName())
+                }
+            }
+        }
     }
 
     // ---- Real-Time Timeline Heartbeat, 90% Scrobble & Conflict-Safe Offline Outbox ----
@@ -3169,7 +3639,7 @@ class PlexController(
                         stopTranscodeSessionBestEffort(plexClient, termTranscode)
                     }
                 }
-                plexHomeStale = true
+                homeRevision.incrementAndGet()
                 terminatedToastMessage = timelineResp.terminationText.ifBlank {
                     "Playback stopped by Plex server (code ${timelineResp.terminationCode ?: 0})"
                 }
@@ -3193,7 +3663,7 @@ class PlexController(
                         scrobbledSessions.iterator().let { it.next(); it.remove() }
                     }
                     scrobbledSessions.add(scrobbleKey)
-                    plexHomeStale = true
+                    homeRevision.incrementAndGet()
                     if (item.type.equals("episode", ignoreCase = true) || item.grandparentRatingKey.isNotBlank()) {
                         triggerEpisodeSmartSync = true
                     }
@@ -3208,7 +3678,7 @@ class PlexController(
                 }
             }
             if (normalizedState == "stopped") {
-                plexHomeStale = true
+                homeRevision.incrementAndGet()
             }
             if (triggerEpisodeSmartSync) {
                 onSmartDownloadSyncRequested?.invoke(cfg, ep.baseUrl, ep.tier)
@@ -3218,16 +3688,18 @@ class PlexController(
         val termMsg = terminatedToastMessage
         if (termMsg != null) {
             withContext(NonCancellable + mainImmediate) {
+                val local = playback.activeTarget as? ActivePlaybackTarget.PlexItemTarget
+                val cast = host.activeCastTarget as? ActivePlaybackTarget.PlexItemTarget
+                if (local?.plan?.sessionIdentifier != sessionIdentifier && cast?.plan?.sessionIdentifier != sessionIdentifier) return@withContext
                 showToast(termMsg)
-                if (host.activeCastTarget is ActivePlaybackTarget.PlexItemTarget) {
+                if (cast?.plan?.sessionIdentifier == sessionIdentifier) {
                     host.disconnectCast()
                 }
-                if (playback.activeTarget is ActivePlaybackTarget.PlexItemTarget) {
+                if (local?.plan?.sessionIdentifier == sessionIdentifier) {
                     playback.closeSinglePlayer()
                 }
+                stopTimelineHeartbeat()
             }
-            heartbeatJob?.cancel()
-            heartbeatJob = null
         }
     }
 
@@ -3354,7 +3826,7 @@ class PlexController(
             }
         }
         if (flushedCount > 0) {
-            plexHomeStale = true
+            homeRevision.incrementAndGet()
             onOutboxFlushed?.invoke()
             onSmartDownloadSyncRequested?.invoke(cfg, ep.baseUrl, ep.tier)
         }
@@ -3369,7 +3841,11 @@ class PlexController(
         positionMs: Long,
         fallbackBaseUrl: String = "",
     ) {
-        val dur = item.durationMs.takeIf { it > 0L } ?: item.primaryPart?.durationMs ?: 0L
+        val dur = when {
+            plan.partSpan != null -> plan.partSpan?.totalMs ?: 0L
+            !plan.isOffline && (item.primaryMedia?.parts?.size ?: 0) > 1 -> 0L
+            else -> item.durationMs.takeIf { it > 0L } ?: item.primaryPart?.durationMs ?: 0L
+        }
         val safePos = if (dur > 0L) positionMs.coerceIn(0L, dur) else positionMs.coerceAtLeast(0L)
         val thresholdPercent = ui.value.watchedThresholdPercent.coerceIn(75, 98)
         val scrobbleKey = plan.sessionIdentifier to item.ratingKey
@@ -3499,7 +3975,8 @@ class PlexController(
         plexSessionGen.incrementAndGet()
         plexBackgroundResumePosMs = PlaybackConstants.TIME_UNSET
         activeEndpoint = null
-        plexHomeStale = false
+        loadedHomeRevision.set(homeRevision.get())
+        homeLoadedAtMs.set(0L)
         platform.clearPlexArtworkAuth()
         if (prevTranscode != null && existingClient != null) {
             scope.launch(ioDispatcher) {
@@ -3535,7 +4012,7 @@ class PlexController(
     ): PendingShutdownStopSnapshot? {
         val activePlexTarget = (activeTarget as? ActivePlaybackTarget.PlexItemTarget)
             ?.takeIf { !isCasting }
-        val activePosMs = slot0PositionMs?.takeIf { it >= 0L }
+        val activePosMs = slot0PositionMs?.takeIf { it >= 0L }?.let { activePlexTarget?.plan?.partSpan?.titleTime(it) ?: it }
             ?: plexBackgroundResumePosMs.takeIf { it > 0L }
             ?: 0L
         val existingClient = plexClientInstance
@@ -3620,6 +4097,8 @@ class PlexController(
     }
 
     companion object {
+        private const val HOME_ACTIVITY_TTL_MS = 60_000L
+        private const val HISTORY_GRACE_MS = 250L
         const val DEFAULT_PIN_POLL_INTERVAL_MS = 2_000L
         const val DEFAULT_TIMELINE_HEARTBEAT_MS = 10_000L
         const val PIN_TIMEOUT_MS = 300_000L

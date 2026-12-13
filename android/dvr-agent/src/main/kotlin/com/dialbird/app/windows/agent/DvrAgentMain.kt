@@ -1,8 +1,11 @@
 package com.dialbird.app.windows.agent
 
+import com.dialbird.app.DialbirdBuildConstants
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.desktop.DesktopCredentialStore
+import com.dialbird.app.data.desktop.DesktopDiagnosticsLogging
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.DesktopPlatformPaths
 import com.dialbird.app.data.desktop.detectDesktopOs
@@ -49,22 +52,23 @@ private data class AgentProbeResult(
  * Headless Windows background DVR & LAN Companion entry point (`dialbird-dvr-agent.exe`).
  *
  * Modes:
- * - `--probe`: Fast health probe outputting JSON (including `version = "3.4.1"`) and exiting 0.
- * - `--version`: Prints agent version (`3.4.1`) and exits 0.
+ * - `--probe`: Fast health probe outputting JSON (including `version` = [DialbirdBuildConstants.VERSION_NAME]) and exiting 0.
+ * - `--version`: Prints agent version ([DialbirdBuildConstants.VERSION_NAME]) and exits 0.
  * - `--record <recordingId>`: Captures scheduled DVR recording directly into shared Room KMP WAL
  *   database + local/SMB NAS without spawning any GUI/AWT window.
  * - `--recover`: Recovers orphaned active captures and reschedules due recordings on Windows logon.
- * - `--daemon`: Runs background due-recording monitor + [LanDvrCompanionServer] TLS/mTLS server.
+ * - `--daemon`: Runs background due-recording monitor + [LanDvrCompanionServer] TLS/mTLS server, and evaluates
+ *   Auto-DVR rules every few hours so new airings keep getting scheduled while the GUI is closed.
  */
 fun main(args: Array<String>) {
-    val exitCode = DvrAgentRunner.runCli(args)
+    val exitCode = DvrAgentRunner.runCli(args, installDiagnosticsLogging = true)
     if (exitCode != 0) {
         exitProcess(exitCode)
     }
 }
 
 object DvrAgentRunner {
-    const val AGENT_VERSION = "3.4.1"
+    const val AGENT_VERSION = DialbirdBuildConstants.VERSION_NAME
     private val probeJson = Json {
         prettyPrint = false
         encodeDefaults = true
@@ -153,6 +157,14 @@ object DvrAgentRunner {
         args: Array<String>,
         defaultDataDir: File? = null,
         daemonStarter: ((WindowsPlatformPaths, Int, Boolean, Boolean) -> Unit)? = null,
+        installDiagnosticsLogging: Boolean = false,
+        /** Registers the vault's configured secrets for redaction/credential guards (production `main` does). */
+        registerConfiguredSecrets: Boolean = installDiagnosticsLogging,
+        /** Opens the shared credential vault (OS-keyed in production; tests substitute a local-key-file vault). */
+        vaultStoreFactory: (DesktopPlatformPaths) -> DesktopCredentialStore = { DesktopCredentialStore(it) },
+        configuredSecretsRegistration: (DesktopPlatformPaths, WindowsPlatformPaths) -> Unit = { desktop, win ->
+            AgentConfiguredSecretsRegistrar.forDesktopVault(desktop, WindowsPreferencesStore(win), vaultStoreFactory(desktop)).register()
+        },
     ): Int {
         val parsed = parseCliArgs(args) ?: run {
             System.err.println("Usage: dialbird-dvr-agent [--probe | --version | --record <id> | --recover | --daemon] [--data-dir <path>] [--port <port>]")
@@ -165,6 +177,43 @@ object DvrAgentRunner {
 
         val desktopPaths = DesktopPlatformPaths.detect(parsed.dataDir ?: defaultDataDir).ensureDirectories()
         val paths = WindowsPlatformPaths.detect(desktopPaths.rootDir).ensureDirectories()
+
+        // A duplicate `--daemon` is routine (at logon the MSIX StartupTask races the GUI's own launch, and the PID file
+        // only appears once the winner holds the lock). It must exit before it opens a second FileHandler on the live
+        // daemon's log family (JUL would fork a `.log.1` family) or decrypts the vault, so the instance lock comes first.
+        var daemonPaths: DaemonPaths? = null
+        var daemonLock: Closeable? = null
+        if (parsed.mode == AgentCliMode.DAEMON && daemonStarter == null) {
+            val resolved = resolveDaemonPaths(paths)
+            daemonLock = tryAcquireDaemonInstanceLock(resolved.windows) ?: run {
+                System.err.println(
+                    "Another Dialbird DVR agent daemon is already running for ${resolved.windows.rootDir.absolutePath}; exiting.",
+                )
+                return 0
+            }
+            daemonPaths = resolved
+        }
+        var lockHandedOff = false
+        try {
+            // The probe stays a fast, side-effect-free health check (no log files, no vault access).
+            if (parsed.mode != AgentCliMode.PROBE) {
+                if (installDiagnosticsLogging) {
+                    // The jpackage agent launcher has no console: persist stderr, SLF4J/JUL output and crashes.
+                    installAgentLogging(paths, parsed.mode)
+                }
+                if (registerConfiguredSecrets) {
+                    // Before any mode runs and can log a provider URL: the redactor must know the configured secrets.
+                    configuredSecretsRegistration(desktopPaths, paths)
+                }
+            }
+            if (daemonPaths != null && daemonLock != null) {
+                lockHandedOff = true
+                runDaemon(daemonPaths, daemonLock, parsed.port, parsed.allowLoopback, !parsed.noToasts, vaultStoreFactory)
+                return 0
+            }
+        } finally {
+            if (!lockHandedOff) runCatching { daemonLock?.close() }
+        }
 
         return when (parsed.mode) {
             AgentCliMode.PROBE -> {
@@ -206,11 +255,34 @@ object DvrAgentRunner {
                 0
             }
             AgentCliMode.DAEMON -> {
-                val starter = daemonStarter ?: ::runDaemon
-                starter(paths, parsed.port, parsed.allowLoopback, !parsed.noToasts)
+                // Production (no starter) already ran the daemon above, under the instance lock it took first.
+                daemonStarter?.invoke(paths, parsed.port, parsed.allowLoopback, !parsed.noToasts)
                 0
             }
             AgentCliMode.VERSION -> error("Handled above")
+        }
+    }
+
+    /**
+     * One log family per process role: the long-lived daemon writes `dvr-agent-daemon-<g>.log`, each worker
+     * `dvr-agent-worker-<mode>-<g>.log` with a smaller bounded rotation. A worker spawned while the daemon runs
+     * therefore never contends with the daemon's open FileHandler (JUL would otherwise fork `.log.1` copies).
+     */
+    internal fun agentLogBaseName(mode: AgentCliMode): String = when (mode) {
+        AgentCliMode.DAEMON -> DesktopDiagnosticsLogging.AGENT_DAEMON_LOG_BASE_NAME
+        else -> DesktopDiagnosticsLogging.agentWorkerLogBaseName(mode.name)
+    }
+
+    private fun installAgentLogging(paths: WindowsPlatformPaths, mode: AgentCliMode) {
+        if (mode == AgentCliMode.DAEMON) {
+            DesktopDiagnosticsLogging.install(paths.logsDir, agentLogBaseName(mode))
+        } else {
+            DesktopDiagnosticsLogging.install(
+                logsDir = paths.logsDir,
+                baseName = agentLogBaseName(mode),
+                limitBytes = DesktopDiagnosticsLogging.WORKER_LIMIT_BYTES,
+                fileCount = DesktopDiagnosticsLogging.WORKER_FILE_COUNT,
+            )
         }
     }
 
@@ -314,12 +386,9 @@ object DvrAgentRunner {
         }
     }
 
-    private fun runDaemon(
-        paths: WindowsPlatformPaths,
-        companionPort: Int,
-        allowLoopback: Boolean,
-        showToasts: Boolean,
-    ) {
+    internal class DaemonPaths(val desktop: DesktopPlatformPaths, val windows: WindowsPlatformPaths)
+
+    internal fun resolveDaemonPaths(paths: WindowsPlatformPaths): DaemonPaths {
         val desktopOs = detectDesktopOs()
         val desktopPaths = DesktopPlatformPaths.detect(paths.rootDir, osOverride = desktopOs).ensureDirectories()
         val effectivePaths = if (desktopOs == DesktopOs.WINDOWS) {
@@ -328,18 +397,29 @@ object DvrAgentRunner {
             // Keep rootDir aligned with cross-OS DesktopPlatformPaths (never invoking Windows-only DPAPI directly).
             WindowsPlatformPaths.detect(desktopPaths.rootDir).ensureDirectories()
         }
+        return DaemonPaths(desktopPaths, effectivePaths)
+    }
+
+    /** Runs the daemon under [daemonLock] (taken by [runCli] before logging), which it releases on every exit path. */
+    private fun runDaemon(
+        daemonPaths: DaemonPaths,
+        daemonLock: Closeable,
+        companionPort: Int,
+        allowLoopback: Boolean,
+        showToasts: Boolean,
+        vaultStoreFactory: (DesktopPlatformPaths) -> DesktopCredentialStore,
+    ) {
+        val desktopPaths = daemonPaths.desktop
+        val effectivePaths = daemonPaths.windows
         val prefs = WindowsPreferencesStore(effectivePaths)
         if (!ModuleGatingPolicy.isDvrModuleEnabledInPrefs(prefs)) {
             System.err.println("DVR module is disabled in preferences; DVR agent daemon will not bind LAN Companion or mDNS ports.")
+            runCatching { daemonLock.close() }
             return
         }
-        val daemonLock = tryAcquireDaemonInstanceLock(effectivePaths)
-        if (daemonLock == null) {
-            System.err.println(
-                "Another Dialbird DVR agent daemon is already running for ${effectivePaths.rootDir.absolutePath}; exiting.",
-            )
-            return
-        }
+
+        // Lets the GUI tell a live daemon apart without probing (and racing) the instance lock (D-21).
+        DesktopDvrAgentLauncher.writeDaemonPid(effectivePaths)
 
         val executor = WindowsDvrExecutor(paths = effectivePaths, allowLoopbackStreams = allowLoopback)
         val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
@@ -384,11 +464,37 @@ object DvrAgentRunner {
         } catch (t: Throwable) {
             scope.cancel()
             runCatching { daemonDb.close() }
+            DesktopDvrAgentLauncher.clearDaemonPid(effectivePaths)
             runCatching { daemonLock.close() }
             throw t
         }
+        val daemonCreds = vaultStoreFactory(desktopPaths)
+        // Keeps the redaction/credential-guard registry in step with sources the GUI edits while the daemon runs.
+        val secretsRegistrar = AgentConfiguredSecretsRegistrar.forDesktopVault(desktopPaths, prefs, daemonCreds)
+        secretsRegistrar.registerIfChanged()
+        val autoDvrScheduler = WindowsRecordingScheduler(
+            paths = effectivePaths,
+            prefs = prefs,
+            smbSecretStore = daemonCreds,
+            dbProvider = { daemonDb },
+        )
+        // D-22: keep the guide fresh while the GUI is closed so Auto-DVR keeps finding new airings.
+        val epgRefresher = DaemonEpgRefresher(
+            paths = effectivePaths,
+            prefs = prefs,
+            db = daemonDb,
+            secretProvider = daemonCreds,
+        )
+        val autoDvrEvaluator = DaemonAutoDvrEvaluator(
+            paths = effectivePaths,
+            prefs = prefs,
+            db = daemonDb,
+            scheduleFn = autoDvrScheduler::scheduleAutoDvrRecording,
+        )
 
         val inFlight = ConcurrentHashMap.newKeySet<String>()
+        // A capture started during a daemon guide refresh defers Dispatcharr catalog rebuilds, as in the GUI.
+        com.dialbird.app.data.ingest.SyncRepository.hasRunningRecordingsHook = { inFlight.isNotEmpty() }
         val activeJobs = ConcurrentHashMap<String, Job>()
         val shuttingDown = AtomicBoolean(false)
         val stopLatch = CountDownLatch(1)
@@ -403,8 +509,27 @@ object DvrAgentRunner {
         }, "dialbird-dvr-agent-shutdown")
         var hookRegistered = false
         var pollJob: Job? = null
+        var autoDvrJob: Job? = null
         try {
             hookRegistered = runCatching { Runtime.getRuntime().addShutdownHook(shutdownHook) }.isSuccess
+            autoDvrJob = scope.launch {
+                delay(DaemonAutoDvrEvaluator.INITIAL_DELAY_MS)
+                while (isActive && !shuttingDown.get()) {
+                    // Android PeriodicSyncWorker order: refresh the guide, then evaluate the rules against it.
+                    val refresh = runSuspendCatching { epgRefresher.refreshIfDue() }.getOrDefault(DaemonEpgRefresher.Outcome.FAILED)
+                    runSuspendCatching { autoDvrEvaluator.evaluateOnce() }.onFailure { err ->
+                        System.err.println("DVR daemon Auto-DVR evaluation failed: ${err.javaClass.simpleName}")
+                    }
+                    // A refresh deferred by an active capture is retried soon instead of a full interval later.
+                    delay(
+                        if (refresh == DaemonEpgRefresher.Outcome.BUSY) {
+                            DaemonAutoDvrEvaluator.BUSY_RETRY_MS
+                        } else {
+                            DaemonAutoDvrEvaluator.INTERVAL_MS
+                        },
+                    )
+                }
+            }
             pollJob = scope.launch {
                 while (isActive && !shuttingDown.get()) {
                     if (!ModuleGatingPolicy.isDvrModuleEnabledInPrefs(prefs)) {
@@ -412,6 +537,7 @@ object DvrAgentRunner {
                         break
                     }
                     try {
+                        secretsRegistrar.registerIfChanged()
                         val dueIds = executor.findDueScheduledIds(dbOverride = daemonDb)
                         for (id in dueIds) {
                             if (shuttingDown.get()) break
@@ -452,6 +578,7 @@ object DvrAgentRunner {
         } finally {
             val fromShutdownHook = shuttingDown.getAndSet(true)
             pollJob?.cancel()
+            autoDvrJob?.cancel()
             runBlocking {
                 withTimeoutOrNull(5_000L) {
                     handles.recoverJob.join()
@@ -464,7 +591,9 @@ object DvrAgentRunner {
             runCatching { handles.mdns.close() }
             runCatching { handles.companion.close() }
             scope.cancel()
+            runCatching { autoDvrScheduler.close() }
             runCatching { daemonDb.close() }
+            DesktopDvrAgentLauncher.clearDaemonPid(effectivePaths)
             runCatching { daemonLock.close() }
             mainCleanedUpLatch.countDown()
         }

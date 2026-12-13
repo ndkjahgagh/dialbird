@@ -21,7 +21,8 @@ class LanOnboardingCallbacks(
     val onConfigureJellyfin: suspend (String, String, String) -> String,
     val onConfigureSmb: suspend (WebSmbSubmission) -> String,
     val editorHandler: LanPlaylistEditorHandler?,
-    val editorHtmlProvider: () -> String,
+    /** Editor page HTML, or null when the platform does not bundle it (the `/editor` route then answers 404). */
+    val editorHtmlProvider: () -> String?,
 )
 
 /** What the LAN onboarding domain needs from DialbirdStore. Never called from construction. */

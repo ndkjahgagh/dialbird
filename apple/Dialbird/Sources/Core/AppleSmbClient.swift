@@ -76,7 +76,10 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
 
     func deleteRecordingResult(config: SmbDvrConfig, relativePath: String) -> SmbDeleteResult {
         #if canImport(AMSMB2)
-        return runSync {
+        return runSyncBounded(
+            timeoutSeconds: 18.0,
+            fallback: AppleResultFactories.shared.smbDeleteFailed(reason: "SMB delete timed out")
+        ) {
             do {
                 let (client, share) = try self.makeClient(config: config)
                 try await client.connectShare(name: share, encrypted: !config.allowUnencryptedSmb2Fallback)
@@ -138,7 +141,10 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
 
     func readTextFileResult(config: SmbDvrConfig, relativePath: String, maxBytes: Int32) -> SmbTextReadResult {
         #if canImport(AMSMB2)
-        return runSync {
+        return runSyncBounded(
+            timeoutSeconds: 18.0,
+            fallback: AppleResultFactories.shared.smbTextReadError()
+        ) {
             do {
                 let (client, share) = try self.makeClient(config: config)
                 try await client.connectShare(name: share, encrypted: !config.allowUnencryptedSmb2Fallback)
@@ -154,7 +160,7 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
 
     func writeTextFileAtomic(config: SmbDvrConfig, relativePath: String, content: String) -> Bool {
         #if canImport(AMSMB2)
-        return runSync {
+        return runSyncBounded(timeoutSeconds: 20.0, fallback: false) {
             do {
                 let (client, share) = try self.makeClient(config: config)
                 try await client.connectShare(name: share, encrypted: !config.allowUnencryptedSmb2Fallback)
@@ -178,25 +184,63 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
         let cleanLock = Self.cleanRelativePath(lockRelativePath)
         guard !cleanLock.isEmpty else { return false }
 
-        let host = config.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawHost = config.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = AppleNetworkAddressPolicy.stripBrackets(rawHost)
         let share = Self.cleanShare(config.share)
-        guard !host.isEmpty, !share.isEmpty else { return false }
+        guard !host.isEmpty,
+              !share.isEmpty,
+              AppleNetworkAddressPolicy.validatedLanHostForUrl(host, allowLoopback: true) != nil,
+              SmbRecordingStorage.shared.isAllowedLanSmbHost(host: host) else {
+            return false
+        }
         let credentials = Self.normalizeSmbCredentials(
             username: config.username,
             password: config.password,
             domain: config.domain
         )
-        let acquired = runSync {
-            await AppleSmbExclusiveIndexConnection.open(
-                host: host,
-                share: share,
-                user: credentials.user,
-                password: credentials.password,
-                domain: credentials.domain,
-                requireEncryption: !config.allowUnencryptedSmb2Fallback,
-                path: cleanLock,
-                maxAttempts: Int(maxAttempts)
-            )
+        let openTimeoutSec = TimeInterval(max(18, min(60, 16 + Int(max(1, maxAttempts)))))
+        let claimLock = NSLock()
+        var callerTimedOut = false
+        var openedConnection: AppleSmbExclusiveIndexConnection?
+        let semaphore = DispatchSemaphore(value: 0)
+        syncWorkQueue.async {
+            Task.detached(priority: .userInitiated) {
+                let conn = await AppleSmbExclusiveIndexConnection.open(
+                    host: host,
+                    share: share,
+                    user: credentials.user,
+                    password: credentials.password,
+                    domain: credentials.domain,
+                    requireEncryption: !config.allowUnencryptedSmb2Fallback,
+                    path: cleanLock,
+                    maxAttempts: Int(maxAttempts)
+                )
+                claimLock.lock()
+                if callerTimedOut {
+                    claimLock.unlock()
+                    conn?.close()
+                } else {
+                    openedConnection = conn
+                    claimLock.unlock()
+                }
+                semaphore.signal()
+            }
+        }
+        let waitRes = semaphore.wait(timeout: .now() + openTimeoutSec)
+        claimLock.lock()
+        let acquired: AppleSmbExclusiveIndexConnection?
+        if waitRes == .timedOut {
+            callerTimedOut = true
+            acquired = openedConnection
+            openedConnection = nil
+        } else {
+            acquired = openedConnection
+            openedConnection = nil
+        }
+        claimLock.unlock()
+        if waitRes == .timedOut {
+            acquired?.close()
+            return false
         }
         guard let connection = acquired else { return false }
         defer { connection.close() }
@@ -451,12 +495,32 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
     }
 
     fileprivate func makeClient(config: SmbDvrConfig, timeoutSeconds: TimeInterval = 15.0) throws -> (SMB2Manager, String) {
-        let host = config.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawHost = config.host.trimmingCharacters(in: .whitespacesAndNewlines)
         let share = Self.cleanShare(config.share)
-        let formattedHost = (host.contains(":") && !host.hasPrefix("[")) ? "[\(host)]" : host
-        guard !host.isEmpty, !share.isEmpty,
-              let url = URL(string: "smb://\(formattedHost)") else {
-            throw NSError(domain: "AppleSmbClient", code: -2, userInfo: [NSLocalizedDescriptionKey: "Invalid SMB host or share"])
+        guard !rawHost.isEmpty,
+              !share.isEmpty,
+              !AppleNetworkAddressPolicy.hasControlOrInjectionChars(rawHost),
+              !rawHost.contains("@"),
+              !rawHost.contains("/"),
+              !rawHost.contains("?"),
+              !rawHost.contains("#"),
+              let urlHost = AppleNetworkAddressPolicy.validatedLanHostForUrl(rawHost, allowLoopback: true) else {
+            throw NSError(domain: "AppleSmbClient", code: -2, userInfo: [NSLocalizedDescriptionKey: "Invalid or non-LAN SMB host or share"])
+        }
+        let cleanHost = AppleNetworkAddressPolicy.stripBrackets(rawHost)
+        guard SmbRecordingStorage.shared.isAllowedLanSmbHost(host: cleanHost) else {
+            throw NSError(domain: "AppleSmbClient", code: -2, userInfo: [NSLocalizedDescriptionKey: "SMB host is not an allowed private LAN address"])
+        }
+        guard let comps = URLComponents(string: "smb://\(urlHost)"),
+              comps.scheme == "smb",
+              comps.user == nil,
+              comps.password == nil,
+              comps.port == nil,
+              comps.path.isEmpty,
+              comps.query == nil,
+              comps.fragment == nil,
+              let url = comps.url else {
+            throw NSError(domain: "AppleSmbClient", code: -2, userInfo: [NSLocalizedDescriptionKey: "Invalid SMB host URL"])
         }
         let creds = Self.normalizeSmbCredentials(
             username: config.username,
@@ -488,26 +552,13 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
         }
     }
 
-    fileprivate func runSync<T>(_ work: @escaping () async -> T) -> T {
-        let semaphore = DispatchSemaphore(value: 0)
-        var output: T!
-        syncWorkQueue.async {
-            Task.detached(priority: .userInitiated) {
-                output = await work()
-                semaphore.signal()
-            }
-        }
-        semaphore.wait()
-        return output
-    }
-
     fileprivate func runSyncBounded<T>(
         timeoutSeconds: TimeInterval,
         fallback: T,
         _ work: @escaping () async -> T
     ) -> T {
         let semaphore = DispatchSemaphore(value: 0)
-        let box = SmbLockedBox<T>()
+        let box = LockedBox<T>()
         syncWorkQueue.async {
             Task.detached(priority: .userInitiated) {
                 let res = await work()
@@ -737,7 +788,10 @@ private final class AppleSmbIndexSession: NSObject, SmbIndexSession {
     func readTextFileResult(cleanPath: String, maxBytes: Int32) -> SmbTextReadResult {
         operations.lock()
         defer { operations.unlock() }
-        return owner.runSync {
+        return owner.runSyncBounded(
+            timeoutSeconds: 18.0,
+            fallback: AppleResultFactories.shared.smbTextReadError()
+        ) {
             await AppleSmbClient.readTextFileWithOps(ops: self.ops, cleanPath: cleanPath, maxBytes: Int(maxBytes))
         }
     }
@@ -745,29 +799,12 @@ private final class AppleSmbIndexSession: NSObject, SmbIndexSession {
     func writeTextFileAtomic(cleanPath: String, content: String) -> Bool {
         operations.lock()
         defer { operations.unlock() }
-        return owner.runSync {
+        return owner.runSyncBounded(timeoutSeconds: 20.0, fallback: false) {
             await AppleSmbClient.writeTextAtomicWithOps(ops: self.ops, cleanPath: cleanPath, content: content)
         }
     }
 }
 #endif
-
-private final class SmbLockedBox<T> {
-    private let lock = NSLock()
-    private var value: T?
-
-    func set(_ newValue: T) {
-        lock.lock()
-        value = newValue
-        lock.unlock()
-    }
-
-    func get() -> T? {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
-    }
-}
 
 /// Bounded in-flight staging buffer enforcing flush threshold & hard memory ceiling for SMB proxy streaming.
 struct SmbProxyChunkBuffer {
@@ -823,6 +860,8 @@ struct SmbProxyChunkBuffer {
 private final class SmbLoopbackStreamProxy {
     static let maxRegisteredRoutes = 16
     static let maxConcurrentStreams = 6
+    private static let maxHeaderBytes = 16 * 1024
+    private static let headerReadTimeoutSeconds: TimeInterval = 5.0
 
     private weak var smbClient: AppleSmbClient?
     private var listener: NWListener?
@@ -832,43 +871,68 @@ private final class SmbLoopbackStreamProxy {
     private var targets: [String: (config: SmbDvrConfig, cleanPath: String)] = [:]
     private var targetOrder: [String] = []
     private var activeStreams: Int = 0
-    private let lock = NSLock()
+    private let readyCondition = NSCondition()
 
     init(smbClient: AppleSmbClient) {
         self.smbClient = smbClient
     }
 
     func start() {
-        guard listener == nil else { return }
+        readyCondition.lock()
+        if listener != nil {
+            readyCondition.unlock()
+            return
+        }
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-        guard let nwListener = try? NWListener(using: params) else { return }
-        nwListener.stateUpdateHandler = { [weak self] state in
-            if case .ready = state, let actual = nwListener.port?.rawValue {
-                self?.lock.lock()
-                self?.port = actual
-                self?.lock.unlock()
+        guard let nwListener = try? NWListener(using: params) else {
+            readyCondition.unlock()
+            return
+        }
+        listener = nwListener
+        port = 0
+        readyCondition.unlock()
+
+        nwListener.stateUpdateHandler = { [weak self, weak nwListener] state in
+            guard let self, let nwListener else { return }
+            switch state {
+            case .ready:
+                if let actual = nwListener.port?.rawValue {
+                    self.readyCondition.lock()
+                    if self.listener === nwListener {
+                        self.port = actual
+                        self.readyCondition.broadcast()
+                    }
+                    self.readyCondition.unlock()
+                }
+            case .failed, .cancelled:
+                self.readyCondition.lock()
+                if self.listener === nwListener {
+                    self.listener = nil
+                    self.port = 0
+                    self.readyCondition.broadcast()
+                }
+                self.readyCondition.unlock()
+            default:
+                break
             }
         }
         nwListener.newConnectionHandler = { [weak self] conn in
             self?.handleConnection(conn)
         }
-        listener = nwListener
         nwListener.start(queue: queue)
     }
 
     func registerStreamUrl(config: SmbDvrConfig, cleanRelativePath: String) -> String? {
-        for _ in 0..<20 {
-            lock.lock()
-            let p = port
-            lock.unlock()
-            if p != 0 { break }
-            Thread.sleep(forTimeInterval: 0.025)
+        start()
+        readyCondition.lock()
+        let deadline = Date().addingTimeInterval(0.75)
+        while port == 0 && listener != nil && Date() < deadline {
+            readyCondition.wait(until: deadline)
         }
-        lock.lock()
         let p = port
         guard p != 0 else {
-            lock.unlock()
+            readyCondition.unlock()
             return nil
         }
         let id = UUID().uuidString.replacingOccurrences(of: "-", with: "")
@@ -879,7 +943,7 @@ private final class SmbLoopbackStreamProxy {
         }
         targets[key] = (config, cleanRelativePath)
         targetOrder.append(key)
-        lock.unlock()
+        readyCondition.unlock()
         let ext = (cleanRelativePath as NSString).pathExtension.lowercased()
         let safeExt = ext.isEmpty || ext.contains("/") ? "ts" : ext
         return "http://127.0.0.1:\(p)/\(key)/stream.\(safeExt)"
@@ -890,28 +954,28 @@ private final class SmbLoopbackStreamProxy {
         let comps = url.path.split(separator: "/").map(String.init)
         guard comps.count >= 2 else { return }
         let key = "\(comps[0])/\(comps[1])"
-        lock.lock()
+        readyCondition.lock()
         targets.removeValue(forKey: key)
         targetOrder.removeAll { $0 == key }
-        lock.unlock()
+        readyCondition.unlock()
     }
 
     private func tryAcquireStreamSlot() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        readyCondition.lock()
+        defer { readyCondition.unlock() }
         guard activeStreams < Self.maxConcurrentStreams else { return false }
         activeStreams += 1
         return true
     }
 
     private func releaseStreamSlot() {
-        lock.lock()
+        readyCondition.lock()
         activeStreams = max(0, activeStreams - 1)
-        lock.unlock()
+        readyCondition.unlock()
     }
 
     private func handleConnection(_ conn: NWConnection) {
-        let taskBox = SmbLockedBox<Task<Void, Never>>()
+        let taskBox = LockedBox<Task<Void, Never>>()
         conn.stateUpdateHandler = { state in
             switch state {
             case .cancelled, .failed:
@@ -921,54 +985,119 @@ private final class SmbLoopbackStreamProxy {
             }
         }
         conn.start(queue: queue)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, _, _ in
-            guard let self, let data, let raw = String(data: data, encoding: .utf8) else {
-                conn.cancel()
-                return
-            }
-            let lines = raw.components(separatedBy: "\r\n")
-            guard let requestLine = lines.first?.split(separator: " "), requestLine.count >= 2 else {
-                conn.cancel()
-                return
-            }
-            let method = String(requestLine[0]).uppercased()
-            let reqPath = String(requestLine[1]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let comps = reqPath.split(separator: "/").map(String.init)
-            let key = comps.count >= 2 ? "\(comps[0])/\(comps[1])" : reqPath
-            self.lock.lock()
-            let entry = self.targets[key]
-            self.lock.unlock()
-
-            guard let entry, (method == "GET" || method == "HEAD") else {
-                let status = entry == nil ? "404 Not Found" : "405 Method Not Allowed"
-                conn.send(content: Data("HTTP/1.1 \(status)\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in
-                    conn.cancel()
-                })
-                return
-            }
-            guard self.tryAcquireStreamSlot() else {
-                let busy = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\n\r\n"
-                conn.send(content: Data(busy.utf8), completion: .contentProcessed { _ in
-                    conn.cancel()
-                })
-                return
-            }
-            let rangeHeader = lines.first(where: { $0.lowercased().hasPrefix("range:") })?
-                .split(separator: ":", maxSplits: 1)
-                .last?
-                .trimmingCharacters(in: .whitespaces)
-            let streamTask = Task.detached(priority: .userInitiated) {
-                defer { self.releaseStreamSlot() }
-                await self.streamFromSmb(
-                    conn: conn,
-                    method: method,
-                    config: entry.config,
-                    cleanPath: entry.cleanPath,
-                    rangeHeader: rangeHeader
-                )
-            }
-            taskBox.set(streamTask)
+        var headerBuf = Data()
+        let finishedBox = LockedBox<Bool>(false)
+        let headerTimeout = DispatchWorkItem { [weak conn] in
+            guard finishedBox.get() != true else { return }
+            finishedBox.set(true)
+            conn?.cancel()
         }
+        queue.asyncAfter(deadline: .now() + Self.headerReadTimeoutSeconds, execute: headerTimeout)
+
+        func readMoreHeaders() {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, error in
+                guard let self else {
+                    headerTimeout.cancel()
+                    conn.cancel()
+                    return
+                }
+                if finishedBox.get() == true { return }
+                if let error {
+                    _ = error
+                    finishedBox.set(true)
+                    headerTimeout.cancel()
+                    conn.cancel()
+                    return
+                }
+                if let data, !data.isEmpty {
+                    headerBuf.append(data)
+                }
+                if headerBuf.count > Self.maxHeaderBytes {
+                    finishedBox.set(true)
+                    headerTimeout.cancel()
+                    let resp = "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n"
+                    conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                    return
+                }
+                let headerEndMarker = Data("\r\n\r\n".utf8)
+                if headerBuf.range(of: headerEndMarker) == nil {
+                    if isComplete {
+                        finishedBox.set(true)
+                        headerTimeout.cancel()
+                        conn.cancel()
+                        return
+                    }
+                    readMoreHeaders()
+                    return
+                }
+                finishedBox.set(true)
+                headerTimeout.cancel()
+                self.dispatchParsedRequest(conn: conn, headerData: headerBuf, taskBox: taskBox)
+            }
+        }
+        readMoreHeaders()
+    }
+
+    private func dispatchParsedRequest(
+        conn: NWConnection,
+        headerData: Data,
+        taskBox: LockedBox<Task<Void, Never>>
+    ) {
+        guard let raw = String(data: headerData, encoding: .utf8) else {
+            conn.cancel()
+            return
+        }
+        let headerBlock = raw.components(separatedBy: "\r\n\r\n").first ?? raw
+        let lines = headerBlock.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first?.split(separator: " "), requestLine.count >= 2 else {
+            conn.cancel()
+            return
+        }
+        let method = String(requestLine[0]).uppercased()
+        let rawTarget = String(requestLine[1])
+        let pathOnly = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawTarget
+        let reqPath = pathOnly.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let comps = reqPath.split(separator: "/").map(String.init)
+        guard comps.count >= 2, AppleNetworkAddressPolicy.constantTimeEqual(comps[0], token) else {
+            conn.send(content: Data("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+            return
+        }
+        let key = "\(token)/\(comps[1])"
+        readyCondition.lock()
+        let entry = targets[key]
+        readyCondition.unlock()
+
+        guard let entry, (method == "GET" || method == "HEAD") else {
+            let status = entry == nil ? "404 Not Found" : "405 Method Not Allowed"
+            conn.send(content: Data("HTTP/1.1 \(status)\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+            return
+        }
+        guard tryAcquireStreamSlot() else {
+            let busy = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\n\r\n"
+            conn.send(content: Data(busy.utf8), completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+            return
+        }
+        let rangeHeader = lines.dropFirst().first(where: { $0.lowercased().hasPrefix("range:") })?
+            .split(separator: ":", maxSplits: 1)
+            .last?
+            .trimmingCharacters(in: .whitespaces)
+        let streamTask = Task.detached(priority: .userInitiated) {
+            defer { self.releaseStreamSlot() }
+            await self.streamFromSmb(
+                conn: conn,
+                method: method,
+                config: entry.config,
+                cleanPath: entry.cleanPath,
+                rangeHeader: rangeHeader
+            )
+        }
+        taskBox.set(streamTask)
     }
 
     private func streamFromSmb(
@@ -982,6 +1111,7 @@ private final class SmbLoopbackStreamProxy {
             conn.cancel()
             return
         }
+        var headersSent = false
         do {
             let (client, share) = try smbClient.makeClient(config: config, timeoutSeconds: 15.0)
             try await client.connectShare(name: share, encrypted: !config.allowUnencryptedSmb2Fallback)
@@ -994,6 +1124,7 @@ private final class SmbLoopbackStreamProxy {
 
             if let rangeHeader, let parsed = ApplePlexSmbPathHelper.parseHttpByteRange(rangeHeader, fileSize: fileSize) {
                 if parsed.start >= fileSize && fileSize > 0 {
+                    headersSent = true
                     let hdr = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(fileSize)\r\nConnection: close\r\n\r\n"
                     conn.send(content: Data(hdr.utf8), completion: .contentProcessed { _ in conn.cancel() })
                     return
@@ -1014,6 +1145,7 @@ private final class SmbLoopbackStreamProxy {
             }
             hdr += "Connection: close\r\n\r\n"
 
+            headersSent = true
             try await Self.sendAsync(conn: conn, data: Data(hdr.utf8))
             if method == "HEAD" || contentLength == 0 {
                 conn.cancel()
@@ -1044,10 +1176,15 @@ private final class SmbLoopbackStreamProxy {
             }
             conn.cancel()
         } catch {
-            let errHdr = "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"
-            conn.send(content: Data(errHdr.utf8), completion: .contentProcessed { _ in
+            if !headersSent {
+                let errHdr = "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"
+                conn.send(content: Data(errHdr.utf8), completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
+            } else {
+                // Never inject a raw HTTP 502 status line into an already-streaming media body.
                 conn.cancel()
-            })
+            }
         }
     }
 

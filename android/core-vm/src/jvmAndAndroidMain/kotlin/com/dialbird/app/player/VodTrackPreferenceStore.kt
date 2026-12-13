@@ -1,6 +1,5 @@
 package com.dialbird.app.player
 
-import android.content.Context
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -25,12 +24,50 @@ internal object AtomicJsonFileWriter {
             target.parentFile?.mkdirs()
             val tmp = File(target.parentFile, "${target.name}.tmp")
             tmp.writeText(encoded, Charsets.UTF_8)
-            if (!tmp.renameTo(target)) {
+            // File.renameTo never replaces an existing target on Windows (desktop host), so prefer an
+            // atomic NIO replace and only fall back to an in-place rewrite when the filesystem refuses it.
+            val moved = runCatching {
+                java.nio.file.Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                )
+            }.isSuccess || tmp.renameTo(target)
+            if (!moved) {
                 target.writeText(encoded, Charsets.UTF_8)
                 tmp.delete()
             }
         }
     }
+}
+
+/**
+ * Access-ordered LRU map of at most [maxEntries] string keys. Composition rather than an anonymous
+ * `LinkedHashMap.removeEldestEntry` subclass, which the KMP (jvm + android) IR backend cannot compile.
+ */
+internal class BoundedLruMap<V>(private val maxEntries: Int) {
+    private val map = java.util.LinkedHashMap<String, V>(64, 0.75f, true)
+
+    operator fun get(key: String): V? = map[key]
+
+    operator fun set(key: String, value: V) {
+        map[key] = value
+        while (map.size > maxEntries) {
+            val eldest = map.keys.iterator().next()
+            map.remove(eldest)
+        }
+    }
+
+    fun remove(key: String): V? = map.remove(key)
+    fun clear() = map.clear()
+    fun isNotEmpty(): Boolean = map.isNotEmpty()
+    val keys: MutableSet<String> get() = map.keys
+    val values: MutableCollection<V> get() = map.values
+    val entries: MutableSet<MutableMap.MutableEntry<String, V>> get() = map.entries
+
+    /** Insertion-ordered (eldest first) defensive copy. */
+    fun toMap(): Map<String, V> = java.util.LinkedHashMap(map)
 }
 
 @Serializable
@@ -45,27 +82,16 @@ data class VodCaptionOffsetEntry(
  * audio, subtitle track, and per-VOD caption delay preferences across VOD items, Jellyfin series,
  * and replays/catch-up.
  */
-class VodTrackPreferenceStore private constructor(
-    private val storageFile: File?,
-    private val asyncPersist: Boolean,
+class VodTrackPreferenceStore(
+    private val storageFile: File? = null,
+    /** Persist on a background writer thread (production hosts); tests write synchronously. */
+    private val asyncPersist: Boolean = false,
 ) {
-    constructor(storageFile: File? = null) : this(storageFile, asyncPersist = false)
-
-    constructor(context: Context) : this(
-        storageFile = File(context.applicationContext.filesDir, FILE_NAME),
-        asyncPersist = true,
-    )
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val lock = Any()
-    private val entries = object : LinkedHashMap<String, VodTrackPreferenceEntry>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, VodTrackPreferenceEntry>?): Boolean =
-            size > MAX_ENTRIES
-    }
-    private val captionOffsets = object : LinkedHashMap<String, VodCaptionOffsetEntry>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, VodCaptionOffsetEntry>?): Boolean =
-            size > MAX_ENTRIES
-    }
+    private val entries = BoundedLruMap<VodTrackPreferenceEntry>(MAX_ENTRIES)
+    private val captionOffsets = BoundedLruMap<VodCaptionOffsetEntry>(MAX_ENTRIES)
 
     @Volatile
     private var loaded = false
@@ -173,10 +199,22 @@ class VodTrackPreferenceStore private constructor(
                         label = option.rawLabel.ifBlank { option.label }.trim(),
                         channelCount = 0,
                         mimeType = option.mimeType.trim(),
+                        isForced = option.isForced,
+                        isHearingImpaired = option.isHearingImpaired,
                     ),
                     updatedAtMs = nowMs,
                 )
             }
+            persistLocked()
+        }
+    }
+
+    fun resetSubtitle(scopeKey: String) {
+        synchronized(lock) {
+            ensureLoadedLocked(System.currentTimeMillis())
+            val previous = entries[scopeKey] ?: return
+            if (previous.audio == null) entries.remove(scopeKey)
+            else entries[scopeKey] = previous.copy(subtitleMode = SavedSubtitleMode.UNSET, subtitle = null)
             persistLocked()
         }
     }

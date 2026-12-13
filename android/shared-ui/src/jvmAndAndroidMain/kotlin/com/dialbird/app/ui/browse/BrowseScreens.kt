@@ -153,7 +153,7 @@ fun FavoritesScreen(
     var reorderMode by remember { mutableStateOf(false) }
     var reorderFocusTarget by remember { mutableStateOf<Pair<String, Int>?>(null) }
     val reorderFocusRequester = remember { FocusRequester() }
-    var contextChannel by remember { mutableStateOf<ChannelEntity?>(null) }
+    var contextChannel by remember(state.activeProfile.id) { mutableStateOf<ChannelEntity?>(null) }
     val listState = rememberLazyListState()
     androidx.compose.runtime.LaunchedEffect(state.isMutationRestricted, state.visibleChannels) {
         val cId = contextChannel?.channelId ?: return@LaunchedEffect
@@ -543,6 +543,10 @@ fun FavoritesScreen(
             onAssignCustomGroup = if (restricted) null else ({ customGroup -> viewModel.assignChannelCustomGroup(ch.channelId, customGroup) }),
             onSearchEpgChannels = if (restricted) null else ({ query -> viewModel.searchEpgChannels(query) }),
             backupCandidates = if (restricted) emptyList() else state.allEnabledChannels,
+            backupSources = if (restricted) emptyList() else state.sources,
+            grouping = state.channelGrouping,
+            onEditGrouping = if (restricted || state.channelGroupingProfileId != state.activeProfile.id) null
+                else ({ edit -> viewModel.editChannelGrouping(state.activeProfile.id, edit) }),
             onSetBackupChannelId = if (restricted) null else ({ backupId -> viewModel.setChannelBackupChannelId(ch.channelId, backupId) }),
             onCastChannel = if (!restricted && !state.effectiveParentRules.restricted && !state.isTvDevice && state.cast.isSupported && castChannel != null) ({ castChannel(ch) }) else null,
             onOpenExternal = if (restricted || state.effectiveParentRules.restricted) null else ({ platformUi.openChannelInExternalPlayer(viewModel, ch) }),
@@ -566,7 +570,7 @@ fun AllChannelsScreen(
     val launchVoice = LocalLaunchVoiceSearch.current
     var showGroupsDialog by remember { mutableStateOf(false) }
     var reorderGroupName by remember { mutableStateOf<String?>(null) }
-    var contextChannel by remember { mutableStateOf<ChannelEntity?>(null) }
+    var contextChannel by remember(state.activeProfile.id) { mutableStateOf<ChannelEntity?>(null) }
     var selectedEpgHit by remember { mutableStateOf<Pair<ChannelEntity, EpgProgramEntity>?>(null) }
     var recordingEpgHit by remember { mutableStateOf<Pair<ChannelEntity, EpgProgramEntity>?>(null) }
     var searchEditTrigger by remember { mutableIntStateOf(0) }
@@ -1075,6 +1079,10 @@ fun AllChannelsScreen(
             onAssignCustomGroup = if (restricted) null else ({ customGroup -> viewModel.assignChannelCustomGroup(ch.channelId, customGroup) }),
             onSearchEpgChannels = if (restricted) null else ({ query -> viewModel.searchEpgChannels(query) }),
             backupCandidates = if (restricted) emptyList() else state.allEnabledChannels,
+            backupSources = if (restricted) emptyList() else state.sources,
+            grouping = state.channelGrouping,
+            onEditGrouping = if (restricted || state.channelGroupingProfileId != state.activeProfile.id) null
+                else ({ edit -> viewModel.editChannelGrouping(state.activeProfile.id, edit) }),
             onSetBackupChannelId = if (restricted) null else ({ backupId -> viewModel.setChannelBackupChannelId(ch.channelId, backupId) }),
             onCastChannel = if (!restricted && !state.effectiveParentRules.restricted && !state.isTvDevice && state.cast.isSupported && castChannel != null) ({ castChannel(ch) }) else null,
             onOpenExternal = if (restricted || state.effectiveParentRules.restricted) null else ({ platformUi.openChannelInExternalPlayer(viewModel, ch) }),

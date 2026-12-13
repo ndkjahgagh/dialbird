@@ -1,0 +1,34 @@
+<resources>
+    <string name="provider_health_title">État du fournisseur</string>
+    <string name="provider_health_fallback">Fournisseur</string>
+    <string name="provider_health_hint">Session en cours. Les tests ne lancent aucun flux. Capacité d’enregistrement de cet appareil.</string>
+    <string name="provider_health_run">Tester le fournisseur</string>
+    <string name="provider_health_checking">Test en cours…</string>
+    <string name="provider_health_active">Compte actif</string>
+    <string name="provider_health_inactive">Compte inactif ou refusé</string>
+    <string name="provider_health_playlist">En-tête de liste reçu</string>
+    <string name="provider_health_failed">Échec du test</string>
+    <string name="provider_health_timeout">Délai dépassé</string>
+    <string name="provider_health_unsupported">Test indisponible</string>
+    <string name="provider_health_none">Aucune mesure du direct</string>
+    <string name="provider_health_reliability">Démarrages stables</string>
+    <string name="provider_health_picture">Délai médian avant image</string>
+    <string name="provider_health_stalls">Images figées</string>
+    <string name="provider_health_refusals">Erreurs d’accès ou de limite</string>
+    <string name="provider_health_other">Autres échecs</string>
+    <string name="provider_health_free">Créneau d’enregistrement libre</string>
+    <string name="provider_health_pause">L’enregistrement mettrait la lecture en pause</string>
+    <string name="provider_health_full">Limite d’enregistrement atteinte</string>
+    <string name="provider_health_recording">Enregistrement en cours</string>
+    <string name="provider_health_scheduled">Planifiés</string>
+    <string name="provider_health_channels">Chaînes synchronisées</string>
+    <string name="provider_health_programs">Programmes du guide</string>
+    <string name="provider_health_sync_error">Erreurs lors de la synchronisation</string>
+    <string name="provider_health_latest">Flux récents · plus récent en premier</string>
+    <string name="provider_health_rendered">Image affichée</string>
+    <string name="provider_health_interrupted">Flux terminé</string>
+    <string name="provider_health_stalled">Image figée</string>
+    <string name="provider_health_refused">Accès refusé</string>
+    <string name="provider_health_busy">Limite de connexions</string>
+    <string name="provider_health_unavailable">Flux indisponible</string>
+</resources>

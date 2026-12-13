@@ -77,7 +77,7 @@ interface PlaylistSourceDao {
     @Query("UPDATE playlist_sources SET providerConnectionLimit = :allowed, maxConnections = :effective WHERE id = :id")
     suspend fun saveVerifiedLimit(id: String, allowed: Int, effective: Int)
 
-    /** Forget a previously verified limit (e.g. Dispatcharr reports only an aggregate TunerCount). */
+    /** Replace a previously inferred limit with the source's current policy. */
     @Query("UPDATE playlist_sources SET providerConnectionLimit = NULL, maxConnections = :effective WHERE id = :id")
     suspend fun clearVerifiedLimit(id: String, effective: Int)
 
@@ -107,6 +107,22 @@ interface PlaylistSourceDao {
         epgEtag: String = "",
         epgLastModified: String = "",
         serverTimezone: String = "",
+    )
+
+    /** A guide refresh may finish after a change to the source's connection policy. */
+    @Query(
+        "UPDATE playlist_sources SET lastSyncEpochSec = :epochSec, lastSyncChannelCount = :channelCount, " +
+            "lastSyncEpgCount = :epgCount, lastSyncError = :error, epgEtag = :epgEtag, " +
+            "epgLastModified = :epgLastModified WHERE id = :id"
+    )
+    suspend fun updateGuideMeta(
+        id: String,
+        epochSec: Long,
+        channelCount: Int,
+        epgCount: Int,
+        error: String,
+        epgEtag: String,
+        epgLastModified: String,
     )
 
     @Query("UPDATE playlist_sources SET lastSyncError = :error WHERE id = :id")
@@ -822,21 +838,51 @@ interface EpgProgramDao {
     @Query("UPDATE epg_programs SET sourceId = :liveSourceId WHERE sourceId = :stagingSourceId")
     suspend fun promoteStagingPrograms(stagingSourceId: String, liveSourceId: String)
 
-    @Query(
-        "INSERT INTO epg_programs (sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup) " +
-            "SELECT :stagingSourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup " +
-            "FROM epg_programs AS previous WHERE previous.sourceId = :liveSourceId " +
-            "AND previous.endEpochSec > :winStart AND previous.startEpochSec < :winEnd " +
-            "AND NOT EXISTS (SELECT 1 FROM epg_programs AS refreshed WHERE refreshed.sourceId = :stagingSourceId " +
-            "AND refreshed.tvgIdLower = previous.tvgIdLower AND refreshed.startEpochSec = previous.startEpochSec " +
-            "AND refreshed.endEpochSec = previous.endEpochSec AND refreshed.title = previous.title)"
-    )
-    suspend fun preserveUnrefreshedPrograms(
+    // The first configured successful feed owns a competing slot. A later feed can fill its gaps.
+    @Query("""
+        DELETE FROM epg_programs WHERE sourceId = :feedStagingId AND EXISTS (
+            SELECT 1 FROM epg_programs AS earlier INDEXED BY index_epg_programs_tvgIdLower_startEpochSec_endEpochSec
+            WHERE earlier.sourceId = :stagingId AND earlier.tvgIdLower = epg_programs.tvgIdLower
+              AND earlier.startEpochSec < epg_programs.endEpochSec AND earlier.endEpochSec > epg_programs.startEpochSec
+        )
+    """)
+    suspend fun removeLowerPriorityListings(feedStagingId: String, stagingId: String)
+
+    // Actual half-open intervals, never MIN(start)..MAX(end). Preserve holes and other feeds.
+    // Pre-v12 rows have no provenance. On a partial refresh an overlapping programme
+    // may belong to a missing feed, so replace only an exact legacy listing.
+    @Query("""
+        DELETE FROM epg_programs WHERE sourceId = :liveSourceId AND (
+            endEpochSec <= :winStart OR startEpochSec >= :winEnd OR
+            (feedKey != 0 AND feedKey NOT IN (:configuredKeys)) OR EXISTS (
+                SELECT 1 FROM epg_programs AS fresh INDEXED BY index_epg_programs_tvgIdLower_startEpochSec_endEpochSec
+                WHERE fresh.sourceId = :stagingSourceId AND fresh.tvgIdLower = epg_programs.tvgIdLower
+                  AND (
+                      (epg_programs.feedKey != 0 AND fresh.feedKey = epg_programs.feedKey) OR
+                      (epg_programs.feedKey = 0 AND (:partialRefresh = 0 OR (
+                          fresh.startEpochSec = epg_programs.startEpochSec AND
+                          fresh.endEpochSec = epg_programs.endEpochSec AND
+                          fresh.title = epg_programs.title
+                      )))
+                  )
+                  AND fresh.startEpochSec < epg_programs.endEpochSec AND fresh.endEpochSec > epg_programs.startEpochSec
+            )
+        )
+    """)
+    suspend fun removeSupersededPrograms(
         liveSourceId: String,
         stagingSourceId: String,
         winStart: Long,
         winEnd: Long,
+        configuredKeys: List<Long>,
+        partialRefresh: Boolean,
     )
+
+    @Query("""
+        SELECT * FROM epg_programs WHERE sourceId = :sourceId AND feedKey = :feedKey
+          AND tvgIdLower = :tvgId AND startEpochSec = :start AND endEpochSec = :end LIMIT 1
+    """)
+    suspend fun findArchiveProgram(sourceId: String, feedKey: Long, tvgId: String, start: Long, end: Long): EpgProgramEntity?
 
     @Transaction
     suspend fun commitStagingPrograms(stagingSourceId: String, liveSourceId: String) {
@@ -850,12 +896,13 @@ interface EpgProgramDao {
         liveSourceId: String,
         winStart: Long,
         winEnd: Long,
+        configuredKeys: List<Long>,
+        partialRefresh: Boolean,
     ): Int {
-        preserveUnrefreshedPrograms(liveSourceId, stagingSourceId, winStart, winEnd)
-        val total = countForSource(stagingSourceId)
-        deleteBySource(liveSourceId)
+        require(configuredKeys.isNotEmpty())
+        removeSupersededPrograms(liveSourceId, stagingSourceId, winStart, winEnd, configuredKeys, partialRefresh)
         promoteStagingPrograms(stagingSourceId, liveSourceId)
-        return total
+        return countForSource(liveSourceId)
     }
 
     @Query("DELETE FROM epg_programs WHERE endEpochSec < :cutoffSec")
@@ -1145,14 +1192,21 @@ interface MyTeamDao {
 
 @Dao
 interface PlaybackProgressDao {
-    @Query("SELECT * FROM playback_progress WHERE profileId = :profileId ORDER BY updatedAtEpochMs DESC LIMIT :limit")
+    // Server DVR bookmarks are device-local and only surfaced after checking recording access.
+    @Query("SELECT * FROM playback_progress WHERE profileId = :profileId AND itemType != 'dispatcharr_dvr' ORDER BY updatedAtEpochMs DESC LIMIT :limit")
     fun observeRecent(limit: Int = 30, profileId: String = UserProfileEntity.DEFAULT_ID): Flow<List<PlaybackProgressEntity>>
 
-    @Query("SELECT * FROM playback_progress WHERE profileId = :profileId ORDER BY updatedAtEpochMs DESC")
+    @Query("SELECT * FROM playback_progress WHERE profileId = :profileId AND itemType != 'dispatcharr_dvr' ORDER BY updatedAtEpochMs DESC")
     suspend fun getAll(profileId: String = UserProfileEntity.DEFAULT_ID): List<PlaybackProgressEntity>
 
-    @Query("SELECT * FROM playback_progress ORDER BY updatedAtEpochMs DESC")
+    @Query("SELECT * FROM playback_progress WHERE itemType != 'dispatcharr_dvr' ORDER BY updatedAtEpochMs DESC")
     suspend fun getAllAcrossProfiles(): List<PlaybackProgressEntity>
+
+    @Query("SELECT * FROM playback_progress WHERE profileId = :profileId AND itemType = 'dispatcharr_dvr'")
+    fun observeDispatcharr(profileId: String): Flow<List<PlaybackProgressEntity>>
+
+    @Query("DELETE FROM playback_progress WHERE itemType = 'dispatcharr_dvr' AND itemKey = :key")
+    suspend fun deleteDispatcharrRecording(key: String)
 
     @Query("SELECT * FROM playback_progress WHERE profileId = :profileId AND itemKey = :itemKey LIMIT 1")
     suspend fun getByKey(itemKey: String, profileId: String = UserProfileEntity.DEFAULT_ID): PlaybackProgressEntity?

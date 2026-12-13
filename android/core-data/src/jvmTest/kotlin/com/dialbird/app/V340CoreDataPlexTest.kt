@@ -265,6 +265,8 @@ class V340CoreDataPlexTest {
 
         val client = PlexClient(IptvHttpClient(okClient))
         val pin = client.createPin("client-1")
+        assertEquals("https://plex.tv/api/v2/pins?strong=false", recordedRequests.first().first)
+        assertEquals("https://plex.tv/link", pin.linkUrl)
         assertEquals(99123L, pin.id)
         assertEquals("WXYZ", pin.code)
         assertFalse(pin.isAuthorized)

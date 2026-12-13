@@ -22,17 +22,25 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import coil3.request.ImageRequest
+import com.dialbird.shared.ui.generated.resources.Res
+import com.dialbird.shared.ui.generated.resources.common_open_file
+import com.dialbird.shared.ui.generated.resources.common_save
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.jetbrains.compose.resources.stringResource
 import java.io.File
 
 val LocalDesktopPrimaryWindow = androidx.compose.runtime.staticCompositionLocalOf<java.awt.Window?> { null }
 
 actual object PlatformSystemInfo {
-    actual val osLabel: String get() = "Desktop JVM ${System.getProperty("java.version").orEmpty()}"
+    actual val osLabel: String get() = desktopOsLabel(
+        osName = System.getProperty("os.name"),
+        osVersion = System.getProperty("os.version"),
+        javaVersion = System.getProperty("java.version"),
+    )
     actual val sdkInt: Int get() = 0
     actual fun elapsedRealtimeMs(): Long = System.nanoTime() / 1_000_000L
 }
@@ -213,10 +221,23 @@ actual fun <T> StateFlow<T>.collectAsStateMultiplatform(): State<T> = collectAsS
 @Composable
 actual fun <T> Flow<T>.collectAsStateMultiplatform(initial: T): State<T> = collectAsState(initial = initial)
 
-private suspend fun chooseDocument(window: java.awt.Window?, suggestedName: String?): File? = withContext(Dispatchers.Main) {
+/** D-40: diagnostics OS label naming the actual desktop OS (Windows / Linux / macOS) and version. */
+internal fun desktopOsLabel(osName: String?, osVersion: String?, javaVersion: String?): String {
+    val os = listOf(osName, osVersion).mapNotNull { it?.trim()?.takeIf(String::isNotEmpty) }
+        .joinToString(" ")
+        .ifEmpty { "Desktop" }
+    val jvm = javaVersion?.trim()?.takeIf(String::isNotEmpty)
+    return if (jvm != null) "$os (JVM $jvm)" else os
+}
+
+private suspend fun chooseDocument(
+    window: java.awt.Window?,
+    suggestedName: String?,
+    title: String,
+): File? = withContext(Dispatchers.Main) {
     if (java.awt.GraphicsEnvironment.isHeadless()) return@withContext null
     val save = suggestedName != null
-    val dialog = java.awt.FileDialog(window as? java.awt.Frame, if (save) "Save" else "Open",
+    val dialog = java.awt.FileDialog(window as? java.awt.Frame, title,
         if (save) java.awt.FileDialog.SAVE else java.awt.FileDialog.LOAD)
     try {
         dialog.file = suggestedName
@@ -229,17 +250,19 @@ private suspend fun chooseDocument(window: java.awt.Window?, suggestedName: Stri
 
 @Composable
 actual fun rememberPlatformSaveTextDocumentLauncher(
-    onResult: (Boolean) -> Unit,
+    onResult: (DocumentSaveOutcome) -> Unit,
 ): (suggestedFileName: String, content: String) -> Unit {
     val scope = rememberCoroutineScope()
     val latestOnResult by rememberUpdatedState(onResult)
     val window = LocalDesktopPrimaryWindow.current
+    val latestTitle by rememberUpdatedState(stringResource(Res.string.common_save))
     return remember(window, scope) {
         { suggestedFileName: String, content: String ->
             scope.launch {
-                val target = chooseDocument(window, suggestedFileName)
+                val target = chooseDocument(window, suggestedFileName, latestTitle)
                 if (target == null) {
-                    latestOnResult(false)
+                    // D-39: a dismissed file dialog is a cancellation, not a write failure.
+                    latestOnResult(DocumentSaveOutcome.CANCELLED)
                 } else {
                     val ok = withContext(Dispatchers.IO) {
                         runCatching {
@@ -247,7 +270,7 @@ actual fun rememberPlatformSaveTextDocumentLauncher(
                             true
                         }.getOrDefault(false)
                     }
-                    latestOnResult(ok)
+                    latestOnResult(if (ok) DocumentSaveOutcome.SAVED else DocumentSaveOutcome.FAILED)
                 }
             }
         }
@@ -262,10 +285,11 @@ actual fun rememberPlatformOpenTextDocumentLauncher(
     val scope = rememberCoroutineScope()
     val latestOnResult by rememberUpdatedState(onResult)
     val window = LocalDesktopPrimaryWindow.current
+    val latestTitle by rememberUpdatedState(stringResource(Res.string.common_open_file))
     return remember(window, scope, maxBytes) {
         { _: Array<String> ->
             scope.launch {
-                val target = chooseDocument(window, null)
+                val target = chooseDocument(window, null, latestTitle)
                 if (target == null) {
                     latestOnResult(null)
                 } else {
@@ -292,10 +316,11 @@ actual fun rememberPlatformOpenDocumentUriLauncher(
     val scope = rememberCoroutineScope()
     val latestOnResult by rememberUpdatedState(onResult)
     val window = LocalDesktopPrimaryWindow.current
+    val latestTitle by rememberUpdatedState(stringResource(Res.string.common_open_file))
     return remember(window, scope) {
         { _: Array<String> ->
             scope.launch {
-                val target = chooseDocument(window, null)
+                val target = chooseDocument(window, null, latestTitle)
                 if (target == null) {
                     latestOnResult(null)
                 } else {

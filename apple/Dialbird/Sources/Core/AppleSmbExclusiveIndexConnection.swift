@@ -22,6 +22,11 @@ final class AppleSmbExclusiveIndexConnection {
     }
 
     private static let operationTimeout: Int32 = 15
+    private static let ioQueue = DispatchQueue(
+        label: "com.dialbird.smb.exclusive-index-io",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
     private let mutex = NSLock()
     private var rawContext: UnsafeMutableRawPointer?
     private var lockHandle: OpaquePointer?
@@ -96,27 +101,55 @@ final class AppleSmbExclusiveIndexConnection {
         path: String,
         maxAttempts: Int
     ) async -> AppleSmbExclusiveIndexConnection? {
-        guard let context = smb2_init_context() else { return nil }
-        let connection = AppleSmbExclusiveIndexConnection(context: context)
-        smb2_set_timeout(context, operationTimeout)
-        smb2_set_security_mode(context, UInt16(SMB2_NEGOTIATE_SIGNING_ENABLED))
-        smb2_set_authentication(context, Int32(SMB2_SEC_NTLMSSP.rawValue))
-        smb2_set_seal(context, requireEncryption ? 1 : 0)
-        smb2_set_user(context, user)
-        smb2_set_password(context, password)
-        smb2_set_domain(context, domain)
-        let formattedHost = Self.formatHostForConnect(host)
-        guard smb2_connect_share(context, formattedHost, share, user) == 0 else { return nil }
-        do {
-            try ensureDirectory(context, path: (path as NSString).deletingLastPathComponent)
-        } catch {
-            return nil
+        // Offload blocking libsmb2 socket connect + mkdir off Swift's cooperative thread pool.
+        let connected: AppleSmbExclusiveIndexConnection? = await withCheckedContinuation { cont in
+            Self.ioQueue.async {
+                guard let context = smb2_init_context() else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                let connection = AppleSmbExclusiveIndexConnection(context: context)
+                smb2_set_timeout(context, operationTimeout)
+                smb2_set_security_mode(context, UInt16(SMB2_NEGOTIATE_SIGNING_ENABLED))
+                smb2_set_authentication(context, Int32(SMB2_SEC_NTLMSSP.rawValue))
+                smb2_set_seal(context, requireEncryption ? 1 : 0)
+                smb2_set_user(context, user)
+                smb2_set_password(context, password)
+                smb2_set_domain(context, domain)
+                let formattedHost = Self.formatHostForConnect(host)
+                guard smb2_connect_share(context, formattedHost, share, user) == 0 else {
+                    connection.close()
+                    cont.resume(returning: nil)
+                    return
+                }
+                do {
+                    try ensureDirectory(context, path: (path as NSString).deletingLastPathComponent)
+                } catch {
+                    connection.close()
+                    cont.resume(returning: nil)
+                    return
+                }
+                cont.resume(returning: connection)
+            }
         }
+        guard let connection = connected else { return nil }
 
         let attempts = max(1, maxAttempts)
         for attempt in 0..<attempts {
-            guard !Task.isCancelled else { return nil }
-            switch connection.tryOpenLock(context, path: path) {
+            guard !Task.isCancelled else {
+                connection.close()
+                return nil
+            }
+            let outcome: LockOpen = await withCheckedContinuation { cont in
+                Self.ioQueue.async {
+                    guard let ctx = connection.context else {
+                        cont.resume(returning: .failed)
+                        return
+                    }
+                    cont.resume(returning: connection.tryOpenLock(ctx, path: path))
+                }
+            }
+            switch outcome {
             case .acquired:
                 return connection
             case .busy:
@@ -124,9 +157,11 @@ final class AppleSmbExclusiveIndexConnection {
                     try? await Task.sleep(nanoseconds: UInt64(min(500, 100 + 100 * attempt)) * 1_000_000)
                 }
             case .failed:
+                connection.close()
                 return nil
             }
         }
+        connection.close()
         return nil
     }
 

@@ -140,7 +140,7 @@ class FailoverCircuitBreaker(
                 deque.removeFirst()
             }
             deque.addLast(nowMs)
-            if (deque.size >= maxRapidEofsIn10s) {
+            if (deque.size >= maxRapidEofsIn10s || (isMultiViewTile && deque.size >= 2)) {
                 return PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE to 0L
             }
             val delay = if (deque.size > 4) 1_000L else 0L

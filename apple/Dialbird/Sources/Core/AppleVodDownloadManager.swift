@@ -3,28 +3,18 @@ import Network
 import UIKit
 import DialbirdCore
 
-/// Platform download host and resumable HTTP Range transfer helper for offline VOD items.
+/// Platform download host for offline VOD & Plex downloads.
 ///
 /// - On iOS/iPadOS, stores downloads in `Application Support/Dialbird/Downloads` (excluded from iCloud backup).
 /// - On tvOS, stores downloads in `.cachesDirectory/Dialbird/Downloads` because tvOS reserves persistent
 ///   application support storage; exposes `isTvCacheOnly` so the UI surfaces a clear cache-eviction notice.
-final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessionDataDelegate {
-    struct TransferProgress {
-        let downloadId: String
-        let bytesDownloaded: Int64
-        let totalBytes: Int64
-    }
-
+final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost {
     enum TransferError: Error, LocalizedError {
         case invalidPath
-        case httpStatus(Int)
-        case cancelled
 
         var errorDescription: String? {
             switch self {
             case .invalidPath: return "Download path escaped downloads directory."
-            case .httpStatus(let code): return "HTTP download failed with status \(code)."
-            case .cancelled: return "Download paused or cancelled."
             }
         }
     }
@@ -41,56 +31,13 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
     private var activeCount: Int = 0
     private var activeTitle: String?
     private var onActiveChangedHandler: ((Int, String?) -> Void)?
+    private var maxOfflineStorageBytesProvider: (() -> Int64)?
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "com.dialbird.vod.netmonitor")
     private var isUnmeteredWifiOrEthernet: Bool = false
     #if !os(tvOS)
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
     #endif
-
-    private lazy var session: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.waitsForConnectivity = true
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 60 * 60 * 6
-        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
-    }()
-
-    private final class ActiveTransfer {
-        let downloadId: String
-        let partURL: URL
-        let destinationURL: URL
-        let existingPartBytes: Int64
-        var bytesWritten: Int64
-        var totalBytes: Int64
-        var fileHandle: FileHandle?
-        var task: URLSessionDataTask?
-        var pausedByUser = false
-        var cancelledByUser = false
-        let onProgress: ((TransferProgress) -> Void)?
-        let onCompletion: (Result<URL, Error>) -> Void
-
-        init(
-            downloadId: String,
-            partURL: URL,
-            destinationURL: URL,
-            existingPartBytes: Int64,
-            onProgress: ((TransferProgress) -> Void)?,
-            onCompletion: @escaping (Result<URL, Error>) -> Void
-        ) {
-            self.downloadId = downloadId
-            self.partURL = partURL
-            self.destinationURL = destinationURL
-            self.existingPartBytes = existingPartBytes
-            self.bytesWritten = existingPartBytes
-            self.totalBytes = -1
-            self.onProgress = onProgress
-            self.onCompletion = onCompletion
-        }
-    }
-
-    private var transfersByTaskId: [Int: ActiveTransfer] = [:]
-    private var transfersByDownloadId: [String: ActiveTransfer] = [:]
 
     init(customDirectoryURL: URL? = nil) {
         if let customDirectoryURL {
@@ -159,6 +106,12 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
         lock.unlock()
     }
 
+    func setMaxOfflineStorageBytesProvider(_ provider: (() -> Int64)?) {
+        lock.lock()
+        maxOfflineStorageBytesProvider = provider
+        lock.unlock()
+    }
+
     // MARK: - VodDownloadPlatformHost
 
     func downloadsDirPath() -> String? {
@@ -212,7 +165,16 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
     }
 
     func maxOfflineStorageBytes() -> Int64 {
+        lock.lock()
+        let provider = maxOfflineStorageBytesProvider
+        lock.unlock()
+        if let provider {
+            return max(0, provider())
+        }
         let defaults = UserDefaults(suiteName: AppModel.appGroupId) ?? .standard
+        if defaults.object(forKey: "plex_offline_max_storage_gb") != nil {
+            return Int64(max(0, defaults.integer(forKey: "plex_offline_max_storage_gb"))) * 1_073_741_824
+        }
         return Int64(max(0, defaults.integer(forKey: "offline_max_storage_gb"))) * 1_073_741_824
     }
 
@@ -235,6 +197,7 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
         var url: String
         var isDefault: Bool
         var isForced: Bool
+        var isHearingImpaired: Bool? = nil
     }
 
     static func plexDownloadFileName(downloadId: String, mode: PlexDownloadMode, containerExt: String) -> String {
@@ -305,7 +268,8 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
                 codec: $0.codec,
                 url: $0.url,
                 isDefault: $0.isDefault,
-                isForced: $0.isForced
+                isForced: $0.isForced,
+                isHearingImpaired: $0.isHearingImpaired
             )
         }
         let data = try JSONEncoder().encode(dtos)
@@ -328,7 +292,8 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
                 codec: $0.codec,
                 url: $0.url,
                 isDefault: $0.isDefault,
-                isForced: $0.isForced
+                isForced: $0.isForced,
+                isHearingImpaired: $0.isHearingImpaired ?? false
             )
         }
     }
@@ -391,11 +356,29 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
     func flushPlexOfflineOutboxAndPrune(container: DialbirdAppleContainer) async -> Int {
         let flushedNum = try? await container.store.plexController.flushOfflineProgressOutbox()
         let flushed = Int((flushedNum as? NSNumber)?.int32Value ?? 0)
-        if flushed > 0 {
-            let plex = container.uiState.value.plex
+        let plex = container.uiState.value.plex
+        var watchedKeys = Set<String>()
+        for hub in plex.hubs {
+            for item in hub.items where item.isWatched && !item.ratingKey.isEmpty {
+                watchedKeys.insert(item.ratingKey)
+            }
+        }
+        for item in plex.sectionItems where item.isWatched && !item.ratingKey.isEmpty {
+            watchedKeys.insert(item.ratingKey)
+        }
+        for item in plex.detailChildren where item.isWatched && !item.ratingKey.isEmpty {
+            watchedKeys.insert(item.ratingKey)
+        }
+        for item in plex.searchResults where item.isWatched && !item.ratingKey.isEmpty {
+            watchedKeys.insert(item.ratingKey)
+        }
+        if let detail = plex.detailItem, detail.isWatched, !detail.ratingKey.isEmpty {
+            watchedKeys.insert(detail.ratingKey)
+        }
+        if flushed > 0 || !watchedKeys.isEmpty {
             _ = try? await container.store.vodDownloadController.pruneWatchedPlexDownloadsIfSynced(
                 profileId: container.activeProfile.id,
-                watchedRatingKeys: Set<String>(),
+                watchedRatingKeys: watchedKeys,
                 seriesRatingKey: nil,
                 serverMachineId: plex.serverMachineId.isEmpty ? nil : plex.serverMachineId,
                 plexUserUuid: plex.activeHomeUserUuid.isEmpty ? nil : plex.activeHomeUserUuid
@@ -404,7 +387,7 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
         return flushed
     }
 
-    // MARK: - Resumable HTTP Range Download Helper
+    // MARK: - Safe File Path Validation
 
     func resolveSafeTargetURL(fileName: String) throws -> URL {
         let sanitized = fileName
@@ -421,195 +404,6 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
             throw TransferError.invalidPath
         }
         return candidate
-    }
-
-    @discardableResult
-    func startRangeDownload(
-        downloadId: String,
-        url: URL,
-        headers: [String: String] = [:],
-        fileName: String,
-        onProgress: ((TransferProgress) -> Void)? = nil,
-        onCompletion: @escaping (Result<URL, Error>) -> Void
-    ) -> URLSessionDataTask? {
-        ensureDirectoryExists()
-        let destinationURL: URL
-        do {
-            destinationURL = try resolveSafeTargetURL(fileName: fileName)
-        } catch {
-            onCompletion(.failure(error))
-            return nil
-        }
-
-        let partURL = URL(fileURLWithPath: destinationURL.path + ".part")
-        let existingSize = Int64((try? FileManager.default.attributesOfItem(atPath: partURL.path)[.size] as? NSNumber)?.int64Value ?? 0)
-
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
-        for (k, v) in headers where !k.isEmpty {
-            req.setValue(v, forHTTPHeaderField: k)
-        }
-        if existingSize > 0 {
-            req.setValue("bytes=\(existingSize)-", forHTTPHeaderField: "Range")
-        }
-
-        let transfer = ActiveTransfer(
-            downloadId: downloadId,
-            partURL: partURL,
-            destinationURL: destinationURL,
-            existingPartBytes: existingSize,
-            onProgress: onProgress,
-            onCompletion: onCompletion
-        )
-        let task = session.dataTask(with: req)
-        transfer.task = task
-
-        lock.lock()
-        transfersByTaskId[task.taskIdentifier] = transfer
-        transfersByDownloadId[downloadId] = transfer
-        lock.unlock()
-
-        task.resume()
-        return task
-    }
-
-    func pauseRangeDownload(downloadId: String) {
-        lock.lock()
-        let transfer = transfersByDownloadId[downloadId]
-        transfer?.pausedByUser = true
-        let task = transfer?.task
-        lock.unlock()
-        task?.cancel()
-    }
-
-    func cancelRangeDownload(downloadId: String) {
-        lock.lock()
-        let transfer = transfersByDownloadId[downloadId]
-        transfer?.cancelledByUser = true
-        let task = transfer?.task
-        lock.unlock()
-        task?.cancel()
-    }
-
-    // MARK: - URLSessionDataDelegate
-
-    func urlSession(
-        _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-    ) {
-        lock.lock()
-        let transfer = transfersByTaskId[dataTask.taskIdentifier]
-        lock.unlock()
-        guard let transfer else {
-            completionHandler(.cancel)
-            return
-        }
-        guard let http = response as? HTTPURLResponse else {
-            completionHandler(.cancel)
-            return
-        }
-        guard (200...299).contains(http.statusCode) else {
-            completionHandler(.cancel)
-            finishTransfer(task: dataTask, transfer: transfer, result: .failure(TransferError.httpStatus(http.statusCode)))
-            return
-        }
-
-        let isPartial = http.statusCode == 206 && transfer.existingPartBytes > 0
-        let contentLen = http.expectedContentLength
-        if isPartial {
-            transfer.bytesWritten = transfer.existingPartBytes
-            transfer.totalBytes = contentLen > 0 ? (transfer.existingPartBytes + contentLen) : -1
-        } else {
-            transfer.bytesWritten = 0
-            transfer.totalBytes = contentLen > 0 ? contentLen : -1
-            if FileManager.default.fileExists(atPath: transfer.partURL.path) {
-                try? FileManager.default.removeItem(at: transfer.partURL)
-            }
-        }
-
-        if !FileManager.default.fileExists(atPath: transfer.partURL.path) {
-            FileManager.default.createFile(atPath: transfer.partURL.path, contents: nil)
-        }
-        guard let handle = try? FileHandle(forWritingTo: transfer.partURL) else {
-            completionHandler(.cancel)
-            finishTransfer(task: dataTask, transfer: transfer, result: .failure(TransferError.invalidPath))
-            return
-        }
-        if isPartial {
-            _ = try? handle.seekToEnd()
-        }
-        transfer.fileHandle = handle
-        transfer.onProgress?(TransferProgress(
-            downloadId: transfer.downloadId,
-            bytesDownloaded: transfer.bytesWritten,
-            totalBytes: transfer.totalBytes
-        ))
-        completionHandler(.allow)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        lock.lock()
-        let transfer = transfersByTaskId[dataTask.taskIdentifier]
-        lock.unlock()
-        guard let transfer, let handle = transfer.fileHandle else { return }
-        do {
-            try handle.write(contentsOf: data)
-            transfer.bytesWritten += Int64(data.count)
-            transfer.onProgress?(TransferProgress(
-                downloadId: transfer.downloadId,
-                bytesDownloaded: transfer.bytesWritten,
-                totalBytes: transfer.totalBytes
-            ))
-        } catch {
-            dataTask.cancel()
-            finishTransfer(task: dataTask, transfer: transfer, result: .failure(error))
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        lock.lock()
-        let transfer = transfersByTaskId[task.taskIdentifier]
-        lock.unlock()
-        guard let transfer else { return }
-
-        try? transfer.fileHandle?.synchronize()
-        try? transfer.fileHandle?.close()
-        transfer.fileHandle = nil
-
-        if transfer.cancelledByUser {
-            try? FileManager.default.removeItem(at: transfer.partURL)
-            finishTransfer(task: task, transfer: transfer, result: .failure(TransferError.cancelled))
-            return
-        }
-        if transfer.pausedByUser {
-            finishTransfer(task: task, transfer: transfer, result: .failure(TransferError.cancelled))
-            return
-        }
-        if let error {
-            finishTransfer(task: task, transfer: transfer, result: .failure(error))
-            return
-        }
-        do {
-            if FileManager.default.fileExists(atPath: transfer.destinationURL.path) {
-                try FileManager.default.removeItem(at: transfer.destinationURL)
-            }
-            try FileManager.default.moveItem(at: transfer.partURL, to: transfer.destinationURL)
-            finishTransfer(task: task, transfer: transfer, result: .success(transfer.destinationURL))
-        } catch {
-            finishTransfer(task: task, transfer: transfer, result: .failure(error))
-        }
-    }
-
-    private func finishTransfer(task: URLSessionTask, transfer: ActiveTransfer, result: Result<URL, Error>) {
-        lock.lock()
-        let removed = transfersByTaskId.removeValue(forKey: task.taskIdentifier)
-        if transfersByDownloadId[transfer.downloadId] === transfer {
-            transfersByDownloadId.removeValue(forKey: transfer.downloadId)
-        }
-        lock.unlock()
-        guard removed != nil else { return }
-        transfer.onCompletion(result)
     }
 
     private func ensureDirectoryExists() {

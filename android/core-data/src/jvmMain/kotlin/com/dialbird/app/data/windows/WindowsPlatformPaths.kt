@@ -31,6 +31,7 @@ class WindowsPlatformPaths private constructor(
     val cacheDir: File get() = delegate.cacheDir
     val backupsDir: File get() = delegate.backupsDir
     val dvrLogsDir: File get() = delegate.dvrLogsDir
+    val logsDir: File get() = delegate.logsDir
     val pendingNasRemovalsFile: File get() = delegate.pendingNasRemovalsFile
     val dvrRuntimeConfigFile: File get() = delegate.dvrRuntimeConfigFile
 

@@ -1,0 +1,4 @@
+<resources>
+    <string name="guide_library_scope">Search covers titles already loaded in On-Demand.</string>
+    <string name="guide_tab_empty">No matches in this tab.</string>
+</resources>

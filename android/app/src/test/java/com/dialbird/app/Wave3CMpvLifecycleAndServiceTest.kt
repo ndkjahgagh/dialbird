@@ -190,7 +190,7 @@ class Wave3CMpvLifecycleAndServiceTest {
         assertEquals("yes", opts["tls-verify"])
         assertEquals("/data/user/0/com.dialbird.app/no_backup/mpv/cacerts.pem", opts["tls-ca-file"])
         assertEquals("verifyhost=192-168-1-50.deadbeef.plex.direct", opts["stream-lavf-o"])
-        assertEquals("protocol_whitelist=http,https,tls,tcp,crypto", opts["demuxer-lavf-o"])
+        assertEquals("protocol_whitelist=[http,https,tls,tcp,crypto,data]", opts["demuxer-lavf-o"])
     }
 
     @Test

@@ -191,6 +191,11 @@ data class MediaTrackOption(
     val mimeType: String = "",
     val isDefault: Boolean = false,
     val trackId: String = "$groupIndex:$trackIndex",
+    val isForced: Boolean = false,
+    val isHearingImpaired: Boolean = false,
+    val isExternal: Boolean = false,
+    val streamIndex: Int? = null,
+    val externalStreamId: Long? = null,
 )
 
 data class StreamDiagnosticsSnapshot(
@@ -217,6 +222,7 @@ data class StreamDiagnosticsSnapshot(
     val audioObjectFormat: String = "",
     val isImaxEnhanced: Boolean = false,
     val thermalStatus: Int = 0,
+    val audioOutput: AudioOutput? = null,
 ) {
     companion object {
         val EMPTY = StreamDiagnosticsSnapshot(

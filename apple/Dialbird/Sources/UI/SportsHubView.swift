@@ -13,6 +13,7 @@ struct SportsHubView: View {
     var body: some View {
         let st = model.uiState
         let liveGames = st.games.filter { $0.isLive }
+        let spoilerSafe = st.scoreAlertsSpoilerSafe
         VStack(spacing: 0) {
             headerBar(st)
 
@@ -25,22 +26,8 @@ struct SportsHubView: View {
                 gameHubContent(st)
             }
         }
-        .task(id: "\(st.enabledModules.effectiveSports)-\(st.effectiveParentRules.restricted)-\(liveGames.map { "\($0.gameId):\($0.statusDetail)" }.joined(separator: ","))") {
-            let entries = liveGames.prefix(8).map { g in
-                TopShelfSportsEntry(
-                    gameId: g.gameId,
-                    title: g.title,
-                    leagueLabel: g.leagueLabel,
-                    statusDetail: g.statusDetail,
-                    channelId: g.primaryChannelId ?? g.feeds.first?.channelId,
-                    artworkUrl: nil
-                )
-            }
-            TopShelfSportsStore.sync(
-                sportsEnabled: st.enabledModules.effectiveSports,
-                parentalRestricted: st.effectiveParentRules.restricted,
-                games: entries
-            )
+        .task(id: "\(st.enabledModules.effectiveSports)-\(st.effectiveParentRules.enabled)-\(st.effectiveParentRules.restricted)-\(spoilerSafe)-\(liveGames.map { "\($0.gameId):\($0.statusDetail)" }.joined(separator: ","))") {
+            model.syncTopShelfSports(games: liveGames)
         }
         .sheet(isPresented: $showStandingsSheet) {
             standingsSheet(st)
@@ -68,14 +55,14 @@ struct SportsHubView: View {
                     } label: {
                         DialbirdPill(title: model.loc("sports_standings"), icon: "list.number")
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdPillFocus)
                 }
                 Button {
                     model.store.refreshSportsData(force: true)
                 } label: {
                     DialbirdPill(title: model.loc("sports_refresh_events"), icon: "arrow.clockwise")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdPillFocus)
             }
 
             Picker("", selection: Binding(
@@ -97,7 +84,7 @@ struct SportsHubView: View {
                             } label: {
                                 DialbirdPill(title: league.label, isSelected: st.selectedLeague == league.key)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.dialbirdPillFocus)
                         }
                     }
                 }
@@ -260,11 +247,14 @@ struct SportsHubView: View {
                                     .buttonStyle(.borderedProminent)
                                     .tint(theme.accent)
                                 } else if let next = card.nextGame {
-                                    Text("\(next.title) · \(next.statusDetail)")
+                                    let nextDetail = (st.scoreAlertsSpoilerSafe && (next.isLive || next.isCompleted))
+                                        ? (next.isLive ? model.loc("common_live") : model.loc("sports_status_final"))
+                                        : next.statusDetail
+                                    Text("\(next.title) · \(nextDetail)")
                                         .font(DialbirdTheme.font(13))
                                         .foregroundStyle(theme.textMuted)
                                 } else {
-                                    Text(model.loc("sports_no_upcoming_for_team"))
+                                    Text(model.loc("sports_no_upcoming_for_team", card.displayName))
                                         .font(DialbirdTheme.font(12))
                                         .foregroundStyle(theme.textSubtle)
                                 }
@@ -285,7 +275,7 @@ struct SportsHubView: View {
                         } label: {
                             DialbirdPill(title: team.displayName, isSelected: team.enabled)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.dialbirdPillFocus)
                     }
                 }
             }
@@ -334,7 +324,7 @@ struct SportsHubView: View {
                                 }
                             }
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.dialbirdFocus)
                     }
                 }
                 .padding(18)
@@ -360,7 +350,7 @@ struct SportsHubView: View {
                                 } label: {
                                     DialbirdPill(title: league.label, isSelected: selectedKey == league.key)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.dialbirdPillFocus)
                             }
                         }
                         .padding(.horizontal)

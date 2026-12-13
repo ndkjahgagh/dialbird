@@ -8,6 +8,7 @@ import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -19,7 +20,7 @@ data class ResolvedPlexSmbTarget(
 )
 
 /**
- * Priority-cascading Plex server endpoint racer:
+ * Staggered endpoint race. A fast LAN response never sends a remote probe.
  * 1. `LAN_HTTP` (800 ms) -> optional 500 ms SMB probe upgrade to `LAN_SMB` (`plexsmb://share/relPath`)
  * 2. `TAILSCALE` (1,500 ms)
  * 3. `WAN` (`*.plex.direct`, 3,000 ms)
@@ -50,33 +51,28 @@ class PlexEndpointRacer(
         sampleServerFilePath: String? = null,
     ): PlexEndpointProbeResult? {
         val expectedMachineId = config.serverMachineId.trim()
-        val lanWinner = raceTier(
-            urls = config.lanBaseUrls,
-            tier = PlexRouteTier.LAN_HTTP,
-            timeoutMs = LAN_HTTP_TIMEOUT_MS,
-            expectedMachineId = expectedMachineId,
-            token = token,
-        )
-        if (lanWinner != null) {
-            return maybeUpgradeToSmb(config, lanWinner, sampleServerFilePath)
-        }
-
-        val tailscaleWinner = raceTier(
-            urls = config.tailscaleBaseUrls,
-            tier = PlexRouteTier.TAILSCALE,
-            timeoutMs = TAILSCALE_TIMEOUT_MS,
-            expectedMachineId = expectedMachineId,
-            token = token,
-        )
-        if (tailscaleWinner != null) return tailscaleWinner
-
-        return raceTier(
-            urls = config.wanBaseUrls,
-            tier = PlexRouteTier.WAN,
-            timeoutMs = WAN_TIMEOUT_MS,
-            expectedMachineId = expectedMachineId,
-            token = token,
-        )
+        val candidates = listOf(
+            Triple(config.lanBaseUrls, PlexRouteTier.LAN_HTTP, LAN_HTTP_TIMEOUT_MS),
+            Triple(config.tailscaleBaseUrls, PlexRouteTier.TAILSCALE, TAILSCALE_TIMEOUT_MS),
+            Triple(config.wanBaseUrls, PlexRouteTier.WAN, WAN_TIMEOUT_MS),
+        ).filter { (urls) -> urls.any { it.isNotBlank() } }
+        if (candidates.isEmpty()) return null
+        val fastest = coroutineScope {
+            val result = CompletableDeferred<PlexEndpointProbeResult?>()
+            val remaining = atomic(candidates.size)
+            val jobs = candidates.mapIndexed { index, (urls, tier, deadline) ->
+                launch {
+                    delay(index * 200L)
+                    val match = raceTier(urls, tier, deadline, expectedMachineId, token)
+                    if (match != null) result.complete(match)
+                    else if (remaining.decrementAndGet() == 0) result.complete(null)
+                }
+            }
+            try { result.await() } finally { jobs.forEach { it.cancel() } }
+        } ?: return null
+        return if (fastest.tier == PlexRouteTier.LAN_HTTP) {
+            maybeUpgradeToSmb(config, fastest, sampleServerFilePath)
+        } else fastest
     }
 
     private suspend fun maybeUpgradeToSmb(
@@ -129,7 +125,6 @@ class PlexEndpointRacer(
                         }
                         val valid = res?.takeIf {
                             expectedMachineId.isBlank() ||
-                                it.machineIdentifier.isBlank() ||
                                 it.machineIdentifier.equals(expectedMachineId, ignoreCase = true)
                         }?.copy(baseUrl = url, tier = tier)
                         if (valid != null) {

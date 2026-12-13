@@ -81,7 +81,8 @@ final class AppleGuideSearchTests: XCTestCase {
             channelNumber: nil, logoUrl: "", callSign: "", network: "", canonicalKey: "", secondaryNetworkKey: "",
             fpsTier: 1, heightPx: 720, hasCatchup: false, catchupType: "", catchupDays: 0, catchupSource: "",
             streamUserAgent: "", streamReferer: "", normBlob: "", paddedBlob: " ", sortOrder: 0,
-            drmScheme: "", drmLicenseRef: ""
+            drmScheme: "", drmLicenseRef: "",
+            tvgShiftMinutes: 0, catchupCorrectionMinutes: 0, streamHeadersRef: ""
         )
     }
 
@@ -91,7 +92,8 @@ final class AppleGuideSearchTests: XCTestCase {
             program: EpgProgramEntity(
                 id: 1, sourceId: channel.sourceId, tvgIdLower: channel.tvgIdLower, startEpochSec: 10,
                 endEpochSec: 20, title: "News at ten", subtitle: "", description: "", category: "",
-                isLive: true, isNew: false, iconUrl: "", normBlob: "", isSpecificMatchup: false
+                isLive: true, isNew: false, iconUrl: "", normBlob: "", isSpecificMatchup: false,
+                feedKey: 0
             )
         )
     }

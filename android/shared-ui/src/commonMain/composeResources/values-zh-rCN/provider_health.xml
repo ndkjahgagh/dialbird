@@ -1,0 +1,34 @@
+<resources>
+    <string name="provider_health_title">服务商状态</string>
+    <string name="provider_health_fallback">服务商</string>
+    <string name="provider_health_hint">只统计本次会话。检测不会播放视频。录制容量仅限本设备。</string>
+    <string name="provider_health_run">检测服务商</string>
+    <string name="provider_health_checking">检测中…</string>
+    <string name="provider_health_active">账号可用</string>
+    <string name="provider_health_inactive">账号未激活或被拒绝</string>
+    <string name="provider_health_playlist">已收到播放列表头</string>
+    <string name="provider_health_failed">检测失败</string>
+    <string name="provider_health_timeout">检测超时</string>
+    <string name="provider_health_unsupported">无法检测</string>
+    <string name="provider_health_none">暂无直播样本</string>
+    <string name="provider_health_reliability">稳定播放</string>
+    <string name="provider_health_picture">首帧耗时中位数</string>
+    <string name="provider_health_stalls">画面冻结</string>
+    <string name="provider_health_refusals">访问或连接限制错误</string>
+    <string name="provider_health_other">其他故障</string>
+    <string name="provider_health_free">有可用录制连接</string>
+    <string name="provider_health_pause">录制会暂停播放</string>
+    <string name="provider_health_full">已达录制上限</string>
+    <string name="provider_health_recording">正在录制</string>
+    <string name="provider_health_scheduled">已预约</string>
+    <string name="provider_health_channels">已同步频道</string>
+    <string name="provider_health_programs">节目条目</string>
+    <string name="provider_health_sync_error">上次同步出错</string>
+    <string name="provider_health_latest">最近的直播 · 从新到旧</string>
+    <string name="provider_health_rendered">已显示画面</string>
+    <string name="provider_health_interrupted">直播结束</string>
+    <string name="provider_health_stalled">画面冻结</string>
+    <string name="provider_health_refused">拒绝访问</string>
+    <string name="provider_health_busy">连接受限</string>
+    <string name="provider_health_unavailable">直播不可用</string>
+</resources>

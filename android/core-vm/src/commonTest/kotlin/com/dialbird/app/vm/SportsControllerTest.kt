@@ -79,7 +79,16 @@ class SportsControllerTest {
         var spoilerSafe: Boolean? = null
         var regionsAndMetros: Pair<Set<String>, Set<String>>? = null
         var leagues: Set<String>? = null
+        var poisonedEmptyLeagues: Boolean = false
+        var repairCalls: Int = 0
         override fun hasEnabledLeagues(): Boolean = hasLeagues
+        override fun repairEmptyEnabledLeaguesOnce(): Boolean {
+            repairCalls++
+            if (!poisonedEmptyLeagues) return false
+            poisonedEmptyLeagues = false
+            hasLeagues = false
+            return true
+        }
         override fun putScoreAlertsEnabled(enabled: Boolean) { alertsEnabled = enabled }
         override fun putScoreAlertsSpoilerSafe(spoilerSafe: Boolean) { this.spoilerSafe = spoilerSafe }
         override fun putRegionsAndMetros(regions: Set<String>, metros: Set<String>) { regionsAndMetros = regions to metros }
@@ -250,7 +259,13 @@ class SportsControllerTest {
 
     @Test
     fun setEnabledLeaguesPersistsFallsBackAndRefreshesOnlyOnSportsSection() = runTest(dispatcher) {
-        val e = env(initial = MainUiState(enabledLeagues = setOf("nfl", "nba"), selectedLeague = "nfl"))
+        val e = env(
+            initial = MainUiState(
+                availableLeagues = listOf(LeagueMeta("nfl", "NFL"), LeagueMeta("nba", "NBA")),
+                enabledLeagues = setOf("nfl", "nba"),
+                selectedLeague = "nfl",
+            ),
+        )
         e.controller.toggleLeagueSelection("nfl")
         runCurrent()
         assertEquals(setOf("nba"), e.prefs.leagues)
@@ -263,6 +278,38 @@ class SportsControllerTest {
         runCurrent()
         assertEquals("nba", e.ui.value.selectedLeague)
         assertEquals(1, e.espn.calls.size)
+        e.close()
+    }
+
+    @Test
+    fun leagueWritesAreIgnoredWhileNoLeaguesAreAvailable() = runTest(dispatcher) {
+        // D-32: with no bundle (no leagues) "Select all" / "Clear" / a toggle must not persist an empty enabled_leagues.
+        val e = env(initial = MainUiState(availableLeagues = emptyList()))
+        e.controller.setEnabledLeagues(emptySet())
+        e.controller.toggleLeagueSelection("nfl")
+        runCurrent()
+        assertEquals(null, e.prefs.leagues)
+        assertTrue(e.ui.value.enabledLeagues.isEmpty())
+        e.close()
+    }
+
+    @Test
+    fun bootstrapRepairsPoisonedEmptyLeaguePrefToAllLeagues() = runTest(dispatcher) {
+        val e = env(initial = MainUiState(enabledLeagues = emptySet()), bundle = bundle, hasLeaguesPref = true)
+        e.prefs.poisonedEmptyLeagues = true
+        e.controller.bootstrap()
+        assertEquals(setOf("nfl", "nba"), e.ui.value.enabledLeagues)
+        assertEquals(1, e.prefs.repairCalls)
+        e.close()
+    }
+
+    @Test
+    fun bootstrapWithoutBundleSkipsLeagueRepair() = runTest(dispatcher) {
+        val e = env(initial = MainUiState(enabledLeagues = emptySet()), hasLeaguesPref = true)
+        e.prefs.poisonedEmptyLeagues = true
+        e.controller.bootstrap()
+        assertEquals(0, e.prefs.repairCalls, "the repair must wait until leagues are actually available")
+        assertTrue(e.ui.value.enabledLeagues.isEmpty())
         e.close()
     }
 

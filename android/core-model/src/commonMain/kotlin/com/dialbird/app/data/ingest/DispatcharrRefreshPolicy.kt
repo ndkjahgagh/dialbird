@@ -2,34 +2,16 @@ package com.dialbird.app.data.ingest
 
 import com.dialbird.app.recording.ProviderQuota
 
-/** Simultaneous-stream budget for a Dispatcharr source: min(user override, Dispatcharr TunerCount), device-clamped. */
+/**
+ * Dispatcharr advertises a server-wide TunerCount. It cannot tell us the streams
+ * available for a given channel, so only an explicit user choice limits a source.
+ */
 object DispatcharrConnectionBudget {
-    const val UNKNOWN_DEFAULT: Int = 2
+    /** Persisted only in Dispatcharr source rows. The editor stores null for this mode. */
+    const val SERVER_MANAGED = 0
 
-    /**
-     * Dispatcharr's discover.json TunerCount is the SUM of max_streams over all active provider profiles (or 10 +
-     * custom streams when any profile is unlimited) and ignores the channel profile, so it is an aggregate, not
-     * the capacity one channel can draw on. Only a count within 1..[ProviderQuota.DEVICE_LIMIT] is treated as a
-     * real limit; a larger count is "unknown" and Auto falls back to the conservative [UNKNOWN_DEFAULT].
-     */
-    fun usableTunerCount(tunerCount: Int?): Int? = tunerCount?.takeIf { it in 1..ProviderQuota.DEVICE_LIMIT }
-
-    /**
-     * override (1..DEVICE_LIMIT) capped by a usable tunerCount; a usable tunerCount alone; an aggregate tunerCount
-     * (> DEVICE_LIMIT) alone -> [UNKNOWN_DEFAULT]; else previous (or UNKNOWN_DEFAULT); always within 1..DEVICE_LIMIT.
-     */
-    fun effective(userOverride: Int?, tunerCount: Int?, previous: Int?): Int {
-        val limit = ProviderQuota.DEVICE_LIMIT
-        val o = userOverride?.coerceIn(1, limit)
-        val t = usableTunerCount(tunerCount)
-        return when {
-            o != null && t != null -> minOf(o, t)
-            o != null -> o
-            t != null -> t
-            tunerCount != null && tunerCount > limit -> UNKNOWN_DEFAULT
-            else -> (previous ?: UNKNOWN_DEFAULT).coerceIn(1, limit)
-        }
-    }
+    fun effective(userOverride: Int?): Int =
+        userOverride?.coerceIn(1, ProviderQuota.DEVICE_LIMIT) ?: SERVER_MANAGED
 }
 
 enum class DispatcharrRefreshAction { NONE, FULL_SOURCE_SYNC, EPG_ONLY, DEFER }

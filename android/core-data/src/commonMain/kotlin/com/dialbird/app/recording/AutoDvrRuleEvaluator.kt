@@ -263,11 +263,12 @@ object AutoDvrRuleEvaluator {
      */
     private fun applyChannelEpgOffset(
         prog: EpgProgramEntity,
-        channelId: String,
+        channel: ChannelEntity,
         channelPrefs: Map<String, ChannelPrefEntity>,
         nowSec: Long,
     ): EpgProgramEntity? {
-        val offsetMin = channelPrefs[channelId]?.epgOffsetMinutes ?: 0
+        // User override plus the playlist's per-channel tvg-shift (both are guide display offsets).
+        val offsetMin = (channelPrefs[channel.channelId]?.epgOffsetMinutes ?: 0) + channel.tvgShiftMinutes
         val eff = if (offsetMin != 0) prog.withAdditionalDisplayOffset(offsetMin) else prog
         return if (eff.endEpochSec > nowSec + MIN_FUTURE_END_LEAD_SEC && eff.endEpochSec > eff.startEpochSec) eff else null
     }
@@ -337,9 +338,9 @@ object AutoDvrRuleEvaluator {
             }
         }
 
-        val maxPositiveChOffSec = channelPrefs.values
-            .maxOfOrNull { it.epgOffsetMinutes.coerceAtLeast(0) }
-            ?.times(60L) ?: 0L
+        val maxPositiveChOffSec = ((channelPrefs.values
+            .maxOfOrNull { it.epgOffsetMinutes.coerceAtLeast(0) } ?: 0) +
+            (sortedAllowed.maxOfOrNull { it.tvgShiftMinutes.coerceAtLeast(0) } ?: 0)) * 60L
         val validPrograms = upcomingPrograms
             .filter { it.endEpochSec + maxPositiveChOffSec > nowSec + MIN_FUTURE_END_LEAD_SEC && it.endEpochSec > it.startEpochSec }
             .sortedBy { it.startEpochSec }
@@ -398,7 +399,7 @@ object AutoDvrRuleEvaluator {
                         if (regexes.none { it.containsMatchIn(haystack) }) continue
                         val ch = resolveChannelForProgram(prog, rule.channelId, channelById, channelsByTvg, effectiveTvgByChannelId, winningSourceByChannelId)
                             ?: continue
-                        val effProg = applyChannelEpgOffset(prog, ch.channelId, channelPrefs, nowSec) ?: continue
+                        val effProg = applyChannelEpgOffset(prog, ch, channelPrefs, nowSec) ?: continue
                         ruleCandidates.add(
                             AutoDvrProgramCandidate(
                                 rule = rule,
@@ -459,7 +460,7 @@ object AutoDvrRuleEvaluator {
                         if (!matches) continue
                         val ch = resolveChannelForProgram(prog, rule.channelId, channelById, channelsByTvg, effectiveTvgByChannelId, winningSourceByChannelId)
                             ?: continue
-                        val effProg = applyChannelEpgOffset(prog, ch.channelId, channelPrefs, nowSec) ?: continue
+                        val effProg = applyChannelEpgOffset(prog, ch, channelPrefs, nowSec) ?: continue
                         ruleCandidates.add(
                             AutoDvrProgramCandidate(
                                 rule = rule,
@@ -493,7 +494,7 @@ object AutoDvrRuleEvaluator {
                     }
 
                     for (prog in sourcePreferred) {
-                        val effProg = applyChannelEpgOffset(prog, targetCh.channelId, channelPrefs, nowSec) ?: continue
+                        val effProg = applyChannelEpgOffset(prog, targetCh, channelPrefs, nowSec) ?: continue
                         ruleCandidates.add(
                             AutoDvrProgramCandidate(
                                 rule = rule,

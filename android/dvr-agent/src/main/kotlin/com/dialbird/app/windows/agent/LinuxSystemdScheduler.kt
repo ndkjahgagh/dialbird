@@ -127,15 +127,18 @@ class LinuxSystemdScheduler(
         description: String,
         execArgs: List<String>,
         wantedBy: String? = null,
+        /** `simple` for the long-running `--daemon` logon service, so the user session never waits on it. */
+        serviceType: String = "oneshot",
     ): String {
         val safeDesc = stripControlChars(description)
         val execLine = execArgs.joinToString(" ") { quoteSystemdExecArg(it) }
+        require(serviceType == "oneshot" || serviceType == "simple") { "Unsupported service type: $serviceType" }
         return buildString {
             appendLine("[Unit]")
             appendLine("Description=$safeDesc")
             appendLine()
             appendLine("[Service]")
-            appendLine("Type=oneshot")
+            appendLine("Type=$serviceType")
             appendLine("ExecStart=$execLine")
             if (!wantedBy.isNullOrBlank()) {
                 appendLine()
@@ -231,12 +234,13 @@ class LinuxSystemdScheduler(
         val execArgs = buildList {
             add(resolved.command)
             addAll(resolved.baseArguments)
-            add("--recover")
+            add(logonAgentModeArgument(paths))
         }
         val serviceContent = buildServiceUnit(
             description = "Dialbird DVR Logon Recovery",
             execArgs = execArgs,
             wantedBy = "default.target",
+            serviceType = if (execArgs.last() == "--daemon") "simple" else "oneshot",
         )
         val dir = unitDir
         val recoveryFile = serviceUnitFile(RECOVERY_UNIT_NAME)

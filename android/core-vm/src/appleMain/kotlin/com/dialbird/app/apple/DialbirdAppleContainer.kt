@@ -3,7 +3,13 @@ package com.dialbird.app.apple
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.CatchupDiagnosticsState
 import com.dialbird.app.DialbirdStore
+import com.dialbird.app.EpgSearchResult
+import com.dialbird.app.JellyfinSkipSegmentMode
+import com.dialbird.app.JellyfinTrickplayTileSpec
 import com.dialbird.app.MainUiState
+import com.dialbird.app.MultiViewLayoutPreset
+import com.dialbird.app.SavedGuideSearch
+import com.dialbird.app.SavedGuideSearches
 import com.dialbird.app.UserSyncStatus
 import com.dialbird.app.data.config.DiscoveredCloneTv
 import com.dialbird.app.data.config.DvrPaddingPolicy
@@ -34,6 +40,7 @@ import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.ingest.GuideHealthStore
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.SyncRepository
+import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
@@ -45,9 +52,12 @@ import com.dialbird.app.player.SavedSubtitleMode
 import com.dialbird.app.player.SavedTrackDescriptor
 import com.dialbird.app.player.VerifiedStreamStats
 import com.dialbird.app.player.VerifiedStreamStatsFormatter
+import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.player.VodTrackMatcher
 import com.dialbird.app.player.VodTrackPreferenceEntry
 import com.dialbird.app.player.api.PlaybackEngine
+import com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID
+import com.dialbird.app.plex.PLEX_WATCH_HISTORY_HUB_ID
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingRemoveResult
 import com.dialbird.app.recording.ScheduledWindowTrim
@@ -56,9 +66,13 @@ import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.recording.SmbSharedDvrIndex
 import com.dialbird.app.recording.SmbSizeResult
 import com.dialbird.app.recording.SmbTestResult
+import com.dialbird.app.vm.PeriodicRefreshOutcome
+import com.dialbird.app.vm.ProviderHealth
 import com.dialbird.app.vm.ToastState
 import com.dialbird.app.vm.core.DvrPlatform
+import com.dialbird.app.vm.core.dvrScheduleFailureForCode
 import com.dialbird.app.vm.core.InMemorySecretStore
+import com.dialbird.app.vm.core.InProcessPeriodicSyncScheduler
 import com.dialbird.app.vm.core.JellyfinPlatform
 import com.dialbird.app.vm.core.JellyfinSecretStore
 import com.dialbird.app.vm.core.KeyTokenStrings
@@ -70,6 +84,7 @@ import com.dialbird.app.vm.core.SmbDvrSecretStore
 import com.dialbird.app.vm.core.SourceSyncPlatform
 import com.dialbird.app.vm.core.StorePlatformHost
 import com.dialbird.app.vm.core.Strings
+import com.dialbird.app.vm.core.VmAtomicReference
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodEpisodeItem
@@ -88,6 +103,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.datetime.Clock
 import kotlinx.datetime.TimeZone
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okio.Path.Companion.toPath
@@ -122,7 +138,17 @@ sealed class AppleDvrScheduleResult {
         val recording: Recording,
         val appliedTrims: List<Recording> = emptyList(),
     ) : AppleDvrScheduleResult()
-    data class Failed(val reason: String) : AppleDvrScheduleResult()
+    /**
+     * [errorCode]: the LAN DVR Companion's machine-readable reason (a `DvrScheduleErrorReason` name), localized by
+     * the VM instead of the English [reason]; null for untyped failures (D-45).
+     */
+    data class Failed(val reason: String, val errorCode: String? = null) : AppleDvrScheduleResult()
+}
+
+/** The exception the VM reports for a failed companion schedule: typed (localized) when the companion sent a code. */
+private fun AppleDvrScheduleResult.Failed.toScheduleException(fallback: String): Exception {
+    val message = reason.ifBlank { fallback }
+    return dvrScheduleFailureForCode(errorCode, message) ?: IllegalStateException(message)
 }
 
 /** Optional Swift-side SMB / LAN DVR delegate for recording operations onto SMB NAS or LAN DVR Companion. */
@@ -420,7 +446,13 @@ class AppleLocaleHost(
         tag.trim().replace('_', '-')
 
     override fun activeLocaleTag(): String =
-        readStoredLanguageTag().ifBlank { NSLocale.currentLocale.localeIdentifier.replace('_', '-') }
+        readStoredLanguageTag().ifBlank {
+            NSLocale.currentLocale.localeIdentifier
+                .substringBefore('@')
+                .replace('_', '-')
+                .trim()
+                .ifEmpty { "en" }
+        }
 
     override fun applyApplicationLocale(normalizedTag: String) {
         onLocaleChanged(normalizedTag)
@@ -470,7 +502,7 @@ class AppleDvrPlatform(
         val scheduled = when (val result = dvrDelegate.scheduleRecording(normalized, prePaddingMinutes, postPaddingMinutes)) {
             is AppleDvrScheduleResult.Scheduled -> result.recording
             is AppleDvrScheduleResult.Failed ->
-                throw IllegalStateException(result.reason.ifBlank { "Recording could not be scheduled." })
+                throw result.toScheduleException("Recording could not be scheduled.")
         }
         if (scheduled.status == Recording.FAILED) {
             throw IllegalStateException(scheduled.detail.ifBlank { "Recording could not be scheduled." })
@@ -503,7 +535,7 @@ class AppleDvrPlatform(
             ) {
                 is AppleDvrScheduleResult.Scheduled -> result.recording to result.appliedTrims
                 is AppleDvrScheduleResult.Failed ->
-                    throw IllegalStateException(result.reason.ifBlank { "Auto-DVR recording could not be scheduled." })
+                    throw result.toScheduleException("Auto-DVR recording could not be scheduled.")
             }
             if (scheduled.status == Recording.FAILED) {
                 throw IllegalStateException(scheduled.detail.ifBlank { "Auto-DVR recording could not be scheduled." })
@@ -545,53 +577,101 @@ class AppleDvrPlatform(
 
     override suspend fun removeRecording(item: Recording, forceRemoveRowOnly: Boolean): RecordingRemoveResult =
         withContext(Dispatchers.IO) {
-            val res = if (delegate != null) {
-                delegate.removeRecording(item, forceRemoveRowOnly)
-            } else if (item.originDevice?.contains("Companion") == true && !forceRemoveRowOnly) {
-                RecordingRemoveResult.StorageDeleteFailed(
-                    storage = "Companion",
-                    reason = "LAN DVR Companion is not paired.",
-                )
-            } else {
-                val smbRel = item.smbRelativePath?.takeIf { it.isNotBlank() }
-                if (smbRel != null && !forceRemoveRowOnly) {
-                    val cfg = smbSecretStore?.getSmbDvrConfig()
-                    if (cfg == null || !cfg.isConfigured) {
-                        RecordingRemoveResult.StorageDeleteFailed(
-                            storage = "NAS",
-                            reason = "SMB NAS storage is not configured.",
-                        )
-                    } else {
-                        val currentTarget = SmbRecordingStorage.computeTargetId(cfg)
-                        if (!item.smbTargetId.isNullOrBlank() && item.smbTargetId != currentTarget) {
-                            RecordingRemoveResult.NasTargetMismatch
-                        } else {
-                            when (val delRes = SmbRecordingStorage.deleteRecordingResult(cfg, smbRel)) {
-                                is SmbDeleteResult.Deleted, is SmbDeleteResult.NotFound -> {
-                                    runCatching { SmbSharedDvrIndex.removeRecording(cfg, item.id) }
-                                    RecordingRemoveResult.Removed
-                                }
-                                is SmbDeleteResult.Failed -> RecordingRemoveResult.StorageDeleteFailed(
-                                    storage = "NAS",
-                                    reason = delRes.reason,
-                                )
-                            }
-                        }
+            val dao = dbProvider()?.recordingDao()
+            val isSharedNas = item.sourceId == Recording.NAS_SHARED_SOURCE_ID
+            var claimedPreviousStatus: String? = null
+            if (!forceRemoveRowOnly && !isSharedNas && dao != null) {
+                val existing = dao.find(item.id)
+                if (existing != null) {
+                    if (existing.status == Recording.ACTIVE || existing.status == Recording.DELETING) {
+                        return@withContext RecordingRemoveResult.BlockedActive
                     }
-                } else {
-                    RecordingRemoveResult.Removed
+                    if (dao.claimDeleting(item.id) == 0) {
+                        return@withContext RecordingRemoveResult.BlockedActive
+                    }
+                    claimedPreviousStatus = existing.status
                 }
             }
-            if (res is RecordingRemoveResult.Removed) {
-                val dao = dbProvider()?.recordingDao()
-                if (item.sourceId == Recording.NAS_SHARED_SOURCE_ID) {
-                    dao?.deleteSharedIndexCacheRow(item.id)
+            val res = try {
+                if (delegate != null) {
+                    delegate.removeRecording(item, forceRemoveRowOnly)
+                } else if (item.originDevice?.contains("Companion") == true && !forceRemoveRowOnly) {
+                    RecordingRemoveResult.StorageDeleteFailed(
+                        storage = "Companion",
+                        reason = "LAN DVR Companion is not paired.",
+                    )
                 } else {
-                    dao?.deleteIdle(item.id)
+                    val smbRel = item.smbRelativePath?.takeIf { it.isNotBlank() }
+                    if (smbRel != null && !forceRemoveRowOnly) {
+                        val cfg = smbSecretStore?.getSmbDvrConfig()
+                        if (cfg == null || !cfg.isConfigured) {
+                            RecordingRemoveResult.StorageDeleteFailed(
+                                storage = "NAS",
+                                reason = "SMB NAS storage is not configured.",
+                            )
+                        } else {
+                            val currentTarget = SmbRecordingStorage.computeTargetId(cfg)
+                            if (!item.smbTargetId.isNullOrBlank() && item.smbTargetId != currentTarget) {
+                                RecordingRemoveResult.NasTargetMismatch
+                            } else {
+                                when (val delRes = SmbRecordingStorage.deleteRecordingResult(cfg, smbRel)) {
+                                    is SmbDeleteResult.Deleted, is SmbDeleteResult.NotFound -> {
+                                        val manifestOk = runCatching {
+                                            SmbSharedDvrIndex.removeRecording(cfg, item.id)
+                                        }.getOrDefault(false)
+                                        if (!manifestOk) {
+                                            recordPendingNasManifestRemoval(
+                                                PendingNasManifestRemoval(
+                                                    targetId = currentTarget,
+                                                    subdir = cfg.subdir,
+                                                    recordingId = item.id,
+                                                ),
+                                            )
+                                        }
+                                        RecordingRemoveResult.Removed
+                                    }
+                                    is SmbDeleteResult.Failed -> RecordingRemoveResult.StorageDeleteFailed(
+                                        storage = "NAS",
+                                        reason = delRes.reason,
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        RecordingRemoveResult.Removed
+                    }
+                }
+            } catch (t: Throwable) {
+                if (claimedPreviousStatus != null && dao != null) {
+                    withContext(NonCancellable) {
+                        runCatching { dao.releaseDeleting(item.id, claimedPreviousStatus) }
+                    }
+                }
+                throw t
+            }
+            withContext(NonCancellable) {
+                if (res is RecordingRemoveResult.Removed) {
+                    if (isSharedNas) {
+                        dao?.deleteSharedIndexCacheRow(item.id)
+                    } else {
+                        if (forceRemoveRowOnly) {
+                            dao?.transition(item.id, Recording.ACTIVE, Recording.FAILED, "Removed")
+                        }
+                        dao?.deleteIdle(item.id)
+                    }
+                } else if (claimedPreviousStatus != null) {
+                    dao?.releaseDeleting(item.id, claimedPreviousStatus)
                 }
             }
             res
         }
+
+    private fun recordPendingNasManifestRemoval(entry: PendingNasManifestRemoval) {
+        val cur = prefs.getStringSet("pending_nas_manifest_removals", emptySet()).toMutableSet()
+        if (cur.add(entry.encode())) {
+            prefs.edit { putStringSet("pending_nas_manifest_removals", cur) }
+        }
+    }
 
     override fun clearSafTreeUri() {
         prefs.edit { remove("apple_dvr_tree_uri") }
@@ -650,8 +730,20 @@ class AppleJellyfinPlatform(
 class ApplePlexPlatform(
     private val storePlatform: StorePlatformHost,
     private val deviceModelName: String,
-    private val onClearArtworkCache: () -> Unit = {},
+    private val onClearArtworkCache: () -> Unit,
+    private val isTvDevice: Boolean,
 ) : PlexPlatform {
+    constructor(
+        storePlatform: StorePlatformHost,
+        deviceModelName: String,
+        onClearArtworkCache: () -> Unit = {},
+    ) : this(
+        storePlatform = storePlatform,
+        deviceModelName = deviceModelName,
+        onClearArtworkCache = onClearArtworkCache,
+        isTvDevice = storePlatform.isTvDevice(),
+    )
+
     override fun clearPlexArtworkAuth() {
         IptvHttpClient.clearPlexArtworkAuth()
         onClearArtworkCache()
@@ -660,6 +752,11 @@ class ApplePlexPlatform(
         IptvHttpClient.setPlexArtworkAuth(origin.toString(), token)
     }
     override fun deviceModel(): String? = deviceModelName.trim().ifBlank { NSProcessInfo.processInfo.hostName }
+    override fun platformName(): String = if (isTvDevice) "tvOS" else "iOS"
+    override fun platformVersion(): String {
+        val raw = NSProcessInfo.processInfo.operatingSystemVersionString.trim()
+        return OS_VERSION_RE.find(raw)?.value ?: raw.take(32)
+    }
     override fun elapsedRealtime(): Long = storePlatform.elapsedRealtimeMs()
     override suspend fun probeSmbShare(
         config: PlexConfig,
@@ -697,7 +794,18 @@ class ApplePlexPlatform(
             res is SmbSizeResult.Found
         }
     }
+
+    private companion object {
+        val OS_VERSION_RE = Regex("""\d+(?:\.\d+){1,2}""")
+    }
 }
+
+@Serializable
+private data class AppleVodCaptionOffsetEntry(
+    val scopeKey: String,
+    val captionOffsetMs: Int = 0,
+    val updatedAtMs: Long = 0L,
+)
 
 class AppleLanPlatform(
     private val localeHost: LocaleHost,
@@ -745,6 +853,7 @@ class AppleStorePlatformHost(
     private val startupCatalogFile = "$baseDir/cache/${StartupCatalogCache.FILE_NAME}"
     private val verifiedStatsFile = "$baseDir/verified_stream_stats.json"
     private val vodTrackPrefsFile = "$baseDir/vod_track_prefs_v1.json"
+    private val vodCaptionOffsetsFile = "$baseDir/vod_caption_offsets_v1.json"
 
     private val startupLock = SynchronizedObject()
     private val verifiedLock = SynchronizedObject()
@@ -754,6 +863,10 @@ class AppleStorePlatformHost(
     private val vodPrefLock = SynchronizedObject()
     private val vodPrefEntries = LinkedHashMap<String, VodTrackPreferenceEntry>()
     private var vodPrefLoaded = false
+
+    private val vodOffsetLock = SynchronizedObject()
+    private val vodOffsetEntries = LinkedHashMap<String, AppleVodCaptionOffsetEntry>()
+    private var vodOffsetLoaded = false
 
     override fun isTvDevice(): Boolean = isTvDeviceFlag
     override fun supportsHandheldPip(): Boolean = supportsPip && !isTvDeviceFlag
@@ -967,6 +1080,8 @@ class AppleStorePlatformHost(
                         label = option.rawLabel.ifBlank { option.label }.trim(),
                         channelCount = 0,
                         mimeType = option.mimeType.trim(),
+                        isForced = option.isForced,
+                        isHearingImpaired = option.isHearingImpaired,
                     ),
                     updatedAtMs = nowMs,
                 )
@@ -979,10 +1094,66 @@ class AppleStorePlatformHost(
         }
     }
 
+    override fun resetVodSubtitlePref(scopeKey: String) {
+        if (scopeKey.isBlank()) return
+        val nowMs = currentTimeMs()
+        synchronized(vodPrefLock) {
+            ensureVodPrefsLoadedLocked(nowMs)
+            val prev = vodPrefEntries[scopeKey] ?: return
+            if (prev.audio == null) {
+                vodPrefEntries.remove(scopeKey)
+            } else {
+                vodPrefEntries[scopeKey] = prev.copy(
+                    subtitleMode = SavedSubtitleMode.UNSET,
+                    subtitle = null,
+                    updatedAtMs = nowMs,
+                )
+            }
+            persistVodPrefsLocked()
+        }
+    }
+
+    override fun getVodCaptionOffsetMs(scopeKey: String): Int? {
+        if (scopeKey.isBlank()) return null
+        val nowMs = currentTimeMs()
+        return synchronized(vodOffsetLock) {
+            ensureVodOffsetsLoadedLocked(nowMs)
+            val existing = vodOffsetEntries.remove(scopeKey) ?: return@synchronized null
+            vodOffsetEntries[scopeKey] = existing
+            existing.captionOffsetMs.coerceIn(MIN_CAPTION_OFFSET_MS, MAX_CAPTION_OFFSET_MS)
+        }
+    }
+
+    override fun saveVodCaptionOffsetMs(scopeKey: String, offsetMs: Int) {
+        if (scopeKey.isBlank()) return
+        val clamped = offsetMs.coerceIn(MIN_CAPTION_OFFSET_MS, MAX_CAPTION_OFFSET_MS)
+        val nowMs = currentTimeMs()
+        synchronized(vodOffsetLock) {
+            ensureVodOffsetsLoadedLocked(nowMs)
+            if (clamped == 0) {
+                if (vodOffsetEntries.remove(scopeKey) != null) {
+                    persistVodOffsetsLocked()
+                }
+            } else {
+                vodOffsetEntries.remove(scopeKey)
+                vodOffsetEntries[scopeKey] = AppleVodCaptionOffsetEntry(
+                    scopeKey = scopeKey,
+                    captionOffsetMs = clamped,
+                    updatedAtMs = nowMs,
+                )
+                while (vodOffsetEntries.size > MAX_LRU_ENTRIES) {
+                    val eldest = vodOffsetEntries.keys.firstOrNull() ?: break
+                    vodOffsetEntries.remove(eldest)
+                }
+                persistVodOffsetsLocked()
+            }
+        }
+    }
+
     override fun deviceCapabilities(): DeviceCapabilitySnapshot = DeviceCapabilitySnapshot(
-        videoCodecs = setOf("h264", "hevc", "vp9", "av1"),
-        supportsDolbyVisionDisplay = true,
-        passthroughAudioCodecs = setOf("ac3", "eac3"),
+        videoCodecs = setOf("h264", "hevc", "vp9"),
+        supportsDolbyVisionDisplay = isTvDeviceFlag,
+        passthroughAudioCodecs = if (isTvDeviceFlag) setOf("ac3", "eac3") else emptySet(),
     )
 
     override fun redactDiagnosticText(raw: String): String {
@@ -1002,13 +1173,15 @@ class AppleStorePlatformHost(
     }
 
     override fun onLocalPlaybackActiveChanged(active: Boolean) = onLocalPlaybackActive(active)
-    override fun loadSportsConfigBundle(): com.dialbird.app.sports.SportsConfigBundle =
-        createSportsConfigLoader(prefs).loadBundledConfig()
-
     override fun createSportsConfigLoader(prefs: PreferencesStore): com.dialbird.app.sports.SportsConfigLoader =
         com.dialbird.app.sports.SportsConfigLoader(
             rawConfigProvider = sportsBundleJsonLoader,
             prefs = prefs,
+            // Reseed followed-team metadata (aliases, home call signs, RSN keywords) on every app version bump.
+            seedVersion = com.dialbird.app.DialbirdBuildConstants.VERSION_CODE,
+            onDecodeFailure = { exc ->
+                println("Dialbird SportsConfigLoader: bundled sports config unavailable (${exc::class.simpleName}: ${exc.message})")
+            },
         )
 
     private fun ensureVerifiedLoadedLocked(nowMs: Long) {
@@ -1083,6 +1256,37 @@ class AppleStorePlatformHost(
         }
     }
 
+    private fun ensureVodOffsetsLoadedLocked(nowMs: Long) {
+        if (vodOffsetLoaded) return
+        vodOffsetLoaded = true
+        val raw = readUtf8File(vodCaptionOffsetsFile) ?: return
+        if (raw.encodeToByteArray().size.toLong() !in 1L..MAX_VOD_PREFS_DISK_BYTES) return
+        val decoded = runCatching {
+            json.decodeFromString<List<AppleVodCaptionOffsetEntry>>(raw)
+        }.getOrNull() ?: return
+        vodOffsetEntries.clear()
+        for (item in decoded) {
+            if (item.scopeKey.isNotBlank() && (nowMs - item.updatedAtMs) <= MAX_VOD_PREFS_AGE_MS) {
+                vodOffsetEntries[item.scopeKey] = item.copy(
+                    captionOffsetMs = item.captionOffsetMs.coerceIn(MIN_CAPTION_OFFSET_MS, MAX_CAPTION_OFFSET_MS),
+                )
+                if (vodOffsetEntries.size >= MAX_LRU_ENTRIES) break
+            }
+        }
+    }
+
+    private fun persistVodOffsetsLocked() {
+        var encoded = json.encodeToString(vodOffsetEntries.values.toList())
+        while (encoded.encodeToByteArray().size.toLong() > MAX_VOD_PREFS_DISK_BYTES && vodOffsetEntries.isNotEmpty()) {
+            val eldest = vodOffsetEntries.keys.firstOrNull() ?: break
+            vodOffsetEntries.remove(eldest)
+            encoded = json.encodeToString(vodOffsetEntries.values.toList())
+        }
+        if (encoded.encodeToByteArray().size.toLong() <= MAX_VOD_PREFS_DISK_BYTES) {
+            writeUtf8FileAtomic(vodCaptionOffsetsFile, encoded)
+        }
+    }
+
     @OptIn(ExperimentalForeignApi::class)
     private fun readUtf8File(path: String): String? = runCatching {
         val fm = NSFileManager.defaultManager
@@ -1127,6 +1331,8 @@ class AppleStorePlatformHost(
         const val MAX_VERIFIED_AGE_MS = 30L * 24L * 60L * 60L * 1000L
         const val MAX_VOD_PREFS_DISK_BYTES = 256L * 1024L
         const val MAX_VOD_PREFS_AGE_MS = 365L * 24L * 60L * 60L * 1000L
+        const val MIN_CAPTION_OFFSET_MS = -10_000
+        const val MAX_CAPTION_OFFSET_MS = 10_000
 
         val SENSITIVE_HEADERS_RE = Regex(
             """(?:^|\b)(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-(?:api-key|auth-token|access-token|session-token))\s*(?::|=)\s*[^\r\n]+""",
@@ -1146,6 +1352,8 @@ private class AppleSourceSyncPlatform(
     private val storePlatform: AppleStorePlatformHost,
     private val playbackActiveProvider: () -> Boolean,
     private val runningRecordingsProvider: () -> Boolean,
+    private val periodicScheduler: InProcessPeriodicSyncScheduler,
+    private val meteredProvider: () -> Boolean,
 ) : SourceSyncPlatform {
     override fun cancelReminderAlarm(reminderId: String) = Unit
     override fun clearVodReplayCache() = Unit
@@ -1157,16 +1365,25 @@ private class AppleSourceSyncPlatform(
         enabled: Boolean,
         allowMetered: Boolean?,
         forceUpdate: Boolean,
-    ) = Unit
+    ) {
+        periodicScheduler.configure(
+            intervalHours = intervalHours,
+            enabled = enabled,
+            forceUpdate = forceUpdate,
+        )
+    }
     override fun hasInternetCapability(): Boolean = true
-    override fun isActiveNetworkMetered(): Boolean = false
+    override fun isActiveNetworkMetered(): Boolean = meteredProvider()
     override fun isPlaybackActiveOrRecent(): Boolean = playbackActiveProvider()
     override fun hasRunningRecordings(): Boolean = runningRecordingsProvider()
 }
 
 class AppleVodDownloadPlatformHost(
     downloadsDirPath: String?,
+    private val prefs: PreferencesStore?,
 ) : VodDownloadPlatformHost {
+    constructor(downloadsDirPath: String?) : this(downloadsDirPath = downloadsDirPath, prefs = null)
+
     private val normalizedDir: String? = downloadsDirPath?.trim()?.takeIf { it.isNotEmpty() }
 
     @OptIn(ExperimentalForeignApi::class)
@@ -1191,6 +1408,14 @@ class AppleVodDownloadPlatformHost(
         val fm = NSFileManager.defaultManager
         if (!fm.fileExistsAtPath(clean)) return true
         return fm.removeItemAtPath(clean, error = null)
+    }
+
+    override fun maxOfflineStorageBytes(): Long {
+        val p = prefs ?: return 0L
+        val explicitBytes = p.getLong("plex_offline_max_storage_bytes", 0L)
+        if (explicitBytes > 0L) return explicitBytes
+        val gb = p.getInt("plex_offline_max_storage_gb", 0)
+        return if (gb > 0) gb.toLong() * 1024L * 1024L * 1024L else 0L
     }
 }
 
@@ -1231,6 +1456,7 @@ class DialbirdAppleContainer(
         ?: AppleVodDownloadPlatformHost(
             downloadsDirPath = platformDownloadsDir?.takeIf { it.isNotBlank() }
                 ?: dbPath.substringBeforeLast('/', "").takeIf { it.isNotBlank() }?.let { "$it/vod_downloads" },
+            prefs = prefs,
         )
     val db: DialbirdDatabase = DialbirdDatabase.buildAppleDatabase(dbPath = dbPath)
     val localeHost: LocaleHost = AppleLocaleHost(prefs = prefs, onLocaleChanged = onLocaleChanged)
@@ -1245,6 +1471,13 @@ class DialbirdAppleContainer(
         storageDirPath = dbPath.substringBeforeLast('/', "").ifBlank { null },
     )
     val storePlatform: StorePlatformHost = appleStorePlatform
+    private val storeRef = VmAtomicReference<DialbirdStore?>(null)
+    private val periodicSyncScheduler = InProcessPeriodicSyncScheduler(
+        scope = scope,
+        refresh = { allowWhileBusy ->
+            storeRef.get()?.runInProcessPeriodicRefresh(allowWhileBusy) ?: PeriodicRefreshOutcome.DISABLED
+        },
+    )
     val store: DialbirdStore = DialbirdStore(
         parentScope = scope,
         prefs = prefs,
@@ -1267,7 +1500,11 @@ class DialbirdAppleContainer(
         sourceSyncPlatform = AppleSourceSyncPlatform(
             storePlatform = appleStorePlatform,
             playbackActiveProvider = { playbackEngine.hasActivePlayback() },
-            runningRecordingsProvider = { store.uiState.value.recordings.any { it.status == Recording.ACTIVE } },
+            runningRecordingsProvider = {
+                storeRef.get()?.uiState?.value?.recordings?.any { it.status == Recording.ACTIVE } == true
+            },
+            periodicScheduler = periodicSyncScheduler,
+            meteredProvider = { !resolvedVodDownloadHost.isWifiConnected() },
         ),
         jellyfinPlatform = AppleJellyfinPlatform(
             storePlatform = storePlatform,
@@ -1279,17 +1516,97 @@ class DialbirdAppleContainer(
             storePlatform = storePlatform,
             deviceModelName = deviceModelName,
             onClearArtworkCache = onClearPlexArtworkCache,
+            isTvDevice = isTvDevice,
         ),
         lanPlatform = AppleLanPlatform(localeHost = localeHost, bridge = lanBridgeDelegate),
         strings = strings,
         ioDispatcher = Dispatchers.IO,
         defaultDispatcher = Dispatchers.Default,
         mainImmediate = Dispatchers.Main.immediate,
-    )
+    ).also { storeRef.set(it) }
 
     val uiState: StateFlow<MainUiState> get() = store.uiState
     val toastState: StateFlow<ToastState?> get() = store.toastState
     val syncStatusText: StateFlow<String> get() = store.syncStatusText
+    val providerHealth: StateFlow<Map<String, ProviderHealth>> get() = store.providerHealth
+    val savedGuideSearches: SavedGuideSearches get() = store.savedGuideSearches
+    val plexWatchHistoryHubId: String get() = PLEX_WATCH_HISTORY_HUB_ID
+    val plexContinueWatchingHubId: String get() = PLEX_CONTINUE_WATCHING_HUB_ID
+
+    fun checkProvider(sourceId: String) = store.checkProvider(sourceId)
+    fun clearProviderHealth() = store.clearProviderHealth()
+
+    @Throws(Exception::class)
+    suspend fun runSavedGuideSearch(
+        owner: String,
+        search: SavedGuideSearch,
+        limit: Int = 150,
+    ): List<EpgSearchResult> = store.runSavedGuideSearch(owner = owner, search = search, limit = limit)
+
+    fun editChannelGrouping(profileId: String, edit: ChannelGrouping.Edit) =
+        store.editChannelGrouping(profileId = profileId, edit = edit)
+
+    fun buildActivePlexSeekPreview(positionMs: Long): JellyfinTrickplayTileSpec? =
+        store.buildActivePlexSeekPreview(positionMs)
+
+    fun buildActiveJellyfinTrickplayTileSpec(positionMs: Long): JellyfinTrickplayTileSpec? =
+        store.buildActiveJellyfinTrickplayTileSpec(positionMs)
+
+    fun setJellyfinSkipSegmentMode(mode: JellyfinSkipSegmentMode) =
+        store.setJellyfinSkipSegmentMode(mode)
+
+    fun evaluateJellyfinAutoSkipAtPosition(positionMs: Long): JellyfinMediaSegment? =
+        store.evaluateJellyfinAutoSkipAtPosition(positionMs)
+
+    fun setMultiViewLayoutPreset(preset: MultiViewLayoutPreset) =
+        store.setMultiViewLayoutPreset(preset)
+
+    fun setVideoDecoderMode(mode: VideoDecoderMode) =
+        store.setVideoDecoderMode(mode)
+
+    fun setChannelDecoderOverride(channelId: String, mode: VideoDecoderMode?) =
+        store.setChannelDecoderOverride(channelId, mode)
+
+    fun refreshDispatcharrDvr(silent: Boolean = true) =
+        store.refreshDispatcharrDvr(silent)
+
+    @Throws(Exception::class)
+    suspend fun scheduleDispatcharrRecording(
+        channel: ChannelEntity,
+        title: String,
+        startMs: Long,
+        endMs: Long,
+        prePaddingMin: Int,
+        postPaddingMin: Int,
+    ): String? = store.scheduleDispatcharrRecording(
+        channel = channel,
+        title = title,
+        startMs = startMs,
+        endMs = endMs,
+        prePaddingMin = prePaddingMin,
+        postPaddingMin = postPaddingMin,
+    )
+
+    val offlineStorageCapGb: Int
+        get() = prefs.getInt("plex_offline_max_storage_gb", 0).coerceAtLeast(0)
+
+    val maxOfflineStorageBytes: Long
+        get() {
+            val explicitBytes = prefs.getLong("plex_offline_max_storage_bytes", 0L)
+            if (explicitBytes > 0L) return explicitBytes
+            val gb = offlineStorageCapGb
+            return if (gb > 0) gb.toLong() * 1024L * 1024L * 1024L else 0L
+        }
+
+    fun setOfflineStorageCapGb(gb: Int): Boolean {
+        val st = store.uiState.value
+        if (st.isMutationRestricted || st.isProfileSelectionRequired) return false
+        val clamped = gb.coerceIn(0, 1024)
+        return prefs.edit {
+            putInt("plex_offline_max_storage_gb", clamped)
+            remove("plex_offline_max_storage_bytes")
+        }
+    }
 
     fun activePlexFallbackUrl(): String? =
         (store.activeTarget as? ActivePlaybackTarget.PlexItemTarget)?.plan?.fallbackUrl?.takeIf { it.isNotBlank() }
@@ -1300,14 +1617,15 @@ class DialbirdAppleContainer(
     val activeProfile: UserProfileEntity get() = store.uiState.value.activeProfile
     val profiles: List<UserProfileEntity> get() = store.uiState.value.profiles
     val showProfilePicker: Boolean get() = store.uiState.value.showProfilePicker
+    val isProfileSelectionRequired: Boolean get() = store.uiState.value.isProfileSelectionRequired
     val isKidsModeRestricted: Boolean get() = store.uiState.value.isKidsModeRestricted
 
     fun openProfilePicker() = store.openProfilePicker()
     fun dismissProfilePicker() = store.dismissProfilePicker()
 
     @Throws(Exception::class)
-    suspend fun switchProfile(profileId: String, pinInput: String? = null): Boolean =
-        store.switchProfile(profileId, pinInput)
+    suspend fun switchProfile(profileId: String, pinInput: String? = null, targetPinInput: String? = null): Boolean =
+        store.switchProfile(profileId, pinInput, targetPinInput)
 
     @Throws(Exception::class)
     suspend fun createProfile(
@@ -1338,6 +1656,7 @@ class DialbirdAppleContainer(
         clearPin: Boolean = false,
         clearAllowedGroups: Boolean = false,
         clearCountryFilter: Boolean = false,
+        authPin: String? = null,
     ): UserProfileEntity? = store.updateProfile(
         profileId = profileId,
         name = name,
@@ -1349,12 +1668,16 @@ class DialbirdAppleContainer(
         clearPin = clearPin,
         clearAllowedGroups = clearAllowedGroups,
         clearCountryFilter = clearCountryFilter,
+        authPin = authPin,
     )
 
     @Throws(Exception::class)
-    suspend fun deleteProfile(profileId: String): Boolean = store.deleteProfile(profileId)
+    suspend fun deleteProfile(profileId: String, authPin: String? = null): Boolean = store.deleteProfile(profileId, authPin)
     @Throws(Exception::class)
     suspend fun unlockKidsSettings(pinInput: String?): Boolean = store.unlockKidsSettings(pinInput)
+    /** D-19 step 1: verifies the Kids-exit (parent/admin) PIN without switching profiles. */
+    @Throws(Exception::class)
+    suspend fun verifyKidsExitPin(pinInput: String?): Boolean = store.verifyKidsExitPin(pinInput)
     fun lockKidsSettings() = store.lockKidsSettings()
 
     // Manual Catch-Up & Diagnostics
@@ -1447,11 +1770,16 @@ class DialbirdAppleContainer(
     @Throws(Exception::class)
     suspend fun syncNowWithUserRemoteAsync(): UserSyncResult = store.syncNowWithUserRemoteAsync()
 
-    fun onForeground() = store.onForegroundStart()
+    fun onForeground() {
+        store.onForegroundStart()
+        periodicSyncScheduler.nudge()
+    }
     fun onBackground(keepLiveAudioAlive: Boolean = false) = store.onBackgroundStop(keepLiveAudioAlive = keepLiveAudioAlive)
 
     fun dispose() {
+        periodicSyncScheduler.stop()
         store.onCleared()
+        storeRef.set(null)
         scope.cancel()
         runCatching { db.close() }
     }

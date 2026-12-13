@@ -1,0 +1,14 @@
+<resources>
+    <string name="plex_watch_history">Watch History</string>
+    <string name="home_plex_watch_history">Plex · Watch History</string>
+    <string name="plex_collections">Collections</string>
+    <string name="plex_no_collections">No collections found</string>
+    <string name="plex_track_forced">Forced</string>
+    <string name="plex_sub_find">Find subtitles</string>
+    <string name="plex_sub_confirm">Add these subtitles to this item on your Plex server?</string>
+    <string name="plex_sub_unavailable">Could not verify subtitles. Check Plex before trying again.</string>
+    <string name="plex_split_incomplete">Some files or durations are unavailable. Only the selected file can play.</string>
+    <string name="plex_current_profile">Profile: %1$s</string>
+    <string name="plex_choose_profile">Choose a Plex profile</string>
+    <string name="plex_profile_pin_required">%1$s · PIN required</string>
+</resources>

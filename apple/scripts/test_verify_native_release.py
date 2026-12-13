@@ -2,18 +2,24 @@ import hashlib
 import json
 from pathlib import Path
 import plistlib
+import subprocess
 import tempfile
 import unittest
 from zipfile import ZipFile
 
 from verify_native_release import (
+    EXPECTED_APPLE_LOCALES,
     INVENTORY_NAME,
     OFFER_NAME,
+    REQUIRED_APPLE_LICENSES,
+    macho_identity,
+    run_apple_tool,
     verify_ipa,
     verify_link_map,
     verify_materials,
     verify_mpv_artifacts,
     verify_package_pins,
+    verify_static,
 )
 
 
@@ -177,6 +183,168 @@ class AppleNativeReleaseTest(unittest.TestCase):
         members[OFFER_NAME] = b"different source offer"
         with self.assertRaisesRegex(ValueError, "IPA notice differs"):
             verify()
+
+    def test_run_apple_tool_falls_back_to_xcrun_for_otool_and_nm(self):
+        calls = []
+
+        def fake_which(name):
+            return {"otool": "/usr/bin/otool", "xcrun": "/usr/bin/xcrun"}.get(name)
+
+        def failing_direct_runner(cmd, text=True):
+            calls.append(cmd)
+            if cmd[0] == "/usr/bin/otool":
+                raise subprocess.CalledProcessError(1, cmd)
+            return "/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n"
+
+        out = run_apple_tool("otool", "-L", Path("/tmp/Dialbird"), runner=failing_direct_runner, which=fake_which, developer_dir="")
+        self.assertIn("libSystem.B.dylib", out)
+        self.assertEqual(calls, [
+            ["/usr/bin/otool", "-L", Path("/tmp/Dialbird")],
+            ["/usr/bin/xcrun", "otool", "-L", Path("/tmp/Dialbird")],
+        ])
+
+        nm_calls = []
+
+        def nm_runner(cmd, text=True):
+            nm_calls.append(cmd)
+            return "0000000000000000 T _mpv_create\n"
+
+        # nm not on PATH -> falls straight through to xcrun nm
+        nm_out = run_apple_tool("nm", "-gU", Path("/tmp/Dialbird"), runner=nm_runner, which=fake_which, developer_dir="")
+        self.assertIn("_mpv_create", nm_out)
+        self.assertEqual(nm_calls, [["/usr/bin/xcrun", "nm", "-gU", Path("/tmp/Dialbird")]])
+
+        # DEVELOPER_DIR set -> prefers xcrun first, then falls back to direct tool inside DEVELOPER_DIR
+        dev_root = self.root / "Xcode.app/Contents/Developer"
+        dev_otool = dev_root / "Toolchains/XcodeDefault.xctoolchain/usr/bin/otool"
+        dev_otool.parent.mkdir(parents=True)
+        dev_otool.write_text("#!/bin/sh\n", encoding="utf-8")
+        dev_calls = []
+
+        def dev_runner(cmd, text=True):
+            dev_calls.append(cmd)
+            if cmd[0].endswith("xcrun"):
+                raise FileNotFoundError("xcrun unavailable")
+            return "/System/Library/Frameworks/Foundation.framework/Foundation (compatibility version 300.0.0)\n"
+
+        dev_out = run_apple_tool("otool", "-L", Path("/tmp/Dialbird"), runner=dev_runner, which=fake_which, developer_dir=str(dev_root))
+        self.assertIn("Foundation.framework", dev_out)
+        self.assertEqual(dev_calls, [
+            ["/usr/bin/xcrun", "otool", "-L", Path("/tmp/Dialbird")],
+            [str(dev_otool), "-L", Path("/tmp/Dialbird")],
+        ])
+
+        # Verify macho_identity routes through tool_runner cleanly
+        uuids, deps = macho_identity(
+            Path("/tmp/Dialbird"),
+            members={"Payload/Dialbird.app/Frameworks/DialbirdCore.framework/DialbirdCore"},
+            bundle="Payload/Dialbird.app",
+            tool_runner=lambda tool, *args: (
+                "UUID: 11111111-2222-3333-4444-555555555555 (arm64) /tmp/Dialbird\n"
+                if tool == "dwarfdump"
+                else "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n"
+                     "\t@rpath/DialbirdCore.framework/DialbirdCore (compatibility version 1.0.0)\n"
+            ),
+        )
+        self.assertEqual(uuids, [("11111111-2222-3333-4444-555555555555", "arm64")])
+        self.assertEqual(deps, ["/usr/lib/libSystem.B.dylib", "@rpath/DialbirdCore.framework/DialbirdCore"])
+
+    def _make_static_apple_fixture(self):
+        apple_root = self.root / "apple_fixture"
+        res_dir = apple_root / "Dialbird/Resources"
+        lic_dir = res_dir / "Licenses"
+        src_dir = apple_root / "Dialbird/Sources"
+        lic_dir.mkdir(parents=True)
+        src_dir.mkdir(parents=True)
+
+        xcstrings = {
+            "sourceLanguage": "en",
+            "strings": {
+                "nav_tv_guide": {
+                    "localizations": {
+                        loc: {"stringUnit": {"state": "translated", "value": f"Guide-{loc}"}}
+                        for loc in sorted(EXPECTED_APPLE_LOCALES)
+                    }
+                }
+            },
+            "version": "1.0",
+        }
+        (res_dir / "Localizable.xcstrings").write_text(json.dumps(xcstrings), encoding="utf-8")
+        (src_dir / "Sample.swift").write_text('let x = loc("nav_tv_guide")\n', encoding="utf-8")
+        for plist_name in ("Info-iOS.plist", "Info-tvOS.plist"):
+            (apple_root / "Dialbird" / plist_name).write_bytes(
+                plistlib.dumps({"NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True}})
+            )
+        inv = {
+            "packages": {"mpvkit": "1.1.0-n9.0.2"},
+            "notices": ["THIRD-PARTY-NOTICES.txt"],
+            "source_components": ["mpvkit"],
+            "source_repositories": {
+                "mpvkit": {"repository": "https://example.org/mpvkit", "references": ["1.1.0"]},
+                "libudfread": {"repository": "https://example.org/libudfread", "references": []},
+            },
+            "archive_evidence": {
+                "libudfread": "Resolved from libbluray subproject.",
+            },
+        }
+        (lic_dir / INVENTORY_NAME).write_text(json.dumps(inv), encoding="utf-8")
+        for lic in REQUIRED_APPLE_LICENSES:
+            (lic_dir / lic).write_text("license text\n", encoding="utf-8")
+        (apple_root / "project.yml").write_text('packages:\n  MPVKit:\n    exactVersion: "1.1.0-n9.0.2"\n', encoding="utf-8")
+        return apple_root
+
+    def test_verify_static_checks_repo_and_rejects_regressions(self):
+        repo_apple = Path(__file__).resolve().parents[1]
+        summary = verify_static(repo_apple)
+        self.assertGreater(summary["xcstrings_keys"], 100)
+        self.assertEqual(summary["locales"], len(EXPECTED_APPLE_LOCALES))
+
+        fixture = self._make_static_apple_fixture()
+        self.assertEqual(verify_static(fixture)["swift_keys"], 1)
+
+        # Reject conflicting ATS keys (NSAllowsArbitraryLoads=true + NSAllowsLocalNetworking=true)
+        (fixture / "Dialbird/Info-iOS.plist").write_bytes(
+            plistlib.dumps({
+                "NSAppTransportSecurity": {
+                    "NSAllowsArbitraryLoads": True,
+                    "NSAllowsLocalNetworking": True,
+                }
+            })
+        )
+        with self.assertRaisesRegex(ValueError, "must not be combined"):
+            verify_static(fixture)
+
+        # Narrowed ATS with NSAllowsLocalNetworking=true (without NSAllowsArbitraryLoads=true) is valid
+        (fixture / "Dialbird/Info-iOS.plist").write_bytes(
+            plistlib.dumps({
+                "NSAppTransportSecurity": {
+                    "NSAllowsLocalNetworking": True,
+                    "NSAllowsArbitraryLoadsForMedia": True,
+                }
+            })
+        )
+        verify_static(fixture)
+
+        # Reject missing Swift localization key
+        (fixture / "Dialbird/Sources/Sample.swift").write_text('let x = loc("missing_key_xyz")\n', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Missing Apple localization keys"):
+            verify_static(fixture)
+        (fixture / "Dialbird/Sources/Sample.swift").write_text('let x = loc("nav_tv_guide")\n', encoding="utf-8")
+
+        # Reject GPL-3.0.txt
+        gpl = fixture / "Dialbird/Resources/Licenses/GPL-3.0.txt"
+        gpl.write_text("gpl\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "GPL-3.0.txt"):
+            verify_static(fixture)
+        gpl.unlink()
+
+        # Reject empty source_repositories references lacking archive_evidence
+        inv_path = fixture / "Dialbird/Resources/Licenses" / INVENTORY_NAME
+        inv = json.loads(inv_path.read_text(encoding="utf-8"))
+        inv["archive_evidence"] = {}
+        inv_path.write_text(json.dumps(inv), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "empty references without archive_evidence"):
+            verify_static(fixture)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,12 @@ struct ProfilePickerSheet: View {
     @State private var pendingPinProfile: UserProfileEntity?
     @State private var switchPinInput: String = ""
     @State private var switchPinError: String = ""
+    /// Step-1 (parent/admin) PIN captured while a two-step Kids exit asks for the target profile's PIN.
+    @State private var capturedKidsExitPin: String?
+    @State private var pendingDeleteProfile: UserProfileEntity?
+    @State private var deleteAuthPinInput: String = ""
+    @State private var deleteAuthPinError: String = ""
+    @State private var editorAuthPinInput: String = ""
 
     @State private var unlockKidsPinInput: String = ""
     @State private var unlockKidsPinError: String = ""
@@ -40,6 +46,8 @@ struct ProfilePickerSheet: View {
             Group {
                 if let target = pendingPinProfile {
                     pinChallengeView(target: target, state: st)
+                } else if let target = pendingDeleteProfile {
+                    deleteAuthView(target: target)
                 } else if manageMode {
                     manageProfilesView(st)
                 } else {
@@ -48,13 +56,16 @@ struct ProfilePickerSheet: View {
             }
             .navigationTitle(manageMode ? model.loc("profile_manage_title") : model.loc("profile_picker_title"))
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(model.loc("common_close")) {
-                        model.dismissProfilePicker()
-                        dismiss()
+                // A PIN-protected profile restored at launch must be re-verified: no Close until a profile is picked.
+                if !st.isProfileSelectionRequired {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(model.loc("common_close")) {
+                            model.dismissProfilePicker()
+                            dismiss()
+                        }
                     }
                 }
-                if pendingPinProfile == nil {
+                if pendingPinProfile == nil && pendingDeleteProfile == nil && !st.isProfileSelectionRequired && !st.parent.restricted {
                     ToolbarItem(placement: .confirmationAction) {
                         Button(manageMode ? model.loc("common_done") : model.loc("profile_manage_btn")) {
                             withAnimation {
@@ -68,9 +79,10 @@ struct ProfilePickerSheet: View {
                 }
             }
             .onAppear {
-                manageMode = initialManageMode
+                manageMode = initialManageMode && !st.isProfileSelectionRequired && !st.parent.restricted
             }
         }
+        .interactiveDismissDisabled(st.isProfileSelectionRequired)
     }
 
     // MARK: - Who's Watching Grid
@@ -116,7 +128,7 @@ struct ProfilePickerSheet: View {
                                 .frame(maxWidth: .infinity)
                             }
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.dialbirdFocus(cornerRadius: 14))
                     }
                 }
             }
@@ -128,7 +140,9 @@ struct ProfilePickerSheet: View {
 
     @ViewBuilder
     private func pinChallengeView(target: UserProfileEntity, state st: MainUiState) -> some View {
-        let leavingKids = st.activeProfile.isKidsProfile && !target.isKidsProfile
+        let steps = ProfileController.Companion.shared.profileSwitchPinSteps(state: st, target: target)
+        // Step 1 asks for the parent/admin PIN; step 2 (only when both are needed) for the target's own PIN.
+        let askingKidsExitPin = steps.kidsExitPin && capturedKidsExitPin == nil
         Form {
             Section {
                 HStack(spacing: 12) {
@@ -136,7 +150,7 @@ struct ProfilePickerSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(target.name)
                             .font(DialbirdTheme.font(16, weight: .bold))
-                        Text(leavingKids ? model.loc("profile_kids_exit_pin_hint") : model.loc("profile_enter_pin_hint"))
+                        Text(askingKidsExitPin ? model.loc("profile_kids_exit_pin_hint") : model.loc("profile_enter_pin_hint"))
                             .font(DialbirdTheme.font(12))
                             .foregroundStyle(.secondary)
                     }
@@ -151,14 +165,39 @@ struct ProfilePickerSheet: View {
 
                 HStack(spacing: 12) {
                     Button(model.loc("common_continue")) {
+                        if askingKidsExitPin && steps.targetPin {
+                            // D-19: check step 1 on its own (no switch) so a wrong parent PIN is reported here and
+                            // a later step-2 failure is known to be the target PIN.
+                            let enteredKidsExitPin = switchPinInput
+                            Task {
+                                if await model.verifyKidsExitPin(pinInput: enteredKidsExitPin) {
+                                    capturedKidsExitPin = enteredKidsExitPin
+                                    switchPinInput = ""
+                                    switchPinError = ""
+                                } else {
+                                    switchPinInput = ""
+                                    switchPinError = model.loc("profile_pin_invalid")
+                                }
+                            }
+                            return
+                        }
+                        let kidsExitPin: String? = steps.kidsExitPin ? (capturedKidsExitPin ?? switchPinInput) : nil
+                        let targetPin: String? = steps.targetPin ? switchPinInput : nil
                         Task {
-                            let ok = await model.switchProfile(profileId: target.id, pinInput: switchPinInput)
+                            let ok = await model.switchProfile(
+                                profileId: target.id,
+                                pinInput: kidsExitPin,
+                                targetPinInput: targetPin
+                            )
                             if ok {
                                 switchPinInput = ""
                                 switchPinError = ""
+                                capturedKidsExitPin = nil
                                 pendingPinProfile = nil
                                 dismiss()
                             } else {
+                                // Step 1 was already verified: stay on the target-PIN step with the error shown.
+                                switchPinInput = ""
                                 switchPinError = model.loc("profile_pin_invalid")
                             }
                         }
@@ -169,6 +208,7 @@ struct ProfilePickerSheet: View {
                         pendingPinProfile = nil
                         switchPinInput = ""
                         switchPinError = ""
+                        capturedKidsExitPin = nil
                     }
                     .buttonStyle(.bordered)
                 }
@@ -236,11 +276,24 @@ struct ProfilePickerSheet: View {
 
                             if profile.id != UserProfileEntity.companion.DEFAULT_ID && profile.id != st.activeProfile.id {
                                 Button(model.loc("common_delete"), role: .destructive) {
-                                    Task {
-                                        if editingProfileId == profile.id {
-                                            resetEditor()
+                                    if editingProfileId == profile.id {
+                                        resetEditor()
+                                    }
+                                    let needsPin = ProfileController.Companion.shared.manageAuthPinRequired(
+                                        state: st,
+                                        existing: profile,
+                                        changesPin: false,
+                                        turnsOffKids: false,
+                                        deleting: true
+                                    )
+                                    if needsPin {
+                                        deleteAuthPinInput = ""
+                                        deleteAuthPinError = ""
+                                        pendingDeleteProfile = profile
+                                    } else {
+                                        Task {
+                                            _ = await model.deleteProfile(profileId: profile.id)
                                         }
-                                        _ = await model.deleteProfile(profileId: profile.id)
                                     }
                                 }
                                 .buttonStyle(.bordered)
@@ -267,7 +320,7 @@ struct ProfilePickerSheet: View {
                                                 .strokeBorder(.white, lineWidth: avatarColor.uppercased() == hex ? 3 : 0)
                                         )
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.dialbirdFocus(cornerRadius: 999, focusedScale: 1.12))
                             }
                         }
                     }
@@ -277,6 +330,12 @@ struct ProfilePickerSheet: View {
                     SecureField(model.loc("profile_pin_optional_placeholder"), text: $profilePinInput)
                     if editingProfileId != nil {
                         Toggle(model.loc("profile_clear_pin_toggle"), isOn: $clearPin)
+                    }
+                    if editorNeedsAuthPin(st) {
+                        Text(model.loc("profile_auth_pin_hint"))
+                            .font(DialbirdTheme.font(12))
+                            .foregroundStyle(.secondary)
+                        SecureField(model.loc("parental_pin_label"), text: $editorAuthPinInput)
                     }
 
                     if isKidsProfile && !st.buckets.isEmpty {
@@ -292,7 +351,7 @@ struct ProfilePickerSheet: View {
                                     } label: {
                                         DialbirdPill(title: grp, isSelected: chosen)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.dialbirdPillFocus)
                                 }
                             }
                         }
@@ -311,7 +370,7 @@ struct ProfilePickerSheet: View {
                                     } label: {
                                         DialbirdPill(title: preset.code, isSelected: chosen)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.dialbirdPillFocus)
                                 }
                             }
                         }
@@ -356,16 +415,16 @@ struct ProfilePickerSheet: View {
     }
 
     private func handleProfileTap(_ profile: UserProfileEntity, state st: MainUiState) {
-        if profile.id == st.activeProfile.id {
+        if profile.id == st.activeProfile.id && !st.isProfileSelectionRequired {
             model.dismissProfilePicker()
             dismiss()
             return
         }
-        let leavingKids = st.activeProfile.isKidsProfile && !profile.isKidsProfile
-        let requiresPin = leavingKids || !profile.pinHash.isEmpty
-        if requiresPin {
+        let steps = ProfileController.Companion.shared.profileSwitchPinSteps(state: st, target: profile)
+        if steps.requiresAnyPin {
             switchPinInput = ""
             switchPinError = ""
+            capturedKidsExitPin = nil
             pendingPinProfile = profile
             return
         }
@@ -380,6 +439,100 @@ struct ProfilePickerSheet: View {
         }
     }
 
+    /// Whether saving the current editor draft needs the target's current PIN or the parent/admin PIN.
+    private func editorNeedsAuthPin(_ st: MainUiState) -> Bool {
+        guard let editId = editingProfileId,
+              let existing = st.profiles.first(where: { $0.id == editId }) else {
+            return false
+        }
+        let newPin = profilePinInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Clearing or growing a Kids profile's allowed groups / country filter needs the parent or admin PIN.
+        let groupsJson = draftGroupsJson()
+        let countriesJson = draftCountriesJson()
+        let widensKidsScope = ProfileController.Companion.shared.widensKidsScope(
+            existing: existing,
+            allowedGroupsJson: groupsModified ? groupsJson : nil,
+            countryFilterJson: countriesModified ? countriesJson : nil,
+            clearAllowedGroups: groupsModified && groupsJson == nil,
+            clearCountryFilter: countriesModified && countriesJson == nil
+        )
+        return ProfileController.Companion.shared.manageAuthPinRequired(
+            state: st,
+            existing: existing,
+            changesPin: !newPin.isEmpty || clearPin,
+            turnsOffKids: !isKidsProfile,
+            widensKidsScope: widensKidsScope,
+            deleting: false
+        )
+    }
+
+    /// Allowed-groups JSON the editor draft would save (nil = no group restriction).
+    private func draftGroupsJson() -> String? {
+        selectedGroups.isEmpty ? nil : Self.encodeStringArrayJson(Array(selectedGroups).sorted())
+    }
+
+    /// Country-filter JSON the editor draft would save (nil = no country filter).
+    private func draftCountriesJson() -> String? {
+        guard !selectedCountries.isEmpty else { return nil }
+        return ProfileController.Companion.shared.encodeCountryFilter(
+            filter: CountryFilterConfig(
+                allowedCountries: selectedCountries,
+                includeUntagged: initialCountryFilterConfig?.includeUntagged ?? true,
+                mode: initialCountryFilterConfig?.mode ?? .includeOnly
+            )
+        )
+    }
+
+    // MARK: - PIN confirmation for deleting a protected profile
+
+    @ViewBuilder
+    private func deleteAuthView(target: UserProfileEntity) -> some View {
+        Form {
+            Section {
+                HStack(spacing: 12) {
+                    profileAvatar(target, size: 44)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(target.name)
+                            .font(DialbirdTheme.font(16, weight: .bold))
+                        Text(model.loc("profile_auth_pin_hint"))
+                            .font(DialbirdTheme.font(12))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                SecureField(model.loc("parental_pin_label"), text: $deleteAuthPinInput)
+                if !deleteAuthPinError.isEmpty {
+                    Text(deleteAuthPinError)
+                        .font(DialbirdTheme.font(12))
+                        .foregroundStyle(.red)
+                }
+
+                HStack(spacing: 12) {
+                    Button(model.loc("common_delete"), role: .destructive) {
+                        Task {
+                            let ok = await model.deleteProfile(profileId: target.id, authPin: deleteAuthPinInput)
+                            deleteAuthPinInput = ""
+                            if ok {
+                                deleteAuthPinError = ""
+                                pendingDeleteProfile = nil
+                            } else {
+                                deleteAuthPinError = model.loc("profile_pin_invalid")
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button(model.loc("common_cancel")) {
+                        pendingDeleteProfile = nil
+                        deleteAuthPinInput = ""
+                        deleteAuthPinError = ""
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
+    }
+
     private func beginEditing(_ profile: UserProfileEntity) {
         editingProfileId = profile.id
         nameInput = profile.name
@@ -387,6 +540,7 @@ struct ProfilePickerSheet: View {
         isKidsProfile = profile.isKidsProfile
         profilePinInput = ""
         clearPin = false
+        editorAuthPinInput = ""
         selectedGroups = Set(ProfileController.Companion.shared.parseAllowedGroups(rawJson: profile.allowedGroupsJson))
         groupsModified = false
         let parsedCountry = ProfileController.Companion.shared.parseCountryFilter(rawJson: profile.countryFilterJson)
@@ -403,6 +557,7 @@ struct ProfilePickerSheet: View {
         isKidsProfile = false
         profilePinInput = ""
         clearPin = false
+        editorAuthPinInput = ""
         selectedGroups = []
         groupsModified = false
         selectedCountries = []
@@ -423,18 +578,8 @@ struct ProfilePickerSheet: View {
             return
         }
 
-        let groupsJson: String? = selectedGroups.isEmpty ? nil : Self.encodeStringArrayJson(Array(selectedGroups).sorted())
-        let baseIncludeUntagged = initialCountryFilterConfig?.includeUntagged ?? true
-        let baseMode = initialCountryFilterConfig?.mode ?? .includeOnly
-        let countriesJson: String? = selectedCountries.isEmpty
-            ? nil
-            : ProfileController.Companion.shared.encodeCountryFilter(
-                filter: CountryFilterConfig(
-                    allowedCountries: selectedCountries,
-                    includeUntagged: baseIncludeUntagged,
-                    mode: baseMode
-                )
-            )
+        let groupsJson: String? = draftGroupsJson()
+        let countriesJson: String? = draftCountriesJson()
 
         isSaving = true
         editorError = ""
@@ -451,7 +596,8 @@ struct ProfilePickerSheet: View {
                         pin: cleanPin.isEmpty ? nil : cleanPin,
                         clearPin: clearPin,
                         clearAllowedGroups: groupsModified && groupsJson == nil,
-                        clearCountryFilter: countriesModified && countriesJson == nil
+                        clearCountryFilter: countriesModified && countriesJson == nil,
+                        authPin: editorAuthPinInput.isEmpty ? nil : editorAuthPinInput
                     )
                 } else {
                     _ = try await model.createProfile(

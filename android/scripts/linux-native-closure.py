@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,60 @@ HOST_ABI_PACKAGES = {
     "libudev1": ("libudev.so.",),
 }
 ADDITIONAL_DEB_DEPENDENCIES = ("ca-certificates", "libxtst6", "xdg-utils")
+# RPM equivalents: RPM distributions name library packages differently (and per distribution), so the portable
+# form is the soname capability each library package provides, one per HOST_ABI_PACKAGES entry.
+RPM_SONAME_BY_PACKAGE = {
+    "libc6": "libc.so.6",
+    "libgcc-s1": "libgcc_s.so.1",
+    "libstdc++6": "libstdc++.so.6",
+    "zlib1g": "libz.so.1",
+    "libexpat1": "libexpat.so.1",
+    "libfontconfig1": "libfontconfig.so.1",
+    "libfreetype6": "libfreetype.so.6",
+    "libgl1": "libGL.so.1",
+    "libglx0": "libGLX.so.0",
+    "libglvnd0": "libGLdispatch.so.0",
+    "libegl1": "libEGL.so.1",
+    "libopengl0": "libOpenGL.so.0",
+    "libgbm1": "libgbm.so.1",
+    "libdrm2": "libdrm.so.2",
+    "libvulkan1": "libvulkan.so.1",
+    "libwayland-client0": "libwayland-client.so.0",
+    "libwayland-server0": "libwayland-server.so.0",
+    "libwayland-egl1": "libwayland-egl.so.1",
+    "libx11-6": "libX11.so.6",
+    "libx11-xcb1": "libX11-xcb.so.1",
+    "libxext6": "libXext.so.6",
+    "libxfixes3": "libXfixes.so.3",
+    "libxrandr2": "libXrandr.so.2",
+    "libxrender1": "libXrender.so.1",
+    "libxcursor1": "libXcursor.so.1",
+    "libxi6": "libXi.so.6",
+    "libxinerama1": "libXinerama.so.1",
+    "libxss1": "libXss.so.1",
+    "libxxf86vm1": "libXxf86vm.so.1",
+    "libxau6": "libXau.so.6",
+    "libxdmcp6": "libXdmcp.so.6",
+    "libxcb1": "libxcb.so.1",
+    "libxkbcommon0": "libxkbcommon.so.0",
+    "libasound2": "libasound.so.2",
+    "libpulse0": "libpulse.so.0",
+    "libpipewire-0.3-0": "libpipewire-0.3.so.0",
+    "libdbus-1-3": "libdbus-1.so.3",
+    "libsystemd0": "libsystemd.so.0",
+    "libudev1": "libudev.so.1",
+    "libxtst6": "libXtst.so.6",
+}
+# Same package names on Fedora/RHEL and openSUSE.
+ADDITIONAL_RPM_PACKAGES = ("ca-certificates", "xdg-utils")
+RPM_64BIT_ARCHES = frozenset({"x86_64", "amd64", "aarch64", "arm64", "ppc64", "ppc64le", "s390x", "riscv64"})
+RPM_SCRIPTLETS = (("PRETRANS", "%pretrans"), ("PREIN", "%pre"), ("POSTIN", "%post"),
+                  ("PREUN", "%preun"), ("POSTUN", "%postun"), ("POSTTRANS", "%posttrans"))
+RPM_HEADER_TAGS = ("NAME", "VERSION", "RELEASE", "EPOCH", "SUMMARY", "LICENSE", "VENDOR", "URL", "GROUP",
+                   "PACKAGER", "ARCH")
+RPMFILE_CONFIG = 1 << 0
+RPMFILE_NOREPLACE = 1 << 4
+RPMFILE_GHOST = 1 << 6
 SYSTEM_DIRS = tuple(Path(path).resolve() for path in ("/lib", "/lib64", "/usr/lib", "/usr/lib64"))
 LOADER_PATH = re.compile(r"^(?:(?P<name>\S+)\s+=>\s+)?(?P<path>/.*?)\s+\(0x[0-9a-fA-F]+\)$")
 NEEDED_LIBRARY = re.compile(r"\(NEEDED\)\s+Shared library:\s*\[([^\]]+)\]")
@@ -133,7 +188,7 @@ def collect(main, bundled_only=False):
     return sorted(libs)
 
 
-def verify_stage(directory, declared_packages=None):
+def verify_stage(directory, declared_packages=None, declared_rpm_requires=None, rpm_arch=None):
     directory = directory.resolve(strict=True)
     if not any((directory / name).is_file() for name in ("libmpv.so.2", "libmpv.so")):
         raise ValueError(f"No packaged libmpv in {directory}")
@@ -157,6 +212,10 @@ def verify_stage(directory, declared_packages=None):
                 raise ValueError(f"Packaged library {library.name} requires unbundled {soname}: {path}")
             if declared_packages is not None and package not in declared_packages:
                 raise ValueError(f"Debian Depends omits {package} required by {library.name} for {soname}")
+            if declared_rpm_requires is not None:
+                capability = rpm_capability(RPM_SONAME_BY_PACKAGE[package], rpm_arch)
+                if capability not in declared_rpm_requires:
+                    raise ValueError(f"RPM Requires omits {capability} required by {library.name} for {soname}")
 
 
 def deb_package_dependencies(path):
@@ -205,6 +264,158 @@ def normalize_deb_dependencies(deb_path: Path) -> None:
         shutil.move(str(staged_out), str(deb_path))
 
 
+def rpm_capability(soname: str, arch=None) -> str:
+    """Soname capability as rpmbuild's dependency generator writes it (e.g. libc.so.6()(64bit))."""
+    machine = (arch or platform_machine()).lower()
+    return f"{soname}()(64bit)" if machine in RPM_64BIT_ARCHES else soname
+
+
+def platform_machine() -> str:
+    return os.uname().machine if hasattr(os, "uname") else "x86_64"
+
+
+def rpm_requires_list(arch=None) -> list[str]:
+    sonames = {RPM_SONAME_BY_PACKAGE[package] for package in HOST_ABI_PACKAGES}
+    sonames.update(RPM_SONAME_BY_PACKAGE[package] for package in ADDITIONAL_DEB_DEPENDENCIES
+                   if package in RPM_SONAME_BY_PACKAGE)
+    return sorted(rpm_capability(soname, arch) for soname in sonames) + sorted(ADDITIONAL_RPM_PACKAGES)
+
+
+def rpm_requires_value(arch=None) -> str:
+    # No spaces, for the same jpackage @argfile reason as deb_depends_value().
+    return ",".join(rpm_requires_list(arch))
+
+
+def _rpm_query(rpm_path: Path, query_format: str) -> str:
+    return subprocess.run(
+        ["rpm", "-qp", "--nosignature", "--nodigest", "--qf", query_format, str(rpm_path)],
+        check=True, capture_output=True, text=True, timeout=60,
+    ).stdout
+
+
+def rpm_package_requires(path) -> set[str]:
+    output = subprocess.run(
+        ["rpm", "-qp", "--nosignature", "--nodigest", "--requires", str(path)],
+        check=True, capture_output=True, text=True, timeout=60,
+    ).stdout
+    return {line.split()[0] for line in output.splitlines() if line.strip() and not line.startswith("rpmlib(")}
+
+
+def _spec_value(value: str) -> str:
+    return value.replace("%", "%%")
+
+
+def _spec_path(path: str) -> str:
+    if any(ch in path for ch in '"\\\n*?[]{}'):
+        raise ValueError(f"Unsupported character in packaged path {path!r}")
+    return '"' + path.replace("%", "%%") + '"'
+
+
+def build_rpm_spec(header, description, prefixes, provides, requires, scriptlets, files, staging_dir) -> str:
+    """Spec that repackages an extracted RPM payload unchanged, with [requires] as its only Requires."""
+    lines = [
+        "%global __os_install_post %{nil}",
+        "%global debug_package %{nil}",
+        "%global __jar_repack %{nil}",
+        "%global _build_id_links none",
+        "%global _missing_build_ids_terminate_build 0",
+        "%global _binaries_in_noarch_packages_terminate_build 0",
+        f"Name: {_spec_value(header['NAME'])}",
+        f"Version: {_spec_value(header['VERSION'])}",
+        f"Release: {_spec_value(header['RELEASE'])}",
+    ]
+    if header.get("EPOCH"):
+        lines.append(f"Epoch: {header['EPOCH']}")
+    lines.append(f"Summary: {_spec_value(header.get('SUMMARY') or header['NAME'])}")
+    lines.append(f"License: {_spec_value(header.get('LICENSE') or 'Unknown')}")
+    for tag, key in (("Vendor", "VENDOR"), ("URL", "URL"), ("Group", "GROUP"), ("Packager", "PACKAGER")):
+        if header.get(key):
+            lines.append(f"{tag}: {_spec_value(header[key])}")
+    lines += [f"Prefix: {_spec_value(prefix)}" for prefix in prefixes]
+    lines.append("AutoReqProv: no")
+    lines += [f"Provides: {_spec_value(entry)}" for entry in provides]
+    lines += [f"Requires: {entry}" for entry in requires]
+    lines += ["", "%description", _spec_value(description or header.get("SUMMARY") or header["NAME"]), ""]
+    staging = str(staging_dir).replace("%", "%%")
+    lines += ["%install", 'mkdir -p "%{buildroot}"', f'cp -a "{staging}/." "%{{buildroot}}/"', ""]
+    for section, (program, body) in scriptlets.items():
+        program_arg = "" if program in ("", "/bin/sh") else f" -p {program}"
+        lines.append(f"{section}{program_arg}")
+        if body:
+            lines.append(body.replace("%", "%%"))
+        lines.append("")
+    lines.append("%files")
+    for mode, user, group, flags, path in files:
+        mode_text = "-" if stat.S_ISLNK(mode) else f"{stat.S_IMODE(mode):04o}"
+        attr = f"%attr({mode_text},{user},{group})"
+        prefix = ""
+        if flags & RPMFILE_GHOST:
+            prefix += "%ghost "
+        if flags & RPMFILE_CONFIG:
+            prefix += "%config(noreplace) " if flags & RPMFILE_NOREPLACE else "%config "
+        if stat.S_ISDIR(mode):
+            prefix += "%dir "
+        lines.append(f"{prefix}{attr} {_spec_path(path)}")
+    return "\n".join(lines) + "\n"
+
+
+def _none_to_empty(value: str) -> str:
+    return "" if value == "(none)" else value
+
+
+def normalize_rpm_dependencies(rpm_path: Path) -> None:
+    """Replace jpackage's builder-specific RPM Requires (package names looked up on the build host) with the
+    portable soname capabilities of HOST_ABI_PACKAGES + ADDITIONAL_DEB_DEPENDENCIES; payload, file attributes,
+    scriptlets and metadata are carried over unchanged."""
+    rpm_path = rpm_path.resolve(strict=True)
+    separator = "\x1f"
+    raw_header = _rpm_query(rpm_path, separator.join(f"%{{{tag}}}" for tag in RPM_HEADER_TAGS)).split(separator)
+    header = {tag: _none_to_empty(value) for tag, value in zip(RPM_HEADER_TAGS, raw_header)}
+    description = _none_to_empty(_rpm_query(rpm_path, "%{DESCRIPTION}"))
+    prefixes = [line for line in _rpm_query(rpm_path, "[%{PREFIXES}\\n]").splitlines() if line]
+    provides = [line for line in _rpm_query(rpm_path, "[%{PROVIDENEVRS}\\n]").splitlines() if line]
+    scriptlets = {}
+    for tag, section in RPM_SCRIPTLETS:
+        body = _none_to_empty(_rpm_query(rpm_path, f"%{{{tag}}}"))
+        if body:
+            scriptlets[section] = (_none_to_empty(_rpm_query(rpm_path, f"%{{{tag}PROG}}")), body)
+    files = []
+    for line in _rpm_query(
+        rpm_path, "[%{FILEMODES}\\t%{FILEUSERNAME}\\t%{FILEGROUPNAME}\\t%{FILEFLAGS}\\t%{FILENAMES}\\n]",
+    ).splitlines():
+        if not line:
+            continue
+        mode, user, group, flags, path = line.split("\t", 4)
+        files.append((int(mode), user, group, int(flags), path))
+    if not files:
+        raise ValueError(f"No files listed in {rpm_path}")
+    arch = header["ARCH"] or platform_machine()
+    with tempfile.TemporaryDirectory(prefix="dialbird-rpm-norm-") as tmp:
+        tmp_path = Path(tmp)
+        staging = tmp_path / "payload"
+        staging.mkdir()
+        with subprocess.Popen(["rpm2cpio", str(rpm_path)], stdout=subprocess.PIPE) as payload:
+            subprocess.run(["cpio", "-idm", "--quiet", "--no-absolute-filenames"],
+                           stdin=payload.stdout, cwd=staging, check=True, timeout=300)
+            payload.stdout.close()
+            if payload.wait(timeout=300):
+                raise ValueError(f"rpm2cpio failed for {rpm_path}")
+        spec_path = tmp_path / "normalized.spec"
+        spec_path.write_text(
+            build_rpm_spec(header, description, prefixes, provides, rpm_requires_list(arch), scriptlets, files, staging),
+            encoding="utf-8",
+        )
+        out_dir = tmp_path / "out"
+        subprocess.run([
+            "rpmbuild", "-bb", "--quiet", "--target", arch,
+            "--define", f"_topdir {tmp_path / 'top'}",
+            "--define", f"_rpmdir {out_dir}",
+            "--define", "_rpmfilename normalized.rpm",
+            str(spec_path),
+        ], check=True, stdout=subprocess.DEVNULL, timeout=600)
+        shutil.move(str(out_dir / "normalized.rpm"), str(rpm_path))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     options = parser.add_mutually_exclusive_group(required=True)
@@ -212,22 +423,33 @@ def main():
     options.add_argument("--verify", type=Path, metavar="DIRECTORY")
     options.add_argument("--deb-depends", action="store_true")
     options.add_argument("--normalize-deb", type=Path, metavar="DEB")
+    options.add_argument("--rpm-requires", action="store_true")
+    options.add_argument("--normalize-rpm", type=Path, metavar="RPM")
     parser.add_argument("--bundled-only", action="store_true")
     parser.add_argument("--deb-package", type=Path, metavar="DEB")
+    parser.add_argument("--rpm-package", type=Path, metavar="RPM")
     args = parser.parse_args()
     if args.deb_package is not None and args.verify is None:
         parser.error("--deb-package requires --verify")
+    if args.rpm_package is not None and args.verify is None:
+        parser.error("--rpm-package requires --verify")
     try:
         if args.deb_depends:
             print(deb_depends_value())
+        elif args.rpm_requires:
+            print(rpm_requires_value())
         elif args.normalize_deb is not None:
             normalize_deb_dependencies(args.normalize_deb)
+        elif args.normalize_rpm is not None:
+            normalize_rpm_dependencies(args.normalize_rpm)
         elif args.collect is not None:
             for path in collect(args.collect, bundled_only=args.bundled_only):
                 print(path)
         else:
             declared = deb_package_dependencies(args.deb_package) if args.deb_package is not None else None
-            verify_stage(args.verify, declared)
+            declared_rpm = rpm_package_requires(args.rpm_package) if args.rpm_package is not None else None
+            rpm_arch = _rpm_query(args.rpm_package, "%{ARCH}").strip() if args.rpm_package is not None else None
+            verify_stage(args.verify, declared, declared_rpm, rpm_arch)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         sys.exit(str(exc))
 

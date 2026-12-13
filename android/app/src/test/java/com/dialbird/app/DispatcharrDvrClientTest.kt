@@ -61,6 +61,101 @@ class DispatcharrDvrClientTest {
     }
 
     @Test
+    fun serverRoleLimitsOverrideCustomDvrAccess() {
+        val streamer = DispatcharrDvrPermissionPolicy.parseUserCapability(
+            """{"user_level":0,"custom_properties":{"dvr_access":"manage"}}""",
+        )
+        assertTrue(streamer.authenticated)
+        assertEquals(DispatcharrDvrPrivilege.NONE, streamer.privilege)
+        assertEquals(
+            DispatcharrDvrPrivilege.NONE,
+            DispatcharrDvrPermissionPolicy.parseUserCapability("""{"user_level":0}""").privilege,
+        )
+        assertEquals(
+            DispatcharrDvrPrivilege.MANAGE,
+            DispatcharrDvrPermissionPolicy.parseUserCapability(
+                """{"user_level":10,"custom_properties":{"dvr_access":"none"}}""",
+            ).privilege,
+        )
+    }
+
+    @Test
+    fun standardUserUsesCustomDvrAccessAndDefaultsToView() {
+        val cases = mapOf(
+            """{"dvr_access":"manage"}""" to DispatcharrDvrPrivilege.MANAGE,
+            """{"dvr_access":"view"}""" to DispatcharrDvrPrivilege.VIEW,
+            """{"dvr_access":"none"}""" to DispatcharrDvrPrivilege.NONE,
+            """{"dvr_access":"admin"}""" to DispatcharrDvrPrivilege.VIEW,
+            """{"dvr_access":null}""" to DispatcharrDvrPrivilege.VIEW,
+            """{}""" to DispatcharrDvrPrivilege.VIEW,
+        )
+        for ((properties, expected) in cases) {
+            val capability = DispatcharrDvrPermissionPolicy.parseUserCapability(
+                """{"user_level":1,"custom_properties":$properties}""",
+            )
+            assertEquals(properties, expected, capability.privilege)
+        }
+        assertEquals(
+            DispatcharrDvrPrivilege.VIEW,
+            DispatcharrDvrPermissionPolicy.parseUserCapability("""{"user_level":1}""").privilege,
+        )
+    }
+
+    @Test
+    fun dispatcharrManualJobsAndNestedStatusesAreVisibleToTheDvr() {
+        val client = DispatcharrDvrClient()
+        val items = client.parseRecordings(
+            cfg,
+            """[
+                {"id":1,"channel":42,"start_time":"2099-04-03T10:00:00Z","end_time":"2099-04-03T10:01:00Z",
+                 "task_id":"test","custom_properties":{"title":"Manual"}},
+                {"id":2,"channel":42,"custom_properties":{"status":"recording","file_url":"/api/channels/recordings/2/hls/index.m3u8"}},
+                {"id":3,"channel":42,"custom_properties":{"status":"completed","program":{"title":"From guide"}}},
+                {"id":4,"channel":42,"custom_properties":{"status":"interrupted","interrupted_reason":"Stream lost"}},
+                {"id":5,"channel":42,"custom_properties":{"status":"stopped","bytes_written":1234}},
+                {"id":6,"channel":42,"custom_properties":{"status":"stopped"}},
+                {"id":7,"channel":42,"task_id":"old","start_time":"2020-01-01T10:00:00Z","end_time":"2020-01-01T12:00:00Z"}
+            ]""",
+        )
+        assertEquals(DispatcharrRecordingStatus.SCHEDULED, items[0].status)
+        assertEquals("Manual", items[0].title)
+        assertEquals(DispatcharrRecordingStatus.RECORDING, items[1].status)
+        assertEquals("${cfg.baseUrl}/api/channels/recordings/2/hls/index.m3u8", items[1].fileUrl)
+        assertEquals(DispatcharrRecordingStatus.COMPLETED, items[2].status)
+        assertEquals("From guide", items[2].title)
+        assertEquals(DispatcharrRecordingStatus.FAILED, items[3].status)
+        assertEquals("Stream lost", items[3].errorMessage)
+        assertEquals(DispatcharrRecordingStatus.STOPPED, items[4].status)
+        assertEquals(DispatcharrUrls.recordingFileUrl(cfg, 5), items[4].fileUrl)
+        assertTrue(items[5].fileUrl.isEmpty())
+        assertEquals(DispatcharrRecordingStatus.UNKNOWN, items[6].status)
+    }
+
+    @Test
+    fun nestedRecordingUrlsStayInsideTheConfiguredOriginAndBasePath() {
+        val base = DispatcharrConfig("https://server.example.net/dispatcharr")
+        val records = DispatcharrDvrClient().parseRecordings(
+            base,
+            """[
+                {"id":41,"custom_properties":{"file_url":"/api/channels/recordings/41/hls/index.m3u8"}},
+                {"id":42,"custom_properties":{"file_url":"https://other.example.net/elsewhere"}},
+                {"id":43,"custom_properties":{"file_url":"/api/channels/recordings/99/hls/index.m3u8"}}
+            ]""",
+        )
+        assertEquals("${base.baseUrl}/api/channels/recordings/41/hls/index.m3u8", records[0].fileUrl)
+        assertEquals(DispatcharrUrls.recordingFileUrl(base, 42), records[1].fileUrl)
+        assertEquals(DispatcharrUrls.recordingFileUrl(base, 43), records[2].fileUrl)
+    }
+
+    @Test
+    fun integerAndFractionalChannelNumbersSurviveFloatSerialization() {
+        val channels = DispatcharrDvrClient().parseChannels(
+            """[{"id":1,"channel_number":103.0},{"id":2,"channel_number":7.2},{"id":3,"channel_number":null}]""",
+        )
+        assertEquals(listOf("103", "7.2", ""), channels.map { it.channelNumber })
+    }
+
+    @Test
     fun channelMatcherResolvesByProxyUuidXcIdNumberAndTvgId() {
         val serverChannels = listOf(
             DispatcharrServerChannel(id = 42, uuid = "11111111-2222-3333-4444-555555555555", channelNumber = "5.1", name = "Fox 5", tvgId = "fox5.us"),

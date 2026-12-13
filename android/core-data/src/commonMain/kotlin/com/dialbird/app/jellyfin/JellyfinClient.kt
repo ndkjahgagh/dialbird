@@ -1,5 +1,6 @@
 package com.dialbird.app.jellyfin
 
+import com.dialbird.app.DialbirdBuildConstants
 import com.dialbird.app.data.BoundedLruCache
 import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.PlatformCrypto
@@ -668,7 +669,7 @@ class JellyfinClient(
     }
 
     companion object : JellyfinClientCompanionBase() {
-        const val CLIENT_VERSION = "3.4.1"
+        const val CLIENT_VERSION = DialbirdBuildConstants.VERSION_NAME
         const val DISCOVERY_PORT = 7359
         const val DISCOVERY_MESSAGE = "who is JellyfinServer?"
         const val DEFAULT_DISCOVERY_TIMEOUT_MS = 1_500L

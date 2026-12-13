@@ -1,0 +1,26 @@
+package com.dialbird.app.player
+
+/** One live tile. A surface transition restarts the observation window, never the retry budget. */
+internal class Media3TileOutput {
+    private var awaitingFrame = false
+
+    fun onSizeChanged(width: Int, height: Int, previouslyRendered: Boolean, guard: VideoOutputGuard): Boolean {
+        guard.suspendObservation()
+        awaitingFrame = previouslyRendered
+        return previouslyRendered && width > 0 && height > 0
+    }
+
+    fun onFrame() {
+        awaitingFrame = false
+    }
+
+    fun counter(rendered: Long?, guard: VideoOutputGuard): Long? {
+        // During a renderer transition counters can disappear or return to zero. Only use that
+        // absence as a signal on an eligible output which already proved it can show video.
+        return rendered?.takeIf { it > 0 } ?: if (awaitingFrame || guard.attemptedRestart) 0L else null
+    }
+}
+
+/** A focus/layout update must not undo the adaptive fallback while a crowded grid is dropping frames. */
+internal fun multiViewFrameRateCap(requestedFps: Int, tileCount: Int, dropBursts: Int): Int =
+    if (tileCount >= 3 && dropBursts > 0) minOf(30, requestedFps) else requestedFps

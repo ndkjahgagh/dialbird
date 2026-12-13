@@ -1,0 +1,34 @@
+<resources>
+    <string name="provider_health_title">صحة المزوّد</string>
+    <string name="provider_health_fallback">المزوّد</string>
+    <string name="provider_health_hint">لهذه الجلسة فقط. لا تبدأ الفحوصات بثاً. سعة التسجيل خاصة بهذا الجهاز.</string>
+    <string name="provider_health_run">فحص المزوّد</string>
+    <string name="provider_health_checking">جارٍ الفحص…</string>
+    <string name="provider_health_active">الحساب نشط</string>
+    <string name="provider_health_inactive">الحساب غير نشط أو مرفوض</string>
+    <string name="provider_health_playlist">تم استلام ترويسة القائمة</string>
+    <string name="provider_health_failed">فشل الفحص</string>
+    <string name="provider_health_timeout">انتهت مهلة الفحص</string>
+    <string name="provider_health_unsupported">الفحص غير متاح</string>
+    <string name="provider_health_none">لا توجد بعد عينات للبث المباشر</string>
+    <string name="provider_health_reliability">مرات التشغيل المستقر</string>
+    <string name="provider_health_picture">الوقت الوسيط لظهور الصورة</string>
+    <string name="provider_health_stalls">تجمّد الصورة</string>
+    <string name="provider_health_refusals">أخطاء الوصول أو الحد</string>
+    <string name="provider_health_other">إخفاقات أخرى</string>
+    <string name="provider_health_free">توجد سعة للتسجيل</string>
+    <string name="provider_health_pause">سيوقف التسجيل المشاهدة مؤقتاً</string>
+    <string name="provider_health_full">تم بلوغ حد التسجيل</string>
+    <string name="provider_health_recording">قيد التسجيل</string>
+    <string name="provider_health_scheduled">مجدول</string>
+    <string name="provider_health_channels">القنوات المتزامنة</string>
+    <string name="provider_health_programs">عناصر الدليل</string>
+    <string name="provider_health_sync_error">حدثت أخطاء في آخر مزامنة</string>
+    <string name="provider_health_latest">أحدث الجلسات أولاً</string>
+    <string name="provider_health_rendered">ظهرت الصورة</string>
+    <string name="provider_health_interrupted">توقف البث</string>
+    <string name="provider_health_stalled">تجمّدت الصورة</string>
+    <string name="provider_health_refused">رُفض الوصول</string>
+    <string name="provider_health_busy">حد الاتصال</string>
+    <string name="provider_health_unavailable">البث غير متاح</string>
+</resources>

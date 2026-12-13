@@ -291,9 +291,9 @@ class PeriodicSyncWorker(
                     val maxSrcOff = sourcesById.values.maxOfOrNull {
                         kotlin.math.abs(it.epgOffsetMinutes.toLong()).coerceAtMost(24L * 60L)
                     } ?: 0L
-                    val maxChOff = channelPrefs.values.maxOfOrNull {
+                    val maxChOff = (channelPrefs.values.maxOfOrNull {
                         kotlin.math.abs(it.epgOffsetMinutes.toLong()).coerceAtMost(24L * 60L)
-                    } ?: 0L
+                    } ?: 0L) + (channels.maxOfOrNull { kotlin.math.abs(it.tvgShiftMinutes.toLong()) } ?: 0L)
                     val padSec = (maxSrcOff + maxChOff).coerceAtMost(24L * 60L) * 60L
                     val windowEndSec = nowSec + 7L * 86_400L
                     val teamAliases = HashMap<String, List<String>>()
@@ -424,7 +424,8 @@ class PeriodicSyncWorker(
                 }.distinct()
                 val epgMap = if (tvgIds.isNotEmpty()) {
                     val maxSrcOff = enabledSources.maxOfOrNull { kotlin.math.abs(it.epgOffsetMinutes) } ?: 0
-                    val maxChOff = channelPrefs.values.maxOfOrNull { kotlin.math.abs(it.epgOffsetMinutes) } ?: 0
+                    val maxChOff = (channelPrefs.values.maxOfOrNull { kotlin.math.abs(it.epgOffsetMinutes) } ?: 0) +
+                        (topForEpg.maxOfOrNull { kotlin.math.abs(it.tvgShiftMinutes) } ?: 0)
                     val offsetPadSec = (maxSrcOff + maxChOff).coerceAtMost(24 * 60) * 60L
                     val progs = db.epgProgramDao().getProgramsForTvgsInWindow(
                         tvgIdsLower = tvgIds,

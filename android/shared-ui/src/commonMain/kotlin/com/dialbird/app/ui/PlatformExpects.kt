@@ -80,9 +80,12 @@ expect fun <T> StateFlow<T>.collectAsStateMultiplatform(): State<T>
 @Composable
 expect fun <T> Flow<T>.collectAsStateMultiplatform(initial: T): State<T>
 
+/** Outcome of a "save text document" request; [CANCELLED] means the user dismissed the picker. */
+enum class DocumentSaveOutcome { SAVED, FAILED, CANCELLED }
+
 @Composable
 expect fun rememberPlatformSaveTextDocumentLauncher(
-    onResult: (Boolean) -> Unit,
+    onResult: (DocumentSaveOutcome) -> Unit,
 ): (suggestedFileName: String, content: String) -> Unit
 
 @Composable

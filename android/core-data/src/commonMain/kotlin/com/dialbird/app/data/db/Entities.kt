@@ -112,6 +112,12 @@ data class ChannelEntity(
     val sortOrder: Int = 0,
     @ColumnInfo(defaultValue = "''") val drmScheme: String = "",
     @ColumnInfo(defaultValue = "''") val drmLicenseRef: String = "",
+    /** Playlist-provided guide shift (M3U `tvg-shift`) in minutes, added to source/user EPG display offsets. */
+    @ColumnInfo(defaultValue = "0") val tvgShiftMinutes: Int = 0,
+    /** Playlist-provided catch-up time correction (M3U `catchup-correction`) in minutes. */
+    @ColumnInfo(defaultValue = "0") val catchupCorrectionMinutes: Int = 0,
+    /** Sealed [com.dialbird.app.data.config.StoredStreamHeaders] blob (per-entry `Cookie` / `Origin`). */
+    @ColumnInfo(defaultValue = "''") val streamHeadersRef: String = "",
 )
 
 @Fts4(contentEntity = ChannelEntity::class)
@@ -148,6 +154,8 @@ data class EpgProgramEntity(
     val iconUrl: String = "",
     val normBlob: String = "",
     val isSpecificMatchup: Boolean = false,
+    /** Stable within a playlist across XMLTV feed reordering. Zero denotes legacy/unattributed rows. */
+    @ColumnInfo(defaultValue = "0") val feedKey: Long = 0L,
 ) {
     @field:Ignore
     private var displayOffsetSeconds = 0L
@@ -169,6 +177,7 @@ data class EpgProgramEntity(
             isLive == other.isLive &&
             isNew == other.isNew &&
             isSpecificMatchup == other.isSpecificMatchup &&
+            feedKey == other.feedKey &&
             sourceId == other.sourceId &&
             tvgIdLower == other.tvgIdLower &&
             title == other.title &&

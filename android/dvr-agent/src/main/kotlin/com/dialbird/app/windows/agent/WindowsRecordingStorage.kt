@@ -444,6 +444,19 @@ object WindowsRecordingStorage {
         return File(root, safeId)
     }
 
+    /**
+     * Android `Recording.newCaptureDirectory` parity: a capture resumed after a crash/reboot writes into a fresh
+     * `session-N` under [baseDir] so the parts captured before the interruption are never overwritten.
+     */
+    fun newCaptureDirectory(baseDir: File): File {
+        if (baseDir.listFiles().isNullOrEmpty()) return baseDir
+        val lastSession = baseDir.listFiles { f -> f.isDirectory && f.name.startsWith("session-") }
+            .orEmpty()
+            .mapNotNull { it.name.removePrefix("session-").toIntOrNull() }
+            .maxOrNull() ?: 0
+        return File(baseDir, "session-${lastSession + 1}")
+    }
+
     fun candidateRecordingDirs(
         recording: Recording,
         paths: WindowsPlatformPaths,
@@ -500,6 +513,18 @@ object WindowsRecordingStorage {
             .orEmpty()
             .sortedWith(naturalFileComparator)
         val ordered = ArrayList<File>()
+        // Chronological order (Android `mediaParts` parity): the first capture writes into the recording
+        // directory itself, failover rotations and resumed captures follow in session-1, session-2, ...
+        val topPlaylist = findPlayableHlsPlaylist(dir)
+        if (topPlaylist != null) {
+            ordered.add(topPlaylist)
+        } else {
+            ordered.addAll(
+                dir.listFiles { f -> f.isFile && isUnlinkedEntry(f) && isPlayableTsPart(f) }
+                    .orEmpty()
+                    .sortedWith(naturalFileComparator),
+            )
+        }
         if (sessions.isNotEmpty()) {
             for (session in sessions) {
                 val playlist = findPlayableHlsPlaylist(session)
@@ -513,16 +538,6 @@ object WindowsRecordingStorage {
                     )
                 }
             }
-        }
-        val topPlaylist = findPlayableHlsPlaylist(dir)
-        if (topPlaylist != null) {
-            ordered.add(topPlaylist)
-        } else {
-            ordered.addAll(
-                dir.listFiles { f -> f.isFile && isUnlinkedEntry(f) && isPlayableTsPart(f) }
-                    .orEmpty()
-                    .sortedWith(naturalFileComparator),
-            )
         }
         return ordered.distinctBy { it.canonicalPath }
     }
@@ -557,6 +572,26 @@ object WindowsRecordingStorage {
         paths: WindowsPlatformPaths,
         prefs: PreferencesStore,
     ): Boolean = resolveLocalPlayableFiles(recording, paths, prefs).isNotEmpty()
+
+    /**
+     * D-24 (Android `resolvePlaybackUris` parity): a capture that started on the NAS and continued into local parts
+     * (resumed after a crash/reboot, or a mid-capture storage fallback) plays its NAS part first, then the local
+     * parts. Returns the NAS relative path that leads playback when [localFiles] exist and the NAS part on the
+     * matching share holds real media, otherwise null. Resumed runs never open a NAS file, so the NAS part is
+     * always the earliest one.
+     */
+    fun leadingNasPartRelativePath(
+        recording: Recording,
+        localFiles: List<File>,
+        smbConfig: SmbDvrConfig,
+        sizeProbe: (SmbDvrConfig, String) -> Long? = { cfg, rel -> SmbRecordingStorage.recordingByteSize(cfg, rel) },
+    ): String? {
+        if (localFiles.isEmpty()) return null
+        val rel = recording.smbRelativePath?.takeIf { it.isNotBlank() } ?: return null
+        if (!smbConfig.isConfigured || !recording.matchesSmbConfig(smbConfig)) return null
+        val bytes = runCatching { sizeProbe(smbConfig, rel) }.getOrNull() ?: 0L
+        return rel.takeIf { bytes >= Recording.MIN_VALID_TS_BYTES }
+    }
 
     fun isChasePlayReady(
         recording: Recording,

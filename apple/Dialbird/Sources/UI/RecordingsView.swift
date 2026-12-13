@@ -7,10 +7,20 @@ struct RecordingsView: View {
 
     @State private var activeSavedPlayback: SavedRecordingTarget?
     @State private var newRuleKeyword = ""
+    @State private var openRecordingTask: Task<Void, Never>?
 
     var body: some View {
         let st = model.uiState
         let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
+        let accessibleDispatcharr = st.dispatcharrRecordings.filter { model.store.canAccessDispatcharrRecording(item: $0) }
+        let hasDispatcharrSources = st.sources.contains {
+            $0.enabled && $0.sourceType == SourceType.dispatcharr.name
+        }
+        let serverListVisible = hasDispatcharrSources && !model.isCompanionReplayLocked && activeSavedPlayback == nil
+        let dispatcharrScheduleSignature = accessibleDispatcharr.map {
+            "\($0.id):\($0.status.name):\($0.startEpochSec):\($0.endEpochSec)"
+        }.joined(separator: ",")
+        let dispatcharrPollKey = "\(serverListVisible)|\(st.isSyncingDispatcharrDvr)|\(st.activeProfile.id)|\(dispatcharrScheduleSignature)"
 
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
@@ -36,10 +46,10 @@ struct RecordingsView: View {
                 }
 
                 // Dispatcharr Server Recordings
-                if !st.dispatcharrRecordings.isEmpty {
+                if !accessibleDispatcharr.isEmpty {
                     sectionTitle(model.loc("recordings_target_dispatcharr"))
-                    ForEach(st.dispatcharrRecordings, id: \.id) { drec in
-                        dispatcharrRecordingRow(drec, state: st, tz: tz)
+                    ForEach(accessibleDispatcharr, id: \.id) { drec in
+                        dispatcharrRecordingRow(drec, state: st)
                     }
                 }
 
@@ -93,7 +103,7 @@ struct RecordingsView: View {
                             } label: {
                                 Image(systemName: "trash").foregroundStyle(theme.error)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                             .disabled(st.isMutationRestricted)
                         }
                     }
@@ -103,6 +113,36 @@ struct RecordingsView: View {
         }
         .onAppear {
             model.refreshCompanionStatus()
+            if serverListVisible {
+                model.refreshDispatcharrDvr(silent: true)
+            }
+        }
+        .onDisappear {
+            openRecordingTask?.cancel()
+            openRecordingTask = nil
+        }
+        .task(id: "\(serverListVisible)|\(st.activeProfile.id)|\(hasDispatcharrSources)") {
+            // Reconcile growing Dispatcharr recordings on view appear and when returning from SavedRecordingPlayerSheet.
+            if serverListVisible {
+                model.refreshDispatcharrDvr(silent: true)
+            }
+        }
+        .task(id: dispatcharrPollKey) {
+            guard serverListVisible, !st.isSyncingDispatcharrDvr else { return }
+            let nowSec = Int64(Date().timeIntervalSince1970)
+            guard let waitSec = AppleDispatcharrRefreshSchedule.nextRefreshSeconds(
+                recordings: accessibleDispatcharr,
+                nowSec: nowSec
+            ) else {
+                return
+            }
+            do {
+                try await Task.sleep(nanoseconds: UInt64(max(1, waitSec)) * 1_000_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            model.refreshDispatcharrDvr(silent: true)
         }
         .alert(
             model.loc("common_delete"),
@@ -147,15 +187,20 @@ struct RecordingsView: View {
                 } label: {
                     DialbirdPill(title: model.loc("recordings_nas_sync_btn"), isSelected: st.isSyncingNasLibrary, icon: "externaldrive.connected.to.line.below")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdPillFocus)
             }
             Button {
                 model.refreshCompanionStatus()
-                model.store.refreshDispatcharrDvr(silent: false)
+                model.refreshDispatcharrDvr(silent: false)
             } label: {
-                DialbirdPill(title: model.loc("recordings_refresh_server"), icon: "arrow.clockwise")
+                DialbirdPill(
+                    title: model.loc(st.isSyncingDispatcharrDvr ? "common_syncing" : "recordings_refresh_server"),
+                    isSelected: st.isSyncingDispatcharrDvr,
+                    icon: "arrow.clockwise"
+                )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.dialbirdPillFocus)
+            .disabled(st.isSyncingDispatcharrDvr)
         }
     }
 
@@ -216,11 +261,29 @@ struct RecordingsView: View {
         }
     }
 
+    static func isPlayableRecordingStatus(_ status: String) -> Bool {
+        status == Recording.Companion.shared.COMPLETE
+            || status == Recording.Companion.shared.PARTIAL
+            || status == Recording.Companion.shared.ACTIVE
+    }
+
+    static func isPlayableDispatcharrRecording(_ rec: DispatcharrServerRecording) -> Bool {
+        switch rec.status {
+        case .completed, .recording:
+            return true
+        case .stopped:
+            return !rec.fileUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        default:
+            return false
+        }
+    }
+
     static func hasPlayableMediaSource(
         _ rec: Recording,
         hasPairedCompanion: Bool,
         isCompanionReplayLocked: Bool = false
     ) -> Bool {
+        guard isPlayableRecordingStatus(rec.status) else { return false }
         let hasDirectStorage = !(rec.smbRelativePath ?? "").isEmpty || !(rec.safDocumentUri ?? "").isEmpty
         let hasCompanionSource = !isCompanionReplayLocked &&
             (rec.originDevice?.contains("Companion") == true || hasPairedCompanion)
@@ -261,6 +324,33 @@ struct RecordingsView: View {
         return true
     }
 
+    /// D-45: mirrors `DialbirdStringMappers.localizedRecordingDetail`. Rows written by the LAN DVR Companion and the
+    /// shared core keep `detail` empty and carry a `RecordingDetailCodes` value that is localized here.
+    private func localizedRecordingDetail(_ rec: Recording) -> String {
+        let code = rec.detailCode ?? ""
+        switch code {
+        case "AFTER_BOOT": return model.loc("recordings_detail_after_boot")
+        case "ANDROID_LIMIT": return model.loc("recordings_detail_android_limit")
+        default: break
+        }
+        guard rec.detail.isEmpty else { return rec.detail }
+        switch code {
+        case "STOPPED_BY_USER": return model.loc("recordings_detail_stopped_by_user")
+        case "STORAGE_FALLBACK": return model.loc("recordings_detail_storage_fallback")
+        case "STREAM_ERROR": return model.loc("recordings_detail_stream_error")
+        case "NO_SPACE": return model.loc("recordings_detail_no_space")
+        case "PARTIAL": return model.loc("recordings_detail_partial")
+        case "MISSED_WINDOW": return model.loc("recordings_detail_missed_window")
+        case "INTERRUPTED": return model.loc("recordings_detail_interrupted")
+        case "INTERRUPTED_RESUMED": return model.loc("recordings_detail_interrupted_resumed")
+        case "SOURCE_DISABLED": return model.loc("recordings_detail_source_disabled")
+        case "PROTECTED_STREAM": return model.loc("recordings_detail_protected_stream")
+        case "FAILOVER_RECOVERED":
+            return model.loc("recordings_detail_failover_recovered", Int64(max(rec.failoverCount, 1)))
+        default: return ""
+        }
+    }
+
     @ViewBuilder
     private func recordingRow(_ rec: Recording, state st: MainUiState, tz: TimeZone) -> some View {
         let hasMediaSource = Self.hasPlayableMediaSource(
@@ -286,8 +376,9 @@ struct RecordingsView: View {
                     Text("\(rec.channelTitle) · \(rec.effectiveStorageLabel) · \(DialbirdTimeFormatter.formatDateAndTime(epochMs: rec.startMs, use24Hour: st.use24HourTime, timeZone: tz))")
                         .font(DialbirdTheme.font(12))
                         .foregroundStyle(theme.textMuted)
-                    if !rec.detail.isEmpty {
-                        Text(rec.detail)
+                    let detailText = localizedRecordingDetail(rec)
+                    if !detailText.isEmpty {
+                        Text(detailText)
                             .font(DialbirdTheme.font(11))
                             .foregroundStyle(theme.textSubtle)
                     }
@@ -321,7 +412,7 @@ struct RecordingsView: View {
                     } label: {
                         Image(systemName: "trash").foregroundStyle(theme.error)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                     .disabled(st.isMutationRestricted)
                 }
             }
@@ -329,7 +420,8 @@ struct RecordingsView: View {
     }
 
     @ViewBuilder
-    private func dispatcharrRecordingRow(_ rec: DispatcharrServerRecording, state st: MainUiState, tz: TimeZone) -> some View {
+    private func dispatcharrRecordingRow(_ rec: DispatcharrServerRecording, state st: MainUiState) -> some View {
+        let canPlay = Self.isPlayableDispatcharrRecording(rec)
         DialbirdSurfaceCard(padding: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
@@ -341,40 +433,45 @@ struct RecordingsView: View {
                         .foregroundStyle(theme.textMuted)
                 }
                 Spacer()
-                Button(model.loc("common_play")) {
-                    let requestedProfileId = model.uiState.activeProfile.id
-                    Task {
-                        if let resolved = try? await model.store.resolveDispatcharrRecordingPlayback(rec: rec) {
-                            let url = resolved.first ?? ""
-                            let hdrs = (resolved.second as? [String: String]) ?? [:]
-                            let title = rec.title.isEmpty ? rec.channelName : rec.title
-                            let currentState = model.uiState
-                            guard !url.isEmpty,
-                                  currentState.enabledModules.effectiveDvr,
-                                  currentState.activeProfile.id == requestedProfileId,
-                                  model.store.canAccessDispatcharrRecording(item: rec),
-                                  ParentalGate.shared.allowsVodCategory(
-                                      categoryName: rec.title,
-                                      rules: currentState.effectiveParentRules,
-                                      contentRating: ParentalGate.shared.CATEGORY_ONLY_RATING
-                                  ) else {
-                                return
+                if canPlay {
+                    Button(rec.status == .recording ? model.loc("recordings_play_chase_play") : model.loc("common_play")) {
+                        let requestedProfileId = model.uiState.activeProfile.id
+                        openRecordingTask?.cancel()
+                        openRecordingTask = Task { @MainActor in
+                            guard !Task.isCancelled else { return }
+                            if let resolved = try? await model.store.resolveDispatcharrRecordingPlayback(rec: rec) {
+                                guard !Task.isCancelled else { return }
+                                let url = resolved.first ?? ""
+                                let hdrs = (resolved.second as? [String: String]) ?? [:]
+                                let title = rec.title.isEmpty ? rec.channelName : rec.title
+                                let currentState = model.uiState
+                                guard !url.isEmpty,
+                                      currentState.enabledModules.effectiveDvr,
+                                      currentState.activeProfile.id == requestedProfileId,
+                                      model.store.canAccessDispatcharrRecording(item: rec),
+                                      ParentalGate.shared.allowsVodCategory(
+                                          categoryName: rec.title,
+                                          rules: currentState.effectiveParentRules,
+                                          contentRating: ParentalGate.shared.CATEGORY_ONLY_RATING
+                                      ) else {
+                                    return
+                                }
+                                activeSavedPlayback = SavedRecordingTarget(
+                                    id: "d:\(rec.id)",
+                                    title: title,
+                                    urls: [url],
+                                    ownerProfileId: requestedProfileId,
+                                    recording: nil,
+                                    companionItem: nil,
+                                    dispatcharrRecording: rec,
+                                    headers: hdrs
+                                )
                             }
-                            activeSavedPlayback = SavedRecordingTarget(
-                                id: "d:\(rec.id)",
-                                title: title,
-                                urls: [url],
-                                ownerProfileId: requestedProfileId,
-                                recording: nil,
-                                companionItem: nil,
-                                dispatcharrRecording: rec,
-                                headers: hdrs
-                            )
                         }
                     }
+                    .buttonStyle(.borderedProminent)
+                    .tint(theme.accent)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(theme.accent)
 
                 Button(role: .destructive) {
                     guard !st.isMutationRestricted else { return }
@@ -382,7 +479,7 @@ struct RecordingsView: View {
                 } label: {
                     Image(systemName: "trash").foregroundStyle(theme.error)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                 .disabled(st.isMutationRestricted)
             }
         }
@@ -391,12 +488,14 @@ struct RecordingsView: View {
     private func openSavedRecordingAsync(_ rec: Recording, requireChasePlayReady: Bool) {
         let store = model.store
         let requestedProfileId = model.uiState.activeProfile.id
-        Task {
+        openRecordingTask?.cancel()
+        openRecordingTask = Task { @MainActor in
             let (ready, uris) = await Task.detached(priority: .userInitiated) {
                 let isReady = !requireChasePlayReady || store.canChasePlayRecording(item: rec)
                 let resolved = isReady ? store.resolveRecordingPlaybackUriStrings(item: rec) : []
                 return (isReady, resolved)
             }.value
+            guard !Task.isCancelled else { return }
             let currentState = model.uiState
             guard currentState.enabledModules.effectiveDvr,
                   currentState.activeProfile.id == requestedProfileId,
@@ -467,12 +566,22 @@ private struct SavedRecordingTarget: Identifiable {
 }
 
 private struct SavedRecordingPlayerSheet: View {
+    private enum PlayerFocusTarget: Hashable {
+        case playPause
+        case videoSurface
+    }
+
     @Environment(AppModel.self) private var model
     let target: SavedRecordingTarget
     let onClose: () -> Void
     @State private var isPaused = false
     @State private var currentPartIndex = 0
     @State private var hasClosed = false
+    @State private var openPartTask: Task<Void, Never>?
+    @State private var openPartGeneration: UInt64 = 0
+    #if os(tvOS)
+    @FocusState private var focusedArea: PlayerFocusTarget?
+    #endif
 
     private var isPlaybackAuthorized: Bool {
         let st = model.uiState
@@ -542,6 +651,9 @@ private struct SavedRecordingPlayerSheet: View {
                         togglePlayPause()
                     }
                     .buttonStyle(.bordered)
+                    #if os(tvOS)
+                    .focused($focusedArea, equals: .playPause)
+                    #endif
 
                     Button("+30s") {
                         seekRelative(deltaMs: 30_000)
@@ -564,7 +676,32 @@ private struct SavedRecordingPlayerSheet: View {
                     }
                 }
                 .padding(20)
+
+                #if os(tvOS)
+                Button {
+                    togglePlayPause()
+                } label: {
+                    Color.clear
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focused($focusedArea, equals: .videoSurface)
+                .onMoveCommand { direction in
+                    switch direction {
+                    case .left:
+                        seekRelative(deltaMs: -15_000)
+                    case .right:
+                        seekRelative(deltaMs: 30_000)
+                    case .up:
+                        focusedArea = .playPause
+                    default:
+                        break
+                    }
+                }
+                #else
                 Spacer()
+                #endif
             }
         }
         .onChange(of: isPlaybackAuthorized, initial: true) { _, allowed in
@@ -587,13 +724,6 @@ private struct SavedRecordingPlayerSheet: View {
         .onPlayPauseCommand {
             togglePlayPause()
         }
-        .onMoveCommand { direction in
-            switch direction {
-            case .left: seekRelative(deltaMs: -15_000)
-            case .right: seekRelative(deltaMs: 30_000)
-            default: break
-            }
-        }
         .onExitCommand {
             closePlayback()
         }
@@ -606,6 +736,9 @@ private struct SavedRecordingPlayerSheet: View {
             return
         }
         guard index >= 0 && index < target.urls.count else { return }
+        openPartTask?.cancel()
+        openPartGeneration &+= 1
+        let expectedGen = openPartGeneration
         let url = target.urls[index]
         let req = AppleModelBuilders.shared.makePlaybackRequest(
             url: url,
@@ -622,9 +755,11 @@ private struct SavedRecordingPlayerSheet: View {
             engineConfig: model.store.currentEngineConfig(channelId: nil),
             aspectMode: model.uiState.singlePlayer.aspectMode
         )
-        Task {
-            guard !hasClosed, isPlaybackAuthorized else {
-                closePlayback()
+        openPartTask = Task { @MainActor in
+            guard !Task.isCancelled, expectedGen == openPartGeneration, !hasClosed, isPlaybackAuthorized else {
+                if !hasClosed && !isPlaybackAuthorized {
+                    closePlayback()
+                }
                 return
             }
             let handle = model.playbackEngine.acquireSlot(slotId: 0)
@@ -634,9 +769,10 @@ private struct SavedRecordingPlayerSheet: View {
             do {
                 try await AppleSlotOpener.shared.openSlot(handle: handle, request: req, config: cfg)
             } catch {
+                guard !Task.isCancelled, expectedGen == openPartGeneration, !hasClosed else { return }
                 model.store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
             }
-            if !hasClosed && !isPlaybackAuthorized {
+            if !Task.isCancelled && expectedGen == openPartGeneration && !hasClosed && !isPlaybackAuthorized {
                 closePlayback()
             }
         }
@@ -664,6 +800,9 @@ private struct SavedRecordingPlayerSheet: View {
     private func closePlayback() {
         guard !hasClosed else { return }
         hasClosed = true
+        openPartTask?.cancel()
+        openPartTask = nil
+        openPartGeneration &+= 1
         let handle = model.playbackEngine.acquireSlot(slotId: 0)
         if let rec = target.recording {
             let pos = handle.currentPositionMs()?.int64Value ?? 0

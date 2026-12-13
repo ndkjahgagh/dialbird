@@ -95,11 +95,26 @@ internal actual fun platformResolveSmbHostBytes(host: String): List<ByteArray>? 
 }
 
 internal actual fun defaultSmbPlatformTransport(): SmbPlatformTransport = object : SmbPlatformTransport {
+    private fun sanitizeConfig(config: SmbDvrConfig, requireConfigured: Boolean): SmbDvrConfig? {
+        if (requireConfigured && !config.isConfigured) return null
+        val cleanHost = config.host.trim()
+        if (cleanHost.isBlank() || config.share.isBlank()) return null
+        if (!SmbRecordingStorage.isAllowedLanSmbHost(cleanHost)) return null
+        val cleanShare = SmbRecordingStorage.sanitizeShareName(config.share) ?: return null
+        val cleanSubdir = SmbRecordingStorage.sanitizeSubdir(config.subdir) ?: return null
+        return config.copy(
+            host = cleanHost,
+            share = cleanShare,
+            subdir = cleanSubdir,
+        )
+    }
+
     override fun testConnection(config: SmbDvrConfig): SmbTestResult {
-        if (config.host.isBlank() || config.share.isBlank()) {
+        val cleanHost = config.host.trim()
+        if (cleanHost.isBlank() || config.share.isBlank()) {
             return SmbTestResult(ok = false, detail = "Enter a LAN host and share name.", errorCode = "MISSING_FIELDS")
         }
-        if (!SmbRecordingStorage.isAllowedLanSmbHost(config.host)) {
+        if (!SmbRecordingStorage.isAllowedLanSmbHost(cleanHost)) {
             return SmbTestResult(
                 ok = false,
                 detail = "Only private LAN IP addresses or local hostnames are allowed for SMB/NAS.",
@@ -110,27 +125,26 @@ internal actual fun defaultSmbPlatformTransport(): SmbPlatformTransport = object
             ?: return SmbTestResult(ok = false, detail = "Invalid share name.", errorCode = "INVALID_SHARE")
         val cleanSubdir = SmbRecordingStorage.sanitizeSubdir(config.subdir)
             ?: return SmbTestResult(ok = false, detail = "Invalid subfolder path.", errorCode = "INVALID_SUBDIR")
-        return AppleSmbBridge.delegate?.testConnection(config.copy(share = cleanShare, subdir = cleanSubdir))
+        val safeConfig = config.copy(host = cleanHost, share = cleanShare, subdir = cleanSubdir)
+        return AppleSmbBridge.delegate?.testConnection(safeConfig)
             ?: SmbTestResult(ok = false, detail = "SMB/NAS transport is not initialized.", errorCode = "UNSUPPORTED")
     }
 
     override fun deleteRecordingResult(config: SmbDvrConfig, relativePath: String): SmbDeleteResult {
-        if (config.host.isBlank() || config.share.isBlank() || !SmbRecordingStorage.isAllowedLanSmbHost(config.host)) {
-            return SmbDeleteResult.Failed("INVALID_CONFIG")
-        }
+        val safeConfig = sanitizeConfig(config, requireConfigured = false)
+            ?: return SmbDeleteResult.Failed("INVALID_CONFIG")
         val cleanPath = SmbRecordingStorage.sanitizeRelativeFilePath(relativePath)
             ?: return SmbDeleteResult.Failed("INVALID_PATH")
-        return AppleSmbBridge.delegate?.deleteRecordingResult(config, cleanPath)
+        return AppleSmbBridge.delegate?.deleteRecordingResult(safeConfig, cleanPath)
             ?: SmbDeleteResult.Failed("UNSUPPORTED")
     }
 
     override fun recordingSizeResult(config: SmbDvrConfig, relativePath: String): SmbSizeResult {
-        if (config.host.isBlank() || config.share.isBlank() || !SmbRecordingStorage.isAllowedLanSmbHost(config.host)) {
-            return SmbSizeResult.Unreachable
-        }
+        val safeConfig = sanitizeConfig(config, requireConfigured = false)
+            ?: return SmbSizeResult.Unreachable
         val cleanPath = SmbRecordingStorage.sanitizeRelativeFilePath(relativePath)
             ?: return SmbSizeResult.NotFound
-        return AppleSmbBridge.delegate?.recordingSizeResult(config, cleanPath)
+        return AppleSmbBridge.delegate?.recordingSizeResult(safeConfig, cleanPath)
             ?: SmbSizeResult.Unreachable
     }
 
@@ -138,22 +152,21 @@ internal actual fun defaultSmbPlatformTransport(): SmbPlatformTransport = object
         get() = 2 * 1024 * 1024
 
     override fun readTextFileResult(config: SmbDvrConfig, relativePath: String, maxBytes: Int): SmbTextReadResult {
-        if (config.host.isBlank() || config.share.isBlank() || !SmbRecordingStorage.isAllowedLanSmbHost(config.host)) {
-            return SmbTextReadResult.ReadError
-        }
+        val safeConfig = sanitizeConfig(config, requireConfigured = false)
+            ?: return SmbTextReadResult.ReadError
         val cleanPath = SmbRecordingStorage.sanitizeRelativeFilePath(relativePath)
             ?: return SmbTextReadResult.NotFound
         if (maxBytes <= 0) return SmbTextReadResult.ReadError
         val boundedMaxBytes = minOf(maxBytes, maxAtomicTextBytes)
-        return AppleSmbBridge.delegate?.readTextFileResult(config, cleanPath, boundedMaxBytes)
+        return AppleSmbBridge.delegate?.readTextFileResult(safeConfig, cleanPath, boundedMaxBytes)
             ?: SmbTextReadResult.ReadError
     }
 
     override fun writeTextFileAtomic(config: SmbDvrConfig, relativePath: String, content: String): Boolean {
-        if (!config.isConfigured || !SmbRecordingStorage.isAllowedLanSmbHost(config.host)) return false
+        val safeConfig = sanitizeConfig(config, requireConfigured = true) ?: return false
         val cleanPath = SmbRecordingStorage.sanitizeRelativeFilePath(relativePath) ?: return false
         if (content.encodeToByteArray().size > maxAtomicTextBytes) return false
-        return AppleSmbBridge.delegate?.writeTextFileAtomic(config, cleanPath, content) ?: false
+        return AppleSmbBridge.delegate?.writeTextFileAtomic(safeConfig, cleanPath, content) ?: false
     }
 
     override fun withExclusiveIndexLockSession(
@@ -162,9 +175,9 @@ internal actual fun defaultSmbPlatformTransport(): SmbPlatformTransport = object
         maxAttempts: Int,
         block: (SmbIndexSession) -> Boolean,
     ): Boolean {
-        if (!config.isConfigured || !SmbRecordingStorage.isAllowedLanSmbHost(config.host)) return false
+        val safeConfig = sanitizeConfig(config, requireConfigured = true) ?: return false
         val cleanLock = SmbRecordingStorage.sanitizeRelativeFilePath(lockRelativePath) ?: return false
-        return AppleSmbBridge.delegate?.withExclusiveIndexLockSession(config, cleanLock, maxAttempts) { rawSession ->
+        return AppleSmbBridge.delegate?.withExclusiveIndexLockSession(safeConfig, cleanLock, maxAttempts) { rawSession ->
             val boundedSession = object : SmbIndexSession {
                 override fun readTextFileResult(cleanPath: String, maxBytes: Int): SmbTextReadResult {
                     if (maxBytes <= 0) return SmbTextReadResult.ReadError

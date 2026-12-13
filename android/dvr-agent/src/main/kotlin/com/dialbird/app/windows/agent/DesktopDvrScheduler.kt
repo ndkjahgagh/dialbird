@@ -14,6 +14,15 @@ import java.nio.file.StandardCopyOption
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+/**
+ * D-22: agent mode the per-user logon task starts. MSIX installs launch `--daemon` from their StartupTask, so their
+ * logon task only recovers (`--recover`). Portable/unpackaged Windows installs and Linux/macOS have no other
+ * launcher, so their logon task starts the daemon itself (it runs the same recovery on start): Auto-DVR, due
+ * recordings and the LAN companion then survive a reboot without opening the GUI.
+ */
+internal fun logonAgentModeArgument(paths: WindowsPlatformPaths): String =
+    if (paths.isPackaged) "--recover" else "--daemon"
+
 data class SchedulerReconcileResult(
     val removedTaskIds: List<String> = emptyList(),
     val updatedTaskIds: List<String> = emptyList(),
@@ -38,6 +47,25 @@ interface DesktopDvrScheduler {
         wakeToRun: Boolean = true,
         allowLoopback: Boolean = false,
     ): Result<String>
+
+    /**
+     * Like [scheduleRecordingTask], but also tells the OS scheduler when the padded window ends so it can size
+     * the task's run-time limit (D-52). Schedulers without such a limit simply ignore [endEpochMs].
+     */
+    fun scheduleRecordingWindowTask(
+        recordingId: String,
+        startEpochMs: Long,
+        endEpochMs: Long,
+        taskName: String = recordingTaskName(recordingId),
+        wakeToRun: Boolean = true,
+        allowLoopback: Boolean = false,
+    ): Result<String> = scheduleRecordingTask(
+        recordingId = recordingId,
+        startEpochMs = startEpochMs,
+        taskName = taskName,
+        wakeToRun = wakeToRun,
+        allowLoopback = allowLoopback,
+    )
 
     fun registerLogonRecoveryTask(): Result<String>
 
@@ -112,6 +140,8 @@ interface DesktopDvrScheduler {
         activeRecordingIds: Set<String>,
         wakeToRun: Boolean = true,
         allowLoopback: Boolean = false,
+        /** Optional `recordingId -> padded endEpochMs`, so re-created tasks get a window-sized run-time limit. */
+        desiredEnds: Map<String, Long> = emptyMap(),
     ): SchedulerReconcileResult {
         val existingIds = listScheduledRecordingIds()
         val removed = ArrayList<String>()
@@ -136,14 +166,26 @@ interface DesktopDvrScheduler {
                 continue
             }
             val taskName = recordingTaskName(recId)
+            val endMs = desiredEnds[recId]
             val res = runCatching {
-                scheduleRecordingTask(
-                    recordingId = recId,
-                    startEpochMs = startMs,
-                    taskName = taskName,
-                    wakeToRun = wakeToRun,
-                    allowLoopback = allowLoopback,
-                )
+                if (endMs != null) {
+                    scheduleRecordingWindowTask(
+                        recordingId = recId,
+                        startEpochMs = startMs,
+                        endEpochMs = endMs,
+                        taskName = taskName,
+                        wakeToRun = wakeToRun,
+                        allowLoopback = allowLoopback,
+                    )
+                } else {
+                    scheduleRecordingTask(
+                        recordingId = recId,
+                        startEpochMs = startMs,
+                        taskName = taskName,
+                        wakeToRun = wakeToRun,
+                        allowLoopback = allowLoopback,
+                    )
+                }
             }.getOrElse { Result.failure(it) }
             if (res.isSuccess) {
                 updated.add(recId)
@@ -227,6 +269,7 @@ interface DesktopDvrScheduler {
 internal object DesktopSchedulerProcessRunner {
     const val DEFAULT_TIMEOUT_SECONDS = 20L
     const val DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024
+    const val JVM_AGENT_ARGS_FILE_NAME = "dvr-agent-jvm.args"
 
     /**
      * Executes a scheduler CLI command with immediate stdin EOF, bounded output capture on a daemon
@@ -341,7 +384,7 @@ internal object DesktopSchedulerProcessRunner {
      */
     fun writeJvmAgentArgsFile(paths: WindowsPlatformPaths): File {
         paths.ensureDirectories()
-        val argsFile = File(paths.dvrLogsDir, "dvr-agent-jvm.args")
+        val argsFile = File(paths.dvrLogsDir, JVM_AGENT_ARGS_FILE_NAME)
         val cp = System.getProperty("java.class.path").orEmpty()
         val escapedCp = cp.replace("\\", "\\\\").replace("\"", "\\\"")
         val escapedDataDir = paths.rootDir.absolutePath.replace("\\", "\\\\").replace("\"", "\\\"")
