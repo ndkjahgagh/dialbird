@@ -1,8 +1,13 @@
 package com.dialbird.app.testing
 
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
 import com.dialbird.app.CustomSeedApplier
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.sync.PlaybackActivityGate
+import com.dialbird.app.player.DeviceMediaCapabilities
+import com.dialbird.app.player.IptvPlayerPool
+import com.dialbird.app.player.MediaPlaybackService
 import com.dialbird.app.player.ViewerTransport
 import com.dialbird.app.vod.VodDownloadService
 import org.junit.rules.ExternalResource
@@ -33,6 +38,7 @@ class DialbirdGlobalStateRule : ExternalResource() {
         TimeZone.setDefault(savedTimeZone)
     }
 
+    @OptIn(UnstableApi::class)
     private fun resetSharedSingletons() {
         PlaybackActivityGate.resetForTests()
         StreamUrlResolver.resetConfiguredSecretsForTest()
@@ -40,6 +46,9 @@ class DialbirdGlobalStateRule : ExternalResource() {
         CustomSeedApplier.seedAssetOpenerOverride = null
         ViewerTransport.resetForTests()
         VodDownloadService.setRunningForTest(false)
+        MediaPlaybackService.resetStateForTest()
+        DeviceMediaCapabilities.resetDynamicCacheForTest()
+        IptvPlayerPool.resetDynamicCachesForTest()
     }
 
     companion object {

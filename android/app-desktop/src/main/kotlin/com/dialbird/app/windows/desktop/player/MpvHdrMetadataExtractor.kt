@@ -88,7 +88,6 @@ internal object MpvHdrMetadataExtractor {
         "dwidth",
         "dheight",
         "video-params/aspect",
-        "estimated-vf-fps",
         "video-params/colormatrix",
         "video-params/primaries",
         "video-params/gamma",
@@ -100,6 +99,59 @@ internal object MpvHdrMetadataExtractor {
         "audio-codec-name",
         "audio-params/channel-count",
     )
+
+    internal val SCENE_MAX_PROPERTIES: Set<String> = setOf(
+        "video-params/scene-max-r",
+        "video-params/scene-max-g",
+        "video-params/scene-max-b",
+    )
+
+    /**
+     * Latches HDR10+ per-frame `video-params/scene-max-{r,g,b}` positivity per `openGeneration`
+     * so `syncVideoDimensions()` only fires on `false <-> true` edge transitions instead of on
+     * every dynamic HDR10+ frame update.
+     */
+    internal class SceneMaxLatch {
+        private var latchedGen: Long = -1L
+        private var rPositive: Boolean = false
+        private var gPositive: Boolean = false
+        private var bPositive: Boolean = false
+
+        @Volatile
+        var hasPositiveSceneMax: Boolean = false
+            private set
+
+        @Synchronized
+        fun reset(gen: Long = -1L) {
+            latchedGen = gen
+            rPositive = false
+            gPositive = false
+            bPositive = false
+            hasPositiveSceneMax = false
+        }
+
+        @Synchronized
+        fun onComponentUpdate(propName: String, value: Double?, gen: Long): Boolean {
+            if (latchedGen != gen) {
+                latchedGen = gen
+                rPositive = false
+                gPositive = false
+                bPositive = false
+                hasPositiveSceneMax = false
+            }
+            val positive = value != null && value.isFinite() && value > 0.0
+            when (propName) {
+                "video-params/scene-max-r" -> rPositive = positive
+                "video-params/scene-max-g" -> gPositive = positive
+                "video-params/scene-max-b" -> bPositive = positive
+                else -> return false
+            }
+            val nowPositive = rPositive || gPositive || bPositive
+            if (nowPositive == hasPositiveSceneMax) return false
+            hasPositiveSceneMax = nowPositive
+            return true
+        }
+    }
 
     fun shouldDeinterlace(mode: DesktopDeinterlaceMode, streamInterlaced: Boolean): Boolean = when (mode) {
         DesktopDeinterlaceMode.ON -> true

@@ -79,6 +79,7 @@ import org.jetbrains.compose.resources.getString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -426,6 +427,26 @@ class TvGuidePagingAndFocusTest {
         assertNull(slot.value)
         assertTrue(cache.isCovered("ch-2", 0L, 3_600L))
         assertTrue(cache.isCovered("ch-3", 0L, 3_600L))
+    }
+
+    @Test
+    fun guideWindowSliceCacheBoundsNullSlotsDuringFastScroll() {
+        val cache = GuideWindowSliceCache(maxEntries = 4)
+        cache.putFetched("live-1", 0L..3_600L, emptyList())
+        cache.putFetched("live-2", 0L..3_600L, emptyList())
+
+        for (i in 0 until 500) {
+            cache.slot("fast-scroll-$i")
+        }
+
+        assertTrue(
+            "Expected slots map to remain bounded at <= 8 entries, got ${cache.slotCountForTesting()}",
+            cache.slotCountForTesting() <= 8,
+        )
+        assertTrue(cache.isCovered("live-1", 0L, 3_600L))
+        assertTrue(cache.isCovered("live-2", 0L, 3_600L))
+        assertNotNull(cache.slot("live-1").value)
+        assertNotNull(cache.slot("live-2").value)
     }
 
     @Test

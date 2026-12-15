@@ -601,6 +601,10 @@ class DialbirdStore(
                 rules: ParentRules,
                 channelPrefs: Map<String, ChannelPrefEntity>,
             ): Boolean = this@DialbirdStore.allowsChannelWithPrefs(channel, rules, channelPrefs)
+            override fun compileChannelPredicate(
+                rules: ParentRules,
+                channelPrefs: Map<String, ChannelPrefEntity>,
+            ): (ChannelEntity) -> Boolean = parentalSession.compileChannelPredicate(rules, channelPrefs)
             override fun resolveDisplayChannelTitle(channel: ChannelEntity, state: MainUiState): String =
                 this@DialbirdStore.resolveDisplayChannelTitle(channel, state)
             override fun resolveAuthoritativeChannel(channel: ChannelEntity): ChannelEntity =
@@ -611,6 +615,19 @@ class DialbirdStore(
                 startEpochSec: Long,
                 endEpochSec: Long,
             ): Boolean = dvr.scheduleFollowedProgrammeRecording(channel, title, startEpochSec, endEpochSec)
+            override suspend fun scheduleFollowedProgrammeRecording(
+                channel: ChannelEntity,
+                title: String,
+                startEpochSec: Long,
+                endEpochSec: Long,
+                existingRecordings: List<Recording>?,
+            ): Boolean = dvr.scheduleFollowedProgrammeRecordingWithExisting(
+                channel = channel,
+                title = title,
+                startEpochSec = startEpochSec,
+                endEpochSec = endEpochSec,
+                existingRecordings = existingRecordings,
+            )
             override fun canAccessRecording(recording: Recording): Boolean = dvr.canAccessRecording(recording)
             override fun resolveVodCategoryName(item: VodCatalogItem, state: MainUiState): String =
                 this@DialbirdStore.resolveVodCategoryName(item, state)
@@ -685,6 +702,7 @@ class DialbirdStore(
                         lan.stopLanOnboarding()
                     }
                     // VP2-05: Clear profile-scoped projection caches before activeProfile publishes.
+                    uxPersonalization.cancelFollowedEvaluation()
                     catalogProjection.enabledChannelsById = emptyMap()
                     catalogProjection.manualFeedGroups = emptyMap()
                     singlePlayback.previousPlayedChannelId = null
@@ -725,6 +743,7 @@ class DialbirdStore(
 
             override suspend fun onProfileSwitched(previous: UserProfileEntity, next: UserProfileEntity) {
                 if (uiStateHolder.value.activeProfile != next) return
+                uxPersonalization.cancelFollowedEvaluation()
                 epgGuide.epgIndexGen.incrementAndGet()
                 jobs.cancel(ParentalSessionCoordinator.JOB_EPG_RELOAD)
                 jobs.cancel(ParentalSessionCoordinator.JOB_SEARCH)
@@ -1129,7 +1148,13 @@ class DialbirdStore(
         playback = playbackHost,
         secretStore = secretStore,
         strings = strings,
-        persistEnabled = { enabled -> prefs.edit { putBoolean("iptv_vod_enabled", enabled) } },
+        persistEnabled = { enabled ->
+            ModuleGatingPolicy.persistModules(
+                prefs,
+                uiStateHolder.value.enabledModules.copy(iptvVod = enabled),
+                configured = true,
+            )
+        },
         repoFactory = { storePlatform.createVodRepository(httpClient) },
         ioDispatcher = ioDispatcher,
     )
@@ -1207,6 +1232,10 @@ class DialbirdStore(
                 rules: ParentRules,
                 channelPrefs: Map<String, ChannelPrefEntity>,
             ): Boolean = this@DialbirdStore.allowsChannelWithPrefs(channel, rules, channelPrefs)
+            override fun compileChannelPredicate(
+                rules: ParentRules,
+                channelPrefs: Map<String, ChannelPrefEntity>,
+            ): (ChannelEntity) -> Boolean = parentalSession.compileChannelPredicate(rules, channelPrefs)
             override fun resolveAuthoritativeChannel(channel: ChannelEntity): ChannelEntity =
                 this@DialbirdStore.resolveAuthoritativeChannel(channel)
             override fun liveRequest(channel: ChannelEntity): ResolvedPlaybackRequest? =
@@ -2786,9 +2815,10 @@ class DialbirdStore(
         val maxTiles = state.multiViewBudget.maxTilesForLayout(state.multiView.layout)
         if (tiles.size >= maxTiles) return showToast(str(VmStringKey.SPORTS_MULTIVIEW_FULL))
         val requested = tiles + channel
+        val allows = parentalSession.compileChannelPredicate(state.parent, state.channelPrefs, state.activeProfile, state.sources)
         val assigned = MultiViewBudgetPolicy.assignChannelsRespectingSourceLimits(
             requestedChannels = requested,
-            allEnabledChannels = state.allEnabledChannels.filter { it.channelId !in state.unhealthyChannelIds && allowsChannelWithPrefs(it) },
+            allEnabledChannels = state.allEnabledChannels.filter { it.channelId !in state.unhealthyChannelIds && allows(it) },
             sourcesById = state.sources.filter { it.enabled }.associateBy { it.id },
             maxTiles = maxTiles,
             accountBySource = state.multiViewBudget.accountBySource,
@@ -2958,7 +2988,8 @@ class DialbirdStore(
     // ==================== ON-DEMAND: IPTV VOD, JELLYFIN & PLEX ====================
 
     fun jellyfinServerOrigin(): ParsedHttpUrl? = jellyfin.jellyfinServerOrigin()
-    fun setIptvVodEnabled(enabled: Boolean) = vod.setIptvVodEnabled(enabled)
+    fun setIptvVodEnabled(enabled: Boolean) =
+        settings.setEnabledAppModules(uiStateHolder.value.enabledModules.copy(iptvVod = enabled))
     fun selectOnDemandSource(sourceKey: String) = singlePlayback.mediaPipelines.selectOnDemandSource(sourceKey)
     fun ensureOnDemandTabLoaded() = singlePlayback.mediaPipelines.ensureOnDemandTabLoaded()
     fun selectIptvVodSource(sourceId: String) = vod.selectIptvVodSource(sourceId)

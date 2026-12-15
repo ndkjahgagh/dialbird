@@ -65,6 +65,10 @@ interface MultiViewHost {
         rules: ParentRules,
         channelPrefs: Map<String, ChannelPrefEntity>,
     ): Boolean
+    fun compileChannelPredicate(
+        rules: ParentRules,
+        channelPrefs: Map<String, ChannelPrefEntity>,
+    ): (ChannelEntity) -> Boolean = { ch -> allowsChannelWithPrefs(ch, rules, channelPrefs) }
     fun resolveAuthoritativeChannel(channel: ChannelEntity): ChannelEntity
     /** liveRequest(channel) with the default backup/preparingSinglePlayer flags. */
     fun liveRequest(channel: ChannelEntity): ResolvedPlaybackRequest?
@@ -262,7 +266,8 @@ class MultiViewController(
         if (st.activeSection == NavSection.MULTI_VIEW && st.multiView.tileChannels.isEmpty() && st.multiViewBudget.isMultiViewSupported && !st.cast.isConnectingOrConnected) {
             pendingRestoredMultiViewIds = null
             val byId = allowedChannels.associateBy { it.channelId }
-            val resolved = restoredMvIds.mapNotNull { byId[it] }.filter { host.allowsChannelWithPrefs(it, st.effectiveParentRules, st.channelPrefs) }
+            val allows = host.compileChannelPredicate(st.effectiveParentRules, st.channelPrefs)
+            val resolved = restoredMvIds.mapNotNull { byId[it] }.filter(allows)
             if (resolved.isNotEmpty()) {
                 assignMultiViewChannels(resolved)
             }
@@ -711,13 +716,14 @@ class MultiViewController(
         }
         val maxTiles = maxTilesForEffectiveLayout(budget, state.multiView.layout)
         val sourcesById = state.sources.filter { it.enabled }.associateBy { it.id }
+        val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
         val picked = MultiViewBudgetPolicy.pickAutoFillSportsChannels(
-            channels = state.visibleChannels.filter { host.allowsChannelWithPrefs(it, state.effectiveParentRules, state.channelPrefs) },
+            channels = state.visibleChannels.filter(allows),
             sourcesById = sourcesById,
             maxTiles = maxTiles,
             unhealthyIds = state.unhealthyChannelIds,
             accountBySource = budget.accountBySource,
-            peerPool = state.allEnabledChannels.filter { host.allowsChannelWithPrefs(it, state.effectiveParentRules, state.channelPrefs) },
+            peerPool = state.allEnabledChannels.filter(allows),
         )
         assignMultiViewChannelsInternal(picked, sportsOnly = true)
         if (picked.size < 2) toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_FEWER_SPORTS))
@@ -749,11 +755,11 @@ class MultiViewController(
         tileHydrateJobs.clear()
         val maxTiles = maxTilesForEffectiveLayout(budget, state.multiView.layout)
         val sourcesById = state.sources.filter { it.enabled }.associateBy { it.id }
+        val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
         val assigned = MultiViewBudgetPolicy.assignChannelsRespectingSourceLimits(
-            requestedChannels = requested.filter { host.allowsChannelWithPrefs(it, state.effectiveParentRules, state.channelPrefs) },
+            requestedChannels = requested.filter(allows),
             allEnabledChannels = state.allEnabledChannels.filter {
-                host.allowsChannelWithPrefs(it, state.effectiveParentRules, state.channelPrefs) &&
-                    (!sportsOnly || MultiViewBudgetPolicy.isEligibleSports(it))
+                allows(it) && (!sportsOnly || MultiViewBudgetPolicy.isEligibleSports(it))
             },
             sourcesById = sourcesById,
             maxTiles = maxTiles,
@@ -773,7 +779,8 @@ class MultiViewController(
                     cur.cast.isConnectingOrConnected || cur.activeSection != NavSection.MULTI_VIEW ||
                     cur.isProfileSelectionRequired
                 ) return@launch
-                val allowedHydrated = hydratedList.filter { host.allowsChannelWithPrefs(it, cur.effectiveParentRules, cur.channelPrefs) }
+                val curAllows = host.compileChannelPredicate(cur.effectiveParentRules, cur.channelPrefs)
+                val allowedHydrated = hydratedList.filter(curAllows)
                 if (allowedHydrated.isNotEmpty() && allowedHydrated.none { it.streamRef.isEmpty() }) {
                     if (assignMultiViewChannelsInternal(allowedHydrated, sportsOnly)) {
                         onHydratedSuccess?.invoke()
@@ -1417,11 +1424,11 @@ class MultiViewController(
                 team.liveGame?.let(::add)
             }
         }.distinctBy { it.gameId }
+        val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
         return candidates.filter { game ->
             game.isLive && !game.isCompleted && game.feeds.any { feed ->
                 val ch = enabledById[feed.channelId] ?: return@any false
-                feed.channelId !in state.unhealthyChannelIds &&
-                    host.allowsChannelWithPrefs(ch, state.effectiveParentRules, state.channelPrefs)
+                feed.channelId !in state.unhealthyChannelIds && allows(ch)
             }
         }
     }
@@ -1643,8 +1650,9 @@ class MultiViewController(
         }
         val ids = runCatching { prefJson.decodeFromString<List<String>>(preset.channelIdsJson) }
             .getOrDefault(emptyList())
+        val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
         val byId = state.allEnabledChannels
-            .filter { host.allowsChannelWithPrefs(it, state.effectiveParentRules, state.channelPrefs) }
+            .filter(allows)
             .associateBy { it.channelId }
         val resolved = ids.mapNotNull { byId[it] }
         if (resolved.isEmpty()) {

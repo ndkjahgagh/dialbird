@@ -120,6 +120,87 @@ data class ChannelEntity(
     @ColumnInfo(defaultValue = "''") val streamHeadersRef: String = "",
 )
 
+/**
+ * Dedicated unindexed staging table for bulk playlist channel ingestion (`F-06`, Room v13).
+ *
+ * Staging rows never touch `channels` or `channels_fts`, avoiding secondary B-tree churn across
+ * 7 indexes, eliminating double FTS4 tokenization, and preventing transient search pollution while
+ * a sync is in flight.
+ */
+@Entity(
+    tableName = "channels_staging",
+    primaryKeys = ["sourceId", "channelId"],
+)
+data class ChannelStagingEntity(
+    val channelId: String,
+    val sourceId: String,
+    val streamRef: String,
+    val tvgId: String = "",
+    val tvgIdLower: String = "",
+    val tvgName: String = "",
+    val title: String,
+    val rawGroup: String = "",
+    val bucket: String = "",
+    val visibility: String = "visible",
+    val channelNumber: Int? = null,
+    val logoUrl: String = "",
+    val callSign: String = "",
+    val network: String = "",
+    val canonicalKey: String = "",
+    val secondaryNetworkKey: String = "",
+    val fpsTier: Int = 1,
+    val heightPx: Int = 720,
+    val hasCatchup: Boolean = false,
+    val catchupType: String = "",
+    val catchupDays: Int = 0,
+    val catchupSource: String = "",
+    val streamUserAgent: String = "",
+    val streamReferer: String = "",
+    val normBlob: String = "",
+    val paddedBlob: String = " ",
+    val sortOrder: Int = 0,
+    @ColumnInfo(defaultValue = "''") val drmScheme: String = "",
+    @ColumnInfo(defaultValue = "''") val drmLicenseRef: String = "",
+    @ColumnInfo(defaultValue = "0") val tvgShiftMinutes: Int = 0,
+    @ColumnInfo(defaultValue = "0") val catchupCorrectionMinutes: Int = 0,
+    @ColumnInfo(defaultValue = "''") val streamHeadersRef: String = "",
+)
+
+fun ChannelEntity.toStaging(stagingSourceId: String): ChannelStagingEntity = ChannelStagingEntity(
+    channelId = channelId,
+    sourceId = stagingSourceId,
+    streamRef = streamRef,
+    tvgId = tvgId,
+    tvgIdLower = tvgIdLower,
+    tvgName = tvgName,
+    title = title,
+    rawGroup = rawGroup,
+    bucket = bucket,
+    visibility = visibility,
+    channelNumber = channelNumber,
+    logoUrl = logoUrl,
+    callSign = callSign,
+    network = network,
+    canonicalKey = canonicalKey,
+    secondaryNetworkKey = secondaryNetworkKey,
+    fpsTier = fpsTier,
+    heightPx = heightPx,
+    hasCatchup = hasCatchup,
+    catchupType = catchupType,
+    catchupDays = catchupDays,
+    catchupSource = catchupSource,
+    streamUserAgent = streamUserAgent,
+    streamReferer = streamReferer,
+    normBlob = normBlob,
+    paddedBlob = paddedBlob,
+    sortOrder = sortOrder,
+    drmScheme = drmScheme,
+    drmLicenseRef = drmLicenseRef,
+    tvgShiftMinutes = tvgShiftMinutes,
+    catchupCorrectionMinutes = catchupCorrectionMinutes,
+    streamHeadersRef = streamHeadersRef,
+)
+
 @Fts4(contentEntity = ChannelEntity::class)
 @Entity(tableName = "channels_fts")
 data class ChannelFtsEntity(
@@ -233,6 +314,57 @@ data class EpgProgramFtsEntity(
     val subtitle: String,
     val description: String,
     val category: String,
+)
+
+/**
+ * Dedicated staging table for bulk XMLTV / Stalker EPG ingestion (`F-06`, Room v13).
+ *
+ * Has no FTS4 content-sync triggers so 100k-500k parsed program rows are never tokenized twice
+ * before `runWithDeferredFtsRebuild()` promotes them atomically into `epg_programs`.
+ */
+@Entity(
+    tableName = "epg_programs_staging",
+    indices = [
+        Index(value = ["sourceId", "tvgIdLower", "startEpochSec", "endEpochSec"]),
+        Index(value = ["sourceId", "feedKey"]),
+    ],
+)
+data class EpgProgramStagingEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val sourceId: String,
+    val tvgIdLower: String,
+    val startEpochSec: Long,
+    val endEpochSec: Long,
+    val title: String,
+    val subtitle: String = "",
+    val description: String = "",
+    val category: String = "",
+    val isLive: Boolean = false,
+    val isNew: Boolean = false,
+    val iconUrl: String = "",
+    val normBlob: String = "",
+    val isSpecificMatchup: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val feedKey: Long = 0L,
+)
+
+fun EpgProgramEntity.toStaging(
+    stagingSourceId: String = sourceId,
+    feedKeyOverride: Long = feedKey,
+): EpgProgramStagingEntity = EpgProgramStagingEntity(
+    sourceId = stagingSourceId,
+    tvgIdLower = tvgIdLower,
+    startEpochSec = startEpochSec,
+    endEpochSec = endEpochSec,
+    title = title,
+    subtitle = subtitle,
+    description = description,
+    category = category,
+    isLive = isLive,
+    isNew = isNew,
+    iconUrl = iconUrl,
+    normBlob = normBlob,
+    isSpecificMatchup = isSpecificMatchup,
+    feedKey = feedKeyOverride,
 )
 
 @Entity(

@@ -147,6 +147,24 @@ class DvrController(
         postPaddingMin = postPaddingMin,
     )
 
+    internal suspend fun scheduleFollowedProgrammeRecordingWithExisting(
+        channel: ChannelEntity,
+        title: String,
+        startEpochSec: Long,
+        endEpochSec: Long,
+        existingRecordings: List<Recording>?,
+        prePaddingMin: Int = ui.value.dvrPrePaddingMin,
+        postPaddingMin: Int = ui.value.dvrPostPaddingMin,
+    ): Boolean = local.scheduleFollowedProgrammeRecording(
+        channel = channel,
+        title = title,
+        startEpochSec = startEpochSec,
+        endEpochSec = endEpochSec,
+        prePaddingMin = prePaddingMin,
+        postPaddingMin = postPaddingMin,
+        existingRecordings = existingRecordings,
+    )
+
     fun setDvrSafTreeUri(uri: String?) = local.setDvrSafTreeUri(uri)
 
     fun setDvrPadding(preMin: Int, postMin: Int) = local.setDvrPadding(preMin, postMin)

@@ -237,14 +237,17 @@ class MediaPlaybackService : MediaSessionService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
             // Sticky restart after process death: the pool (and its session) are gone.
-            if (!foregroundActive) stopSelfResult(startId)
+            val stopNow = synchronized(stateLock) { !foregroundActive && pendingStartCount == 0 }
+            if (stopNow) stopSelfResult(startId)
             return START_NOT_STICKY
         }
         when (intent.action) {
             ACTION_START -> handleStart(intent, startId)
             ACTION_UPDATE -> {
                 if (!foregroundActive) {
-                    stopSelfResult(startId)
+                    if (synchronized(stateLock) { pendingStartCount == 0 }) {
+                        stopSelfResult(startId)
+                    }
                     return START_NOT_STICKY
                 }
                 currentTitle = intent.getStringExtra(EXTRA_TITLE) ?: currentTitle
@@ -254,7 +257,9 @@ class MediaPlaybackService : MediaSessionService() {
             ACTION_TOGGLE_PAUSE -> {
                 // Legacy action (pre-Media3 notification); play/pause now goes through the session.
                 sendBroadcast(Intent(ACTION_TOGGLE_PAUSE).setPackage(packageName))
-                if (!foregroundActive) stopSelfResult(startId)
+                if (!foregroundActive && synchronized(stateLock) { pendingStartCount == 0 }) {
+                    stopSelfResult(startId)
+                }
             }
             ACTION_STOP -> {
                 sendBroadcast(Intent(ACTION_STOP).setPackage(packageName))
@@ -281,16 +286,14 @@ class MediaPlaybackService : MediaSessionService() {
         currentTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
         currentSubtitle = intent.getStringExtra(EXTRA_SUBTITLE).orEmpty()
         val session = BackgroundSessionRegistry.current
+        val requested = synchronized(stateLock) { startRequested && !stopRequested }
         val decision = BackgroundPlaybackPolicy.startDecision(
-            startRequested = startRequested,
+            startRequested = requested,
             isTelevision = isTelevision(this),
             hasSession = session != null,
         )
         if (decision != BackgroundPlaybackPolicy.StartDecision.START || session == null) {
-            promoteThenExit()
-            if (attemptId > 0L) {
-                onStartPromotionFailed?.invoke(attemptId)
-            }
+            promoteForContractAndDrain(attemptId)
             return
         }
         try {
@@ -301,18 +304,37 @@ class MediaPlaybackService : MediaSessionService() {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
             )
         } catch (_: RuntimeException) {
+            synchronized(stateLock) {
+                pendingStartCount = 0
+                stopRequested = false
+                isRunning = false
+                startRequested = false
+            }
             foregroundActive = false
-            isRunning = false
-            startRequested = false
             if (attemptId > 0L) {
                 onStartPromotionFailed?.invoke(attemptId)
             }
             stopSelfResult(startId)
             return
         }
+        val shouldStopNow = synchronized(stateLock) {
+            pendingStartCount = (pendingStartCount - 1).coerceAtLeast(0)
+            if (pendingStartCount == 0 && (stopRequested || !startRequested)) {
+                stopRequested = false
+                startRequested = false
+                isRunning = false
+                true
+            } else {
+                isRunning = true
+                false
+            }
+        }
+        if (shouldStopNow) {
+            stopForegroundAndExit()
+            return
+        }
         val alreadyAttached = foregroundActive && attachedSession === session
         foregroundActive = true
-        isRunning = true
         // Media3 now owns the notification (same id/channel): it replaces the provisional one with the
         // MediaStyle notification and manages foreground state from the player's state.
         attach(session)
@@ -320,6 +342,34 @@ class MediaPlaybackService : MediaSessionService() {
             // A repeated START just re-posted the provisional notification over Media3's; Media3 only
             // re-posts on the next player event, so request the media notification again now.
             runCatching { onUpdateNotification(session, session.player.playWhenReady) }
+        }
+    }
+
+    private fun promoteForContractAndDrain(attemptId: Long) {
+        runCatching {
+            ServiceCompat.startForeground(
+                this,
+                NOTIF_ID,
+                buildProvisionalNotification(null),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            )
+        }
+        val shouldExit = synchronized(stateLock) {
+            pendingStartCount = (pendingStartCount - 1).coerceAtLeast(0)
+            if (pendingStartCount == 0) {
+                stopRequested = false
+                startRequested = false
+                isRunning = false
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldExit) {
+            stopForegroundAndExit()
+        }
+        if (attemptId > 0L) {
+            onStartPromotionFailed?.invoke(attemptId)
         }
     }
 
@@ -390,8 +440,12 @@ class MediaPlaybackService : MediaSessionService() {
         BackgroundSessionRegistry.removeObserver(registryObserver)
         mainHandler.removeCallbacks(stopCheckRunnable)
         foregroundActive = false
-        isRunning = false
-        startRequested = false
+        synchronized(stateLock) {
+            pendingStartCount = 0
+            stopRequested = false
+            isRunning = false
+            startRequested = false
+        }
         detach()
         // Never leave a session attached to a dead service (it would keep a listener to it).
         getSessions().forEach { runCatching { removeSession(it) } }
@@ -414,9 +468,23 @@ class MediaPlaybackService : MediaSessionService() {
     private fun stopForegroundAndExit() {
         mainHandler.removeCallbacks(stopCheckRunnable)
         foregroundActive = false
-        isRunning = false
-        startRequested = false
+        val canStopNow = synchronized(stateLock) {
+            if (pendingStartCount == 0) {
+                isRunning = false
+                startRequested = false
+                stopRequested = false
+                true
+            } else {
+                // Another startForegroundService() is still in flight; keep stopRequested=true
+                // so the arriving handleStart() promotes and exits cleanly.
+                stopRequested = true
+                startRequested = false
+                isRunning = false
+                false
+            }
+        }
         detach()
+        if (!canStopNow) return
         removeNotification()
         stopSelf()
     }
@@ -486,12 +554,44 @@ class MediaPlaybackService : MediaSessionService() {
         @Volatile
         var onStartPromotionFailed: ((Long) -> Unit)? = null
 
+        private val stateLock = Any()
+
+        internal var pendingStartCount: Int = 0
+            private set
+
+        @Volatile
+        internal var stopRequested: Boolean = false
+            private set
+
         @Volatile
         var isRunning: Boolean = false
             private set
 
         @Volatile
         private var startRequested: Boolean = false
+
+        internal fun resetStateForTest() {
+            synchronized(stateLock) {
+                pendingStartCount = 0
+                stopRequested = false
+                isRunning = false
+                startRequested = false
+            }
+        }
+
+        internal fun setStateForTest(
+            running: Boolean,
+            pendingStarts: Int = 0,
+            startRequested: Boolean = running || pendingStarts > 0,
+            stopRequested: Boolean = false,
+        ) {
+            synchronized(stateLock) {
+                this.isRunning = running
+                this.pendingStartCount = pendingStarts.coerceAtLeast(0)
+                this.startRequested = startRequested
+                this.stopRequested = stopRequested
+            }
+        }
 
         /** Session activity / notification content intent: brings the app back to the player. */
         fun openPlayerPendingIntent(context: Context): PendingIntent {
@@ -538,7 +638,11 @@ class MediaPlaybackService : MediaSessionService() {
             // up front instead of starting a foreground service that would immediately exit.
             if (BackgroundSessionRegistry.current == null) return 0L
             val attemptId = nextAttemptSeq.incrementAndGet()
-            startRequested = true
+            synchronized(stateLock) {
+                startRequested = true
+                stopRequested = false
+                pendingStartCount++
+            }
             val intent = Intent(context, MediaPlaybackService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_TITLE, title)
@@ -549,7 +653,13 @@ class MediaPlaybackService : MediaSessionService() {
                 true
             }.getOrDefault(false)
             if (!started) {
-                startRequested = false
+                synchronized(stateLock) {
+                    pendingStartCount = (pendingStartCount - 1).coerceAtLeast(0)
+                    if (pendingStartCount == 0 && !isRunning) {
+                        startRequested = false
+                        stopRequested = false
+                    }
+                }
                 return 0L
             }
             return attemptId
@@ -569,12 +679,26 @@ class MediaPlaybackService : MediaSessionService() {
             runCatching { context.startService(intent) }
         }
 
-        fun stop(context: Context) {
-            if (!isRunning && !startRequested) return
-            isRunning = false
+        internal fun requestStop(): Boolean = synchronized(stateLock) {
+            if (!isRunning && !startRequested && pendingStartCount == 0) return false
             startRequested = false
-            runCatching {
-                context.stopService(Intent(context, MediaPlaybackService::class.java))
+            stopRequested = true
+            if (pendingStartCount > 0) {
+                // Defer stopService until handleStart() completes startForeground() promotion
+                // so Android 12+ never raises ForegroundServiceDidNotStartInTimeException.
+                false
+            } else {
+                isRunning = false
+                stopRequested = false
+                true
+            }
+        }
+
+        fun stop(context: Context) {
+            if (requestStop()) {
+                runCatching {
+                    context.stopService(Intent(context, MediaPlaybackService::class.java))
+                }
             }
         }
     }

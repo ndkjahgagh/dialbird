@@ -643,19 +643,30 @@ class SourceSyncController(
             val enabled = withContext(ioDispatcher) { db.extraEpgSourceDao().getEnabled() }
             if (enabled.isEmpty()) return@launch
             beginSync(str(VmStringKey.ERR_SYNCING_EXTRA_EPG))
-            try {
+            var syncEnded = false
+            fun finishSync(status: String? = null) {
+                if (!syncEnded) {
+                    syncEnded = true
+                    endSync(status)
+                }
+            }
+            val synced = try {
                 val err = withContext(ioDispatcher) { syncExtraEpgSourcesLocked(enabled) }
                 host.rebuildEpgAndSportsIndex()
-                endSync(err)
+                finishSync(err)
                 if (err != null) showToast(str(VmStringKey.ERR_EXTRA_EPG_WARNING, err))
                 else showToast(str(VmStringKey.ERR_SYNCED_EXTRA_EPG))
-                host.evaluateAutoDvrRules()
+                true
             } catch (cancel: kotlinx.coroutines.CancellationException) {
-                endSync()
+                finishSync()
                 throw cancel
             } catch (_: Exception) {
-                endSync()
+                finishSync()
                 showToast(str(VmStringKey.ERR_EXTRA_EPG_SYNC_FAILED))
+                false
+            }
+            if (synced) {
+                runPostSyncHooks(refreshSports = false, forceSports = false)
             }
         }
     }
@@ -664,7 +675,14 @@ class SourceSyncController(
         if (syncJob?.isActive == true) return
         syncJob = scope.launch {
             beginSync(str(VmStringKey.SETTINGS_BG_SYNC_EPG_RUNNING))
-            try {
+            var syncEnded = false
+            fun finishSync(status: String? = null) {
+                if (!syncEnded) {
+                    syncEnded = true
+                    endSync(status)
+                }
+            }
+            val synced = try {
                 val summary = syncRepository.syncEpgOnlyEnabledSources(ui.value.defaultUserAgent)
                 val enabledExtra = withContext(ioDispatcher) { db.extraEpgSourceDao().getEnabled() }
                 val extraError = if (enabledExtra.isNotEmpty()) {
@@ -679,20 +697,23 @@ class SourceSyncController(
                 } else {
                     allErrors.first()
                 }
-                endSync(doneStatus)
+                finishSync(doneStatus)
                 if (allErrors.isNotEmpty()) {
                     showToast(str(VmStringKey.ERR_SYNC_WARNING, allErrors.first()))
                 } else {
                     showToast(str(VmStringKey.SETTINGS_BG_SYNC_EPG_DONE))
                 }
-                host.refreshSportsData(force = false)
-                host.evaluateAutoDvrRules()
+                true
             } catch (cancel: kotlinx.coroutines.CancellationException) {
-                endSync()
+                finishSync()
                 throw cancel
             } catch (_: Exception) {
-                endSync(str(VmStringKey.ERR_SYNC_INTERRUPTED))
+                finishSync(str(VmStringKey.ERR_SYNC_INTERRUPTED))
                 showToast(str(VmStringKey.ERR_SYNC_COULD_NOT_FINISH))
+                false
+            }
+            if (synced) {
+                runPostSyncHooks(refreshSports = true, forceSports = false)
             }
         }
     }
@@ -772,11 +793,37 @@ class SourceSyncController(
         }
     }
 
+    private fun runPostSyncHooks(refreshSports: Boolean, forceSports: Boolean) {
+        if (refreshSports) {
+            try {
+                host.refreshSportsData(force = forceSports)
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                // Post-sync hooks must never re-enter sync error handling or emit contradictory sync toasts.
+            }
+        }
+        try {
+            host.evaluateAutoDvrRules()
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            // Post-sync hooks must never re-enter sync error handling or emit contradictory sync toasts.
+        }
+    }
+
     fun syncAllSources() {
         if (syncJob?.isActive == true) return
         syncJob = scope.launch {
             beginSync(str(VmStringKey.ERR_SYNCING_PLAYLISTS_EPG))
-            try {
+            var syncEnded = false
+            fun finishSync(status: String? = null) {
+                if (!syncEnded) {
+                    syncEnded = true
+                    endSync(status)
+                }
+            }
+            val synced = try {
                 val summary = syncRepository.syncAllEnabledSources(ui.value.defaultUserAgent, host.buildUserMarketPrefs())
                 val enabledExtra = withContext(ioDispatcher) { db.extraEpgSourceDao().getEnabled() }
                 val extraError = if (enabledExtra.isNotEmpty()) {
@@ -792,20 +839,23 @@ class SourceSyncController(
                     allErrors.first()
                 }
                 host.recordSyncEvent(completed = allErrors.isEmpty())
-                endSync(doneStatus)
+                finishSync(doneStatus)
                 if (allErrors.isNotEmpty()) {
                     showToast(str(VmStringKey.ERR_SYNC_WARNING, allErrors.first()))
                 } else if (summary.syncedSources > 0) {
                     showToast(quantity(VmPluralKey.COMMON_SYNCED_LIVE_CHANNELS, summary.totalVisibleChannels))
                 }
-                host.refreshSportsData(force = true)
-                host.evaluateAutoDvrRules()
+                true
             } catch (cancel: kotlinx.coroutines.CancellationException) {
-                endSync()
+                finishSync()
                 throw cancel
             } catch (_: Exception) {
-                endSync(str(VmStringKey.ERR_SYNC_INTERRUPTED))
+                finishSync(str(VmStringKey.ERR_SYNC_INTERRUPTED))
                 showToast(str(VmStringKey.ERR_SYNC_COULD_NOT_FINISH))
+                false
+            }
+            if (synced) {
+                runPostSyncHooks(refreshSports = true, forceSports = true)
             }
         }
     }
@@ -814,7 +864,14 @@ class SourceSyncController(
         if (syncJob?.isActive == true) return
         syncJob = scope.launch {
             beginSync(str(VmStringKey.ERR_SYNCING_SOURCE))
-            try {
+            var syncEnded = false
+            fun finishSync(status: String? = null) {
+                if (!syncEnded) {
+                    syncEnded = true
+                    endSync(status)
+                }
+            }
+            val synced = try {
                 val err = syncRepository.syncSingleSource(sourceId, ui.value.defaultUserAgent, host.buildUserMarketPrefs())
                 val srcName = if (err != null) {
                     ui.value.sources.firstOrNull { it.id == sourceId }?.name
@@ -835,20 +892,23 @@ class SourceSyncController(
                 }
                 host.reloadCatalogFromDb()
                 host.recordSyncEvent(completed = displayErr == null)
-                endSync(displayErr)
+                finishSync(displayErr)
                 if (displayErr != null) {
                     showToast(str(VmStringKey.ERR_SYNC_ERROR, displayErr))
                 } else {
                     showToast(str(VmStringKey.ERR_SOURCE_SYNCED))
                 }
-                host.refreshSportsData(force = false)
-                host.evaluateAutoDvrRules()
+                true
             } catch (cancel: kotlinx.coroutines.CancellationException) {
-                endSync()
+                finishSync()
                 throw cancel
             } catch (_: Exception) {
-                endSync(str(VmStringKey.ERR_SYNC_INTERRUPTED))
+                finishSync(str(VmStringKey.ERR_SYNC_INTERRUPTED))
                 showToast(str(VmStringKey.ERR_SYNC_COULD_NOT_FINISH))
+                false
+            }
+            if (synced) {
+                runPostSyncHooks(refreshSports = true, forceSports = false)
             }
         }
     }

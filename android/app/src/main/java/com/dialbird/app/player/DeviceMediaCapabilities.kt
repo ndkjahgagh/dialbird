@@ -8,6 +8,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.Spatializer
 import android.os.Build
+import android.os.SystemClock
 import android.view.Display
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -48,11 +49,50 @@ object DeviceMediaCapabilities {
         val supportsIamfCodec: Boolean = false,
     )
 
+    internal const val DYNAMIC_SNAPSHOT_TTL_MS: Long = 3_000L
+
+    private data class CachedDynamicSnapshot(
+        val snapshot: DeviceCapabilitySnapshot,
+        val capturedElapsedMs: Long,
+    )
+
     @Volatile
     private var cachedStaticReport: StaticCodecProbeReport? = null
 
     @Volatile
     private var cachedCodecInfos: Array<MediaCodecInfo>? = null
+
+    @Volatile
+    private var cachedDynamicSnapshot: CachedDynamicSnapshot? = null
+
+    internal var monotonicClockMsProvider: () -> Long = {
+        runCatching { SystemClock.elapsedRealtime() }.getOrElse { System.nanoTime() / 1_000_000L }
+    }
+
+    /** Clears the short-TTL dynamic display/audio/BT snapshot (e.g., on HDMI/BT hotplug). */
+    fun invalidateDynamicCache() {
+        cachedDynamicSnapshot = null
+    }
+
+    internal fun resetDynamicCacheForTest() {
+        cachedDynamicSnapshot = null
+        monotonicClockMsProvider = {
+            runCatching { SystemClock.elapsedRealtime() }.getOrElse { System.nanoTime() / 1_000_000L }
+        }
+    }
+
+    internal fun getOrComputeCachedSnapshot(
+        compute: () -> DeviceCapabilitySnapshot,
+    ): DeviceCapabilitySnapshot {
+        val nowMs = monotonicClockMsProvider()
+        val cached = cachedDynamicSnapshot
+        if (cached != null && (nowMs - cached.capturedElapsedMs) in 0L until DYNAMIC_SNAPSHOT_TTL_MS) {
+            return cached.snapshot
+        }
+        val fresh = compute()
+        cachedDynamicSnapshot = CachedDynamicSnapshot(fresh, nowMs)
+        return fresh
+    }
 
     fun prewarm(context: Context) {
         if (cachedStaticReport != null) return
@@ -385,7 +425,7 @@ object DeviceMediaCapabilities {
     fun supportsDvProfile10(context: Context): Boolean =
         probeStaticCodecReport(context.applicationContext).supportsDvProfile10
 
-    fun get(context: Context): DeviceCapabilitySnapshot {
+    fun get(context: Context): DeviceCapabilitySnapshot = getOrComputeCachedSnapshot {
         val appCtx = context.applicationContext
         val report = probeStaticCodecReport(appCtx)
         val supportsDv = supportsDolbyVisionDisplay(appCtx)
@@ -408,7 +448,7 @@ object DeviceMediaCapabilities {
                 out
             }.getOrDefault(emptySet())
         }
-        return DeviceCapabilitySnapshot(
+        DeviceCapabilitySnapshot(
             videoCodecs = report.videoCodecs,
             supportsDolbyVisionDisplay = supportsDv,
             passthroughAudioCodecs = passthroughAudio,

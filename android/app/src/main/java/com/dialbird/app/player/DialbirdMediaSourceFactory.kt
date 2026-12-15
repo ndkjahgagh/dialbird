@@ -21,6 +21,7 @@ import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
 import androidx.media3.exoplayer.LivePlaybackSpeedControl
 import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
+import androidx.media3.exoplayer.drm.DefaultDrmSessionManagerProvider
 import androidx.media3.exoplayer.drm.FrameworkMediaDrm
 import androidx.media3.exoplayer.drm.LocalMediaDrmCallback
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
@@ -67,6 +68,7 @@ import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -75,6 +77,7 @@ import java.net.InetAddress
 import java.net.Socket
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.SocketFactory
 
 /**
@@ -96,6 +99,128 @@ internal object DialbirdMediaSourceFactory {
             DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
 
     private val FAST_FAIL_HTTP_STATUSES = setOf(401, 403, 404, 410, 429, 451, 458, 509)
+
+    private val DRM_SENSITIVE_AUTH_HEADERS: Set<String> =
+        StreamUrlResolver.SENSITIVE_AUTH_HEADER_NAMES + setOf(
+            "authorization",
+            "cookie",
+            "proxy-authorization",
+            "x-plex-token",
+            "x-emby-token",
+            "x-mediabrowser-token",
+        )
+
+    private data class DrmRequestOriginState(
+        val initialOrigin: HttpUrl,
+        val sawHttps: AtomicBoolean,
+    )
+
+    private fun isSameHttpOrigin(a: HttpUrl, b: HttpUrl): Boolean =
+        a.scheme.equals(b.scheme, ignoreCase = true) &&
+            a.host.equals(b.host, ignoreCase = true) &&
+            a.port == b.port
+
+    /**
+     * Wraps [sharedOkHttpClient] for Widevine / URL-based ClearKey license HTTP calls so every
+     * request inherits Dialbird's SSRF/LAN [IptvHttpClient.OriginZonePolicy], rejects HTTPS->HTTP
+     * downgrades, and strips sensitive auth headers on cross-origin redirects.
+     */
+    internal fun createGuardedDrmCallFactory(
+        sharedOkHttpClient: OkHttpClient,
+        licenseUrl: String,
+        allowPrivateLan: Boolean,
+    ): okhttp3.Call.Factory {
+        val licenseOrigin = licenseUrl.trim().toHttpUrlOrNull()
+        val licenseOriginHost = licenseOrigin?.host
+        val drmHopGuard = Interceptor { chain ->
+            val req = chain.request()
+            val state = req.tag(DrmRequestOriginState::class.java)
+            val effectiveOrigin = state?.initialOrigin ?: licenseOrigin
+            val sawHttps = state?.sawHttps?.get() ?: (licenseOrigin?.isHttps == true)
+            if (req.url.isHttps) {
+                state?.sawHttps?.set(true)
+            } else if (sawHttps) {
+                throw IOException("Blocked HTTPS-to-HTTP downgrade on DRM license request")
+            }
+            val sameOrigin = effectiveOrigin != null && isSameHttpOrigin(req.url, effectiveOrigin)
+            val guardedReq = if (!sameOrigin) {
+                req.newBuilder().apply {
+                    for (name in req.headers.names()) {
+                        if (name.lowercase(Locale.US) in DRM_SENSITIVE_AUTH_HEADERS) {
+                            removeHeader(name)
+                        }
+                    }
+                }.build()
+            } else {
+                req
+            }
+            chain.proceed(guardedReq)
+        }
+        val drmClient = sharedOkHttpClient.newBuilder()
+            .apply {
+                val ssrfIdx = interceptors().indexOfFirst { it is IptvHttpClient.SafeRedirectAndSsrfInterceptor }
+                if (ssrfIdx >= 0) {
+                    interceptors().add(ssrfIdx + 1, drmHopGuard)
+                } else {
+                    interceptors().add(0, drmHopGuard)
+                }
+            }
+            .addNetworkInterceptor(drmHopGuard)
+            .build()
+        return okhttp3.Call.Factory { rawRequest ->
+            val initialState = DrmRequestOriginState(
+                initialOrigin = rawRequest.url,
+                sawHttps = AtomicBoolean(rawRequest.url.isHttps || (licenseOrigin?.isHttps == true)),
+            )
+            val sameLicenseOrigin = licenseOrigin != null && isSameHttpOrigin(rawRequest.url, licenseOrigin)
+            val builder = rawRequest.newBuilder()
+                .tag(
+                    IptvHttpClient.OriginZonePolicy::class.java,
+                    IptvHttpClient.OriginZonePolicy(
+                        allowPrivateLan = allowPrivateLan,
+                        rootOriginHost = licenseOriginHost,
+                    ),
+                )
+                .tag(DrmRequestOriginState::class.java, initialState)
+            if (licenseOrigin != null && !sameLicenseOrigin) {
+                for (name in rawRequest.headers.names()) {
+                    if (name.lowercase(Locale.US) in DRM_SENSITIVE_AUTH_HEADERS) {
+                        builder.removeHeader(name)
+                    }
+                }
+            }
+            drmClient.newCall(builder.build())
+        }
+    }
+
+    internal fun createGuardedDrmHttpDataSourceFactory(
+        sharedOkHttpClient: OkHttpClient,
+        licenseUrl: String,
+        allowPrivateLan: Boolean,
+        userAgent: String,
+    ): DataSource.Factory = OkHttpDataSource.Factory(
+        createGuardedDrmCallFactory(
+            sharedOkHttpClient = sharedOkHttpClient,
+            licenseUrl = licenseUrl,
+            allowPrivateLan = allowPrivateLan,
+        ),
+    ).setUserAgent(userAgent)
+
+    internal fun createGuardedDrmSessionManagerProvider(
+        sharedOkHttpClient: OkHttpClient,
+        licenseUrl: String,
+        allowPrivateLan: Boolean,
+        userAgent: String,
+    ): DefaultDrmSessionManagerProvider = DefaultDrmSessionManagerProvider().apply {
+        setDrmHttpDataSourceFactory(
+            createGuardedDrmHttpDataSourceFactory(
+                sharedOkHttpClient = sharedOkHttpClient,
+                licenseUrl = licenseUrl,
+                allowPrivateLan = allowPrivateLan,
+                userAgent = userAgent,
+            ),
+        )
+    }
 
     /** Configures a 256 KiB TCP receive buffer on OkHttp sockets for high-bitrate 4K VOD remuxes. */
     internal class HighThroughputSocketFactory(
@@ -486,6 +611,7 @@ internal object DialbirdMediaSourceFactory {
             mediaItemBuilder.setCustomCacheKey("vod_replay:${slot.currentChannelId}:$urlHash")
         }
         var inlineClearKeyDrmManager: DefaultDrmSessionManager? = null
+        var urlDrmProvider: DefaultDrmSessionManagerProvider? = null
         if (drmConfig != null) {
             when (drmConfig.scheme) {
                 DrmScheme.WIDEVINE -> {
@@ -497,6 +623,12 @@ internal object DialbirdMediaSourceFactory {
                             drmBuilder.setLicenseRequestHeaders(drmConfig.headers)
                         }
                         mediaItemBuilder.setDrmConfiguration(drmBuilder.build())
+                        urlDrmProvider = createGuardedDrmSessionManagerProvider(
+                            sharedOkHttpClient = sharedOkHttpClient,
+                            licenseUrl = licenseUrl,
+                            allowPrivateLan = request.allowPrivateLan,
+                            userAgent = ua,
+                        )
                     }
                 }
                 DrmScheme.CLEARKEY -> {
@@ -515,6 +647,12 @@ internal object DialbirdMediaSourceFactory {
                                 drmBuilder.setLicenseRequestHeaders(drmConfig.headers)
                             }
                             mediaItemBuilder.setDrmConfiguration(drmBuilder.build())
+                            urlDrmProvider = createGuardedDrmSessionManagerProvider(
+                                sharedOkHttpClient = sharedOkHttpClient,
+                                licenseUrl = licenseUrl,
+                                allowPrivateLan = request.allowPrivateLan,
+                                userAgent = ua,
+                            )
                         }
                     }
                 }
@@ -553,11 +691,13 @@ internal object DialbirdMediaSourceFactory {
                         .setExtractorFactory(DefaultHlsExtractorFactory(tsPayloadFlags, true))
                         .setAllowChunklessPreparation(allowChunkless)
                         .setLoadErrorHandlingPolicy(failFastHlsPolicy)
+                        .apply { if (urlDrmProvider != null) setDrmSessionManagerProvider(urlDrmProvider) }
                     wrapHdrCompatIfNeeded(hlsFactory).createMediaSource(mediaItem)
                 }
                 StreamFormat.DASH -> {
                     val dashFactory = DashMediaSource.Factory(dsFactory)
                         .setLoadErrorHandlingPolicy(failFastHlsPolicy)
+                        .apply { if (urlDrmProvider != null) setDrmSessionManagerProvider(urlDrmProvider) }
                     wrapHdrCompatIfNeeded(dashFactory).createMediaSource(mediaItem)
                 }
                 StreamFormat.PROGRESSIVE_GENERIC -> {
@@ -585,6 +725,7 @@ internal object DialbirdMediaSourceFactory {
                     }
                     val progressiveFactory: MediaSource.Factory = ProgressiveMediaSource.Factory(dsFactory, cuelessExtractorsFactory)
                         .setLoadErrorHandlingPolicy(failFastLivePolicy)
+                        .apply { if (urlDrmProvider != null) setDrmSessionManagerProvider(urlDrmProvider) }
                     wrapHdrCompatIfNeeded(progressiveFactory, allowOnLive = true).createMediaSource(mediaItem)
                 }
                 StreamFormat.PROGRESSIVE_TS, StreamFormat.AUTO -> {
@@ -605,6 +746,7 @@ internal object DialbirdMediaSourceFactory {
                     }
                     val tsMediaSourceFactory: MediaSource.Factory = ProgressiveMediaSource.Factory(dsFactory, tsFactory)
                         .setLoadErrorHandlingPolicy(failFastLivePolicy)
+                        .apply { if (urlDrmProvider != null) setDrmSessionManagerProvider(urlDrmProvider) }
                     wrapHdrCompatIfNeeded(tsMediaSourceFactory).createMediaSource(mediaItem)
                 }
             }

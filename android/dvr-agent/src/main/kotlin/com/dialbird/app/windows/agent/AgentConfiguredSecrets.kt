@@ -6,7 +6,11 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.desktop.DesktopPlatformPaths
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
 /**
  * Registers the configured provider secrets from the shared desktop vault with [StreamUrlResolver], the same set the
@@ -15,8 +19,8 @@ import java.security.MessageDigest
  * the HTTPS-only credential / redirect guards that read the same registry) only knew generic URL patterns, and a
  * provider URL logged by `--record` / `--recover` / `--daemon` could keep credentials the patterns do not recognise.
  *
- * [registerIfChanged] is cheap to call on every daemon poll: it re-registers only when the vault file changed, so
- * sources the GUI adds or edits while the daemon runs are picked up.
+ * [registerIfChanged] is cheap to call on every daemon poll: it re-registers only when the vault file or
+ * `strict_https_credentials` preference changed, so sources/settings the GUI edits while the daemon runs are picked up.
  */
 internal class AgentConfiguredSecretsRegistrar(
     private val provider: SourceSecretProvider,
@@ -27,7 +31,49 @@ internal class AgentConfiguredSecretsRegistrar(
         val lastModifiedMs: Long,
         val length: Long,
         val sha256Hex: String,
+        val lastModifiedNs: Long = TimeUnit.MILLISECONDS.toNanos(lastModifiedMs),
     )
+
+    private data class FileMetaStamp(
+        val lastModifiedNs: Long,
+        val lastModifiedMs: Long,
+        val length: Long,
+        val fileKey: Any?,
+    )
+
+    internal class CachedVaultFileStamper(
+        private val file: File,
+        private val nowMsProvider: () -> Long = System::currentTimeMillis,
+    ) {
+        private val lock = Any()
+        private var lastMeta: FileMetaStamp? = null
+        private var lastStamp: FileContentStamp? = null
+        internal var hashComputeCount: Int = 0
+            private set
+
+        fun currentStamp(): FileContentStamp? = synchronized(lock) {
+            val meta = readFileMeta(file)
+            if (meta == null) {
+                lastMeta = null
+                lastStamp = null
+                return@synchronized null
+            }
+            val prevMeta = lastMeta
+            val prevStamp = lastStamp
+            val ageMs = nowMsProvider() - meta.lastModifiedMs
+            if (prevStamp != null &&
+                prevMeta == meta &&
+                ageMs >= RECENT_MTIME_HASH_WINDOW_MS
+            ) {
+                return@synchronized prevStamp
+            }
+            val fresh = fileStamp(file, meta)
+            hashComputeCount++
+            lastMeta = meta
+            lastStamp = fresh
+            fresh
+        }
+    }
 
     @Volatile
     private var attemptedStamp: Any? = null
@@ -35,10 +81,18 @@ internal class AgentConfiguredSecretsRegistrar(
     @Volatile
     private var attempted = false
 
+    private fun currentStamp(): Pair<Any?, Boolean> {
+        val vStamp = runCatching { vaultStamp() }.getOrNull()
+        val strictHttps = runCatching {
+            prefs?.getBoolean(StreamUrlResolver.PREF_STRICT_HTTPS_CREDENTIALS, false) ?: false
+        }.getOrDefault(false)
+        return vStamp to strictHttps
+    }
+
     /** Registers now. Returns false (keeping the previous registration) when the vault cannot be read. */
     fun register(): Boolean {
         // Recorded before the attempt so an unreadable vault is reported once per change, not on every poll.
-        attemptedStamp = runCatching { vaultStamp() }.getOrNull()
+        attemptedStamp = currentStamp()
         attempted = true
         return runCatching {
             prefs?.let { StreamUrlResolver.hydrateStrictHttpsPref(it) }
@@ -55,15 +109,16 @@ internal class AgentConfiguredSecretsRegistrar(
         }.isSuccess
     }
 
-    /** Re-registers when the vault changed since the last attempt (or none happened yet). */
+    /** Re-registers when the vault or strict-HTTPS setting changed since the last attempt (or none happened yet). */
     fun registerIfChanged(): Boolean {
-        val stamp = runCatching { vaultStamp() }.getOrNull()
+        val stamp = currentStamp()
         if (attempted && stamp == attemptedStamp) return false
         return register()
     }
 
     companion object {
         private const val MAX_HASHED_VAULT_BYTES = 16L * 1024L * 1024L
+        internal const val RECENT_MTIME_HASH_WINDOW_MS = 2_000L
 
         /** The registrar `runCli` and the daemon poll use: [store] is re-read whenever its vault file changes. */
         fun forDesktopVault(
@@ -71,22 +126,53 @@ internal class AgentConfiguredSecretsRegistrar(
             prefs: PreferencesStore? = null,
             store: DesktopCredentialStore = DesktopCredentialStore(desktopPaths),
         ): AgentConfiguredSecretsRegistrar {
+            val stamper = CachedVaultFileStamper(store.secretsFile)
             return AgentConfiguredSecretsRegistrar(
                 provider = store,
                 prefs = prefs,
-                vaultStamp = { fileStamp(store.secretsFile) },
+                vaultStamp = stamper::currentStamp,
             )
         }
 
+        private fun readFileMeta(file: File): FileMetaStamp? = try {
+            val attrs = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+            if (!attrs.isRegularFile) {
+                null
+            } else {
+                FileMetaStamp(
+                    lastModifiedNs = attrs.lastModifiedTime().to(TimeUnit.NANOSECONDS),
+                    lastModifiedMs = attrs.lastModifiedTime().toMillis(),
+                    length = attrs.size(),
+                    fileKey = attrs.fileKey(),
+                )
+            }
+        } catch (_: NoSuchFileException) {
+            null
+        } catch (_: Throwable) {
+            if (!file.isFile) {
+                null
+            } else {
+                val lastModMs = file.lastModified()
+                FileMetaStamp(
+                    lastModifiedNs = TimeUnit.MILLISECONDS.toNanos(lastModMs),
+                    lastModifiedMs = lastModMs,
+                    length = file.length(),
+                    fileKey = null,
+                )
+            }
+        }
+
         /**
-         * Includes a SHA-256 content hash alongside `(lastModified, length)` so same-second,
-         * equal-length edits to the credential vault still trigger secret re-registration (`VP2-OPS-11`).
+         * Includes a SHA-256 content hash alongside nanosecond `(lastModifiedTime, length)` so
+         * same-second, equal-length edits to the credential vault still trigger secret re-registration (`VP2-OPS-11`).
          */
         internal fun fileStamp(file: File): FileContentStamp? {
-            if (!file.isFile) return null
-            val lastMod = file.lastModified()
-            val len = file.length()
-            val sha256Hex = if (len <= MAX_HASHED_VAULT_BYTES) {
+            val meta = readFileMeta(file) ?: return null
+            return fileStamp(file, meta)
+        }
+
+        private fun fileStamp(file: File, meta: FileMetaStamp): FileContentStamp {
+            val sha256Hex = if (meta.length <= MAX_HASHED_VAULT_BYTES) {
                 runCatching {
                     val digest = MessageDigest.getInstance("SHA-256")
                     file.inputStream().use { input ->
@@ -102,7 +188,12 @@ internal class AgentConfiguredSecretsRegistrar(
             } else {
                 ""
             }
-            return FileContentStamp(lastModifiedMs = lastMod, length = len, sha256Hex = sha256Hex)
+            return FileContentStamp(
+                lastModifiedMs = meta.lastModifiedMs,
+                length = meta.length,
+                sha256Hex = sha256Hex,
+                lastModifiedNs = meta.lastModifiedNs,
+            )
         }
     }
 }

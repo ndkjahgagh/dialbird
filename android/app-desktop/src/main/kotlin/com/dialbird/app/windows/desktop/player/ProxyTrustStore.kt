@@ -34,10 +34,11 @@ import javax.net.ssl.X509TrustManager
  * cache for [OriginBoundPlaybackProxy].
  *
  * - On Windows, reuses [PlatformTrust.current] (`jvm+windows-root`) shared with sync/EPG clients.
- * - On Linux and macOS, merges validated OS CA certificates from
- *   [DesktopCaBundleExporter.loadValidatedOsCertificates] with the JVM default [X509TrustManager]
- *   so self-signed / enterprise / private-CA servers trusted by the OS work identically across all
- *   three desktop platforms.
+ * - On Linux and macOS, merges validated/deny-filtered JVM and OS CA certificates via
+ *   [DesktopCaBundleExporter.loadValidatedMergedCaCertificates] so self-signed / enterprise /
+ *   private-CA servers trusted by the OS work identically across desktop platforms while macOS
+ *   Keychain Deny / Never Trust policies are strictly enforced against both JVM `cacerts` and
+ *   OS roots.
  */
 internal object ProxyTrustStore {
     internal const val MAX_DERIVED_CLIENTS = 16
@@ -52,35 +53,66 @@ internal object ProxyTrustStore {
 
     internal fun buildMergedTlsTrust(
         os: DesktopOs = detectDesktopOs(),
-        osCertsProvider: (DesktopOs) -> List<X509Certificate> = DesktopCaBundleExporter::loadValidatedOsCertificates,
+        osCertsProvider: ((DesktopOs) -> List<X509Certificate>)? = null,
         defaultTrustManagerProvider: () -> X509TrustManager = DesktopSystemTrust::defaultJvmTrustManager,
         windowsPlatformTrustProvider: () -> PlatformTlsTrust? = { PlatformTrust.current },
+        macTrustPolicyProvider: (() -> DesktopCaBundleExporter.MacOsTrustPolicy?)? = null,
     ): PlatformTlsTrust? {
         if (os == DesktopOs.WINDOWS) {
             return windowsPlatformTrustProvider()
         }
-        val osCerts = runCatching { osCertsProvider(os) }.getOrElse { t ->
-            log.log(Level.WARNING, "Proxy TLS trust: failed loading OS CA certs for $os (${t.javaClass.simpleName})")
-            emptyList()
-        }
-        if (osCerts.isEmpty()) return null
-
-        val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
-        osCerts.forEachIndexed { idx, cert ->
-            ks.setCertificateEntry("dialbird-os-ca-$idx", cert)
-        }
-        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
-            init(ks)
-        }
-        val osTm = tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull() ?: return null
         val jvmTm = defaultTrustManagerProvider()
-        val merged = MergedX509TrustManager(listOf(jvmTm, osTm))
+        val jvmCerts = runCatching { jvmTm.acceptedIssuers.toList() }.getOrElse { emptyList() }
+        val mergedBundle = if (osCertsProvider == null) {
+            DesktopCaBundleExporter.loadValidatedMergedCaCertificates(
+                os = os,
+                trustManagerCertsProvider = { jvmCerts },
+                macTrustPolicyProvider = macTrustPolicyProvider,
+            )
+        } else {
+            val providedOsCerts = runCatching { osCertsProvider(os) }.getOrElse { t ->
+                log.log(Level.WARNING, "Proxy TLS trust: failed loading OS CA certs for $os (${t.javaClass.simpleName})")
+                emptyList()
+            }
+            DesktopCaBundleExporter.loadValidatedMergedCaCertificates(
+                os = os,
+                trustManagerCertsProvider = { jvmCerts },
+                windowsRootCertsProvider = { providedOsCerts },
+                macKeychainCertsProvider = { providedOsCerts },
+                linuxCaCertsProvider = { providedOsCerts },
+                macTrustPolicyProvider = macTrustPolicyProvider
+                    ?: if (os == DesktopOs.MACOS) ({ DesktopCaBundleExporter.loadMacOsTrustPolicy() }) else null,
+            )
+        }
+        val macPolicy = mergedBundle.macOsTrustPolicy
+        val hasMacDenies = macPolicy?.hasDenyRules == true
+        if (mergedBundle.osCertificateCount == 0 && !hasMacDenies) return null
+
+        val effectiveTm: X509TrustManager = if (mergedBundle.certificates.isEmpty()) {
+            if (!hasMacDenies) return null
+            // Fail closed when a macOS Deny policy removed every candidate trust anchor.
+            RejectAllX509TrustManager
+        } else {
+            val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
+            mergedBundle.certificates.forEachIndexed { idx, cert ->
+                ks.setCertificateEntry("dialbird-ca-$idx", cert)
+            }
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                init(ks)
+            }
+            val baseTm = tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull() ?: return null
+            if (hasMacDenies && macPolicy != null) {
+                DenyEnforcingX509TrustManager(baseTm, macPolicy)
+            } else {
+                baseTm
+            }
+        }
         val sslContext = SSLContext.getInstance("TLS").apply {
-            init(null, arrayOf(merged), null)
+            init(null, arrayOf(effectiveTm), null)
         }
         val desc = "jvm+os-ca-${os.name.lowercase(Locale.ROOT)}"
-        log.info("Proxy TLS trust: $desc (${merged.acceptedIssuers.size} issuers)")
-        return PlatformTlsTrust(sslContext.socketFactory, merged, desc)
+        log.info("Proxy TLS trust: $desc (${effectiveTm.acceptedIssuers.size} issuers)")
+        return PlatformTlsTrust(sslContext.socketFactory, effectiveTm, desc)
     }
 
     internal fun applyTo(builder: OkHttpClient.Builder): OkHttpClient.Builder {
@@ -320,5 +352,68 @@ internal object ProxyTrustStore {
             }
 
         override fun getAcceptedIssuers(): Array<X509Certificate> = issuers.clone()
+    }
+
+    internal class DenyEnforcingX509TrustManager(
+        private val delegate: X509TrustManager,
+        private val macOsTrustPolicy: DesktopCaBundleExporter.MacOsTrustPolicy,
+    ) : X509ExtendedTrustManager() {
+        private fun checkChainNotDenied(chain: Array<out X509Certificate>?) {
+            if (chain == null) return
+            for (cert in chain) {
+                if (macOsTrustPolicy.isDenied(cert)) {
+                    throw CertificateException("Certificate is explicitly denied by macOS Keychain trust settings")
+                }
+            }
+        }
+
+        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+            checkChainNotDenied(chain)
+            delegate.checkClientTrusted(chain, authType)
+        }
+
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+            checkChainNotDenied(chain)
+            delegate.checkServerTrusted(chain, authType)
+        }
+
+        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
+            checkChainNotDenied(chain)
+            if (delegate is X509ExtendedTrustManager) delegate.checkClientTrusted(chain, authType, socket)
+            else delegate.checkClientTrusted(chain, authType)
+        }
+
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
+            checkChainNotDenied(chain)
+            if (delegate is X509ExtendedTrustManager) delegate.checkServerTrusted(chain, authType, socket)
+            else delegate.checkServerTrusted(chain, authType)
+        }
+
+        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
+            checkChainNotDenied(chain)
+            if (delegate is X509ExtendedTrustManager) delegate.checkClientTrusted(chain, authType, engine)
+            else delegate.checkClientTrusted(chain, authType)
+        }
+
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
+            checkChainNotDenied(chain)
+            if (delegate is X509ExtendedTrustManager) delegate.checkServerTrusted(chain, authType, engine)
+            else delegate.checkServerTrusted(chain, authType)
+        }
+
+        override fun getAcceptedIssuers(): Array<X509Certificate> = delegate.acceptedIssuers
+    }
+
+    private object RejectAllX509TrustManager : X509ExtendedTrustManager() {
+        private fun reject(): Nothing =
+            throw CertificateException("No trusted CA certificates remain after trust policy filtering")
+
+        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = reject()
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = reject()
+        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) = reject()
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) = reject()
+        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) = reject()
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) = reject()
+        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
     }
 }

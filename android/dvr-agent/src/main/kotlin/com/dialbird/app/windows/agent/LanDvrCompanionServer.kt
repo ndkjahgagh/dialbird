@@ -2,6 +2,7 @@ package com.dialbird.app.windows.agent
 
 import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.config.PairingTls
+import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.UserProfileEntity
@@ -23,6 +24,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
@@ -174,6 +177,7 @@ class LanDvrCompanionServer(
     private val nowMsProvider: () -> Long = { System.currentTimeMillis() },
     private val outOfProcessRecordingLauncher: ((String) -> Boolean)? = null,
     private val dueStartGraceMs: Long = DvrSchedulePlanner.DEFAULT_DUE_START_GRACE_MS,
+    private val dbOverride: DialbirdDatabase? = null,
 ) : Closeable {
 
     private val desktopPaths = DesktopPlatformPaths.detect(paths.rootDir, osOverride = detectDesktopOs())
@@ -214,10 +218,22 @@ class LanDvrCompanionServer(
     )
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private data class PolicyCacheEntry(
+        val activeProfileId: String?,
+        val rules: ParentRules,
+        val policy: ExternalProfilePolicy,
+        val expiresAtNs: Long,
+    )
+
     private val dbLock = Any()
     private val scheduleLock = Any()
+    private val ownsDb: Boolean = dbOverride == null
     @Volatile
-    private var sharedDb: DialbirdDatabase? = null
+    private var sharedDb: DialbirdDatabase? = dbOverride
+
+    private val policyMutex = Mutex()
+    @Volatile
+    private var cachedPolicy: PolicyCacheEntry? = null
 
     @Volatile
     private var serverSocket: SSLServerSocket? = null
@@ -470,8 +486,38 @@ class LanDvrCompanionServer(
         }
     }
 
-    private suspend fun policy(db: DialbirdDatabase): ExternalProfilePolicy =
-        ExternalProfilePolicy.load(db, prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID), parental)
+    private suspend fun policy(db: DialbirdDatabase): ExternalProfilePolicy {
+        val activeProfileId = prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID)
+        val currentRules = parental.rules()
+        val nowNs = System.nanoTime()
+        val existing = cachedPolicy
+        if (existing != null &&
+            existing.activeProfileId == activeProfileId &&
+            existing.rules == currentRules &&
+            nowNs - existing.expiresAtNs < 0L
+        ) {
+            return existing.policy
+        }
+        return policyMutex.withLock {
+            val recheck = cachedPolicy
+            val recheckNowNs = System.nanoTime()
+            if (recheck != null &&
+                recheck.activeProfileId == activeProfileId &&
+                recheck.rules == currentRules &&
+                recheckNowNs - recheck.expiresAtNs < 0L
+            ) {
+                return@withLock recheck.policy
+            }
+            val loaded = ExternalProfilePolicy.load(db, activeProfileId, parental)
+            cachedPolicy = PolicyCacheEntry(
+                activeProfileId = activeProfileId,
+                rules = currentRules,
+                policy = loaded,
+                expiresAtNs = System.nanoTime() + POLICY_CACHE_TTL_NS,
+            )
+            loaded
+        }
+    }
 
     private suspend fun visibleRecordings(db: DialbirdDatabase): List<Recording> {
         val access = policy(db)
@@ -520,7 +566,8 @@ class LanDvrCompanionServer(
                 } else {
                     runBlocking { visibleRecordings(db) }
                 }
-                val dtos = all.map { rec -> scheduleHandler.toCompanionDto(rec) }
+                val storageRoots = WindowsRecordingStorage.computeStorageRootPaths(paths, prefs)
+                val dtos = all.map { rec -> scheduleHandler.toCompanionDto(rec, precomputedRoots = storageRoots) }
                 CompanionHttpCodec.writeJsonResponse(
                     output,
                     200,
@@ -556,14 +603,18 @@ class LanDvrCompanionServer(
         streamPool.shutdownNow()
         runCatching { workerPool.awaitTermination(2, TimeUnit.SECONDS) }
         runCatching { streamPool.awaitTermination(2, TimeUnit.SECONDS) }
+        cachedPolicy = null
         synchronized(dbLock) {
-            runCatching { sharedDb?.close() }
+            if (ownsDb) {
+                runCatching { sharedDb?.close() }
+            }
             sharedDb = null
         }
     }
 
     companion object {
         const val DEFAULT_PORT = 44789
+        private val POLICY_CACHE_TTL_NS = TimeUnit.SECONDS.toNanos(5L)
         const val MAX_HEADER_BYTES = CompanionHttpCodec.MAX_HEADER_BYTES
         const val MAX_BODY_BYTES = CompanionHttpCodec.MAX_BODY_BYTES
         const val MAX_PAIR_BODY_BYTES = CompanionHttpCodec.MAX_PAIR_BODY_BYTES

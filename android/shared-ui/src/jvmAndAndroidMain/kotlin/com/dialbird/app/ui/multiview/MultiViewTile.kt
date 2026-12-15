@@ -71,6 +71,7 @@ import com.dialbird.app.ui.isConfirmKey
 import com.dialbird.app.ui.isDpadDownKey
 import com.dialbird.app.ui.isDpadLeftKey
 import com.dialbird.app.ui.isDpadRightKey
+import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -158,7 +159,7 @@ internal fun Modifier.pipPeerNavigation(peer: FocusRequester?, hasErrorActions: 
         if (!move) return@onKeyEvent false
         val repeats = event.dialbirdRepeatCount // Desktop also tracks releases to re-arm the same key.
         if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
-        if (repeats == 0) peer.requestFocus()
+        if (repeats == 0) peer.requestFocusSafely()
         true
     }
 }

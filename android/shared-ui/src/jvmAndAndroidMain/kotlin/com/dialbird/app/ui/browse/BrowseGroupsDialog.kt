@@ -58,14 +58,22 @@ internal fun BrowseGroupsAndOrderDialog(
     onDismiss: () -> Unit,
 ) {
     val allGroupNames = remember(state.allEnabledChannels, state.buckets, state.groupPrefs, state.channelPrefs) {
-        val allRawBuckets = state.allEnabledChannels
-            .filter { it.visibility == "visible" }
-            .map { ch -> effectiveChannelGroup(ch, state.channelPrefs) }
-            .filter { it.isNotBlank() }
-            .distinct()
-        val visibleInOrder = state.buckets.filter { it in allRawBuckets }
-        val hiddenInOrder = allRawBuckets
-            .filterNot { it in visibleInOrder }
+        val allRawBucketSet = LinkedHashSet<String>()
+        for (ch in state.allEnabledChannels) {
+            if (ch.visibility != "visible") continue
+            val grp = effectiveChannelGroup(ch, state.channelPrefs)
+            if (grp.isNotBlank()) allRawBucketSet.add(grp)
+        }
+        val visibleInOrder = ArrayList<String>(state.buckets.size)
+        val visibleSet = HashSet<String>(state.buckets.size * 2)
+        for (bucket in state.buckets) {
+            if (bucket in allRawBucketSet) {
+                visibleInOrder.add(bucket)
+                visibleSet.add(bucket)
+            }
+        }
+        val hiddenInOrder = allRawBucketSet
+            .filterNot { it in visibleSet }
             .sortedWith(compareBy({ state.groupPrefs[it]?.sortOrder ?: Int.MAX_VALUE / 2 }, { it }))
         visibleInOrder + hiddenInOrder
     }
@@ -208,6 +216,11 @@ internal fun BrowseGroupsAndOrderDialog(
             val groupCounts = remember(state.visibleChannels, state.channelPrefs) {
                 state.visibleChannels.groupingBy { effectiveChannelGroup(it, state.channelPrefs) }.eachCount()
             }
+            val bucketIndexByName = remember(state.buckets) {
+                HashMap<String, Int>(state.buckets.size * 2).apply {
+                    state.buckets.forEachIndexed { idx, name -> putIfAbsent(name, idx) }
+                }
+            }
             LazyColumn(
                 modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -250,7 +263,7 @@ internal fun BrowseGroupsAndOrderDialog(
                                     onChangeReorderGroup(grp)
                                 }
                             }
-                            val bucketIdx = state.buckets.indexOf(grp)
+                            val bucketIdx = bucketIndexByName[grp] ?: -1
                             val canUp = bucketIdx > 0
                             val canDown = bucketIdx in 0 until state.buckets.lastIndex
                             val fDir = dialogReorderTarget?.takeIf { it.itemKey == grp }?.direction

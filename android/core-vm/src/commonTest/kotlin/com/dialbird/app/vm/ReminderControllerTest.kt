@@ -185,6 +185,21 @@ class ReminderControllerTest {
         e.parent.cancel()
     }
 
+    @Test fun scheduleAndCancelAreBlockedWhenMutationRestricted() = runTest(dispatcher) {
+        val e = env()
+        val existing = reminder("r-existing")
+        e.store.rows["r-existing"] = existing
+        e.ui.update { it.copy(parent = ParentRules(enabled = true, unlocked = false), reminders = listOf(existing)) }
+        e.c.scheduleReminder("Blocked", "s", "ch1", "", 1_000L); runCurrent()
+        assertFalse(e.store.rows.containsKey("epg_ch1_1000"))
+        assertTrue(e.alarms.scheduled.isEmpty())
+        e.c.cancelReminder("r-existing"); runCurrent()
+        assertTrue(e.store.rows.containsKey("r-existing"))
+        assertTrue(e.alarms.cancelled.isEmpty())
+        assertTrue(e.store.deleted.isEmpty())
+        e.parent.cancel()
+    }
+
     @Test fun countdownTicksOutsideUiStateAndDismissClearsIt() = runTest(dispatcher) {
         val e = env()
         try {

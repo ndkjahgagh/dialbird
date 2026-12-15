@@ -50,6 +50,7 @@ import com.dialbird.app.vm.core.SynchronizedVmMap
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.data.config.runSuspendCatching
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
@@ -991,8 +992,8 @@ internal class SinglePlaybackMediaPipelines(
         val initialHomeUserUuid = st.plex.activeHomeUserUuid.trim()
         val initialCredGen = store.plexController.plexCredentialGen.get()
         val jobKey = item.ratingKey.ifBlank { item.key }
-        lateinit var job: Job
-        job = store.jobs.launchTracked(store.parentScope) {
+        val job = store.parentScope.launch(start = CoroutineStart.LAZY) {
+            val self = coroutineContext[Job]
             try {
                 val planResult = withContext(store.ioDispatcher) {
                     runSuspendCatching {
@@ -1016,7 +1017,7 @@ internal class SinglePlaybackMediaPipelines(
                         ?.takeIf { it.isNotBlank() }
                         ?: store.str(VmStringKey.PLEX_ERR_PLAYBACK_FAILED)
                     store.showToast(safeErr)
-                    return@launchTracked
+                    return@launch
                 }
                 val cfg = withContext(store.ioDispatcher) { runCatching { store.plexSecretStore.getPlexConfig() }.getOrDefault(PlexConfig()) }
                 val curState = store.uiStateHolder.value
@@ -1033,7 +1034,7 @@ internal class SinglePlaybackMediaPipelines(
                     !curState.plex.activeHomeUserUuid.trim().equals(initialHomeUserUuid, ignoreCase = true) ||
                     !OfflineDownloadPolicy.allowsEnqueue(effectiveSection, effectiveRating, curState)
                 ) {
-                    return@launchTracked
+                    return@launch
                 }
                 val originalPart = resolvedItem.primaryPart
                 val request = if (mode == PlexDownloadMode.ORIGINAL) {
@@ -1077,10 +1078,16 @@ internal class SinglePlaybackMediaPipelines(
                     routeTier = plan.routeTier,
                 )
             } finally {
-                plexDownloadResolveJobs.remove(jobKey, job)
+                if (self != null) plexDownloadResolveJobs.remove(jobKey, self)
             }
         }
+        store.jobs.track(job)
         plexDownloadResolveJobs.replace(jobKey, job)?.cancel()
+        if (store.jobs.isCleared()) {
+            plexDownloadResolveJobs.remove(jobKey, job)
+        } else {
+            job.start()
+        }
     }
 
     fun openPlexPlayback(

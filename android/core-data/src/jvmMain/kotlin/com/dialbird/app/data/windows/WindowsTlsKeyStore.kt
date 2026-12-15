@@ -12,9 +12,14 @@ import com.dialbird.app.data.desktop.detectDesktopOs
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 @Serializable
 data class PairedCompanionClient(
@@ -84,6 +89,24 @@ class WindowsTlsKeyStore internal constructor(
         val clients: List<PairedCompanionClient> = emptyList(),
         val pairingSecret: String = "",
     )
+
+    private data class FileStamp(
+        val exists: Boolean,
+        val lastModifiedEpochSec: Long,
+        val lastModifiedNanos: Int,
+        val size: Long,
+        val fileKey: Any?,
+    )
+
+    private data class CachedPairedClients(
+        val stamp: FileStamp,
+        val clients: List<PairedCompanionClient>,
+    )
+
+    @Volatile
+    private var cachedPairedClients: CachedPairedClients? = null
+
+    internal val pairedClientsVaultReadCount = AtomicInteger(0)
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -178,12 +201,14 @@ class WindowsTlsKeyStore internal constructor(
         val bytes = ByteArray(24).also(SecureRandom()::nextBytes)
         val secret = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
         val next = current.copy(pairingSecret = secret)
+        cachedPairedClients = null
         writeEncryptedJsonLocked(
             file = pairedClientsFile,
             plainJson = json.encodeToString(CompanionClientsVault.serializer(), next),
             entropy = CLIENTS_ENTROPY,
             description = "Dialbird LAN Companion Clients",
         )
+        updatePairedClientsCacheLocked(next.clients)
         secret
     }
 
@@ -203,8 +228,27 @@ class WindowsTlsKeyStore internal constructor(
             null
         }
 
-    fun listPairedClients(): List<PairedCompanionClient> = WindowsDpapi.withLockedFile(pairedClientsFile) {
-        readClientsVaultLocked().clients
+    fun listPairedClients(): List<PairedCompanionClient> {
+        val cached = cachedPairedClients
+        val currentStamp = readFileStamp(pairedClientsFile)
+        if (cached != null && currentStamp != null && cached.stamp == currentStamp) {
+            return cached.clients
+        }
+        return WindowsDpapi.withLockedFile(pairedClientsFile) {
+            val lockedStampBefore = readFileStamp(pairedClientsFile)
+            val lockedCached = cachedPairedClients
+            if (lockedCached != null && lockedStampBefore != null && lockedCached.stamp == lockedStampBefore) {
+                return@withLockedFile lockedCached.clients
+            }
+            val clients = snapshotPairedClients(readClientsVaultLocked().clients)
+            val lockedStampAfter = readFileStamp(pairedClientsFile)
+            cachedPairedClients = if (lockedStampBefore != null && lockedStampBefore == lockedStampAfter) {
+                CachedPairedClients(lockedStampAfter, clients)
+            } else {
+                null
+            }
+            clients
+        }
     }
 
     fun upsertPairedClient(client: PairedCompanionClient) {
@@ -212,12 +256,14 @@ class WindowsTlsKeyStore internal constructor(
             val current = readClientsVaultLocked()
             val nextClients = current.clients.filterNot { it.clientId == client.clientId } + client
             val next = current.copy(clients = nextClients)
+            cachedPairedClients = null
             writeEncryptedJsonLocked(
                 file = pairedClientsFile,
                 plainJson = json.encodeToString(CompanionClientsVault.serializer(), next),
                 entropy = CLIENTS_ENTROPY,
                 description = "Dialbird LAN Companion Clients",
             )
+            updatePairedClientsCacheLocked(nextClients)
         }
     }
 
@@ -225,13 +271,43 @@ class WindowsTlsKeyStore internal constructor(
         val current = readClientsVaultLocked()
         val nextClients = current.clients.filterNot { it.clientId == clientId }
         if (nextClients.size == current.clients.size) return@withLockedFile false
+        cachedPairedClients = null
         writeEncryptedJsonLocked(
             file = pairedClientsFile,
             plainJson = json.encodeToString(CompanionClientsVault.serializer(), current.copy(clients = nextClients)),
             entropy = CLIENTS_ENTROPY,
             description = "Dialbird LAN Companion Clients",
         )
+        updatePairedClientsCacheLocked(nextClients)
         true
+    }
+
+    private fun readFileStamp(file: File): FileStamp? = try {
+        val attrs = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+        val instant = attrs.lastModifiedTime().toInstant()
+        FileStamp(
+            exists = true,
+            lastModifiedEpochSec = instant.epochSecond,
+            lastModifiedNanos = instant.nano,
+            size = attrs.size(),
+            fileKey = attrs.fileKey(),
+        )
+    } catch (_: NoSuchFileException) {
+        MISSING_FILE_STAMP
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun snapshotPairedClients(clients: List<PairedCompanionClient>): List<PairedCompanionClient> =
+        if (clients.isEmpty()) emptyList() else Collections.unmodifiableList(ArrayList(clients))
+
+    private fun updatePairedClientsCacheLocked(clients: List<PairedCompanionClient>) {
+        val stamp = readFileStamp(pairedClientsFile)
+        cachedPairedClients = if (stamp != null) {
+            CachedPairedClients(stamp, snapshotPairedClients(clients))
+        } else {
+            null
+        }
     }
 
     private fun readKeyVaultLocked(): TlsKeyVault {
@@ -241,6 +317,7 @@ class WindowsTlsKeyStore internal constructor(
     }
 
     private fun readClientsVaultLocked(): CompanionClientsVault {
+        pairedClientsVaultReadCount.incrementAndGet()
         if (!pairedClientsFile.exists()) return CompanionClientsVault()
         val plain = readDecryptedJsonLocked(pairedClientsFile, CLIENTS_ENTROPY)
         return json.decodeFromString(CompanionClientsVault.serializer(), plain)
@@ -307,5 +384,12 @@ class WindowsTlsKeyStore internal constructor(
 
         private val KEYS_ENTROPY = "Dialbird.Windows.TlsKeyVault.DPAPI.v1".toByteArray(Charsets.UTF_8)
         private val CLIENTS_ENTROPY = "Dialbird.Windows.CompanionClients.DPAPI.v1".toByteArray(Charsets.UTF_8)
+        private val MISSING_FILE_STAMP = FileStamp(
+            exists = false,
+            lastModifiedEpochSec = 0L,
+            lastModifiedNanos = 0,
+            size = 0L,
+            fileKey = null,
+        )
     }
 }

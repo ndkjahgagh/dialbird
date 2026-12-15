@@ -28,6 +28,7 @@ import com.dialbird.app.data.mapping.CountryFilterConfig
 import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.vm.core.DomainController
 import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.VmAtomicLong
 import com.dialbird.app.vm.core.vmCurrentTimeMs
 import com.dialbird.app.vm.core.vmElapsedRealtimeMs
 import com.dialbird.app.vm.core.vmIoDispatcher
@@ -87,6 +88,7 @@ class ProfileController(
     private val mutex = Mutex()
     private val pinVerifyMutex = Mutex()
     private val pinLockoutLock = SynchronizedObject()
+    private val kidsLockGen = VmAtomicLong(0L)
     private var startupPickerEvaluated = false
 
     val activeProfile: UserProfileEntity get() = ui.value.activeProfile
@@ -150,6 +152,7 @@ class ProfileController(
                     name = "Restricted",
                     isKidsProfile = true,
                 )
+                kidsLockGen.incrementAndGet()
                 withContext(mainImmediate) {
                     ui.update { cur ->
                         cur.copy(
@@ -180,6 +183,7 @@ class ProfileController(
                 (firstEvaluation || ui.value.activeProfile.id == LOCKED_PROFILE_ID)
             if (requiresPinVerification) {
                 val locked = lockedPlaceholderProfile()
+                kidsLockGen.incrementAndGet()
                 withContext(mainImmediate) {
                     ui.update { cur ->
                         cur.copy(
@@ -307,6 +311,7 @@ class ProfileController(
                 ?: loaded.firstOrNull { it.id == UserProfileEntity.DEFAULT_ID }
                 ?: loaded.first()
             if (prevActive.id != resolved.id) {
+                kidsLockGen.incrementAndGet()
                 host.onBeforeProfileSwitchCommitted(prevActive, resolved)
             }
             prefs.edit(commit = true) { putActiveProfileCacheMeta(resolved) }
@@ -473,6 +478,7 @@ class ProfileController(
             ) {
                 return@withLock null
             }
+            kidsLockGen.incrementAndGet()
             host.onBeforeProfileSwitchCommitted(reloadedCurrent, reloadedTarget)
             prefs.edit(commit = true) { putActiveProfileCacheMeta(reloadedTarget) }
             withContext(mainImmediate) {
@@ -636,6 +642,9 @@ class ProfileController(
             val wasActive = ui.value.activeProfile.id == next.id
             val prevActive = ui.value.activeProfile
             val policyOrIdentityChanged = wasActive && hasPolicyOrIdentityChange(prevActive, next)
+            if (wasActive && (!next.isKidsProfile || (!prevActive.isKidsProfile && next.isKidsProfile) || policyOrIdentityChanged)) {
+                kidsLockGen.incrementAndGet()
+            }
             if (policyOrIdentityChanged) {
                 host.onBeforeProfileSwitchCommitted(prevActive, next)
             }
@@ -814,6 +823,8 @@ class ProfileController(
             ui.update { it.copy(kidsSettingsUnlocked = true) }
             return true
         }
+        val lockGen = kidsLockGen.get()
+        val expectedProfileId = cur.activeProfile.id
         val adminPinHash = cur.profiles
             .firstOrNull { it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile }
             ?.pinHash
@@ -827,16 +838,29 @@ class ProfileController(
             }
         }
         if (outcome.ok) {
+            var applied = false
             withContext(mainImmediate) {
-                ui.update { it.copy(kidsSettingsUnlocked = true) }
+                ui.update { state ->
+                    if (kidsLockGen.get() == lockGen &&
+                        state.activeProfile.id == expectedProfileId &&
+                        state.activeProfile.isKidsProfile
+                    ) {
+                        applied = true
+                        state.copy(kidsSettingsUnlocked = true)
+                    } else {
+                        state
+                    }
+                }
             }
+            return applied
         } else {
             toasts.showToast(outcome.lockoutMessage ?: strings.str(VmStringKey.PARENTAL_INCORRECT_PIN))
+            return false
         }
-        return outcome.ok
     }
 
     fun lockKidsSettings() {
+        kidsLockGen.incrementAndGet()
         ui.update { it.copy(kidsSettingsUnlocked = false) }
     }
 
@@ -1543,6 +1567,57 @@ class ProfileController(
                 )
             }
             return true
+        }
+
+        /**
+         * Precompiled per-batch channel filter for [profile] to avoid repeated lock acquisitions,
+         * linear `allowedGroups` scans, and `ParentRules` allocations across large channel catalogs.
+         */
+        class ChannelFilterPredicate internal constructor(
+            private val allowedGroupsLower: Set<String>,
+            private val kidsRules: ParentRules?,
+            private val countryFilter: CountryFilterConfig?,
+        ) {
+            val isUnrestricted: Boolean
+                get() = allowedGroupsLower.isEmpty() && kidsRules == null && countryFilter == null
+
+            fun allows(
+                channel: ChannelEntity,
+                customGroup: String? = null,
+                sourceType: String? = null,
+            ): Boolean {
+                if (allowedGroupsLower.isNotEmpty()) {
+                    val cleanCustomGroup = customGroup?.trim()?.takeIf { it.isNotEmpty() }
+                    val effectiveBucket = cleanCustomGroup ?: channel.bucket.trim()
+                    val rawGroup = if (cleanCustomGroup != null) "" else channel.rawGroup.trim()
+                    val groupMatched = (effectiveBucket.isNotEmpty() && effectiveBucket.lowercase() in allowedGroupsLower) ||
+                        (rawGroup.isNotEmpty() && rawGroup.lowercase() in allowedGroupsLower)
+                    if (!groupMatched) return false
+                }
+                if (kidsRules != null && !ParentalGate.allowsChannel(channel, kidsRules, customGroup)) {
+                    return false
+                }
+                if (countryFilter != null && !CountryChannelFilter.matches(channel, countryFilter, sourceType)) {
+                    return false
+                }
+                return true
+            }
+        }
+
+        fun compileChannelFilter(profile: UserProfileEntity): ChannelFilterPredicate {
+            val allowedLower = parseAllowedGroups(profile.allowedGroupsJson)
+                .mapTo(HashSet()) { it.lowercase() }
+            val kidsRules = if (profile.isKidsProfile) {
+                ParentalGate.effectiveRules(ParentRules(), profile)
+            } else {
+                null
+            }
+            val countryFilter = parseCountryFilter(profile.countryFilterJson)?.takeIf { it.isActive }
+            return ChannelFilterPredicate(
+                allowedGroupsLower = allowedLower,
+                kidsRules = kidsRules,
+                countryFilter = countryFilter,
+            )
         }
 
         fun allowsChannel(

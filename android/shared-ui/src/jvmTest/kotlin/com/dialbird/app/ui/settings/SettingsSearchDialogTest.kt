@@ -136,9 +136,11 @@ class SettingsSearchDialogTest {
         assertFalse(SettingTarget.SmbDvr.available(plexOnly))
         assertFalse(SettingTarget.JellyfinConnect.available(plexOnly))
 
-        // Plex targets remain available when Plex is enabled.
+        // Plex targets remain available when Plex is enabled and hide when Plex is disabled.
         assertTrue(SettingTarget.PlexSignIn.available(plexOnly))
         assertTrue(SettingTarget.PlexSmb.available(plexOnly))
+        assertTrue(SettingTarget.Captions.available(plexOnly))
+        assertFalse(SettingTarget.Captions.available(plexOnly.copy(plex = false)))
 
         // Android-HAL-only controls hide on non-Android platforms (Desktop).
         assertFalse(SettingTarget.EngineDefault.available(plexOnly, isAndroidPlatform = false))

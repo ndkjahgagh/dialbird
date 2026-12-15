@@ -546,6 +546,7 @@ class WindowsRecordingScheduler(
                     runCatching { scheduler.deleteRecordingTask(item.id) }
                 }
                 WindowsRecordingStorage.deleteCompanionStreamFallback(paths, target.id)
+                WindowsRecordingStorage.deleteRecordingLockIfIdle(paths, target.id)
 
                 if (current != null) {
                     if (current.sourceId == Recording.NAS_SHARED_SOURCE_ID) {

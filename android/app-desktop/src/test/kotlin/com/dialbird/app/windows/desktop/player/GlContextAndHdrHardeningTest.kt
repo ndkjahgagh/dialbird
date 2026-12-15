@@ -394,4 +394,94 @@ class GlContextAndHdrHardeningTest {
         "\\\\.\\DISPLAY1".toCharArray().copyInto(info.szDevice)
         assertEquals("\\\\.\\DISPLAY1", info.deviceNameString())
     }
+
+    // ---------------------------------------------------------------- DSK-01, DSK-02, DSK-06
+
+    @Test
+    fun surfaceModeMismatchDetectsHwndSwapEvenWhenWidModeRemainsTrue() {
+        assertFalse(
+            LibMpvPlaybackEngine.isSurfaceModeMismatched(
+                wantWid = true,
+                wid = 1001L,
+                initializedInWidMode = true,
+                initializedWid = 1001L,
+            ),
+        )
+        assertTrue(
+            "Replacing a destroyed HWND with a new HWND must trigger mpv reinitialization",
+            LibMpvPlaybackEngine.isSurfaceModeMismatched(
+                wantWid = true,
+                wid = 2002L,
+                initializedInWidMode = true,
+                initializedWid = 1001L,
+            ),
+        )
+        assertTrue(
+            LibMpvPlaybackEngine.isSurfaceModeMismatched(
+                wantWid = false,
+                wid = 0L,
+                initializedInWidMode = true,
+                initializedWid = 1001L,
+            ),
+        )
+        assertFalse(
+            LibMpvPlaybackEngine.isSurfaceModeMismatched(
+                wantWid = false,
+                wid = 0L,
+                initializedInWidMode = false,
+                initializedWid = 0L,
+            ),
+        )
+    }
+
+    @Test
+    fun hdrControllerStopFastPathDoesNotSpawnWorkerThreadWhenUntrackedAndSdr() {
+        val backend = object : WindowsDisplayHdrBackend {
+            override fun queryDisplayCapability(targetHwnd: Long): DisplayHdrCapability? = null
+            override fun setAdvancedColorEnabled(targetHwnd: Long, enabled: Boolean): Boolean = false
+        }
+        val controller = WindowsDisplayHdrController(backend = backend)
+        try {
+            assertFalse(controller.hasAsyncExecutorForTest)
+            controller.onSlotStoppedOrReleasedAsync(slotId = 0)
+            controller.onSlotStoppedOrReleasedAsync(slotId = 99)
+            assertFalse(
+                "onSlotStoppedOrReleasedAsync must not spawn dialbird-win32-hdr-worker when slot was never HDR-active",
+                controller.hasAsyncExecutorForTest,
+            )
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun sceneMaxLatchAndFpsDeadbandSuppressPerFramePropertyStorms() {
+        assertFalse(
+            "estimated-vf-fps must be handled directly with deadband rather than triggering full syncVideoDimensions",
+            "estimated-vf-fps" in LibMpvPlaybackEngine.VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES,
+        )
+        assertTrue(LibMpvPlaybackEngine.shouldAcceptFpsUpdate(0f, 23.976f))
+        assertFalse(LibMpvPlaybackEngine.shouldAcceptFpsUpdate(23.976f, 23.980f))
+        assertFalse(LibMpvPlaybackEngine.shouldAcceptFpsUpdate(23.976f, 23.950f))
+        assertTrue(LibMpvPlaybackEngine.shouldAcceptFpsUpdate(23.976f, 59.94f))
+        assertFalse(LibMpvPlaybackEngine.shouldAcceptFpsUpdate(23.976f, Float.NaN))
+
+        val latch = MpvHdrMetadataExtractor.SceneMaxLatch()
+        assertFalse(latch.hasPositiveSceneMax)
+        // First positive value flips false -> true once.
+        assertTrue(latch.onComponentUpdate("video-params/scene-max-r", 512.0, gen = 1L))
+        assertTrue(latch.hasPositiveSceneMax)
+        // Subsequent per-frame dynamic HDR10+ values do not trigger redundant syncs.
+        assertFalse(latch.onComponentUpdate("video-params/scene-max-g", 480.0, gen = 1L))
+        assertFalse(latch.onComponentUpdate("video-params/scene-max-b", 420.0, gen = 1L))
+        assertFalse(latch.onComponentUpdate("video-params/scene-max-r", 700.0, gen = 1L))
+        assertFalse(latch.onComponentUpdate("video-params/scene-max-b", 0.0, gen = 1L))
+        // Only when ALL three drop to non-positive / null does true -> false edge fire.
+        assertFalse(latch.onComponentUpdate("video-params/scene-max-r", 0.0, gen = 1L))
+        assertTrue(latch.onComponentUpdate("video-params/scene-max-g", null, gen = 1L))
+        assertFalse(latch.hasPositiveSceneMax)
+        // New openGeneration resets cleanly and fires false -> true again.
+        assertTrue(latch.onComponentUpdate("video-params/scene-max-b", 350.0, gen = 2L))
+        assertTrue(latch.hasPositiveSceneMax)
+    }
 }

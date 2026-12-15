@@ -144,6 +144,10 @@ internal object DesktopMainWindowPolicies {
         state.singlePlayer.isSinglePlayerOpen &&
         state.singlePlayer.errorMessage == null
 
+    /** Quantizes display-AFR video FPS to 0.01 fps so sub-hundredth jitter never churns AFR requests. */
+    fun quantizeAfrFps(fps: Float): Float =
+        if (fps.isFinite() && fps > 0f) (fps * 100f).roundToInt() / 100f else 0f
+
     /** D-20: Minimize-to-tray hides the window (which relocks via onHostWindowHiddenToTray); plain minimize relocks immediately. */
     fun handleWindowIconified(
         trayInstalled: Boolean,
@@ -460,8 +464,10 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
                 state = uiState,
             ),
             isLiveStream = uiState.singlePlayer.isLiveStream,
-            videoFpsFloat = playbackSlots[0]?.videoFpsFloat?.takeIf { it > 1f }
-                ?: uiState.singlePlayer.decodedFpsFloat,
+            videoFpsFloat = DesktopMainWindowPolicies.quantizeAfrFps(
+                playbackSlots[0]?.videoFpsFloat?.takeIf { it > 1f }
+                    ?: uiState.singlePlayer.decodedFpsFloat,
+            ),
             isMultiView = uiState.activeSection == NavSection.MULTI_VIEW && !uiState.singlePlayer.isSinglePlayerOpen,
             isCasting = uiState.cast.isConnected,
             holdTransition = uiState.activeSection == NavSection.SETTINGS ||
@@ -561,14 +567,18 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
         }
     }
     // VP1-DSK-12: Track OS dark mode across Windows, Linux (XDG Portal), and macOS.
-    LaunchedEffect(uiState.themeMode) {
-        if (uiState.themeMode != AppThemeMode.SYSTEM) return@LaunchedEffect
+    // Pause polling while hidden to tray or minimized, and re-probe immediately on restore.
+    LaunchedEffect(uiState.themeMode, isVisible, windowState.isMinimized) {
+        if (uiState.themeMode != AppThemeMode.SYSTEM || !isVisible || windowState.isMinimized) {
+            return@LaunchedEffect
+        }
+        val pollIntervalMs = DesktopOsDarkModeMonitor.pollIntervalMs()
         while (true) {
             val latestDark = withContext(Dispatchers.IO) { DesktopOsDarkModeMonitor.isSystemDarkMode() }
             if (latestDark != systemDark) {
                 systemDark = latestDark
             }
-            delay(5_000L)
+            delay(pollIntervalMs)
         }
     }
     LaunchedEffect(services.languageTagState.value) {

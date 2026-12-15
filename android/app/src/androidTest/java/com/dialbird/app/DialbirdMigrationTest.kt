@@ -478,7 +478,7 @@ class DialbirdMigrationTest {
 
             helper.runMigrationsAndValidate(
                 dbName,
-                12,
+                13,
                 true,
                 *DialbirdDatabase.ALL_MIGRATIONS,
             ).use { migrated ->

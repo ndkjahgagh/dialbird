@@ -457,4 +457,57 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
             )
         )
     }
+
+    func testTopShelfAndAsyncImageUrlValidatorsBlockSsrfAndLanPivot() throws {
+        // TopShelfImageUrlValidator: valid public HTTPS artwork passes.
+        XCTAssertNotNil(TopShelfImageUrlValidator.validatedHttpImageUrl("https://cdn.example.com/posters/movie.jpg"))
+
+        // Loopback, metadata, RFC1918, ULA, IPv4-mapped IPv6 (hex & dotted), NAT64, creds, and tokens rejected.
+        let blockedTopShelfUrls = [
+            "http://127.0.0.1/logo.png",
+            "http://[::1]/logo.png",
+            "http://[::ffff:7f00:1]/logo.png",
+            "http://[0:0:0:0:0:ffff:a9fe:a9fe]/latest/meta-data",
+            "http://[::ffff:192.168.1.50]/thumb.jpg",
+            "http://[64:ff9b::127.0.0.1]/logo.png",
+            "http://[64:ff9b::10.0.0.5]/logo.png",
+            "http://[fd12:3456:789a::1]/logo.png",
+            "http://[fe80::1%25en0]/logo.png",
+            "http://192.168.1.50:32400/thumb.jpg",
+            "http://10.0.0.5/thumb.jpg",
+            "http://172.16.0.5/thumb.jpg",
+            "http://2130706433/logo.png",
+            "http://0x7f000001/logo.png",
+            "http://plex.local/thumb.jpg",
+            "https://user:pass@cdn.example.com/logo.png",
+            "https://cdn.example.com/logo.png?X-Plex-Token=secret",
+            "file:///etc/passwd",
+        ]
+        for raw in blockedTopShelfUrls {
+            XCTAssertNil(TopShelfImageUrlValidator.validatedHttpImageUrl(raw), "Expected TopShelfImageUrlValidator to reject \(raw)")
+        }
+
+        // ApplePlexArtworkAuthStore.isSafeImageUrl:
+        // - Always blocks loopback, metadata, and embedded userinfo credentials.
+        for raw in [
+            "http://127.0.0.1:8080/logo.png",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::ffff:169.254.169.254]/meta",
+            "https://user:pass@cdn.example.com/logo.png",
+        ] {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertFalse(ApplePlexArtworkAuthStore.isSafeImageUrl(url, attachMediaServerAuth: false), raw)
+            XCTAssertFalse(ApplePlexArtworkAuthStore.isSafeImageUrl(url, attachMediaServerAuth: true), raw)
+        }
+
+        // - Private LAN media server artwork allowed ONLY when attachMediaServerAuth == true.
+        let lanPlexUrl = try XCTUnwrap(URL(string: "http://192.168.1.50:32400/library/metadata/1/thumb"))
+        XCTAssertFalse(ApplePlexArtworkAuthStore.isSafeImageUrl(lanPlexUrl, attachMediaServerAuth: false))
+        XCTAssertTrue(ApplePlexArtworkAuthStore.isSafeImageUrl(lanPlexUrl, attachMediaServerAuth: true))
+
+        // - Public HTTPS artwork allowed in both modes.
+        let publicLogoUrl = try XCTUnwrap(URL(string: "https://cdn.example.com/logos/espn.png"))
+        XCTAssertTrue(ApplePlexArtworkAuthStore.isSafeImageUrl(publicLogoUrl, attachMediaServerAuth: false))
+        XCTAssertTrue(ApplePlexArtworkAuthStore.isSafeImageUrl(publicLogoUrl, attachMediaServerAuth: true))
+    }
 }

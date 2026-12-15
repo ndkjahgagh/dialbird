@@ -510,6 +510,11 @@ class V340CodexAuditCoreDataTest {
                         WHEN NEW.sourceId = 'src_xt' AND OLD.title = 'Rejected guide'
                         BEGIN SELECT RAISE(ABORT, 'test promotion failure'); END"""
                 ) { it.step() }
+                connection.usePrepared(
+                    """CREATE TRIGGER reject_primary_promotion_insert BEFORE INSERT ON epg_programs
+                        WHEN NEW.sourceId = 'src_xt' AND NEW.title = 'Rejected guide'
+                        BEGIN SELECT RAISE(ABORT, 'test promotion failure'); END"""
+                ) { it.step() }
             }
             val start = Instant.now().epochSecond
             val attempts = CopyOnWriteArrayList<String>()

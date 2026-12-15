@@ -314,10 +314,18 @@ internal object DesktopSchedulerProcessRunner {
         val finished = try {
             process.waitFor(timeoutSeconds.coerceAtLeast(1L), TimeUnit.SECONDS)
         } catch (ie: InterruptedException) {
-            Thread.currentThread().interrupt()
-            process.destroyForcibly()
-            runCatching { process.inputStream.close() }
-            runCatching { readerThread.join(500L) }
+            try {
+                val descendants = runCatching { process.toHandle().descendants().toList() }.getOrElse { emptyList() }
+                for (child in descendants.asReversed()) {
+                    if (child.isAlive) runCatching { child.destroyForcibly() }
+                }
+                process.destroyForcibly()
+                runCatching { process.waitFor(500L, TimeUnit.MILLISECONDS) }
+                runCatching { process.inputStream.close() }
+                runCatching { readerThread.join(500L) }
+            } finally {
+                Thread.currentThread().interrupt()
+            }
             throw ie
         }
         if (!finished) {

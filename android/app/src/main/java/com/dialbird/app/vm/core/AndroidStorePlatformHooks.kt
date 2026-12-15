@@ -1,6 +1,7 @@
 package com.dialbird.app.vm.core
 
 import kotlinx.coroutines.withContext
+import android.app.ActivityManager
 import android.app.Application
 import android.app.LocaleManager
 import android.app.UiModeManager
@@ -76,6 +77,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.datetime.TimeZone
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 class AndroidPlaybackServiceHook(
     private val app: Application,
@@ -545,11 +547,19 @@ class CredentialPlexSecretStore(private val storeProvider: () -> CredentialStore
     override fun clearPlexConfig() = storeProvider().clearPlexConfig()
 }
 
+internal fun isAppProcessInForeground(): Boolean = runCatching {
+    val procInfo = ActivityManager.RunningAppProcessInfo()
+    ActivityManager.getMyMemoryState(procInfo)
+    procInfo.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+}.getOrDefault(false)
+
 class AndroidVodDownloadPlatformHost(
     private val app: Application,
+    private val isAppForegroundProvider: () -> Boolean = ::isAppProcessInForeground,
 ) : VodDownloadPlatformHost {
 
     private val resolvedDownloadsDir: File by lazy { resolveAppDownloadsDir(app) }
+    private val previousActiveCount = AtomicInteger(0)
 
     override fun downloadsDirPath(): String? = resolvedDownloadsDir.absolutePath
 
@@ -558,8 +568,13 @@ class AndroidVodDownloadPlatformHost(
     override fun maxOfflineStorageBytes(): Long = readMaxOfflineStorageBytes(app)
 
     override fun onDownloadActiveChanged(activeCount: Int, activeTitle: String?) {
-        if (activeCount > 0) {
-            VodDownloadService.startOrUpdate(app, activeCount, activeTitle)
+        val normalizedCount = activeCount.coerceAtLeast(0)
+        val prevCount = previousActiveCount.getAndSet(normalizedCount)
+        if (normalizedCount > 0) {
+            if (prevCount == 0 && isAppForegroundProvider()) {
+                VodDownloadService.resetSessionTimeoutForNewUserDownload()
+            }
+            VodDownloadService.startOrUpdate(app, normalizedCount, activeTitle)
         } else {
             VodDownloadService.stop(app)
         }

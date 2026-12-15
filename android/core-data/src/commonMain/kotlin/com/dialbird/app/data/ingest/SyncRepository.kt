@@ -10,12 +10,14 @@ import com.dialbird.app.data.config.StreamFieldCipher
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelGuideAliasRow
+import com.dialbird.app.data.db.ChannelStagingEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.db.runWithDeferredFtsRebuild
+import com.dialbird.app.data.db.toStaging
 import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.platformIoDispatcher
@@ -1143,10 +1145,10 @@ class SyncRepository(
             }
             suspend fun finishGroups(visible: Int): Int {
                 if (visible > 0) {
-                    db.channelDao().discardFallback(stagingId)
+                    db.channelDao().discardStagingFallback(stagingId)
                     return visible
                 }
-                val count = db.channelDao().keepOriginalGroups(stagingId)
+                val count = db.channelDao().keepStagingOriginalGroups(stagingId)
                 // Only treat zero-channel outcomes as a sync warning; graceful fallback to original groups is informational, not an error.
                 fallbackNotice = when {
                     count > 0 -> ""
@@ -1162,7 +1164,7 @@ class SyncRepository(
 
             when (sType) {
                 SourceType.XTREAM -> {
-                    val batch = ArrayList<ChannelEntity>(500)
+                    val batch = ArrayList<ChannelStagingEntity>(500)
                     val seenIds = HashSet<String>()
                     var vis = 0
                     suspend fun acceptXtreamCandidate(cand: MappedChannelCandidate) {
@@ -1172,10 +1174,9 @@ class SyncRepository(
                                 sawVisible = true
                                 vis++
                             }
-                            // Use disjoint __stg__ PK prefix so staging never overwrites live rows on mid-sync failure
-                            batch.add(ent.copy(channelId = "__stg__${ent.channelId}", sourceId = stagingId))
+                            batch.add(ent.toStaging(stagingId))
                             if (batch.size >= 500) {
-                                db.channelDao().insertBatch(batch)
+                                db.channelDao().insertStagingBatch(batch)
                                 batch.clear()
                             }
                         }
@@ -1188,7 +1189,7 @@ class SyncRepository(
                         rawCount = 0
                         fallbackNotice = ""
                         try {
-                            db.channelDao().deleteBySource(stagingId)
+                            db.channelDao().deleteStagingBySource(stagingId)
                             val stats = xtreamClient.fetchXtreamSourceStreamingAtDnsIndexAsync(
                                 sourceId = source.id,
                                 secrets = secrets,
@@ -1199,7 +1200,7 @@ class SyncRepository(
                                 onLiveCandidate = ::acceptXtreamCandidate,
                             )
                             if (batch.isNotEmpty()) {
-                                db.channelDao().insertBatch(batch)
+                                db.channelDao().insertStagingBatch(batch)
                                 batch.clear()
                             }
                             return db.runWithDeferredFtsRebuild(deferChannelsFts = true) {
@@ -1220,7 +1221,7 @@ class SyncRepository(
                             }
                         } catch (e: Exception) {
                             batch.clear()
-                            runCatching { withContext(NonCancellable) { db.channelDao().deleteBySource(stagingId) } }
+                            runCatching { withContext(NonCancellable) { db.channelDao().deleteStagingBySource(stagingId) } }
                             throw e
                         }
                     }
@@ -1268,12 +1269,12 @@ class SyncRepository(
                     } else secrets
                     val cipher = StreamFieldCipher(secured.streamStorageKey)
                     val portal = StalkerPortal(secured, ua, httpClient).connectAsync()
-                    val batch = ArrayList<ChannelEntity>(500)
+                    val batch = ArrayList<ChannelStagingEntity>(500)
                     val epgIds = mutableMapOf<String, String>()
                     val seen = HashSet<String>()
                     visibleCount = 0
                     try {
-                        db.channelDao().deleteBySource(stagingId)
+                        db.channelDao().deleteStagingBySource(stagingId)
                         portal.channelsAsync { candidate, command ->
                             SyncRequests.checkActive()
                             val channel = mapChannel(candidate)
@@ -1283,19 +1284,15 @@ class SyncRepository(
                                     sawVisible = true
                                     visibleCount++
                                 }
-                                batch += channel.copy(
-                                    channelId = "__stg__${channel.channelId}",
-                                    sourceId = stagingId,
-                                    streamRef = cipher.seal(command),
-                                )
+                                batch += channel.copy(streamRef = cipher.seal(command)).toStaging(stagingId)
                                 if (batch.size == 500) {
-                                    db.channelDao().insertBatch(batch)
+                                    db.channelDao().insertStagingBatch(batch)
                                     batch.clear()
                                 }
                             }
                         }
                         if (batch.isNotEmpty()) {
-                            db.channelDao().insertBatch(batch)
+                            db.channelDao().insertStagingBatch(batch)
                             batch.clear()
                         }
                         db.runWithDeferredFtsRebuild(deferChannelsFts = true) {
@@ -1314,7 +1311,7 @@ class SyncRepository(
                         }
                     } catch (e: Exception) {
                         batch.clear()
-                        runCatching { withContext(NonCancellable) { db.channelDao().deleteBySource(stagingId) } }
+                        runCatching { withContext(NonCancellable) { db.channelDao().deleteStagingBySource(stagingId) } }
                         throw e
                     }
                     try {
@@ -1353,14 +1350,14 @@ class SyncRepository(
                     val tokenContext = StreamUrlResolver.buildRedactionContext(source.id, storedSecrets)
                     suspend fun parseAndCommit(stream: BufferedSource): Pair<M3uStreamStats, Int> {
                         val storage = M3uChannelStorage(db.channelDao().storedIdentities(source.id), storedSecrets)
-                        val batch = ArrayList<ChannelEntity>(500)
+                        val batch = ArrayList<ChannelStagingEntity>(500)
                         val seenIds = HashSet<String>()
                         var visible = 0
                         rawCount = 0
                         sawVisible = false
                         fallbackNotice = ""
                         try {
-                            db.channelDao().deleteBySource(stagingId)
+                            db.channelDao().deleteStagingBySource(stagingId)
                             val stats = M3uStreamParser.parseStreamingAsync(
                                 stream,
                                 tokenContext,
@@ -1374,16 +1371,16 @@ class SyncRepository(
                                         sawVisible = true
                                         visible++
                                     }
-                                    batch.add(row.copy(channelId = "__stg__${row.channelId}", sourceId = stagingId))
+                                    batch.add(row.toStaging(stagingId))
                                     if (batch.size >= 500) {
-                                        db.channelDao().insertBatch(batch)
+                                        db.channelDao().insertStagingBatch(batch)
                                         batch.clear()
                                     }
                                 }
                             }
                             if (stats.truncated) throw IOException(msg(SyncStringKey.ERR_PLAYLIST_CATALOG_LIMIT, "Playlist exceeds the catalog limit. Existing channels retained."))
                             if (batch.isNotEmpty()) {
-                                db.channelDao().insertBatch(batch)
+                                db.channelDao().insertStagingBatch(batch)
                                 batch.clear()
                             }
                             return db.runWithDeferredFtsRebuild(deferChannelsFts = true) {
@@ -1410,7 +1407,7 @@ class SyncRepository(
                             }
                         } catch (e: Exception) {
                             batch.clear()
-                            runCatching { withContext(NonCancellable) { db.channelDao().deleteBySource(stagingId) } }
+                            runCatching { withContext(NonCancellable) { db.channelDao().deleteStagingBySource(stagingId) } }
                             throw e
                         }
                     }
@@ -1427,7 +1424,7 @@ class SyncRepository(
                         // Legacy, key-rotated, or undecryptable rows (channels or replays) must be re-read and re-encrypted even if ETag is unchanged.
                         val sampleRef = if (hasExistingChannels && !keyRotated) db.channelDao().sampleSealedStreamRef(source.id) else null
                         val keyMatchesRows = sampleRef == null || runCatching {
-                            StreamFieldCipher.open(sampleRef, storedSecrets, allowLegacyV1WithoutAad = true)
+                            cipher.open(sampleRef, allowLegacyV1WithoutAad = true)
                         }.isSuccess
                         val sampleReplayRef = if (hasExistingChannels && !keyRotated && keyMatchesRows) {
                             db.sportsReplayDao().sampleSealedStreamRef(source.id)
@@ -1435,32 +1432,26 @@ class SyncRepository(
                             null
                         }
                         val replaysKeyMatch = sampleReplayRef == null || runCatching {
-                            StreamFieldCipher.open(sampleReplayRef, storedSecrets, allowLegacyV1WithoutAad = true)
+                            cipher.open(sampleReplayRef, allowLegacyV1WithoutAad = true)
                         }.isSuccess
-                        val hasLegacyPlaceholder = hasExistingChannels && !keyRotated && keyMatchesRows &&
+                        fun hasUnexpandableField(raw: String): Boolean {
+                            if (raw.isEmpty()) return false
+                            val plain = runCatching {
+                                cipher.open(raw, allowLegacyPlaintext = true, allowLegacyV1WithoutAad = true)
+                            }.getOrNull() ?: return false
+                            return StreamUrlResolver.hasUnexpandablePlaceholder(plain, storedSecrets)
+                        }
+                        val canCheckPlaceholders = hasExistingChannels && !keyRotated && keyMatchesRows && replaysKeyMatch &&
                             (source.playlistEtag.isNotBlank() || source.playlistLastModified.isNotBlank()) &&
-                            db.channelDao().storedChannelRefs(source.id).any { refs ->
-                                val s = runCatching {
-                                    StreamFieldCipher.open(refs.streamRef, storedSecrets, allowLegacyPlaintext = true, allowLegacyV1WithoutAad = true)
-                                }.getOrNull()
-                                val c = refs.catchupSource.takeIf { it.isNotEmpty() }?.let {
-                                    runCatching {
-                                        StreamFieldCipher.open(it, storedSecrets, allowLegacyPlaintext = true, allowLegacyV1WithoutAad = true)
-                                    }.getOrNull()
-                                }
-                                val d = refs.drmLicenseRef.takeIf { it.isNotEmpty() }?.let {
-                                    runCatching {
-                                        StreamFieldCipher.open(it, storedSecrets, allowLegacyPlaintext = true, allowLegacyV1WithoutAad = true)
-                                    }.getOrNull()
-                                }
-                                (s != null && StreamUrlResolver.hasUnexpandablePlaceholder(s, storedSecrets)) ||
-                                    (c != null && StreamUrlResolver.hasUnexpandablePlaceholder(c, storedSecrets)) ||
-                                    (d != null && StreamUrlResolver.hasUnexpandablePlaceholder(d, storedSecrets))
-                            }
-                        val canUseCache = hasExistingChannels && !keyRotated && keyMatchesRows && replaysKeyMatch &&
-                            !hasLegacyPlaceholder &&
                             !db.channelDao().needsStreamProtection(source.id) &&
                             !db.sportsReplayDao().needsStreamProtection(source.id)
+                        val hasLegacyPlaceholder = canCheckPlaceholders &&
+                            db.channelDao().storedChannelRefs(source.id).any { refs ->
+                                hasUnexpandableField(refs.streamRef) ||
+                                    hasUnexpandableField(refs.catchupSource) ||
+                                    hasUnexpandableField(refs.drmLicenseRef)
+                            }
+                        val canUseCache = canCheckPlaceholders && !hasLegacyPlaceholder
                         retryOnTransientStreamAbort {
                             when (val response = httpClient.openStreamConditionalBufferedAsync(url, ua,
                                 StreamUrlResolver.safeCustomHeadersForUrl(url, storedSecrets),
@@ -1531,13 +1522,13 @@ class SyncRepository(
                         freshCatalog = false
                     } else {
                         var vis = 0
-                        val batch = ArrayList<ChannelEntity>(500)
+                        val batch = ArrayList<ChannelStagingEntity>(500)
                         val seenIds = HashSet<String>()
                         val newIdByTvgLower = HashMap<String, String>()
                         val newIdByNum = HashMap<Int, String?>()
                         // Parse, seal, and stage OUTSIDE runWithDeferredFtsRebuild so UI writes are not blocked (P1-45).
                         try {
-                            db.channelDao().deleteBySource(stagingId)
+                            db.channelDao().deleteStagingBySource(stagingId)
                             val stats = DispatcharrIngest.parsePlaylistAsync(
                                 source = Buffer().write(bytes),
                                 cfg = cfg,
@@ -1558,17 +1549,15 @@ class SyncRepository(
                                     vis++
                                     batch.add(
                                         ent.copy(
-                                            channelId = "__stg__${ent.channelId}",
-                                            sourceId = stagingId,
                                             streamRef = cipher.seal(ent.streamRef),
                                             streamReferer = cipher.seal(ent.streamReferer),
                                             catchupSource = cipher.seal(ent.catchupSource),
                                             drmLicenseRef = cipher.seal(ent.drmLicenseRef),
                                             streamHeadersRef = cipher.seal(ent.streamHeadersRef),
-                                        ),
+                                        ).toStaging(stagingId),
                                     )
                                     if (batch.size >= 500) {
-                                        db.channelDao().insertBatch(batch)
+                                        db.channelDao().insertStagingBatch(batch)
                                         batch.clear()
                                     }
                                 }
@@ -1577,7 +1566,7 @@ class SyncRepository(
                                 throw IOException(msg(SyncStringKey.ERR_PLAYLIST_CATALOG_LIMIT, "Playlist exceeds the catalog limit. Existing channels retained."))
                             }
                             if (batch.isNotEmpty()) {
-                                db.channelDao().insertBatch(batch)
+                                db.channelDao().insertStagingBatch(batch)
                                 batch.clear()
                             }
                             val emptyValidDispatcharrExport = stats.isGenuinelyEmptyValidExport
@@ -1617,7 +1606,7 @@ class SyncRepository(
                             }
                         } catch (e: Exception) {
                             batch.clear()
-                            runCatching { withContext(NonCancellable) { db.channelDao().deleteBySource(stagingId) } }
+                            runCatching { withContext(NonCancellable) { db.channelDao().deleteStagingBySource(stagingId) } }
                             throw e
                         }
                         visibleCount = vis
@@ -1637,14 +1626,14 @@ class SyncRepository(
                         "HDHomeRun host must be a private LAN IP address or local hostname."
                     }
                     val lineup = hdHomeRunClient.fetchLineupAsync(host, ua)
-                    val batch = ArrayList<ChannelEntity>(128)
+                    val batch = ArrayList<ChannelStagingEntity>(128)
                     val seenIds = HashSet<String>()
                     val newIdByTvgLower = HashMap<String, String>()
                     val newIdByNum = HashMap<Int, String?>()
                     var vis = 0
                     // Map and stage OUTSIDE runWithDeferredFtsRebuild so UI writes are not blocked (P1-45).
                     try {
-                        db.channelDao().deleteBySource(stagingId)
+                        db.channelDao().deleteStagingBySource(stagingId)
                         for (cand in lineup.candidates) {
                             SyncRequests.checkActive()
                             val ent = mapChannel(cand)
@@ -1659,15 +1648,15 @@ class SyncRepository(
                                     sawVisible = true
                                     vis++
                                 }
-                                batch.add(ent.copy(channelId = "__stg__${ent.channelId}", sourceId = stagingId))
+                                batch.add(ent.toStaging(stagingId))
                                 if (batch.size >= 500) {
-                                    db.channelDao().insertBatch(ArrayList(batch))
+                                    db.channelDao().insertStagingBatch(ArrayList(batch))
                                     batch.clear()
                                 }
                             }
                         }
                         if (batch.isNotEmpty()) {
-                            db.channelDao().insertBatch(batch)
+                            db.channelDao().insertStagingBatch(batch)
                             batch.clear()
                         }
                         db.runWithDeferredFtsRebuild(deferChannelsFts = true) {
@@ -1691,7 +1680,7 @@ class SyncRepository(
                         }
                     } catch (e: Exception) {
                         batch.clear()
-                        runCatching { withContext(NonCancellable) { db.channelDao().deleteBySource(stagingId) } }
+                        runCatching { withContext(NonCancellable) { db.channelDao().deleteStagingBySource(stagingId) } }
                         throw e
                     }
                     val tunerLimit = lineup.info.tunerCount.coerceIn(1, ProviderQuota.DEVICE_LIMIT)
@@ -1751,7 +1740,9 @@ class SyncRepository(
             )
         }.getOrElse { exc ->
             withContext(NonCancellable) {
+                runCatching { db.channelDao().deleteStagingBySource(stagingId) }
                 runCatching { db.channelDao().deleteBySource(stagingId) }
+                runCatching { db.epgProgramDao().deleteStagingBySource(stagingId) }
                 runCatching { db.epgProgramDao().deleteBySource(stagingId) }
             }
             if (exc is CancellationException) throw exc
@@ -1901,7 +1892,7 @@ class SyncRepository(
                                 }
                                 is ConditionalBufferedResult.Modified -> {
                                     val stats = condRes.response.use { resp ->
-                                        db.epgProgramDao().deleteBySource(stagingId)
+                                        db.epgProgramDao().deleteStagingBySource(stagingId)
                                         XmltvStreamParser.parseAndStreamBatchesAsync(
                                             source = resp.source,
                                             sourceId = stagingId,
@@ -1915,7 +1906,9 @@ class SyncRepository(
                                             fallbackTargets = fallbackTargets,
                                             deferCatchupPublication = true,
                                         ) { batch ->
-                                            db.epgProgramDao().insertBatch(batch.map { it.copy(feedKey = feedKey) })
+                                            db.epgProgramDao().insertStagingBatch(
+                                                batch.map { it.toStaging(stagingSourceId = stagingId, feedKeyOverride = feedKey) },
+                                            )
                                         }
                                     }
                                     if (stats.programsKept > 0) {
@@ -1940,7 +1933,7 @@ class SyncRepository(
                                             error = null,
                                         )
                                     } else {
-                                        db.epgProgramDao().deleteBySource(stagingId)
+                                        db.epgProgramDao().deleteStagingBySource(stagingId)
                                         ExtraEpgResult(
                                             id = src.id,
                                             etag = src.etag,
@@ -1956,7 +1949,12 @@ class SyncRepository(
                             }
                         }
                     } catch (exc: Exception) {
-                        runCatching { withContext(NonCancellable) { db.epgProgramDao().deleteBySource(stagingId) } }
+                        runCatching {
+                            withContext(NonCancellable) {
+                                db.epgProgramDao().deleteStagingBySource(stagingId)
+                                db.epgProgramDao().deleteBySource(stagingId)
+                            }
+                        }
                         if (exc is CancellationException) throw exc
                         SyncRequests.checkActive()
                         val safeErr = providerError(exc, SourceSecrets(epgUrl = url))

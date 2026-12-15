@@ -165,6 +165,7 @@ internal class PipWindowController(
             dismissedFromPip = dismissedFromPip,
             alreadyPromotedAttemptId = pendingBgAudioAttemptId,
             shouldContinueBackgroundLiveAudio = viewModel.shouldContinueBackgroundLiveAudio(),
+            isInMultiWindowMode = activity.isInMultiWindowMode,
         )
         if (!shouldPrePromote) return
         val sp = viewModel.uiState.value.singlePlayer
@@ -325,9 +326,11 @@ internal class PipWindowController(
             dismissedFromPip: Boolean,
             alreadyPromotedAttemptId: Long,
             shouldContinueBackgroundLiveAudio: Boolean,
+            isInMultiWindowMode: Boolean = false,
         ): Boolean = !isChangingConfigurations &&
             !isTvDevice &&
             !isInPictureInPictureMode &&
+            !isInMultiWindowMode &&
             !dismissedFromPip &&
             alreadyPromotedAttemptId <= 0L &&
             shouldContinueBackgroundLiveAudio

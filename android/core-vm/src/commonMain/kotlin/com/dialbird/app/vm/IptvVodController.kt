@@ -156,10 +156,11 @@ class IptvVodController(
             playback.stopCastPlaybackIfMatches { it is ActivePlaybackTarget.IptvVodItem }
         }
         ui.update { cur ->
+            val nextModules = cur.enabledModules.copy(iptvVod = enabled).ensureValidSelection()
             val updated = cur.copy(
-                iptvVodEnabled = enabled,
-                enabledModules = cur.enabledModules.copy(iptvVod = enabled),
-                iptvVod = if (enabled) cur.iptvVod else IptvVodUiState(),
+                iptvVodEnabled = nextModules.iptvVod,
+                enabledModules = nextModules,
+                iptvVod = if (nextModules.iptvVod) cur.iptvVod else IptvVodUiState(),
             )
             val nextSection = if (updated.activeSection == NavSection.VOD_LIBRARY && !updated.showOnDemandTab) {
                 if (updated.enabledModules.iptvLive) NavSection.TV_GUIDE else NavSection.HOME

@@ -142,6 +142,7 @@ import com.dialbird.app.ui.rememberAccessibilityRecommendedTimeoutMs
 import com.dialbird.app.ui.rememberChannelNumberInput
 import com.dialbird.app.ui.rememberPlatformArtworkHost
 import com.dialbird.app.ui.rememberPlatformFoldingState
+import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.settings.FeedbackDialog
 import com.dialbird.app.ui.sports.BroadcastPickerDialog
 import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
@@ -460,6 +461,7 @@ fun PlayerScreen(
         val playPauseFocusRequester = remember { FocusRequester() }
         val retryFocusRequester = remember { FocusRequester() }
         val unlockFocusRequester = remember { FocusRequester() }
+        val edgeSubtitleSyncFocusRequester = remember { FocusRequester() }
         var feedbackOpen by remember { mutableStateOf(false) }
         val toggleFullscreen = LocalToggleFullscreen.current
         val desktopMuteToggle = LocalDesktopMuteToggle.current
@@ -703,6 +705,13 @@ fun PlayerScreen(
             }
         }
 
+        LaunchedEffect(showEdgeSubtitleSyncBar, touchLocked, hasModalOpen, isMobileTouch) {
+            if (showEdgeSubtitleSyncBar && !touchLocked && !hasModalOpen && !isMobileTouch) {
+                delay(40L)
+                edgeSubtitleSyncFocusRequester.requestFocusSafely()
+            }
+        }
+
         val keypad = rememberChannelNumberInput(
             viewModel,
             state.activeProfile.id,
@@ -855,7 +864,7 @@ fun PlayerScreen(
                 .fillMaxSize()
                 .then(touchLockSemantics)
                 .focusRequester(surfaceFocusRequester)
-                .focusable((touchLocked && !unlockButtonVisible) || (!touchLocked && !localOsdInteractive && !hasModalOpen && !effectiveRecoveryVisible))
+                .focusable((touchLocked && !unlockButtonVisible) || (!touchLocked && !localOsdInteractive && !hasModalOpen && !effectiveRecoveryVisible && !showEdgeSubtitleSyncBar))
                 .onPreviewKeyEvent { ev ->
                     val isDown = ev.type == KeyEventType.KeyDown
                     val isUp = ev.type == KeyEventType.KeyUp
@@ -1042,7 +1051,7 @@ fun PlayerScreen(
 
                         // P0-02: Exclude isSkipSegmentFocused (mirroring !showUpNextCard) so OK/Center
                         // passes directly to the focused "Skip Intro / Skip Credits" pill when OSD is hidden.
-                        if (!hasModalOpen && !recoveryVisible && !showUpNextCard && !isSkipSegmentFocused && (!showOsd || osdOpenedByZap)) {
+                        if (!hasModalOpen && !showEdgeSubtitleSyncBar && !recoveryVisible && !showUpNextCard && !isSkipSegmentFocused && (!showOsd || osdOpenedByZap)) {
                             when {
                                 ev.isDpadUpKey() -> {
                                     if (sp.isLiveStream) {
@@ -1111,7 +1120,7 @@ fun PlayerScreen(
                                         flags.okLongPressJob?.cancel()
                                         flags.okLongPressJob = scope.launch {
                                             delay(550L)
-                                            if (flags.okPressArmed && !flags.okLongPressFired && !isCasting && !hasModalOpen &&
+                                            if (flags.okPressArmed && !flags.okLongPressFired && !isCasting && !hasModalOpen && !showEdgeSubtitleSyncBar &&
                                                 !recoveryVisible && !touchLocked && !state.isInPictureInPictureMode &&
                                                 !isSkipSegmentFocused && (!showOsd || osdOpenedByZap)
                                             ) {
@@ -1162,7 +1171,7 @@ fun PlayerScreen(
                     } else if (isUp && confirmKey) {
                         flags.okLongPressJob?.cancel()
                         flags.okLongPressJob = null
-                        if (!hasModalOpen && !showOsd && !recoveryVisible && !showUpNextCard && !isSkipSegmentFocused) {
+                        if (!hasModalOpen && !showEdgeSubtitleSyncBar && !showOsd && !recoveryVisible && !showUpNextCard && !isSkipSegmentFocused) {
                             val shouldToggleOsd = flags.okPressArmed && !flags.okLongPressFired && !isCanceled
                             flags.okPressArmed = false
                             flags.okLongPressFired = false
@@ -1177,7 +1186,7 @@ fun PlayerScreen(
                     }
                     false
                 }
-                .pointerInput(state.isInPictureInPictureMode, isCasting, sp.isLiveStream, sp.isSeekable, state.liveTimeshiftSec, hasModalOpen, touchLocked) {
+                .pointerInput(state.isInPictureInPictureMode, isCasting, sp.isLiveStream, sp.isSeekable, state.liveTimeshiftSec, hasModalOpen, touchLocked, playbackSessionKey) {
                     if (state.isInPictureInPictureMode || isCasting) return@pointerInput
                     if (touchLocked) {
                         // UI-P1-12: Tap anywhere while touch-locked to briefly reveal Unlock button.
@@ -1288,7 +1297,7 @@ fun PlayerScreen(
                         onDragCancel = { verticalGestureActive = false },
                     )
                 }
-                .pointerInput(isMobileTouch, state.isInPictureInPictureMode, isCasting, hasModalOpen, touchLocked, sp.isLiveStream, sp.isSeekable, sp.activeChannelId) {
+                .pointerInput(isMobileTouch, state.isInPictureInPictureMode, isCasting, hasModalOpen, touchLocked, sp.isLiveStream, sp.isSeekable, playbackSessionKey) {
                     if (!isMobileTouch || state.isInPictureInPictureMode || isCasting || hasModalOpen || touchLocked) return@pointerInput
                     if (sp.isLiveStream || !sp.isSeekable) return@pointerInput
                     val edgeGuardPx = 24.dp.toPx()
@@ -1430,6 +1439,8 @@ fun PlayerScreen(
                                 bumpOsdTimer()
                             },
                             onDismiss = { showEdgeSubtitleSyncBar = false },
+                            resetFocusRequester = edgeSubtitleSyncFocusRequester,
+                            autoFocusOnShow = !isMobileTouch,
                         )
                     }
 

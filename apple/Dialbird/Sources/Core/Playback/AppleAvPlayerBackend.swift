@@ -14,16 +14,16 @@ extension ApplePlayerSlotHandle {
     }
 
     func isPictureInPictureActive() -> Bool {
-        if Thread.isMainThread {
-            if let pip = pipController {
-                let active = pip.isPictureInPictureActive
-                setPipActiveFlag(active)
-                return active
-            }
-        }
         stateLock.lock()
-        defer { stateLock.unlock() }
-        return pipActiveFlag
+        let pip = pipController
+        let cachedFlag = pipActiveFlag
+        stateLock.unlock()
+        if Thread.isMainThread, let pip {
+            let active = pip.isPictureInPictureActive
+            setPipActiveFlag(active)
+            return active
+        }
+        return cachedFlag
     }
     #else
     func isPictureInPictureActive() -> Bool {
@@ -42,14 +42,21 @@ extension ApplePlayerSlotHandle {
         guard currentBackend() == .avPlayer,
               AVPictureInPictureController.isPictureInPictureSupported() else { return false }
         if Thread.isMainThread {
-            return pipController?.isPictureInPicturePossible ?? false
+            stateLock.lock()
+            let pip = pipController
+            stateLock.unlock()
+            return pip?.isPictureInPicturePossible ?? false
         }
         return false
     }
 
     func togglePictureInPicture() {
         Self.runOnMainAsync { [weak self] in
-            guard let self, let pip = self.pipController else { return }
+            guard let self else { return }
+            self.stateLock.lock()
+            let pip = self.pipController
+            self.stateLock.unlock()
+            guard let pip else { return }
             if pip.isPictureInPictureActive {
                 pip.stopPictureInPicture()
             } else if pip.isPictureInPicturePossible {
@@ -61,17 +68,30 @@ extension ApplePlayerSlotHandle {
     func setupPipIfSupported(layer: AVPlayerLayer) {
         dispatchPrecondition(condition: .onQueue(.main))
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
+            stateLock.lock()
+            let oldPip = pipController
             pipController = nil
-            setPipActiveFlag(false)
+            pipDelegate = nil
+            pipActiveFlag = false
+            stateLock.unlock()
+            oldPip?.delegate = nil
             return
         }
-        if pipController?.playerLayer !== layer {
+        stateLock.lock()
+        let currentPip = pipController
+        stateLock.unlock()
+        if currentPip?.playerLayer !== layer {
             let controller = AVPictureInPictureController(playerLayer: layer)
             let delegate = PipStateDelegate(owner: self)
             controller?.delegate = delegate
+            let isActive = controller?.isPictureInPictureActive ?? false
+            stateLock.lock()
+            let displacedPip = pipController
             pipDelegate = delegate
             pipController = controller
-            setPipActiveFlag(controller?.isPictureInPictureActive ?? false)
+            pipActiveFlag = isActive
+            stateLock.unlock()
+            displacedPip?.delegate = nil
         }
     }
     #else
@@ -107,7 +127,9 @@ extension ApplePlayerSlotHandle {
         }
         teardownBackends(syncMain: false)
         guard isCurrentGeneration(expectedGeneration) else { return }
+        stateLock.lock()
         boundRenderView = renderView
+        stateLock.unlock()
 
         // Route all header-bearing HTTP(S) AVPlayer streams through our loopback origin-bound proxy
         // instead of relying on undocumented private AVURLAsset HTTP header options.
@@ -171,13 +193,19 @@ extension ApplePlayerSlotHandle {
             setupPipIfSupported(layer: renderView.avPlayerLayer)
         }
 
-        statusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+        let newStatusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Self.runOnMainAsync {
                 guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
                 self.handleAvItemStatusChange(item, expectedGeneration: expectedGeneration)
             }
         }
-        rateObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+        let newPresentationSizeObserver = item.observe(\.presentationSize, options: [.new]) { [weak self] item, _ in
+            Self.runOnMainAsync {
+                guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
+                self.handleAvPresentationSizeChange(item, expectedGeneration: expectedGeneration)
+            }
+        }
+        let newRateObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
             Self.runOnMainAsync {
                 guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
                 let playing = player.timeControlStatus == .playing
@@ -198,7 +226,7 @@ extension ApplePlayerSlotHandle {
                 }
             }
         }
-        endObserver = NotificationCenter.default.addObserver(
+        let newEndObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: item,
             queue: .main
@@ -206,7 +234,7 @@ extension ApplePlayerSlotHandle {
             guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
             self.engine?.notifyStreamEnded(slotId: self.slotId)
         }
-        errorObserver = NotificationCenter.default.addObserver(
+        let newErrorObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemFailedToPlayToEndTime,
             object: item,
             queue: .main
@@ -217,6 +245,23 @@ extension ApplePlayerSlotHandle {
         }
 
         stateLock.lock()
+        guard openGeneration == expectedGeneration else {
+            stateLock.unlock()
+            newStatusObserver.invalidate()
+            newPresentationSizeObserver.invalidate()
+            newRateObserver.invalidate()
+            NotificationCenter.default.removeObserver(newEndObserver)
+            NotificationCenter.default.removeObserver(newErrorObserver)
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            return
+        }
+        statusObserver = newStatusObserver
+        presentationSizeObserver = newPresentationSizeObserver
+        lastAvPresentationSize = .zero
+        rateObserver = newRateObserver
+        endObserver = newEndObserver
+        errorObserver = newErrorObserver
         avPlayer = player
         stateLock.unlock()
 
@@ -235,46 +280,11 @@ extension ApplePlayerSlotHandle {
         guard isCurrentGeneration(expectedGeneration) else { return }
         switch item.status {
         case .readyToPlay:
-            let size = item.presentationSize
-            let itemBox = UncheckedSendable(value: item)
-            Task { @MainActor [weak self] in
-                guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
-                let metrics = await self.inspectAvMetrics(item: itemBox.value)
-                guard self.isCurrentGeneration(expectedGeneration) else { return }
-                let w = size.width > 0 ? Int32(size.width) : 0
-                let h = size.height > 0 ? Int32(size.height) : 0
-                if w > 0 && h > 0 {
-                    self.engine?.updateSlotVideoFormat(
-                        slotId: self.slotId,
-                        width: w,
-                        height: h,
-                        fps: Int32(metrics.fps.rounded()),
-                        fpsFloat: metrics.fps,
-                        displayAspectRatio: Float(size.width / size.height),
-                        hdrFormat: metrics.hdr
-                    )
-                    self.applyDisplayCriteriaAfrIfNeeded(fps: metrics.fps, hdrFormat: metrics.hdr, width: w, height: h)
-                }
-                self.stateLock.lock()
-                let doviMode = self.currentConfig?.engineConfig.doviProfile7Mode.name ?? ""
-                self.stateLock.unlock()
-                let tel = AppleStreamFormatClassifier.classify(
-                    gamma: metrics.hdr,
-                    videoCodec: metrics.videoSubType,
-                    audioCodec: metrics.audioCodec,
-                    audioCodecDesc: metrics.audioCodec,
-                    audioTrackTitle: metrics.audioTitle,
-                    audioChannels: metrics.audioChannels,
-                    audioSampleRateHz: metrics.audioSampleRateHz,
-                    mediaTitle: "",
-                    aspectRatio: (w > 0 && h > 0) ? Float(Double(w) / Double(h)) : 0,
-                    width: w,
-                    height: h,
-                    fps: metrics.fps,
-                    doviConversionMode: doviMode
-                )
-                self.engine?.updateFormatTelemetry(slotId: self.slotId, tel, bumpRevision: w > 0 && h > 0)
-            }
+            refreshAvVideoFormatAndTelemetry(
+                item: item,
+                expectedGeneration: expectedGeneration,
+                requireNonZeroDimensions: false
+            )
             engine?.updateSlotSeekable(slotId: slotId, isSeekable: !item.seekableTimeRanges.isEmpty)
             refreshAvTracks(item: item, expectedGeneration: expectedGeneration)
             stateLock.lock()
@@ -283,7 +293,7 @@ extension ApplePlayerSlotHandle {
             engine?.updateSlotPlaybackStatus(
                 slotId: slotId,
                 status: .ready,
-                isPlaying: avPlayer?.rate ?? 0 > 0,
+                isPlaying: currentAvPlayerRef()?.rate ?? 0 > 0,
                 isBuffering: false,
                 isConnecting: false
             )
@@ -295,11 +305,93 @@ extension ApplePlayerSlotHandle {
         }
     }
 
+    private func handleAvPresentationSizeChange(_ item: AVPlayerItem, expectedGeneration: UInt64) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard isCurrentGeneration(expectedGeneration), item.status == .readyToPlay else { return }
+        let size = item.presentationSize
+        guard size.width > 0, size.height > 0 else { return }
+        stateLock.lock()
+        let changed = (lastAvPresentationSize != size)
+        stateLock.unlock()
+        guard changed else { return }
+        refreshAvVideoFormatAndTelemetry(
+            item: item,
+            expectedGeneration: expectedGeneration,
+            requireNonZeroDimensions: true
+        )
+    }
+
+    private func refreshAvVideoFormatAndTelemetry(
+        item: AVPlayerItem,
+        expectedGeneration: UInt64,
+        requireNonZeroDimensions: Bool
+    ) {
+        let itemBox = UncheckedSendable(value: item)
+        Task { @MainActor [weak self] in
+            guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
+            let metrics = await self.inspectAvMetrics(item: itemBox.value)
+            guard self.isCurrentGeneration(expectedGeneration) else { return }
+            let liveSize = itemBox.value.presentationSize
+            let effectiveSize: CGSize
+            if liveSize.width > 0 && liveSize.height > 0 {
+                effectiveSize = liveSize
+            } else if metrics.naturalSize.width > 0 && metrics.naturalSize.height > 0 {
+                effectiveSize = metrics.naturalSize
+            } else {
+                effectiveSize = .zero
+            }
+            let w = effectiveSize.width > 0 ? Int32(effectiveSize.width.rounded()) : 0
+            let h = effectiveSize.height > 0 ? Int32(effectiveSize.height.rounded()) : 0
+            if requireNonZeroDimensions && (w <= 0 || h <= 0) {
+                return
+            }
+            if w > 0 && h > 0 {
+                self.stateLock.lock()
+                let prevSize = self.lastAvPresentationSize
+                self.lastAvPresentationSize = effectiveSize
+                self.stateLock.unlock()
+                if requireNonZeroDimensions && prevSize == effectiveSize {
+                    return
+                }
+                self.engine?.updateSlotVideoFormat(
+                    slotId: self.slotId,
+                    width: w,
+                    height: h,
+                    fps: Int32(metrics.fps.rounded()),
+                    fpsFloat: metrics.fps,
+                    displayAspectRatio: Float(effectiveSize.width / effectiveSize.height),
+                    hdrFormat: metrics.hdr
+                )
+                self.applyDisplayCriteriaAfrIfNeeded(fps: metrics.fps, hdrFormat: metrics.hdr, width: w, height: h)
+            }
+            self.stateLock.lock()
+            let doviMode = self.currentConfig?.engineConfig.doviProfile7Mode.name ?? ""
+            self.stateLock.unlock()
+            let tel = AppleStreamFormatClassifier.classify(
+                gamma: metrics.hdr,
+                videoCodec: metrics.videoSubType,
+                audioCodec: metrics.audioCodec,
+                audioCodecDesc: metrics.audioCodec,
+                audioTrackTitle: metrics.audioTitle,
+                audioChannels: metrics.audioChannels,
+                audioSampleRateHz: metrics.audioSampleRateHz,
+                mediaTitle: "",
+                aspectRatio: (w > 0 && h > 0) ? Float(Double(w) / Double(h)) : 0,
+                width: w,
+                height: h,
+                fps: metrics.fps,
+                doviConversionMode: doviMode
+            )
+            self.engine?.updateFormatTelemetry(slotId: self.slotId, tel, bumpRevision: w > 0 && h > 0)
+        }
+    }
+
     @MainActor
     private func inspectAvMetrics(item: AVPlayerItem) async -> (
         fps: Float,
         hdr: String,
         videoSubType: String,
+        naturalSize: CGSize,
         audioCodec: String,
         audioTitle: String,
         audioChannels: Int32,
@@ -308,9 +400,16 @@ extension ApplePlayerSlotHandle {
         var nominalFps: Float = 0
         var hdr = "SDR"
         var videoSubType = ""
+        var trackSize: CGSize = .zero
         if let tracks = try? await item.asset.loadTracks(withMediaType: .video),
            let videoTrack = tracks.first {
             nominalFps = (try? await videoTrack.load(.nominalFrameRate)) ?? 0
+            if let rawNatural = try? await videoTrack.load(.naturalSize),
+               rawNatural.width > 0, rawNatural.height > 0 {
+                let transform = (try? await videoTrack.load(.preferredTransform)) ?? .identity
+                let transformed = rawNatural.applying(transform)
+                trackSize = CGSize(width: abs(transformed.width), height: abs(transformed.height))
+            }
             if let descs = try? await videoTrack.load(.formatDescriptions), let desc = descs.first {
                 let subType = CMFormatDescriptionGetMediaSubType(desc)
                 videoSubType = Self.fourCCString(subType)
@@ -344,7 +443,7 @@ extension ApplePlayerSlotHandle {
            let selected = item.currentMediaSelection.selectedMediaOption(in: group) {
             audioTitle = selected.displayName
         }
-        return (nominalFps > 0 ? nominalFps : 0, hdr, videoSubType, audioCodec, audioTitle, audioChannels, audioSampleRateHz)
+        return (nominalFps > 0 ? nominalFps : 0, hdr, videoSubType, trackSize, audioCodec, audioTitle, audioChannels, audioSampleRateHz)
     }
 
     private static func fourCCString(_ code: FourCharCode) -> String {

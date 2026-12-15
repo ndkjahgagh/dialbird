@@ -273,6 +273,7 @@ class ReminderController(
         gameId: String,
         triggerEpochSec: Long,
     ) {
+        if (ControllerAccessPolicy.isMutationBlocked(ui.value)) return
         if (channelId.isNotBlank() && !host.allowsChannelId(channelId)) return
         scope.launch(ioDispatcher) {
             val id = if (gameId.isNotBlank()) "game_$gameId" else "epg_${channelId}_$triggerEpochSec"
@@ -299,6 +300,7 @@ class ReminderController(
     }
 
     fun cancelReminder(reminderId: String) {
+        if (ControllerAccessPolicy.isMutationBlocked(ui.value)) return
         if (ui.value.activeReminderBanner?.reminder?.reminderId == reminderId) {
             dismissReminderBanner(acknowledge = false)
         }

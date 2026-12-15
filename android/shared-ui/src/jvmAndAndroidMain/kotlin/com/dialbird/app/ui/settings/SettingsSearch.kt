@@ -148,7 +148,7 @@ internal enum class SettingTarget(
         cardId == SettingsCardId.DVR -> modules.effectiveDvr
         this == Preview || this == Zap || this == Resume || this == Offline || this == Scaling ||
             this == Timeshift || this == Buffer -> modules.iptvLive
-        this == Mode || this == Cap || this == Qsv || this == PlexSignIn || this == PlexSmb -> modules.plex
+        this == Mode || this == Cap || this == Qsv || this == PlexSignIn || this == PlexSmb || this == Captions -> modules.plex
         this == JellyfinConnect -> modules.jellyfin
         this == Vod -> modules.iptvVod
         // Global time/clock preferences remain visible even when IPTV Live is disabled (P1-11).

@@ -33,6 +33,7 @@ import com.dialbird.app.player.TextCue
 import com.dialbird.app.ui.PlayQualityPolicies
 import com.dialbird.app.ui.PlatformSubtitleOverlay
 import com.dialbird.app.ui.PlatformSystemInfo
+import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.shared.ui.generated.resources.Res
@@ -378,10 +379,13 @@ internal fun EdgeSubtitleSyncBar(
     offsetMs: Long,
     onAdjustOffset: (Long) -> Unit,
     onDismiss: () -> Unit,
+    resetFocusRequester: FocusRequester = remember { FocusRequester() },
+    autoFocusOnShow: Boolean = true,
 ) {
-    val resetFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
-        runCatching { resetFocus.requestFocus() }
+    LaunchedEffect(autoFocusOnShow, resetFocusRequester) {
+        if (autoFocusOnShow) {
+            resetFocusRequester.requestFocusSafely()
+        }
     }
     Column(
         modifier = Modifier
@@ -404,7 +408,7 @@ internal fun EdgeSubtitleSyncBar(
             onAdjustOffset = onAdjustOffset,
             stepDeltasMs = EDGE_SUBTITLE_SYNC_DELTAS_MS,
             resetAccentTint = PlayerLiveGreen,
-            resetFocusRequester = resetFocus,
+            resetFocusRequester = resetFocusRequester,
             trailingContent = {
                 DialbirdActionPill(
                     label = stringResource(Res.string.common_close),

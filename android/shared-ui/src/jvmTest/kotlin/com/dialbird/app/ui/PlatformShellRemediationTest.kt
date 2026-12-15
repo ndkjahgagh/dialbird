@@ -125,6 +125,13 @@ class PlatformShellRemediationTest {
             assertTrue(markerB.exists())
             host.shutdownJellyfinImageLoader()
             assertFalse("shutdownJellyfinImageLoader must purge Jellyfin disk cache", markerB.exists())
+
+            // Re-seed marker and verify host.shutdown() synchronously cleans Jellyfin cache before cancelling cleanupScope.
+            cacheDir.mkdirs()
+            val markerShutdown = File(cacheDir, "origin-shutdown.bin").apply { writeText("s") }
+            assertTrue(markerShutdown.exists())
+            host.shutdown()
+            assertFalse("shutdown must synchronously remove Jellyfin disk cache before cancelling cleanupScope", markerShutdown.exists())
         } finally {
             host.shutdown()
             tempRoot.deleteRecursively()
@@ -144,6 +151,9 @@ class PlatformShellRemediationTest {
             val target = File(tempDir, "backup.json")
             writeOwnerOnlyTextFile(target, """{"ok":true}""")
             assertEquals("""{"ok":true}""", target.readText(Charsets.UTF_8))
+            // Overwriting an existing file must truncate and preserve owner-only permissions.
+            writeOwnerOnlyTextFile(target, """{"v":2}""")
+            assertEquals("""{"v":2}""", target.readText(Charsets.UTF_8))
         } finally {
             tempDir.deleteRecursively()
         }

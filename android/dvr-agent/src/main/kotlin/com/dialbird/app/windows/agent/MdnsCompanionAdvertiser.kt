@@ -13,6 +13,7 @@ import java.net.NetworkInterface
 import java.net.StandardSocketOptions
 import java.util.Locale
 import java.util.concurrent.ThreadLocalRandom
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -38,6 +39,9 @@ class MdnsCompanionAdvertiser(
 
     @Volatile
     private var joinedInterfaces: List<NetworkInterface> = emptyList()
+
+    private val joinedByName = LinkedHashMap<String, NetworkInterface>()
+    private var joinedDefaultFallback = false
 
     @Volatile
     private var responderThread: Thread? = null
@@ -65,28 +69,7 @@ class MdnsCompanionAdvertiser(
         }
         socket = sock
 
-        val joined = ArrayList<NetworkInterface>()
-        runCatching {
-            val ifaces = NetworkInterface.getNetworkInterfaces().toList()
-            for (iface in ifaces) {
-                if (!isUsableLanInterface(iface) || !iface.supportsMulticast()) continue
-                val hasV4 = resolveIpv4ForInterface(iface) != null
-                if (!hasV4) continue
-                runCatching {
-                    sock.joinGroup(InetSocketAddress(mcastGroup, MDNS_PORT), iface)
-                    joined.add(iface)
-                }.onFailure { err ->
-                    System.err.println("MdnsCompanionAdvertiser failed to join multicast on ${iface.name}: ${err.message}")
-                }
-            }
-            if (joined.isEmpty()) {
-                @Suppress("DEPRECATION")
-                sock.joinGroup(mcastGroup)
-            }
-        }.onFailure { err ->
-            System.err.println("MdnsCompanionAdvertiser multicast group join failed: ${err.message}")
-        }
-        joinedInterfaces = joined.toList()
+        refreshJoinedInterfaces(sock, mcastGroup)
 
         responderThread = Thread {
             val buf = ByteArray(4096)
@@ -140,6 +123,9 @@ class MdnsCompanionAdvertiser(
             // Initial unsolicited announcement burst per RFC 6762 section 8.3, then periodic refresh.
             var burst = 0
             while (running.get() && !sock.isClosed) {
+                if (burst >= 2) {
+                    refreshJoinedInterfaces(sock, mcastGroup)
+                }
                 sendMulticastOnJoinedInterfaces(sock, mcastGroup, DEFAULT_TTL_SEC)
                 val sleepMs = if (burst < 2) {
                     burst++
@@ -147,10 +133,13 @@ class MdnsCompanionAdvertiser(
                 } else {
                     45_000L
                 }
-                val deadline = System.currentTimeMillis() + sleepMs
-                while (running.get() && System.currentTimeMillis() < deadline) {
+                val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(sleepMs)
+                while (running.get() && !sock.isClosed) {
+                    val remainingNs = deadlineNs - System.nanoTime()
+                    if (remainingNs <= 0L) break
+                    val chunkMs = minOf(500L, ((remainingNs + 999_999L) / 1_000_000L).coerceAtLeast(1L))
                     try {
-                        Thread.sleep(minOf(500L, (deadline - System.currentTimeMillis()).coerceAtLeast(1L)))
+                        Thread.sleep(chunkMs)
                     } catch (_: InterruptedException) {
                         break
                     }
@@ -160,6 +149,78 @@ class MdnsCompanionAdvertiser(
             isDaemon = true
             name = "dialbird-mdns-announcer"
             start()
+        }
+    }
+
+    /**
+     * Reconciles multicast group membership against current OS LAN interfaces: joins newly up LAN
+     * interfaces, refreshes interface address snapshots, and prunes down or removed interfaces.
+     */
+    internal fun refreshJoinedInterfaces(
+        sock: MulticastSocket,
+        mcastGroup: InetAddress,
+        interfacesOverride: List<NetworkInterface>? = null,
+    ) {
+        val currentIfaces = interfacesOverride ?: runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+        }.onFailure { err ->
+            System.err.println("MdnsCompanionAdvertiser interface enumeration failed: ${err.message}")
+        }.getOrNull() ?: return
+
+        val desiredByName = LinkedHashMap<String, NetworkInterface>()
+        for (iface in currentIfaces) {
+            val usable = runCatching {
+                isUsableLanInterface(iface) && iface.supportsMulticast() && resolveIpv4ForInterface(iface) != null
+            }.getOrDefault(false)
+            if (usable) {
+                desiredByName[iface.name] = iface
+            }
+        }
+
+        val groupSocketAddr = InetSocketAddress(mcastGroup, MDNS_PORT)
+        synchronized(sendLock) {
+            if (sock.isClosed) return
+
+            // Prune down or removed interfaces.
+            val staleNames = joinedByName.keys.filter { it !in desiredByName }
+            for (name in staleNames) {
+                val oldIface = joinedByName.remove(name) ?: continue
+                runCatching { sock.leaveGroup(groupSocketAddr, oldIface) }
+            }
+
+            // Join newly up interfaces and refresh snapshots for existing ones.
+            for ((name, iface) in desiredByName) {
+                if (name in joinedByName) {
+                    joinedByName[name] = iface
+                } else {
+                    runCatching {
+                        sock.joinGroup(groupSocketAddr, iface)
+                        joinedByName[name] = iface
+                    }.onFailure { err ->
+                        System.err.println("MdnsCompanionAdvertiser failed to join multicast on ${iface.name}: ${err.message}")
+                    }
+                }
+            }
+
+            if (joinedByName.isEmpty()) {
+                if (!joinedDefaultFallback) {
+                    runCatching {
+                        @Suppress("DEPRECATION")
+                        sock.joinGroup(mcastGroup)
+                        joinedDefaultFallback = true
+                    }.onFailure { err ->
+                        System.err.println("MdnsCompanionAdvertiser multicast group join failed: ${err.message}")
+                    }
+                }
+            } else if (joinedDefaultFallback) {
+                runCatching {
+                    @Suppress("DEPRECATION")
+                    sock.leaveGroup(mcastGroup)
+                }
+                joinedDefaultFallback = false
+            }
+
+            joinedInterfaces = joinedByName.values.toList()
         }
     }
 
@@ -336,7 +397,11 @@ class MdnsCompanionAdvertiser(
         runCatching { resp?.join(SHUTDOWN_JOIN_MS) }
         announcerThread = null
         responderThread = null
-        joinedInterfaces = emptyList()
+        synchronized(sendLock) {
+            joinedByName.clear()
+            joinedDefaultFallback = false
+            joinedInterfaces = emptyList()
+        }
     }
 
     internal fun shouldRespondToQuestions(questions: List<DnsQuestion>): Boolean {

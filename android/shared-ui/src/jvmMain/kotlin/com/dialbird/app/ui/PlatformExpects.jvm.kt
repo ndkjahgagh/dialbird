@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -35,7 +36,9 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.stringResource
 import java.io.File
 import java.io.FilenameFilter
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.AclEntry
 import java.nio.file.attribute.AclEntryPermission
 import java.nio.file.attribute.AclEntryType
@@ -93,8 +96,10 @@ actual fun PlatformBackHandler(enabled: Boolean, onBack: () -> Unit) {
     val registry = LocalJvmBackRegistry.current ?: return
     val latestOnBack by rememberUpdatedState(onBack)
     val entry = remember { JvmBackEntry(enabled) { latestOnBack() } }
-    entry.enabled = enabled
-    entry.onBack = { latestOnBack() }
+    SideEffect {
+        entry.enabled = enabled
+        entry.onBack = { latestOnBack() }
+    }
     DisposableEffect(registry, entry) {
         registry.register(entry)
         onDispose { registry.unregister(entry) }
@@ -112,12 +117,14 @@ actual fun ProvidePlatformBackHost(content: @Composable () -> Unit) {
     }
 }
 
+private class JvmBackArmState(var armed: Boolean = false)
+
 actual fun Modifier.dialbirdPlatformBackDispatch(): Modifier = composed {
     val registry = LocalJvmBackRegistry.current
     if (registry == null) {
         this
     } else {
-        var backArmed by remember { mutableStateOf(false) }
+        val backArmState = remember { JvmBackArmState() }
         onPreviewKeyEvent { ev ->
             observeJvmKeyUp(ev)
             if (!ev.isBackOrEscapeKey()) return@onPreviewKeyEvent false
@@ -125,16 +132,16 @@ actual fun Modifier.dialbirdPlatformBackDispatch(): Modifier = composed {
             when (ev.type) {
                 KeyEventType.KeyDown -> {
                     if (registry.hasEnabled()) {
-                        if (repeatCount == 0) backArmed = true
+                        if (repeatCount == 0) backArmState.armed = true
                         true
                     } else {
-                        backArmed = false
+                        backArmState.armed = false
                         false
                     }
                 }
                 KeyEventType.KeyUp -> {
-                    val shouldDispatch = backArmed
-                    backArmed = false
+                    val shouldDispatch = backArmState.armed
+                    backArmState.armed = false
                     if (shouldDispatch && !ev.dialbirdIsCanceled) {
                         registry.dispatchBack()
                     } else {
@@ -321,43 +328,76 @@ internal fun mimeTypesToAllowedExtensions(mimeTypes: Array<String>): Set<String>
     return exts.takeIf { it.isNotEmpty() }
 }
 
-internal fun writeOwnerOnlyTextFile(target: File, content: String) {
-    val path = target.toPath()
-    target.writeText(content, Charsets.UTF_8)
+private fun restrictNonPosixOwnerOnly(path: java.nio.file.Path, target: File) {
     runCatching {
-        Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"))
-    }.onFailure {
-        runCatching {
-            val aclView = Files.getFileAttributeView(path, AclFileAttributeView::class.java)
-            if (aclView != null) {
-                val owner = Files.getOwner(path)
-                val ownerEntry = AclEntry.newBuilder()
-                    .setType(AclEntryType.ALLOW)
-                    .setPrincipal(owner)
-                    .setPermissions(
-                        AclEntryPermission.READ_DATA,
-                        AclEntryPermission.WRITE_DATA,
-                        AclEntryPermission.APPEND_DATA,
-                        AclEntryPermission.READ_NAMED_ATTRS,
-                        AclEntryPermission.WRITE_NAMED_ATTRS,
-                        AclEntryPermission.READ_ATTRIBUTES,
-                        AclEntryPermission.WRITE_ATTRIBUTES,
-                        AclEntryPermission.DELETE,
-                        AclEntryPermission.READ_ACL,
-                        AclEntryPermission.WRITE_ACL,
-                        AclEntryPermission.SYNCHRONIZE,
-                    )
-                    .build()
-                aclView.acl = listOf(ownerEntry)
-            }
-        }
-        runCatching {
-            target.setReadable(false, false)
-            target.setWritable(false, false)
-            target.setReadable(true, true)
-            target.setWritable(true, true)
+        val aclView = Files.getFileAttributeView(path, AclFileAttributeView::class.java)
+        if (aclView != null) {
+            val owner = Files.getOwner(path)
+            val ownerEntry = AclEntry.newBuilder()
+                .setType(AclEntryType.ALLOW)
+                .setPrincipal(owner)
+                .setPermissions(
+                    AclEntryPermission.READ_DATA,
+                    AclEntryPermission.WRITE_DATA,
+                    AclEntryPermission.APPEND_DATA,
+                    AclEntryPermission.READ_NAMED_ATTRS,
+                    AclEntryPermission.WRITE_NAMED_ATTRS,
+                    AclEntryPermission.READ_ATTRIBUTES,
+                    AclEntryPermission.WRITE_ATTRIBUTES,
+                    AclEntryPermission.DELETE,
+                    AclEntryPermission.READ_ACL,
+                    AclEntryPermission.WRITE_ACL,
+                    AclEntryPermission.SYNCHRONIZE,
+                )
+                .build()
+            aclView.acl = listOf(ownerEntry)
         }
     }
+    runCatching {
+        target.setReadable(false, false)
+        target.setWritable(false, false)
+        target.setReadable(true, true)
+        target.setWritable(true, true)
+    }
+}
+
+internal fun writeOwnerOnlyTextFile(target: File, content: String) {
+    val path = target.toPath()
+    val absParent = path.toAbsolutePath().parent
+    if (absParent != null && !Files.exists(absParent)) {
+        Files.createDirectories(absParent)
+    }
+    val ownerOnlyPosix = PosixFilePermissions.fromString("rw-------")
+    val posixSupported = runCatching {
+        val storeAnchor = absParent ?: path.toAbsolutePath()
+        Files.getFileStore(storeAnchor).supportsFileAttributeView("posix")
+    }.getOrDefault(false)
+
+    val bytes = content.toByteArray(Charsets.UTF_8)
+    if (posixSupported) {
+        // Atomically create with 0600 permissions before writing any content (no TOCTOU window).
+        if (!Files.exists(path)) {
+            try {
+                Files.createFile(path, PosixFilePermissions.asFileAttribute(ownerOnlyPosix))
+            } catch (_: FileAlreadyExistsException) {
+                // Concurrent creation: harden below before writing any bytes.
+            }
+        }
+        Files.setPosixFilePermissions(path, ownerOnlyPosix)
+        Files.write(path, bytes, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)
+        return
+    }
+
+    // Non-POSIX (e.g., Windows NTFS): create empty file and lock ACLs BEFORE writing content.
+    if (!Files.exists(path)) {
+        try {
+            Files.createFile(path)
+        } catch (_: FileAlreadyExistsException) {
+            // File already exists; restrict ACL before truncating and writing.
+        }
+    }
+    restrictNonPosixOwnerOnly(path, target)
+    Files.write(path, bytes, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)
 }
 
 private suspend fun chooseDocument(

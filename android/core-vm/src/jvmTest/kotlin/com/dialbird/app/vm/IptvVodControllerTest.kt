@@ -4,6 +4,7 @@ import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.IptvVodUiState
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
+import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.SourceSecrets
@@ -194,6 +195,30 @@ class IptvVodControllerTest {
         assertTrue(e.ui.value.iptvVodEnabled)
         assertEquals(vodState, e.ui.value.iptvVod)
         assertEquals(NavSection.VOD_LIBRARY, e.ui.value.activeSection)
+    }
+
+    @Test fun disablingLastEnabledModuleRestoresIptvLiveViaEnsureValidSelection() = runTest(dispatcher) {
+        val e = env(
+            enabled = true,
+            activeSection = NavSection.VOD_LIBRARY,
+        )
+        e.ui.update {
+            it.copy(
+                enabledModules = EnabledAppModules(
+                    iptvLive = false,
+                    sportsHub = false,
+                    dvrRecordings = false,
+                    iptvVod = true,
+                    plex = false,
+                    jellyfin = false,
+                ),
+            )
+        }
+        e.vod.setIptvVodEnabled(false)
+        assertFalse(e.ui.value.iptvVodEnabled)
+        assertFalse(e.ui.value.enabledModules.iptvVod)
+        assertTrue(e.ui.value.enabledModules.iptvLive)
+        assertEquals(NavSection.TV_GUIDE, e.ui.value.activeSection)
     }
 
     // ---- source / kind / categories ----

@@ -2,6 +2,7 @@ package com.dialbird.app.store
 
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.DialbirdStore
+import com.dialbird.app.IptvVodUiState
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.mapping.CountryChannelFilter
@@ -195,6 +196,7 @@ internal class SettingsCoordinator(
                 enabledModules = normalized,
                 modulesConfigured = true,
                 iptvVodEnabled = normalized.iptvVod,
+                iptvVod = if (normalized.iptvVod) cur.iptvVod else IptvVodUiState(),
             )
             val showVod = provisionallyUpdated.showOnDemandTab
             val nextSection = DialbirdStore.resolveEnabledSection(cur.activeSection, normalized, showOnDemandTab = showVod)
@@ -231,6 +233,7 @@ internal class SettingsCoordinator(
             store.jobs.cancel(JOB_GUIDE_HEALTH)
             store.jobs.cancel(JOB_REPLAY_GUIDE_LOAD)
             store.jobs.cancel(JOB_RECLASSIFY)
+            store.uxPersonalization.cancelFollowedEvaluation()
             store.uxPersonalization.dismissCatchupDiagnostics()
             store.jobs.cancel(JOB_TV_HOME_SYNC)
             store.jobs.cancel(JOB_TV_HOME_WATCH_NEXT)
@@ -346,7 +349,8 @@ internal class SettingsCoordinator(
 
     fun applyLiveAvEngineSettingsIfOpen() {
         val st = store.uiStateHolder.value
-        if (store.playbackEngine.hasSlot(0)) {
+        val slot0 = store.playbackEngine.slots.value[0]
+        if (store.playbackEngine.hasSlot(0) && slot0?.isMultiView != true) {
             val activeCh = st.singlePlayer.activeChannelId.takeIf { it.isNotEmpty() }
                 ?: st.guidePreviewChannelId
             store.playbackEngine.applyLiveSettings(
@@ -356,12 +360,13 @@ internal class SettingsCoordinator(
             )
         }
         val mvChannels = st.multiView.tileChannels
+        val mvTileCount = mvChannels.size.coerceIn(1, 4)
         for ((slotId, slotState) in store.playbackEngine.slots.value) {
-            if (slotId == 0 || !slotState.isMultiView) continue
+            if (!slotState.isMultiView) continue
             val chId = slotState.channelId.takeIf { it.isNotEmpty() } ?: mvChannels.getOrNull(slotId)?.channelId
             store.playbackEngine.applyLiveSettings(
                 slotId = slotId,
-                config = store.currentEngineConfig(chId),
+                config = store.currentEngineConfig(chId).copy(multiViewTileCount = mvTileCount),
                 aspectMode = VideoAspectMode.FIT,
             )
         }

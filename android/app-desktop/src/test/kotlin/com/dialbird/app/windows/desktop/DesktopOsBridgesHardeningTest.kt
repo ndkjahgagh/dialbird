@@ -826,6 +826,51 @@ class DesktopOsBridgesHardeningTest {
                 commandRunner = { _, _ -> null },
             ),
         )
+
+        // DSK-07: poll interval is 5s on Windows (in-process registry) and 30s on Linux/macOS (subprocess).
+        assertEquals(5_000L, DesktopOsDarkModeMonitor.pollIntervalMs(DesktopOs.WINDOWS))
+        assertEquals(30_000L, DesktopOsDarkModeMonitor.pollIntervalMs(DesktopOs.LINUX))
+        assertEquals(30_000L, DesktopOsDarkModeMonitor.pollIntervalMs(DesktopOs.MACOS))
+
+        // DSK-07: missing binaries (ENOENT / error=2) are cached for the process session; transient errors are not.
+        DesktopOsDarkModeMonitor.clearMissingExecutablesCacheForTest()
+        try {
+            val missingCalls = AtomicInteger(0)
+            repeat(3) {
+                assertNull(
+                    DesktopOsDarkModeMonitor.runBoundedCommandWithStarter(
+                        command = listOf("dialbird-missing-probe-bin", "--test"),
+                        timeoutMs = 500L,
+                    ) {
+                        missingCalls.incrementAndGet()
+                        throw IOException("Cannot run program \"dialbird-missing-probe-bin\": error=2, No such file or directory")
+                    },
+                )
+            }
+            assertEquals("Missing binary must only be probed once per session", 1, missingCalls.get())
+
+            val transientCalls = AtomicInteger(0)
+            repeat(2) {
+                assertNull(
+                    DesktopOsDarkModeMonitor.runBoundedCommandWithStarter(
+                        command = listOf("dialbird-transient-probe-bin", "--test"),
+                        timeoutMs = 500L,
+                    ) {
+                        transientCalls.incrementAndGet()
+                        throw IOException("Cannot run program \"dialbird-transient-probe-bin\": error=24, Too many open files")
+                    },
+                )
+            }
+            assertEquals("Transient IOException must not permanently blacklist binary", 2, transientCalls.get())
+        } finally {
+            DesktopOsDarkModeMonitor.clearMissingExecutablesCacheForTest()
+        }
+
+        // DSK-06: AFR video FPS quantization stabilizes sub-0.01 jitter without losing NTSC/cinema matching.
+        assertEquals(23.98f, DesktopMainWindowPolicies.quantizeAfrFps(23.976023f), 0.0001f)
+        assertEquals(23.98f, DesktopMainWindowPolicies.quantizeAfrFps(23.979f), 0.0001f)
+        assertEquals(59.94f, DesktopMainWindowPolicies.quantizeAfrFps(59.941f), 0.0001f)
+        assertEquals(0f, DesktopMainWindowPolicies.quantizeAfrFps(Float.NaN), 0.0001f)
     }
 
     // ==================== VP1-DSK-17 & VP3-DSK-04: AFR Cache Invalidation & Shared MONITORINFOEXW ====================

@@ -175,9 +175,14 @@ internal class FollowAndWatchlistDelegate(
         evaluateFollowedProgrammesAsync()
     }
 
+    fun cancelFollowedEvaluation() {
+        followedEvalJob?.cancel()
+        followedEvalJob = null
+    }
+
     fun evaluateFollowedProgrammesAsync() {
         if (ctx.ui.value.followedProgrammes.isEmpty()) {
-            followedEvalJob?.cancel()
+            cancelFollowedEvaluation()
             ctx.ui.update {
                 if (it.upcomingFollowedMatches.isEmpty()) it else it.copy(upcomingFollowedMatches = emptyList())
             }
@@ -194,32 +199,107 @@ internal class FollowAndWatchlistDelegate(
         nowEpochSec: Long = ctx.nowMs() / 1000L,
     ): List<FollowedProgrammeMatch> {
         val st = ctx.ui.value
-        val effectiveRules = ParentalGate.effectiveRules(st.effectiveParentRules, st.activeProfile)
+        val expectedProfileId = st.activeProfile.id
+        val expectedParentRules = st.effectiveParentRules
+        val effectiveRules = ParentalGate.effectiveRules(expectedParentRules, st.activeProfile)
         val rules = st.followedProgrammes.filterNot { it.deleted }
         if (rules.isEmpty() || !st.enabledModules.iptvLive) {
             withContext(ctx.mainImmediate) {
-                ctx.ui.update {
-                    if (it.upcomingFollowedMatches.isEmpty()) it else it.copy(upcomingFollowedMatches = emptyList())
+                ctx.ui.update { cur ->
+                    if (cur.activeProfile.id != expectedProfileId || cur.effectiveParentRules != expectedParentRules) {
+                        cur
+                    } else if (cur.upcomingFollowedMatches.isEmpty()) {
+                        cur
+                    } else {
+                        cur.copy(upcomingFollowedMatches = emptyList())
+                    }
+                }
+            }
+            return emptyList()
+        }
+        val globalRules = ArrayList<FollowedProgrammeRule>()
+        val rulesByChannelLower = HashMap<String, MutableList<FollowedProgrammeRule>>()
+        for (rule in rules) {
+            if (rule.titleQuery.isBlank()) continue
+            val ruleChan = rule.channelId?.trim()?.takeIf { it.isNotEmpty() }
+            if (ruleChan == null) {
+                globalRules.add(rule)
+            } else {
+                rulesByChannelLower.getOrPut(ruleChan.lowercase()) { ArrayList(2) }.add(rule)
+            }
+        }
+        if (globalRules.isEmpty() && rulesByChannelLower.isEmpty()) {
+            withContext(ctx.mainImmediate) {
+                ctx.ui.update { cur ->
+                    if (cur.activeProfile.id != expectedProfileId || cur.effectiveParentRules != expectedParentRules) {
+                        cur
+                    } else if (cur.upcomingFollowedMatches.isEmpty()) {
+                        cur
+                    } else {
+                        cur.copy(upcomingFollowedMatches = emptyList())
+                    }
                 }
             }
             return emptyList()
         }
         val channelsById = st.allEnabledChannels.associateBy { it.channelId }
+        val allowsChannel = ctx.host.compileChannelPredicate(effectiveRules, st.channelPrefs)
         val matches = ArrayList<FollowedProgrammeMatch>()
         val seenMatches = HashSet<String>()
+        var recordingsByChannel: MutableMap<String, MutableList<Recording>>? = null
+        suspend fun loadRecordingsByChannel(): MutableMap<String, MutableList<Recording>> {
+            recordingsByChannel?.let { return it }
+            val dbRecs = withContext(ctx.ioDispatcher) {
+                runSuspendCatching { ctx.db.recordingDao().getAll() }.getOrDefault(emptyList())
+            }
+            val grouped = HashMap<String, MutableList<Recording>>()
+            val seenIds = HashSet<String>(dbRecs.size + st.recordings.size)
+            for (rec in dbRecs) {
+                if (seenIds.add(rec.id)) {
+                    grouped.getOrPut(rec.channelId) { ArrayList(2) }.add(rec)
+                }
+            }
+            for (rec in st.recordings) {
+                if (seenIds.add(rec.id)) {
+                    grouped.getOrPut(rec.channelId) { ArrayList(2) }.add(rec)
+                }
+            }
+            recordingsByChannel = grouped
+            return grouped
+        }
+        fun isDuplicateRecording(rec: Recording, targetStartMs: Long): Boolean =
+            (rec.status == Recording.SCHEDULED ||
+                rec.status == Recording.ACTIVE ||
+                rec.status == Recording.COMPLETE ||
+                rec.status == Recording.PARTIAL) &&
+                abs(rec.startMs - targetStartMs) <= 15L * 60_000L
+        fun isSessionStillCurrent(): Boolean {
+            val cur = ctx.ui.value
+            return cur.activeProfile.id == expectedProfileId &&
+                cur.effectiveParentRules == expectedParentRules &&
+                cur.enabledModules.iptvLive
+        }
         for ((chId, progs) in programsByChannel) {
+            if (!isSessionStillCurrent()) return emptyList()
+            val chSpecificRules = rulesByChannelLower[chId.trim().lowercase()]
+            if (globalRules.isEmpty() && chSpecificRules.isNullOrEmpty()) continue
             val ch = channelsById[chId] ?: continue
-            if (!ctx.host.allowsChannelWithPrefs(ch, effectiveRules, st.channelPrefs)) continue
+            if (!allowsChannel(ch)) continue
             val chTitle = ctx.host.resolveDisplayChannelTitle(ch, st)
+            val candidateRules = when {
+                chSpecificRules.isNullOrEmpty() -> globalRules
+                globalRules.isEmpty() -> chSpecificRules
+                else -> globalRules + chSpecificRules
+            }
             for (prog in progs) {
                 if (prog.endEpochSec <= nowEpochSec) continue
-                for (rule in rules) {
+                for (rule in candidateRules) {
                     if (!UxPreferencesStore.matchesFollowedProgramme(rule, prog.title, chId)) continue
                     val dedupKey = "${rule.id}|$chId|${prog.providerStartEpochSec()}"
                     if (!seenMatches.add(dedupKey)) continue
                     val leadSec = rule.notifyBeforeMinutes.coerceIn(0, 120) * 60L
                     val inNotifyWindow = prog.startEpochSec <= nowEpochSec + leadSec
-                    val shouldNotify = rule.notifyEnabled && inNotifyWindow && synchronized(followedDedupLock) {
+                    val shouldNotify = rule.notifyEnabled && inNotifyWindow && isSessionStillCurrent() && synchronized(followedDedupLock) {
                         addBoundedDedupKey(notifiedFollowedKeys, dedupKey)
                     }
                     if (shouldNotify) {
@@ -230,40 +310,50 @@ internal class FollowAndWatchlistDelegate(
                         ControllerAccessPolicy.allowsDvrMutation(st) &&
                         !effectiveRules.restricted &&
                         prog.endEpochSec > nowEpochSec + 60L &&
+                        isSessionStillCurrent() &&
                         synchronized(followedDedupLock) {
                             dedupKey !in scheduledFollowedDvrKeys && inFlightFollowedDvrKeys.add(dedupKey)
                         }
                     if (canAttemptDvr) {
-                        scheduledDvr = try {
-                            ctx.host.scheduleFollowedProgrammeRecording(
-                                channel = ch,
-                                title = prog.title,
-                                startEpochSec = prog.startEpochSec,
-                                endEpochSec = prog.endEpochSec,
-                            )
+                        var confirmedDuplicate = false
+                        try {
+                            val rawCh = ctx.host.resolveAuthoritativeChannel(ch)
+                            val grouped = loadRecordingsByChannel()
+                            val existingForChannel = buildList {
+                                grouped[rawCh.channelId]?.let(::addAll)
+                                if (chId != rawCh.channelId) grouped[chId]?.let(::addAll)
+                            }
+                            val targetStartMs = prog.startEpochSec * 1000L
+                            confirmedDuplicate = existingForChannel.any { isDuplicateRecording(it, targetStartMs) }
+                            if (!confirmedDuplicate && isSessionStillCurrent()) {
+                                scheduledDvr = ctx.host.scheduleFollowedProgrammeRecording(
+                                    channel = ch,
+                                    title = prog.title,
+                                    startEpochSec = prog.startEpochSec,
+                                    endEpochSec = prog.endEpochSec,
+                                    existingRecordings = existingForChannel,
+                                )
+                                if (scheduledDvr) {
+                                    grouped.getOrPut(rawCh.channelId) { ArrayList(2) }.add(
+                                        Recording(
+                                            id = "scheduled:$dedupKey",
+                                            channelId = rawCh.channelId,
+                                            sourceId = rawCh.sourceId,
+                                            channelTitle = ch.title,
+                                            groupKey = rawCh.bucket,
+                                            feedKey = rawCh.canonicalKey,
+                                            title = prog.title,
+                                            startMs = targetStartMs,
+                                            endMs = maxOf(prog.endEpochSec, prog.startEpochSec + 60L) * 1000L,
+                                            status = Recording.SCHEDULED,
+                                        ),
+                                    )
+                                }
+                            }
                         } finally {
                             synchronized(followedDedupLock) {
                                 inFlightFollowedDvrKeys.remove(dedupKey)
                             }
-                        }
-                        val confirmedDuplicate = if (scheduledDvr) {
-                            false
-                        } else {
-                            val targetStartMs = prog.startEpochSec * 1000L
-                            val matchesExisting: (Recording) -> Boolean = { rec ->
-                                rec.channelId == chId &&
-                                    (rec.status == Recording.SCHEDULED ||
-                                        rec.status == Recording.ACTIVE ||
-                                        rec.status == Recording.COMPLETE ||
-                                        rec.status == Recording.PARTIAL) &&
-                                    abs(rec.startMs - targetStartMs) <= 15L * 60_000L
-                            }
-                            st.recordings.any(matchesExisting) ||
-                                withContext(ctx.ioDispatcher) {
-                                    runSuspendCatching { ctx.db.recordingDao().getAll() }
-                                        .getOrDefault(emptyList())
-                                        .any(matchesExisting)
-                                }
                         }
                         if (scheduledDvr || confirmedDuplicate) {
                             synchronized(followedDedupLock) {
@@ -288,14 +378,22 @@ internal class FollowAndWatchlistDelegate(
         }
         val sortedMatches = matches.sortedBy { it.startEpochSec }
         withContext(ctx.mainImmediate) {
-            ctx.ui.update { it.copy(upcomingFollowedMatches = sortedMatches) }
+            ctx.ui.update { cur ->
+                if (cur.activeProfile.id != expectedProfileId ||
+                    cur.effectiveParentRules != expectedParentRules ||
+                    !cur.enabledModules.iptvLive
+                ) {
+                    cur
+                } else {
+                    cur.copy(upcomingFollowedMatches = sortedMatches)
+                }
+            }
         }
         return sortedMatches
     }
 
     fun onCleared() {
-        followedEvalJob?.cancel()
-        followedEvalJob = null
+        cancelFollowedEvaluation()
     }
 
     private fun addBoundedDedupKey(

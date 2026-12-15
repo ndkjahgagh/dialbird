@@ -209,9 +209,10 @@ class WindowsDisplayHdrController(
     /** Non-blocking coalesced variant for `libmpv` stop/detach/release calls. */
     fun onSlotStoppedOrReleasedAsync(slotId: Int) {
         if (closed.get()) return
-        synchronized(stateLock) {
-            activeSlotHdr.remove(slotId)
+        val skipReconcile = synchronized(stateLock) {
+            activeSlotHdr.remove(slotId) == null && !toggledToHdrByDialbird
         }
+        if (skipReconcile) return
         scheduleCoalescedAsyncReconcile()
     }
 
@@ -249,6 +250,12 @@ class WindowsDisplayHdrController(
             unregisterShutdownHookLocked()
         }
     }
+
+    internal val hasAsyncExecutorForTest: Boolean
+        get() = synchronized(executorLock) { asyncExecutor != null }
+
+    internal val isClosedForTest: Boolean
+        get() = closed.get()
 
     internal fun awaitPendingAsyncForTest(timeoutMs: Long = 5_000L): Boolean {
         val exec = synchronized(executorLock) { asyncExecutor } ?: return true

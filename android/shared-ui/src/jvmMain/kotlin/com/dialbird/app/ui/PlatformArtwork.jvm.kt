@@ -35,6 +35,15 @@ open class JvmPlatformArtworkHost(
     @Volatile
     private var jellyfinOriginRef: HttpUrl? = null
 
+    @Volatile
+    private var jellyfinCacheDirRef: File? = null
+
+    private var jellyfinCacheGeneration: Long = 0L
+
+    private companion object {
+        const val JELLYFIN_CACHE_DIR_NAME = "jellyfin_image_cache_v2"
+    }
+
     private fun baseCacheRoot(): File {
         cacheRootDir?.let { return it }
         val osName = System.getProperty("os.name").orEmpty().lowercase()
@@ -59,21 +68,38 @@ open class JvmPlatformArtworkHost(
         return File(System.getProperty("java.io.tmpdir", "."), "dialbird_jvm_cache_$userTag")
     }
 
-    private fun purgeDirectoryAsync(dir: File) {
-        if (!dir.exists()) return
-        val parent = dir.parentFile ?: return
+    private fun purgeDirectoryAsync(dir: File): Boolean {
+        if (!dir.exists()) return true
+        val parent = dir.parentFile ?: return false
         val staged = File(parent, "${dir.name}_purge_${System.nanoTime()}")
-        val targetToDelete = if (dir.renameTo(staged)) staged else dir
+        val renamed = dir.renameTo(staged)
+        val targetToDelete = if (renamed) staged else dir
         cleanupScope.launch {
             runCatching { targetToDelete.deleteRecursively() }
         }
+        return renamed
     }
 
-    private fun sweepStalePurgeDirsAsync(base: File) {
+    private fun deleteDirectorySyncBestEffort(dir: File) {
+        if (!dir.exists()) return
+        val parent = dir.parentFile
+        val targetToDelete = if (parent != null) {
+            val staged = File(parent, "${dir.name}_purge_${System.nanoTime()}")
+            if (dir.renameTo(staged)) staged else dir
+        } else {
+            dir
+        }
+        runCatching { targetToDelete.deleteRecursively() }
+    }
+
+    private fun sweepStalePurgeDirsAsync(base: File, keepDirName: String? = null) {
         cleanupScope.launch {
             runCatching {
                 base.listFiles()?.forEach { child ->
-                    if (child.name.startsWith("jellyfin_image_cache_v2_purge_")) {
+                    if (child.name == keepDirName) return@forEach
+                    if (child.name.startsWith("${JELLYFIN_CACHE_DIR_NAME}_purge_") ||
+                        child.name.startsWith("${JELLYFIN_CACHE_DIR_NAME}_g")
+                    ) {
                         runCatching { child.deleteRecursively() }
                     }
                 }
@@ -128,13 +154,27 @@ open class JvmPlatformArtworkHost(
                 return lockedCur
             }
             val baseRoot = baseCacheRoot()
-            val cacheDir = File(baseRoot, "jellyfin_image_cache_v2")
-            if (lockedCur != null) {
+            val defaultCacheDir = File(baseRoot, JELLYFIN_CACHE_DIR_NAME)
+            val previousCacheDir = jellyfinCacheDirRef ?: defaultCacheDir
+            val cacheDir = if (lockedCur != null) {
                 runCatching { lockedCur.memoryCache?.clear() }
                 runCatching { lockedCur.shutdown() }
-                purgeDirectoryAsync(cacheDir)
+                val previousMovedAway = purgeDirectoryAsync(previousCacheDir)
+                val defaultMovedAway = if (previousCacheDir != defaultCacheDir) {
+                    purgeDirectoryAsync(defaultCacheDir)
+                } else {
+                    previousMovedAway
+                }
+                // Only reuse defaultCacheDir if it was cleanly renamed away so async deletion
+                // never races with the new DiskCache; otherwise allocate a unique generation dir.
+                if (defaultMovedAway && !defaultCacheDir.exists()) {
+                    defaultCacheDir
+                } else {
+                    File(baseRoot, "${JELLYFIN_CACHE_DIR_NAME}_g${++jellyfinCacheGeneration}_${System.nanoTime()}")
+                }
             } else {
-                sweepStalePurgeDirsAsync(baseRoot)
+                sweepStalePurgeDirsAsync(baseRoot, keepDirName = defaultCacheDir.name)
+                defaultCacheDir
             }
             val created = ImageLoader.Builder(PlatformContext.INSTANCE)
                 .components {
@@ -158,6 +198,7 @@ open class JvmPlatformArtworkHost(
                 .build()
             jellyfinLoaderRef = created
             jellyfinOriginRef = allowedOrigin
+            jellyfinCacheDirRef = cacheDir
             return created
         }
     }
@@ -183,20 +224,43 @@ open class JvmPlatformArtworkHost(
     }
 
     fun shutdownJellyfinImageLoader() {
+        shutdownJellyfinImageLoader(syncCleanup = false)
+    }
+
+    private fun shutdownJellyfinImageLoader(syncCleanup: Boolean) {
         synchronized(cacheLock) {
             val cur = jellyfinLoaderRef
+            val activeDir = jellyfinCacheDirRef
             jellyfinLoaderRef = null
             jellyfinOriginRef = null
+            jellyfinCacheDirRef = null
             if (cur != null) {
                 runCatching { cur.memoryCache?.clear() }
                 runCatching { cur.shutdown() }
             }
-            purgeDirectoryAsync(File(baseCacheRoot(), "jellyfin_image_cache_v2"))
+            val baseRoot = baseCacheRoot()
+            val defaultDir = File(baseRoot, JELLYFIN_CACHE_DIR_NAME)
+            if (syncCleanup) {
+                if (activeDir != null) deleteDirectorySyncBestEffort(activeDir)
+                if (activeDir == null || activeDir != defaultDir) deleteDirectorySyncBestEffort(defaultDir)
+                runCatching {
+                    baseRoot.listFiles()?.forEach { child ->
+                        if (child.name.startsWith("${JELLYFIN_CACHE_DIR_NAME}_purge_") ||
+                            child.name.startsWith("${JELLYFIN_CACHE_DIR_NAME}_g")
+                        ) {
+                            runCatching { child.deleteRecursively() }
+                        }
+                    }
+                }
+            } else {
+                if (activeDir != null) purgeDirectoryAsync(activeDir)
+                if (activeDir == null || activeDir != defaultDir) purgeDirectoryAsync(defaultDir)
+            }
         }
     }
 
     fun shutdown() {
-        shutdownJellyfinImageLoader()
+        shutdownJellyfinImageLoader(syncCleanup = true)
         synchronized(cacheLock) {
             val cur = defaultLoaderRef
             defaultLoaderRef = null

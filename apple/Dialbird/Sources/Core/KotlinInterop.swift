@@ -3,23 +3,18 @@ import DialbirdCore
 
 extension Data {
     init(kotlinByteArray: KotlinByteArray) {
-        let count = Int(kotlinByteArray.size)
-        var bytes = [UInt8](repeating: 0, count: max(0, count))
-        for i in 0..<count {
-            bytes[i] = UInt8(bitPattern: kotlinByteArray.get(index: Int32(i)))
+        if kotlinByteArray.size <= 0 {
+            self.init()
+            return
         }
-        self.init(bytes)
+        self = AppleByteBridge.shared.toNSData(bytes: kotlinByteArray)
     }
 
     func toKotlinByteArray() -> KotlinByteArray {
-        let arr = KotlinByteArray(size: Int32(count))
-        withUnsafeBytes { raw in
-            guard let ptr = raw.bindMemory(to: Int8.self).baseAddress else { return }
-            for i in 0..<count {
-                arr.set(index: Int32(i), value: ptr[i])
-            }
+        if isEmpty {
+            return KotlinByteArray(size: 0)
         }
-        return arr
+        return AppleByteBridge.shared.fromNSData(data: self)
     }
 }
 

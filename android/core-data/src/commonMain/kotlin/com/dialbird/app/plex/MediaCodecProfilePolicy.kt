@@ -187,7 +187,7 @@ internal object MediaCodecProfilePolicy {
             out.add("mhm1")
         }
         if (deviceCapabilities?.supportsSpatializer == true ||
-            "iamf" in deviceCapabilities?.passthroughAudioCodecs.orEmpty()
+            "iamf" in effectivePassthrough
         ) {
             out.add("iamf")
         }

@@ -96,7 +96,6 @@ actual fun PlatformDialogWindowEffect(
     immersiveBars: Boolean,
 ) {
     val window = (LocalView.current.parent as? DialogWindowProvider)?.window
-    val currentKeepScreenOn by rememberUpdatedState(keepScreenOn)
     DisposableEffect(window, secure, immersiveBars) {
         if (window != null) {
             if (secure) {
@@ -118,17 +117,15 @@ actual fun PlatformDialogWindowEffect(
                     WindowCompat.getInsetsController(window, window.decorView)
                         .show(WindowInsetsCompat.Type.systemBars())
                 }
-                if (currentKeepScreenOn) {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                }
             }
         }
     }
-    LaunchedEffect(window, keepScreenOn) {
-        if (window != null) {
-            if (keepScreenOn) {
-                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            } else {
+    DisposableEffect(window, keepScreenOn) {
+        if (window != null && keepScreenOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            if (window != null && keepScreenOn) {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
         }

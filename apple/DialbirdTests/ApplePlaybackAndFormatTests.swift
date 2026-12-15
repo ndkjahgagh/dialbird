@@ -75,6 +75,25 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             ),
             "AVPlayer"
         )
+        // Audio boost (>100%) routes HLS streams to libmpv whenever available since AVPlayer.volume caps at 1.0 (M3).
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.resolveBackendName(
+                forUrlString: "https://cdn.example.com/live/stream.m3u8",
+                preference: .auto,
+                hasLibmpv: true,
+                requiresAudioBoost: true
+            ),
+            "libmpv"
+        )
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.resolveBackendName(
+                forUrlString: "https://cdn.example.com/live/stream.m3u8",
+                preference: .auto,
+                hasLibmpv: false,
+                requiresAudioBoost: true
+            ),
+            "AVPlayer"
+        )
 
         let engine = ApplePlaybackEngine()
         let cfg = PlayerEngineConfig(

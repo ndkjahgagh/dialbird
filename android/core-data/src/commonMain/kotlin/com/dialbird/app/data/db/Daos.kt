@@ -184,8 +184,14 @@ interface ChannelDao {
     @Query("DELETE FROM channels WHERE sourceId = :sourceId AND visibility = 'import_fallback'")
     suspend fun discardFallback(sourceId: String)
 
+    @Query("DELETE FROM channels_staging WHERE sourceId = :sourceId AND visibility = 'import_fallback'")
+    suspend fun discardStagingFallback(sourceId: String)
+
     @Query("UPDATE channels SET visibility = 'visible', bucket = rawGroup WHERE sourceId = :sourceId")
     suspend fun keepOriginalGroups(sourceId: String): Int
+
+    @Query("UPDATE channels_staging SET visibility = 'visible', bucket = rawGroup WHERE sourceId = :sourceId")
+    suspend fun keepStagingOriginalGroups(sourceId: String): Int
 
     @Query("SELECT channelId, streamRef, tvgId, title, rawGroup FROM channels WHERE sourceId = :sourceId")
     suspend fun storedIdentities(sourceId: String): List<StoredStreamIdentity>
@@ -336,8 +342,34 @@ interface ChannelDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBatch(channels: List<ChannelEntity>)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertStagingBatch(channels: List<ChannelStagingEntity>)
+
     @Query("DELETE FROM channels WHERE sourceId = :sourceId")
     suspend fun deleteBySource(sourceId: String)
+
+    @Query("DELETE FROM channels_staging WHERE sourceId = :sourceId")
+    suspend fun deleteStagingBySource(sourceId: String)
+
+    @Query("SELECT COUNT(*) FROM channels_staging WHERE sourceId = :sourceId")
+    suspend fun countStagingForSource(sourceId: String): Int
+
+    @Query(
+        "INSERT OR REPLACE INTO channels (" +
+            "channelId, sourceId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, " +
+            "visibility, channelNumber, logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, " +
+            "fpsTier, heightPx, hasCatchup, catchupType, catchupDays, catchupSource, streamUserAgent, " +
+            "streamReferer, normBlob, paddedBlob, sortOrder, drmScheme, drmLicenseRef, tvgShiftMinutes, " +
+            "catchupCorrectionMinutes, streamHeadersRef" +
+            ") SELECT " +
+            "channelId, :liveSourceId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, " +
+            "visibility, channelNumber, logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, " +
+            "fpsTier, heightPx, hasCatchup, catchupType, catchupDays, catchupSource, streamUserAgent, " +
+            "streamReferer, normBlob, paddedBlob, sortOrder, drmScheme, drmLicenseRef, tvgShiftMinutes, " +
+            "catchupCorrectionMinutes, streamHeadersRef " +
+            "FROM channels_staging WHERE sourceId = :stagingSourceId"
+    )
+    suspend fun copyStagingChannelsToLive(stagingSourceId: String, liveSourceId: String)
 
     @Query(
         "UPDATE channels SET channelId = substr(channelId, 8), sourceId = :liveSourceId " +
@@ -367,6 +399,11 @@ interface ChannelDao {
     @Transaction
     suspend fun commitStagingChannels(stagingSourceId: String, liveSourceId: String) {
         deleteBySource(liveSourceId)
+        if (countStagingForSource(stagingSourceId) > 0) {
+            copyStagingChannelsToLive(stagingSourceId, liveSourceId)
+            deleteStagingBySource(stagingSourceId)
+        }
+        // Backward compatibility for callers/tests that stage directly into `channels` with `__stg__` prefix.
         promoteStagingChannels(stagingSourceId, liveSourceId)
         deleteBySource(stagingSourceId)
     }
@@ -432,6 +469,8 @@ interface ChannelDao {
 }
 
 data class ChannelSearchId(val rowId: Long, val channelId: String)
+
+data class StagedFeedBounds(val feedKey: Long, val minStart: Long, val maxEnd: Long)
 
 @Dao
 interface EpgProgramDao {
@@ -631,7 +670,16 @@ interface EpgProgramDao {
     ): List<EpgProgramEntity> {
         if (tvgIdsLower.isEmpty() || pageSize <= 0) return emptyList()
         val safe = FtsQuerySanitizer.sanitize(ftsQuery) ?: return emptyList()
-        return searchWinningProgramsFtsPageRaw(safe, sourceId, tvgIdsLower, minEndSec, afterId, pageSize)
+        val distinct = tvgIdsLower.distinct()
+        if (distinct.size <= 900) {
+            return searchWinningProgramsFtsPageRaw(safe, sourceId, distinct, minEndSec, afterId, pageSize)
+        }
+        return distinct.chunked(900)
+            .flatMap { chunk ->
+                searchWinningProgramsFtsPageRaw(safe, sourceId, chunk, minEndSec, afterId, pageSize)
+            }
+            .sortedBy { it.id }
+            .take(pageSize)
     }
 
     @Query(
@@ -643,7 +691,7 @@ interface EpgProgramDao {
             "e.description LIKE '%' || REPLACE(REPLACE(REPLACE(:query, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\'" +
             ") ORDER BY e.id LIMIT :pageSize"
     )
-    suspend fun searchWinningProgramsLikePage(
+    suspend fun searchWinningProgramsLikePageRaw(
         query: String,
         sourceId: String,
         tvgIdsLower: List<String>,
@@ -651,6 +699,27 @@ interface EpgProgramDao {
         afterId: Long,
         pageSize: Int,
     ): List<EpgProgramEntity>
+
+    suspend fun searchWinningProgramsLikePage(
+        query: String,
+        sourceId: String,
+        tvgIdsLower: List<String>,
+        minEndSec: Long,
+        afterId: Long,
+        pageSize: Int,
+    ): List<EpgProgramEntity> {
+        if (tvgIdsLower.isEmpty() || pageSize <= 0) return emptyList()
+        val distinct = tvgIdsLower.distinct()
+        if (distinct.size <= 900) {
+            return searchWinningProgramsLikePageRaw(query, sourceId, distinct, minEndSec, afterId, pageSize)
+        }
+        return distinct.chunked(900)
+            .flatMap { chunk ->
+                searchWinningProgramsLikePageRaw(query, sourceId, chunk, minEndSec, afterId, pageSize)
+            }
+            .sortedBy { it.id }
+            .take(pageSize)
+    }
 
     @Query("SELECT * FROM playlist_sources")
     suspend fun getPlaylistSourcesForRanking(): List<PlaylistSourceEntity>
@@ -879,14 +948,37 @@ interface EpgProgramDao {
     @Query("SELECT COUNT(*) FROM epg_programs WHERE sourceId = :sourceId")
     suspend fun countForSource(sourceId: String): Int
 
+    @Query("SELECT COUNT(*) FROM epg_programs_staging WHERE sourceId = :sourceId")
+    suspend fun countStagingForSource(sourceId: String): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBatch(programs: List<EpgProgramEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertStagingBatch(programs: List<EpgProgramStagingEntity>)
 
     @Query("DELETE FROM epg_programs WHERE sourceId = :sourceId")
     suspend fun deleteBySource(sourceId: String)
 
+    @Query("DELETE FROM epg_programs_staging WHERE sourceId = :sourceId")
+    suspend fun deleteStagingBySource(sourceId: String)
+
     @Query("UPDATE epg_programs SET sourceId = :liveSourceId WHERE sourceId = :stagingSourceId")
     suspend fun promoteStagingPrograms(stagingSourceId: String, liveSourceId: String)
+
+    @Query("UPDATE epg_programs_staging SET sourceId = :targetStagingId WHERE sourceId = :feedStagingId")
+    suspend fun promoteStagingFeed(feedStagingId: String, targetStagingId: String)
+
+    @Query(
+        "INSERT INTO epg_programs (" +
+            "sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
+            "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey" +
+            ") SELECT " +
+            ":liveSourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
+            "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey " +
+            "FROM epg_programs_staging WHERE sourceId = :stagingSourceId"
+    )
+    suspend fun copyStagingProgramsToLive(stagingSourceId: String, liveSourceId: String)
 
     // The first configured successful feed owns a competing slot. A later feed can fill its gaps.
     @Query("""
@@ -897,6 +989,15 @@ interface EpgProgramDao {
         )
     """)
     suspend fun removeLowerPriorityListings(feedStagingId: String, stagingId: String)
+
+    @Query("""
+        DELETE FROM epg_programs_staging WHERE sourceId = :feedStagingId AND EXISTS (
+            SELECT 1 FROM epg_programs_staging AS earlier INDEXED BY index_epg_programs_staging_sourceId_tvgIdLower_startEpochSec_endEpochSec
+            WHERE earlier.sourceId = :stagingId AND earlier.tvgIdLower = epg_programs_staging.tvgIdLower
+              AND earlier.startEpochSec < epg_programs_staging.endEpochSec AND earlier.endEpochSec > epg_programs_staging.startEpochSec
+        )
+    """)
+    suspend fun removeLowerPriorityStagedListings(feedStagingId: String, stagingId: String)
 
     // Actual half-open intervals, never MIN(start)..MAX(end). Preserve holes and other feeds.
     // Pre-v12 rows have no provenance. On a partial refresh an overlapping programme
@@ -931,17 +1032,81 @@ interface EpgProgramDao {
     @Query("""
         DELETE FROM epg_programs WHERE sourceId = :liveSourceId AND (
             endEpochSec <= :winStart OR startEpochSec >= :winEnd OR
-            (feedKey != 0 AND feedKey NOT IN (:configuredKeys)) OR
-            (:deleteAllLegacy = 1 AND feedKey = 0) OR
-            (feedKey IN (:refreshedBodyKeys) AND EXISTS (
-                SELECT 1 FROM epg_programs AS fresh
-                WHERE fresh.sourceId = :stagingSourceId AND fresh.feedKey = epg_programs.feedKey
-                GROUP BY fresh.feedKey
-                HAVING epg_programs.startEpochSec < MAX(fresh.endEpochSec)
-                   AND epg_programs.endEpochSec > MIN(fresh.startEpochSec)
-            ))
+            (feedKey != 0 AND feedKey NOT IN (:configuredKeys)) OR EXISTS (
+                SELECT 1 FROM epg_programs_staging AS fresh INDEXED BY index_epg_programs_staging_sourceId_tvgIdLower_startEpochSec_endEpochSec
+                WHERE fresh.sourceId = :stagingSourceId AND fresh.tvgIdLower = epg_programs.tvgIdLower
+                  AND (
+                      (epg_programs.feedKey != 0 AND fresh.feedKey = epg_programs.feedKey) OR
+                      (epg_programs.feedKey = 0 AND (:partialRefresh = 0 OR (
+                          fresh.startEpochSec = epg_programs.startEpochSec AND
+                          fresh.endEpochSec = epg_programs.endEpochSec AND
+                          fresh.title = epg_programs.title
+                      )))
+                  )
+                  AND fresh.startEpochSec < epg_programs.endEpochSec AND fresh.endEpochSec > epg_programs.startEpochSec
+            )
         )
     """)
+    suspend fun removeSupersededProgramsFromStaging(
+        liveSourceId: String,
+        stagingSourceId: String,
+        winStart: Long,
+        winEnd: Long,
+        configuredKeys: List<Long>,
+        partialRefresh: Boolean,
+    )
+
+    @Query(
+        "SELECT feedKey, MIN(startEpochSec) AS minStart, MAX(endEpochSec) AS maxEnd " +
+            "FROM epg_programs " +
+            "WHERE sourceId = :stagingSourceId AND feedKey IN (:refreshedBodyKeys) " +
+            "GROUP BY feedKey"
+    )
+    suspend fun getStagedFeedBounds(
+        stagingSourceId: String,
+        refreshedBodyKeys: List<Long>,
+    ): List<StagedFeedBounds>
+
+    @Query(
+        "SELECT feedKey, MIN(startEpochSec) AS minStart, MAX(endEpochSec) AS maxEnd " +
+            "FROM epg_programs_staging " +
+            "WHERE sourceId = :stagingSourceId AND feedKey IN (:refreshedBodyKeys) " +
+            "GROUP BY feedKey"
+    )
+    suspend fun getStagedFeedBoundsFromStaging(
+        stagingSourceId: String,
+        refreshedBodyKeys: List<Long>,
+    ): List<StagedFeedBounds>
+
+    @Query("""
+        DELETE FROM epg_programs WHERE sourceId = :liveSourceId AND (
+            endEpochSec <= :winStart OR startEpochSec >= :winEnd OR
+            (feedKey != 0 AND feedKey NOT IN (:configuredKeys)) OR
+            (:deleteAllLegacy = 1 AND feedKey = 0)
+        )
+    """)
+    suspend fun removeExpiredUnconfiguredAndLegacyLivePrograms(
+        liveSourceId: String,
+        winStart: Long,
+        winEnd: Long,
+        configuredKeys: List<Long>,
+        deleteAllLegacy: Boolean,
+    )
+
+    @Query("""
+        DELETE FROM epg_programs
+        WHERE sourceId = :liveSourceId
+          AND feedKey = :feedKey
+          AND startEpochSec < :maxEnd
+          AND endEpochSec > :minStart
+    """)
+    suspend fun removeLiveProgramsInFeedHorizon(
+        liveSourceId: String,
+        feedKey: Long,
+        minStart: Long,
+        maxEnd: Long,
+    )
+
     suspend fun removeExpiredUnconfiguredAndRefreshedLivePrograms(
         liveSourceId: String,
         stagingSourceId: String,
@@ -950,7 +1115,31 @@ interface EpgProgramDao {
         configuredKeys: List<Long>,
         refreshedBodyKeys: List<Long>,
         deleteAllLegacy: Boolean,
-    )
+        fromDedicatedStaging: Boolean = false,
+    ) {
+        removeExpiredUnconfiguredAndLegacyLivePrograms(
+            liveSourceId = liveSourceId,
+            winStart = winStart,
+            winEnd = winEnd,
+            configuredKeys = configuredKeys,
+            deleteAllLegacy = deleteAllLegacy,
+        )
+        if (refreshedBodyKeys.isNotEmpty()) {
+            val boundsList = if (fromDedicatedStaging) {
+                getStagedFeedBoundsFromStaging(stagingSourceId, refreshedBodyKeys)
+            } else {
+                getStagedFeedBounds(stagingSourceId, refreshedBodyKeys)
+            }
+            for (bounds in boundsList) {
+                removeLiveProgramsInFeedHorizon(
+                    liveSourceId = liveSourceId,
+                    feedKey = bounds.feedKey,
+                    minStart = bounds.minStart,
+                    maxEnd = bounds.maxEnd,
+                )
+            }
+        }
+    }
 
     @Query("""
         DELETE FROM epg_programs WHERE sourceId = :stagingSourceId AND feedKey = :feedKey AND EXISTS (
@@ -963,6 +1152,23 @@ interface EpgProgramDao {
         )
     """)
     suspend fun pruneLowerPriorityStagedAgainstLive(
+        stagingSourceId: String,
+        feedKey: Long,
+        liveSourceId: String,
+        higherPriorityKeys: List<Long>,
+    )
+
+    @Query("""
+        DELETE FROM epg_programs_staging WHERE sourceId = :stagingSourceId AND feedKey = :feedKey AND EXISTS (
+            SELECT 1 FROM epg_programs AS liveHigher INDEXED BY index_epg_programs_tvgIdLower_startEpochSec_endEpochSec
+            WHERE liveHigher.sourceId = :liveSourceId
+              AND liveHigher.feedKey IN (:higherPriorityKeys)
+              AND liveHigher.tvgIdLower = epg_programs_staging.tvgIdLower
+              AND liveHigher.startEpochSec < epg_programs_staging.endEpochSec
+              AND liveHigher.endEpochSec > epg_programs_staging.startEpochSec
+        )
+    """)
+    suspend fun pruneLowerPriorityStagedTableAgainstLive(
         stagingSourceId: String,
         feedKey: Long,
         liveSourceId: String,
@@ -989,6 +1195,25 @@ interface EpgProgramDao {
     )
 
     @Query("""
+        DELETE FROM epg_programs WHERE sourceId = :liveSourceId
+          AND feedKey IN (:lowerPriorityKeys)
+          AND EXISTS (
+            SELECT 1 FROM epg_programs_staging AS stagedHigher INDEXED BY index_epg_programs_staging_sourceId_tvgIdLower_startEpochSec_endEpochSec
+            WHERE stagedHigher.sourceId = :stagingSourceId
+              AND stagedHigher.feedKey = :feedKey
+              AND stagedHigher.tvgIdLower = epg_programs.tvgIdLower
+              AND stagedHigher.startEpochSec < epg_programs.endEpochSec
+              AND stagedHigher.endEpochSec > epg_programs.startEpochSec
+        )
+    """)
+    suspend fun removeLowerPriorityLiveSupersededByStagedTable(
+        liveSourceId: String,
+        lowerPriorityKeys: List<Long>,
+        stagingSourceId: String,
+        feedKey: Long,
+    )
+
+    @Query("""
         SELECT * FROM epg_programs WHERE sourceId = :sourceId AND feedKey = :feedKey
           AND tvgIdLower = :tvgId AND startEpochSec = :start AND endEpochSec = :end LIMIT 1
     """)
@@ -997,6 +1222,11 @@ interface EpgProgramDao {
     @Transaction
     suspend fun commitStagingPrograms(stagingSourceId: String, liveSourceId: String) {
         deleteBySource(liveSourceId)
+        if (countStagingForSource(stagingSourceId) > 0) {
+            copyStagingProgramsToLive(stagingSourceId, liveSourceId)
+            deleteStagingBySource(stagingSourceId)
+        }
+        // Backward compatibility for callers/tests that stage directly into `epg_programs`.
         promoteStagingPrograms(stagingSourceId, liveSourceId)
     }
 
@@ -1011,6 +1241,7 @@ interface EpgProgramDao {
         refreshedBodyKeys: List<Long> = emptyList(),
     ): Int {
         require(configuredKeys.isNotEmpty())
+        val useDedicatedStaging = countStagingForSource(stagingSourceId) > 0
         val validRefreshed = refreshedBodyKeys.filter { it in configuredKeys }.distinct()
         if (validRefreshed.isNotEmpty()) {
             // Priority-aware multi-feed reconciliation (P1-39):
@@ -1024,6 +1255,7 @@ interface EpgProgramDao {
                 configuredKeys = configuredKeys,
                 refreshedBodyKeys = validRefreshed,
                 deleteAllLegacy = !partialRefresh,
+                fromDedicatedStaging = useDedicatedStaging,
             )
             // 2) Resolve cross-feed overlaps in configured priority order (index 0 = highest priority).
             for (feedKey in validRefreshed) {
@@ -1031,28 +1263,55 @@ interface EpgProgramDao {
                 if (idx < 0) continue
                 val higherKeys = if (idx > 0) configuredKeys.subList(0, idx) else emptyList()
                 if (higherKeys.isNotEmpty()) {
-                    pruneLowerPriorityStagedAgainstLive(
-                        stagingSourceId = stagingSourceId,
-                        feedKey = feedKey,
-                        liveSourceId = liveSourceId,
-                        higherPriorityKeys = higherKeys,
-                    )
+                    if (useDedicatedStaging) {
+                        pruneLowerPriorityStagedTableAgainstLive(
+                            stagingSourceId = stagingSourceId,
+                            feedKey = feedKey,
+                            liveSourceId = liveSourceId,
+                            higherPriorityKeys = higherKeys,
+                        )
+                    } else {
+                        pruneLowerPriorityStagedAgainstLive(
+                            stagingSourceId = stagingSourceId,
+                            feedKey = feedKey,
+                            liveSourceId = liveSourceId,
+                            higherPriorityKeys = higherKeys,
+                        )
+                    }
                 }
                 val lowerAndLegacyKeys = buildList {
                     if (idx + 1 < configuredKeys.size) addAll(configuredKeys.subList(idx + 1, configuredKeys.size))
                     add(0L)
                 }
-                removeLowerPriorityLiveSupersededByStaged(
-                    liveSourceId = liveSourceId,
-                    lowerPriorityKeys = lowerAndLegacyKeys,
-                    stagingSourceId = stagingSourceId,
-                    feedKey = feedKey,
-                )
+                if (useDedicatedStaging) {
+                    removeLowerPriorityLiveSupersededByStagedTable(
+                        liveSourceId = liveSourceId,
+                        lowerPriorityKeys = lowerAndLegacyKeys,
+                        stagingSourceId = stagingSourceId,
+                        feedKey = feedKey,
+                    )
+                } else {
+                    removeLowerPriorityLiveSupersededByStaged(
+                        liveSourceId = liveSourceId,
+                        lowerPriorityKeys = lowerAndLegacyKeys,
+                        stagingSourceId = stagingSourceId,
+                        feedKey = feedKey,
+                    )
+                }
             }
         } else {
-            removeSupersededPrograms(liveSourceId, stagingSourceId, winStart, winEnd, configuredKeys, partialRefresh)
+            if (useDedicatedStaging) {
+                removeSupersededProgramsFromStaging(liveSourceId, stagingSourceId, winStart, winEnd, configuredKeys, partialRefresh)
+            } else {
+                removeSupersededPrograms(liveSourceId, stagingSourceId, winStart, winEnd, configuredKeys, partialRefresh)
+            }
         }
-        promoteStagingPrograms(stagingSourceId, liveSourceId)
+        if (useDedicatedStaging) {
+            copyStagingProgramsToLive(stagingSourceId, liveSourceId)
+            deleteStagingBySource(stagingSourceId)
+        } else {
+            promoteStagingPrograms(stagingSourceId, liveSourceId)
+        }
         return countForSource(liveSourceId)
     }
 

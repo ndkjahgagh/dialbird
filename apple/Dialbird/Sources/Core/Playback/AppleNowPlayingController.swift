@@ -35,6 +35,9 @@ extension ApplePlaybackEngine {
         handlesLock.unlock()
         switch type {
         case .began:
+            audioSessionLock.lock()
+            audioSessionActive = false
+            audioSessionLock.unlock()
             let wasPlaying = slotState(slotId: 0)?.isPlaying ?? false
             wasPlayingBeforeAudioInterruption = wasPlaying
             if wasPlaying {
@@ -50,7 +53,7 @@ extension ApplePlaybackEngine {
             let resume = wasPlayingBeforeAudioInterruption && shouldResume
             wasPlayingBeforeAudioInterruption = false
             if resume {
-                try? AVAudioSession.sharedInstance().setActive(true)
+                activateAudioSessionIfNeeded()
                 primary?.play()
             }
         @unknown default:
@@ -73,16 +76,95 @@ extension ApplePlaybackEngine {
         }
 
         let isHdmi = AppleMpvOptionBuilder.isHdmiRouteActive()
+        audioSessionLock.lock()
+        let wasActive = audioSessionActive
+        let prevHdmi = audioSessionConfiguredForHdmi
+        if prevHdmi != isHdmi {
+            audioSessionConfiguredForHdmi = nil
+        }
+        audioSessionLock.unlock()
+        if wasActive && prevHdmi != isHdmi {
+            activateAudioSessionIfNeeded()
+        } else {
+            let session = AVAudioSession.sharedInstance()
+            if isHdmi {
+                let maxChannels = session.maximumOutputNumberOfChannels
+                if maxChannels > 2 {
+                    try? session.setPreferredOutputNumberOfChannels(min(8, maxChannels))
+                }
+            } else {
+                try? session.setPreferredOutputNumberOfChannels(min(2, max(1, session.maximumOutputNumberOfChannels)))
+            }
+        }
+        allHandles.forEach { $0.refreshAudioOutputRoute(isHdmi: isHdmi) }
+    }
+
+    func activateAudioSessionIfNeeded() {
+        let isHdmi = AppleMpvOptionBuilder.isHdmiRouteActive()
+        audioSessionLock.lock()
+        let needsCategoryUpdate = (audioSessionConfiguredForHdmi != isHdmi)
+        let needsActivation = !audioSessionActive
+        audioSessionLock.unlock()
+
+        guard needsCategoryUpdate || needsActivation else { return }
+
         let session = AVAudioSession.sharedInstance()
+        let options: AVAudioSession.CategoryOptions = []
+        var categoryOk = true
+        if needsCategoryUpdate {
+            do {
+                try session.setCategory(
+                    .playback,
+                    mode: .moviePlayback,
+                    policy: isHdmi ? .longFormAudio : .default,
+                    options: options
+                )
+            } catch {
+                categoryOk = false
+            }
+        }
+        var activeOk = true
+        if needsActivation || needsCategoryUpdate {
+            do {
+                try session.setActive(true)
+            } catch {
+                activeOk = false
+            }
+        }
         if isHdmi {
             let maxChannels = session.maximumOutputNumberOfChannels
             if maxChannels > 2 {
                 try? session.setPreferredOutputNumberOfChannels(min(8, maxChannels))
             }
-        } else {
+        } else if needsCategoryUpdate {
             try? session.setPreferredOutputNumberOfChannels(min(2, max(1, session.maximumOutputNumberOfChannels)))
         }
-        allHandles.forEach { $0.refreshAudioOutputRoute(isHdmi: isHdmi) }
+        audioSessionLock.lock()
+        if categoryOk {
+            audioSessionConfiguredForHdmi = isHdmi
+        }
+        if activeOk {
+            audioSessionActive = true
+        }
+        audioSessionLock.unlock()
+    }
+
+    func deactivateAudioSessionIfNoActiveSlots() {
+        handlesLock.lock()
+        let snapshot = Array(handles.values)
+        handlesLock.unlock()
+        let anyActive = snapshot.contains { $0.currentBackend() != .none }
+        guard !anyActive else { return }
+
+        audioSessionLock.lock()
+        guard audioSessionActive else {
+            audioSessionLock.unlock()
+            return
+        }
+        audioSessionActive = false
+        audioSessionLock.unlock()
+
+        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
     }
 }
 
@@ -200,16 +282,6 @@ extension ApplePlayerSlotHandle {
 
     func configureAudioSessionIfNeeded(isPrimarySlot: Bool) {
         guard isPrimarySlot else { return }
-        let session = AVAudioSession.sharedInstance()
-        let isHdmi = AppleMpvOptionBuilder.isHdmiRouteActive()
-        let options: AVAudioSession.CategoryOptions = []
-        try? session.setCategory(.playback, mode: .moviePlayback, policy: isHdmi ? .longFormAudio : .default, options: options)
-        try? session.setActive(true)
-        if isHdmi {
-            let maxChannels = session.maximumOutputNumberOfChannels
-            if maxChannels > 2 {
-                try? session.setPreferredOutputNumberOfChannels(min(8, maxChannels))
-            }
-        }
+        engine?.activateAudioSessionIfNeeded()
     }
 }

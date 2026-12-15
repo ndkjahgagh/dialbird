@@ -37,9 +37,19 @@ final class AppleSlotRenderView: UIView {
     }
 
     func configureMetalLayerForHdr(enabled: Bool) {
-        metalLayer.pixelFormat = enabled ? .rgba16Float : .bgra8Unorm
+        if enabled {
+            if metalLayer.pixelFormat != .rgba16Float {
+                metalLayer.pixelFormat = .rgba16Float
+            }
+        } else {
+            if metalLayer.pixelFormat != .bgra8Unorm {
+                metalLayer.pixelFormat = .bgra8Unorm
+            }
+        }
         #if !os(tvOS)
-        metalLayer.wantsExtendedDynamicRangeContent = enabled
+        if metalLayer.wantsExtendedDynamicRangeContent != enabled {
+            metalLayer.wantsExtendedDynamicRangeContent = enabled
+        }
         #endif
     }
 

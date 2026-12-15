@@ -237,7 +237,17 @@ class WindowsTaskScheduler(
     }
 
     override fun listScheduledRecordingIds(): Set<String> {
-        val res = runSchtasks("schtasks", "/Query", "/FO", "CSV", "/NH")
+        val folderQuery = "${taskFolder.trimEnd('\\')}\\"
+        val res = runSchtasksWithLimit(
+            maxBytes = maxOf(maxOutputBytes, LIST_MAX_OUTPUT_BYTES),
+            "schtasks",
+            "/Query",
+            "/TN",
+            folderQuery,
+            "/FO",
+            "CSV",
+            "/NH",
+        )
         if (res.isFailure) return emptySet()
         val prefix = "${taskFolder.trimEnd('\\')}\\DVR_"
         val ids = LinkedHashSet<String>()
@@ -336,14 +346,17 @@ class WindowsTaskScheduler(
         }
     }
 
-    private fun runSchtasks(vararg cmd: String): Result<String> {
+    private fun runSchtasks(vararg cmd: String): Result<String> =
+        runSchtasksWithLimit(maxOutputBytes, *cmd)
+
+    private fun runSchtasksWithLimit(maxBytes: Int, vararg cmd: String): Result<String> {
         commandRunner?.let { runner ->
             return runner(cmd.toList())
         }
         return executeBoundedProcess(
             cmd = cmd.toList(),
             timeoutSeconds = processTimeoutSeconds,
-            maxOutputBytes = maxOutputBytes,
+            maxOutputBytes = maxBytes,
         )
     }
 
@@ -365,6 +378,8 @@ class WindowsTaskScheduler(
         /** Task Scheduler `PT0S`: no run-time limit (the agent ends each capture at the recording's endMs). */
         const val UNLIMITED_EXECUTION_TIME = "PT0S"
         private const val MIN_EXECUTION_MARGIN_MIN = 60L
+        private const val MAX_EXECUTION_WINDOW_MS = 7L * 24L * 60L * 60L * 1_000L
+        private const val LIST_MAX_OUTPUT_BYTES = 1024 * 1024
 
         /**
          * D-52: size the hard-terminate limit to the padded window instead of a fixed PT12H, which killed long
@@ -373,8 +388,14 @@ class WindowsTaskScheduler(
          */
         internal fun recordingExecutionTimeLimit(boundaryMs: Long, endEpochMs: Long?): String {
             if (endEpochMs == null) return UNLIMITED_EXECUTION_TIME
-            val windowMin = ((endEpochMs - boundaryMs).coerceAtLeast(0L) + 59_999L) / 60_000L
-            val totalMin = windowMin + maxOf(MIN_EXECUTION_MARGIN_MIN, windowMin / 4)
+            if (endEpochMs <= boundaryMs) return "PT${MIN_EXECUTION_MARGIN_MIN}M"
+            val clampedDiffMs = if (boundaryMs < 0L && endEpochMs > Long.MAX_VALUE + boundaryMs) {
+                MAX_EXECUTION_WINDOW_MS
+            } else {
+                (endEpochMs - boundaryMs).coerceIn(0L, MAX_EXECUTION_WINDOW_MS)
+            }
+            val windowMin = (clampedDiffMs + 59_999L) / 60_000L
+            val totalMin = windowMin + maxOf(MIN_EXECUTION_MARGIN_MIN, windowMin / 4L)
             return "PT${totalMin}M"
         }
         const val PROP_AGENT_EXE_OVERRIDE = "dialbird.dvrAgent.exe"

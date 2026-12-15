@@ -21,8 +21,10 @@ expect open class DialbirdDatabaseCompanionBase()
     entities = [
         PlaylistSourceEntity::class,
         ChannelEntity::class,
+        ChannelStagingEntity::class,
         ChannelFtsEntity::class,
         EpgProgramEntity::class,
+        EpgProgramStagingEntity::class,
         EpgProgramFtsEntity::class,
         SportsReplayEntity::class,
         GroupPrefEntity::class,
@@ -42,7 +44,7 @@ expect open class DialbirdDatabaseCompanionBase()
         PlexOfflineProgressOutboxEntity::class,
         PlexDownloadRuleEntity::class,
     ],
-    version = 12,
+    version = 13,
     exportSchema = true,
 )
 @ConstructedBy(DialbirdDatabaseConstructor::class)
@@ -310,6 +312,47 @@ abstract class DialbirdDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(connection: SQLiteConnection) {
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `channels_staging` (" +
+                        "`channelId` TEXT NOT NULL, `sourceId` TEXT NOT NULL, `streamRef` TEXT NOT NULL, " +
+                        "`tvgId` TEXT NOT NULL, `tvgIdLower` TEXT NOT NULL, `tvgName` TEXT NOT NULL, " +
+                        "`title` TEXT NOT NULL, `rawGroup` TEXT NOT NULL, `bucket` TEXT NOT NULL, " +
+                        "`visibility` TEXT NOT NULL, `channelNumber` INTEGER, `logoUrl` TEXT NOT NULL, " +
+                        "`callSign` TEXT NOT NULL, `network` TEXT NOT NULL, `canonicalKey` TEXT NOT NULL, " +
+                        "`secondaryNetworkKey` TEXT NOT NULL, `fpsTier` INTEGER NOT NULL, `heightPx` INTEGER NOT NULL, " +
+                        "`hasCatchup` INTEGER NOT NULL, `catchupType` TEXT NOT NULL, `catchupDays` INTEGER NOT NULL, " +
+                        "`catchupSource` TEXT NOT NULL, `streamUserAgent` TEXT NOT NULL, `streamReferer` TEXT NOT NULL, " +
+                        "`normBlob` TEXT NOT NULL, `paddedBlob` TEXT NOT NULL, `sortOrder` INTEGER NOT NULL, " +
+                        "`drmScheme` TEXT NOT NULL DEFAULT '', `drmLicenseRef` TEXT NOT NULL DEFAULT '', " +
+                        "`tvgShiftMinutes` INTEGER NOT NULL DEFAULT 0, `catchupCorrectionMinutes` INTEGER NOT NULL DEFAULT 0, " +
+                        "`streamHeadersRef` TEXT NOT NULL DEFAULT '', " +
+                        "PRIMARY KEY(`sourceId`, `channelId`))",
+                )
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `epg_programs_staging` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `sourceId` TEXT NOT NULL, " +
+                        "`tvgIdLower` TEXT NOT NULL, `startEpochSec` INTEGER NOT NULL, `endEpochSec` INTEGER NOT NULL, " +
+                        "`title` TEXT NOT NULL, `subtitle` TEXT NOT NULL, `description` TEXT NOT NULL, " +
+                        "`category` TEXT NOT NULL, `isLive` INTEGER NOT NULL, `isNew` INTEGER NOT NULL, " +
+                        "`iconUrl` TEXT NOT NULL, `normBlob` TEXT NOT NULL, `isSpecificMatchup` INTEGER NOT NULL, " +
+                        "`feedKey` INTEGER NOT NULL DEFAULT 0)",
+                )
+                connection.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_epg_programs_staging_sourceId_tvgIdLower_startEpochSec_endEpochSec` " +
+                        "ON `epg_programs_staging` (`sourceId`, `tvgIdLower`, `startEpochSec`, `endEpochSec`)",
+                )
+                connection.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_epg_programs_staging_sourceId_feedKey` " +
+                        "ON `epg_programs_staging` (`sourceId`, `feedKey`)",
+                )
+                // Clean up any orphaned legacy staging rows left in live tables by crashed v12 syncs.
+                connection.execSQL("DELETE FROM `channels` WHERE `sourceId` LIKE '%\\_\\_staging%' ESCAPE '\\' OR `channelId` LIKE '\\_\\_stg\\_\\_%' ESCAPE '\\'")
+                connection.execSQL("DELETE FROM `epg_programs` WHERE `sourceId` LIKE '%\\_\\_staging%' ESCAPE '\\'")
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             RECORDING_MIGRATION,
             SOURCE_CAPABILITIES,
@@ -322,6 +365,7 @@ abstract class DialbirdDatabase : RoomDatabase() {
             MIGRATION_9_10,
             MIGRATION_10_11,
             MIGRATION_11_12,
+            MIGRATION_12_13,
         )
 
         internal val CHANNELS_FTS_TRIGGER_NAMES = listOf(

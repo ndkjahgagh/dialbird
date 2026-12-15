@@ -104,6 +104,9 @@ internal object DesktopCaBundleExporter {
         val explicitSslTrustedSubjectNames: Set<String> = emptySet(),
         val explicitSslTrustedFingerprints: Set<String> = emptySet(),
     ) {
+        val hasDenyRules: Boolean
+            get() = deniedFingerprints.isNotEmpty() || deniedSubjectNames.isNotEmpty()
+
         fun isDenied(cert: X509Certificate): Boolean {
             val fps = certificateFingerprints(cert)
             if (fps.any { it in deniedFingerprints }) return true
@@ -119,6 +122,12 @@ internal object DesktopCaBundleExporter {
             return labels.any { it in explicitSslTrustedSubjectNames }
         }
     }
+
+    internal data class ValidatedMergedCaBundle(
+        val certificates: List<X509Certificate>,
+        val macOsTrustPolicy: MacOsTrustPolicy? = null,
+        val osCertificateCount: Int = 0,
+    )
 
     fun exportDefaultCaBundle(
         targetFile: File,
@@ -180,6 +189,58 @@ internal object DesktopCaBundleExporter {
         return filterAndDeduplicateCaCertificates(raw, now = now)
     }
 
+    /**
+     * Loads and merges JVM trust-store roots with OS-managed CA certificates for [os], strictly
+     * enforcing X.509 CA constraints (`basicConstraints >= 0`), validity dates (`checkValidity`),
+     * and macOS Keychain Deny / Never Trust exclusions across BOTH JVM `cacerts` and OS roots.
+     *
+     * Shared by [exportCaBundlePem] (`libmpv` `tls-ca-file`) and [ProxyTrustStore]
+     * (`OriginBoundPlaybackProxy`) so Deny policies are enforced consistently on every TLS path.
+     */
+    internal fun loadValidatedMergedCaCertificates(
+        os: DesktopOs = detectDesktopOs(),
+        trustManagerCertsProvider: () -> List<X509Certificate> = ::loadDefaultTrustManagerCerts,
+        windowsRootCertsProvider: () -> List<X509Certificate> = ::loadWindowsRootCerts,
+        macKeychainCertsProvider: () -> List<X509Certificate> = defaultMacKeychainCertsProvider,
+        linuxCaCertsProvider: () -> List<X509Certificate> = defaultLinuxCaCertsProvider,
+        macTrustPolicyProvider: (() -> MacOsTrustPolicy?)? = null,
+        now: Date = Date(),
+    ): ValidatedMergedCaBundle {
+        val macPolicy = when {
+            os != DesktopOs.MACOS -> null
+            macTrustPolicyProvider != null -> macTrustPolicyProvider()
+            macKeychainCertsProvider === defaultMacKeychainCertsProvider -> loadMacOsTrustPolicy()
+            else -> null
+        }
+        val collected = ArrayList<X509Certificate>()
+        collected.addAll(trustManagerCertsProvider())
+        val osCerts = when (os) {
+            DesktopOs.WINDOWS -> windowsRootCertsProvider()
+            DesktopOs.MACOS -> if (macPolicy != null && macKeychainCertsProvider === defaultMacKeychainCertsProvider) {
+                loadMacKeychainCertsWithPolicy(macPolicy)
+            } else {
+                macKeychainCertsProvider()
+            }
+            DesktopOs.LINUX -> linuxCaCertsProvider()
+        }
+        if (osCerts.isEmpty()) {
+            // Not fatal (the JDK roots are still available), but OS-only roots will not verify.
+            log.warning("CA bundle export: no OS trust-store roots found for $os; using JDK roots only")
+        }
+        collected.addAll(osCerts)
+        val uniqueCerts = deduplicateAndValidate(
+            certs = collected,
+            now = now,
+            deniedFingerprints = macPolicy?.deniedFingerprints.orEmpty(),
+            deniedSubjectNames = macPolicy?.deniedSubjectNames.orEmpty(),
+        )
+        return ValidatedMergedCaBundle(
+            certificates = uniqueCerts,
+            macOsTrustPolicy = macPolicy,
+            osCertificateCount = osCerts.size,
+        )
+    }
+
     internal fun exportCaBundlePem(
         targetFile: File,
         os: DesktopOs = detectDesktopOs(),
@@ -189,33 +250,13 @@ internal object DesktopCaBundleExporter {
         linuxCaCertsProvider: () -> List<X509Certificate> = defaultLinuxCaCertsProvider,
     ): ExportResult {
         exportCountForTest.incrementAndGet()
-        val macPolicyForDeny = if (os == DesktopOs.MACOS && macKeychainCertsProvider === defaultMacKeychainCertsProvider) {
-            loadMacOsTrustPolicy()
-        } else {
-            null
-        }
-        val collected = ArrayList<X509Certificate>()
-        collected.addAll(trustManagerCertsProvider())
-        val osCerts = when (os) {
-            DesktopOs.WINDOWS -> windowsRootCertsProvider()
-            DesktopOs.MACOS -> if (macPolicyForDeny != null) {
-                loadMacKeychainCertsWithPolicy(macPolicyForDeny)
-            } else {
-                macKeychainCertsProvider()
-            }
-            DesktopOs.LINUX -> linuxCaCertsProvider()
-        }
-        if (osCerts.isEmpty()) {
-            // Not fatal (the JDK roots are still exported), but OS-only roots will not verify in libmpv.
-            log.warning("CA bundle export: no OS trust-store roots found for $os; exporting JDK roots only")
-        }
-        collected.addAll(osCerts)
-
-        val uniqueCerts = deduplicateAndValidate(
-            certs = collected,
-            deniedFingerprints = macPolicyForDeny?.deniedFingerprints.orEmpty(),
-            deniedSubjectNames = macPolicyForDeny?.deniedSubjectNames.orEmpty(),
-        )
+        val uniqueCerts = loadValidatedMergedCaCertificates(
+            os = os,
+            trustManagerCertsProvider = trustManagerCertsProvider,
+            windowsRootCertsProvider = windowsRootCertsProvider,
+            macKeychainCertsProvider = macKeychainCertsProvider,
+            linuxCaCertsProvider = linuxCaCertsProvider,
+        ).certificates
         if (uniqueCerts.isEmpty()) {
             throw IllegalStateException("No valid trusted OS CA certificates available to export for $os")
         }
@@ -615,9 +656,11 @@ internal object DesktopCaBundleExporter {
     /** SunMSCAPI `Windows-ROOT` (module `jdk.crypto.mscapi`); failures are logged by [DesktopSystemTrust]. */
     private fun loadWindowsRootCerts(): List<X509Certificate> = DesktopSystemTrust.loadWindowsRootCertificates()
 
-    private fun loadMacOsTrustPolicy(): MacOsTrustPolicy {
-        val userDump = runBoundedCommand(listOf("/usr/bin/security", "dump-trust-settings"))
-        val adminDump = runBoundedCommand(listOf("/usr/bin/security", "dump-trust-settings", "-d"))
+    internal fun loadMacOsTrustPolicy(): MacOsTrustPolicy {
+        val securityBin = File("/usr/bin/security")
+        if (!securityBin.isFile) return MacOsTrustPolicy()
+        val userDump = runBoundedCommand(listOf(securityBin.path, "dump-trust-settings"))
+        val adminDump = runBoundedCommand(listOf(securityBin.path, "dump-trust-settings", "-d"))
         return parseMacOsTrustSettings(userDump = userDump, adminDump = adminDump)
     }
 

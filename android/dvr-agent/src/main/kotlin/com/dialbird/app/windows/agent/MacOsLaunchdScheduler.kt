@@ -38,6 +38,8 @@ class MacOsLaunchdScheduler(
         val baseArguments: List<String>,
     )
 
+    internal var xpcServiceNameProvider: () -> String? = { System.getenv("XPC_SERVICE_NAME") }
+
     val launchAgentsDir: File
         get() = launchAgentsDirOverride ?: resolveDefaultLaunchAgentsDir()
 
@@ -342,12 +344,58 @@ $argsXml
         if (!unloadedOrAbsent) {
             return false
         }
+        deleteLaunchdLogs(taskName)
         return !existed || file.delete()
     }
 
     fun cleanupCompletedRecordingPlist(recordingId: String): Boolean {
         val label = recordingTaskName(recordingId)
-        return deleteTask(label)
+        val file = plistFile(label)
+        val fileDeleted = !file.exists() || runCatching { file.delete() }.getOrDefault(false)
+        deleteLaunchdLogs(label)
+        // Skip synchronous self-bootout when running inside the launchd job itself: bootout sends
+        // SIGTERM/SIGKILL to our own process, and the plist is already removed from LaunchAgents.
+        if (xpcServiceNameProvider()?.trim() == label) {
+            return fileDeleted
+        }
+        val domain = domainTargetProvider()
+        val bootoutRes = runLaunchctl("launchctl", "bootout", "$domain/$label")
+        val unloadedOrAbsent = bootoutRes.isSuccess ||
+            isLaunchctlAbsentError(bootoutRes.exceptionOrNull()?.message.orEmpty()) ||
+            runLaunchctl("launchctl", "list", label).isFailure
+        return fileDeleted && unloadedOrAbsent
+    }
+
+    private fun deleteLaunchdLogs(label: String) {
+        if (label.equals(RECOVERY_LABEL, ignoreCase = true)) return
+        runCatching { File(paths.dvrLogsDir, "$label.out.log").delete() }
+        runCatching { File(paths.dvrLogsDir, "$label.err.log").delete() }
+    }
+
+    fun pruneStaleLaunchdLogs(activeOrPendingIds: Set<String>): Int {
+        val dir = paths.dvrLogsDir
+        if (!dir.isDirectory) return 0
+        val prefix = "$LABEL_PREFIX."
+        var pruned = 0
+        for (file in dir.listFiles().orEmpty()) {
+            if (!file.isFile) continue
+            val name = file.name
+            if (!name.startsWith(prefix)) continue
+            val suffix = when {
+                name.endsWith(".out.log") -> ".out.log"
+                name.endsWith(".err.log") -> ".err.log"
+                else -> continue
+            }
+            val label = name.removeSuffix(suffix)
+            if (label.equals(RECOVERY_LABEL, ignoreCase = true)) continue
+            val candidateId = label.removePrefix(prefix)
+            if (!WindowsTaskScheduler.isValidRecordingId(candidateId)) continue
+            if (candidateId in activeOrPendingIds || isRecordingActiveOrLocked(candidateId)) continue
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                pruned++
+            }
+        }
+        return pruned
     }
 
     private fun isLaunchctlAbsentError(rawMsg: String): Boolean {

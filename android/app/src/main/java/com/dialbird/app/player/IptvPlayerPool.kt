@@ -538,6 +538,7 @@ class IptvPlayerPool(
                     appContext,
                     { caps ->
                         DialbirdAudioCapabilities.invalidateDirectAudioProbeCache()
+                        DeviceMediaCapabilities.invalidateDynamicCache()
                         val btActive = DialbirdAudioCapabilities.isBluetoothAudioOutputActive(appContext, mediaAudioAttributes)
                         val newSig = DeviceMediaCapabilities.buildAudioCapabilitiesSignature(
                             caps = caps,
@@ -598,6 +599,7 @@ class IptvPlayerPool(
     private fun onAudioDeviceTopologyChanged() {
         if (poolReleased) return
         DialbirdAudioCapabilities.invalidateDirectAudioProbeCache()
+        DeviceMediaCapabilities.invalidateDynamicCache()
         val btActive = DialbirdAudioCapabilities.isBluetoothAudioOutputActive(context, mediaAudioAttributes)
         val caps = runCatching { AudioCapabilities.getCapabilities(context, mediaAudioAttributes, null) }
             .getOrElse { AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES }
@@ -2259,7 +2261,7 @@ class IptvPlayerPool(
 
             override fun onTracksChanged(tracks: Tracks) {
                 if (slots[slotIndex] !== managed) return
-                maybeRouteIncompatibleFormatToMpv(tracks)
+                if (maybeRouteIncompatibleFormatToMpv(tracks) || slots[slotIndex] !== managed || managed.released) return
                 checkStation(managed)
                 onTracksChanged?.invoke(slotIndex)
                 notifySlotUpdated(slotIndex)
@@ -2945,7 +2947,7 @@ class IptvPlayerPool(
             title = vf?.label ?: af?.label.orEmpty(),
             aspectRatio = slot.displayAspectRatio,
         )
-        val thermal = maxOf(latestThermalStatus, queryThermalStatus(context))
+        val thermal = cachedThermalStatus(context)
         return StreamDiagnosticsSnapshot(
             videoWidth = vf?.width?.takeIf { it > 0 } ?: slot.videoWidth,
             videoHeight = vf?.height?.takeIf { it > 0 } ?: slot.videoHeight,
@@ -3084,7 +3086,7 @@ class IptvPlayerPool(
     ) {
         lastMultiViewLayoutParams = MultiViewLayoutSnapshot(layout, focusedSlotIndex, tileCount, smartScalingEnabled)
         val tier = DeviceProfile.tier(context)
-        val thermal = maxOf(latestThermalStatus, queryThermalStatus(context))
+        val thermal = cachedThermalStatus(context)
         val forwardCapBytes = DeviceProfile.media3ForwardBufferCapBytes(context)
         val backCapBytes = DeviceProfile.media3BackBufferCapBytes(context)
         val totalMemBytes = DynamicAdaptiveLoadControl.queryDeviceTotalMemBytes(context)
@@ -3288,8 +3290,39 @@ class IptvPlayerPool(
         private val activePoolsLock = Any()
         private val activePoolRefs = ArrayList<WeakReference<IptvPlayerPool>>()
 
+        internal const val THERMAL_STATUS_CACHE_TTL_MS: Long = 5_000L
+        internal const val PRIMARY_DISPLAY_CACHE_TTL_MS: Long = 3_000L
+
+        private data class CachedDisplayMetrics(
+            val value: Triple<Int, Int, Int>,
+            val capturedElapsedMs: Long,
+        )
+
         @Volatile
         private var latestThermalStatus: Int = 0
+
+        @Volatile
+        private var latestThermalStatusUpdatedElapsedMs: Long = Long.MIN_VALUE
+
+        @Volatile
+        private var cachedPrimaryDisplayMetrics: CachedDisplayMetrics? = null
+
+        internal var monotonicClockMsProvider: () -> Long = {
+            runCatching { android.os.SystemClock.elapsedRealtime() }.getOrElse { System.nanoTime() / 1_000_000L }
+        }
+
+        internal fun invalidatePrimaryDisplayCache() {
+            cachedPrimaryDisplayMetrics = null
+        }
+
+        internal fun resetDynamicCachesForTest() {
+            latestThermalStatus = 0
+            latestThermalStatusUpdatedElapsedMs = Long.MIN_VALUE
+            cachedPrimaryDisplayMetrics = null
+            monotonicClockMsProvider = {
+                runCatching { android.os.SystemClock.elapsedRealtime() }.getOrElse { System.nanoTime() / 1_000_000L }
+            }
+        }
 
         private fun registerActivePool(pool: IptvPlayerPool) {
             synchronized(activePoolsLock) {
@@ -3319,9 +3352,25 @@ class IptvPlayerPool(
         /** Cross-worker hook for [MainActivity] thermal listener: steps down non-focused Multi-View tile caps on SEVERE/CRITICAL. */
         fun notifyThermalStatus(status: Int) {
             latestThermalStatus = status
+            latestThermalStatusUpdatedElapsedMs = monotonicClockMsProvider()
             for (pool in snapshotActivePools()) {
                 pool.handleThermalStatusChanged(status)
             }
+        }
+
+        internal fun cachedThermalStatus(
+            context: Context,
+            querier: (Context) -> Int = ::queryThermalStatus,
+        ): Int {
+            val nowMs = monotonicClockMsProvider()
+            val lastUpdated = latestThermalStatusUpdatedElapsedMs
+            if (lastUpdated != Long.MIN_VALUE && (nowMs - lastUpdated) in 0L until THERMAL_STATUS_CACHE_TTL_MS) {
+                return latestThermalStatus
+            }
+            val fresh = querier(context)
+            latestThermalStatus = fresh
+            latestThermalStatusUpdatedElapsedMs = nowMs
+            return fresh
         }
 
         internal fun queryThermalStatus(context: Context): Int {
@@ -3637,7 +3686,22 @@ class IptvPlayerPool(
         // --- Pool-level device, error classification & live-edge helpers ---
 
         @Suppress("DEPRECATION")
-        internal fun queryPrimaryDisplayMaxSizeAndFps(context: Context): Triple<Int, Int, Int> = runCatching {
+        internal fun queryPrimaryDisplayMaxSizeAndFps(
+            context: Context,
+            querier: (Context) -> Triple<Int, Int, Int> = ::queryPrimaryDisplayMaxSizeAndFpsUncached,
+        ): Triple<Int, Int, Int> {
+            val nowMs = monotonicClockMsProvider()
+            val cached = cachedPrimaryDisplayMetrics
+            if (cached != null && (nowMs - cached.capturedElapsedMs) in 0L until PRIMARY_DISPLAY_CACHE_TTL_MS) {
+                return cached.value
+            }
+            val fresh = querier(context)
+            cachedPrimaryDisplayMetrics = CachedDisplayMetrics(fresh, nowMs)
+            return fresh
+        }
+
+        @Suppress("DEPRECATION")
+        private fun queryPrimaryDisplayMaxSizeAndFpsUncached(context: Context): Triple<Int, Int, Int> = runCatching {
             val dm = context.applicationContext.getSystemService(DisplayManager::class.java)
             val mode = dm?.getDisplay(Display.DEFAULT_DISPLAY)?.mode ?: return@runCatching Triple(3840, 2160, 60)
             val w = maxOf(mode.physicalWidth, mode.physicalHeight).coerceAtLeast(1280)

@@ -485,15 +485,17 @@ internal class PlexPlaybackDelegate(
                 subtitles,
             )
         }
-        val effAudio = mapped(selectedAudioStreamId, false) ?: rememberedAudio
+        val mappedExplicitAudio = mapped(selectedAudioStreamId, false)
+        val mappedExplicitSub = if (automaticSubtitles) null else mapped(selectedSubtitleStreamId, true)
+        val effAudio = mappedExplicitAudio ?: rememberedAudio
             ?: matcher.rematch(targetPart, savedTracks?.audio, false)
-        val effSub = if (automaticSubtitles) null else mapped(selectedSubtitleStreamId, true) ?: rememberedSub
+        val effSub = if (automaticSubtitles) null else mappedExplicitSub ?: rememberedSub
             ?: if (savedTracks?.subtitleMode == SavedSubtitleMode.OFF) 0L
             else matcher.rematch(targetPart, savedTracks?.subtitle, true)
-        val hasExplicitStreamChange = registerActiveSession && ((selectedAudioStreamId != null && selectedAudioStreamId > 0L) ||
-            (selectedSubtitleStreamId != null && selectedSubtitleStreamId >= 0L))
+        val hasExplicitStreamChange = registerActiveSession && ((mappedExplicitAudio != null && mappedExplicitAudio > 0L) ||
+            (mappedExplicitSub != null && mappedExplicitSub >= 0L))
         if (hasExplicitStreamChange && targetPart != null && targetPart.id > 0L) {
-            ctx.recordSelectedStreams(targetPart.id, selectedAudioStreamId, selectedSubtitleStreamId)
+            ctx.recordSelectedStreams(targetPart.id, mappedExplicitAudio, mappedExplicitSub)
             withContext(ctx.ioDispatcher) {
                 runSuspendCatching {
                     plexClient.selectPartStreams(
@@ -501,8 +503,8 @@ internal class PlexPlaybackDelegate(
                         token = token,
                         clientIdentifier = cfg.clientIdentifier,
                         partId = targetPart.id,
-                        audioStreamId = selectedAudioStreamId?.takeIf { it > 0L },
-                        subtitleStreamId = selectedSubtitleStreamId?.takeIf { it >= 0L },
+                        audioStreamId = mappedExplicitAudio?.takeIf { it > 0L },
+                        subtitleStreamId = mappedExplicitSub?.takeIf { it >= 0L },
                         allParts = false,
                         platform = ctx.plexPlatformName(),
                         platformVersion = ctx.plexPlatformVersion(),

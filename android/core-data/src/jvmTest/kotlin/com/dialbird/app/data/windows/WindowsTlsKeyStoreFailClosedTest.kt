@@ -155,4 +155,61 @@ class WindowsTlsKeyStoreFailClosedTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun listPairedClientsCachesByFileStampAndInvalidatesOnWritesAndExternalChanges() {
+        val dir = Files.createTempDirectory("tls-clients-cache").toFile()
+        try {
+            val key = PlatformCrypto.randomBytes(32)
+            val s = store(dir, FixedKeyProvider(key))
+            val external = store(dir, FixedKeyProvider(key))
+
+            // Missing file returns emptyList and caches the missing-file stamp.
+            assertEquals(emptyList(), s.listPairedClients())
+            assertEquals(1, s.pairedClientsVaultReadCount.get())
+            assertEquals(emptyList(), s.listPairedClients())
+            assertEquals(1, s.pairedClientsVaultReadCount.get(), "repeated reads of missing file should hit cache")
+
+            // Local upsert updates cache immediately without needing a re-read on listPairedClients().
+            val c1 = PairedCompanionClient(
+                clientId = "apple-tv-1",
+                label = "Living Room",
+                certSha256Fingerprint = "aa:bb",
+                bearerToken = "tok-1",
+                createdAtMs = 1_000L,
+            )
+            s.upsertPairedClient(c1)
+            val readsAfterUpsert = s.pairedClientsVaultReadCount.get()
+            assertEquals(listOf(c1), s.listPairedClients())
+            assertEquals(listOf(c1), s.listPairedClients())
+            assertEquals(readsAfterUpsert, s.pairedClientsVaultReadCount.get(), "repeated reads on unmodified file must hit cache")
+
+            // External process/instance write changes file stamp -> cache miss -> picks up new client.
+            val c2 = PairedCompanionClient(
+                clientId = "iphone-2",
+                label = "Noah iPhone",
+                certSha256Fingerprint = "cc:dd",
+                bearerToken = "tok-2",
+                createdAtMs = 2_000L,
+            )
+            external.upsertPairedClient(c2)
+            assertEquals(listOf(c1, c2), s.listPairedClients())
+            val readsAfterExternal = s.pairedClientsVaultReadCount.get()
+            assertTrue(readsAfterExternal > readsAfterUpsert, "external modification must invalidate cache and re-read")
+            assertEquals(listOf(c1, c2), s.listPairedClients())
+            assertEquals(readsAfterExternal, s.pairedClientsVaultReadCount.get())
+
+            // Local remove updates cache immediately.
+            assertTrue(s.removePairedClient(c1.clientId))
+            val readsAfterRemove = s.pairedClientsVaultReadCount.get()
+            assertEquals(listOf(c2), s.listPairedClients())
+            assertEquals(readsAfterRemove, s.pairedClientsVaultReadCount.get())
+
+            // External deletion invalidates cache and returns emptyList cleanly.
+            assertTrue(s.pairedClientsFile.delete())
+            assertEquals(emptyList(), s.listPairedClients())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

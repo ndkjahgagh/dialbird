@@ -6,11 +6,26 @@ import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.net.CompositeX509TrustManager
 import com.dialbird.app.data.net.DesktopSystemTrust
 import com.dialbird.app.data.net.PlatformTrust
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.security.KeyPairGenerator
+import java.security.KeyStore
+import java.security.PrivateKey
+import java.security.PublicKey
+import java.security.Signature
 import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import java.security.spec.ECGenParameterSpec
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
+import javax.security.auth.x500.X500Principal
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -168,6 +183,163 @@ class V343DesktopPackagingTrustTest {
             trust.trustManager.checkServerTrusted(arrayOf(osRoot), "ECDHE_ECDSA")
         }
         assertEquals(0, jdkAccepting.serverChecks, "disallowed chain must fail before delegating")
+    }
+
+    private fun derSeq(vararg parts: ByteArray): ByteArray {
+        val body = ByteArrayOutputStream()
+        for (p in parts) body.write(p)
+        return derTlv(0x30, body.toByteArray())
+    }
+
+    private fun derTlv(tag: Int, content: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream(content.size + 6)
+        out.write(tag)
+        val len = content.size
+        when {
+            len < 0x80 -> out.write(len)
+            len <= 0xFF -> {
+                out.write(0x81)
+                out.write(len)
+            }
+            len <= 0xFFFF -> {
+                out.write(0x82)
+                out.write((len shr 8) and 0xFF)
+                out.write(len and 0xFF)
+            }
+            else -> {
+                out.write(0x83)
+                out.write((len shr 16) and 0xFF)
+                out.write((len shr 8) and 0xFF)
+                out.write(len and 0xFF)
+            }
+        }
+        out.write(content)
+        return out.toByteArray()
+    }
+
+    private fun derTime(date: Date): ByteArray {
+        val utc = TimeZone.getTimeZone("UTC")
+        val cal = Calendar.getInstance(utc).apply { time = date }
+        return if (cal.get(Calendar.YEAR) in 1950..2049) {
+            val fmt = SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US).apply { timeZone = utc }
+            derTlv(0x17, fmt.format(date).toByteArray(Charsets.US_ASCII))
+        } else {
+            val fmt = SimpleDateFormat("yyyyMMddHHmmss'Z'", Locale.US).apply { timeZone = utc }
+            derTlv(0x18, fmt.format(date).toByteArray(Charsets.US_ASCII))
+        }
+    }
+
+    private fun signTestEcCert(
+        serial: Int,
+        issuerDn: String,
+        subjectDn: String,
+        subjectPublicKey: PublicKey,
+        issuerPrivateKey: PrivateKey,
+        isCa: Boolean,
+    ): X509Certificate {
+        val now = System.currentTimeMillis()
+        val sigAlgId = derSeq(derTlv(0x06, byteArrayOf(0x2A, 0x86.toByte(), 0x48, 0xCE.toByte(), 0x3D, 0x04, 0x03, 0x02)))
+        val validity = derSeq(derTime(Date(now - 86_400_000L)), derTime(Date(now + 86_400_000L * 30L)))
+        val basicConstraintsVal = if (isCa) derSeq(derTlv(0x01, byteArrayOf(0xFF.toByte()))) else derSeq()
+        val basicConstraintsExt = derSeq(
+            derTlv(0x06, byteArrayOf(0x55, 0x1D, 0x13)),
+            derTlv(0x01, byteArrayOf(0xFF.toByte())),
+            derTlv(0x04, basicConstraintsVal),
+        )
+        val tbsCert = derSeq(
+            derTlv(0xA0, derTlv(0x02, byteArrayOf(0x02))),
+            derTlv(0x02, byteArrayOf(serial.toByte())),
+            sigAlgId,
+            X500Principal(issuerDn).encoded,
+            validity,
+            X500Principal(subjectDn).encoded,
+            subjectPublicKey.encoded,
+            derTlv(0xA3, derSeq(basicConstraintsExt)),
+        )
+        val signature = Signature.getInstance("SHA256withECDSA").apply {
+            initSign(issuerPrivateKey)
+            update(tbsCert)
+        }.sign()
+        val fullCert = derSeq(tbsCert, sigAlgId, derTlv(0x03, byteArrayOf(0x00) + signature))
+        return CertificateFactory.getInstance("X.509")
+            .generateCertificate(ByteArrayInputStream(fullCert)) as X509Certificate
+    }
+
+    private fun trustManagerFrom(vararg certs: X509Certificate): X509TrustManager {
+        val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
+        certs.forEachIndexed { idx, cert -> ks.setCertificateEntry("cert-$idx", cert) }
+        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+        tmf.init(ks)
+        return tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
+    }
+
+    @Test
+    fun windowsDisallowedRootRejectsLeafIntermediateChainWhenRootOmitted() {
+        val kpg = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
+        val badRootKp = kpg.generateKeyPair()
+        val interKp = kpg.generateKeyPair()
+        val leafKp = kpg.generateKeyPair()
+        val goodRootKp = kpg.generateKeyPair()
+        val goodLeafKp = kpg.generateKeyPair()
+
+        val badRootDn = "CN=Disallowed Test Root CA"
+        val interDn = "CN=Disallowed Test Intermediate CA"
+        val leafDn = "CN=leaf.disallowed.invalid"
+        val goodRootDn = "CN=Allowed Test Root CA"
+        val goodLeafDn = "CN=leaf.allowed.invalid"
+
+        val badRoot = signTestEcCert(1, badRootDn, badRootDn, badRootKp.public, badRootKp.private, isCa = true)
+        val intermediate = signTestEcCert(2, badRootDn, interDn, interKp.public, badRootKp.private, isCa = true)
+        val leaf = signTestEcCert(3, interDn, leafDn, leafKp.public, interKp.private, isCa = false)
+        val goodRoot = signTestEcCert(4, goodRootDn, goodRootDn, goodRootKp.public, goodRootKp.private, isCa = true)
+        val goodLeaf = signTestEcCert(5, goodRootDn, goodLeafDn, goodLeafKp.public, goodRootKp.private, isCa = false)
+
+        val defaultWithBoth = trustManagerFrom(badRoot, goodRoot)
+        val osWithGoodOnly = trustManagerFrom(goodRoot)
+
+        // Baseline: without disallow list, [leaf, intermediate] (root omitted) chains to badRoot in defaultTrust and is accepted.
+        val baseline = assertNotNull(
+            DesktopSystemTrust.platformTlsTrust(
+                isWindows = true,
+                osTrustManagerProvider = { osWithGoodOnly },
+                defaultTrustManagerProvider = { defaultWithBoth },
+                disallowedThumbprintsProvider = { emptySet() },
+            ),
+        )
+        baseline.trustManager.checkServerTrusted(arrayOf(leaf, intermediate), "ECDHE_ECDSA")
+
+        // F-01: disallowing badRoot must strip it from defaultTrust anchors so [leaf, intermediate] (root omitted) is rejected.
+        val badThumbprint = DesktopSystemTrust.certSha256Hex(badRoot)
+        val filtered = assertNotNull(
+            DesktopSystemTrust.platformTlsTrust(
+                isWindows = true,
+                osTrustManagerProvider = { osWithGoodOnly },
+                defaultTrustManagerProvider = { defaultWithBoth },
+                disallowedThumbprintsProvider = { setOf(badThumbprint) },
+            ),
+        )
+        assertFalse(badRoot in filtered.trustManager.acceptedIssuers.toSet())
+        assertTrue(goodRoot in filtered.trustManager.acceptedIssuers.toSet())
+        assertFailsWith<CertificateException> {
+            filtered.trustManager.checkServerTrusted(arrayOf(leaf, intermediate), "ECDHE_ECDSA")
+        }
+        // Unrelated allowed roots remain trusted.
+        filtered.trustManager.checkServerTrusted(arrayOf(goodLeaf), "ECDHE_ECDSA")
+
+        // Edge case: when all issuers of defaultTrust are disallowed, must reject rather than falling back to unfiltered defaultTrust.
+        val defaultOnlyBad = trustManagerFrom(badRoot)
+        val allDisallowedDefault = assertNotNull(
+            DesktopSystemTrust.platformTlsTrust(
+                isWindows = true,
+                osTrustManagerProvider = { osWithGoodOnly },
+                defaultTrustManagerProvider = { defaultOnlyBad },
+                disallowedThumbprintsProvider = { setOf(badThumbprint) },
+            ),
+        )
+        assertFailsWith<CertificateException> {
+            allDisallowedDefault.trustManager.checkServerTrusted(arrayOf(leaf, intermediate), "ECDHE_ECDSA")
+        }
+        allDisallowedDefault.trustManager.checkServerTrusted(arrayOf(goodLeaf), "ECDHE_ECDSA")
     }
 
     @Test

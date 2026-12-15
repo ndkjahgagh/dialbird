@@ -2169,7 +2169,9 @@ internal class SinglePlaybackCoordinator(
 
     private fun maybeFetchXtreamShortEpg(channel: ChannelEntity, preferredDnsIndex: Int = singlePlayerBackupDnsIndex) {
         if (!channel.streamRef.startsWith("xtream:live:")) return
-        val source = store.uiStateHolder.value.sources.firstOrNull { it.id == channel.sourceId && it.enabled } ?: return
+        val initialSnap = store.uiStateHolder.value
+        if (!initialSnap.enabledModules.iptvLive) return
+        val source = initialSnap.sources.firstOrNull { it.id == channel.sourceId && it.enabled } ?: return
         if (source.sourceType != SourceType.XTREAM.name) return
         val streamId = channel.streamRef.removePrefix("xtream:live:").substringBefore('.').trim()
         if (streamId.isEmpty()) return
@@ -2183,7 +2185,9 @@ internal class SinglePlaybackCoordinator(
             }
             shortEpgLastFetchMs[channel.channelId] = nowMs - (14 * 60_000L)
         }
-        val ua = source.userAgent.ifBlank { store.uiStateHolder.value.defaultUserAgent }
+        val expectedProfileId = initialSnap.activeProfile.id
+        val expectedEpgGen = store.epgGuide.epgIndexGen.get()
+        val ua = source.userAgent.ifBlank { initialSnap.defaultUserAgent }
         val targetTvgLower = channel.tvgIdLower.ifBlank { "xtream:$streamId" }
         val resolvedPreferredDns = preferredDnsIndex.coerceAtLeast(0)
         // P1-20: Track short-EPG fetch in store.jobs.
@@ -2213,6 +2217,13 @@ internal class SinglePlaybackCoordinator(
                 }.getOrDefault(emptyList())
             }
             if (programs.isEmpty()) return@launchTracked
+            val postSnap = store.uiStateHolder.value
+            if (store.epgGuide.epgIndexGen.get() != expectedEpgGen ||
+                postSnap.activeProfile.id != expectedProfileId ||
+                !postSnap.enabledModules.iptvLive
+            ) {
+                return@launchTracked
+            }
             synchronized(shortEpgLock) {
                 shortEpgLastFetchMs.remove(channel.channelId)
                 if (shortEpgLastFetchMs.size >= 64) {
@@ -2222,11 +2233,18 @@ internal class SinglePlaybackCoordinator(
             }
             val nowSec = store.storePlatform.currentTimeMs() / 1000L
             val offsetSec = (source.epgOffsetMinutes.coerceIn(-720, 720) +
-                (store.uiStateHolder.value.channelPrefs[channel.channelId]?.epgOffsetMinutes ?: 0).coerceIn(-720, 720) +
+                (postSnap.channelPrefs[channel.channelId]?.epgOffsetMinutes ?: 0).coerceIn(-720, 720) +
                 channel.tvgShiftMinutes.coerceIn(-1440, 1440)) * 60L
             val shifted = if (offsetSec == 0L) programs else programs.map { p -> p.withDisplayOffsetSeconds(offsetSec) }
             val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(shifted, nowSec)
             store.uiStateHolder.update { cur ->
+                if (store.epgGuide.epgIndexGen.get() != expectedEpgGen ||
+                    cur.activeProfile.id != expectedProfileId ||
+                    !cur.enabledModules.iptvLive ||
+                    !store.parentalSession.allowsChannelWithPrefs(channel, cur.parent, cur.channelPrefs, cur.activeProfile)
+                ) {
+                    return@update cur
+                }
                 val mergedEpg = cur.epgByChannelId + (channel.channelId to shifted)
                 val sp = cur.singlePlayer
                 val nextSp = if (sp.isSinglePlayerOpen && sp.isLiveStream && sp.activeChannelId == channel.channelId && sp.currentProgramTitle.isBlank() && nowProg != null) {

@@ -146,9 +146,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
             remove = null
             removeServer = null
             removeRule = null
-            if (target != null && !viewModel.isChannelAllowedByParental(target!!)) {
-                target = null
-            }
+            target = null
         }
         val activeRec = playing
         if (activeRec != null && !viewModel.canAccessRecording(activeRec)) {
@@ -553,7 +551,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
             onDismiss = { showAddRuleDialog = false },
         )
     }
-    target?.takeIf { ch -> !state.isMutationRestricted || viewModel.isChannelAllowedByParental(ch) }
+    target?.takeIf { !state.isMutationRestricted }
         ?.let { ch -> RecordDialog(ch, ch.title, null, null, zone, viewModel) { target = null } }
     // UI-P2-05: DialbirdConfirmDialog with explicit destructive labels and safe initial TV focus.
     remove?.let { item ->

@@ -62,6 +62,39 @@ object WindowsRecordingStorage {
     private val lockCheckMutex = Any()
     private val companionJson = Json { ignoreUnknownKeys = true }
     private val MEDIA_BYTE_EXTENSIONS = setOf("ts", "mp4", "m4s")
+    private val TERMINAL_MEDIA_CACHE_STATUSES = setOf(
+        Recording.COMPLETE,
+        Recording.PARTIAL,
+        Recording.FAILED,
+        Recording.SKIPPED,
+    )
+    private const val MAX_TERMINAL_BYTES_CACHE_ENTRIES = 512
+
+    private data class TerminalBytesCacheKey(
+        val rootDir: String,
+        val configuredRoot: String,
+        val recordingId: String,
+        val status: String,
+        val safDocumentUri: String?,
+    )
+
+    private val terminalBytesCacheLock = Any()
+    private val terminalBytesCache = object : LinkedHashMap<TerminalBytesCacheKey, Long>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TerminalBytesCacheKey, Long>?): Boolean =
+            size > MAX_TERMINAL_BYTES_CACHE_ENTRIES
+    }
+
+    internal fun invalidateCachedLocalMediaBytes(recordingId: String) {
+        synchronized(terminalBytesCacheLock) {
+            terminalBytesCache.keys.removeIf { it.recordingId == recordingId }
+        }
+    }
+
+    internal fun clearCachedLocalMediaBytesForTest() {
+        synchronized(terminalBytesCacheLock) {
+            terminalBytesCache.clear()
+        }
+    }
 
     fun lockFileForRecording(paths: WindowsPlatformPaths, recordingId: String): File {
         require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
@@ -175,7 +208,67 @@ object WindowsRecordingStorage {
         return false
     }
 
+    /**
+     * Deletes a single per-recording `.lock` file if it is not currently held in-process or by another process.
+     */
+    fun deleteRecordingLockIfIdle(paths: WindowsPlatformPaths, recordingId: String): Boolean {
+        if (!WindowsTaskScheduler.isValidRecordingId(recordingId)) return false
+        val locksDir = File(paths.dvrLogsDir, "locks")
+        val lockFile = File(locksDir, "$recordingId.lock")
+        if (!lockFile.isFile) return false
+        return tryDeleteUnheldLockFile(lockFile)
+    }
+
+    /**
+     * Removes unheld `.lock` files under `dvrLogsDir/locks/` whose recording ID is no longer in
+     * [activeOrPendingIds] so stale lock files never accumulate indefinitely across completed recordings.
+     */
+    fun pruneStaleRecordingLocks(
+        paths: WindowsPlatformPaths,
+        activeOrPendingIds: Set<String>,
+    ): Int {
+        val locksDir = File(paths.dvrLogsDir, "locks")
+        if (!locksDir.isDirectory) return 0
+        val lockFiles = locksDir.listFiles { f -> f.isFile && f.name.endsWith(".lock") }.orEmpty()
+        var pruned = 0
+        for (file in lockFiles) {
+            val recordingId = file.name.removeSuffix(".lock")
+            if (recordingId in activeOrPendingIds) continue
+            if (tryDeleteUnheldLockFile(file)) {
+                pruned++
+            }
+        }
+        return pruned
+    }
+
+    private fun tryDeleteUnheldLockFile(lockFile: File): Boolean {
+        val key = runCatching { lockFile.canonicalPath }.getOrNull() ?: return false
+        synchronized(lockCheckMutex) {
+            if (key in activeInProcessLocks) return false
+            if (!lockFile.isFile) return false
+            val unlocked = try {
+                FileChannel.open(lockFile.toPath(), StandardOpenOption.WRITE).use { channel ->
+                    val lock = try {
+                        channel.tryLock()
+                    } catch (_: OverlappingFileLockException) {
+                        null
+                    }
+                    if (lock != null) {
+                        runCatching { lock.release() }
+                        true
+                    } else {
+                        false
+                    }
+                }
+            } catch (_: Throwable) {
+                false
+            }
+            return unlocked && runCatching { lockFile.delete() }.getOrDefault(false)
+        }
+    }
+
     private const val COMPANION_VAULT_KEY = "companion_stream"
+    internal const val SHARED_COMPANION_VAULT_FILE_NAME = "companion-streams.vault.json"
 
     @Serializable
     private data class EncryptedVaultHeader(
@@ -186,6 +279,7 @@ object WindowsRecordingStorage {
     internal interface CompanionVaultBackend {
         fun write(file: File, key: String, value: String)
         fun read(file: File, key: String): String?
+        fun delete(file: File, key: String) {}
     }
 
     private object DesktopVaultBackend : CompanionVaultBackend {
@@ -195,19 +289,30 @@ object WindowsRecordingStorage {
 
         override fun read(file: File, key: String): String? =
             DesktopCredentialStore(file).getExtraEpgUrl(key).takeIf { it.isNotBlank() }
+
+        override fun delete(file: File, key: String) {
+            if (!file.isFile) return
+            DesktopCredentialStore(file).deleteExtraEpgUrl(key)
+        }
     }
 
-    private fun companionStreamFile(
+    internal fun sharedCompanionVaultFile(
         paths: WindowsPlatformPaths,
-        recordingId: String,
         createDir: Boolean = false,
     ): File {
-        require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
         val dir = File(paths.dvrLogsDir, "companion-streams")
         if (createDir && !dir.exists()) {
             dir.mkdirs()
         }
-        return File(dir, "$recordingId.json")
+        return File(dir, SHARED_COMPANION_VAULT_FILE_NAME)
+    }
+
+    private fun legacyCompanionStreamFile(
+        paths: WindowsPlatformPaths,
+        recordingId: String,
+    ): File {
+        require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
+        return File(File(paths.dvrLogsDir, "companion-streams"), "$recordingId.json")
     }
 
     private fun isEncryptedVaultFile(file: File): Boolean {
@@ -244,17 +349,24 @@ object WindowsRecordingStorage {
         vaultBackend: CompanionVaultBackend,
         sourceId: String = "",
     ) {
-        val file = companionStreamFile(paths, recordingId, createDir = true)
-        if (file.isFile && !isEncryptedVaultFile(file)) {
-            // Remove any legacy plaintext JSON before writing the encrypted vault envelope.
-            runCatching { file.delete() }
+        require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
+        val vaultFile = sharedCompanionVaultFile(paths, createDir = true)
+        if (vaultFile.isFile && !isEncryptedVaultFile(vaultFile)) {
+            // Remove any corrupted/unencrypted file before writing the encrypted shared vault envelope.
+            runCatching { vaultFile.delete() }
         }
         val payload = CompanionStreamFallback(streamUrl = streamUrl, userAgent = userAgent, sourceId = sourceId)
         val encoded = companionJson.encodeToString(CompanionStreamFallback.serializer(), payload)
-        vaultBackend.write(file, COMPANION_VAULT_KEY, encoded)
-        if (!isEncryptedVaultFile(file)) {
-            runCatching { file.delete() }
+        vaultBackend.write(vaultFile, recordingId, encoded)
+        if (!isEncryptedVaultFile(vaultFile)) {
+            runCatching { vaultFile.delete() }
             throw IllegalStateException("Companion stream fallback was not persisted as an encrypted vault envelope")
+        }
+        // Clean up any legacy per-recording file superseded by the shared vault entry.
+        val legacyFile = legacyCompanionStreamFile(paths, recordingId)
+        if (legacyFile.exists()) {
+            runCatching { legacyFile.delete() }
+            deleteSidecarVaultFiles(legacyFile)
         }
     }
 
@@ -267,25 +379,93 @@ object WindowsRecordingStorage {
         vaultBackend: CompanionVaultBackend,
     ): CompanionStreamFallback? {
         if (!WindowsTaskScheduler.isValidRecordingId(recordingId)) return null
-        val file = companionStreamFile(paths, recordingId, createDir = false)
-        if (!file.isFile) return null
-        if (!isEncryptedVaultFile(file)) {
+        val vaultFile = sharedCompanionVaultFile(paths, createDir = false)
+        if (vaultFile.isFile) {
+            if (!isEncryptedVaultFile(vaultFile)) {
+                runCatching { vaultFile.delete() }
+                deleteSidecarVaultFiles(vaultFile)
+            } else {
+                val fromShared = runCatching {
+                    val raw = vaultBackend.read(vaultFile, recordingId) ?: return@runCatching null
+                    companionJson.decodeFromString(CompanionStreamFallback.serializer(), raw)
+                }.getOrNull()
+                if (fromShared != null) return fromShared
+            }
+        }
+        // Backward-compatible read fallback for legacy per-recording `<id>.json` files.
+        val legacyFile = legacyCompanionStreamFile(paths, recordingId)
+        if (!legacyFile.isFile) return null
+        if (!isEncryptedVaultFile(legacyFile)) {
             // Delete/ignore stale unencrypted or non-vault .json payloads on disk.
-            runCatching { file.delete() }
-            deleteSidecarVaultFiles(file)
+            runCatching { legacyFile.delete() }
+            deleteSidecarVaultFiles(legacyFile)
             return null
         }
         return runCatching {
-            val raw = vaultBackend.read(file, COMPANION_VAULT_KEY) ?: return null
+            val raw = vaultBackend.read(legacyFile, COMPANION_VAULT_KEY) ?: return null
             companionJson.decodeFromString(CompanionStreamFallback.serializer(), raw)
         }.getOrNull()
     }
 
     fun deleteCompanionStreamFallback(paths: WindowsPlatformPaths, recordingId: String) {
         if (!WindowsTaskScheduler.isValidRecordingId(recordingId)) return
-        val file = companionStreamFile(paths, recordingId, createDir = false)
-        runCatching { file.delete() }
-        deleteSidecarVaultFiles(file)
+        val vaultFile = sharedCompanionVaultFile(paths, createDir = false)
+        if (vaultFile.isFile) {
+            if (isEncryptedVaultFile(vaultFile)) {
+                runCatching { DesktopVaultBackend.delete(vaultFile, recordingId) }
+            } else {
+                runCatching { vaultFile.delete() }
+                deleteSidecarVaultFiles(vaultFile)
+            }
+        }
+        // Also delete any legacy per-recording file and its sidecar lock/key files.
+        val legacyFile = legacyCompanionStreamFile(paths, recordingId)
+        if (legacyFile.exists()) {
+            runCatching { legacyFile.delete() }
+        }
+        deleteSidecarVaultFiles(legacyFile)
+    }
+
+    /**
+     * Prunes stale companion fallback entries (both inside the shared vault and legacy per-recording
+     * `<id>.json` files) whose recording ID is no longer in [activeOrPendingIds].
+     */
+    fun pruneStaleCompanionFallbacks(
+        paths: WindowsPlatformPaths,
+        activeOrPendingIds: Set<String>,
+    ): Int {
+        val dir = File(paths.dvrLogsDir, "companion-streams")
+        if (!dir.isDirectory) return 0
+        var pruned = 0
+        val vaultFile = File(dir, SHARED_COMPANION_VAULT_FILE_NAME)
+        if (vaultFile.isFile) {
+            if (!isEncryptedVaultFile(vaultFile)) {
+                runCatching { vaultFile.delete() }
+                deleteSidecarVaultFiles(vaultFile)
+            } else {
+                runCatching {
+                    val store = DesktopCredentialStore(vaultFile)
+                    val staleKeys = store.allExtraEpgUrls().keys.filter { it !in activeOrPendingIds }
+                    if (staleKeys.isNotEmpty()) {
+                        store.setExtraEpgUrlsBatch(staleKeys.associateWith { "" })
+                        pruned += staleKeys.size
+                    }
+                }
+            }
+        }
+        for (file in dir.listFiles().orEmpty()) {
+            if (!file.isFile) continue
+            val name = file.name
+            if (name == SHARED_COMPANION_VAULT_FILE_NAME || name.startsWith(".")) continue
+            if (!name.endsWith(".json")) continue
+            val recId = name.removeSuffix(".json")
+            if (recId in activeOrPendingIds) continue
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                pruned++
+            }
+            deleteSidecarVaultFiles(file)
+        }
+        return pruned
     }
 
     fun parseLocalDirectoryPath(raw: String?): File? {
@@ -324,33 +504,43 @@ object WindowsRecordingStorage {
     private fun configuredSafTreeDir(prefs: PreferencesStore): File? =
         parseLocalDirectoryPath(prefs.getString(Recording.PREF_DVR_SAF_TREE_URI))
 
-    private fun protectedRootPaths(paths: WindowsPlatformPaths, prefs: PreferencesStore): Set<Path> {
-        val roots = LinkedHashSet<Path>()
-        listOfNotNull(
+    internal data class StorageRootPaths(
+        val configuredRoot: File,
+        val protectedRoots: Set<Path>,
+        val recordingRoots: Set<Path>,
+    )
+
+    internal fun computeStorageRootPaths(
+        paths: WindowsPlatformPaths,
+        prefs: PreferencesStore,
+    ): StorageRootPaths {
+        val configuredRoot = resolveConfiguredRootDir(paths, prefs)
+        val safTreeDir = configuredSafTreeDir(prefs)
+        val recordingsPath = runCatching { paths.recordingsDir.canonicalFile.toPath() }.getOrNull()
+        val configuredPath = runCatching { configuredRoot.canonicalFile.toPath() }.getOrNull()
+        val safTreePath = safTreeDir?.let { runCatching { it.canonicalFile.toPath() }.getOrNull() }
+
+        val recRoots = LinkedHashSet<Path>(3)
+        recordingsPath?.let(recRoots::add)
+        configuredPath?.let(recRoots::add)
+        safTreePath?.let(recRoots::add)
+
+        val protRoots = LinkedHashSet<Path>(8)
+        listOf(
             paths.rootDir,
-            paths.recordingsDir,
             paths.downloadsDir,
             paths.cacheDir,
             paths.backupsDir,
             paths.dvrLogsDir,
-            resolveConfiguredRootDir(paths, prefs),
-            configuredSafTreeDir(prefs),
         ).forEach { dir ->
-            runCatching { dir.canonicalFile.toPath() }.getOrNull()?.let(roots::add)
+            runCatching { dir.canonicalFile.toPath() }.getOrNull()?.let(protRoots::add)
         }
-        return roots
-    }
-
-    private fun recordingRootPaths(paths: WindowsPlatformPaths, prefs: PreferencesStore): Set<Path> {
-        val roots = LinkedHashSet<Path>()
-        listOfNotNull(
-            paths.recordingsDir,
-            resolveConfiguredRootDir(paths, prefs),
-            configuredSafTreeDir(prefs),
-        ).forEach { dir ->
-            runCatching { dir.canonicalFile.toPath() }.getOrNull()?.let(roots::add)
-        }
-        return roots
+        protRoots.addAll(recRoots)
+        return StorageRootPaths(
+            configuredRoot = configuredRoot,
+            protectedRoots = protRoots,
+            recordingRoots = recRoots,
+        )
     }
 
     internal fun isVerifiedPerRecordingDir(
@@ -358,16 +548,20 @@ object WindowsRecordingStorage {
         recording: Recording,
         paths: WindowsPlatformPaths,
         prefs: PreferencesStore,
+    ): Boolean = isVerifiedPerRecordingDir(dir, recording, computeStorageRootPaths(paths, prefs))
+
+    private fun isVerifiedPerRecordingDir(
+        dir: File,
+        recording: Recording,
+        roots: StorageRootPaths,
     ): Boolean {
         val dirPath = runCatching { dir.canonicalFile.toPath() }.getOrNull() ?: return false
-        val protectedRoots = protectedRootPaths(paths, prefs)
-        if (protectedRoots.any { root -> dirPath == root || root.startsWith(dirPath) }) {
+        if (roots.protectedRoots.any { root -> dirPath == root || root.startsWith(dirPath) }) {
             return false
         }
         val safeId = sanitizeRecordingId(recording.id)
         if (!isValidSafeId(safeId)) return false
-        val recRoots = recordingRootPaths(paths, prefs)
-        val strictlyBeneathRoot = recRoots.any { root ->
+        val strictlyBeneathRoot = roots.recordingRoots.any { root ->
             dirPath != root && dirPath.startsWith(root) && dirPath.parent == root
         }
         val matchesRecordingFolder = dirPath.fileName?.toString() == safeId
@@ -379,16 +573,20 @@ object WindowsRecordingStorage {
         recording: Recording,
         paths: WindowsPlatformPaths,
         prefs: PreferencesStore,
+    ): Boolean = isFileInVerifiedPerRecordingDir(file, recording, computeStorageRootPaths(paths, prefs))
+
+    private fun isFileInVerifiedPerRecordingDir(
+        file: File,
+        recording: Recording,
+        roots: StorageRootPaths,
     ): Boolean {
         val filePath = runCatching { file.canonicalFile.toPath() }.getOrNull() ?: return false
-        val protectedRoots = protectedRootPaths(paths, prefs)
-        if (protectedRoots.any { root -> filePath == root || root.startsWith(filePath) }) {
+        if (roots.protectedRoots.any { root -> filePath == root || root.startsWith(filePath) }) {
             return false
         }
         val safeId = sanitizeRecordingId(recording.id)
         if (!isValidSafeId(safeId)) return false
-        val recRoots = recordingRootPaths(paths, prefs)
-        return recRoots.any { root ->
+        return roots.recordingRoots.any { root ->
             val recDir = root.resolve(safeId).normalize()
             filePath != recDir && filePath.startsWith(recDir)
         }
@@ -399,17 +597,21 @@ object WindowsRecordingStorage {
         recording: Recording,
         paths: WindowsPlatformPaths,
         prefs: PreferencesStore,
+    ): Boolean = isVerifiedDirectMediaFile(file, recording, computeStorageRootPaths(paths, prefs))
+
+    private fun isVerifiedDirectMediaFile(
+        file: File,
+        recording: Recording,
+        roots: StorageRootPaths,
     ): Boolean {
-        if (isFileInVerifiedPerRecordingDir(file, recording, paths, prefs)) return true
+        if (isFileInVerifiedPerRecordingDir(file, recording, roots)) return true
         val filePath = runCatching { file.canonicalFile.toPath() }.getOrNull() ?: return false
-        val protectedRoots = protectedRootPaths(paths, prefs)
-        if (protectedRoots.any { root -> filePath == root || root.startsWith(filePath) }) {
+        if (roots.protectedRoots.any { root -> filePath == root || root.startsWith(filePath) }) {
             return false
         }
         val safeId = sanitizeRecordingId(recording.id)
         if (!isValidSafeId(safeId)) return false
-        val recRoots = recordingRootPaths(paths, prefs)
-        return recRoots.any { root ->
+        return roots.recordingRoots.any { root ->
             filePath.parent == root &&
                 isMediaByteFile(file) &&
                 file.nameWithoutExtension.let { base ->
@@ -423,20 +625,24 @@ object WindowsRecordingStorage {
         recording: Recording,
         paths: WindowsPlatformPaths,
         prefs: PreferencesStore,
+    ): Boolean = isVerifiedPlayableDirectFile(file, recording, computeStorageRootPaths(paths, prefs))
+
+    private fun isVerifiedPlayableDirectFile(
+        file: File,
+        recording: Recording,
+        roots: StorageRootPaths,
     ): Boolean {
-        if (isFileInVerifiedPerRecordingDir(file, recording, paths, prefs)) return true
+        if (isFileInVerifiedPerRecordingDir(file, recording, roots)) return true
         val filePath = runCatching { file.canonicalFile.toPath() }.getOrNull() ?: return false
-        val protectedRoots = protectedRootPaths(paths, prefs)
-        if (protectedRoots.any { root -> filePath == root || root.startsWith(filePath) }) {
+        if (roots.protectedRoots.any { root -> filePath == root || root.startsWith(filePath) }) {
             return false
         }
         val safeId = sanitizeRecordingId(recording.id)
         if (!isValidSafeId(safeId)) return false
-        val recRoots = recordingRootPaths(paths, prefs)
         // Direct-file rows outside the canonical <recordingId> subdirectory are restricted to
         // single media-byte files sitting directly under a verified recording root (never .m3u8
         // playlists or arbitrary parent directories that would expose sibling files).
-        return recRoots.any { root ->
+        return roots.recordingRoots.any { root ->
             filePath.parent == root && isMediaByteFile(file)
         }
     }
@@ -481,23 +687,29 @@ object WindowsRecordingStorage {
         recording: Recording,
         paths: WindowsPlatformPaths,
         prefs: PreferencesStore,
+    ): List<File> = candidateRecordingDirs(recording, paths, computeStorageRootPaths(paths, prefs))
+
+    private fun candidateRecordingDirs(
+        recording: Recording,
+        paths: WindowsPlatformPaths,
+        roots: StorageRootPaths,
     ): List<File> {
         val candidates = LinkedHashSet<File>()
         parseLocalDirectoryPath(recording.safDocumentUri)?.let { uriTarget ->
             // Never fall back to uriTarget.parentFile: moving a recording out of a custom root
             // would otherwise expose the custom root and all sibling recordings to deletion.
-            if (uriTarget.isDirectory && isVerifiedPerRecordingDir(uriTarget, recording, paths, prefs)) {
+            if (uriTarget.isDirectory && isVerifiedPerRecordingDir(uriTarget, recording, roots)) {
                 candidates.add(uriTarget)
             }
         }
         val safeId = sanitizeRecordingId(recording.id)
         if (isValidSafeId(safeId)) {
-            val configuredDir = resolveRecordingDir(recording, paths, prefs)
-            if (isVerifiedPerRecordingDir(configuredDir, recording, paths, prefs)) {
+            val configuredDir = File(roots.configuredRoot, safeId)
+            if (isVerifiedPerRecordingDir(configuredDir, recording, roots)) {
                 candidates.add(configuredDir)
             }
             runCatching { paths.dvrRecordingDir(recording.id) }.getOrNull()?.let { defaultDir ->
-                if (isVerifiedPerRecordingDir(defaultDir, recording, paths, prefs)) {
+                if (isVerifiedPerRecordingDir(defaultDir, recording, roots)) {
                     candidates.add(defaultDir)
                 }
             }
@@ -510,16 +722,17 @@ object WindowsRecordingStorage {
         paths: WindowsPlatformPaths,
         prefs: PreferencesStore,
     ): List<File> {
+        val roots = computeStorageRootPaths(paths, prefs)
         parseLocalDirectoryPath(recording.safDocumentUri)?.let { direct ->
             if (direct.isFile) {
-                return if (isVerifiedPlayableDirectFile(direct, recording, paths, prefs) && isPlayableMediaFile(direct)) {
+                return if (isVerifiedPlayableDirectFile(direct, recording, roots) && isPlayableMediaFile(direct)) {
                     listOf(direct)
                 } else {
                     emptyList()
                 }
             }
         }
-        for (dir in candidateRecordingDirs(recording, paths, prefs)) {
+        for (dir in candidateRecordingDirs(recording, paths, roots)) {
             if (!dir.isDirectory) continue
             val found = collectPlayableFilesInDir(dir)
             if (found.isNotEmpty()) return found
@@ -566,25 +779,103 @@ object WindowsRecordingStorage {
         recording: Recording,
         paths: WindowsPlatformPaths,
         prefs: PreferencesStore,
+    ): Long = localMediaBytes(recording, paths, computeStorageRootPaths(paths, prefs))
+
+    internal fun localMediaBytes(
+        recording: Recording,
+        paths: WindowsPlatformPaths,
+        roots: StorageRootPaths,
     ): Long {
-        for (dir in candidateRecordingDirs(recording, paths, prefs)) {
+        val cacheKey = if (recording.status in TERMINAL_MEDIA_CACHE_STATUSES) {
+            TerminalBytesCacheKey(
+                rootDir = paths.rootDir.absolutePath,
+                configuredRoot = roots.configuredRoot.absolutePath,
+                recordingId = recording.id,
+                status = recording.status,
+                safDocumentUri = recording.safDocumentUri,
+            )
+        } else {
+            null
+        }
+        if (cacheKey != null) {
+            synchronized(terminalBytesCacheLock) {
+                terminalBytesCache[cacheKey]?.let { return it }
+            }
+        }
+
+        val computed = computeLocalMediaBytes(recording, paths, roots)
+        if (cacheKey != null) {
+            synchronized(terminalBytesCacheLock) {
+                terminalBytesCache[cacheKey] = computed
+            }
+        }
+        return computed
+    }
+
+    private fun computeLocalMediaBytes(
+        recording: Recording,
+        paths: WindowsPlatformPaths,
+        roots: StorageRootPaths,
+    ): Long {
+        for (dir in candidateRecordingDirs(recording, paths, roots)) {
             if (!dir.isDirectory) continue
-            val mediaBytes = dir.walkTopDown()
-                .onEnter(::isUnlinkedEntry)
-                .filter { it.isFile && isMediaByteFile(it) && isUnlinkedEntry(it) }
-                .sumOf { it.length() }
+            val mediaBytes = sumMediaBytesInDirectory(dir)
             if (mediaBytes > 0L) return mediaBytes
         }
         val direct = parseLocalDirectoryPath(recording.safDocumentUri)
         return if (direct != null &&
             direct.isFile &&
             isMediaByteFile(direct) &&
-            isVerifiedPlayableDirectFile(direct, recording, paths, prefs)
+            isVerifiedPlayableDirectFile(direct, recording, roots)
         ) {
             direct.length()
         } else {
             0L
         }
+    }
+
+    private fun sumMediaBytesInDirectory(directory: File): Long {
+        val root = directory.toPath().toAbsolutePath()
+        if (Files.isSymbolicLink(root)) return 0L
+        val expectedRoot = runCatching {
+            root.parent?.toRealPath()?.resolve(root.fileName)
+        }.getOrNull() ?: return 0L
+        val actualRoot = runCatching { root.toRealPath() }.getOrNull() ?: return 0L
+        if (actualRoot != expectedRoot) return 0L
+
+        var total = 0L
+        runCatching {
+            Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
+                override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (attrs.isSymbolicLink) return FileVisitResult.SKIP_SUBTREE
+                    if (dir == root) return FileVisitResult.CONTINUE
+                    val expectedDir = expectedRoot.resolve(root.relativize(dir))
+                    val realDir = runCatching { dir.toRealPath() }.getOrNull()
+                    return if (realDir == expectedDir) {
+                        FileVisitResult.CONTINUE
+                    } else {
+                        FileVisitResult.SKIP_SUBTREE
+                    }
+                }
+
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (attrs.isSymbolicLink || !attrs.isRegularFile) return FileVisitResult.CONTINUE
+                    val name = file.fileName?.toString() ?: return FileVisitResult.CONTINUE
+                    val dot = name.lastIndexOf('.')
+                    if (dot > 0 && dot < name.length - 1) {
+                        val ext = name.substring(dot + 1).lowercase(java.util.Locale.ROOT)
+                        if (ext in MEDIA_BYTE_EXTENSIONS) {
+                            total += attrs.size()
+                        }
+                    }
+                    return FileVisitResult.CONTINUE
+                }
+
+                override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult =
+                    FileVisitResult.CONTINUE
+            })
+        }
+        return total
     }
 
     fun hasLocalMediaParts(
@@ -640,17 +931,19 @@ object WindowsRecordingStorage {
         paths: WindowsPlatformPaths,
         prefs: PreferencesStore,
     ): Boolean {
+        invalidateCachedLocalMediaBytes(recording.id)
+        val roots = computeStorageRootPaths(paths, prefs)
         var allDeleted = true
         parseLocalDirectoryPath(recording.safDocumentUri)?.let { direct ->
-            if (direct.isFile && isVerifiedDirectMediaFile(direct, recording, paths, prefs)) {
+            if (direct.isFile && isVerifiedDirectMediaFile(direct, recording, roots)) {
                 val deleted = runCatching { direct.delete() }.getOrDefault(false)
                 if (!deleted && direct.exists()) {
                     allDeleted = false
                 }
             }
         }
-        for (dir in candidateRecordingDirs(recording, paths, prefs)) {
-            if (dir.isDirectory && isVerifiedPerRecordingDir(dir, recording, paths, prefs)) {
+        for (dir in candidateRecordingDirs(recording, paths, roots)) {
+            if (dir.isDirectory && isVerifiedPerRecordingDir(dir, recording, roots)) {
                 val deleted = runCatching { deleteRecordingDirectory(dir); true }.getOrDefault(false)
                 if (!deleted && dir.exists()) {
                     allDeleted = false

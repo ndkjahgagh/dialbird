@@ -11,7 +11,11 @@ import android.view.Surface
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
 import com.dialbird.app.player.AfrMode
+import com.dialbird.app.player.DeviceMediaCapabilities
+import com.dialbird.app.player.IptvPlayerPool
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -175,7 +179,10 @@ internal class AfrDisplayController(
         }
     }
 
+    @OptIn(UnstableApi::class)
     private fun onDisplayTopologyOrModeChanged(displayId: Int, topologyChanged: Boolean) {
+        IptvPlayerPool.invalidatePrimaryDisplayCache()
+        DeviceMediaCapabilities.invalidateDynamicCache()
         val curDisplay = getActiveDisplay()
         if (curDisplay != null &&
             curDisplay.displayId == displayId &&

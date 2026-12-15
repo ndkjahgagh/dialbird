@@ -83,6 +83,30 @@ class Wave5ACodecProfileTest {
         assertFalse("dts-uhd" in btExtra)
         assertFalse("mha1" in btExtra)
         assertFalse("truehd" in btExtra)
+
+        // F-04: Bluetooth audio must suppress passthrough-only IAMF when spatializer is unavailable.
+        val btIamfPassthroughCaps = flagshipTvCaps.copy(
+            passthroughAudioCodecs = setOf("ac3", "eac3", "iamf"),
+            supportsSpatializer = false,
+            bluetoothAudioActive = true,
+        )
+        val btIamfPlexExtra = PlexClient.buildDirectPlayProfileExtra(
+            deviceCapabilities = btIamfPassthroughCaps,
+            ffmpegAudioAvailable = false,
+        )
+        assertFalse("iamf" in btIamfPlexExtra)
+
+        val btIamfJellyfinPayload = JellyfinClient.buildPlaybackInfoPayload(
+            userId = "u1",
+            maxStreamingBitrateBps = 120_000_000,
+            enableDirectPlay = true,
+            deviceCapabilities = btIamfPassthroughCaps,
+            ffmpegAudioAvailable = false,
+        )
+        val btIamfJellyfinAudio = json.parseToJsonElement(btIamfJellyfinPayload).jsonObject["DeviceProfile"]!!
+            .jsonObject["DirectPlayProfiles"]!!.jsonArray.first().jsonObject["AudioCodec"]!!
+            .jsonPrimitive.content.split(",").toSet()
+        assertFalse("iamf" in btIamfJellyfinAudio)
     }
 
     @Test

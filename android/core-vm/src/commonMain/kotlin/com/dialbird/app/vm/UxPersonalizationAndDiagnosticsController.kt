@@ -55,6 +55,10 @@ interface UxPersonalizationHost {
         rules: ParentRules,
         channelPrefs: Map<String, ChannelPrefEntity>,
     ): Boolean
+    fun compileChannelPredicate(
+        rules: ParentRules,
+        channelPrefs: Map<String, ChannelPrefEntity>,
+    ): (ChannelEntity) -> Boolean = { ch -> allowsChannelWithPrefs(ch, rules, channelPrefs) }
     fun resolveDisplayChannelTitle(channel: ChannelEntity, state: MainUiState): String
     fun resolveAuthoritativeChannel(channel: ChannelEntity): ChannelEntity
     suspend fun scheduleFollowedProgrammeRecording(
@@ -63,6 +67,13 @@ interface UxPersonalizationHost {
         startEpochSec: Long,
         endEpochSec: Long,
     ): Boolean
+    suspend fun scheduleFollowedProgrammeRecording(
+        channel: ChannelEntity,
+        title: String,
+        startEpochSec: Long,
+        endEpochSec: Long,
+        existingRecordings: List<Recording>?,
+    ): Boolean = scheduleFollowedProgrammeRecording(channel, title, startEpochSec, endEpochSec)
     fun canAccessRecording(recording: Recording): Boolean
     fun resolveVodCategoryName(item: VodCatalogItem, state: MainUiState): String
     fun resolveJellyfinViewName(item: JellyfinItem, state: MainUiState): String
@@ -228,6 +239,8 @@ class UxPersonalizationAndDiagnosticsController(
     fun removeFollowedProgramme(id: String) = followWatchlist.removeFollowedProgramme(id)
 
     fun evaluateFollowedProgrammesAsync() = followWatchlist.evaluateFollowedProgrammesAsync()
+
+    fun cancelFollowedEvaluation() = followWatchlist.cancelFollowedEvaluation()
 
     // ==================== UNIFIED CONTINUE WATCHING ====================
 

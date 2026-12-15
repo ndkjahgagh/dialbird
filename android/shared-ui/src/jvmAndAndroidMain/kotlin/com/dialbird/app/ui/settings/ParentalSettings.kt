@@ -29,6 +29,8 @@ import androidx.compose.ui.unit.sp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.ParentalGate
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdPinDotsDisplay
@@ -408,6 +410,39 @@ fun BiometricParentalToggleRow(
     )
 }
 
+private data class ParentalCatalogSnapshot(
+    val visibleChannels: List<ChannelEntity> = emptyList(),
+    val siblingIdsByCanonicalKey: Map<String, Set<String>> = emptyMap(),
+    val allRawGroups: List<String> = emptyList(),
+)
+
+private fun buildParentalCatalogSnapshot(
+    allEnabledChannels: List<ChannelEntity>,
+    channelPrefs: Map<String, ChannelPrefEntity>,
+): ParentalCatalogSnapshot {
+    val visible = ArrayList<ChannelEntity>(allEnabledChannels.size)
+    val siblings = HashMap<String, HashSet<String>>()
+    val rawGroupSet = HashSet<String>()
+    for (ch in allEnabledChannels) {
+        if (ch.visibility == "visible") {
+            visible.add(ch)
+            if (ch.bucket.isNotBlank()) rawGroupSet.add(ch.bucket)
+        }
+        if (ch.canonicalKey.isNotEmpty()) {
+            siblings.getOrPut(ch.canonicalKey) { HashSet() }.add(ch.channelId)
+        }
+    }
+    for (pref in channelPrefs.values) {
+        val custom = pref.customGroup?.trim()
+        if (!custom.isNullOrEmpty()) rawGroupSet.add(custom)
+    }
+    return ParentalCatalogSnapshot(
+        visibleChannels = visible,
+        siblingIdsByCanonicalKey = siblings,
+        allRawGroups = rawGroupSet.sorted(),
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ParentRestrictions(state: MainUiState, store: DialbirdStore, onClose: () -> Unit) {
@@ -416,21 +451,18 @@ fun ParentRestrictions(state: MainUiState, store: DialbirdStore, onClose: () -> 
     var groupMode by remember { mutableStateOf(true) }
     var search by remember { mutableStateOf("") }
     val firstFocus = remember { FocusRequester() }
-    val visibleChannels = remember(state.allEnabledChannels) {
-        state.allEnabledChannels.filter { it.visibility == "visible" }
+    val catalogSnapshot by produceState(
+        initialValue = ParentalCatalogSnapshot(),
+        key1 = state.allEnabledChannels,
+        key2 = state.channelPrefs,
+    ) {
+        value = withContext(Dispatchers.Default) {
+            buildParentalCatalogSnapshot(state.allEnabledChannels, state.channelPrefs)
+        }
     }
-    val siblingIdsByCanonicalKey = remember(state.allEnabledChannels) {
-        state.allEnabledChannels
-            .filter { it.canonicalKey.isNotEmpty() }
-            .groupBy { it.canonicalKey }
-            .mapValues { (_, list) -> list.mapTo(HashSet()) { it.channelId } }
-    }
-    val allRawGroups = remember(visibleChannels, state.channelPrefs) {
-        (visibleChannels.map { it.bucket } + state.channelPrefs.values.mapNotNull { it.customGroup?.trim() })
-            .filter { it.isNotBlank() }
-            .distinct()
-            .sorted()
-    }
+    val visibleChannels = catalogSnapshot.visibleChannels
+    val siblingIdsByCanonicalKey = catalogSnapshot.siblingIdsByCanonicalKey
+    val allRawGroups = catalogSnapshot.allRawGroups
     // UI-P1-15: Match search against localized bucket display labels (e.g., Arabic/Spanish) as well as raw keys.
     val groupResources = remember(allRawGroups, groupMode) {
         if (groupMode) allRawGroups.associateWith(DialbirdStringMappers::bucketLabelRes) else emptyMap()

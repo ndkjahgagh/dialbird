@@ -168,7 +168,8 @@ internal data class LoadedGuideSlice(
 internal class GuideWindowSliceCache(
     private val maxEntries: Int = 180,
 ) {
-    private val slots = HashMap<String, MutableState<LoadedGuideSlice?>>()
+    private val maxSlotEntries: Int = maxEntries.coerceAtLeast(1) * 2
+    private val slots = LinkedHashMap<String, MutableState<LoadedGuideSlice?>>(256, 0.75f, true)
     private var nextRevision: Int = 0
     private val lru = object : LinkedHashMap<String, LoadedGuideSlice>(256, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LoadedGuideSlice>?): Boolean {
@@ -180,8 +181,27 @@ internal class GuideWindowSliceCache(
         }
     }
 
-    fun slot(channelId: String): MutableState<LoadedGuideSlice?> =
-        slots.getOrPut(channelId) { mutableStateOf(null) }
+    fun slot(channelId: String): MutableState<LoadedGuideSlice?> {
+        slots[channelId]?.let { return it }
+        val created = mutableStateOf<LoadedGuideSlice?>(null)
+        slots[channelId] = created
+        if (slots.size > maxSlotEntries) {
+            pruneUnloadedSlots(preserveKey = channelId)
+        }
+        return created
+    }
+
+    private fun pruneUnloadedSlots(preserveKey: String) {
+        val iter = slots.entries.iterator()
+        while (slots.size > maxSlotEntries && iter.hasNext()) {
+            val entry = iter.next()
+            if (entry.key != preserveKey && entry.value.value == null && entry.key !in lru) {
+                iter.remove()
+            }
+        }
+    }
+
+    internal fun slotCountForTesting(): Int = slots.size
 
     fun isCovered(channelId: String, windowStartSec: Long, windowEndSec: Long): Boolean {
         val slice = lru[channelId] ?: return false
@@ -491,22 +511,39 @@ internal fun VirtualizedTimelineEpgView(
         }
         val previewAllowed = !isPhoneCompact && previewEnabled && !state.cast.isConnectingOrConnected
         // Debounced scroll-dwell auto-preview (avoids connection storms during rapid D-pad scrolling).
-        val dwellTargetChannelId = GuideAutoPreviewPolicy.dwellTargetChannelId(
-            focusedChannelId = spotlightState.focusedChannelId,
-            currentPreviewChannelId = state.guidePreviewChannelId,
-            previewInGuideEnabled = previewEnabled,
-            autoPreviewOnScrollEnabled = state.autoPreviewInGuide,
-            isGridMode = state.tvGuideGridMode,
-            isPhoneCompact = isPhoneCompact,
-            isCastActive = state.cast.isConnectingOrConnected,
-            isSinglePlayerOpen = state.singlePlayer.isSinglePlayerOpen,
-            isHostForeground = state.isHostForeground,
-        )
-        LaunchedEffect(dwellTargetChannelId, channels) {
-            val id = dwellTargetChannelId ?: return@LaunchedEffect
-            delay(GuideAutoPreviewPolicy.DWELL_DELAY_MS)
-            val ch = channels.firstOrNull { it.channelId == id } ?: return@LaunchedEffect
-            viewModel.previewChannelInGuide(ch)
+        // Read spotlightState.focusedChannelId inside snapshotFlow so D-pad focus changes never recompose VirtualizedTimelineEpgView.
+        LaunchedEffect(
+            spotlightState,
+            channels,
+            state.guidePreviewChannelId,
+            previewEnabled,
+            state.autoPreviewInGuide,
+            state.tvGuideGridMode,
+            isPhoneCompact,
+            state.cast.isConnectingOrConnected,
+            state.singlePlayer.isSinglePlayerOpen,
+            state.isHostForeground,
+        ) {
+            snapshotFlow {
+                GuideAutoPreviewPolicy.dwellTargetChannelId(
+                    focusedChannelId = spotlightState.focusedChannelId,
+                    currentPreviewChannelId = state.guidePreviewChannelId,
+                    previewInGuideEnabled = previewEnabled,
+                    autoPreviewOnScrollEnabled = state.autoPreviewInGuide,
+                    isGridMode = state.tvGuideGridMode,
+                    isPhoneCompact = isPhoneCompact,
+                    isCastActive = state.cast.isConnectingOrConnected,
+                    isSinglePlayerOpen = state.singlePlayer.isSinglePlayerOpen,
+                    isHostForeground = state.isHostForeground,
+                )
+            }
+                .distinctUntilChanged()
+                .collectLatest { id ->
+                    if (id == null) return@collectLatest
+                    delay(GuideAutoPreviewPolicy.DWELL_DELAY_MS)
+                    val ch = channels.firstOrNull { it.channelId == id } ?: return@collectLatest
+                    viewModel.previewChannelInGuide(ch)
+                }
         }
         // UI-P1-16: Never auto-collapse a sibling above LazyColumn mid-scroll (causes 90dp jump!).
         // Keep the banner pinned while live preview plays OR while auto-preview on scroll is enabled.
@@ -892,14 +929,25 @@ internal fun VirtualizedTimelineEpgView(
                 items(channels.size, key = { channels[it].channelId }, contentType = { "guide_channel_row" }) { rowIdx ->
                     val ch = channels[rowIdx]
                     val rowLazySlice = lazySliceSlot(ch.channelId).value
-                    val rawProgs = resolveGuideRowPrograms(
-                        lazySlice = rowLazySlice,
-                        epgPrograms = state.epgByChannelId[ch.channelId],
-                        replayWindowPrograms = state.replayWindowProgramsByChannelId[ch.channelId],
-                        windowStartSec = windowStartSec,
-                        windowEndSec = windowEndSec,
-                        replaysOnly = state.tvGuideReplaysOnly,
-                    )
+                    val epgPrograms = state.epgByChannelId[ch.channelId]
+                    val replayPrograms = state.replayWindowProgramsByChannelId[ch.channelId]
+                    val rawProgs = remember(
+                        rowLazySlice,
+                        epgPrograms,
+                        replayPrograms,
+                        windowStartSec,
+                        windowEndSec,
+                        state.tvGuideReplaysOnly,
+                    ) {
+                        resolveGuideRowPrograms(
+                            lazySlice = rowLazySlice,
+                            epgPrograms = epgPrograms,
+                            replayWindowPrograms = replayPrograms,
+                            windowStartSec = windowStartSec,
+                            windowEndSec = windowEndSec,
+                            replaysOnly = state.tvGuideReplaysOnly,
+                        )
+                    }
                     val progs by remember(rawProgs, windowStartSec, windowEndSec, state.tvGuideReplaysOnly, ch.channelId, nowSecState) {
                         derivedStateOf {
                             val curNow = if (state.tvGuideReplaysOnly) nowSecState.value else 0L
@@ -911,7 +959,9 @@ internal fun VirtualizedTimelineEpgView(
                         }
                     }
                     val edgeRestoreForRow = pendingEdgeRestore?.takeIf { it.first == ch.channelId }?.second
-                    val isRowJumpTarget = pendingRowFocusIdx == rowIdx
+                    val isRowJumpTarget by remember(rowIdx) {
+                        derivedStateOf { pendingRowFocusIdx == rowIdx }
+                    }
                     val isTargetRow = ch.channelId == targetChannelId
                     val desiredRestoreStart = when {
                         isTargetRow && (activeProgramRestoreStart != null || (state.pendingDirectoryFocusRestore && state.lastReturnedProgramStartSec != null)) ->

@@ -9,6 +9,7 @@ import com.dialbird.app.data.config.DoviProfile7Mode
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.LanOnboardingEndpoint
+import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.config.PlexAudioPassthroughCodec
 import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
@@ -37,6 +38,7 @@ import com.dialbird.app.jellyfin.JellyfinMediaSegment
 import com.dialbird.app.jellyfin.MediaSegmentType
 import com.dialbird.app.player.AudioOutputMode
 import com.dialbird.app.player.PlaybackEnginePreference
+import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackStatus
@@ -793,5 +795,129 @@ class V355StoreRemediationTest {
         val flushesBefore = platform.flushPlatformStoresCount
         store.onCleared()
         assertTrue(platform.flushPlatformStoresCount > flushesBefore)
+    }
+
+    @Test
+    fun cvm02_applyLiveAvEngineSettingsUsesMultiViewTileCountAndFitForSlot0Tile() = runIsolatedStoreTest { store, _, engine, _, _, _ ->
+        val ch0 = ChannelEntity(channelId = "mv-0", sourceId = "src-1", streamRef = "1", title = "Tile 0")
+        val ch1 = ChannelEntity(channelId = "mv-1", sourceId = "src-1", streamRef = "2", title = "Tile 1")
+        engine.seedSlotState(
+            PlayerSlotState(
+                slotId = 0,
+                channelId = ch0.channelId,
+                isMultiView = true,
+                status = SlotPlaybackStatus.READY,
+                isPlaying = true,
+            ),
+        )
+        engine.seedSlotState(
+            PlayerSlotState(
+                slotId = 1,
+                channelId = ch1.channelId,
+                isMultiView = true,
+                status = SlotPlaybackStatus.READY,
+                isPlaying = true,
+            ),
+        )
+        store.uiStateAccess.update {
+            it.copy(
+                singlePlayer = it.singlePlayer.copy(aspectMode = VideoAspectMode.FILL),
+                multiView = MultiViewUiState(tileChannels = listOf(ch0, ch1)),
+            )
+        }
+        engine.liveSettingsCalls.clear()
+
+        store.setStereoDownmix(true)
+
+        val slot0Calls = engine.liveSettingsCalls.filter { it.slotId == 0 }
+        val slot1Calls = engine.liveSettingsCalls.filter { it.slotId == 1 }
+        assertEquals(1, slot0Calls.size)
+        assertEquals(1, slot1Calls.size)
+        assertEquals(VideoAspectMode.FIT, slot0Calls.single().aspectMode)
+        assertEquals(2, slot0Calls.single().config.multiViewTileCount)
+        assertEquals(VideoAspectMode.FIT, slot1Calls.single().aspectMode)
+        assertEquals(2, slot1Calls.single().config.multiViewTileCount)
+    }
+
+    @Test
+    fun cvm04_storeSetIptvVodEnabledRoutesThroughModuleGatingPolicyAndEnsuresValidSelection() {
+        val prefs = InMemoryPreferencesStore()
+        runIsolatedStoreTest(prefs = prefs) { store, _, _, _, _, _ ->
+            store.uiStateAccess.update {
+                it.copy(
+                    enabledModules = EnabledAppModules(
+                        iptvLive = false,
+                        sportsHub = false,
+                        dvrRecordings = false,
+                        iptvVod = true,
+                        plex = false,
+                        jellyfin = false,
+                    ),
+                    iptvVodEnabled = true,
+                    iptvVod = IptvVodUiState(selectedSourceId = "src-vod", searchQuery = "action"),
+                    activeSection = NavSection.VOD_LIBRARY,
+                )
+            }
+
+            store.setIptvVodEnabled(false)
+
+            val st = store.uiState.value
+            assertFalse(st.iptvVodEnabled)
+            assertFalse(st.enabledModules.iptvVod)
+            assertTrue(st.enabledModules.iptvLive)
+            assertTrue(st.modulesConfigured)
+            assertEquals(IptvVodUiState(), st.iptvVod)
+            val persisted = ModuleGatingPolicy.readPersistedModulesOrNull(prefs)
+            assertNotNull(persisted)
+            assertFalse(persisted.iptvVod)
+            assertTrue(persisted.iptvLive)
+        }
+    }
+
+    @Test
+    fun cvm08_applyParentRulesClearsUpcomingFollowedMatchesWhenRestricted() = runIsolatedStoreTest { store, _, _, _, _, _ ->
+        store.submitParentPin("2468", create = true)
+        store.uiStateAccess.update {
+            it.copy(
+                upcomingFollowedMatches = listOf(
+                    FollowedProgrammeMatch(
+                        ruleId = "r1",
+                        ruleTitleQuery = "News",
+                        channelId = "ch-1",
+                        channelTitle = "News HD",
+                        programTitle = "Evening News",
+                        startEpochSec = 100_000L,
+                        endEpochSec = 103_600L,
+                    ),
+                ),
+            )
+        }
+        store.lockParentalControls()
+        assertTrue(store.uiState.value.upcomingFollowedMatches.isEmpty())
+    }
+
+    @Test
+    fun cvm11_compiledProfileChannelFilterMatchesAllowsChannelSemantics() {
+        val profile = UserProfileEntity(
+            id = "p-filter",
+            name = "Filtered",
+            isKidsProfile = false,
+            allowedGroupsJson = """["News","Sports"]""",
+            countryFilterJson = """{"mode":"INCLUDE_ONLY","includeUntagged":false,"allowedCountries":["US"]}""",
+        )
+        val predicate = ProfileController.compileChannelFilter(profile)
+        val channels = listOf(
+            ChannelEntity(channelId = "1", sourceId = "s", streamRef = "1", title = "US: News 1", bucket = "news", rawGroup = "US | News"),
+            ChannelEntity(channelId = "2", sourceId = "s", streamRef = "2", title = "UK: News 1", bucket = "News", rawGroup = "UK | News"),
+            ChannelEntity(channelId = "3", sourceId = "s", streamRef = "3", title = "US: Movies 1", bucket = "Movies", rawGroup = "US | Movies"),
+            ChannelEntity(channelId = "4", sourceId = "s", streamRef = "4", title = "US: Custom", bucket = "Movies", rawGroup = "US | Movies"),
+        )
+        for (ch in channels) {
+            val customGroup = if (ch.channelId == "4") "SPORTS" else null
+            assertEquals(
+                ProfileController.allowsChannel(ch, profile, customGroup = customGroup, sourceType = SourceType.M3U_PLAYLIST.name),
+                predicate.allows(ch, customGroup = customGroup, sourceType = SourceType.M3U_PLAYLIST.name),
+            )
+        }
     }
 }

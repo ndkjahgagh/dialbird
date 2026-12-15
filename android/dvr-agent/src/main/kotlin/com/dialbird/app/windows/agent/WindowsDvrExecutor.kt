@@ -3,6 +3,7 @@ package com.dialbird.app.windows.agent
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.desktop.DesktopCredentialStore
@@ -18,6 +19,7 @@ import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDetailCodes
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.recording.SmbSharedDvrIndex
+import com.dialbird.app.recording.SmbSizeResult
 import com.dialbird.app.recording.SmbWriteHandle
 import com.dialbird.app.vm.ExternalProfilePolicy
 import com.dialbird.app.vm.ProfileController
@@ -28,6 +30,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import java.util.concurrent.ConcurrentHashMap
@@ -100,9 +103,14 @@ class WindowsDvrExecutor(
             val db = dbOverride ?: openDatabase()
             var shouldCleanupFallback = false
             var shouldCleanupCompletedTask = false
+            var claimedActive = false
+            var finalizedInDb = false
+            var wasResumed = false
+            var activePrefs: WindowsPreferencesStore? = null
+            var activeCreds: DesktopCredentialStore? = null
             try {
-                val prefs = WindowsPreferencesStore(paths)
-                val creds = DesktopCredentialStore(DesktopPlatformPaths.detect(paths.rootDir))
+                val prefs = WindowsPreferencesStore(paths).also { activePrefs = it }
+                val creds = DesktopCredentialStore(DesktopPlatformPaths.detect(paths.rootDir)).also { activeCreds = it }
                 val initial = db.recordingDao().find(recordingId)
                     ?: return@use ExecutionResult(false, "Missing", 0L, "Recording not found: $recordingId")
 
@@ -123,6 +131,7 @@ class WindowsDvrExecutor(
                 val dao = db.recordingDao()
                 // D-24: a capture interrupted by a crash/reboot was re-queued by recovery; continue it into a new part.
                 val resumed = initial.detailCode == RecordingDetailCodes.INTERRUPTED_RESUMED
+                wasResumed = resumed
                 var currentRec = initial
                 while (true) {
                     val latest = dao.find(recordingId)
@@ -204,10 +213,16 @@ class WindowsDvrExecutor(
                     }
                     return@use ExecutionResult(false, current?.status ?: "Missing", 0L, "Already claimed or cancelled")
                 }
+                claimedActive = true
+                WindowsRecordingStorage.invalidateCachedLocalMediaBytes(recordingId)
 
                 val activeRec = dao.find(recordingId)
-                    ?: return@use ExecutionResult(false, "Missing", 0L, "Recording removed")
+                    ?: run {
+                        finalizedInDb = true
+                        return@use ExecutionResult(false, "Missing", 0L, "Recording removed")
+                    }
                 if (activeRec.status != Recording.ACTIVE) {
+                    finalizedInDb = true
                     return@use ExecutionResult(false, activeRec.status, 0L, activeRec.detail)
                 }
                 var sourceSecrets = SourceSecrets()
@@ -223,122 +238,119 @@ class WindowsDvrExecutor(
                         smbConfigProvider = { creds.getSmbDvrConfig() },
                         resumedBefore = true,
                     ) == 1
-                val resolvedRequests = try {
-                    beforeResolveRequestForTest?.invoke()
-                    requestResolver.resolveRequest(activeRec, db, creds, prefs) { sourceSecrets = it }
-                        ?: run {
-                            val keptPartial = withContext(NonCancellable) {
-                                keepResumedPartialIfAny() || run {
-                                    dao.transitionWithCode(
-                                        id = recordingId,
-                                        expected = Recording.ACTIVE,
-                                        next = Recording.FAILED,
-                                        detail = "", // UI shows the localized STREAM_ERROR text (D-45)
-                                        detailCode = RecordingDetailCodes.STREAM_ERROR,
-                                    )
-                                    false
-                                }
-                            }
-                            shouldCleanupFallback = true
-                            shouldCleanupCompletedTask = true
-                            return@use ExecutionResult(
-                                keptPartial,
-                                if (keptPartial) Recording.PARTIAL else Recording.FAILED,
-                                0L,
-                                "Channel not found",
-                            )
-                        }
-                } catch (c: CancellationException) {
-                    withContext(NonCancellable) {
-                        // A resumed recording stopped while its stream was being resolved still keeps the media
-                        // captured before the interruption (PARTIAL) instead of being failed outright.
-                        keepResumedPartialIfAny() || run {
-                            dao.transitionWithCode(
-                                id = recordingId,
-                                expected = Recording.ACTIVE,
-                                next = Recording.FAILED,
-                                detail = "", // UI shows the localized STOPPED_BY_USER text (D-45)
-                                detailCode = RecordingDetailCodes.STOPPED_BY_USER,
-                            )
-                            false
-                        }
-                    }
-                    shouldCleanupFallback = true
-                    shouldCleanupCompletedTask = true
-                    throw c
-                } catch (e: CaptureError) {
-                    // Agent log / CLI only. These are the executor's own validation errors (not provider diagnostics),
-                    // so the row keeps a blank detail and the UI shows the localized text for its code (D-45).
-                    val detail = redactUrlAndSecrets(e.message ?: "Stream resolution failed.", sourceSecrets)
+
+                suspend fun finalizeBeforeCapture(detailCode: String): Boolean {
                     val keptPartial = withContext(NonCancellable) {
                         keepResumedPartialIfAny() || run {
                             dao.transitionWithCode(
                                 id = recordingId,
                                 expected = Recording.ACTIVE,
                                 next = Recording.FAILED,
-                                detail = "",
-                                detailCode = e.detailCode ?: RecordingDetailCodes.STREAM_ERROR,
+                                detail = "", // UI shows the localized text for detailCode (D-45)
+                                detailCode = detailCode,
                             )
                             false
                         }
                     }
+                    finalizedInDb = true
                     shouldCleanupFallback = true
                     shouldCleanupCompletedTask = true
-                    return@use ExecutionResult(
-                        keptPartial,
-                        if (keptPartial) Recording.PARTIAL else Recording.FAILED,
-                        0L,
-                        detail,
-                    )
+                    return keptPartial
                 }
-                val request = resolvedRequests.primary
-                val backupProvider = resolvedRequests.backupProvider
 
-                val baseRecDir = if (resumed) {
-                    WindowsRecordingStorage.candidateRecordingDirs(activeRec, paths, prefs).firstOrNull()
-                        ?: WindowsRecordingStorage.resolveRecordingDir(activeRec, paths, prefs)
-                } else {
-                    WindowsRecordingStorage.resolveRecordingDir(activeRec, paths, prefs)
-                }.apply { mkdirs() }
-                // Resumed captures never overwrite the parts written before the interruption.
-                val recDir = if (resumed) WindowsRecordingStorage.newCaptureDirectory(baseRecDir) else baseRecDir
-                recDir.mkdirs()
-                dao.updateSafDocumentUri(recordingId, baseRecDir.toURI().toString())
-
-                // Android parity: a resumed run never reopens (and truncates) the NAS file of the first run; it
-                // continues into a local session part. Resumed runs never open a NAS file at all, so a recording's
-                // NAS part (if any) always precedes its local parts and playback can chain them in order (D-24).
-                val smbConfig: SmbDvrConfig = if (resumed) SmbDvrConfig() else creds.getSmbDvrConfig()
-                val priorSmbConfig: SmbDvrConfig = if (resumed) creds.getSmbDvrConfig() else smbConfig
                 val smbHandleRef = AtomicReference<SmbWriteHandle?>(null)
-                var smbTargetId: String? = null
-                var smbRelativePath: String? = null
+                val smbRelativePathRef = AtomicReference<String?>(null)
+                val smbBytesWritten = AtomicLong(0L)
                 val totalBytes = AtomicLong(0L)
                 val failovers = AtomicLong(activeRec.failoverCount.toLong())
                 val adMarkers = AtomicReference<List<AdBreakMarker>>(emptyList())
                 val fallbackReason = AtomicReference<String?>(null)
+                var smbConfig = SmbDvrConfig()
+                var priorSmbConfig = SmbDvrConfig()
                 var captureNote = ""
                 var captureError: Throwable? = null
+                var virtualMachineError: VirtualMachineError? = null
                 var wasCancelled = false
 
                 try {
+                    val resolvedRequests = try {
+                        beforeResolveRequestForTest?.invoke()
+                        requestResolver.resolveRequest(activeRec, db, creds, prefs) { sourceSecrets = it }
+                            ?: run {
+                                val keptPartial = finalizeBeforeCapture(RecordingDetailCodes.STREAM_ERROR)
+                                return@use ExecutionResult(
+                                    keptPartial,
+                                    if (keptPartial) Recording.PARTIAL else Recording.FAILED,
+                                    0L,
+                                    "Channel not found",
+                                )
+                            }
+                    } catch (e: CaptureError) {
+                        // Agent log / CLI only. These are the executor's own validation errors (not provider diagnostics),
+                        // so the row keeps a blank detail and the UI shows the localized text for its code (D-45).
+                        val detail = redactUrlAndSecrets(e.message ?: "Stream resolution failed.", sourceSecrets)
+                        val keptPartial = finalizeBeforeCapture(e.detailCode ?: RecordingDetailCodes.STREAM_ERROR)
+                        return@use ExecutionResult(
+                            keptPartial,
+                            if (keptPartial) Recording.PARTIAL else Recording.FAILED,
+                            0L,
+                            detail,
+                        )
+                    }
+
+                    val request = resolvedRequests.primary
+                    val backupProvider = resolvedRequests.backupProvider
+
+                    val baseRecDir = if (resumed) {
+                        WindowsRecordingStorage.candidateRecordingDirs(activeRec, paths, prefs).firstOrNull()
+                            ?: WindowsRecordingStorage.resolveRecordingDir(activeRec, paths, prefs)
+                    } else {
+                        WindowsRecordingStorage.resolveRecordingDir(activeRec, paths, prefs)
+                    }.apply { mkdirs() }
+                    // Resumed captures never overwrite the parts written before the interruption.
+                    val recDir = if (resumed) WindowsRecordingStorage.newCaptureDirectory(baseRecDir) else baseRecDir
+                    recDir.mkdirs()
+                    dao.updateSafDocumentUri(recordingId, baseRecDir.toURI().toString())
+
+                    // Android parity: a resumed run never reopens (and truncates) the NAS file of the first run; it
+                    // continues into a local session part. Resumed runs never open a NAS file at all, so a recording's
+                    // NAS part (if any) always precedes its local parts and playback can chain them in order (D-24).
+                    smbConfig = if (resumed) SmbDvrConfig() else creds.getSmbDvrConfig()
+                    priorSmbConfig = if (resumed) creds.getSmbDvrConfig() else smbConfig
+
+                    // DVR-02: Open SMB output lazily inside outputStreamFactory so NAS files are only created
+                    // when LiveCapture confirms single-track non-fragmented TS/HLS.
                     val smbFactory: (() -> java.io.OutputStream?)? = if (smbConfig.isConfigured) {
                         val safeName = WindowsRecordingStorage.buildSafeSmbFileName(activeRec)
-                        val opened = runCatching {
-                            SmbRecordingStorage.openRecordingOutputStream(smbConfig, safeName)
-                        }.onFailure { err ->
-                            fallbackReason.compareAndSet(null, "NAS unavailable: ${err.javaClass.simpleName}")
-                        }.getOrNull()
-                        if (opened != null) {
-                            smbHandleRef.set(opened)
-                            smbRelativePath = opened.relativePath
-                            smbTargetId = SmbRecordingStorage.computeTargetId(smbConfig)
-                            dao.updateSmbRelativePath(recordingId, smbRelativePath, smbTargetId)
-                            ({ opened.outputStream })
-                        } else {
-                            fallbackReason.compareAndSet(null, "NAS unavailable")
-                            null
-                        }
+                        val openedOnce = AtomicBoolean(false)
+                        val capturedSmbConfig = smbConfig
+                        val countingStreamRef = AtomicReference<java.io.OutputStream?>(null)
+                        ({
+                            if (!openedOnce.compareAndSet(false, true)) {
+                                countingStreamRef.get()
+                            } else {
+                                val opened = runCatching {
+                                    SmbRecordingStorage.openRecordingOutputStream(capturedSmbConfig, safeName)
+                                }.onFailure { err ->
+                                    fallbackReason.compareAndSet(null, "NAS unavailable: ${err.javaClass.simpleName}")
+                                }.getOrNull()
+                                if (opened != null) {
+                                    smbHandleRef.set(opened)
+                                    smbRelativePathRef.set(opened.relativePath)
+                                    val targetId = SmbRecordingStorage.computeTargetId(capturedSmbConfig)
+                                    runCatching {
+                                        runBlocking {
+                                            dao.updateSmbRelativePath(recordingId, opened.relativePath, targetId)
+                                        }
+                                    }
+                                    CountingOutputStream(opened.outputStream, smbBytesWritten)
+                                        .also { countingStreamRef.set(it) }
+                                } else {
+                                    fallbackReason.compareAndSet(null, "NAS unavailable")
+                                    null
+                                }
+                            }
+                        })
                     } else {
                         null
                     }
@@ -387,6 +399,10 @@ class WindowsDvrExecutor(
                                 wasCancelled = true
                                 capture.stop()
                                 throw c
+                            } catch (vme: VirtualMachineError) {
+                                virtualMachineError = vme
+                                captureError = vme
+                                capture.stop()
                             } catch (t: Throwable) {
                                 captureError = t
                             } finally {
@@ -399,23 +415,65 @@ class WindowsDvrExecutor(
                     } catch (_: CancellationException) {
                         wasCancelled = true
                     }
+                } catch (c: CancellationException) {
+                    finalizeBeforeCapture(RecordingDetailCodes.STOPPED_BY_USER)
+                    throw c
+                } catch (t: Throwable) {
+                    val keptPartial = finalizeBeforeCapture(RecordingDetailCodes.STREAM_ERROR)
+                    if (t is VirtualMachineError) {
+                        throw t
+                    }
+                    val detail = redactUrlAndSecrets(t.message ?: t.javaClass.simpleName, sourceSecrets)
+                    return@use ExecutionResult(
+                        keptPartial,
+                        if (keptPartial) Recording.PARTIAL else Recording.FAILED,
+                        0L,
+                        detail,
+                    )
                 } finally {
                     runCatching { smbHandleRef.getAndSet(null)?.close() }
                 }
 
+                val smbRelativePath = smbRelativePathRef.get()
                 val finalizedResult = withContext(NonCancellable) {
                     val latestAfter = dao.find(recordingId)
                     if (latestAfter == null || latestAfter.status == Recording.DELETING) {
                         WindowsRecordingStorage.deleteLocalMedia(activeRec, paths, prefs)
+                        if (smbRelativePath != null && smbConfig.isConfigured) {
+                            runCatching { SmbRecordingStorage.deleteRecordingResult(smbConfig, smbRelativePath) }
+                            if (latestAfter != null) {
+                                runSuspendCatching { dao.updateSmbRelativePath(recordingId, null, null) }
+                            }
+                        }
+                        finalizedInDb = true
                         shouldCleanupFallback = true
                         shouldCleanupCompletedTask = true
                         return@withContext ExecutionResult(false, latestAfter?.status ?: "Deleted", 0L, "Deleted during capture")
                     }
 
                     val localBytes = WindowsRecordingStorage.localMediaBytes(latestAfter, paths, prefs)
-                    val smbBytes = if (smbRelativePath != null && smbConfig.isConfigured) {
-                        runCatching { SmbRecordingStorage.recordingByteSize(smbConfig, smbRelativePath) }.getOrNull() ?: 0L
-                    } else 0L
+                    val smbSizeRes = if (smbRelativePath != null && smbConfig.isConfigured) {
+                        runCatching { SmbRecordingStorage.recordingSizeResult(smbConfig, smbRelativePath) }.getOrNull()
+                    } else {
+                        null
+                    }
+                    val smbBytes = (smbSizeRes as? SmbSizeResult.Found)?.bytes ?: 0L
+                    val effectiveSmbRelativePath = if (smbRelativePath != null && smbConfig.isConfigured) {
+                        val emptyOrAbsent = (smbSizeRes is SmbSizeResult.Found && smbSizeRes.bytes == 0L) ||
+                            smbSizeRes is SmbSizeResult.NotFound ||
+                            ((smbSizeRes == null || smbSizeRes is SmbSizeResult.Unreachable) && smbBytesWritten.get() == 0L)
+                        if (emptyOrAbsent) {
+                            if (smbSizeRes !is SmbSizeResult.NotFound) {
+                                runCatching { SmbRecordingStorage.deleteRecordingResult(smbConfig, smbRelativePath) }
+                            }
+                            runSuspendCatching { dao.updateSmbRelativePath(recordingId, null, null) }
+                            null
+                        } else {
+                            smbRelativePath
+                        }
+                    } else {
+                        smbRelativePath
+                    }
                     val recordedBytes = maxOf(totalBytes.get(), localBytes, smbBytes)
 
                     val markersJson = CommercialSkipMarkers.encode(adMarkers.get())
@@ -451,8 +509,10 @@ class WindowsDvrExecutor(
                             detailCode = detailCode,
                         )
                     }
+                    finalizedInDb = true
+                    WindowsRecordingStorage.invalidateCachedLocalMediaBytes(recordingId)
 
-                    if (smbBytes >= Recording.MIN_VALID_TS_BYTES && smbRelativePath != null && smbConfig.isConfigured) {
+                    if (smbBytes >= Recording.MIN_VALID_TS_BYTES && effectiveSmbRelativePath != null && smbConfig.isConfigured) {
                         dao.find(recordingId)?.let { finalized ->
                             runCatching { SmbSharedDvrIndex.publishRecording(smbConfig, finalized) }
                         }
@@ -471,7 +531,7 @@ class WindowsDvrExecutor(
                         }
                     }
 
-                    if (showToast && !wasCancelled) {
+                    if (showToast && !wasCancelled && virtualMachineError == null) {
                         val toastTitle = when (nextStatus) {
                             Recording.COMPLETE -> "Dialbird DVR Saved"
                             Recording.PARTIAL -> "Dialbird DVR Saved (Partial)"
@@ -500,21 +560,57 @@ class WindowsDvrExecutor(
                         detail = diagnostic.ifBlank { detailCode },
                     )
                 }
+                virtualMachineError?.let { throw it }
                 if (wasCancelled) {
                     throw CancellationException("Recording $recordingId cancelled")
                 }
                 finalizedResult
             } finally {
                 withContext(NonCancellable) {
+                    if (claimedActive && !finalizedInDb) {
+                        runSuspendCatching {
+                            val dao = db.recordingDao()
+                            val row = dao.find(recordingId)
+                            if (row != null && row.status == Recording.ACTIVE) {
+                                val p = activePrefs
+                                val c = activeCreds
+                                val keptPartial = wasResumed &&
+                                    p != null &&
+                                    c != null &&
+                                    DesktopRecordingRecovery.hasRecoverableMedia(row, paths, p) { c.getSmbDvrConfig() } &&
+                                    DesktopRecordingRecovery.finalizeInterrupted(
+                                        rec = row,
+                                        expected = Recording.ACTIVE,
+                                        dao = dao,
+                                        paths = paths,
+                                        prefs = p,
+                                        smbConfigProvider = { c.getSmbDvrConfig() },
+                                        resumedBefore = true,
+                                    ) == 1
+                                if (!keptPartial) {
+                                    dao.transitionWithCode(
+                                        id = recordingId,
+                                        expected = Recording.ACTIVE,
+                                        next = Recording.FAILED,
+                                        detail = "",
+                                        detailCode = RecordingDetailCodes.STREAM_ERROR,
+                                    )
+                                }
+                            }
+                        }
+                        finalizedInDb = true
+                        shouldCleanupFallback = true
+                        shouldCleanupCompletedTask = true
+                    }
                     if (shouldCleanupFallback) {
                         WindowsRecordingStorage.deleteCompanionStreamFallback(paths, recordingId)
-                    }
-                    if (shouldCleanupCompletedTask) {
-                        runCatching { cleanupCompletedTaskArtifact(scheduler, recordingId) }
                     }
                     runCatching { sleepInhibitor?.close() }
                     if (ownsDb) {
                         runCatching { db.close() }
+                    }
+                    if (shouldCleanupCompletedTask) {
+                        runCatching { cleanupCompletedTaskArtifact(scheduler, recordingId) }
                     }
                 }
             }
@@ -629,6 +725,12 @@ class WindowsDvrExecutor(
             if (ownsDb) {
                 runCatching { db.close() }
             }
+        }
+        val retainedIds = activeIds + desiredSchedules.keys
+        runCatching { WindowsRecordingStorage.pruneStaleRecordingLocks(paths, retainedIds) }
+        runCatching { WindowsRecordingStorage.pruneStaleCompanionFallbacks(paths, retainedIds) }
+        if (scheduler is MacOsLaunchdScheduler) {
+            runCatching { scheduler.pruneStaleLaunchdLogs(retainedIds) }
         }
         runCatching {
             scheduler.reconcileRecordingTasks(
@@ -790,12 +892,49 @@ class WindowsDvrExecutor(
             }
         }
 
-        private val loopbackHttpClient: OkHttpClient by lazy {
+        private class CountingOutputStream(
+            private val delegate: java.io.OutputStream,
+            private val counter: AtomicLong,
+        ) : java.io.OutputStream() {
+            override fun write(b: Int) {
+                delegate.write(b)
+                counter.incrementAndGet()
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                delegate.write(b, off, len)
+                if (len > 0) counter.addAndGet(len.toLong())
+            }
+
+            override fun flush() = delegate.flush()
+
+            override fun close() = delegate.close()
+        }
+
+        internal val loopbackHttpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .connectionPool(IptvHttpClient.sharedBaseClient.connectionPool)
                 .dispatcher(IptvHttpClient.sharedBaseClient.dispatcher)
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(20, TimeUnit.SECONDS)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    if (!StreamUrlResolver.isLoopbackHttpUrl(req.url.toString())) {
+                        // Keep full SSRF, redirect, and credential guards intact for non-loopback requests.
+                        IptvHttpClient.sharedBaseClient.newCall(req).execute()
+                    } else {
+                        chain.proceed(req)
+                    }
+                }
+                .addNetworkInterceptor { chain ->
+                    val peer = chain.connection()?.socket()?.inetAddress
+                    if (peer != null && !peer.isLoopbackAddress) {
+                        throw java.io.IOException("Loopback HTTP client refused non-loopback peer address")
+                    }
+                    chain.proceed(chain.request())
+                }
                 .build()
         }
 

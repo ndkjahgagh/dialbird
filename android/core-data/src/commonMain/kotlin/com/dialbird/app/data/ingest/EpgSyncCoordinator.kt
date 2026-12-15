@@ -8,6 +8,7 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.runWithDeferredFtsRebuild
+import com.dialbird.app.data.db.toStaging
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.coroutines.CancellationException
@@ -173,9 +174,11 @@ internal object EpgSyncCoordinator {
         return try {
             val programs = portal.guideAsync(stagingId, epgIds)
             if (programs.isNotEmpty()) {
+                db.epgProgramDao().deleteStagingBySource(stagingId)
+                programs.chunked(500).forEach { chunk ->
+                    db.epgProgramDao().insertStagingBatch(chunk.map { it.toStaging(stagingSourceId = stagingId) })
+                }
                 db.runWithDeferredFtsRebuild(deferEpgFts = true) {
-                    db.epgProgramDao().deleteBySource(stagingId)
-                    programs.chunked(500).forEach { db.epgProgramDao().insertBatch(it) }
                     db.epgProgramDao().commitStagingPrograms(stagingId, source.id)
                 }
                 onPublished()
@@ -198,6 +201,7 @@ internal object EpgSyncCoordinator {
             }
         } catch (e: Exception) {
             withContext(NonCancellable) {
+                runCatching { db.epgProgramDao().deleteStagingBySource(stagingId) }
                 runCatching { db.epgProgramDao().deleteBySource(stagingId) }
             }
             if (e is CancellationException) throw e
@@ -305,19 +309,21 @@ internal object EpgSyncCoordinator {
                         fallbackTargets = fallbackTargets,
                         deferCatchupPublication = true,
                     ) { batch ->
-                        db.epgProgramDao().insertBatch(batch.map { it.copy(feedKey = feedKey) })
+                        db.epgProgramDao().insertStagingBatch(
+                            batch.map { it.toStaging(stagingSourceId = targetStaging, feedKeyOverride = feedKey) },
+                        )
                     }
                 }
                 val validNonEmptyFeed = stats.programsKept > 0 || stats.programsParsedRaw > 0 || stats.programsSkipped > 0
                 if (promoteToParentStaging) {
                     if (stats.programsKept > 0) {
                         if (stagedAnyHigherFeed) {
-                            db.epgProgramDao().removeLowerPriorityListings(feedStagingId, stagingId)
+                            db.epgProgramDao().removeLowerPriorityStagedListings(feedStagingId, stagingId)
                         }
-                        db.epgProgramDao().promoteStagingPrograms(feedStagingId, stagingId)
+                        db.epgProgramDao().promoteStagingFeed(feedStagingId, stagingId)
                         stagedAnyHigherFeed = true
                     } else {
-                        db.epgProgramDao().deleteBySource(feedStagingId)
+                        db.epgProgramDao().deleteStagingBySource(feedStagingId)
                     }
                 }
                 if (validNonEmptyFeed) {
@@ -332,8 +338,8 @@ internal object EpgSyncCoordinator {
 
             suspend fun commitStagedEpgLocked(stagedCount: Int): Int {
                 if (stagedCount == 0) {
-                    db.epgProgramDao().deleteBySource(stagingId)
-                    db.epgProgramDao().deleteBySource(feedStagingId)
+                    db.epgProgramDao().deleteStagingBySource(stagingId)
+                    db.epgProgramDao().deleteStagingBySource(feedStagingId)
                     return 0
                 }
                 if (existingCount > 0) {
@@ -402,7 +408,7 @@ internal object EpgSyncCoordinator {
                     val sendLastMod = if (candIdx == 0 && reuseValidators && preferredXtreamDnsIndex == 0) source.epgLastModified else ""
                     try {
                         retryOnTransientAbort(if (candIdx == 0) 2 else 1) {
-                            db.epgProgramDao().deleteBySource(targetStaging)
+                            db.epgProgramDao().deleteStagingBySource(targetStaging)
                             when (val condRes = httpClient.openStreamConditionalBufferedAsync(
                                 url = candidateUrl,
                                 userAgent = ua,
@@ -441,7 +447,7 @@ internal object EpgSyncCoordinator {
                         }
                         return
                     } catch (exc: Exception) {
-                        runCatching { withContext(NonCancellable) { db.epgProgramDao().deleteBySource(targetStaging) } }
+                        runCatching { withContext(NonCancellable) { db.epgProgramDao().deleteStagingBySource(targetStaging) } }
                         if (exc is CancellationException) throw exc
                         lastErr = exc
                     }
@@ -458,14 +464,14 @@ internal object EpgSyncCoordinator {
                     )
                 }
                 feedRes.onFailure { exc ->
-                    runCatching { withContext(NonCancellable) { db.epgProgramDao().deleteBySource(stagingId) } }
+                    runCatching { withContext(NonCancellable) { db.epgProgramDao().deleteStagingBySource(stagingId) } }
                     if (exc is CancellationException) throw exc
                     feedErrors.add(providerError(exc, secrets))
                 }
             } else {
                 try {
-                    db.epgProgramDao().deleteBySource(stagingId)
-                    db.epgProgramDao().deleteBySource(feedStagingId)
+                    db.epgProgramDao().deleteStagingBySource(stagingId)
+                    db.epgProgramDao().deleteStagingBySource(feedStagingId)
                     for (epgUrl in keys.keys) {
                         val feedRes = runCatching {
                             fetchAndStageFeedWithFallback(
@@ -475,7 +481,7 @@ internal object EpgSyncCoordinator {
                             )
                         }
                         feedRes.onFailure { exc ->
-                            runCatching { withContext(NonCancellable) { db.epgProgramDao().deleteBySource(feedStagingId) } }
+                            runCatching { withContext(NonCancellable) { db.epgProgramDao().deleteStagingBySource(feedStagingId) } }
                             if (exc is CancellationException) throw exc
                             feedErrors.add(providerError(exc, secrets))
                         }
@@ -486,8 +492,8 @@ internal object EpgSyncCoordinator {
                 } catch (c: CancellationException) {
                     runCatching {
                         withContext(NonCancellable) {
-                            db.epgProgramDao().deleteBySource(stagingId)
-                            db.epgProgramDao().deleteBySource(feedStagingId)
+                            db.epgProgramDao().deleteStagingBySource(stagingId)
+                            db.epgProgramDao().deleteStagingBySource(feedStagingId)
                         }
                     }
                     throw c
@@ -542,6 +548,8 @@ internal object EpgSyncCoordinator {
             }
         }.getOrElse { exc ->
             withContext(NonCancellable) {
+                runCatching { db.epgProgramDao().deleteStagingBySource(feedStagingId) }
+                runCatching { db.epgProgramDao().deleteStagingBySource(stagingId) }
                 runCatching { db.epgProgramDao().deleteBySource(feedStagingId) }
                 runCatching { db.epgProgramDao().deleteBySource(stagingId) }
             }

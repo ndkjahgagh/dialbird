@@ -1126,6 +1126,18 @@ private final class SmbLoopbackStreamProxy: @unchecked Sendable {
             )
         }
         taskBox.set(streamTask)
+        if Self.isConnectionClosed(conn) {
+            streamTask.cancel()
+        }
+    }
+
+    private static func isConnectionClosed(_ conn: NWConnection) -> Bool {
+        switch conn.state {
+        case .cancelled, .failed:
+            return true
+        default:
+            return false
+        }
     }
 
     private func streamFromSmb(
@@ -1185,19 +1197,24 @@ private final class SmbLoopbackStreamProxy: @unchecked Sendable {
             var cursor = startOffset
             let rangeEnd = endInclusive + 1
             while cursor < rangeEnd {
-                if Task.isCancelled || conn.state == .cancelled { break }
+                if Task.isCancelled || Self.isConnectionClosed(conn) { break }
                 let windowEnd = min(rangeEnd, cursor + AppleSmbClient.smbReadWindowBytes)
+                var bytesReadInWindow: UInt64 = 0
                 for try await chunk in client.contents(atPath: cleanPath, range: cursor..<windowEnd) {
-                    if Task.isCancelled || conn.state == .cancelled { break }
+                    if Task.isCancelled || Self.isConnectionClosed(conn) { break }
                     if !chunk.isEmpty {
+                        bytesReadInWindow += UInt64(chunk.count)
                         try await staging.append(chunk) { toSend in
                             try await Self.sendAsync(conn: conn, data: toSend)
                         }
                     }
                 }
-                cursor = windowEnd
+                if bytesReadInWindow == 0 {
+                    break
+                }
+                cursor += bytesReadInWindow
             }
-            if !Task.isCancelled && conn.state != .cancelled {
+            if !Task.isCancelled && !Self.isConnectionClosed(conn) {
                 try await staging.drain { toSend in
                     try await Self.sendAsync(conn: conn, data: toSend)
                 }

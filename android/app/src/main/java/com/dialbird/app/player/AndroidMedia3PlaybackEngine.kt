@@ -120,6 +120,7 @@ class AndroidMedia3PlaybackEngine(
     private val lastRequests = LinkedHashMap<Int, ResolvedPlaybackRequest>()
     private val decoderOverrides = LinkedHashMap<Int, VideoDecoderMode?>()
     private val cachedDiagnostics = LinkedHashMap<Int, StreamDiagnosticsSnapshot>()
+    private val tracksDirty = HashSet<Int>()
     private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
 
     private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
@@ -164,6 +165,7 @@ class AndroidMedia3PlaybackEngine(
         override fun onSlotRemoved(slotIndex: Int) {
             synchronized(stateLock) {
                 cachedDiagnostics.remove(slotIndex)
+                tracksDirty.remove(slotIndex)
             }
             _audioGainFeedbackDb.update { it - slotIndex }
             _slots.update { it - slotIndex }
@@ -200,6 +202,7 @@ class AndroidMedia3PlaybackEngine(
             listeners.forEach { it.onPlaybackStatusChanged(slotIdx, mapped) }
         }
         pool.onTracksChanged = { slotIdx ->
+            synchronized(stateLock) { tracksDirty.add(slotIdx) }
             refreshSlotState(slotIdx)
             listeners.forEach { it.onTracksChanged(slotIdx) }
         }
@@ -284,6 +287,7 @@ class AndroidMedia3PlaybackEngine(
             lastRequests.clear()
             decoderOverrides.clear()
             cachedDiagnostics.clear()
+            tracksDirty.clear()
         }
         _audioGainFeedbackDb.value = emptyMap()
         _slots.value = emptyMap()
@@ -390,6 +394,7 @@ class AndroidMedia3PlaybackEngine(
         synchronized(stateLock) {
             val existingCfg = slotConfigs[slotId]
             if (existingCfg == null || (managed.isMultiViewMode && existingCfg.channelId != managed.currentChannelId)) {
+                tracksDirty.add(slotId)
                 slotConfigs[slotId] = SlotPlaybackConfig(
                     channelId = managed.currentChannelId,
                     isLive = managed.isLiveStream,
@@ -443,6 +448,7 @@ class AndroidMedia3PlaybackEngine(
             lastRequests.remove(slotId)
             decoderOverrides.remove(slotId)
             cachedDiagnostics.remove(slotId)
+            tracksDirty.remove(slotId)
             token = lifecycleCoordinator.beginReleaseSlot(slotId)
         }
         runOnMain {
@@ -465,6 +471,7 @@ class AndroidMedia3PlaybackEngine(
             lastRequests.clear()
             decoderOverrides.clear()
             cachedDiagnostics.clear()
+            tracksDirty.clear()
             token = lifecycleCoordinator.beginReleaseAll()
         }
         runOnMain {
@@ -526,6 +533,20 @@ class AndroidMedia3PlaybackEngine(
         val appliedGainDb = pool.getAppliedLoudnessGainDb(slotId)
         _audioGainFeedbackDb.update { it + (slotId to appliedGainDb) }
         val prev = _slots.value[slotId]
+        val shouldRefreshTracks = synchronized(stateLock) {
+            val dirty = tracksDirty.remove(slotId)
+            dirty || prev == null || prev.prepGen != managed.prepGen
+        }
+        val audioTracks = if (shouldRefreshTracks) {
+            pool.getAvailableTracks(slotId, C.TRACK_TYPE_AUDIO)
+        } else {
+            prev!!.audioTracks
+        }
+        val subtitleTracks = if (shouldRefreshTracks) {
+            pool.getAvailableTracks(slotId, C.TRACK_TYPE_TEXT)
+        } else {
+            prev!!.subtitleTracks
+        }
         val videoFormat = player.videoFormat
         val audioFormat = player.audioFormat
         val hdrFmt = diag?.hdrFormat?.takeIf { it.isNotBlank() }
@@ -560,8 +581,8 @@ class AndroidMedia3PlaybackEngine(
             videoFps = managed.videoFps,
             videoFpsFloat = managed.videoFpsFloat,
             displayAspectRatio = managed.displayAspectRatio,
-            audioTracks = pool.getAvailableTracks(slotId, C.TRACK_TYPE_AUDIO),
-            subtitleTracks = pool.getAvailableTracks(slotId, C.TRACK_TYPE_TEXT),
+            audioTracks = audioTracks,
+            subtitleTracks = subtitleTracks,
             cues = prev?.cues.orEmpty(),
             errorCode = if (hasError) {
                 IptvPlayerPool.classifyErrorCode(player.playerError, isMultiView = managed.isMultiViewMode)
@@ -651,6 +672,7 @@ class AndroidMedia3PlaybackEngine(
                     isLiveContent = config.isLive,
                 )
                 pool.applyLiveSettings(slotId, effectiveEngineConfig, config.aspectMode)
+                synchronized(stateLock) { tracksDirty.add(slotId) }
                 pool.playStream(
                     slot = managed,
                     channelId = config.channelId.ifBlank { "slot-$slotId" },
@@ -704,6 +726,9 @@ class AndroidMedia3PlaybackEngine(
 
         override fun stop(clearItems: Boolean) {
             runOnMain {
+                if (clearItems) {
+                    synchronized(stateLock) { tracksDirty.add(slotId) }
+                }
                 pool.getSlot(slotId)?.let { pool.stopStream(it, clearItems = clearItems) }
                 refreshSlotState(slotId)
             }
@@ -779,6 +804,7 @@ class AndroidMedia3PlaybackEngine(
                         pool.selectTrack(slotId, media3Type, option)
                     }
                 }
+                synchronized(stateLock) { tracksDirty.add(slotId) }
                 refreshSlotState(slotId)
             }
         }
@@ -841,6 +867,7 @@ class AndroidMedia3PlaybackEngine(
                 )
                 pool.applyLiveSettings(slotId, effective, effectiveCfg.aspectMode)
                 if (effectiveReq != null) {
+                    synchronized(stateLock) { tracksDirty.add(slotId) }
                     pool.playStream(
                         slot = managed,
                         channelId = effectiveCfg.channelId.ifBlank { "slot-$slotId" },

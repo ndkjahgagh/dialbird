@@ -37,12 +37,12 @@ internal class CompanionAuthLimiter(
     fun trackedIpCount(): Int = pairAttemptsByIp.size
 
     fun isAuthorized(headers: Map<String, String>, peerCertFp: String?): Boolean {
-        val clients = tlsKeyStore.listPairedClients()
-        if (clients.isEmpty()) return false
         val auth = headers["authorization"].orEmpty()
         if (!auth.startsWith("Bearer ", ignoreCase = true)) return false
         val token = auth.substring(7).trim()
         if (token.isEmpty()) return false
+        val clients = tlsKeyStore.listPairedClients()
+        if (clients.isEmpty()) return false
         val tokenBytes = token.toByteArray(Charsets.UTF_8)
         val normalizedPeerFp = peerCertFp?.let(::normalizeHexFingerprint)
 

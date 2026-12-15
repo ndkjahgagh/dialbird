@@ -107,6 +107,7 @@ internal class LocalDvrDelegate(
         endEpochSec: Long,
         prePaddingMin: Int,
         postPaddingMin: Int,
+        existingRecordings: List<Recording>? = null,
     ): Boolean {
         val state = ctx.ui.value
         val effRules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
@@ -119,7 +120,7 @@ internal class LocalDvrDelegate(
         }
         val startMs = startEpochSec * 1000L
         val endMs = maxOf(endEpochSec, startEpochSec + 60L) * 1000L
-        val dbExisting = withContext(ctx.ioDispatcher) {
+        val dbExisting = existingRecordings ?: withContext(ctx.ioDispatcher) {
             runSuspendCatching { ctx.db.recordingDao().getAll() }.getOrDefault(emptyList())
         }
         val existing = (dbExisting + state.recordings).distinctBy { it.id }

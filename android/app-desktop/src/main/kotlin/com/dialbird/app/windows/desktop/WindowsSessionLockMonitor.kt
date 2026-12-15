@@ -4,6 +4,7 @@ import com.sun.jna.Callback
 import com.sun.jna.Library
 import com.sun.jna.Memory
 import com.sun.jna.Native
+import com.sun.jna.NativeLibrary
 import com.sun.jna.NativeLong
 import com.sun.jna.Platform
 import com.sun.jna.Pointer
@@ -355,12 +356,26 @@ internal class WindowsSessionLockMonitor private constructor(
         fun CFRelease(cf: Pointer)
         fun CFRunLoopGetCurrent(): Pointer?
         fun CFRunLoopRun()
+        fun CFRunLoopRunInMode(mode: Pointer, seconds: Double, returnAfterSourceHandled: Byte): Int
         fun CFRunLoopStop(rl: Pointer)
 
         companion object {
             val INSTANCE: CoreFoundation? by lazy {
                 if (!Platform.isMac()) null
                 else runCatching { Native.load("CoreFoundation", CoreFoundation::class.java) as CoreFoundation }.getOrNull()
+            }
+
+            /**
+             * Dereferences Apple's exported `extern const CFRunLoopMode kCFRunLoopDefaultMode` global
+             * pointer symbol from `CoreFoundation.framework` (immortal constant; do not `CFRelease`).
+             */
+            val DEFAULT_RUN_LOOP_MODE: Pointer? by lazy {
+                if (!Platform.isMac()) null
+                else runCatching {
+                    NativeLibrary.getInstance("CoreFoundation")
+                        .getGlobalVariableAddress("kCFRunLoopDefaultMode")
+                        ?.getPointer(0)
+                }.getOrNull()
             }
         }
     }
@@ -415,6 +430,12 @@ internal class WindowsSessionLockMonitor private constructor(
             }
             val lockName = cf.CFStringCreateWithCString(null, MACOS_SCREEN_LOCKED_NOTIFICATION, K_CF_STRING_ENCODING_UTF8)
             val unlockName = cf.CFStringCreateWithCString(null, MACOS_SCREEN_UNLOCKED_NOTIFICATION, K_CF_STRING_ENCODING_UTF8)
+            var ownedRunLoopMode: Pointer? = null
+            val runLoopMode = CoreFoundation.DEFAULT_RUN_LOOP_MODE ?: cf.CFStringCreateWithCString(
+                null,
+                "kCFRunLoopDefaultMode",
+                K_CF_STRING_ENCODING_UTF8,
+            ).also { ownedRunLoopMode = it }
             try {
                 if (lockName != null) {
                     cf.CFNotificationCenterAddObserver(
@@ -439,10 +460,20 @@ internal class WindowsSessionLockMonitor private constructor(
                 if (lockName != null) cf.CFRelease(lockName)
                 if (unlockName != null) cf.CFRelease(unlockName)
 
-                if (!closed.get()) {
+                // Use bounded CFRunLoopRunInMode slices so close() calling CFRunLoopStop() before
+                // the run loop enters its Mach port wait can never hang the thread indefinitely.
+                if (runLoopMode != null) {
+                    while (!closed.get()) {
+                        val result = cf.CFRunLoopRunInMode(runLoopMode, 1.0, 0.toByte())
+                        if (result == K_CF_RUN_LOOP_RUN_FINISHED) break
+                    }
+                } else if (!closed.get()) {
                     cf.CFRunLoopRun()
                 }
             } finally {
+                ownedRunLoopMode?.let { mode ->
+                    runCatching { cf.CFRelease(mode) }
+                }
                 runCatching { cf.CFNotificationCenterRemoveEveryObserver(center, observerToken) }
                 val toRelease: Pointer?
                 synchronized(runLoopLock) {
@@ -480,6 +511,7 @@ internal class WindowsSessionLockMonitor private constructor(
 
         private const val K_CF_STRING_ENCODING_UTF8 = 0x08000100
         private const val CF_NOTIFICATION_DELIVER_IMMEDIATELY = 4L
+        private const val K_CF_RUN_LOOP_RUN_FINISHED = 1
 
         /** True for the session-change notifications after which the person at the PC may no longer be the user. */
         internal fun isSessionLockEvent(message: Int, wParam: Long): Boolean =

@@ -393,12 +393,17 @@ internal class CatalogProjectionCoordinator(
         val enabled = sources.filter { it.enabled }
 
         val computed = withContext(store.defaultDispatcher) {
+            val profilePredicate = if (hasProfileFilter) {
+                ProfileController.compileChannelFilter(effProfile)
+            } else {
+                null
+            }
             val sourceTypesById = if (hasProfileCountryFilter) {
                 sources.associate { it.id to it.sourceType }
             } else {
                 emptyMap()
             }
-            val permitted = if (!effParent.restricted && !hasProfileFilter) {
+            val permitted = if (!effParent.restricted && (profilePredicate == null || profilePredicate.isUnrestricted)) {
                 rawAllEnabled
             } else {
                 rawAllEnabled.filter { ch ->
@@ -407,9 +412,8 @@ internal class CatalogProjectionCoordinator(
                         channel = ch,
                         rules = effParent,
                         customGroup = customGroup,
-                    )) && (!hasProfileFilter || ProfileController.allowsChannel(
+                    )) && (profilePredicate == null || profilePredicate.allows(
                         channel = ch,
-                        profile = effProfile,
                         customGroup = customGroup,
                         sourceType = sourceTypesById[ch.sourceId],
                     ))

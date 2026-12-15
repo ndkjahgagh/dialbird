@@ -136,9 +136,16 @@ object ReminderScheduler {
         }
     }
 
+    internal fun shouldUseExpeditedReschedule(sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
+        sdkInt >= Build.VERSION_CODES.S
+
     fun enqueueReschedule(context: Context) {
         val request = OneTimeWorkRequestBuilder<ReminderRescheduleWorker>()
-            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            .apply {
+                if (shouldUseExpeditedReschedule()) {
+                    setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                }
+            }
             .build()
         runCatching {
             WorkManager.getInstance(context.applicationContext)

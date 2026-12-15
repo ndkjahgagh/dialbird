@@ -53,6 +53,7 @@ import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.player.VideoAspectMode
+import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.sports.EpgSelectionPolicy
 import com.dialbird.app.ui.PlatformVideoSurface
@@ -81,10 +82,28 @@ import com.dialbird.shared.ui.generated.resources.guide_live_broadcast_title
 import com.dialbird.shared.ui.generated.resources.guide_watch_live
 import org.jetbrains.compose.resources.stringResource
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import java.util.TimeZone
 
 private val ChannelPreviewBannerShape = RoundedCornerShape(10.dp)
 private val ChannelPreviewVideoShape = RoundedCornerShape(8.dp)
+
+private data class PreviewSlotProjection(
+    val hasSlot: Boolean,
+    val renderedChannelId: String?,
+)
+
+private fun extractPreviewSlotProjection(slots: Map<Int, PlayerSlotState>): PreviewSlotProjection {
+    val slot0 = slots[0]
+    val renderedChannelId = slot0?.channelId?.takeIf {
+        slot0.status != SlotPlaybackStatus.ERROR && slot0.firstFrameRendered
+    }
+    return PreviewSlotProjection(
+        hasSlot = slot0 != null,
+        renderedChannelId = renderedChannelId,
+    )
+}
 
 /**
  * Isolates channel-list preview focus state so D-pad, hover, or scroll-settle changes recompose
@@ -330,12 +349,16 @@ fun ChannelListPreviewSection(
     if (!canShowPreview || previewableChannels.isEmpty() || (!pinPermanently && state.guidePreviewChannelId == null)) {
         return
     }
-    val slotsMap by viewModel.playbackEngine.slots.collectAsStateMultiplatform()
-    val slot0 = slotsMap[0]
-    val previewHasSlot = state.guidePreviewChannelId != null && slot0 != null
-    val previewRenderedChannelId = slot0?.channelId?.takeIf {
-        slot0.status != SlotPlaybackStatus.ERROR && slot0.firstFrameRendered
+    val initialSlotProjection = remember(viewModel.playbackEngine) {
+        extractPreviewSlotProjection(viewModel.playbackEngine.slots.value)
     }
+    val slotProjection by remember(viewModel.playbackEngine) {
+        viewModel.playbackEngine.slots
+            .map(::extractPreviewSlotProjection)
+            .distinctUntilChanged()
+    }.collectAsStateMultiplatform(initial = initialSlotProjection)
+    val previewHasSlot = state.guidePreviewChannelId != null && slotProjection.hasSlot
+    val previewRenderedChannelId = slotProjection.renderedChannelId
 
     val shouldShowBanner = pinPermanently || previewHasSlot || state.guidePreviewChannelId != null
     if (!shouldShowBanner) return

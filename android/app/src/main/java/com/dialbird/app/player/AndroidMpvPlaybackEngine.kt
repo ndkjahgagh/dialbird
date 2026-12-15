@@ -1,10 +1,14 @@
 package com.dialbird.app.player
 
 import com.dialbird.app.data.config.runSuspendCatching
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -12,6 +16,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.view.SurfaceView
 import androidx.annotation.OptIn
+import androidx.core.content.ContextCompat
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaSession
@@ -198,6 +203,57 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Manages `ACTION_AUDIO_BECOMING_NOISY` registration and non-ref-counted partial CPU/Wi-Fi
+     * wake-lock acquisition for active MPV playback slots, releasing deterministically when idle
+     * or torn down (`APP-06`).
+     */
+    internal class MpvPlaybackSystemResourceGuard(
+        private val onRegisterNoisyReceiver: () -> Boolean,
+        private val onUnregisterNoisyReceiver: () -> Unit,
+        private val onAcquireWakeAndWifiLocks: () -> Unit,
+        private val onReleaseWakeAndWifiLocks: () -> Unit,
+    ) {
+        private val lock = Any()
+        var noisyReceiverRegistered: Boolean = false
+            private set
+        var wakeLocksAcquired: Boolean = false
+            private set
+
+        fun sync(hasPlayingSlot: Boolean, hasActivePlayback: Boolean) {
+            synchronized(lock) {
+                if (hasPlayingSlot) {
+                    if (!noisyReceiverRegistered) {
+                        noisyReceiverRegistered = runCatching { onRegisterNoisyReceiver() }.getOrDefault(false)
+                    }
+                } else if (noisyReceiverRegistered) {
+                    noisyReceiverRegistered = false
+                    runCatching { onUnregisterNoisyReceiver() }
+                }
+                if (hasActivePlayback) {
+                    if (!wakeLocksAcquired) {
+                        runCatching { onAcquireWakeAndWifiLocks() }
+                        wakeLocksAcquired = true
+                    }
+                } else if (wakeLocksAcquired) {
+                    wakeLocksAcquired = false
+                    runCatching { onReleaseWakeAndWifiLocks() }
+                }
+            }
+        }
+
+        fun releaseAll() {
+            synchronized(lock) {
+                if (noisyReceiverRegistered) {
+                    noisyReceiverRegistered = false
+                    runCatching { onUnregisterNoisyReceiver() }
+                }
+                wakeLocksAcquired = false
+                runCatching { onReleaseWakeAndWifiLocks() }
+            }
+        }
+    }
+
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -301,6 +357,64 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             handleAudioFocusChange(focusChange)
         }
     }
+
+    private var partialWakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    private val becomingNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                handleAudioBecomingNoisy()
+            }
+        }
+    }
+
+    private val playbackResourceGuard = MpvPlaybackSystemResourceGuard(
+        onRegisterNoisyReceiver = {
+            ContextCompat.registerReceiver(
+                appContext,
+                becomingNoisyReceiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            true
+        },
+        onUnregisterNoisyReceiver = {
+            appContext.unregisterReceiver(becomingNoisyReceiver)
+        },
+        onAcquireWakeAndWifiLocks = {
+            runCatching {
+                val wl = partialWakeLock ?: appContext.getSystemService(PowerManager::class.java)
+                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Dialbird:MpvPlayback")
+                    ?.apply { setReferenceCounted(false) }
+                    ?.also { partialWakeLock = it }
+                if (wl != null && !wl.isHeld) {
+                    wl.acquire()
+                }
+            }
+            runCatching {
+                val wifi = wifiLock ?: appContext.getSystemService(WifiManager::class.java)
+                    ?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "Dialbird:MpvWifi")
+                    ?.apply { setReferenceCounted(false) }
+                    ?.also { wifiLock = it }
+                if (wifi != null && !wifi.isHeld) {
+                    wifi.acquire()
+                }
+            }
+        },
+        onReleaseWakeAndWifiLocks = {
+            runCatching {
+                partialWakeLock?.let { wl ->
+                    if (wl.isHeld) wl.release()
+                }
+            }
+            runCatching {
+                wifiLock?.let { wifi ->
+                    if (wifi.isHeld) wifi.release()
+                }
+            }
+        },
+    )
 
     private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
     override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
@@ -458,6 +572,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         unregisterEngineInstance(engineRef)
         val pendingHolders = synchronized(stateLock) { slotHolders.values.toList() }
         releaseAll()
+        playbackResourceGuard.releaseAll()
         abandonAudioFocusIfIdle()
         listeners.clear()
         val proxyToClose = synchronized(smbLoopbackProxyLock) {
@@ -695,6 +810,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         }
         if (clearAllSync) {
             _slots.value = emptyMap()
+            playbackResourceGuard.releaseAll()
         } else {
             val staleIds = synchronized(stateLock) {
                 lifecycleCoordinator.staleSlotsAfterReleaseAll(_slots.value.keys, token)
@@ -711,6 +827,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             }
             if (clearAll) {
                 _slots.value = emptyMap()
+                playbackResourceGuard.releaseAll()
             } else {
                 val staleIds = synchronized(stateLock) {
                     lifecycleCoordinator.staleSlotsAfterReleaseAll(_slots.value.keys, token)
@@ -718,6 +835,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 if (staleIds.isNotEmpty()) {
                     _slots.update { it - staleIds.toSet() }
                 }
+                syncPlaybackSystemResources()
             }
             listeners.forEach { it.onPoolChanged() }
             listeners.forEach { it.onPlaybackActivityChanged() }
@@ -782,6 +900,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         )
         audioFocusTracker.clearTransientPause(holder.slotId)
         updateAudioFocusForActiveHolders()
+        syncPlaybackSystemResources()
     }
 
     private fun isPcmAudioFilterEligible(
@@ -1184,6 +1303,41 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         }
     }
 
+    private fun syncPlaybackSystemResources() {
+        val (hasPlaying, hasActive) = synchronized(stateLock) {
+            var playing = false
+            var active = false
+            for (h in slotHolders.values) {
+                if (h.released) continue
+                if (h.isPlaying) {
+                    playing = true
+                    active = true
+                    break
+                }
+                if (h.playWhenReady && h.isBuffering) {
+                    active = true
+                }
+            }
+            playing to active
+        }
+        playbackResourceGuard.sync(hasPlayingSlot = hasPlaying, hasActivePlayback = hasActive)
+    }
+
+    private fun handleAudioBecomingNoisy() {
+        runOnMain {
+            val activeSlotIds = synchronized(stateLock) {
+                slotHolders.values
+                    .filter { !it.released && (it.isPlaying || (it.playWhenReady && it.isBuffering)) }
+                    .map { it.slotId }
+            }
+            for (slotId in activeSlotIds) {
+                acquireSlot(slotId).pause()
+                listeners.forEach { it.onExternalPlaybackCommand(slotId, false) }
+            }
+            syncPlaybackSystemResources()
+        }
+    }
+
     private fun publishSlotState(holder: MpvSlotHolder) {
         if (holder.isDisposedOrDestroying()) return
         val isActive = synchronized(stateLock) { slotHolders[holder.slotId] === holder && !holder.released }
@@ -1191,6 +1345,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         val state = holder.toSlotState()
         _slots.update { cur -> cur + (holder.slotId to state) }
         holder.sessionPlayer?.publishSnapshot(holder.toSessionSnapshot())
+        syncPlaybackSystemResources()
     }
 
     private fun MpvSlotHolder.toSlotState(): PlayerSlotState = PlayerSlotState(

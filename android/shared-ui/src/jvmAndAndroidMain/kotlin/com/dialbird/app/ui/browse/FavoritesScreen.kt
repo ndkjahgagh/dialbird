@@ -58,7 +58,6 @@ import com.dialbird.app.NavSection
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.player.VerifiedStreamStatsFormatter
-import com.dialbird.app.sports.ChannelDirectoryPolicy
 import com.dialbird.app.sports.EpgSelectionPolicy
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.guide.ChannelGuideRow
@@ -96,15 +95,36 @@ fun FavoritesScreen(
 ) {
     val haptic = LocalHapticFeedback.current
     val allChannels = state.visibleChannels
-    val byId = remember(allChannels) { allChannels.associateBy { it.channelId } }
-    val recentChannels = remember(state.recentChannelIds, byId) {
-        state.recentChannelIds.mapNotNull { byId[it] }.take(12)
+    val wantedById = remember(allChannels, state.recentChannelIds, state.favoriteOrderIds, state.favoriteChannelIds) {
+        val wantedIds = HashSet<String>(
+            state.recentChannelIds.size + state.favoriteOrderIds.size + state.favoriteChannelIds.size,
+        )
+        wantedIds.addAll(state.recentChannelIds)
+        wantedIds.addAll(state.favoriteOrderIds)
+        wantedIds.addAll(state.favoriteChannelIds)
+        if (wantedIds.isEmpty()) {
+            emptyMap()
+        } else {
+            val found = HashMap<String, ChannelEntity>(wantedIds.size * 2)
+            for (ch in allChannels) {
+                if (ch.channelId in wantedIds) {
+                    found[ch.channelId] = ch
+                }
+            }
+            found
+        }
     }
-    val allFavorites = remember(allChannels, state.favoriteOrderIds, state.favoriteChannelIds) {
-        val ordered = state.favoriteOrderIds.mapNotNull { byId[it] }
-        val seen = ordered.map { it.channelId }.toSet()
-        val extra = ChannelDirectoryPolicy.resolveFavoriteChannels(allChannels, state.favoriteChannelIds)
-            .filterNot { it.channelId in seen }
+    val recentChannels = remember(state.recentChannelIds, wantedById) {
+        state.recentChannelIds.mapNotNull { wantedById[it] }.take(12)
+    }
+    val allFavorites = remember(wantedById, state.favoriteOrderIds, state.favoriteChannelIds) {
+        val ordered = state.favoriteOrderIds.mapNotNull { wantedById[it] }
+        val seen = ordered.mapTo(HashSet(ordered.size * 2)) { it.channelId }
+        val extra = state.favoriteChannelIds
+            .asSequence()
+            .filter { it !in seen }
+            .mapNotNull { wantedById[it] }
+            .toList()
         ordered + extra
     }
     val favoriteChannels = remember(allFavorites, state.unhealthyChannelIds, state.showUnhealthyFeeds) {

@@ -165,6 +165,14 @@ class SavedRecordingPlayerHardeningTest {
         } finally {
             allowMeasureReturn.countDown()
             player.release()
+            assertTrue(
+                "WindowsSavedRecordingPlayer.release() must permanently shut down its private HDR controller",
+                player.engine.displayHdrController.isClosedForTest,
+            )
+            assertFalse(
+                "WindowsSavedRecordingPlayer must not leave a leaked HDR worker executor behind",
+                player.engine.displayHdrController.hasAsyncExecutorForTest,
+            )
             // Shared proxy MUST remain usable after an individual saved player releases!
             val stillOpenUrl = sharedProxy.registerSession(
                 targetUrl = "https://203.0.113.10/check.ts",

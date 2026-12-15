@@ -13,6 +13,33 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
     }
 
 
+    func testBulkKotlinByteArrayDataInteropRoundTrip() {
+        // 0-byte payload
+        let empty = Data()
+        let emptyK = empty.toKotlinByteArray()
+        XCTAssertEqual(emptyK.size, 0)
+        XCTAssertEqual(Data(kotlinByteArray: emptyK), empty)
+
+        // 1-byte payload
+        let one = Data([0xAB])
+        let oneK = one.toKotlinByteArray()
+        XCTAssertEqual(oneK.size, 1)
+        XCTAssertEqual(Data(kotlinByteArray: oneK), one)
+
+        // 2 MiB payload exercising bulk native memcpy path (O5)
+        let largeSize = 2 * 1024 * 1024
+        var large = Data(count: largeSize)
+        large.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            for i in 0..<largeSize {
+                ptr[i] = UInt8(truncatingIfNeeded: (i &* 31) ^ (i >> 7))
+            }
+        }
+        let largeK = large.toKotlinByteArray()
+        XCTAssertEqual(Int(largeK.size), largeSize)
+        XCTAssertEqual(Data(kotlinByteArray: largeK), large)
+    }
+
     func testAppleCryptoBridgeAesGcmRoundTripAndFailClosed() throws {
         let keyBytes = AppleCryptoBridge.shared.randomBytes(count: 32)
         let ivBytes = AppleCryptoBridge.shared.randomBytes(count: 12)

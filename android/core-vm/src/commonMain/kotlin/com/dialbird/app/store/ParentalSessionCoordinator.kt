@@ -16,6 +16,7 @@ import com.dialbird.app.data.config.VodWatchlistItem
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.recording.Recording
@@ -58,6 +59,39 @@ internal class ParentalSessionCoordinator(
         entry: VodDownloadEntity,
         state: MainUiState = store.uiStateHolder.value,
     ): Boolean = OfflineDownloadPolicy.canAccess(entry, state)
+
+    fun compileChannelPredicate(
+        rules: ParentRules = store.uiStateHolder.value.parent,
+        channelPrefs: Map<String, ChannelPrefEntity> = store.uiStateHolder.value.channelPrefs,
+        profile: UserProfileEntity = store.uiStateHolder.value.activeProfile,
+        sources: List<PlaylistSourceEntity> = store.uiStateHolder.value.sources,
+    ): (ChannelEntity) -> Boolean {
+        val effRules = ParentalGate.effectiveRules(rules, profile)
+        val hasProfileGroupOrCountry = !profile.allowedGroupsJson.isNullOrBlank() || !profile.countryFilterJson.isNullOrBlank()
+        val profilePredicate = if (hasProfileGroupOrCountry) ProfileController.compileChannelFilter(profile) else null
+        if (!effRules.restricted && (profilePredicate == null || profilePredicate.isUnrestricted)) {
+            return { true }
+        }
+        val sourceTypeById = if (hasProfileGroupOrCountry) {
+            HashMap<String, String>(sources.size).apply {
+                for (src in sources) put(src.id, src.sourceType)
+            }
+        } else {
+            emptyMap()
+        }
+        return { channel ->
+            val customGroup = channelPrefs[channel.channelId]?.customGroup
+            (!effRules.restricted || ParentalGate.allowsChannel(
+                channel = channel,
+                rules = effRules,
+                customGroup = customGroup,
+            )) && (profilePredicate == null || profilePredicate.allows(
+                channel = channel,
+                customGroup = customGroup,
+                sourceType = sourceTypeById[channel.sourceId],
+            ))
+        }
+    }
 
     fun allowsChannelWithPrefs(
         channel: ChannelEntity,
@@ -291,6 +325,7 @@ internal class ParentalSessionCoordinator(
         store.jobs.cancel(JOB_PARENT_FILTER)
         store.jobs.cancel(JOB_SEARCH)
         store.sports.cancelMatchJob()
+        store.uxPersonalization.cancelFollowedEvaluation()
         store.jobs.cancel(JOB_EPG_RELOAD)
         store.epgGuide.epgIndexGen.incrementAndGet()
         store.multiView.cancelBudgetRefresh()
@@ -490,6 +525,7 @@ internal class ParentalSessionCoordinator(
                     progressByKey = emptyMap(),
                     unifiedContinueWatching = emptyList(),
                     epgByChannelId = emptyMap(),
+                    upcomingFollowedMatches = emptyList(),
                     providerEvents = emptyList(),
                     activeScoreAlert = null,
                 )
@@ -763,6 +799,11 @@ internal class ParentalSessionCoordinator(
             ?: rawById.ifEmpty { store.catalogProjection.enabledChannelsById.ifEmpty { state.allEnabledChannels.associateBy { it.channelId } } }
         val useRawSecondary = rawById.isNotEmpty() && byId === rawById
         val sourceTypesById = if (hasProfileCountryFilter) state.sources.associate { it.id to it.sourceType } else emptyMap()
+        val profilePredicate = if (hasProfileGroupFilter || hasProfileCountryFilter) {
+            ProfileController.compileChannelFilter(state.activeProfile)
+        } else {
+            null
+        }
         return recordings.filter { rec ->
             if (effRules.restricted && !ParentalGate.allowsRecording(
                     recording = rec,
@@ -775,12 +816,11 @@ internal class ParentalSessionCoordinator(
             ) {
                 return@filter false
             }
-            if (hasProfileGroupFilter || hasProfileCountryFilter) {
+            if (profilePredicate != null) {
                 val ch = byId[rec.channelId]
                 if (ch != null) {
-                    ProfileController.allowsChannel(
+                    profilePredicate.allows(
                         channel = ch,
-                        profile = state.activeProfile,
                         customGroup = state.channelPrefs[ch.channelId]?.customGroup,
                         sourceType = sourceTypesById[ch.sourceId],
                     )
@@ -887,6 +927,16 @@ internal class ParentalSessionCoordinator(
         )
         val hasProfileGroupFilter = !activeProfile.allowedGroupsJson.isNullOrBlank()
         val hasProfileCountryFilter = ProfileController.parseCountryFilter(activeProfile.countryFilterJson)?.isActive == true
+        val profilePredicate = if (hasProfileGroupFilter || hasProfileCountryFilter) {
+            ProfileController.compileChannelFilter(activeProfile)
+        } else {
+            null
+        }
+        val sourceTypesById = if (hasProfileCountryFilter) {
+            stateForOfflineCheck.sources.associate { it.id to it.sourceType }
+        } else {
+            emptyMap()
+        }
         val downloadsById = if (vodDownloads.isNotEmpty()) vodDownloads.associateBy { it.downloadId } else emptyMap()
         val chById = channelsByIdOverride ?: allEnabledChannels.associateBy { it.channelId }
         return parentFiltered.filter { item ->
@@ -908,13 +958,12 @@ internal class ParentalSessionCoordinator(
                     !hasProfileGroupFilter || ProfileController.allowsVodCategory(cat, activeProfile)
                 }
                 item.channelId != null -> {
-                    if (!hasProfileGroupFilter && !hasProfileCountryFilter) return@filter true
+                    if (profilePredicate == null) return@filter true
                     val ch = chById[item.channelId] ?: return@filter false
-                    ProfileController.allowsChannel(
-                        ch,
-                        activeProfile,
-                        channelPrefs[ch.channelId]?.customGroup,
-                        stateForOfflineCheck.sources.firstOrNull { it.id == ch.sourceId }?.sourceType,
+                    profilePredicate.allows(
+                        channel = ch,
+                        customGroup = channelPrefs[ch.channelId]?.customGroup,
+                        sourceType = sourceTypesById[ch.sourceId],
                     )
                 }
                 else -> !hasProfileGroupFilter

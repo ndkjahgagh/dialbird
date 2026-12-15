@@ -333,4 +333,38 @@ class DialbirdDatabaseMigration11To12Test {
             db.close()
         }
     }
+
+    @Test
+    fun searchWinningProgramsFtsAndLikeChunkOver900TvgIdsAndPaginateById() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            db.playlistSourceDao().upsert(PlaylistSourceEntity("s1", "LargeSource", "M3U_PLAYLIST", "CURATED_PASSTHROUGH", priority = 1))
+            val dao = db.epgProgramDao()
+            val tvgs = (0 until 1_050).map { "chan_${it.toString().padStart(4, '0')}" }
+            // Insert matching rows interleaved across chunk 1 (index < 900) and chunk 2 (index >= 900)
+            // so their auto-generated IDs interleave across chunk boundaries.
+            dao.insertBatch(
+                listOf(
+                    EpgProgramEntity(sourceId = "s1", tvgIdLower = tvgs[1_010], startEpochSec = 100L, endEpochSec = 200L, title = "Championship Match 1"),
+                    EpgProgramEntity(sourceId = "s1", tvgIdLower = tvgs[5], startEpochSec = 200L, endEpochSec = 300L, title = "Championship Match 2"),
+                    EpgProgramEntity(sourceId = "s1", tvgIdLower = tvgs[950], startEpochSec = 300L, endEpochSec = 400L, title = "Championship Match 3"),
+                    EpgProgramEntity(sourceId = "s1", tvgIdLower = tvgs[10], startEpochSec = 400L, endEpochSec = 500L, title = "Championship Match 4"),
+                ),
+            )
+            // Duplicate tvgIds in the input must be deduplicated without returning duplicate rows.
+            val withDuplicates = tvgs + tvgs.take(50)
+
+            val ftsPage1 = dao.searchWinningProgramsFtsPage("Championship", "s1", withDuplicates, minEndSec = 0L, afterId = 0L, pageSize = 2)
+            assertEquals(listOf("Championship Match 1", "Championship Match 2"), ftsPage1.map { it.title })
+            val ftsPage2 = dao.searchWinningProgramsFtsPage("Championship", "s1", withDuplicates, minEndSec = 0L, afterId = ftsPage1.last().id, pageSize = 2)
+            assertEquals(listOf("Championship Match 3", "Championship Match 4"), ftsPage2.map { it.title })
+
+            val likePage1 = dao.searchWinningProgramsLikePage("Championship", "s1", withDuplicates, minEndSec = 0L, afterId = 0L, pageSize = 2)
+            assertEquals(listOf("Championship Match 1", "Championship Match 2"), likePage1.map { it.title })
+            val likePage2 = dao.searchWinningProgramsLikePage("Championship", "s1", withDuplicates, minEndSec = 0L, afterId = likePage1.last().id, pageSize = 2)
+            assertEquals(listOf("Championship Match 3", "Championship Match 4"), likePage2.map { it.title })
+        } finally {
+            db.close()
+        }
+    }
 }

@@ -290,11 +290,14 @@ object CustomSeedImporter {
                             db.playbackProgressDao().deleteForSource(old.id)
                             db.channelDao().deleteBySource(old.id)
                             db.channelDao().deleteBySource("${old.id}__staging")
+                            db.channelDao().deleteStagingBySource("${old.id}__staging")
                             if (db.extraEpgSourceDao().getById(old.id) == null) {
                                 db.epgProgramDao().deleteBySource(old.id)
                             }
                             db.epgProgramDao().deleteBySource("${old.id}__staging")
                             db.epgProgramDao().deleteBySource("${old.id}__staging_feed")
+                            db.epgProgramDao().deleteStagingBySource("${old.id}__staging")
+                            db.epgProgramDao().deleteStagingBySource("${old.id}__staging_feed")
                             db.sportsReplayDao().deleteBySource(old.id)
                             db.playlistSourceDao().deleteById(old.id)
                         }

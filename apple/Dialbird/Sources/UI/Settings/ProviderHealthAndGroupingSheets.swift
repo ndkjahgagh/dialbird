@@ -309,22 +309,23 @@ struct ChannelGroupingSheet: View {
                         if canManage {
                             TextField(model.loc("guide_ctx_backup_search"), text: $peerQuery)
                             let pq = peerQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                            let peerChoices: [(ChannelEntity, AppleChannelGroupingChoice)] = st.allEnabledChannels.compactMap { peer in
-                                guard peer.channelId != primary.channelId else { return nil }
-                                if !pq.isEmpty {
-                                    let prov = providerDisplayName(sourceId: peer.sourceId, sourcesById: sourceNameById).lowercased()
-                                    guard peer.title.lowercased().contains(pq)
-                                        || peer.bucket.lowercased().contains(pq)
-                                        || prov.contains(pq) else {
+                            let cappedPeers: [(ChannelEntity, AppleChannelGroupingChoice)] = Array(
+                                st.allEnabledChannels.lazy.compactMap { peer -> (ChannelEntity, AppleChannelGroupingChoice)? in
+                                    guard peer.channelId != primary.channelId else { return nil }
+                                    if !pq.isEmpty {
+                                        let prov = providerDisplayName(sourceId: peer.sourceId, sourcesById: sourceNameById).lowercased()
+                                        guard peer.title.lowercased().contains(pq)
+                                            || peer.bucket.lowercased().contains(pq)
+                                            || prov.contains(pq) else {
+                                            return nil
+                                        }
+                                    }
+                                    guard let choice = model.channelGroupingChoice(primary: primary, peer: peer) else {
                                         return nil
                                     }
-                                }
-                                guard let choice = model.channelGroupingChoice(primary: primary, peer: peer) else {
-                                    return nil
-                                }
-                                return (peer, choice)
-                            }
-                            let cappedPeers = Array(peerChoices.prefix(40))
+                                    return (peer, choice)
+                                }.prefix(40)
+                            )
                             if cappedPeers.isEmpty {
                                 Text(model.loc("feed_group_empty"))
                                     .font(.caption)

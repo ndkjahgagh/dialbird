@@ -491,6 +491,7 @@ object DvrAgentRunner {
                         paths = effectivePaths,
                         requestedPort = companionPort,
                         allowLoopback = allowLoopback,
+                        dbOverride = daemonDb,
                     )
                     object : DaemonCompanionHandle {
                         override val fingerprint: String get() = server.fingerprint

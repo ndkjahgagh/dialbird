@@ -1,6 +1,7 @@
 package com.dialbird.app.tvhome
 
 import android.content.Context
+import android.os.Build
 import androidx.tvprovider.media.tv.TvContractCompat
 import androidx.work.CoroutineWorker
 import androidx.work.Data
@@ -91,6 +92,9 @@ class TvHomeSyncWorker(
         internal const val WORK_INIT_PROGRAMS = "dialbird_tvhome_init_programs"
         internal const val WORK_LIVE_EXPIRY = "dialbird_tvhome_live_expiry"
 
+        internal fun shouldUseExpeditedWork(sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
+            sdkInt >= Build.VERSION_CODES.S
+
         internal fun enqueueAction(
             context: Context,
             action: String,
@@ -127,7 +131,11 @@ class TvHomeSyncWorker(
                 .build()
             val req = OneTimeWorkRequestBuilder<TvHomeSyncWorker>()
                 .setInputData(data)
-                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                .apply {
+                    if (shouldUseExpeditedWork()) {
+                        setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                    }
+                }
                 .build()
             return runCatching {
                 WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(uniqueName, policy, req)
@@ -142,7 +150,11 @@ class TvHomeSyncWorker(
                 .build()
             val req = OneTimeWorkRequestBuilder<TvHomeSyncWorker>()
                 .setInputData(data)
-                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                .apply {
+                    if (shouldUseExpeditedWork()) {
+                        setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                    }
+                }
                 .build()
             return runCatching {
                 WorkManager.getInstance(context.applicationContext)

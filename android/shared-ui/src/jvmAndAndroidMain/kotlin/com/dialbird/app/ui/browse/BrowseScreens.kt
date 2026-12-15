@@ -113,6 +113,8 @@ internal class DirectoryFilterKey(
     val favoriteIds: Set<String>,
     val favoritesOnly: Boolean,
     val channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
+    val unhealthyChannelIds: Set<String> = emptySet(),
+    val showUnhealthyFeeds: Boolean = true,
 ) {
     override fun equals(other: Any?): Boolean =
         other is DirectoryFilterKey &&
@@ -121,7 +123,9 @@ internal class DirectoryFilterKey(
             ftsSearchChannelIds == other.ftsSearchChannelIds &&
             favoriteIds == other.favoriteIds &&
             favoritesOnly == other.favoritesOnly &&
-            channelPrefs === other.channelPrefs
+            channelPrefs === other.channelPrefs &&
+            unhealthyChannelIds == other.unhealthyChannelIds &&
+            showUnhealthyFeeds == other.showUnhealthyFeeds
 
     override fun hashCode(): Int {
         var result = System.identityHashCode(baseChannels)
@@ -130,6 +134,8 @@ internal class DirectoryFilterKey(
         result = 31 * result + favoriteIds.hashCode()
         result = 31 * result + favoritesOnly.hashCode()
         result = 31 * result + System.identityHashCode(channelPrefs)
+        result = 31 * result + unhealthyChannelIds.hashCode()
+        result = 31 * result + showUnhealthyFeeds.hashCode()
         return result
     }
 }
@@ -146,11 +152,15 @@ internal fun filterDirectoryChannels(
     favoriteIds: Set<String>,
     favoritesOnly: Boolean,
     channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
+    unhealthyChannelIds: Set<String> = emptySet(),
+    showUnhealthyFeeds: Boolean = true,
 ): List<ChannelEntity> {
     val q = query.trim()
+    val hideUnhealthy = !showUnhealthyFeeds && unhealthyChannelIds.isNotEmpty()
     return when {
         q.isNotEmpty() && ftsSearchChannelIds != null -> {
             baseChannels.filter { ch ->
+                if (hideUnhealthy && ch.channelId in unhealthyChannelIds) return@filter false
                 if (favoritesOnly && ch.channelId !in favoriteIds) return@filter false
                 if (ch.channelId in ftsSearchChannelIds) return@filter true
                 val pref = channelPrefs[ch.channelId] ?: return@filter false
@@ -164,6 +174,7 @@ internal fun filterDirectoryChannels(
                 SmartChannelMapper.normalizeProviderText(it).uppercase()
             }
             baseChannels.filter { ch ->
+                if (hideUnhealthy && ch.channelId in unhealthyChannelIds) return@filter false
                 if (favoritesOnly && ch.channelId !in favoriteIds) return@filter false
                 if (ch.channelNumber?.toString() == q) return@filter true
                 val pref = channelPrefs[ch.channelId]
@@ -186,12 +197,20 @@ internal fun filterDirectoryChannels(
             }
         }
         else -> {
-            ChannelDirectoryPolicy.filterChannels(
-                channels = baseChannels,
-                query = query,
-                favoriteIds = favoriteIds,
-                favoritesOnly = favoritesOnly,
-            )
+            if (!hideUnhealthy) {
+                ChannelDirectoryPolicy.filterChannels(
+                    channels = baseChannels,
+                    query = query,
+                    favoriteIds = favoriteIds,
+                    favoritesOnly = favoritesOnly,
+                )
+            } else if (!favoritesOnly) {
+                baseChannels.filterNot { it.channelId in unhealthyChannelIds }
+            } else {
+                baseChannels.filter { ch ->
+                    ch.channelId !in unhealthyChannelIds && ch.channelId in favoriteIds
+                }
+            }
         }
     }
 }

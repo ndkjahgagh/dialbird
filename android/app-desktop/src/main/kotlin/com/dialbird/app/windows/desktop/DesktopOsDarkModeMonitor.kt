@@ -6,8 +6,10 @@ import com.sun.jna.Platform
 import com.sun.jna.platform.win32.Advapi32Util
 import com.sun.jna.platform.win32.WinReg
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
@@ -23,7 +25,36 @@ import java.util.concurrent.atomic.AtomicReference
 internal object DesktopOsDarkModeMonitor {
 
     internal const val DEFAULT_COMMAND_TIMEOUT_MS = 1_500L
+    internal const val WINDOWS_POLL_INTERVAL_MS = 5_000L
+    internal const val UNIX_POLL_INTERVAL_MS = 30_000L
     private const val MAX_STDOUT_BYTES = 8_192
+
+    /** Session-scoped cache of executables confirmed missing via ENOENT so missing tools are not re-forked. */
+    private val missingExecutables: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    internal fun clearMissingExecutablesCacheForTest() {
+        missingExecutables.clear()
+    }
+
+    internal fun pollIntervalMs(os: DesktopOs = detectDesktopOs()): Long = when (os) {
+        DesktopOs.WINDOWS -> WINDOWS_POLL_INTERVAL_MS
+        DesktopOs.LINUX, DesktopOs.MACOS -> UNIX_POLL_INTERVAL_MS
+    }
+
+    internal fun isMissingExecutableError(e: IOException): Boolean {
+        val combined = buildString {
+            e.message?.let(::append)
+            e.cause?.message?.let {
+                append(' ')
+                append(it)
+            }
+        }.lowercase(Locale.ROOT)
+        return "error=2," in combined ||
+            "error=2 " in combined ||
+            combined.endsWith("error=2") ||
+            "no such file or directory" in combined ||
+            "cannot find the file" in combined
+    }
 
     internal data class CommandResult(
         val exitCode: Int,
@@ -170,12 +201,30 @@ internal object DesktopOsDarkModeMonitor {
         }.getOrNull()
     }
 
-    internal fun runBoundedCommand(command: List<String>, timeoutMs: Long): CommandResult? {
-        val proc = runCatching {
-            ProcessBuilder(command)
+    internal fun runBoundedCommand(command: List<String>, timeoutMs: Long): CommandResult? =
+        runBoundedCommandWithStarter(command, timeoutMs) { cmd ->
+            ProcessBuilder(cmd)
                 .redirectError(ProcessBuilder.Redirect.DISCARD)
                 .start()
-        }.getOrNull() ?: return null
+        }
+
+    internal fun runBoundedCommandWithStarter(
+        command: List<String>,
+        timeoutMs: Long,
+        processStarter: (List<String>) -> Process,
+    ): CommandResult? {
+        val executable = command.firstOrNull()?.takeIf { it.isNotBlank() } ?: return null
+        if (executable in missingExecutables) return null
+        val proc = try {
+            processStarter(command)
+        } catch (e: IOException) {
+            if (isMissingExecutableError(e)) {
+                missingExecutables.add(executable)
+            }
+            return null
+        } catch (_: Throwable) {
+            return null
+        }
         runCatching { proc.outputStream.close() }
         val stdoutRef = AtomicReference("")
         val reader = Thread({

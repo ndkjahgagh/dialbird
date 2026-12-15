@@ -584,7 +584,7 @@ class WindowsSavedRecordingPlayer(
         }
         engine.removeListener(listener)
         closeSmbProxy()
-        engine.releaseAll()
+        engine.shutdown()
         scope.cancel()
     }
 
@@ -703,7 +703,7 @@ class WindowsSavedRecordingPlayer(
             if (!isActive || released.get() || openSeq != mySeq) {
                 if (released.get()) {
                     closeSmbProxy()
-                    engine.releaseAll()
+                    engine.shutdown()
                 }
                 return@launch
             }
@@ -711,7 +711,7 @@ class WindowsSavedRecordingPlayer(
             if (!isActive || released.get() || openSeq != mySeq || resolved.url.isBlank()) {
                 if (released.get()) {
                     closeSmbProxy()
-                    engine.releaseAll()
+                    engine.shutdown()
                 }
                 return@launch
             }
@@ -755,7 +755,7 @@ class WindowsSavedRecordingPlayer(
                 if (!isActive || released.get() || openSeq != mySeq) {
                     if (released.get()) {
                         closeSmbProxy()
-                        engine.releaseAll()
+                        engine.shutdown()
                     }
                     return@launch
                 }
@@ -763,7 +763,7 @@ class WindowsSavedRecordingPlayer(
             } finally {
                 if (released.get()) {
                     closeSmbProxy()
-                    engine.releaseAll()
+                    engine.shutdown()
                 }
             }
         }

@@ -888,9 +888,16 @@ internal object LibMpvNative {
         }
     }
 
+    /**
+     * Reusable 8-byte native scratch buffer per calling thread for synchronous scalar mpv property
+     * reads/writes (`int64`, `double`, `flag`), avoiding per-call native `malloc`/`free`/`Cleaner`
+     * churn on hot event/diagnostics loops.
+     */
+    private val scalarPropScratch: ThreadLocal<Memory> = ThreadLocal.withInitial { Memory(8) }
+
     fun getIntProp(mpv: Pointer, name: String): Long? {
-        val mem = Memory(8)
-        mem.clear()
+        val mem = scalarPropScratch.get()
+        mem.setLong(0, 0L)
         return try {
             val rc = api.mpv_get_property(mpv, name, MPV_FORMAT_INT64, mem)
             if (rc == 0) mem.getLong(0) else null
@@ -900,8 +907,8 @@ internal object LibMpvNative {
     }
 
     fun getFlagProp(mpv: Pointer, name: String): Boolean? {
-        val mem = Memory(4)
-        mem.clear()
+        val mem = scalarPropScratch.get()
+        mem.setLong(0, 0L)
         return try {
             val rc = api.mpv_get_property(mpv, name, MPV_FORMAT_FLAG, mem)
             if (rc == 0) mem.getInt(0) != 0 else null
@@ -911,8 +918,8 @@ internal object LibMpvNative {
     }
 
     fun getDoubleProp(mpv: Pointer, name: String): Double? {
-        val mem = Memory(8)
-        mem.clear()
+        val mem = scalarPropScratch.get()
+        mem.setLong(0, 0L)
         return try {
             val rc = api.mpv_get_property(mpv, name, MPV_FORMAT_DOUBLE, mem)
             if (rc == 0) mem.getDouble(0) else null
@@ -922,7 +929,7 @@ internal object LibMpvNative {
     }
 
     fun setIntProp(mpv: Pointer, name: String, value: Long): Int {
-        val mem = Memory(8)
+        val mem = scalarPropScratch.get()
         mem.setLong(0, value)
         return try {
             api.mpv_set_property(mpv, name, MPV_FORMAT_INT64, mem)
@@ -932,7 +939,7 @@ internal object LibMpvNative {
     }
 
     fun setDoubleProp(mpv: Pointer, name: String, value: Double): Int {
-        val mem = Memory(8)
+        val mem = scalarPropScratch.get()
         mem.setDouble(0, value)
         return try {
             api.mpv_set_property(mpv, name, MPV_FORMAT_DOUBLE, mem)
@@ -942,7 +949,8 @@ internal object LibMpvNative {
     }
 
     fun setFlagProp(mpv: Pointer, name: String, value: Boolean): Int {
-        val mem = Memory(4)
+        val mem = scalarPropScratch.get()
+        mem.setLong(0, 0L)
         mem.setInt(0, if (value) 1 else 0)
         return try {
             api.mpv_set_property(mpv, name, MPV_FORMAT_FLAG, mem)

@@ -407,8 +407,11 @@ class WindowsRecordingStorageAndScheduleTest {
 
             WindowsRecordingStorage.saveCompanionStreamFallback(paths, recId, secretUrl, ua)
 
-            val onDisk = File(File(paths.dvrLogsDir, "companion-streams"), "$recId.json")
-            assertTrue("Vault file should exist", onDisk.isFile)
+            val companionDir = File(paths.dvrLogsDir, "companion-streams")
+            val onDisk = File(companionDir, WindowsRecordingStorage.SHARED_COMPANION_VAULT_FILE_NAME)
+            val legacyPerRecording = File(companionDir, "$recId.json")
+            assertTrue("Shared vault file should exist", onDisk.isFile)
+            assertFalse("New writes must not create per-recording vault files", legacyPerRecording.exists())
             val raw = onDisk.readText(Charsets.UTF_8)
             assertFalse("Plaintext URL must never appear on disk", raw.contains("tv.example.com"))
             assertFalse("Plaintext username must never appear on disk", raw.contains("user99"))
@@ -434,13 +437,14 @@ class WindowsRecordingStorageAndScheduleTest {
             assertNull(WindowsRecordingStorage.readCompanionStreamFallback(paths, recId))
 
             // Stale unencrypted legacy JSON on disk must be ignored and deleted.
-            onDisk.writeText("""{"streamUrl":"http://legacy:secret@192.0.2.5/live.ts","userAgent":"OldUA"}""", Charsets.UTF_8)
+            onDisk.delete()
+            legacyPerRecording.writeText("""{"streamUrl":"http://legacy:secret@192.0.2.5/live.ts","userAgent":"OldUA"}""", Charsets.UTF_8)
             assertNull(WindowsRecordingStorage.readCompanionStreamFallback(paths, recId))
-            assertFalse("Stale unencrypted .json must be deleted", onDisk.exists())
+            assertFalse("Stale unencrypted legacy .json must be deleted", legacyPerRecording.exists())
 
             // Encryption failure must fail closed and never write plaintext to disk.
             val failRecId = "rec_fail_closed"
-            val failFile = File(File(paths.dvrLogsDir, "companion-streams"), "$failRecId.json")
+            val failFile = File(companionDir, "$failRecId.json")
             var threw = false
             try {
                 WindowsRecordingStorage.saveCompanionStreamFallback(
@@ -460,13 +464,22 @@ class WindowsRecordingStorageAndScheduleTest {
                 threw = true
             }
             assertTrue("Failed encryption must throw instead of writing plaintext", threw)
-            assertFalse("No file may be left on disk after failed encryption", failFile.exists())
+            assertFalse("No per-recording file may be left on disk after failed encryption", failFile.exists())
+            assertFalse("No shared vault file may be left on disk after failed encryption", onDisk.exists())
 
-            // Cleanup removes vault file.
+            // Multiple recordings share one vault file; deleting one preserves the other.
+            val otherRecId = "rec_secret_2"
             WindowsRecordingStorage.saveCompanionStreamFallback(paths, recId, secretUrl, ua)
+            WindowsRecordingStorage.saveCompanionStreamFallback(paths, otherRecId, "https://tv.example.com/other.ts", "OtherUA")
             assertTrue(onDisk.isFile)
             WindowsRecordingStorage.deleteCompanionStreamFallback(paths, recId)
-            assertFalse(onDisk.exists())
+            assertNull("Deleted recording entry must be removed from shared vault", WindowsRecordingStorage.readCompanionStreamFallback(paths, recId))
+            assertEquals(
+                "https://tv.example.com/other.ts",
+                WindowsRecordingStorage.readCompanionStreamFallback(paths, otherRecId)?.streamUrl,
+            )
+            WindowsRecordingStorage.deleteCompanionStreamFallback(paths, otherRecId)
+            assertNull(WindowsRecordingStorage.readCompanionStreamFallback(paths, otherRecId))
         } finally {
             tempDir.deleteRecursively()
         }

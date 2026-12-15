@@ -158,11 +158,13 @@ internal object HomeVodAccessPolicy {
     ): List<PlaybackProgressEntity> {
         val effRules = state.effectiveParentRules
         val vodParentalLocked = effRules.restricted && effRules.lockReplays
-        if (!showIptv || vodParentalLocked) return emptyList()
+        if (!showIptv || vodParentalLocked || state.continueWatching.isEmpty()) return emptyList()
         val restrictedOrScoped = effRules.restricted ||
             state.activeProfile.isKidsProfile ||
             !state.activeProfile.allowedGroupsJson.isNullOrBlank()
-        val channelsById = state.visibleChannels.associateBy { it.channelId }
+        val channelsById by lazy(LazyThreadSafetyMode.NONE) {
+            state.visibleChannels.associateBy { it.channelId }
+        }
         return state.continueWatching.asSequence()
             .filter { item ->
                 if (item.itemType.equals("live", ignoreCase = true) || item.positionMs <= 0L) return@filter false

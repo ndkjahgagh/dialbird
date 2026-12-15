@@ -363,8 +363,8 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
     private var policyHopStates: [Int: HopProgress] = [:]
     private var streamStates: [ObjectIdentifier: StreamTaskState] = [:]
     private var probeStates: [ObjectIdentifier: StreamTaskState] = [:]
+    private var activeStreamsByRoute: [String: [ObjectIdentifier: StreamTaskState]] = [:]
     private var defaultPolicy: RedirectPolicyContext?
-    fileprivate weak var probeSession: URLSession?
     fileprivate weak var ownerProxy: AppleOriginBoundAuthProxy?
 
     init(defaultPolicy: RedirectPolicyContext? = nil) {
@@ -393,13 +393,48 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         lock.unlock()
     }
 
-    fileprivate func registerStreamState(_ state: StreamTaskState, for task: URLSessionDataTask) {
+    fileprivate func trackStreamState(_ state: StreamTaskState) {
+        let stateKey = ObjectIdentifier(state)
+        lock.lock()
+        if !state.cancelled {
+            activeStreamsByRoute[state.routeId, default: [:]][stateKey] = state
+        }
+        lock.unlock()
+    }
+
+    /// Caller must hold `lock`.
+    private func untrackStreamStateLocked(_ state: StreamTaskState) {
+        let stateKey = ObjectIdentifier(state)
+        if var bucket = activeStreamsByRoute[state.routeId] {
+            bucket.removeValue(forKey: stateKey)
+            if bucket.isEmpty {
+                activeStreamsByRoute.removeValue(forKey: state.routeId)
+            } else {
+                activeStreamsByRoute[state.routeId] = bucket
+            }
+        }
+    }
+
+    private func isProbeTask(_ task: URLSessionTask) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return probeStates[ObjectIdentifier(task)] != nil
+    }
+
+    @discardableResult
+    fileprivate func registerStreamState(_ state: StreamTaskState, for task: URLSessionDataTask) -> Bool {
         let key = ObjectIdentifier(task)
         lock.lock()
+        guard !state.cancelled else {
+            lock.unlock()
+            return false
+        }
         state.task = task
         policyContexts[task.taskIdentifier] = state.policy
         streamStates[key] = state
+        activeStreamsByRoute[state.routeId, default: [:]][ObjectIdentifier(state)] = state
         lock.unlock()
+        return true
     }
 
     fileprivate func isStreamCancelled(_ state: StreamTaskState) -> Bool {
@@ -443,11 +478,15 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
 
     fileprivate func cancelAllStreams(forRouteId routeId: String) {
         lock.lock()
-        let matching = streamStates.values.filter { $0.routeId == routeId }
+        let tracked = activeStreamsByRoute.removeValue(forKey: routeId).map { Array($0.values) } ?? []
+        let active = streamStates.values.filter { $0.routeId == routeId }
         lock.unlock()
-        for state in matching {
-            cancelStream(state)
-            state.connection.cancel()
+        var seen = Set<ObjectIdentifier>()
+        for state in tracked + active {
+            if seen.insert(ObjectIdentifier(state)).inserted {
+                cancelStream(state)
+                state.connection.cancel()
+            }
         }
     }
 
@@ -460,8 +499,9 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
     ) {
         let taskKey = ObjectIdentifier(task)
         lock.lock()
-        let isProbe = session === probeSession
-        let streamState = isProbe ? probeStates[taskKey] : streamStates[taskKey]
+        let probeStreamState = probeStates[taskKey]
+        let isProbe = (probeStreamState != nil)
+        let streamState = isProbe ? probeStreamState : streamStates[taskKey]
         let registered = streamState?.policy ?? (isProbe ? nil : (policyContexts[task.taskIdentifier] ?? defaultPolicy))
         let priorHop: HopProgress
         if let streamState {
@@ -469,7 +509,7 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         } else {
             priorHop = policyHopStates[task.taskIdentifier] ?? HopProgress()
         }
-        let isPinnedSingleHop = (!isProbe && streamState?.pinnedRoute != nil)
+        let isPinnedSingleHop = (streamState?.pinnedRoute != nil)
         lock.unlock()
 
         if isProbe && registered == nil {
@@ -547,7 +587,7 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         let taskKey = ObjectIdentifier(dataTask)
-        if session === probeSession {
+        if isProbeTask(dataTask) {
             guard let probe = rangeProbe(for: dataTask), let prefixResponse = response as? HTTPURLResponse,
                   let finalUrl = prefixResponse.url, Self.isMatchingPrefix(prefixResponse, for: probe.response) else {
                 completionHandler(.cancel)
@@ -700,7 +740,7 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard !data.isEmpty else { return }
-        if session === probeSession {
+        if isProbeTask(dataTask) {
             guard let probe = rangeProbe(for: dataTask) else { return }
             var kind = probe.prefix.observe(data)
             if kind == .ordinary && probe.advertisedPlaylist { kind = .ambiguous }
@@ -898,7 +938,7 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         disposition: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         let range = "bytes=0-\(AppleHlsPrefix.maximumPrefixBytes - 1)"
-        guard let probeSession, var request = Self.followupRequest(
+        guard var request = Self.followupRequest(
             for: task,
             response: response,
             policy: state.policy,
@@ -910,7 +950,7 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
             return
         }
         request.timeoutInterval = Self.rangeProbeDeadline
-        let probeTask = probeSession.dataTask(with: request)
+        let probeTask = session.dataTask(with: request)
         lock.lock()
         guard !state.cancelled else {
             lock.unlock()
@@ -925,8 +965,8 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
 
         probeTask.resume()
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.rangeProbeDeadline) {
-            [weak self, weak probeTask, weak probeSession] in
-            probeSession?.delegateQueue.addOperation { [weak self, weak probeTask] in
+            [weak self, weak probeTask, weak session] in
+            session?.delegateQueue.addOperation { [weak self, weak probeTask] in
                 guard let probeTask else { return }
                 self?.finishRangeProbe(task: probeTask, kind: .ambiguous)
             }
@@ -1024,6 +1064,7 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
     fileprivate func cancelStream(_ state: StreamTaskState) {
         lock.lock()
         state.cancelled = true
+        untrackStreamStateLocked(state)
         let probe = removeRangeProbe(from: state)
         let task = state.task
         if let task {
@@ -1062,13 +1103,16 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if session === probeSession {
+        if isProbeTask(task) {
             finishRangeProbe(task: task, kind: .ambiguous)
             return
         }
         let taskKey = ObjectIdentifier(task)
         lock.lock()
         let state = streamStates.removeValue(forKey: taskKey)
+        if let state {
+            untrackStreamStateLocked(state)
+        }
         policyContexts.removeValue(forKey: task.taskIdentifier)
         policyHopStates.removeValue(forKey: task.taskIdentifier)
         let cancelled = state?.cancelled ?? true
@@ -1250,7 +1294,6 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
     private let baseConfig: URLSessionConfiguration
     private let usesCustomUrlProtocol: Bool
     private let session: URLSession
-    private let probeSession: URLSession
     private var listener: NWListener?
     private var port: UInt16 = 0
     private let proxySecret = UUID().uuidString.replacingOccurrences(of: "-", with: "")
@@ -1272,14 +1315,11 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         let configuredProtocolIds = Set((config.protocolClasses ?? []).map { ObjectIdentifier($0) })
         self.usesCustomUrlProtocol = !configuredProtocolIds.subtracting(defaultProtocolIds).isEmpty
         self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: opQueue)
-        self.probeSession = URLSession(configuration: config, delegate: delegate, delegateQueue: opQueue)
-        delegate.probeSession = probeSession
         delegate.ownerProxy = self
     }
 
     deinit {
         listener?.cancel()
-        probeSession.invalidateAndCancel()
         session.invalidateAndCancel()
     }
 
@@ -1971,6 +2011,19 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
             }
         )
 
+        delegate.trackStreamState(streamState)
+
+        // Re-check route liveness after tracking so a concurrent revokeRoute() cannot miss
+        // an in-flight stream between reading `routes[routeId]` and registering in `activeStreamsByRoute`.
+        condition.lock()
+        let routeStillActive = (routes[routeId] != nil)
+        condition.unlock()
+        guard routeStillActive else {
+            delegate.cancelStream(streamState)
+            sendSimpleErrorAndClose(conn: conn, status: "404 Not Found")
+            return
+        }
+
         conn.stateUpdateHandler = { [weak delegate = self.delegate, weak streamState] newState in
             switch newState {
             case .cancelled, .failed:
@@ -1980,10 +2033,20 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
                 break
             }
         }
+        switch conn.state {
+        case .cancelled, .failed:
+            delegate.cancelStream(streamState)
+            return
+        default:
+            break
+        }
 
         if usesCustomUrlProtocol {
             let dataTask = session.dataTask(with: upstreamRequest)
-            delegate.registerStreamState(streamState, for: dataTask)
+            guard delegate.registerStreamState(streamState, for: dataTask) else {
+                dataTask.cancel()
+                return
+            }
             dataTask.resume()
         } else {
             launchPinnedHop(state: streamState, request: upstreamRequest)
@@ -1998,6 +2061,7 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
     ) {
         guard let targetUrl = request.url,
               let origin = AppleStreamSecurity.NormalizedOrigin(url: targetUrl) else {
+            delegate.cancelStream(state)
             sendSimpleErrorAndClose(conn: state.connection, status: "403 Forbidden")
             return
         }
@@ -2013,6 +2077,7 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
                 host: origin.host,
                 allowPrivateLan: allowPrivateForHop
             ) else {
+                self.delegate.cancelStream(state)
                 self.sendSimpleErrorAndClose(conn: state.connection, status: "403 Forbidden")
                 return
             }
@@ -2048,6 +2113,7 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
             }
 
             // Fail closed if pinned route cannot be established.
+            self.delegate.cancelStream(state)
             AppleOriginBoundRedirectDelegate.sendBadGateway(to: state.connection)
         }
     }

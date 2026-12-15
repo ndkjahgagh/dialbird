@@ -246,7 +246,7 @@ class VodDownloadService : Service() {
             timeoutListeners.remove(listener)
         }
 
-        internal fun resetSessionTimeoutForNewUserDownload() {
+        fun resetSessionTimeoutForNewUserDownload() {
             synchronized(stateLock) {
                 if (timedOut) {
                     timedOut = false

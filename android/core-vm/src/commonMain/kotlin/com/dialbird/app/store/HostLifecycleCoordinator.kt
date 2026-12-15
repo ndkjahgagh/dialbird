@@ -403,8 +403,6 @@ internal class HostLifecycleCoordinator(
         val isCasting = store.uiStateHolder.value.cast.isConnected
         val target = store.activeTarget
         val posMs = if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs() else null
-        // P1-16: convert multi-part Plex local offset to title-time before reporting stop position.
-        val plexPosMs = posMs?.let(store::playerTitlePosition)
         withTimeoutOrNull(timeoutMs.coerceAtLeast(100L)) {
             coroutineScope {
                 val jfJob = async {
@@ -418,10 +416,11 @@ internal class HostLifecycleCoordinator(
                 }
                 val pxJob = async {
                     runSuspendCatching {
+                        // Pass raw slot-0 offset; PlexTimelineAndOutboxDelegate.prepareShutdownStopSnapshot applies partSpan.titleTime() once.
                         store.plexController.flushActiveSessionStops(
                             isCasting = isCasting,
                             activeTarget = target,
-                            slot0PositionMs = plexPosMs,
+                            slot0PositionMs = posMs,
                         )
                     }
                 }
@@ -433,17 +432,16 @@ internal class HostLifecycleCoordinator(
 
     fun onCleared() {
         val posMs = if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs() else null
-        // P1-16: convert multi-part Plex local offset to title-time before tearing down.
-        val plexPosMs = posMs?.let(store::playerTitlePosition)
         store.jellyfin.onCleared(
             isCasting = store.uiStateHolder.value.cast.isConnected,
             activeTarget = store.activeTarget,
             slot0PositionMs = posMs,
         )
+        // Pass raw slot-0 offset; PlexTimelineAndOutboxDelegate.prepareShutdownStopSnapshot applies partSpan.titleTime() once.
         store.plexController.onCleared(
             isCasting = store.uiStateHolder.value.cast.isConnected,
             activeTarget = store.activeTarget,
-            slot0PositionMs = plexPosMs,
+            slot0PositionMs = posMs,
         )
         store.reminders.onCleared()
         store.cancelPendingPlexDownloadResolveJobsInternal()

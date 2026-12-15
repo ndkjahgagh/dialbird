@@ -342,6 +342,12 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
         c.totalCostLimit = 48 * 1024 * 1024
         return c
     }()
+    private let publicImageCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 400
+        c.totalCostLimit = 32 * 1024 * 1024
+        return c
+    }()
 
     let artworkSession: URLSession = OriginScopedRedirectDelegate.makeEphemeralSession(
         timeoutIntervalForRequest: 12
@@ -389,6 +395,7 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
         token = ""
         authEpoch &+= 1
         imageCache.removeAllObjects()
+        publicImageCache.removeAllObjects()
         lock.unlock()
         URLCache.shared.removeAllCachedResponses()
     }
@@ -415,6 +422,15 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
         imageCache.setObject(image, forKey: "\(epoch)|\(urlString)" as NSString, cost: cost)
     }
 
+    func cachedPublicImage(forUrl urlString: String) -> UIImage? {
+        publicImageCache.object(forKey: urlString as NSString)
+    }
+
+    func storeCachedPublicImage(_ image: UIImage, forUrl urlString: String) {
+        let cost = Self.decodedPixelByteCost(for: image)
+        publicImageCache.setObject(image, forKey: urlString as NSString, cost: cost)
+    }
+
     static func decodedPixelByteCost(for image: UIImage) -> Int {
         if let cg = image.cgImage {
             return max(1, cg.bytesPerRow * cg.height)
@@ -422,6 +438,24 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
         let widthPx = max(1, Int((image.size.width * image.scale).rounded()))
         let heightPx = max(1, Int((image.size.height * image.scale).rounded()))
         return max(1, widthPx * heightPx * 4)
+    }
+
+    static func isSafeImageUrl(_ url: URL, attachMediaServerAuth: Bool) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let rawHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawHost.isEmpty,
+              url.user == nil,
+              url.password == nil else {
+            return false
+        }
+        if AppleNetworkAddressPolicy.isLoopbackOrMetadataHost(rawHost) {
+            return false
+        }
+        if !attachMediaServerAuth && AppleNetworkAddressPolicy.isPrivateOrLanHost(rawHost) {
+            return false
+        }
+        return true
     }
 
     private static func normalizedOrigin(for urlString: String) -> String? {
@@ -476,9 +510,7 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              !(url.host ?? "").isEmpty else {
+              ApplePlexArtworkAuthStore.isSafeImageUrl(url, attachMediaServerAuth: attachMediaServerAuth) else {
             loadedImage = nil
             attemptedKey = ""
             return
@@ -486,21 +518,28 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
         if attemptedKey == taskKey && loadedImage != nil {
             return
         }
-        if attemptedKey != taskKey {
-            loadedImage = nil
-        }
-        attemptedKey = taskKey
 
         if attachMediaServerAuth {
             if expectedEpoch != ApplePlexArtworkAuthStore.shared.currentEpoch {
                 loadedImage = nil
+                attemptedKey = ""
                 return
             }
             if let cached = ApplePlexArtworkAuthStore.shared.cachedImage(forUrl: trimmed, epoch: expectedEpoch) {
                 loadedImage = cached
+                attemptedKey = taskKey
                 return
             }
+        } else if let cached = ApplePlexArtworkAuthStore.shared.cachedPublicImage(forUrl: trimmed) {
+            loadedImage = cached
+            attemptedKey = taskKey
+            return
         }
+
+        if attemptedKey != taskKey {
+            loadedImage = nil
+        }
+        attemptedKey = taskKey
 
         var req = URLRequest(
             url: url,
@@ -541,6 +580,8 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
                     return
                 }
                 ApplePlexArtworkAuthStore.shared.storeCachedImage(uiImg, forUrl: trimmed, epoch: expectedEpoch)
+            } else {
+                ApplePlexArtworkAuthStore.shared.storeCachedPublicImage(uiImg, forUrl: trimmed)
             }
             loadedImage = uiImg
         } catch {

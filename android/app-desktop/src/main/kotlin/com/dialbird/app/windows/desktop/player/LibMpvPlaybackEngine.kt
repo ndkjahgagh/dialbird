@@ -59,6 +59,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -449,6 +450,14 @@ class LibMpvPlaybackEngine(
         val displayHeight: Int = height,
     )
 
+    private data class HdrControllerDispatchKey(
+        val active: Boolean,
+        val hdrFormat: String,
+        val dolbyVisionProfile: Int,
+        val hdr10PlusPresent: Boolean,
+        val targetHwnd: Long,
+    )
+
     private inner class MpvSlotPlayer(
         private val slotId: Int,
     ) : PlayerSlotHandle {
@@ -474,6 +483,7 @@ class LibMpvPlaybackEngine(
         private val activeSubtitleProxySessionUrls = CopyOnWriteArrayList<String>()
         @Volatile private var currentMainIsVerifiedLocal: Boolean = false
         @Volatile private var initializedInWidMode: Boolean = false
+        @Volatile private var initializedWid: Long = 0L
         @Volatile private var attachedNativeWid: Long = 0L
         private val attachedNativeWidFlow = MutableStateFlow(0L)
         @Volatile private var currentConfig: SlotPlaybackConfig = SlotPlaybackConfig()
@@ -506,6 +516,12 @@ class LibMpvPlaybackEngine(
         @Volatile private var nativeVideoH: Int = 0
         @Volatile private var displayVideoW: Int = 0
         @Volatile private var displayVideoH: Int = 0
+        private val videoFormatMemoLock = Any()
+        @Volatile private var latchedFpsFloat: Float = 0f
+        @Volatile private var lastDimensionsSnapshot: VideoDimensionsSnapshot? = null
+        @Volatile private var lastAppliedBt2408: Bt2408WhiteLevelMetadata? = null
+        @Volatile private var lastHdrDispatchKey: HdrControllerDispatchKey? = null
+        private val sceneMaxLatch = MpvHdrMetadataExtractor.SceneMaxLatch()
         @Volatile private var cachedPositionMs: Long = 0L
         @Volatile private var cachedDurationMs: Long = 0L
         @Volatile private var cachedBufferSec: Double = 0.0
@@ -576,20 +592,30 @@ class LibMpvPlaybackEngine(
 
         private fun slotDiskCacheDir(): File = File(File(paths.cacheDir, cacheSubdirName), "slot-$slotId")
 
-        private fun shouldUseNativeWid(isMultiView: Boolean = currentConfig.isMultiView): Boolean =
+        private fun shouldUseNativeWid(
+            isMultiView: Boolean = currentConfig.isMultiView,
+            wid: Long = attachedNativeWid,
+        ): Boolean =
             desktopOsProvider() == DesktopOs.WINDOWS &&
                 useCustomGlRender &&
-                attachedNativeWid != 0L &&
+                wid != 0L &&
                 !isMultiView
+
+        private fun isSurfaceModeMismatched(wantWid: Boolean, wid: Long): Boolean =
+            LibMpvPlaybackEngine.isSurfaceModeMismatched(
+                wantWid = wantWid,
+                wid = wid,
+                initializedInWidMode = initializedInWidMode,
+                initializedWid = initializedWid,
+            )
 
         fun attachNativeWindow(hwnd: Long) {
             if (released.get() || hwnd == 0L) return
             if (attachedNativeWid != hwnd) interruptVideoObservation()
             val shouldReinit = synchronized(surfaceAttachLock) {
-                val changed = attachedNativeWid != hwnd
                 attachedNativeWid = hwnd
                 attachedNativeWidFlow.value = hwnd
-                mpvPtr != null && (changed || !initializedInWidMode) && shouldUseNativeWid()
+                mpvPtr != null && isSurfaceModeMismatched(shouldUseNativeWid(wid = hwnd), hwnd)
             }
             if (shouldReinit) {
                 reinitializeSurfaceModeAsync()
@@ -607,6 +633,9 @@ class LibMpvPlaybackEngine(
                 mpvPtr != null && initializedInWidMode
             }
             if (expectedHwnd == 0L || attachedNativeWid == 0L) {
+                synchronized(videoFormatMemoLock) {
+                    lastHdrDispatchKey = null
+                }
                 displayHdrController.onSlotStoppedOrReleasedAsync(slotId)
             }
             if (didDetach) {
@@ -625,7 +654,11 @@ class LibMpvPlaybackEngine(
                 var shouldReopen = false
                 slotCommandMutex.withLock {
                     synchronized(initLock) {
-                        if (!released.get() && mpvPtr != null && shouldUseNativeWid() != initializedInWidMode) {
+                        val (wantWid, widSnapshot) = synchronized(surfaceAttachLock) {
+                            val wid = attachedNativeWid
+                            shouldUseNativeWid(wid = wid) to wid
+                        }
+                        if (!released.get() && mpvPtr != null && isSurfaceModeMismatched(wantWid, widSnapshot)) {
                             synchronized(openGenerationLock) {
                                 val req = currentRequest
                                 if (req != null) {
@@ -638,8 +671,8 @@ class LibMpvPlaybackEngine(
                                 savedCfg = currentConfig
                                 resumeMs = cachedPositionMs
                                 wasPaused = isPausedState
-                                teardownMpvInstanceLocked(shutdownRenderExecutorAfter = false)
                             }
+                            teardownMpvInstanceLocked(shutdownRenderExecutorAfter = false)
                         }
                     }
                 }
@@ -659,17 +692,19 @@ class LibMpvPlaybackEngine(
             initialCaBundleFile: File? = null,
         ): Pointer? {
             if (released.get()) return null
-            val wantWid = shouldUseNativeWid(isMultiView)
-            if (mpvPtr != null && wantWid == initializedInWidMode) {
+            val widFast = attachedNativeWid
+            val wantWidFast = shouldUseNativeWid(isMultiView, widFast)
+            if (mpvPtr != null && !isSurfaceModeMismatched(wantWidFast, widFast)) {
                 return mpvPtr
             }
             synchronized(initLock) {
                 if (released.get()) return null
                 val (currentWantWid, widSnapshot) = synchronized(surfaceAttachLock) {
-                    shouldUseNativeWid(isMultiView) to attachedNativeWid
+                    val wid = attachedNativeWid
+                    shouldUseNativeWid(isMultiView, wid) to wid
                 }
                 if (mpvPtr != null) {
-                    if (currentWantWid == initializedInWidMode) return mpvPtr
+                    if (!isSurfaceModeMismatched(currentWantWid, widSnapshot)) return mpvPtr
                     teardownMpvInstanceLocked(shutdownRenderExecutorAfter = false)
                 }
                 nativeInitHookForTest?.invoke()
@@ -740,6 +775,7 @@ class LibMpvPlaybackEngine(
                     mpvPtr = handle
                     instanceStopFlag = stopFlag
                     initializedInWidMode = useWid
+                    initializedWid = if (useWid) widSnapshot else 0L
                 }
                 startEventLoop(handle, stopFlag)
                 if (useWid) {
@@ -752,7 +788,8 @@ class LibMpvPlaybackEngine(
                     }
                 }
                 val surfaceDrifted = synchronized(surfaceAttachLock) {
-                    shouldUseNativeWid(isMultiView) != useWid
+                    val wid = attachedNativeWid
+                    isSurfaceModeMismatched(shouldUseNativeWid(isMultiView, wid), wid)
                 }
                 if (surfaceDrifted) {
                     reinitializeSurfaceModeAsync()
@@ -1131,6 +1168,17 @@ class LibMpvPlaybackEngine(
         private fun handlePropertyEvent(mpv: Pointer, prop: MpvEventProperty) {
             if (released.get()) return
             val name = prop.name ?: return
+            if (name in MpvHdrMetadataExtractor.SCENE_MAX_PROPERTIES) {
+                val sceneVal = if (prop.format == LibMpvNative.MPV_FORMAT_DOUBLE) {
+                    prop.data?.getDouble(0)
+                } else {
+                    null
+                }
+                if (sceneMaxLatch.onComponentUpdate(name, sceneVal, openGeneration.get())) {
+                    syncVideoDimensions(mpv)
+                }
+                return
+            }
             val data = prop.data ?: return
             when (name) {
                 "pause" -> if (prop.format == LibMpvNative.MPV_FORMAT_FLAG) {
@@ -1185,6 +1233,45 @@ class LibMpvPlaybackEngine(
                     updateSlotState(slotId) { st -> st.copy(isSeekable = seekable) }
                     dispatchListeners { it.onSeekableChanged(slotId, seekable) }
                 }
+                "estimated-vf-fps" -> if (prop.format == LibMpvNative.MPV_FORMAT_DOUBLE) {
+                    val fps = data.getDouble(0).toFloat()
+                    var updatedSnap: VideoDimensionsSnapshot? = null
+                    var needInitialSync = false
+                    synchronized(videoFormatMemoLock) {
+                        if (!shouldAcceptFpsUpdate(latchedFpsFloat, fps)) return
+                        latchedFpsFloat = fps
+                        val prevSnap = lastDimensionsSnapshot
+                        if (prevSnap != null && prevSnap.width > 0 && prevSnap.height > 0) {
+                            updatedSnap = prevSnap.copy(fpsFloat = fps)
+                            lastDimensionsSnapshot = updatedSnap
+                        } else {
+                            needInitialSync = true
+                        }
+                    }
+                    val snap = updatedSnap
+                    if (snap != null) {
+                        val roundedFps = fps.roundToInt()
+                        val gen = openGeneration.get()
+                        updateSlotState(slotId) { st ->
+                            if (st.videoFpsFloat == fps && st.videoFps == roundedFps) st
+                            else st.copy(videoFpsFloat = fps, videoFps = roundedFps)
+                        }
+                        dispatchListeners {
+                            if (openGeneration.get() != gen) return@dispatchListeners
+                            it.onVideoFormatChanged(
+                                slotId = slotId,
+                                width = snap.width,
+                                height = snap.height,
+                                fps = roundedFps,
+                                fpsFloat = fps,
+                                displayAspectRatio = snap.aspect,
+                                hdrFormat = snap.classified.hdrFormat,
+                            )
+                        }
+                    } else if (needInitialSync) {
+                        syncVideoDimensions(mpv)
+                    }
+                }
                 in VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES -> syncVideoDimensions(mpv)
                 "video-frame-info/interlaced" -> if (prop.format == LibMpvNative.MPV_FORMAT_FLAG) {
                     val interlaced = data.getInt(0) != 0
@@ -1224,9 +1311,15 @@ class LibMpvPlaybackEngine(
                 val w = LibMpvNative.getIntProp(liveMpv, "width")?.toInt() ?: 0
                 val h = LibMpvNative.getIntProp(liveMpv, "height")?.toInt() ?: 0
                 if (w <= 0 || h <= 0) return@withLiveMpvResult null
-                val fpsFloat = (LibMpvNative.getDoubleProp(liveMpv, "estimated-vf-fps")
+                val rawFpsFloat = (LibMpvNative.getDoubleProp(liveMpv, "estimated-vf-fps")
                     ?: LibMpvNative.getDoubleProp(liveMpv, "container-fps")
                     ?: 0.0).toFloat()
+                val prevLatchedFps = latchedFpsFloat
+                val fpsFloat = when {
+                    !rawFpsFloat.isFinite() || rawFpsFloat <= 0f -> prevLatchedFps
+                    shouldAcceptFpsUpdate(prevLatchedFps, rawFpsFloat) -> rawFpsFloat
+                    else -> prevLatchedFps
+                }
                 val aspect = LibMpvNative.getDoubleProp(liveMpv, "video-params/aspect")?.toFloat()
                     ?.takeIf { it > 0.1f }
                     ?: (w.toFloat() / h.toFloat())
@@ -1241,61 +1334,110 @@ class LibMpvPlaybackEngine(
                 VideoDimensionsSnapshot(w, h, fpsFloat, aspect, classified, dispW, dispH)
             } ?: return
 
-            displayVideoW = snap.displayWidth
-            displayVideoH = snap.displayHeight
-            nativeVideoW = snap.width
-            nativeVideoH = snap.height
             val classified = snap.classified
-            updateSlotState(slotId) { st ->
-                st.copy(
-                    videoWidth = snap.width,
-                    videoHeight = snap.height,
-                    videoFpsFloat = snap.fpsFloat,
-                    videoFps = snap.fpsFloat.roundToInt(),
-                    displayAspectRatio = snap.aspect,
-                    hdrFormat = classified.hdrFormat,
-                    dolbyVisionProfile = classified.dolbyVisionProfile,
-                    audioObjectFormat = classified.audioObjectFormat,
-                    isImaxEnhanced = classified.isImaxEnhanced,
-                )
-            }
-
             val isHdr = WindowsDisplayHdrController.isHdrPlaybackActive(classified.hdrFormat, classified.dolbyVisionProfile)
             val bt2408 = WindowsDisplayHdrController.computeBt2408WhiteLevelMetadata(
                 isHdr = isHdr,
                 pgsHdrBrightnessPercent = currentConfig.engineConfig.clampedPgsHdrBrightnessPercent,
             )
-            hdrWhiteLevelFlows.getOrPut(slotId) { MutableStateFlow(Bt2408WhiteLevelMetadata.SDR_DEFAULT) }.value = bt2408
-            val gen = openGeneration.get()
-            withLiveMpv(expectedGen = gen) { liveMpv ->
-                LibMpvNative.api.mpv_set_property_string(liveMpv, "sub-color", bt2408.mpvSubColorArg)
-            }
+            val currentWid = attachedNativeWid
             val isHdrPresentationSurface = initializedInWidMode &&
                 activeRenderMode == MpvRenderBackendMode.WID_GPU_NEXT &&
-                attachedNativeWid != 0L
-            // Offload DisplayConfigSetDeviceInfo to the coalesced HDR worker so mpv event/render threads never stall.
-            if (enhancementConfig.autoDisplayHdrToggle && isHdrPresentationSurface) {
-                displayHdrController.onSlotFormatChangedAsync(
-                    slotId = slotId,
+                currentWid != 0L
+            val hdrKey = if (enhancementConfig.autoDisplayHdrToggle && isHdrPresentationSurface) {
+                HdrControllerDispatchKey(
+                    active = true,
                     hdrFormat = classified.hdrFormat,
                     dolbyVisionProfile = classified.dolbyVisionProfile,
                     hdr10PlusPresent = classified.hdr10PlusPresent,
-                    targetHwnd = attachedNativeWid,
+                    targetHwnd = currentWid,
                 )
             } else {
-                displayHdrController.onSlotStoppedOrReleasedAsync(slotId)
+                HdrControllerDispatchKey(
+                    active = false,
+                    hdrFormat = "SDR",
+                    dolbyVisionProfile = 0,
+                    hdr10PlusPresent = false,
+                    targetHwnd = 0L,
+                )
             }
 
-            dispatchListeners {
-                it.onVideoFormatChanged(
-                    slotId = slotId,
-                    width = snap.width,
-                    height = snap.height,
-                    fps = snap.fpsFloat.roundToInt(),
-                    fpsFloat = snap.fpsFloat,
-                    displayAspectRatio = snap.aspect,
-                    hdrFormat = classified.hdrFormat,
-                )
+            val snapChanged: Boolean
+            val bt2408Changed: Boolean
+            val hdrDispatchChanged: Boolean
+            synchronized(videoFormatMemoLock) {
+                if (snap.fpsFloat > 0f && shouldAcceptFpsUpdate(latchedFpsFloat, snap.fpsFloat)) {
+                    latchedFpsFloat = snap.fpsFloat
+                }
+                snapChanged = snap != lastDimensionsSnapshot
+                if (snapChanged) {
+                    lastDimensionsSnapshot = snap
+                }
+                bt2408Changed = bt2408 != lastAppliedBt2408
+                if (bt2408Changed) {
+                    lastAppliedBt2408 = bt2408
+                }
+                hdrDispatchChanged = hdrKey != lastHdrDispatchKey
+                if (hdrDispatchChanged) {
+                    lastHdrDispatchKey = hdrKey
+                }
+            }
+
+            if (snapChanged) {
+                displayVideoW = snap.displayWidth
+                displayVideoH = snap.displayHeight
+                nativeVideoW = snap.width
+                nativeVideoH = snap.height
+                updateSlotState(slotId) { st ->
+                    st.copy(
+                        videoWidth = snap.width,
+                        videoHeight = snap.height,
+                        videoFpsFloat = snap.fpsFloat,
+                        videoFps = snap.fpsFloat.roundToInt(),
+                        displayAspectRatio = snap.aspect,
+                        hdrFormat = classified.hdrFormat,
+                        dolbyVisionProfile = classified.dolbyVisionProfile,
+                        audioObjectFormat = classified.audioObjectFormat,
+                        isImaxEnhanced = classified.isImaxEnhanced,
+                    )
+                }
+            }
+
+            if (bt2408Changed) {
+                hdrWhiteLevelFlows.getOrPut(slotId) { MutableStateFlow(Bt2408WhiteLevelMetadata.SDR_DEFAULT) }.value = bt2408
+                val gen = openGeneration.get()
+                withLiveMpv(expectedGen = gen) { liveMpv ->
+                    LibMpvNative.api.mpv_set_property_string(liveMpv, "sub-color", bt2408.mpvSubColorArg)
+                }
+            }
+
+            // Offload DisplayConfigSetDeviceInfo to the coalesced HDR worker so mpv event/render threads never stall.
+            if (hdrDispatchChanged) {
+                if (hdrKey.active) {
+                    displayHdrController.onSlotFormatChangedAsync(
+                        slotId = slotId,
+                        hdrFormat = classified.hdrFormat,
+                        dolbyVisionProfile = classified.dolbyVisionProfile,
+                        hdr10PlusPresent = classified.hdr10PlusPresent,
+                        targetHwnd = hdrKey.targetHwnd,
+                    )
+                } else {
+                    displayHdrController.onSlotStoppedOrReleasedAsync(slotId)
+                }
+            }
+
+            if (snapChanged) {
+                dispatchListeners {
+                    it.onVideoFormatChanged(
+                        slotId = slotId,
+                        width = snap.width,
+                        height = snap.height,
+                        fps = snap.fpsFloat.roundToInt(),
+                        fpsFloat = snap.fpsFloat,
+                        displayAspectRatio = snap.aspect,
+                        hdrFormat = classified.hdrFormat,
+                    )
+                }
             }
         }
 
@@ -1761,6 +1903,15 @@ class LibMpvPlaybackEngine(
                         nativeVideoH = 0
                         displayVideoW = 0
                         displayVideoH = 0
+                        synchronized(videoFormatMemoLock) {
+                            latchedFpsFloat = 0f
+                            lastDimensionsSnapshot = null
+                            lastAppliedBt2408 = null
+                            lastHdrDispatchKey = null
+                        }
+                        sceneMaxLatch.reset(gen)
+                        decoderOverride = config.videoDecoderOverride
+                        currentSpeed = 1.0f
                         cachedPositionMs = 0L
                         cachedDurationMs = 0L
                         rebufferCounter.set(0)
@@ -1839,6 +1990,7 @@ class LibMpvPlaybackEngine(
                         applyLoudnessModeLocked(mpv, config.loudnessMode)
                         applyAudioDelayLocked(mpv, config.engineConfig.audioSyncOffsetMs.toLong())
                         LibMpvNative.setDoubleProp(mpv, "sub-delay", globalCaptionOffsetMs / 1000.0)
+                        LibMpvNative.setDoubleProp(mpv, "speed", currentSpeed.toDouble())
                         LibMpvNative.setFlagProp(mpv, "pause", !config.playWhenReady)
                         syncEffectiveAudioMuteLocked(mpv)
 
@@ -1935,6 +2087,9 @@ class LibMpvPlaybackEngine(
                 isHdr = isHdr,
                 pgsHdrBrightnessPercent = config.clampedPgsHdrBrightnessPercent,
             )
+            synchronized(videoFormatMemoLock) {
+                lastAppliedBt2408 = bt2408
+            }
             hdrWhiteLevelFlows.getOrPut(slotId) { MutableStateFlow(Bt2408WhiteLevelMetadata.SDR_DEFAULT) }.value = bt2408
             api.mpv_set_property_string(mpv, "sub-color", bt2408.mpvSubColorArg)
         }
@@ -2089,7 +2244,7 @@ class LibMpvPlaybackEngine(
             withLiveMpv { mpv ->
                 applyEngineConfigLocked(mpv, config, currentConfig.isLive)
                 applyAspectModeLocked(mpv, aspectMode)
-                applyDecoderModeLocked(mpv, decoderOverride ?: config.videoDecoderMode)
+                applyDecoderModeLocked(mpv, decoderOverride ?: currentConfig.videoDecoderOverride ?: config.videoDecoderMode)
                 applyLoudnessModeLocked(mpv, config.broadcastLoudnessMode)
                 applyAudioDelayLocked(mpv, config.audioSyncOffsetMs.toLong())
                 syncEffectiveAudioMuteLocked(mpv)
@@ -2149,6 +2304,15 @@ class LibMpvPlaybackEngine(
                 nativeVideoH = 0
                 displayVideoW = 0
                 displayVideoH = 0
+                synchronized(videoFormatMemoLock) {
+                    latchedFpsFloat = 0f
+                    lastDimensionsSnapshot = null
+                    lastAppliedBt2408 = null
+                    lastHdrDispatchKey = null
+                }
+                sceneMaxLatch.reset(stopGen)
+                decoderOverride = null
+                currentSpeed = 1.0f
                 firstFrameSeenForGen = -1L
                 wasPausedForCache = false
                 renderPipeline.resetRenderFlags()
@@ -2332,7 +2496,12 @@ class LibMpvPlaybackEngine(
                 instanceStopFlag = null
                 mpvPtr = null
                 initializedInWidMode = false
+                initializedWid = 0L
                 eventThread = null
+            }
+            synchronized(videoFormatMemoLock) {
+                lastAppliedBt2408 = null
+                lastHdrDispatchKey = null
             }
 
             runCatching { LibMpvNative.api.mpv_wakeup(ptr) }
@@ -2441,6 +2610,20 @@ class LibMpvPlaybackEngine(
 
         internal val OBSERVED_MPV_PROPERTIES: List<Pair<String, Int>> = MpvHdrMetadataExtractor.OBSERVED_MPV_PROPERTIES
         internal val VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES: Set<String> = MpvHdrMetadataExtractor.VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES
+        internal const val FPS_UPDATE_DEADBAND: Float = 0.05f
+
+        internal fun shouldAcceptFpsUpdate(previousFps: Float, candidateFps: Float): Boolean {
+            if (!candidateFps.isFinite() || candidateFps <= 0f) return false
+            if (previousFps <= 0f) return true
+            return abs(candidateFps - previousFps) >= FPS_UPDATE_DEADBAND
+        }
+
+        internal fun isSurfaceModeMismatched(
+            wantWid: Boolean,
+            wid: Long,
+            initializedInWidMode: Boolean,
+            initializedWid: Long,
+        ): Boolean = wantWid != initializedInWidMode || (wantWid && wid != initializedWid)
 
         internal sealed class DesktopDrmPlan {
             data object None : DesktopDrmPlan()

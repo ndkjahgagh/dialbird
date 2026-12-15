@@ -4,6 +4,7 @@ import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.net.DesktopSystemTrust
 import com.dialbird.app.data.net.PlatformTrust
 import com.dialbird.app.vm.core.LocaleHost
+import com.dialbird.app.windows.desktop.player.DesktopCaBundleExporter
 import com.dialbird.app.windows.desktop.player.OriginBoundPlaybackProxy
 import com.dialbird.app.windows.desktop.player.ProxyTrustStore
 import kotlinx.serialization.json.Json
@@ -21,6 +22,8 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.KeyPairGenerator
+import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.Signature
 import java.security.cert.CertificateException
@@ -31,6 +34,8 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
 import javax.security.auth.x500.X500Principal
 
 /** D-01 (packaging), D-09 (LAN editor page), D-10 (Windows trust store) and D-28 (Access Bridge) guards. */
@@ -154,9 +159,77 @@ class V343DesktopPackagingRuntimeTest {
                 rejectedUnrelated = true
             }
             assertTrue("Merged trust for $os must still reject untrusted certs", rejectedUnrelated)
-            // JVM issuers remain present in the merged trust manager.
-            assertTrue(merged.trustManager.acceptedIssuers.size >= jvmTm.acceptedIssuers.size)
+            // Validated JVM issuers remain present in the merged trust manager alongside the OS CA.
+            val expectedValidJvmCount = DesktopCaBundleExporter.filterAndDeduplicateCaCertificates(
+                jvmTm.acceptedIssuers.toList(),
+            ).size
+            assertTrue(merged.trustManager.acceptedIssuers.size >= expectedValidJvmCount)
         }
+    }
+
+    @Test
+    fun proxyTrustStoreEnforcesMacOsKeychainDenyAcrossJvmAndOsRoots() {
+        val jvmTrustedCa = generateTestCaCert("CN=Dialbird Valid JVM Root CA")
+        val jvmDeniedBySubjectCa = generateTestCaCert("CN=Dialbird Denied JVM Root CA")
+        val osDeniedByFpCa = generateTestCaCert("CN=Dialbird Denied OS Root CA")
+        val osValidCa = generateTestCaCert("CN=Dialbird Valid OS Root CA")
+
+        val jvmKs = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+            load(null, null)
+            setCertificateEntry("valid-jvm", jvmTrustedCa)
+            setCertificateEntry("denied-jvm", jvmDeniedBySubjectCa)
+        }
+        val jvmTm = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).run {
+            init(jvmKs)
+            trustManagers.filterIsInstance<X509TrustManager>().first()
+        }
+        val osDeniedSha256 = MessageDigest.getInstance("SHA-256")
+            .digest(osDeniedByFpCa.encoded)
+            .joinToString("") { "%02x".format(it) }
+        val denyPolicy = DesktopCaBundleExporter.MacOsTrustPolicy(
+            deniedSubjectNames = setOf("dialbird denied jvm root ca"),
+            deniedFingerprints = setOf(osDeniedSha256),
+        )
+
+        val merged = ProxyTrustStore.buildMergedTlsTrust(
+            os = DesktopOs.MACOS,
+            osCertsProvider = { listOf(osValidCa, osDeniedByFpCa) },
+            defaultTrustManagerProvider = { jvmTm },
+            macTrustPolicyProvider = { denyPolicy },
+        )
+        assertNotNull("Expected merged trust for macOS", merged)
+        // Allowed JVM and OS roots are accepted.
+        merged!!.trustManager.checkServerTrusted(arrayOf(jvmTrustedCa), "ECDHE_ECDSA")
+        merged.trustManager.checkServerTrusted(arrayOf(osValidCa), "ECDHE_ECDSA")
+        // Denied JVM root and denied OS root must BOTH be excluded and rejected.
+        assertTrue(
+            "Denied JVM CA must be rejected by ProxyTrustStore on macOS",
+            runCatching { merged.trustManager.checkServerTrusted(arrayOf(jvmDeniedBySubjectCa), "ECDHE_ECDSA") }.isFailure,
+        )
+        assertTrue(
+            "Denied OS CA must be rejected by ProxyTrustStore on macOS",
+            runCatching { merged.trustManager.checkServerTrusted(arrayOf(osDeniedByFpCa), "ECDHE_ECDSA") }.isFailure,
+        )
+
+        // Even when OS certs are empty and every JVM CA is denied, ProxyTrustStore must fail closed (not return null).
+        val onlyDeniedKs = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+            load(null, null)
+            setCertificateEntry("denied-only", jvmDeniedBySubjectCa)
+        }
+        val onlyDeniedTm = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).run {
+            init(onlyDeniedKs)
+            trustManagers.filterIsInstance<X509TrustManager>().first()
+        }
+        val failClosed = ProxyTrustStore.buildMergedTlsTrust(
+            os = DesktopOs.MACOS,
+            osCertsProvider = { emptyList() },
+            defaultTrustManagerProvider = { onlyDeniedTm },
+            macTrustPolicyProvider = { denyPolicy },
+        )
+        assertNotNull("macOS deny policy must fail closed rather than falling back to unfiltered JDK default", failClosed)
+        assertTrue(
+            runCatching { failClosed!!.trustManager.checkServerTrusted(arrayOf(jvmDeniedBySubjectCa), "ECDHE_ECDSA") }.isFailure,
+        )
     }
 
     @Test

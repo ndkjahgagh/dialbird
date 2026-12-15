@@ -146,22 +146,51 @@ internal class JnaGlPipelineBindings(
         glBufferDataFn, glMapBufferRangeFn, glUnmapBufferFn,
     ).all { it != null }
 
-    override fun getError(): Int = glGetErrorFn?.invokeInt(emptyArray()) ?: DesktopGlContext.GL_NO_ERROR
+    // Pre-allocated per-instance JNA argument arrays (strictly single-threaded on the owning GL
+    // render thread) to eliminate per-frame Object[] and GL-enum Integer boxing allocations.
+    private val args0 = emptyArray<Any?>()
+    private val args1 = arrayOfNulls<Any?>(1)
+    private val args2 = arrayOfNulls<Any?>(2)
+    private val args3 = arrayOfNulls<Any?>(3)
+    private val args4 = arrayOfNulls<Any?>(4)
+    private val args5 = arrayOfNulls<Any?>(5)
+    private val args7 = arrayOfNulls<Any?>(7)
+    private val args9 = arrayOfNulls<Any?>(9)
+
+    override fun getError(): Int = glGetErrorFn?.invokeInt(args0) ?: DesktopGlContext.GL_NO_ERROR
 
     override fun genTextures(count: Int, outIds: Memory) {
-        glGenTexturesFn!!.invoke(arrayOf(count, outIds))
+        args2[0] = count
+        args2[1] = outIds
+        try {
+            glGenTexturesFn!!.invoke(args2)
+        } finally {
+            args2[1] = null
+        }
     }
 
     override fun deleteTextures(count: Int, ids: Memory) {
-        glDeleteTexturesFn?.invoke(arrayOf(count, ids))
+        val fn = glDeleteTexturesFn ?: return
+        args2[0] = count
+        args2[1] = ids
+        try {
+            fn.invoke(args2)
+        } finally {
+            args2[1] = null
+        }
     }
 
     override fun bindTexture(target: Int, texId: Int) {
-        glBindTextureFn!!.invoke(arrayOf(target, texId))
+        args2[0] = boxGlEnum(target)
+        args2[1] = texId
+        glBindTextureFn!!.invoke(args2)
     }
 
     override fun texParameteri(target: Int, pname: Int, param: Int) {
-        glTexParameteriFn!!.invoke(arrayOf(target, pname, param))
+        args3[0] = boxGlEnum(target)
+        args3[1] = pname
+        args3[2] = param
+        glTexParameteriFn!!.invoke(args3)
     }
 
     override fun texImage2D(
@@ -175,57 +204,155 @@ internal class JnaGlPipelineBindings(
         type: Int,
         pixels: Pointer?,
     ) {
-        glTexImage2DFn!!.invoke(arrayOf<Any?>(target, level, internalFormat, width, height, border, format, type, pixels))
+        args9[0] = boxGlEnum(target)
+        args9[1] = level
+        args9[2] = internalFormat
+        args9[3] = width
+        args9[4] = height
+        args9[5] = border
+        args9[6] = boxGlEnum(format)
+        args9[7] = boxGlEnum(type)
+        args9[8] = pixels
+        try {
+            glTexImage2DFn!!.invoke(args9)
+        } finally {
+            args9[8] = null
+        }
     }
 
     override fun pixelStorei(pname: Int, param: Int) {
-        glPixelStoreiFn!!.invoke(arrayOf(pname, param))
+        args2[0] = boxGlEnum(pname)
+        args2[1] = param
+        glPixelStoreiFn!!.invoke(args2)
     }
 
     override fun readPixels(x: Int, y: Int, width: Int, height: Int, format: Int, type: Int, pixels: Pointer?) {
-        glReadPixelsFn!!.invoke(arrayOf<Any?>(x, y, width, height, format, type, pixels))
+        args7[0] = x
+        args7[1] = y
+        args7[2] = width
+        args7[3] = height
+        args7[4] = boxGlEnum(format)
+        args7[5] = boxGlEnum(type)
+        args7[6] = pixels
+        try {
+            glReadPixelsFn!!.invoke(args7)
+        } finally {
+            args7[6] = null
+        }
     }
 
     override fun genFramebuffers(count: Int, outIds: Memory) {
-        glGenFramebuffersFn!!.invoke(arrayOf(count, outIds))
+        args2[0] = count
+        args2[1] = outIds
+        try {
+            glGenFramebuffersFn!!.invoke(args2)
+        } finally {
+            args2[1] = null
+        }
     }
 
     override fun bindFramebuffer(target: Int, fboId: Int) {
-        glBindFramebufferFn!!.invoke(arrayOf(target, fboId))
+        args2[0] = boxGlEnum(target)
+        args2[1] = fboId
+        glBindFramebufferFn!!.invoke(args2)
     }
 
     override fun framebufferTexture2D(target: Int, attachment: Int, texTarget: Int, texId: Int, level: Int) {
-        glFramebufferTexture2DFn!!.invoke(arrayOf(target, attachment, texTarget, texId, level))
+        args5[0] = boxGlEnum(target)
+        args5[1] = attachment
+        args5[2] = boxGlEnum(texTarget)
+        args5[3] = texId
+        args5[4] = level
+        glFramebufferTexture2DFn!!.invoke(args5)
     }
 
-    override fun checkFramebufferStatus(target: Int): Int =
-        glCheckFramebufferStatusFn!!.invokeInt(arrayOf(target))
+    override fun checkFramebufferStatus(target: Int): Int {
+        args1[0] = boxGlEnum(target)
+        return glCheckFramebufferStatusFn!!.invokeInt(args1)
+    }
 
     override fun deleteFramebuffers(count: Int, ids: Memory) {
-        glDeleteFramebuffersFn?.invoke(arrayOf(count, ids))
+        val fn = glDeleteFramebuffersFn ?: return
+        args2[0] = count
+        args2[1] = ids
+        try {
+            fn.invoke(args2)
+        } finally {
+            args2[1] = null
+        }
     }
 
     override fun genBuffers(count: Int, outIds: Memory) {
-        glGenBuffersFn!!.invoke(arrayOf(count, outIds))
+        args2[0] = count
+        args2[1] = outIds
+        try {
+            glGenBuffersFn!!.invoke(args2)
+        } finally {
+            args2[1] = null
+        }
     }
 
     override fun deleteBuffers(count: Int, ids: Memory) {
-        glDeleteBuffersFn?.invoke(arrayOf(count, ids))
+        val fn = glDeleteBuffersFn ?: return
+        args2[0] = count
+        args2[1] = ids
+        try {
+            fn.invoke(args2)
+        } finally {
+            args2[1] = null
+        }
     }
 
     override fun bindBuffer(target: Int, bufferId: Int) {
-        glBindBufferFn!!.invoke(arrayOf(target, bufferId))
+        args2[0] = boxGlEnum(target)
+        args2[1] = bufferId
+        glBindBufferFn!!.invoke(args2)
     }
 
     override fun bufferData(target: Int, size: Long, data: Pointer?, usage: Int) {
-        glBufferDataFn!!.invoke(arrayOf<Any?>(target, size, data, usage))
+        args4[0] = boxGlEnum(target)
+        args4[1] = size
+        args4[2] = data
+        args4[3] = usage
+        try {
+            glBufferDataFn!!.invoke(args4)
+        } finally {
+            args4[2] = null
+        }
     }
 
-    override fun mapBufferRange(target: Int, offset: Long, length: Long, access: Int): Pointer? =
-        glMapBufferRangeFn!!.invokePointer(arrayOf<Any?>(target, offset, length, access))
+    override fun mapBufferRange(target: Int, offset: Long, length: Long, access: Int): Pointer? {
+        args4[0] = boxGlEnum(target)
+        args4[1] = offset
+        args4[2] = length
+        args4[3] = boxGlEnum(access)
+        return glMapBufferRangeFn!!.invokePointer(args4)
+    }
 
     override fun unmapBuffer(target: Int) {
-        glUnmapBufferFn!!.invoke(arrayOf(target))
+        args1[0] = boxGlEnum(target)
+        glUnmapBufferFn!!.invoke(args1)
+    }
+
+    private companion object {
+        val BOXED_GL_TEXTURE_2D: Any = DesktopGlContext.GL_TEXTURE_2D
+        val BOXED_GL_UNSIGNED_BYTE: Any = DesktopGlContext.GL_UNSIGNED_BYTE
+        val BOXED_GL_BGRA: Any = DesktopGlContext.GL_BGRA
+        val BOXED_GL_FRAMEBUFFER: Any = DesktopGlContext.GL_FRAMEBUFFER
+        val BOXED_GL_PIXEL_PACK_BUFFER: Any = DesktopGlContext.GL_PIXEL_PACK_BUFFER
+        val BOXED_GL_MAP_READ_BIT: Any = DesktopGlContext.GL_MAP_READ_BIT
+        val BOXED_GL_PACK_ALIGNMENT: Any = DesktopGlContext.GL_PACK_ALIGNMENT
+
+        fun boxGlEnum(v: Int): Any = when (v) {
+            DesktopGlContext.GL_FRAMEBUFFER -> BOXED_GL_FRAMEBUFFER
+            DesktopGlContext.GL_PIXEL_PACK_BUFFER -> BOXED_GL_PIXEL_PACK_BUFFER
+            DesktopGlContext.GL_PACK_ALIGNMENT -> BOXED_GL_PACK_ALIGNMENT
+            DesktopGlContext.GL_BGRA -> BOXED_GL_BGRA
+            DesktopGlContext.GL_UNSIGNED_BYTE -> BOXED_GL_UNSIGNED_BYTE
+            DesktopGlContext.GL_MAP_READ_BIT -> BOXED_GL_MAP_READ_BIT
+            DesktopGlContext.GL_TEXTURE_2D -> BOXED_GL_TEXTURE_2D
+            else -> v
+        }
     }
 }
 

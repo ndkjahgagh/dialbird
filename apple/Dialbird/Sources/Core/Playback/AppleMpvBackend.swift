@@ -266,7 +266,8 @@ extension ApplePlayerSlotHandle {
         headers: [String: String],
         config: SlotPlaybackConfig,
         renderView: AppleSlotRenderView?,
-        expectedGeneration: UInt64
+        expectedGeneration: UInt64,
+        overrideStartPositionMs: Int64? = nil
     ) {
         dispatchPrecondition(condition: .onQueue(.main))
         guard isCurrentGeneration(expectedGeneration) else { return }
@@ -288,7 +289,9 @@ extension ApplePlayerSlotHandle {
         }
         teardownBackends(syncMain: false)
         guard isCurrentGeneration(expectedGeneration) else { return }
+        stateLock.lock()
         boundRenderView = renderView
+        stateLock.unlock()
 
         #if canImport(Libmpv) || canImport(MPVKit)
         // Clear any SwiftUI text cues since libmpv renders subtitles natively into the Metal/Vulkan frame.
@@ -320,7 +323,8 @@ extension ApplePlayerSlotHandle {
                 isHdmiOutput: isHdmiOutput,
                 subUseMargins: subUseMargins,
                 initialSubOffsetMs: initialSubOffsetMs,
-                expectedGeneration: expectedGeneration
+                expectedGeneration: expectedGeneration,
+                overrideStartPositionMs: overrideStartPositionMs
             )
         }
         #else
@@ -344,7 +348,8 @@ extension ApplePlayerSlotHandle {
         isHdmiOutput: Bool,
         subUseMargins: Bool,
         initialSubOffsetMs: Int64,
-        expectedGeneration: UInt64
+        expectedGeneration: UInt64,
+        overrideStartPositionMs: Int64? = nil
     ) {
         guard isCurrentGeneration(expectedGeneration) else { return }
 
@@ -389,7 +394,7 @@ extension ApplePlayerSlotHandle {
             isHdmiOutput: isHdmiOutput,
             isMultiView: config.isMultiView,
             videoDecoderOverride: config.videoDecoderOverride,
-            startPositionMs: config.startPositionMs?.int64Value,
+            startPositionMs: overrideStartPositionMs ?? config.startPositionMs?.int64Value,
             playWhenReady: config.playWhenReady,
             subUseMargins: subUseMargins
         )
@@ -510,9 +515,17 @@ extension ApplePlayerSlotHandle {
         }
 
         engine?.updateSlotEngineBackend(slotId: slotId, backendName: "libmpv")
-        coordinator.withActiveHandle { handle in
+        let aspectApplied = coordinator.withActiveHandle { handle -> Bool in
             applyMpvAspect(handle, aspectMode: aspectSnapshot)
             applyMpvPgsHdrBrightness(handle, percent: Int(config.engineConfig.clampedPgsHdrBrightnessPercent))
+            return true
+        } ?? false
+        if aspectApplied {
+            stateLock.lock()
+            if mpvLifecycle === coordinator {
+                lastAppliedMpvAspectMode = aspectSnapshot
+            }
+            stateLock.unlock()
         }
         applyEffectiveVolume()
         setLoudnessMode(mode: loudnessSnapshot)
@@ -856,15 +869,25 @@ extension ApplePlayerSlotHandle {
                     displayAspectRatio: Float(Double(w) / Double(h)),
                     hdrFormat: hdr
                 )
-                if hdr != "SDR" {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.boundRenderView?.configureMetalLayerForHdr(enabled: true)
-                    }
+                stateLock.lock()
+                let allowHdr = (currentConfig?.isMultiView != true)
+                stateLock.unlock()
+                let shouldEnableHdr = allowHdr && hdr != "SDR"
+                DispatchQueue.main.async { [weak self] in
+                    self?.currentBoundRenderView()?.configureMetalLayerForHdr(enabled: shouldEnableHdr)
                 }
                 applyDisplayCriteriaAfrIfNeeded(fps: fpsFloat, hdrFormat: hdr, width: Int32(w), height: Int32(h))
             }
         case "video-params/colormatrix", "video-params/primaries", "video-params/gamma", "video-codec":
-            _ = refreshMpvFormatTelemetry(mpv, bumpRevision: true)
+            let tel = refreshMpvFormatTelemetry(mpv, bumpRevision: true)
+            let hdr = tel.hdrFormat
+            stateLock.lock()
+            let allowHdr = (currentConfig?.isMultiView != true)
+            stateLock.unlock()
+            let shouldEnableHdr = allowHdr && hdr != "SDR"
+            DispatchQueue.main.async { [weak self] in
+                self?.currentBoundRenderView()?.configureMetalLayerForHdr(enabled: shouldEnableHdr)
+            }
         case "audio-codec-name", "aid":
             _ = refreshMpvFormatTelemetry(mpv, bumpRevision: false)
         case "seekable":

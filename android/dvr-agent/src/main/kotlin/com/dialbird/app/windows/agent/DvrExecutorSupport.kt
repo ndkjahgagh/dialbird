@@ -52,6 +52,24 @@ internal object DvrSleepInhibitor {
         fun SetThreadExecutionState(esFlags: Int): Int
     }
 
+    private fun destroyProcessTreeForcibly(process: Process) {
+        val descendants = runCatching { process.toHandle().descendants().toList() }.getOrElse { emptyList() }
+        for (child in descendants.asReversed()) {
+            if (child.isAlive) runCatching { child.destroyForcibly() }
+        }
+        runCatching { process.destroyForcibly() }
+        val wasInterrupted = Thread.interrupted()
+        try {
+            process.waitFor(500L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt()
+            }
+        }
+    }
+
     fun acquire(recordingId: String): Closeable? = runCatching {
         when (detectDesktopOs()) {
             DesktopOs.WINDOWS -> {
@@ -110,7 +128,7 @@ internal object DvrSleepInhibitor {
                         false
                     }
                     if (!exited) {
-                        runCatching { process.destroyForcibly() }
+                        destroyProcessTreeForcibly(process)
                     }
                     runCatching { process.inputStream.close() }
                     runCatching { process.errorStream.close() }
@@ -132,7 +150,7 @@ internal object DvrSleepInhibitor {
                         false
                     }
                     if (!exited) {
-                        runCatching { process.destroyForcibly() }
+                        destroyProcessTreeForcibly(process)
                     }
                     runCatching { process.inputStream.close() }
                     runCatching { process.errorStream.close() }

@@ -108,8 +108,42 @@ object DesktopSystemTrust {
             .joinToString("") { "%02x".format(it) }
 
     /**
+     * Rebuilds [delegate] as an in-memory trust manager omitting any accepted issuer whose SHA-256
+     * thumbprint appears in [disallowed]. This guarantees that `[leaf, intermediate]` chains whose
+     * root CA is omitted on the wire cannot still build a valid PKIX path to a Windows-disallowed
+     * root bundled in JDK `cacerts`.
+     */
+    private fun filterDisallowedTrustManager(
+        delegate: X509TrustManager,
+        disallowed: Set<String>,
+        label: String,
+    ): X509TrustManager {
+        if (disallowed.isEmpty()) return delegate
+        val issuers = runCatching { delegate.acceptedIssuers }.getOrNull() ?: return delegate
+        if (issuers.isEmpty()) return delegate
+        val allowed = issuers.filter { certSha256Hex(it) !in disallowed }
+        if (allowed.size == issuers.size) return delegate
+        if (allowed.isEmpty()) return RejectAllX509TrustManager
+        return runCatching {
+            val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
+            allowed.forEachIndexed { idx, cert ->
+                ks.setCertificateEntry("allowed-$idx", cert)
+            }
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            tmf.init(ks)
+            tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
+        }.getOrElse { t ->
+            log.log(
+                Level.WARNING,
+                "Building filtered $label trust manager failed (${t.javaClass.simpleName}); falling back to unfiltered delegate",
+            )
+            delegate
+        }
+    }
+
+    /**
      * The OkHttp trust configuration for this desktop process: JDK default + Windows `ROOT` on Windows,
-     * rejecting any chain containing a certificate present in Windows `Windows-DISALLOWED`.
+     * rejecting any chain containing or anchored at a certificate present in Windows `Windows-DISALLOWED`.
      * Null on other desktop OSes (the JDK default is kept) or when the Windows store is unavailable.
      */
     fun platformTlsTrust(
@@ -121,8 +155,10 @@ object DesktopSystemTrust {
         if (!isWindows) return null
         val osTrust = osTrustManagerProvider() ?: return null
         val disallowed = runCatching { disallowedThumbprintsProvider() }.getOrDefault(emptySet())
+        val defaultTrust = filterDisallowedTrustManager(defaultTrustManagerProvider(), disallowed, "JDK default")
+        val filteredOsTrust = filterDisallowedTrustManager(osTrust, disallowed, WINDOWS_ROOT_STORE_TYPE)
         val composite = CompositeX509TrustManager(
-            delegates = listOf(defaultTrustManagerProvider(), osTrust),
+            delegates = listOf(defaultTrust, filteredOsTrust),
             disallowedSha256Hex = disallowed,
         )
         val ctx = SSLContext.getInstance("TLS")
@@ -130,6 +166,17 @@ object DesktopSystemTrust {
         log.info("TLS trust: JDK default roots + $WINDOWS_ROOT_STORE_TYPE (${composite.acceptedIssuers.size} issuers, ${disallowed.size} disallowed)")
         return PlatformTlsTrust(ctx.socketFactory, composite, "jvm+windows-root")
     }
+}
+
+private object RejectAllX509TrustManager : X509ExtendedTrustManager() {
+    private fun reject(): Nothing = throw CertificateException("No allowed trust anchors remain")
+    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = reject()
+    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = reject()
+    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) = reject()
+    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) = reject()
+    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) = reject()
+    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) = reject()
+    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 }
 
 /**

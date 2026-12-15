@@ -336,7 +336,7 @@ class V340RemediationCoreDataTest {
                     assertEquals(0L, stmt.getLong(1))
                 }
             }
-            assertEquals(12, userVersion) // 9 -> 10 -> 11 -> 12 (guide feed provenance)
+            assertEquals(13, userVersion) // 9 -> 10 -> 11 -> 12 -> 13 (dedicated staging tables)
             assertEquals("wal", journalMode)
             assertEquals(-4_000, cacheSize)
             assertEquals(10_000, busyTimeout)

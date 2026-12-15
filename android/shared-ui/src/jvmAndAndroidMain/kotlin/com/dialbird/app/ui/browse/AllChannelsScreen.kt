@@ -109,10 +109,15 @@ fun AllChannelsScreen(
     var searchEditTrigger by remember { mutableIntStateOf(0) }
     val groupsBtnFocus = remember { FocusRequester() }
     val overlayFocusRestore = rememberTvFocusRestoreScope()
-    LaunchedEffect(state.isMutationRestricted, state.visibleChannels) {
+    val allowCatchup = !(state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays)
+    LaunchedEffect(state.isMutationRestricted, state.enabledModules.effectiveDvr, state.visibleChannels) {
         if (state.isMutationRestricted) {
             showGroupsDialog = false
             reorderGroupName = null
+            recordingEpgHit = null
+        }
+        if (!state.enabledModules.effectiveDvr) {
+            recordingEpgHit = null
         }
         val cId = contextChannel?.channelId
         val dId = selectedEpgHit?.first?.channelId
@@ -122,41 +127,45 @@ fun AllChannelsScreen(
         if (rId != null && state.visibleChannels.none { it.channelId == rId }) recordingEpgHit = null
     }
 
-    val baseChannels = remember(state.visibleChannels, state.unhealthyChannelIds, state.showUnhealthyFeeds) {
-        if (state.showUnhealthyFeeds || state.unhealthyChannelIds.isEmpty()) state.visibleChannels
-        else state.visibleChannels.filterNot { it.channelId in state.unhealthyChannelIds }
-    }
     val trimmedQuery = state.directorySearchQuery.trim()
-    val canFilterInitialSync = baseChannels.size <= 5_000 || trimmedQuery.isEmpty()
+    val needsUnhealthyFilter = !state.showUnhealthyFeeds && state.unhealthyChannelIds.isNotEmpty()
+    val noFilterNeeded = trimmedQuery.isEmpty() && !state.directoryFavoritesOnly && !needsUnhealthyFilter
+    val canFilterInitialSync = noFilterNeeded || state.visibleChannels.size <= 5_000
     val filterKey = remember(
-        baseChannels,
+        state.visibleChannels,
         state.directorySearchQuery,
         state.ftsSearchChannelIds,
         state.favoriteChannelIds,
         state.directoryFavoritesOnly,
         state.channelPrefs,
+        state.unhealthyChannelIds,
+        state.showUnhealthyFeeds,
     ) {
         DirectoryFilterKey(
-            baseChannels = baseChannels,
+            baseChannels = state.visibleChannels,
             query = state.directorySearchQuery,
             ftsSearchChannelIds = state.ftsSearchChannelIds,
             favoriteIds = state.favoriteChannelIds,
             favoritesOnly = state.directoryFavoritesOnly,
             channelPrefs = state.channelPrefs,
+            unhealthyChannelIds = state.unhealthyChannelIds,
+            showUnhealthyFeeds = state.showUnhealthyFeeds,
         )
     }
     val filterState by produceState<Pair<List<ChannelEntity>, DirectoryFilterKey?>>(
         initialValue = if (canFilterInitialSync) {
-            val initialList = if (trimmedQuery.isEmpty() && !state.directoryFavoritesOnly) {
-                baseChannels
+            val initialList = if (noFilterNeeded) {
+                state.visibleChannels
             } else {
                 filterDirectoryChannels(
-                    baseChannels = baseChannels,
+                    baseChannels = state.visibleChannels,
                     query = state.directorySearchQuery,
                     ftsSearchChannelIds = state.ftsSearchChannelIds,
                     favoriteIds = state.favoriteChannelIds,
                     favoritesOnly = state.directoryFavoritesOnly,
                     channelPrefs = state.channelPrefs,
+                    unhealthyChannelIds = state.unhealthyChannelIds,
+                    showUnhealthyFeeds = state.showUnhealthyFeeds,
                 )
             }
             initialList to filterKey
@@ -167,7 +176,8 @@ fun AllChannelsScreen(
     ) {
         val q = filterKey.query.trim()
         val ftsSet = filterKey.ftsSearchChannelIds
-        if (q.isEmpty() && !filterKey.favoritesOnly) {
+        val hideUnhealthy = !filterKey.showUnhealthyFeeds && filterKey.unhealthyChannelIds.isNotEmpty()
+        if (q.isEmpty() && !filterKey.favoritesOnly && !hideUnhealthy) {
             value = filterKey.baseChannels to filterKey
             return@produceState
         }
@@ -185,6 +195,8 @@ fun AllChannelsScreen(
                 favoriteIds = filterKey.favoriteIds,
                 favoritesOnly = filterKey.favoritesOnly,
                 channelPrefs = filterKey.channelPrefs,
+                unhealthyChannelIds = filterKey.unhealthyChannelIds,
+                showUnhealthyFeeds = filterKey.showUnhealthyFeeds,
             )
         }
         value = result to filterKey
@@ -356,7 +368,7 @@ fun AllChannelsScreen(
                     ) { idx, hit ->
                         val curNowSec = nowSecState.value
                         val isEnded = hit.program.endEpochSec <= curNowSec
-                        val isPastCatchup = isEnded &&
+                        val isPastCatchup = allowCatchup && isEnded &&
                             StreamUrlResolver.isCatchupAvailable(hit.channel, hit.program, curNowSec)
                         val isFuture = hit.program.startEpochSec > curNowSec
                         val hitFocusKey = "epg_${hit.channel.channelId}_${hit.program.startEpochSec}_$idx"
@@ -574,19 +586,27 @@ fun AllChannelsScreen(
         allContent()
     }
 
-    recordingEpgHit?.let { (ch, prog) ->
-        com.dialbird.app.ui.recording.RecordDialog(
-            channel = ch,
-            programTitle = prog.title,
-            startSec = prog.startEpochSec,
-            endSec = prog.endEpochSec,
-            zone = activeTimeZone,
-            viewModel = viewModel,
-            onDismiss = { recordingEpgHit = null },
-        )
+    if (state.enabledModules.effectiveDvr && !state.isMutationRestricted) {
+        recordingEpgHit?.let { (ch, prog) ->
+            com.dialbird.app.ui.recording.RecordDialog(
+                channel = ch,
+                programTitle = prog.title,
+                startSec = prog.startEpochSec,
+                endSec = prog.endEpochSec,
+                zone = activeTimeZone,
+                viewModel = viewModel,
+                onDismiss = { recordingEpgHit = null },
+            )
+        }
     }
 
     selectedEpgHit?.let { (ch, prog) ->
+        val canMutate = !state.isMutationRestricted
+        val isFollowed = prog.title.isNotBlank() && state.followedProgrammes.any { rule ->
+            !rule.deleted &&
+                rule.titleQuery.equals(prog.title.trim(), ignoreCase = true) &&
+                (rule.channelId.isNullOrBlank() || rule.channelId == ch.channelId)
+        }
         ProgramDetailDialog(
             channel = ch,
             program = prog,
@@ -594,29 +614,49 @@ fun AllChannelsScreen(
             activeTimeZone = activeTimeZone,
             use24Hour = state.use24HourTime,
             reminders = state.reminders,
+            allowCatchup = allowCatchup,
+            isFollowedProgramme = isFollowed,
+            canRecord = state.enabledModules.effectiveDvr && canMutate,
+            canFollowProgramme = canMutate,
+            canManageReminders = canMutate,
             onRecord = {
-                selectedEpgHit = null
-                recordingEpgHit = ch to prog
+                if (!state.isMutationRestricted && state.enabledModules.effectiveDvr) {
+                    selectedEpgHit = null
+                    recordingEpgHit = ch to prog
+                }
             },
             onWatchLive = {
                 selectedEpgHit = null
                 viewModel.openChannelInSinglePlayer(ch)
             },
             onPlayCatchup = {
-                selectedEpgHit = null
-                viewModel.openCatchupProgram(ch, prog)
+                if (allowCatchup) {
+                    selectedEpgHit = null
+                    viewModel.openCatchupProgram(ch, prog)
+                }
+            },
+            onToggleFollowProgramme = {
+                if (!state.isMutationRestricted) {
+                    viewModel.toggleFollowProgramme(
+                        title = prog.title,
+                        channelId = ch.channelId,
+                        channelName = ch.title,
+                    )
+                }
             },
             onToggleReminder = { existing ->
-                if (existing != null) {
-                    viewModel.cancelReminder(existing.reminderId)
-                } else {
-                    viewModel.scheduleReminder(
-                        title = prog.title,
-                        subtitle = ch.title,
-                        channelId = ch.channelId,
-                        gameId = "",
-                        triggerEpochSec = prog.startEpochSec,
-                    )
+                if (!state.isMutationRestricted) {
+                    if (existing != null) {
+                        viewModel.cancelReminder(existing.reminderId)
+                    } else {
+                        viewModel.scheduleReminder(
+                            title = prog.title,
+                            subtitle = ch.title,
+                            channelId = ch.channelId,
+                            gameId = "",
+                            triggerEpochSec = prog.startEpochSec,
+                        )
+                    }
                 }
             },
             onOpenChannelOptions = {

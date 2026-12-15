@@ -725,8 +725,8 @@ fun JellyfinPosterCard(
         )
     }
     val stableCacheKey = remember(cacheAccountKey, targetId, imageType, imageTag, imageWidth) {
-        if (item.primaryImageTag.isNotBlank()) {
-            "jf4:$cacheAccountKey:$targetId:$imageType:${item.primaryImageTag}:$imageWidth"
+        if (imageTag.isNotBlank()) {
+            "jf4:$cacheAccountKey:$targetId:$imageType:$imageTag:$imageWidth"
         } else {
             "jf4:$cacheAccountKey:$targetId:$imageType:$imageWidth"
         }
