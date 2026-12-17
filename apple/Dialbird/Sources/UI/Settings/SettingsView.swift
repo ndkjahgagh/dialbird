@@ -1409,7 +1409,7 @@ struct SettingsView: View {
 
                     actionRow(
                         title: model.loc("settings_licenses_title"),
-                        subtitle: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.5.4") · MPVKit (LGPL), AMSMB2 (MIT/LGPL), KMP",
+                        subtitle: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.5.5") · MPVKit (LGPL), AMSMB2 (MIT/LGPL), KMP",
                         button: model.loc("settings_licenses_view_text")
                     ) { showLicensesSheet = true }
                 }

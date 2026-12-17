@@ -107,6 +107,10 @@ class V343DesktopPackagingRuntimeTest {
         val script = repoFile("windows/scripts/build-msix.ps1").readText()
         assertTrue(script.contains("assistive_technologies=com.sun.java.accessibility.AccessBridge"))
         assertTrue(script.contains("dialbird/default_sports_config.json") && script.contains("dialbird/lan_editor.html"))
+        assertTrue("build-msix.ps1 must support RFC 3161 timestamping (/tr /td)", script.contains("\"/tr\"") && script.contains("\"/td\""))
+        assertTrue("build-msix.ps1 must support hardware/store -CertThumbprint", script.contains("\$CertThumbprint"))
+        assertTrue("build-msix.ps1 must support Azure Artifact Signing dlib/dmdf", script.contains("\$AzureSigningDlibPath") && script.contains("\"/dlib\""))
+        assertTrue("build-msix.ps1 must pre-sign launcher executables before packing", script.contains("Pre-signing launcher executable"))
         assertTrue(
             repoFile("android/app-desktop/build.gradle.kts").readText()
                 .contains("-Djavax.accessibility.assistive_technologies=com.sun.java.accessibility.AccessBridge"),

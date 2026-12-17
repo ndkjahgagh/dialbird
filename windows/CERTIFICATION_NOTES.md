@@ -1,4 +1,4 @@
-# Dialbird Windows Desktop — Microsoft Store & MSIX Certification Notes (`v3.5.4` / `3.5.4.0`)
+# Dialbird Windows Desktop — Microsoft Store & MSIX Certification Notes (`v3.5.5` / `3.5.5.0`)
 
 ## 1. Restricted Capability Justification (`runFullTrust`)
 `DialbirdDesktop.msix` declares `<rescap:Capability Name="runFullTrust" />` because Dialbird is a Kotlin/JVM + Compose Desktop Win32 media client requiring:
@@ -24,7 +24,7 @@
 - Focused playback responds directly to keyboard shortcuts (`Space`, `F11`, `G`, `M`, Arrows, `Ch+/-`) via AWT/Compose dispatch, and handles hardware media virtual keys (`VK_MEDIA_PLAY_PAUSE`, `VK_MEDIA_STOP`, `VK_MEDIA_NEXT_TRACK`, `VK_MEDIA_PREV_TRACK`) via an in-process, thread-local Win32 `WH_KEYBOARD` hook (`Win32MediaKeyHook`) scoped exclusively to Dialbird's AWT thread while a Dialbird window has focus (never a global `WH_KEYBOARD_LL` hook).
 - Dialbird never spawns `powershell.exe` or `csc.exe` for runtime SMTC/C# compilation. Taskbar playback/download/DVR progress (`ITaskbarList3`) runs strictly in-process via JNA COM on a dedicated STA thread.
 
-## 5. Store Partner Center Submission Checklist
-1. Replace `Publisher="CN=DialbirdDev"` in `windows/packaging/AppxManifest.xml` (or pass `-Publisher` to `build-msix.ps1`) with your assigned Partner Center `CN=...` identity before uploading.
-2. Upload the unsigned or Partner-signed `.msix` / `.msixupload` built by `windows\scripts\build-msix.ps1` (do not submit with an untrusted test self-signed cert to Partner Center; Partner Center re-signs Store packages).
+## 5. Signing & Store Partner Center Submission Checklist
+1. **Direct Distribution (MSIX + Portable ZIP):** Pass either `-AzureSigningDlibPath` + `-AzureSigningMetadataPath` (Azure Artifact Signing, RFC 3161 timestamped via `http://timestamp.acs.microsoft.com`) or `-CertThumbprint` (USB HSM token / Windows Cert Store, RFC 3161 timestamped via `http://timestamp.digicert.com`) to `windows\scripts\build-msix.ps1`. The script automatically syncs `<Identity Publisher>` from the certificate `Subject`, pre-signs `DialbirdDesktop.exe` and `dialbird-dvr-agent.exe` before packing both `-OutputPortableZipPath` and the `.msix`, and timestamps every signature.
+2. **Microsoft Store:** Replace `Publisher="CN=DialbirdDev"` in `windows/packaging/AppxManifest.xml` (or pass `-Publisher` to `build-msix.ps1`) with your assigned Partner Center `CN=...` identity before uploading. Upload the unsigned or Partner-signed `.msix` / `.msixupload` (do not submit with an untrusted test self-signed cert; Partner Center re-signs Store packages).
 3. Run the Windows App Certification Kit (`appcert.exe`) locally on a developer machine where WACK is installed prior to final Partner Center submission.

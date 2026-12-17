@@ -1,6 +1,6 @@
-# Dialbird Build, Verification & Release Deployment (`v3.5.4`)
+# Dialbird Build, Verification & Release Deployment (`v3.5.5`)
 
-**Dialbird** (`com.dialbird.app`, `versionCode = 354`, `versionName = "3.5.4"`, Windows MSIX `3.5.4.0`, Apple `3.5.4` / `354`, Room schema `v12`) is built, tested, and published cleanly via **GitLab Free CI & GitLab Releases** (`https://gitlab.com/dialbird-app/dialbird/-/releases`) and GitHub Actions, with local signed builds on Windows for Google Play (`.aab`/`.apk`) and MSIX (`DialbirdDesktop.msix`).
+**Dialbird** (`com.dialbird.app`, `versionCode = 355`, `versionName = "3.5.5"`, Windows MSIX `3.5.5.0`, Apple `3.5.5` / `355`, Room schema `v13`) is built, tested, and published cleanly via **GitLab Free CI & GitLab Releases** (`https://gitlab.com/dialbird-app/dialbird/-/releases`) and GitHub Actions, with local signed builds on Windows for Google Play (`.aab`/`.apk`) and MSIX (`DialbirdDesktop.msix`).
 
 - **Android Dual Engine (Zero GPL):** `Media3 ExoPlayer` (`1.11.1`) primary engine + Apache-2.0 Media3 FFmpeg audio decoder JNI (`libffmpegJNI.so`, dynamically linked against LGPL-3.0 FFmpeg `9.0.1`) + LGPL-2.1+ `libmpv` (`0.41.0`) compatibility engine + `#KODIPROP` Widevine/ClearKey DRM + `LoudnessEnhancer` `100%–200%` audio gain.
 - **Cross-Platform Parity (Unified 7 Languages: `en`, `es`, `fr`, `pt-BR`, `zh-CN`, `hi`, `ar`):** Includes EPG-less manual catch-up + diagnostics, Household Profiles & Kids Mode, Plex & Jellyfin libraries with `MediaSegments` Intro/Outro skip, Offline VOD Downloads, opt-in user-key TMDB metadata, and 100% user-owned encrypted sync over **SMB NAS or WebDAV**.
