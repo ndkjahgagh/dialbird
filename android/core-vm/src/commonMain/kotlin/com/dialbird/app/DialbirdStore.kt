@@ -532,6 +532,7 @@ class DialbirdStore(
         initialSeedBootstrapGateComplete = runCustomSeedBootstrap == null,
     )
     val isHostForeground: Boolean get() = hostLifecycle.isHostForeground
+    val isBackgroundInitActive: Boolean get() = jobs.isActive(HostLifecycleCoordinator.JOB_BACKGROUND_INIT)
 
     internal val settings = SettingsCoordinator(this)
     internal val catalogProjection = CatalogProjectionCoordinator(this)

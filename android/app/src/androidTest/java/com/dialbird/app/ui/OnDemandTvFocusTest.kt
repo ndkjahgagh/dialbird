@@ -160,8 +160,10 @@ class OnDemandTvFocusTest {
                 }
             }
         }
-        compose.waitUntil(timeoutMillis = 5_000L) {
-            vmRef != null && vmRef!!.uiState.value.onboardingCompleted
+        compose.waitUntil(timeoutMillis = 10_000L) {
+            vmRef != null &&
+                vmRef!!.uiState.value.onboardingCompleted &&
+                !vmRef!!.store.isBackgroundInitActive
         }
         compose.waitForIdle()
         val vm = vmRef!!

@@ -15,7 +15,10 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dialbird.app.MainActivity
+import com.dialbird.app.data.config.AndroidSharedPreferencesStore
 import com.dialbird.app.data.config.CredentialStore
+import com.dialbird.app.data.config.EnabledAppModules
+import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ChannelEntity
@@ -87,12 +90,11 @@ class RecorderDeviceTest {
         val live = Recording(channelId = source, sourceId = source, channelTitle = "Test sports", groupKey = "Sports",
             feedKey = source, title = "Live test", startMs = now, endMs = now + 120_000)
         val scheduled = mutableListOf<Recording>()
-        context.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean("mod_iptv_live", true)
-            .putBoolean("mod_dvr", true)
-            .putBoolean("modules_configured", true)
-            .commit()
+        ModuleGatingPolicy.persistModules(
+            AndroidSharedPreferencesStore(context.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)),
+            EnabledAppModules(iptvLive = true, sportsHub = true, dvrRecordings = true),
+            configured = true,
+        )
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         var testFailure: Throwable? = null
         val hadExactAccessBefore = RecordingScheduler.hasExactAccess(context)

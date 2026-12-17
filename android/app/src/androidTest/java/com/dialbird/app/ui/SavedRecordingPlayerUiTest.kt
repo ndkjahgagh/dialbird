@@ -1,5 +1,6 @@
 package com.dialbird.app.ui
 
+import android.content.Context
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyAncestor
@@ -19,6 +20,9 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dialbird.app.MainViewModel
 import com.dialbird.app.NavSection
+import com.dialbird.app.data.config.AndroidSharedPreferencesStore
+import com.dialbird.app.data.config.EnabledAppModules
+import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingScheduler
@@ -65,12 +69,11 @@ class SavedRecordingPlayerUiTest {
             runBlocking {
                 db.recordingDao().upsert(recording)
             }
-            context.getSharedPreferences("dialbird_prefs", android.content.Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean("mod_iptv_live", true)
-                .putBoolean("mod_dvr", true)
-                .putBoolean("modules_configured", true)
-                .commit()
+            ModuleGatingPolicy.persistModules(
+                AndroidSharedPreferencesStore(context.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)),
+                EnabledAppModules(iptvLive = true, sportsHub = true, dvrRecordings = true),
+                configured = true,
+            )
             compose.setContent {
                 val model = viewModel<MainViewModel>()
                 LaunchedEffect(model) {

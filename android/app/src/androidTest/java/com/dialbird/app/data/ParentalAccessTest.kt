@@ -22,12 +22,14 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Assume.assumeFalse
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class ParentalAccessTest {
+    @get:Rule val restorePreferences = com.dialbird.app.ui.RestoreDialbirdPreferencesRule()
     private val ctx get() = InstrumentationRegistry.getInstrumentation().targetContext
 
     @Test fun pinDelayFollowsUptimeAfterTheClockChanges() {
