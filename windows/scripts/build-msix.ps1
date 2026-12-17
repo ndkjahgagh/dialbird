@@ -192,11 +192,24 @@ function Invoke-DialbirdSignTool {
             $signArgs += "/sm"
         }
     }
-    $signArgs += $FilePath
-    & $signToolExe @signArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "SignTool failed ($LASTEXITCODE) while signing $FilePath"
+    # jpackage emits launcher .exe stubs with the ReadOnly attribute set; clear ReadOnly so SignTool can write the Authenticode signature.
+    $targetItem = Get-Item -LiteralPath $FilePath -ErrorAction Stop
+    if ($targetItem.IsReadOnly) {
+        $targetItem.IsReadOnly = $false
     }
+    $signArgs += $FilePath
+    $maxAttempts = 3
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        & $signToolExe @signArgs
+        if ($LASTEXITCODE -eq 0) {
+            return
+        }
+        if ($attempt -lt $maxAttempts) {
+            Write-Warning "SignTool exited with $LASTEXITCODE on $FilePath (attempt $attempt/$maxAttempts); retrying briefly in case of transient AV/timestamp lock..."
+            Start-Sleep -Seconds 2
+        }
+    }
+    throw "SignTool failed ($LASTEXITCODE) while signing $FilePath"
 }
 
 # 1. Assert strict LGPL libmpv-2.dll & companion DLLs (no GPL or nonfree build markers).
