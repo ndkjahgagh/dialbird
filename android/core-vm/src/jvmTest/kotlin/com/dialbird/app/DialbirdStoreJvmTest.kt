@@ -1076,6 +1076,7 @@ class DialbirdStoreJvmTest {
             assertTrue(store.switchProfile(kids.id))
             withTimeout(5_000) {
                 store.uiState.first { it.activeProfile.id == kids.id && !it.singlePlayer.isSinglePlayerOpen && it.guidePreviewChannelId == null }
+                engine.slots.first { it[0] == null }
             }
             assertNull(engine.slots.value[0])
         }
@@ -1111,7 +1112,10 @@ class DialbirdStoreJvmTest {
                 engine.slots.first { it[0]?.channelId == "ch-2" }
             }
             store.closeSinglePlayer()
-            withTimeout(5_000) { store.uiState.first { !it.singlePlayer.isSinglePlayerOpen } }
+            withTimeout(5_000) {
+                store.uiState.first { !it.singlePlayer.isSinglePlayerOpen }
+                engine.slots.first { it[0] == null }
+            }
             assertNull(store.uiState.value.guidePreviewChannelId)
             assertNull(engine.slots.value[0])
 
@@ -1122,7 +1126,10 @@ class DialbirdStoreJvmTest {
                 engine.slots.first { it[0]?.channelId == "ch-2" }
             }
             store.toggleSourceEnabled(src2, false)
-            withTimeout(5_000) { store.uiState.first { it.guidePreviewChannelId == null && it.sources.any { s -> s.id == "src-2" && !s.enabled } } }
+            withTimeout(5_000) {
+                store.uiState.first { it.guidePreviewChannelId == null && it.sources.any { s -> s.id == "src-2" && !s.enabled } }
+                engine.slots.first { it[0] == null }
+            }
             assertNull(engine.slots.value[0])
 
             // Re-enabling, previewing again, and deleting src-2 stops slot 0 cleanly.
@@ -1135,7 +1142,10 @@ class DialbirdStoreJvmTest {
                 engine.slots.first { it[0]?.channelId == "ch-2" }
             }
             store.deleteSource("src-2")
-            withTimeout(5_000) { store.uiState.first { it.guidePreviewChannelId == null && it.sources.none { s -> s.id == "src-2" } } }
+            withTimeout(5_000) {
+                store.uiState.first { it.guidePreviewChannelId == null && it.sources.none { s -> s.id == "src-2" } }
+                engine.slots.first { it[0] == null }
+            }
             assertNull(engine.slots.value[0])
         }
     }
@@ -1188,7 +1198,10 @@ class DialbirdStoreJvmTest {
                 engine.slots.first { it[0]?.channelId == "ch-dehydrated" }
             }
             store.stopGuidePreview()
-            withTimeout(5_000) { store.uiState.first { it.guidePreviewChannelId == null } }
+            withTimeout(5_000) {
+                store.uiState.first { it.guidePreviewChannelId == null }
+                engine.slots.first { it[0] == null }
+            }
             assertNull(engine.slots.value[0])
 
             // When interrupted immediately by selectSection(SETTINGS), dehydrated preview is cancelled cleanly with nothing playing.
