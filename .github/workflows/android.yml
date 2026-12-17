@@ -247,14 +247,17 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           sudo chmod a+rw /dev/kvm
-          AVDMANAGER="$(ls -1d "${ANDROID_HOME}"/cmdline-tools/latest*/bin/avdmanager | sort -V | tail -n 1)"
+          AVDMANAGER="$(ls -1d "${ANDROID_HOME}"/cmdline-tools/latest-*/bin/avdmanager 2>/dev/null | sort -Vr | head -n 1 || true)"
+          if [ -z "${AVDMANAGER}" ]; then
+            AVDMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/avdmanager"
+          fi
           echo "Using avdmanager: ${AVDMANAGER}"
-          echo "no" | "${AVDMANAGER}" create avd \
+          "${AVDMANAGER}" create avd \
             --force \
             --name dialbird-ci-api35 \
             --package "system-images;android-35;default;x86_64" \
             --abi x86_64 \
-            --device "pixel_6"
+            --device "pixel_6" <<< "no"
           test -f "${HOME}/.android/avd/dialbird-ci-api35.ini"
           adb start-server
           nohup "${ANDROID_HOME}/emulator/emulator" \
