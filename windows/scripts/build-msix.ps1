@@ -633,7 +633,7 @@ try {
         if ($hasAllReleaseSourceParams) {
             $zipHandle = [System.IO.Compression.ZipFile]::OpenRead($stagedPortablePath)
             try {
-                $hasOfferEntry = $zipHandle.Entries | Where-Object { $_.FullName -match '(^|/)WINDOWS-NATIVE-SOURCE-OFFER\.txt$' } | Select-Object -First 1
+                $hasOfferEntry = $zipHandle.Entries | Where-Object { $_.FullName -match '(^|[\\/])WINDOWS-NATIVE-SOURCE-OFFER\.txt$' } | Select-Object -First 1
                 if (-not $hasOfferEntry) {
                     throw "REFUSING TO PROMOTE: Portable ZIP missing embedded WINDOWS-NATIVE-SOURCE-OFFER.txt"
                 }
