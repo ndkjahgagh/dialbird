@@ -65,6 +65,12 @@ class SavedRecordingPlayerUiTest {
             runBlocking {
                 db.recordingDao().upsert(recording)
             }
+            context.getSharedPreferences("dialbird_prefs", android.content.Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("mod_iptv_live", true)
+                .putBoolean("mod_dvr", true)
+                .putBoolean("modules_configured", true)
+                .commit()
             compose.setContent {
                 val model = viewModel<MainViewModel>()
                 LaunchedEffect(model) {

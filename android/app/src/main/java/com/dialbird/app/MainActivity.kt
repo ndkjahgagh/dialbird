@@ -420,13 +420,17 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
                 else ({ ch -> viewModel.requestCastChannel(ch, this@MainActivity, activePalette.isDark) })
             }
 
+            val effectiveIsTvDevice by remember(viewModel, isTvDevice) {
+                viewModel.uiState.map { it.isTvDevice }.distinctUntilChanged()
+            }.collectAsState(initial = isTvDevice)
+
             CompositionLocalProvider(
                 LocalLaunchVoiceSearch provides voiceSearchInvoker,
                 LocalIsVoiceSearchAvailable provides isVoiceSearchAvailableState.value,
                 LocalLaunchDvrFolderPicker provides dvrFolderInvoker,
                 LocalShowCastPicker provides showCastPickerCb,
                 LocalCastChannel provides castChannelCb,
-                LocalIsTvDevice provides isTvDevice,
+                LocalIsTvDevice provides effectiveIsTvDevice,
                 LocalMotionEnabled provides motionEnabledState.value,
                 com.dialbird.app.ui.theme.LocalCanForceOrientation provides canForceOrientation,
             ) {

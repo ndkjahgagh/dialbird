@@ -25,6 +25,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.Closeable
@@ -38,6 +39,7 @@ import kotlin.concurrent.thread
 
 @RunWith(AndroidJUnit4::class)
 class RecorderDeviceTest {
+    @get:Rule val restorePreferences = com.dialbird.app.ui.RestoreDialbirdPreferencesRule()
     private val instrument = InstrumentationRegistry.getInstrumentation()
     private val context: Context get() = instrument.targetContext
 
@@ -85,6 +87,12 @@ class RecorderDeviceTest {
         val live = Recording(channelId = source, sourceId = source, channelTitle = "Test sports", groupKey = "Sports",
             feedKey = source, title = "Live test", startMs = now, endMs = now + 120_000)
         val scheduled = mutableListOf<Recording>()
+        context.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("mod_iptv_live", true)
+            .putBoolean("mod_dvr", true)
+            .putBoolean("modules_configured", true)
+            .commit()
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         var testFailure: Throwable? = null
         val hadExactAccessBefore = RecordingScheduler.hasExactAccess(context)

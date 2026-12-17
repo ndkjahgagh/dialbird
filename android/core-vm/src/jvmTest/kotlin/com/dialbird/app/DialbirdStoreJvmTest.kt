@@ -1047,7 +1047,13 @@ class DialbirdStoreJvmTest {
             }
             store.changeParentRules(ParentRules(enabled = true, unlocked = true, groups = setOf("RestrictedGroup")))
             store.lockParentalControls()
-            withTimeout(10_000) { store.uiState.first { !it.singlePlayer.isSinglePlayerOpen && it.guidePreviewChannelId == null } }
+            withTimeout(10_000) {
+                store.uiState.first {
+                    !it.singlePlayer.isSinglePlayerOpen &&
+                        it.guidePreviewChannelId == null &&
+                        it.allEnabledChannels.any { c -> c.channelId == "ch-allowed" }
+                }
+            }
             assertNull(engine.slots.value[0])
 
             // 2. Allowed channel under locked Parental Controls STILL resumes preview on explicit user close.

@@ -299,6 +299,8 @@ jobs:
           adb shell settings put global transition_animation_scale 0 || true
           adb shell settings put global animator_duration_scale 0 || true
           adb shell wm dismiss-keyguard || true
+          adb shell wm size 1920x1080 || true
+          adb shell wm density 320 || true
 
       - name: Run connectedDebugAndroidTest
         run: ./gradlew --no-daemon --max-workers=2 --stacktrace :app:connectedDebugAndroidTest
