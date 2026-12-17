@@ -1148,13 +1148,14 @@ class DialbirdStoreJvmTest {
             store.onForegroundStart()
             store.setPreviewInGuide(true)
 
+            val nowSec = System.currentTimeMillis() / 1000L
             db.epgProgramDao().insertBatch(
                 listOf(
                     EpgProgramEntity(
                         sourceId = "src-1",
                         tvgIdLower = "espn.us",
-                        startEpochSec = 1_000_000L,
-                        endEpochSec = 2_000_000L,
+                        startEpochSec = nowSec - 600L,
+                        endEpochSec = nowSec + 3_600L,
                         title = "SportsCenter",
                     ),
                 ),
