@@ -66,12 +66,12 @@ jobs:
           python3 -B -m unittest discover -s windows/scripts -p 'test_verify_windows_lgpl_release.py'
           python3 -B windows/scripts/verify_windows_lgpl_release.py --verify-local --allow-missing-dll
 
-      - name: All 8 module unit tests, 4 module lints, debug APK, R8, and instrumented-test compile
+      - name: All 8 module unit tests and 4 module lints
         run: |
           if ! command -v xvfb-run >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y xvfb
           fi
-          xvfb-run -a ./gradlew --stacktrace --continue \
+          xvfb-run -a -s "-screen 0 1920x1080x24" ./gradlew --no-daemon --max-workers=2 --stacktrace --continue \
             :core-model:jvmTest \
             :core-player-api:jvmTest \
             :core-data:jvmTest \
@@ -83,7 +83,11 @@ jobs:
             :core-data:lintDebug \
             :core-vm:lintDebug \
             :shared-ui:lintDebug \
-            :app:lintRelease \
+            :app:lintRelease
+
+      - name: Debug APK, R8 release minification, and instrumented-test compile
+        run: |
+          ./gradlew --no-daemon --max-workers=2 --stacktrace \
             :app:assembleDebug \
             :app:compileDebugAndroidTestKotlin \
             :app:minifyReleaseWithR8

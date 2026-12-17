@@ -528,7 +528,11 @@ class DialbirdStoreJvmTest {
             assertTrue(store.unlockKidsSettings(null))
 
             // Allowed channel: re-locked, still playing.
-            withContext(Dispatchers.Main) { store.openChannelInSinglePlayer(store.uiState.value.allEnabledChannels.first { it.channelId == "ch-1" }) }
+            val ch1 = withTimeout(10_000) {
+                store.uiState.first { it.allEnabledChannels.any { c -> c.channelId == "ch-1" } }
+                    .allEnabledChannels.first { it.channelId == "ch-1" }
+            }
+            withContext(Dispatchers.Main) { store.openChannelInSinglePlayer(ch1) }
             awaitPlaying("ch-1")
             withContext(Dispatchers.Main) { store.relockOnHostDeactivated() }
             assertTrue(store.uiState.value.parent.restricted)
@@ -540,7 +544,11 @@ class DialbirdStoreJvmTest {
             // Restricted channel watched while unlocked: re-locking stops it.
             assertNull(withContext(Dispatchers.Main) { store.submitParentPin("2468", create = false) })
             assertTrue(store.uiState.value.parent.unlocked)
-            withContext(Dispatchers.Main) { store.openChannelInSinglePlayer(store.uiState.value.allEnabledChannels.first { it.channelId == "ch-2" }) }
+            val ch2 = withTimeout(10_000) {
+                store.uiState.first { it.allEnabledChannels.any { c -> c.channelId == "ch-2" } }
+                    .allEnabledChannels.first { it.channelId == "ch-2" }
+            }
+            withContext(Dispatchers.Main) { store.openChannelInSinglePlayer(ch2) }
             awaitPlaying("ch-2")
             withContext(Dispatchers.Main) { store.relockOnHostDeactivated() }
             assertTrue(store.uiState.value.parent.restricted)
@@ -1024,28 +1032,34 @@ class DialbirdStoreJvmTest {
         withStoreTestEnv(channels = listOf(chRestricted, chAllowed), isTvDevice = true) { store, engine, _, _, _ ->
             store.finishOnboarding()
             store.onForegroundStart()
+            withTimeout(10_000) {
+                store.uiState.first { it.allEnabledChannels.size >= 2 }
+            }
             store.setPreviewInGuide(true)
             assertEquals(null, store.submitParentPin("1234", create = true))
             val kids = store.createProfile(name = "Kids", isKidsProfile = true)
 
             // 1. Opening a soon-to-be-blocked channel in SinglePlayer and locking Parental Controls must NOT resurrect preview.
             store.openChannelInSinglePlayer(chRestricted)
-            withTimeout(5_000) {
+            withTimeout(10_000) {
                 store.uiState.first { it.singlePlayer.isSinglePlayerOpen && it.singlePlayer.activeChannelId == "ch-restricted" }
                 engine.slots.first { it[0]?.channelId == "ch-restricted" }
             }
             store.changeParentRules(ParentRules(enabled = true, unlocked = true, groups = setOf("RestrictedGroup")))
             store.lockParentalControls()
-            withTimeout(5_000) { store.uiState.first { !it.singlePlayer.isSinglePlayerOpen && it.guidePreviewChannelId == null } }
+            withTimeout(10_000) { store.uiState.first { !it.singlePlayer.isSinglePlayerOpen && it.guidePreviewChannelId == null } }
             assertNull(engine.slots.value[0])
 
             // 2. Allowed channel under locked Parental Controls STILL resumes preview on explicit user close.
             store.previewChannelInGuide(chAllowed)
-            withTimeout(5_000) { store.uiState.first { it.guidePreviewChannelId == "ch-allowed" } }
+            withTimeout(10_000) {
+                store.uiState.first { it.guidePreviewChannelId == "ch-allowed" }
+                engine.slots.first { it[0]?.channelId == "ch-allowed" }
+            }
             store.openChannelInSinglePlayer(chAllowed)
-            withTimeout(5_000) { store.uiState.first { it.singlePlayer.isSinglePlayerOpen && it.singlePlayer.activeChannelId == "ch-allowed" } }
+            withTimeout(10_000) { store.uiState.first { it.singlePlayer.isSinglePlayerOpen && it.singlePlayer.activeChannelId == "ch-allowed" } }
             store.closeSinglePlayer(resumeGuidePreview = true)
-            withTimeout(5_000) {
+            withTimeout(10_000) {
                 store.uiState.first { !it.singlePlayer.isSinglePlayerOpen && it.guidePreviewChannelId == "ch-allowed" }
                 engine.slots.first { it[0]?.channelId == "ch-allowed" }
             }

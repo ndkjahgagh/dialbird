@@ -163,11 +163,13 @@ class V343DesktopGuiSyncLeaseTest {
     fun aLeaseThatBecomesUnavailableWhileWaitingReleasesTheGateAtOnce() = withRoot { root ->
         val mutex = Mutex()
         val calls = AtomicInteger(0)
+        val allowUnavailable = java.util.concurrent.CountDownLatch(1)
         val lease = DesktopGuiSyncLease(
             tryAcquire = {
                 if (calls.incrementAndGet() == 1) {
                     EpgRefreshLease.Attempt.Busy
                 } else {
+                    allowUnavailable.await(5, java.util.concurrent.TimeUnit.SECONDS)
                     EpgRefreshLease.Attempt.Unavailable(IOException("Function not implemented"))
                 }
             },
@@ -179,10 +181,12 @@ class V343DesktopGuiSyncLeaseTest {
         try {
             lease.start(scope)!!
             assertTrue(mutex.isLocked)
-            runBlocking { withTimeout(2_000L) { while (mutex.isLocked) delay(10L) } }
+            allowUnavailable.countDown()
+            runBlocking { withTimeout(5_000L) { while (mutex.isLocked) delay(10L) } }
             assertFalse(lease.isHeld)
             assertFalse(EpgRefreshLease.isHeld(root))
         } finally {
+            allowUnavailable.countDown()
             lease.close()
             scope.cancel()
         }

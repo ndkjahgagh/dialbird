@@ -291,19 +291,17 @@ class V355StoreRemediationTest {
             store.startLanOnboarding()
             assertTrue(awaitCondition { store.uiState.value.lanSetup.isActive })
             store.lockKidsSettings()
-            assertTrue(awaitCondition { !store.uiState.value.lanSetup.isActive })
+            assertTrue(awaitCondition { !store.uiState.value.lanSetup.isActive && stopCalls.get() >= 1 })
 
             store.startLanOnboarding()
             assertTrue(awaitCondition { store.uiState.value.lanSetup.isActive })
             store.relockOnHostDeactivated()
-            assertTrue(awaitCondition { !store.uiState.value.lanSetup.isActive })
+            assertTrue(awaitCondition { !store.uiState.value.lanSetup.isActive && stopCalls.get() >= 2 })
 
             store.startLanOnboarding()
             assertTrue(awaitCondition { store.uiState.value.lanSetup.isActive })
             store.relockForPictureInPicture()
-            assertTrue(awaitCondition { !store.uiState.value.lanSetup.isActive })
-
-            assertTrue(awaitCondition { stopCalls.get() >= 3 })
+            assertTrue(awaitCondition { !store.uiState.value.lanSetup.isActive && stopCalls.get() >= 3 })
         }
     }
 

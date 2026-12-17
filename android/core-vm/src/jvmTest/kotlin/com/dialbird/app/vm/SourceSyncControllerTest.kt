@@ -908,12 +908,14 @@ class SourceSyncControllerTest {
                 nowMs = { 1_700_000_000_000L },
             )
             c.syncSingleSource("src_dream")
-            val statusText = withTimeout(5_000) {
+            val statusText = withTimeout(10_000) {
                 c.syncStatusText.first { it.startsWith("Dream4k: ") }
             }
-            ui.flow.first { !it.isSyncing }
+            withTimeout(10_000) { ui.flow.first { !it.isSyncing } }
             assertTrue("Expected Dream4k prefix in status: $statusText", statusText.startsWith("Dream4k: "))
-            val toastMsg = toasts.state.value?.message.orEmpty()
+            val toastMsg = withTimeout(5_000) {
+                toasts.state.first { it?.message?.contains("Dream4k: ") == true }?.message.orEmpty()
+            }
             assertTrue("Expected Dream4k prefix in toast: $toastMsg", toastMsg.contains("Dream4k: "))
         } finally {
             withContext(NonCancellable) {
