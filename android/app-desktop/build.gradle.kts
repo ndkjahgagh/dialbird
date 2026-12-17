@@ -372,12 +372,16 @@ fun generateLinuxNativeInventoryJson(
     stagedDir: File,
     outputFile: File,
     packageVersion: String,
+    releaseChannelUrl: String = "https://gitlab.com/dialbird-app/dialbird/-/releases",
+    sourceArchivePattern: String? = null,
 ) {
     val sonameRegex = Regex("""\(SONAME\).*?\[([^\]]+)]""")
     val stagedSoFiles = stagedDir.listFiles { f ->
         f.isFile && f.name.contains(".so") && !Files.isSymbolicLink(f.toPath())
     }?.sortedBy { it.name }.orEmpty()
     val arch = System.getProperty("os.arch")?.trim()?.ifEmpty { "x86_64" } ?: "x86_64"
+    val archivePattern = sourceArchivePattern?.takeIf { it.isNotBlank() }
+        ?: "DialbirdDesktop-{version}-linux-$arch-lgpl-sources.tar.gz"
     val noticesJson = commonDesktopLicenseFiles.sorted().joinToString(",\n") { "    ${jsonStringLiteral(it)}" }
     val libsJson = stagedSoFiles.joinToString(",\n") { libFile ->
         val readelfLines = runBoundedToolOutput(listOf("readelf", "-d", libFile.absolutePath))
@@ -394,11 +398,11 @@ fun generateLinuxNativeInventoryJson(
     }
     val json = buildString {
         append("{\n")
-        append("  \"release_channel_url\": \"https://gitlab.com/dialbird-app/dialbird/-/releases\",\n")
+        append("  \"release_channel_url\": ").append(jsonStringLiteral(releaseChannelUrl)).append(",\n")
         append("  \"package_version\": ").append(jsonStringLiteral(packageVersion)).append(",\n")
         append("  \"platform\": \"linux\",\n")
         append("  \"arch\": ").append(jsonStringLiteral(arch)).append(",\n")
-        append("  \"companion_source_archive_pattern\": \"DialbirdDesktop-{version}-linux-").append(arch).append("-lgpl-sources.tar.gz\",\n")
+        append("  \"companion_source_archive_pattern\": ").append(jsonStringLiteral(archivePattern)).append(",\n")
         append("  \"notices\": [\n").append(noticesJson).append("\n  ],\n")
         append("  \"native_libraries\": [\n").append(libsJson).append("\n  ]\n")
         append("}\n")
@@ -407,7 +411,10 @@ fun generateLinuxNativeInventoryJson(
     outputFile.writeText(json, Charsets.UTF_8)
 }
 
-fun rewriteStagedNoticesForLinux(noticesFile: File) {
+fun rewriteStagedNoticesForLinux(
+    noticesFile: File,
+    releaseChannelUrl: String = "https://gitlab.com/dialbird-app/dialbird/-/releases",
+) {
     if (!noticesFile.isFile) return
     val text = noticesFile.readText(Charsets.UTF_8)
     val startMarker = "Windows libmpv-2.dll - exact versions and corresponding source"
@@ -427,7 +434,7 @@ fun rewriteStagedNoticesForLinux(noticesFile: File) {
           records the exact SHA-256 digests and filenames for every bundled Linux
           native shared library in this build.
         - Corresponding source information and release artifacts are published on
-          https://gitlab.com/dialbird-app/dialbird/-/releases.
+          $releaseChannelUrl.
         - Because libmpv.so.2 is loaded dynamically via JNA from lib/app/resources/ at runtime
           (not statically linked into the application), users may inspect or replace
           libmpv.so.2 with a modified ABI-compatible x86_64 LGPL build.
@@ -819,8 +826,17 @@ fun finalizeStagedLinuxMpvDir(dir: File) {
     runLinuxNativeClosure("--verify", dir.absolutePath)
 }
 
+val linuxReleaseChannelUrl = providers.gradleProperty("dialbird.linux.releaseChannelUrl")
+    .orNull?.trim()?.ifEmpty { null }
+    ?: "https://gitlab.com/dialbird-app/dialbird/-/releases"
+val linuxSourceArchivePattern = providers.gradleProperty("dialbird.linux.sourceArchivePattern")
+    .orNull?.trim()?.ifEmpty { null }
+
 val stagePackagedMpvResources by tasks.registering(Sync::class) {
     dependsOn(verifyLgplMpvPreflight, verifyDesktopLicenses)
+    inputs.property("packageVersion", desktopPackageVersion)
+    inputs.property("linuxReleaseChannelUrl", linuxReleaseChannelUrl)
+    inputs.property("linuxSourceArchivePattern", linuxSourceArchivePattern ?: "")
     val os = org.gradle.internal.os.OperatingSystem.current()
     val osSubdir = when {
         os.isWindows -> "windows"
@@ -833,6 +849,11 @@ val stagePackagedMpvResources by tasks.registering(Sync::class) {
         from(file("src/main/resources/licenses/$windowsNativeInventoryFileName")) {
             into("licenses")
         }
+    } else if (os.isLinux) {
+        from(file("src/main/resources/licenses")) {
+            include("LINUX-NATIVE-SOURCE-OFFER.txt")
+            into("licenses")
+        }
     }
     doLast {
         val osLicDir = File(destinationDir, "licenses")
@@ -842,6 +863,8 @@ val stagePackagedMpvResources by tasks.registering(Sync::class) {
                 stagedDir = destinationDir,
                 outputFile = File(osLicDir, linuxNativeInventoryFileName),
                 packageVersion = desktopPackageVersion,
+                releaseChannelUrl = linuxReleaseChannelUrl,
+                sourceArchivePattern = linuxSourceArchivePattern,
             )
         }
         verifyStagedOsLicenses(
@@ -855,6 +878,7 @@ val stagePackagedMpvResources by tasks.registering(Sync::class) {
 
 val stagePackagedLicenseResources by tasks.registering(Sync::class) {
     dependsOn(verifyDesktopLicenses)
+    inputs.property("linuxReleaseChannelUrl", linuxReleaseChannelUrl)
     into(layout.buildDirectory.dir("desktop-app-resources/common/licenses"))
     from(file("src/main/resources/licenses")) {
         include(commonDesktopLicenseFiles)
@@ -862,7 +886,7 @@ val stagePackagedLicenseResources by tasks.registering(Sync::class) {
     }
     doLast {
         if (org.gradle.internal.os.OperatingSystem.current().isLinux) {
-            rewriteStagedNoticesForLinux(File(destinationDir, "THIRD-PARTY-NOTICES.txt"))
+            rewriteStagedNoticesForLinux(File(destinationDir, "THIRD-PARTY-NOTICES.txt"), linuxReleaseChannelUrl)
         }
         for (req in commonDesktopLicenseFiles) {
             val staged = File(destinationDir, req)
@@ -881,6 +905,9 @@ val stagePackagedLicenseResources by tasks.registering(Sync::class) {
 
 val stageDesktopJpackageInput by tasks.registering(Sync::class) {
     dependsOn(tasks.named("jar"), ":dvr-agent:jar", verifyLgplMpvPreflight, verifyDesktopLicenses, verifyDesktopBundledAssets)
+    inputs.property("packageVersion", desktopPackageVersion)
+    inputs.property("linuxReleaseChannelUrl", linuxReleaseChannelUrl)
+    inputs.property("linuxSourceArchivePattern", linuxSourceArchivePattern ?: "")
     into(layout.buildDirectory.dir("jpackage-input"))
     from(tasks.named("jar"))
     from(configurations.runtimeClasspath)
@@ -901,11 +928,13 @@ val stageDesktopJpackageInput by tasks.registering(Sync::class) {
         val stagedLicDir = File(destinationDir, "licenses")
         if (os.isLinux) {
             finalizeStagedLinuxMpvDir(destinationDir)
-            rewriteStagedNoticesForLinux(File(stagedLicDir, "THIRD-PARTY-NOTICES.txt"))
+            rewriteStagedNoticesForLinux(File(stagedLicDir, "THIRD-PARTY-NOTICES.txt"), linuxReleaseChannelUrl)
             generateLinuxNativeInventoryJson(
                 stagedDir = destinationDir,
                 outputFile = File(stagedLicDir, linuxNativeInventoryFileName),
                 packageVersion = desktopPackageVersion,
+                releaseChannelUrl = linuxReleaseChannelUrl,
+                sourceArchivePattern = linuxSourceArchivePattern,
             )
         }
         verifyStagedOsLicenses(
