@@ -1952,15 +1952,19 @@ class V340RemediationCoreVmTest {
             )
             assertEquals(2, createdStore.uiState.value.vodWatchlist.size)
 
-            // Locking Plex Home hides Plex watchlist entries on reload/profile sync while keeping Jellyfin
-            secretStore.setPlexConfig(secretStore.getPlexConfig()!!.copy(homeSessionLocked = true))
-            createdStore.mutableUiState.update { it.copy(plex = it.plex.copy(homeSessionLocked = true)) }
-            createdStore.toggleVodWatchlist(
-                itemId = "vod-9",
-                itemKind = "iptv_movie",
-                sourceId = "src-1",
-                title = "IPTV Movie",
-            )
+            // Locking Plex Home hides Plex watchlist entries on reload/profile sync while keeping Jellyfin.
+            // Bump plexSessionGen on testDispatcher so any in-flight startup initializeFromStore() cannot overwrite the lock.
+            withContext(testDispatcher) {
+                createdStore.plexController.plexSessionGen.incrementAndGet()
+                secretStore.setPlexConfig(secretStore.getPlexConfig()!!.copy(homeSessionLocked = true))
+                createdStore.mutableUiState.update { it.copy(plex = it.plex.copy(homeSessionLocked = true)) }
+                createdStore.toggleVodWatchlist(
+                    itemId = "vod-9",
+                    itemKind = "iptv_movie",
+                    sourceId = "src-1",
+                    title = "IPTV Movie",
+                )
+            }
             assertFalse(createdStore.uiState.value.vodWatchlist.any { it.sourceId == "plex" })
             assertTrue(createdStore.uiState.value.vodWatchlist.any { it.sourceId == "jellyfin" })
 
