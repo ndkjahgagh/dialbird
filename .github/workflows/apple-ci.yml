@@ -4,7 +4,17 @@ name: Apple Multiplatform CI & TestFlight
 on:
   push:
     branches: ["main"]
-    tags: ["v*"]
+    paths:
+      - "apple/**"
+      - "android/core-model/**"
+      - "android/core-player-api/**"
+      - "android/core-data/**"
+      - "android/core-vm/**"
+      - "android/gradle/**"
+      - "android/build.gradle.kts"
+      - "android/settings.gradle.kts"
+      - "android/gradle.properties"
+      - ".github/workflows/apple-ci.yml"
   pull_request:
     paths:
       - "apple/**"
@@ -29,6 +39,15 @@ on:
       native_materials_sha256:
         description: "SHA-256 of the native materials ZIP"
         required: false
+      runner:
+        description: "GitHub-hosted macOS runner label"
+        type: choice
+        required: false
+        default: "macos-15"
+        options:
+          - macos-15
+          - macos-26
+          - macos-latest
 
 concurrency:
   group: apple-ci-${{ github.workflow }}-${{ github.ref }}
@@ -39,7 +58,7 @@ permissions:
 
 jobs:
   apple-core-and-xcode-test:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 45
 
     steps:
@@ -158,7 +177,7 @@ jobs:
 
   testflight-release:
     needs: apple-core-and-xcode-test
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 45
     if: github.event_name == 'workflow_dispatch' && inputs.release_testflight == 'true'
 
