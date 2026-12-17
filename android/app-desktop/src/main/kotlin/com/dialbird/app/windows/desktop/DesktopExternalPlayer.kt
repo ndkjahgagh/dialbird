@@ -98,7 +98,12 @@ object DesktopExternalPlayer {
      * (`mpv.anything.exe`) are never launched.
      */
     fun kindFor(file: File, os: DesktopOs = detectDesktopOs()): Kind? {
-        val name = file.name.lowercase(Locale.ROOT)
+        val rawName = if (os == DesktopOs.WINDOWS) {
+            file.path.substringAfterLast('/').substringAfterLast('\\')
+        } else {
+            file.name
+        }
+        val name = rawName.lowercase(Locale.ROOT)
         return when (os) {
             DesktopOs.WINDOWS -> when (name) {
                 in WINDOWS_MPV_EXES -> Kind.MPV

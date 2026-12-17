@@ -720,6 +720,7 @@ class V343ProfileSecurityTest {
         assertTrue(store.switchProfile("prof_mom", pinInput = "2222"))
         withTimeout(10_000) {
             store.uiState.first { it.singlePlayer.isSinglePlayerOpen && it.singlePlayer.activeChannelId == "ch-b" }
+            while (f.engine.openedChannelIds.isEmpty()) delay(20)
         }
         assertEquals(listOf("ch-b"), f.engine.openedChannelIds.toList())
         withTimeout(10_000) { while (f.platform.cacheLoads.get() == 0) delay(20) }

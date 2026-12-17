@@ -154,7 +154,7 @@ class DesktopPlatformPaths internal constructor(
         /** Rejects Windows ANSI-mangled paths containing replacement '?' characters. */
         fun isValidCliDataDirArg(raw: String): Boolean {
             val trimmed = raw.trim()
-            if (trimmed.isEmpty()) return false
+            if (trimmed.isEmpty() || '\u0000' in trimmed) return false
             if (Platform.isWindows() && '?' in trimmed) return false
             return true
         }

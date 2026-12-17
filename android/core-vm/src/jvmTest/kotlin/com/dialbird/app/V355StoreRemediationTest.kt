@@ -303,7 +303,7 @@ class V355StoreRemediationTest {
             store.relockForPictureInPicture()
             assertTrue(awaitCondition { !store.uiState.value.lanSetup.isActive })
 
-            assertTrue(stopCalls.get() >= 3)
+            assertTrue(awaitCondition { stopCalls.get() >= 3 })
         }
     }
 

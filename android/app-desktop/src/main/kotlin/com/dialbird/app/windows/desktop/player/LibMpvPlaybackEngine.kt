@@ -90,6 +90,7 @@ class LibMpvPlaybackEngine(
 
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
+    private val shutdownLock = Any()
 
     /** Test-only hook invoked before libmpv is loaded/created, used to simulate native load or init failures. */
     @Volatile
@@ -383,11 +384,13 @@ class LibMpvPlaybackEngine(
 
     /** Final process-exit teardown: releases all slots and permanently closes monitors, HDR controller, and scopes. */
     fun shutdown() {
-        if (!engineReleased.compareAndSet(false, true)) return
-        hotplugMonitor.close()
-        releaseAllSlotsAndTransientResources()
-        displayHdrController.close()
-        engineScope.cancel()
+        synchronized(shutdownLock) {
+            if (!engineReleased.compareAndSet(false, true)) return
+            hotplugMonitor.close()
+            releaseAllSlotsAndTransientResources()
+            displayHdrController.close()
+            engineScope.cancel()
+        }
         listeners.forEach {
             runCatching { it.onPoolChanged() }
             runCatching { it.onPlaybackActivityChanged() }

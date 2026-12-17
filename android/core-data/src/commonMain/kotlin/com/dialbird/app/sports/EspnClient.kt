@@ -74,10 +74,12 @@ class EspnClient(
         val consecutiveFailures: Int,
         val blockedUntilMs: Long,
         val lastStatusCode: Int,
+        val epoch: Long = 0L,
     )
 
     private val requestSlots = Semaphore(4)
     private val cacheLock = SynchronizedObject()
+    private var nextBackoffEpoch: Long = 0L
     private val scoreboardCache = HashMap<String, CachedDay>()
     private val teamScheduleCache = HashMap<String, CachedDay>()
     private val standingsCache = HashMap<String, CachedStandings>()
@@ -119,8 +121,10 @@ class EspnClient(
         if (isBlocked()) return null
 
         return try {
+            var epochBeforeFetch = 0L
             val text = requestSlots.withPermit {
                 if (isBlocked()) return@withPermit null
+                epochBeforeFetch = synchronized(cacheLock) { backoffByBucket[bucketKey]?.epoch ?: 0L }
                 val fetcher = textFetcher
                 if (fetcher != null) {
                     fetcher.invoke(url)
@@ -139,7 +143,11 @@ class EspnClient(
                 }
             } ?: return null
             synchronized(cacheLock) {
-                backoffByBucket.remove(bucketKey)
+                val cur = backoffByBucket[bucketKey]
+                // Never let an older concurrent sibling request wipe a fresher 403/429 backoff recorded mid-flight.
+                if (cur != null && cur.epoch == epochBeforeFetch) {
+                    backoffByBucket.remove(bucketKey)
+                }
             }
             text
         } catch (c: CancellationException) {
@@ -161,6 +169,7 @@ class EspnClient(
                             consecutiveFailures = nextCount,
                             blockedUntilMs = failNow + expMs + jitter,
                             lastStatusCode = code,
+                            epoch = ++nextBackoffEpoch,
                         )
                     }
                 }

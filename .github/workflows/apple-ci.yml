@@ -39,7 +39,7 @@ permissions:
 
 jobs:
   apple-core-and-xcode-test:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 45
 
     steps:
@@ -158,7 +158,7 @@ jobs:
 
   testflight-release:
     needs: apple-core-and-xcode-test
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 45
     if: github.event_name == 'workflow_dispatch' && inputs.release_testflight == 'true'
 

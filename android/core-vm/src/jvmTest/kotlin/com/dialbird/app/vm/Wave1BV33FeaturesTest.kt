@@ -551,6 +551,7 @@ class Wave1BV33FeaturesTest {
                         it.singlePlayer.isCatchupPlayback &&
                         !it.singlePlayer.isLiveStream
                 }
+                while (h.fakeEngine.openedCalls.isEmpty()) kotlinx.coroutines.delay(20)
             }
             val opened = h.fakeEngine.openedCalls.lastOrNull()
             assertNotNull(opened)

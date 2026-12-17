@@ -871,11 +871,12 @@ class V340RemediationCoreVmTest {
                     ),
                 )
             }
+            val parental = ParentalControls(prefs)
             val createdStore = DialbirdStore(
                 httpClient = offlineHttp,
                 parentScope = parentScope,
                 prefs = prefs,
-                parental = ParentalControls(prefs),
+                parental = parental,
                 secretStore = secretStore,
                 dbProvider = { db },
                 playbackEngine = FakePlaybackEngine(),
@@ -888,9 +889,10 @@ class V340RemediationCoreVmTest {
                 createdStore.uiState.first { it.visibleChannels.any { ch -> ch.channelId == "ch-1" } }
             }
 
-            // A) isMutationRestricted blocks channel override mutators
+            // A) isMutationRestricted blocks channel override mutators (persist via ParentalControls so init cannot reset it)
+            parental.setPin("1234")
             createdStore.mutableUiState.update { cur ->
-                cur.copy(parent = cur.parent.copy(enabled = true, unlocked = false))
+                cur.copy(parent = parental.rules(unlocked = false))
             }
             createdStore.setChannelDecoderOverride("ch-1", VideoDecoderMode.SOFTWARE)
             createdStore.setChannelEpgOffset("ch-1", 60)
@@ -926,8 +928,9 @@ class V340RemediationCoreVmTest {
             assertEquals("MediaBrowser Token=\"jf-secret-token\"", castReq.headers["Authorization"])
 
             // C) Backup restore with resetChannelPrefIds records UserSync deletion tombstones
+            parental.disable()
             createdStore.mutableUiState.update { cur ->
-                cur.copy(parent = cur.parent.copy(enabled = false, unlocked = true))
+                cur.copy(parent = parental.rules(unlocked = true))
             }
             val resetBackupJson = """
                 {
@@ -1950,6 +1953,7 @@ class V340RemediationCoreVmTest {
             assertEquals(2, createdStore.uiState.value.vodWatchlist.size)
 
             // Locking Plex Home hides Plex watchlist entries on reload/profile sync while keeping Jellyfin
+            secretStore.setPlexConfig(secretStore.getPlexConfig()!!.copy(homeSessionLocked = true))
             createdStore.mutableUiState.update { it.copy(plex = it.plex.copy(homeSessionLocked = true)) }
             createdStore.toggleVodWatchlist(
                 itemId = "vod-9",
@@ -1974,6 +1978,7 @@ class V340RemediationCoreVmTest {
             )
 
             // 2. VodDownloadController.upsertPlexSmartRule(enabled = true) triggers evaluatePlexSmartRules
+            secretStore.setPlexConfig(secretStore.getPlexConfig()!!.copy(homeSessionLocked = false))
             val payloadBytes = "SMART_RULE_EPISODE_PAYLOAD".encodeToByteArray()
             val mockOkClient = IptvHttpClient.createGuardedClient(
                 upstreamDns = object : Dns {

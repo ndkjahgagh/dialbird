@@ -106,8 +106,14 @@ class AuditRemediationDesktopAgentTest {
         val buf = java.io.ByteArrayOutputStream()
         try {
             System.setOut(java.io.PrintStream(buf, true, "UTF-8"))
-            val code = DvrAgentRunner.runCli(arrayOf("--probe", "--data-dir", "C:\\bad?path"))
+            val invalidArg = if (com.dialbird.app.data.desktop.detectDesktopOs() == com.dialbird.app.data.desktop.DesktopOs.WINDOWS) {
+                "C:\\bad?path"
+            } else {
+                "bad\u0000path"
+            }
+            val code = DvrAgentRunner.runCli(arrayOf("--probe", "--data-dir", invalidArg))
             assertEquals(2, code)
+            assertEquals(2, DvrAgentRunner.runCli(arrayOf("--probe", "--data-dir", "bad\u0000path")))
         } finally {
             System.setOut(prevOut)
         }

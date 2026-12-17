@@ -67,23 +67,26 @@ jobs:
           python3 -B windows/scripts/verify_windows_lgpl_release.py --verify-local --allow-missing-dll
 
       - name: All 8 module unit tests, 4 module lints, debug APK, R8, and instrumented-test compile
-        run: >-
-          ./gradlew --stacktrace --continue
-          :core-model:jvmTest
-          :core-player-api:jvmTest
-          :core-data:jvmTest
-          :core-vm:jvmTest
-          :shared-ui:jvmTest
-          :dvr-agent:test
-          :app-desktop:test
-          :app:testReleaseUnitTest
-          :core-data:lintDebug
-          :core-vm:lintDebug
-          :shared-ui:lintDebug
-          :app:lintRelease
-          :app:assembleDebug
-          :app:compileDebugAndroidTestKotlin
-          :app:minifyReleaseWithR8
+        run: |
+          if ! command -v xvfb-run >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y xvfb
+          fi
+          xvfb-run -a ./gradlew --stacktrace --continue \
+            :core-model:jvmTest \
+            :core-player-api:jvmTest \
+            :core-data:jvmTest \
+            :core-vm:jvmTest \
+            :shared-ui:jvmTest \
+            :dvr-agent:test \
+            :app-desktop:test \
+            :app:testReleaseUnitTest \
+            :core-data:lintDebug \
+            :core-vm:lintDebug \
+            :shared-ui:lintDebug \
+            :app:lintRelease \
+            :app:assembleDebug \
+            :app:compileDebugAndroidTestKotlin \
+            :app:minifyReleaseWithR8
 
       - name: Post-build native ELF GPL-marker & APK packaging scan
         working-directory: .

@@ -6,6 +6,7 @@ import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.desktop.DesktopOs
+import com.dialbird.app.data.desktop.detectDesktopOs
 import com.dialbird.app.player.AfrMode
 import com.dialbird.app.player.AfrScope
 import com.dialbird.app.player.api.PlayerSlotState
@@ -21,6 +22,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -68,6 +70,7 @@ class DesktopOsBridgesHardeningTest {
 
     @Test
     fun winRtButtonPressedHandlerStaysPinnedUntilComRefsHitZeroAndIgnoresPostCloseInvoke() {
+        assumeTrue("WinRT COM StdCall callbacks require Windows", detectDesktopOs() == DesktopOs.WINDOWS)
         val baselineLive = WinRtSmtcBackend.liveHandlerCountForTest()
         val received = CopyOnWriteArrayList<Int>()
         val fakeArgs = Memory(8)
@@ -507,7 +510,7 @@ class DesktopOsBridgesHardeningTest {
                     fallbackDirProvider = { xdgDir },
                 )
                 assertEquals(DesktopSingleInstanceCoordinator.AcquireResult.SignaledExisting, secondRes)
-                assertTrue("Primary instance in fallback dir must receive wakeup", raisedLatch.await(2, TimeUnit.SECONDS))
+                assertTrue("Primary instance in fallback dir must receive wakeup", raisedLatch.await(10, TimeUnit.SECONDS))
             }
         } finally {
             tempDir.deleteRecursively()

@@ -1,5 +1,7 @@
 package com.dialbird.app.windows.agent
 
+import com.dialbird.app.data.desktop.DesktopOs
+import com.dialbird.app.data.desktop.detectDesktopOs
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,12 +15,13 @@ class WindowsPlatformPathsTest {
         val tempDir = Files.createTempDirectory("dialbird-win-paths-").toFile()
         try {
             val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+            val expectedSuffix = if (detectDesktopOs() == DesktopOs.WINDOWS) "dpapi.json" else "vault.json"
             assertFalse(paths.isPackaged)
             assertEquals(tempDir.absoluteFile, paths.rootDir)
             assertEquals(tempDir.resolve("dialbird.db").absoluteFile, paths.databaseFile)
             assertEquals(tempDir.resolve("prefs.json").absoluteFile, paths.prefsFile)
-            assertEquals(tempDir.resolve("secrets.dpapi.json").absoluteFile, paths.secretsFile)
-            assertEquals(tempDir.resolve("tls-keys.dpapi.json").absoluteFile, paths.tlsKeysFile)
+            assertEquals(tempDir.resolve("secrets.$expectedSuffix").absoluteFile, paths.secretsFile)
+            assertEquals(tempDir.resolve("tls-keys.$expectedSuffix").absoluteFile, paths.tlsKeysFile)
             assertTrue(paths.recordingsDir.isDirectory)
             assertTrue(paths.cacheDir.isDirectory)
             assertTrue(paths.backupsDir.isDirectory)

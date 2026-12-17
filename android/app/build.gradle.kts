@@ -462,8 +462,14 @@ val verifyReleaseBuildConfig = tasks.register("verifyReleaseBuildConfig") {
 // must run for contributors and CI without access to the private upload keystore.
 fun isShippingTaskPrefix(taskName: String): Boolean =
     taskName.startsWith("assemble") ||
-        taskName.startsWith("package") ||
-        taskName.startsWith("bundle") ||
+        (taskName.startsWith("package") && !taskName.endsWith("Resources") && !taskName.endsWith("Assets")) ||
+        (
+            taskName.startsWith("bundle") &&
+                !taskName.endsWith("ClassesToCompileJar") &&
+                !taskName.endsWith("ClassesToRuntimeJar") &&
+                !taskName.endsWith("LocalLintAar") &&
+                !taskName.endsWith("Resources")
+        ) ||
         taskName.startsWith("sign") ||
         taskName.startsWith("validateSigning") ||
         taskName.startsWith("publish")
