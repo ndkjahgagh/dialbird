@@ -388,7 +388,7 @@ class DvrExecutorAndSchedulerRegressionTest {
             ex.sendResponseHeaders(200, 0)
             runCatching {
                 ex.responseBody.use { out ->
-                    repeat(15) {
+                    repeat(60) {
                         out.write(tsBlock)
                         out.flush()
                         Thread.sleep(100L)
@@ -443,7 +443,7 @@ class DvrExecutorAndSchedulerRegressionTest {
                     feedKey = "nas_ch",
                     title = "NAS Fallback Show",
                     startMs = now - 500L,
-                    endMs = now + 1_200L,
+                    endMs = now + 4_500L,
                     status = Recording.SCHEDULED,
                 ),
             )
@@ -478,7 +478,7 @@ class DvrExecutorAndSchedulerRegressionTest {
             ex.sendResponseHeaders(200, 0)
             runCatching {
                 ex.responseBody.use { out ->
-                    repeat(15) {
+                    repeat(60) {
                         out.write(tsBlock)
                         out.flush()
                         Thread.sleep(100L)

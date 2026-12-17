@@ -303,7 +303,11 @@ jobs:
           adb shell wm density 320 || true
 
       - name: Run connectedDebugAndroidTest
-        run: ./gradlew --no-daemon --max-workers=2 --stacktrace :app:connectedDebugAndroidTest
+        run: |
+          ./gradlew --no-daemon --max-workers=2 :app:installDebug
+          adb shell appops set com.dialbird.app SCHEDULE_EXACT_ALARM allow || true
+          adb shell pm grant com.dialbird.app android.permission.POST_NOTIFICATIONS || true
+          ./gradlew --no-daemon --max-workers=2 --stacktrace :app:connectedDebugAndroidTest
 
       - name: Verify non-empty instrumentation test results
         working-directory: .
