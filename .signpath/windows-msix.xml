@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <!--
+    SignPath Artifact Configuration for Dialbird Windows x64 MSIX installer.
+    Signs the packaged MSIX archive with SignPath Foundation's Authenticode certificate.
+    Upload or paste this configuration into SignPath under slug: windows-msix
+  -->
+  <zip-file>
+    <appx-file path="DialbirdDesktop-*-windows-x86_64.msix">
+      <authenticode-sign />
+    </appx-file>
+  </zip-file>
+</artifact-configuration>

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <!--
+    SignPath Artifact Configuration for Dialbird Windows x64 Portable ZIP.
+    Signs DialbirdDesktop.exe and dialbird-dvr-agent.exe inside the archive while
+    leaving dynamically loaded LGPL libmpv-2.dll and the trimmed JDK runtime untouched.
+    Upload or paste this configuration into SignPath under slug: windows-portable-zip
+  -->
+  <zip-file>
+    <zip-file path="DialbirdDesktop-*-windows-x86_64-portable.zip">
+      <pe-file path="DialbirdDesktop/DialbirdDesktop.exe">
+        <authenticode-sign />
+      </pe-file>
+      <pe-file path="DialbirdDesktop/dialbird-dvr-agent.exe">
+        <authenticode-sign />
+      </pe-file>
+    </zip-file>
+  </zip-file>
+</artifact-configuration>

@@ -17,6 +17,9 @@
     </a>
     <img src="https://img.shields.io/badge/Languages-7%20(incl.%20Arabic%20RTL)-2563eb?style=flat-square" alt="7 Languages including Arabic RTL" />
     <img src="https://img.shields.io/badge/Media%20Engine-Media3%20%2B%20LGPL%20libmpv-16a34a?style=flat-square" alt="Media3 + LGPL libmpv" />
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/License-Apache--2.0-0ea5e9?style=flat-square" alt="Apache-2.0 License" />
+    </a>
   </p>
   <p>
     <a href="#screenshots">Screenshots</a> ·
@@ -30,7 +33,7 @@
 
 ---
 
-**Dialbird** (`com.dialbird.app`) is a 100% standalone Live TV, EPG, Sports Hub, Multi-View, and DVR player built with **Kotlin Multiplatform**, **Jetpack Compose / Compose Multiplatform**, **SwiftUI**, **Room (`v13`)**, **Media3 ExoPlayer (`1.11.1`)**, and **LGPL `libmpv` (`0.41.0`) + FFmpeg**.
+**Dialbird** (`com.dialbird.app`) is a 100% standalone Live TV, EPG, Sports Hub, Multi-View, and DVR player built with **Kotlin Multiplatform**, **Jetpack Compose / Compose Multiplatform**, **SwiftUI**, **Room (`v14`)**, **Media3 ExoPlayer (`1.11.1`)**, and **LGPL `libmpv` (`0.41.0`) + FFmpeg**.
 
 > [!NOTE]
 > **Bring Your Own Playlist:** Dialbird is a standalone media player only. It does **not** supply, bundle, host, or link to any TV channels, playlists, or video streams. Connect your own legally authorized sources directly on the device: **M3U / M3U8 + XMLTV**, **Xtream Codes**, **Stalker Portal**, a local **HDHomeRun OTA network tuner**, a self-hosted **[Dispatcharr](docs/DISPATCHARR.md)** server, or your own **Plex** / **Jellyfin** media libraries — or explore the interface right away with the built-in **Demo Mode**.
@@ -210,8 +213,17 @@ Dialbird `v3.5.6` builds as `com.dialbird.app` with `versionCode = 356`, `minSdk
 | **Windows MSIX** | `windows/dist/DialbirdDesktop.msix` | Store-ready / code-signable Windows MSIX installer |
 | **Linux Packages** | `dist/linux/dialbird-desktop_3.5.6-1_amd64.deb`, `.rpm`, `-portable.tar.gz` | Ubuntu 22.04+ / Debian, Fedora / RHEL, and portable Linux x64 packages |
 
+---
+
+## License & Code Signing
+
+- **License:** Dialbird is licensed under the [Apache License, Version 2.0](LICENSE). Dynamically loaded `libmpv` and companion media libraries remain under their respective LGPL-2.1+ / LGPL-3.0+ licenses with corresponding source archives published alongside every Windows and Linux release.
+- **Code Signing Policy:** Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). Official Windows releases are built transparently on GitHub Actions ([`windows-signpath-release.yml`](.github/workflows/windows-signpath-release.yml)) and governed by [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md).
+
 ### Documentation
 
+- [LICENSE](LICENSE) — Apache License 2.0
+- [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) — Windows code signing & provenance policy (SignPath Foundation)
 - [CHANGELOG.md](CHANGELOG.md) — full version history & `v3.5.6` release notes
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module map and system architecture
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — local builds, signing, and verification steps
