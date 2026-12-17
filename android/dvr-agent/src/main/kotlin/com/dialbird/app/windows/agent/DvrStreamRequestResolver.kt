@@ -13,8 +13,10 @@ import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.recording.CaptureError
 import com.dialbird.app.recording.LiveCapture
+import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDetailCodes
+import com.dialbird.app.recording.forSource
 import com.dialbird.app.vm.ExternalProfilePolicy
 import com.dialbird.app.vm.ProfileController
 import java.util.Locale
@@ -38,19 +40,19 @@ internal class DvrStreamRequestResolver(
 
     suspend fun resolveMatchedChannel(rec: Recording, db: DialbirdDatabase): ChannelEntity? {
         db.channelDao().getById(rec.channelId)?.let { return it }
-        val enabled = db.channelDao().getAllEnabledChannels()
-        if (enabled.isEmpty()) return null
+        // Opt #2: check indexed canonicalKey in SQL before falling back to full enabled-channel title scan.
         val feed = rec.feedKey.trim()
         if (feed.isNotEmpty()) {
-            enabled.firstOrNull { it.canonicalKey == feed }?.let { return it }
+            db.channelDao().getFirstEnabledByCanonicalKey(feed)?.let { return it }
         }
         val title = rec.channelTitle.trim()
-        if (title.isNotEmpty()) {
-            enabled.firstOrNull { it.title.trim().equals(title, ignoreCase = true) }?.let { return it }
-            val normTarget = normalizeChannelTitle(title)
-            if (normTarget.isNotEmpty()) {
-                enabled.firstOrNull { normalizeChannelTitle(it.title) == normTarget }?.let { return it }
-            }
+        if (title.isEmpty()) return null
+        val enabled = db.channelDao().getAllEnabledChannels()
+        if (enabled.isEmpty()) return null
+        enabled.firstOrNull { it.title.trim().equals(title, ignoreCase = true) }?.let { return it }
+        val normTarget = normalizeChannelTitle(title)
+        if (normTarget.isNotEmpty()) {
+            enabled.firstOrNull { normalizeChannelTitle(it.title) == normTarget }?.let { return it }
         }
         return null
     }
@@ -116,16 +118,12 @@ internal class DvrStreamRequestResolver(
             }
         }
         if (channel.canonicalKey.isNotBlank()) {
-            val candidateIds = db.channelDao().getDedupRowsForEnabledSources()
-                .asSequence()
-                .filter {
-                    it.channelId !in seenPeerIds &&
-                        it.canonicalKey == channel.canonicalKey &&
-                        it.sourceId != channel.sourceId
-                }
-                .map { it.channelId }
-                .take(16)
-                .toList()
+            // Opt #2: select backup peer IDs via indexed SQL query instead of loading all 50k DedupRows.
+            val candidateIds = db.channelDao().getBackupCandidateIdsByCanonicalKey(
+                canonicalKey = channel.canonicalKey,
+                excludeSourceId = channel.sourceId,
+                limit = 16,
+            ).filter { it !in seenPeerIds }
             if (candidateIds.isNotEmpty()) {
                 val candidatesById = db.channelDao().getByIds(candidateIds).associateBy { it.channelId }
                 var addedCross = 0
@@ -144,6 +142,11 @@ internal class DvrStreamRequestResolver(
             }
         }
 
+        // H06: track sourceId per failover candidate and enforce target account quota before opening cross-source backups.
+        val accountGroups = com.dialbird.app.player.MultiViewBudgetPolicy.groupAccounts(enabledSources) { srcId ->
+            secretsForSource(srcId)
+        }
+        val (primaryAccount, _) = com.dialbird.app.recording.ProviderQuota.forSource(effectiveSourceId, enabledSources, accountGroups)
         val failoverSpecs = LiveCapture.buildOrderedDvrFailoverSpecs(
             primaryChannel = channel,
             primarySource = source,
@@ -155,15 +158,57 @@ internal class DvrStreamRequestResolver(
             allowLoopbackStreams = allowLoopbackStreams,
             primaryDnsIndex = 0,
         )
+        val peerUrlToSourceId = HashMap<String, String>()
+        for ((peerCh, peerSrc) in peers) {
+            val peerSecrets = secretsForSource(peerCh.sourceId)
+            val peerReq = StreamUrlResolver.resolveLivePlaybackAtDnsIndex(
+                channel = peerCh,
+                source = peerSrc,
+                secrets = peerSecrets,
+                globalDefaultUserAgent = defaultUa,
+                backupDnsIndex = 0,
+            )
+            peerUrlToSourceId[peerReq.url] = peerCh.sourceId
+        }
         val failoverQueue = ArrayDeque(failoverSpecs)
         val seenUrls = HashSet<String>().apply { add(primary.url) }
         val backupProvider: () -> ResolvedPlaybackRequest? = provider@{
             synchronized(failoverQueue) {
                 while (failoverQueue.isNotEmpty()) {
                     val next = failoverQueue.removeFirst()
-                    if (seenUrls.add(next.url)) {
-                        return@provider next
+                    if (!seenUrls.add(next.url)) continue
+                    val targetSourceId = peerUrlToSourceId[next.url] ?: effectiveSourceId
+                    if (targetSourceId != effectiveSourceId) {
+                        val (targetAccount, targetLimit) = com.dialbird.app.recording.ProviderQuota.forSource(
+                            targetSourceId,
+                            enabledSources,
+                            accountGroups,
+                        )
+                        if (targetAccount != primaryAccount && targetLimit > 0) {
+                            val nowMs = System.currentTimeMillis()
+                            val activeOnTarget = kotlinx.coroutines.runBlocking {
+                                db.recordingDao().pending().count { other ->
+                                    other.id != rec.id &&
+                                        other.startMs <= nowMs && other.endMs > nowMs &&
+                                        ProviderQuota.forSource(
+                                            other.sourceId,
+                                            enabledSources,
+                                            accountGroups,
+                                        ).component1() == targetAccount
+                                }
+                            }
+                            if (activeOnTarget >= targetLimit) {
+                                // Target backup account is saturated; skip without exceeding provider connection limit.
+                                continue
+                            }
+                        }
+                        runCatching {
+                            kotlinx.coroutines.runBlocking {
+                                db.recordingDao().updateActiveSourceId(rec.id, targetSourceId)
+                            }
+                        }
                     }
+                    return@provider next
                 }
                 null
             }

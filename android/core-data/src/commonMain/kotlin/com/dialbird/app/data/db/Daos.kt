@@ -225,6 +225,25 @@ interface ChannelDao {
     )
     suspend fun getDedupRowsForEnabledSources(): List<DedupRow>
 
+    // Opt #2: indexed SQL lookup for DVR channel matching and backup failover candidates (avoids 50k-row full scan).
+    @Query(
+        "SELECT c.* FROM channels c INNER JOIN playlist_sources s ON c.sourceId = s.id " +
+            "WHERE s.enabled = 1 AND c.canonicalKey = :canonicalKey " +
+            "ORDER BY s.priority ASC, c.sortOrder ASC LIMIT 1"
+    )
+    suspend fun getFirstEnabledByCanonicalKey(canonicalKey: String): ChannelEntity?
+
+    @Query(
+        "SELECT c.channelId FROM channels c INNER JOIN playlist_sources s ON c.sourceId = s.id " +
+            "WHERE s.enabled = 1 AND c.canonicalKey = :canonicalKey AND c.sourceId != :excludeSourceId " +
+            "ORDER BY s.priority ASC, c.sortOrder ASC LIMIT :limit"
+    )
+    suspend fun getBackupCandidateIdsByCanonicalKey(
+        canonicalKey: String,
+        excludeSourceId: String,
+        limit: Int = 16,
+    ): List<String>
+
     @Query("SELECT channelId FROM channels WHERE sourceId = :sourceId")
     suspend fun getChannelIdsForSource(sourceId: String): List<String>
 
@@ -972,10 +991,10 @@ interface EpgProgramDao {
     @Query(
         "INSERT INTO epg_programs (" +
             "sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
-            "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey" +
+            "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey, catchupId" +
             ") SELECT " +
             ":liveSourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
-            "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey " +
+            "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey, catchupId " +
             "FROM epg_programs_staging WHERE sourceId = :stagingSourceId"
     )
     suspend fun copyStagingProgramsToLive(stagingSourceId: String, liveSourceId: String)

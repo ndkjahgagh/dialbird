@@ -121,6 +121,10 @@ data class CompanionRecordingDto(
     val appliedTrims: List<CompanionRecordingDto> = emptyList(),
     /** D-45: [com.dialbird.app.recording.RecordingDetailCodes] value; clients localize it when [detail] is blank. */
     val detailCode: String? = null,
+    /** H14 / M10: multi-part count, failover count, and serialized SCTE-35 ad markers for Apple clients. */
+    val failoverCount: Int = 0,
+    val partCount: Int = 1,
+    val adMarkersJson: String? = null,
 )
 
 @Serializable

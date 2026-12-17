@@ -988,13 +988,62 @@ object WindowsRecordingStorage {
         return "${base}_${shortId}.ts"
     }
 
-    private fun findPlayableHlsPlaylist(dir: File): File? {
-        val m3u8 = dir.listFiles { f -> f.isFile && f.extension.equals("m3u8", ignoreCase = true) && isUnlinkedEntry(f) }
-            .orEmpty()
-            .firstOrNull { f ->
-                f.length() > 0L && runCatching { f.readText().contains("#EXTINF") }.getOrDefault(false)
+    private val MASTER_URI_ATTR_RE = Regex("""URI="([^"]+)"""")
+
+    private fun isValidMasterHlsPlaylist(dir: File, master: File): Boolean {
+        if (!master.isFile || master.length() <= 0L || !isUnlinkedEntry(master)) return false
+        val text = runCatching { master.readText() }.getOrNull() ?: return false
+        if (!text.contains("#EXT-X-STREAM-INF")) return false
+        val dirCanonical = runCatching { dir.canonicalFile }.getOrNull() ?: return false
+        val childUris = LinkedHashSet<String>()
+        val lines = text.lineSequence().map { it.trim() }.toList()
+        var expectVariantUri = false
+        for (line in lines) {
+            if (line.isEmpty()) continue
+            if (line.startsWith("#")) {
+                if (line.startsWith("#EXT-X-STREAM-INF")) {
+                    expectVariantUri = true
+                }
+                if (line.startsWith("#EXT-X-MEDIA")) {
+                    MASTER_URI_ATTR_RE.find(line)?.groupValues?.getOrNull(1)?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let { childUris.add(it) }
+                }
+            } else if (expectVariantUri) {
+                childUris.add(line)
+                expectVariantUri = false
             }
-        return m3u8
+        }
+        if (childUris.isEmpty()) return false
+        for (rawUri in childUris) {
+            if (rawUri.contains("://") || rawUri.startsWith("/") || rawUri.contains("..")) return false
+            val child = runCatching { File(dir, rawUri).canonicalFile }.getOrNull() ?: return false
+            if (child.parentFile != dirCanonical && !child.path.startsWith(dirCanonical.path + File.separator)) return false
+            if (!child.isFile || child.length() <= 0L || !isUnlinkedEntry(child)) return false
+            val childText = runCatching { child.readText() }.getOrNull() ?: return false
+            if (!childText.contains("#EXTINF")) return false
+        }
+        return true
+    }
+
+    private fun findPlayableHlsPlaylist(dir: File): File? {
+        val playlists = dir.listFiles { f -> f.isFile && f.extension.equals("m3u8", ignoreCase = true) && isUnlinkedEntry(f) }
+            .orEmpty()
+            .sortedWith(naturalFileComparator)
+        if (playlists.isEmpty()) return null
+        // H04: prefer recorder-generated master index.m3u8 (connecting dual-track video + audio) when valid.
+        val preferredMaster = playlists.firstOrNull { it.name.equals("index.m3u8", ignoreCase = true) && isValidMasterHlsPlaylist(dir, it) }
+            ?: playlists.firstOrNull { isValidMasterHlsPlaylist(dir, it) }
+        if (preferredMaster != null) return preferredMaster
+        // Preserve single-track / index.m3u8 media-playlist fallback.
+        val indexMedia = playlists.firstOrNull { f ->
+            f.name.equals("index.m3u8", ignoreCase = true) && f.length() > 0L &&
+                runCatching { f.readText().contains("#EXTINF") }.getOrDefault(false)
+        }
+        if (indexMedia != null) return indexMedia
+        return playlists.firstOrNull { f ->
+            f.length() > 0L && runCatching { f.readText().contains("#EXTINF") }.getOrDefault(false)
+        }
     }
 
     private fun isMediaByteFile(file: File): Boolean =

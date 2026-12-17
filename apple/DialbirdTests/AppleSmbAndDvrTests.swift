@@ -857,4 +857,32 @@ final class AppleSmbAndDvrTests: XCTestCase {
             23
         )
     }
+
+    func testLoopbackProxyVerificationAndCompanionMetadataDecoding() throws {
+        // H12: arbitrary loopback URLs must NEVER be treated as registered app-owned proxy handles.
+        let arbitrary = try XCTUnwrap(URL(string: "http://127.0.0.1:8080/stream/rec-1/0"))
+        XCTAssertFalse(CompanionLoopbackStreamProxy.shared.isRegisteredLoopbackUrl(arbitrary))
+        XCTAssertFalse(AppleSmbClient.shared.isRegisteredLoopbackUrl(arbitrary))
+
+        // H14: CompanionRecordingItem decodes optional failoverCount, partCount, and adMarkersJson cleanly.
+        let json = """
+        {
+          "id": "rec-h14",
+          "channelId": "ch-1",
+          "sourceId": "src-1",
+          "channelTitle": "Local 11 HD",
+          "title": "Texans Game",
+          "startMs": 1000,
+          "endMs": 4000,
+          "status": "COMPLETE",
+          "failoverCount": 2,
+          "partCount": 3,
+          "adMarkersJson": "[{\\"startMs\\":10000,\\"endMs\\":45000,\\"partIndex\\":0}]"
+        }
+        """
+        let decoded = try JSONDecoder().decode(CompanionRecordingItem.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.failoverCount, 2)
+        XCTAssertEqual(decoded.partCount, 3)
+        XCTAssertEqual(decoded.adMarkersJson?.contains("45000"), true)
+    }
 }

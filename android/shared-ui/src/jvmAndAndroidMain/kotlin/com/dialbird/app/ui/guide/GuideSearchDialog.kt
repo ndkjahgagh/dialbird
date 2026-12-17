@@ -37,6 +37,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.EpgSearchResult
+import com.dialbird.app.LiveNowSearchHit
+import com.dialbird.app.LiveSearchMatchKind
 import com.dialbird.app.MainUiState
 import com.dialbird.app.SavedGuideSearch
 import com.dialbird.app.data.config.StreamUrlResolver
@@ -135,6 +137,13 @@ private fun <T> rememberGuideHits(query: String, scope: Any, search: suspend (St
     return hits
 }
 
+private fun channelQualityBadgeLabel(channel: ChannelEntity): String? = when {
+    channel.heightPx >= 2160 -> "4K"
+    channel.heightPx >= 720 -> "HD"
+    channel.heightPx in 1..719 -> "SD"
+    else -> null
+}
+
 @Composable
 internal fun GuideProgramSearchDialog(
     catalog: MainUiState,
@@ -175,6 +184,10 @@ internal fun GuideProgramSearchDialog(
         (if (preset != null) guideStore.runSavedGuideSearch(owner, preset) else onSearch(it))
             .distinctBy { hit -> hit.channel.channelId to hit.program.startEpochSec }
     }
+    val liveScope = remember(scope, catalog.games, catalog.epgSummaryEpochSec) { Any() }
+    val liveNowHits = rememberGuideHits(term, liveScope) {
+        if (saved != null) emptyList() else guideStore.searchLiveNowMatches(it)
+    }
     val libraryScope = remember(
         scope, catalog.iptvVod, catalog.plex, catalog.jellyfin, catalog.enabledModules,
         catalog.sources, catalog.iptvVodEnabled, libraryEnabled,
@@ -185,15 +198,47 @@ internal fun GuideProgramSearchDialog(
         emptyList()
     }
     var selectedTab by remember(libraryEnabled) { mutableStateOf(GuideSearchTab.CHANNELS) }
-    val channelResults = if ((!tv && saved == null) || (tv && selectedTab == GuideSearchTab.CHANNELS)) channelHits.orEmpty() else emptyList()
-    val results = if (!tv || selectedTab == GuideSearchTab.PROGRAMS) programHits.orEmpty() else emptyList()
+    var userSelectedTabManually by remember(term, scope) { mutableStateOf(false) }
+    LaunchedEffect(tv, term, userSelectedTabManually, selectedTab, channelHits, programHits, liveNowHits) {
+        if (tv &&
+            term.isNotEmpty() &&
+            !userSelectedTabManually &&
+            selectedTab == GuideSearchTab.CHANNELS &&
+            channelHits != null &&
+            channelHits.isEmpty() &&
+            (!liveNowHits.isNullOrEmpty() || !programHits.isNullOrEmpty())
+        ) {
+            selectedTab = GuideSearchTab.PROGRAMS
+        }
+    }
+    val liveNowResults = if (saved == null && (!tv || selectedTab == GuideSearchTab.PROGRAMS)) {
+        liveNowHits.orEmpty().filter { it.matchKind != LiveSearchMatchKind.CHANNEL_NAME }
+    } else {
+        emptyList()
+    }
+    val channelResults = if ((!tv && saved == null) || (tv && selectedTab == GuideSearchTab.CHANNELS)) {
+        channelHits.orEmpty()
+    } else {
+        emptyList()
+    }
+    val results = if (!tv || selectedTab == GuideSearchTab.PROGRAMS) {
+        val raw = programHits.orEmpty()
+        if (liveNowResults.isNotEmpty()) {
+            val liveAirings = liveNowResults.mapNotNull { l -> l.program?.let { l.channel.channelId to it.startEpochSec } }.toHashSet()
+            raw.filterNot { (it.channel.channelId to it.program.startEpochSec) in liveAirings }
+        } else {
+            raw
+        }
+    } else {
+        emptyList()
+    }
     val library = if (selectedTab == GuideSearchTab.LIBRARY) libraryHits.orEmpty() else emptyList()
     val searching = if (!tv) {
-        channelHits == null || programHits == null
+        channelHits == null || programHits == null || liveNowHits == null
     } else {
         when (selectedTab) {
             GuideSearchTab.CHANNELS -> channelHits == null
-            GuideSearchTab.PROGRAMS -> programHits == null
+            GuideSearchTab.PROGRAMS -> programHits == null || liveNowHits == null
             GuideSearchTab.LIBRARY -> libraryHits == null
         }
     }
@@ -201,8 +246,9 @@ internal fun GuideProgramSearchDialog(
     val positions = remember(term, scope) { GuideSearchPositions() }
     val lists = remember(term, scope) { GuideSearchTab.entries.associateWith { LazyListState() } }
     val listState = lists.getValue(selectedTab)
-    val keys = remember(channelResults, results, library) {
-        channelResults.map { "gs_ch_${it.channelId}" } +
+    val keys = remember(liveNowResults, channelResults, results, library) {
+        liveNowResults.map { "gs_live_${it.channel.channelId}" } +
+            channelResults.map { "gs_ch_${it.channelId}" } +
             results.map { "gs_${it.channel.channelId}_${it.program.startEpochSec}" } +
             library.map { it.key }
     }
@@ -334,10 +380,16 @@ internal fun GuideProgramSearchDialog(
                         if (tab == GuideSearchTab.LIBRARY && !libraryEnabled) continue
                         val (label, count) = when (tab) {
                             GuideSearchTab.CHANNELS -> Res.string.nav_channels_short to channelHits?.size
-                            GuideSearchTab.PROGRAMS -> Res.string.browse_matching_shows to programHits?.size
+                            GuideSearchTab.PROGRAMS -> Res.string.browse_matching_shows to (
+                                if (programHits == null && liveNowHits == null) null
+                                else ((programHits?.size ?: 0) + (liveNowHits?.count { l ->
+                                    programHits.orEmpty().none { p -> p.channel.channelId == l.channel.channelId && p.program.startEpochSec == l.program?.startEpochSec }
+                                } ?: 0))
+                            )
                             GuideSearchTab.LIBRARY -> Res.string.nav_on_demand_short to libraryHits?.size
                         }
                         val activate = {
+                            userSelectedTabManually = true
                             selectedTab = tab
                             pending = tab to 0
                         }
@@ -416,6 +468,80 @@ internal fun GuideProgramSearchDialog(
                         },
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        if (liveNowResults.isNotEmpty()) {
+                            item(key = "gs_hdr_live_now") {
+                                Text(
+                                    text = "${stringResource(Res.string.search_live_now_section)} (${liveNowResults.size})",
+                                    color = DialbirdLiveGreen,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            items(liveNowResults, key = { "gs_live_${it.channel.channelId}" }) { hit ->
+                                val ch = hit.channel
+                                val pref = channelPrefs[ch.channelId]
+                                val dispTitle = pref?.customTitle?.takeIf { it.isNotBlank() } ?: ch.title
+                                val numPrefix = ch.channelNumber?.let { "$it · " }.orEmpty()
+                                val qualityTag = channelQualityBadgeLabel(ch)
+                                val prog = hit.program
+                                val headline = hit.verifiedGameLabel.ifBlank { prog?.title.orEmpty() }.ifBlank { dispTitle }
+                                val timeSuffix = prog?.let { p ->
+                                    val range = LocaleFormatters.bidiWrap(
+                                        "${formatEpochClock(p.startEpochSec, activeTimeZone, use24Hour, activeLocale)} – ${formatEpochClock(p.endEpochSec, activeTimeZone, use24Hour, activeLocale)}",
+                                        isRtl,
+                                    )
+                                    " · $range"
+                                }.orEmpty()
+                                val id = "gs_live_${ch.channelId}"
+                                DialbirdDoubleRingCard(
+                                    modifier = rowModifier(id),
+                                    onFocused = { positions.focused(selectedTab, keys, id) },
+                                    onClick = { onSelectChannel(ch) },
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        ChannelBadgeOrLogo(ch, size = 34.dp)
+                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                Text(
+                                                    text = "$numPrefix$dispTitle",
+                                                    color = DialbirdWhite,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false),
+                                                )
+                                                if (qualityTag != null) {
+                                                    DialbirdMetadataTag(qualityTag, DialbirdAccentText)
+                                                }
+                                                DialbirdMetadataTag(stringResource(Res.string.common_live), DialbirdLiveGreen)
+                                                if (hit.isVerifiedLiveGame) {
+                                                    DialbirdMetadataTag(stringResource(Res.string.search_verified_game_badge), DialbirdGold)
+                                                }
+                                            }
+                                            Text(
+                                                text = "$headline$timeSuffix",
+                                                color = DialbirdTextMuted,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        if (onJumpToGuideChannel != null) {
+                                            DialbirdActionPill(
+                                                label = stringResource(Res.string.nav_guide_short),
+                                                maxLines = 1,
+                                                onClick = { onJumpToGuideChannel(ch) },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if (channelResults.isNotEmpty()) {
                             if (!tv) item(key = "gs_hdr_channels") {
                                 Text(
@@ -495,14 +621,14 @@ internal fun GuideProgramSearchDialog(
                                 }
                             }
                         }
-                        if (!tv && results.isNotEmpty()) {
+                        if (results.isNotEmpty() && (!tv || liveNowResults.isNotEmpty())) {
                             item(key = "gs_hdr_programs") {
                                 Text(
-                                    text = "${stringResource(Res.string.nav_guide_short)} (${results.size})",
+                                    text = "${stringResource(if (liveNowResults.isNotEmpty()) Res.string.search_upcoming_section else Res.string.nav_guide_short)} (${results.size})",
                                     color = DialbirdAccentText,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(top = if (channelResults.isNotEmpty()) 6.dp else 0.dp),
+                                    modifier = Modifier.padding(top = if (channelResults.isNotEmpty() || liveNowResults.isNotEmpty()) 6.dp else 0.dp),
                                 )
                             }
                         }

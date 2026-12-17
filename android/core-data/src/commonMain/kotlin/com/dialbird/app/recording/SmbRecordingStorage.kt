@@ -99,7 +99,11 @@ object SmbRecordingStorage : SmbRecordingStorageBase() {
     private val DISALLOWED_FILENAME_CHAR_RE = Regex("""[^A-Za-z0-9._\- ()]+""")
     private val MULTI_UNDERSCORE_RE = Regex("""_+""")
 
-    private val transport: SmbPlatformTransport by lazy { defaultSmbPlatformTransport() }
+    private val defaultTransport: SmbPlatformTransport by lazy { defaultSmbPlatformTransport() }
+    @kotlin.concurrent.Volatile
+    internal var testTransportOverride: SmbPlatformTransport? = null
+    private val transport: SmbPlatformTransport
+        get() = testTransportOverride ?: defaultTransport
 
     /**
      * Computes a deterministic identifier for an SMB server+share target regardless of whether

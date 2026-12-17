@@ -121,6 +121,13 @@ internal class CompanionScheduleHandler(
             WindowsRecordingStorage.localMediaBytes(rec, paths, prefs)
         }
         val ready = localBytes >= Recording.MIN_VALID_TS_BYTES || !rec.smbRelativePath.isNullOrBlank()
+        val resolvedPartCount = if (rec.status == Recording.SCHEDULED) {
+            1
+        } else {
+            val localParts = WindowsRecordingStorage.resolveLocalPlayableFiles(rec, paths, prefs).size
+            val smbPart = if (!rec.smbRelativePath.isNullOrBlank()) 1 else 0
+            (localParts + smbPart).coerceAtLeast(1)
+        }
         return CompanionRecordingDto(
             id = rec.id,
             channelId = rec.channelId,
@@ -140,6 +147,9 @@ internal class CompanionScheduleHandler(
             streamReady = ready,
             appliedTrims = appliedTrims,
             detailCode = rec.detailCode,
+            failoverCount = rec.failoverCount,
+            partCount = resolvedPartCount,
+            adMarkersJson = rec.adMarkersJson,
         )
     }
 
@@ -471,67 +481,82 @@ internal class CompanionScheduleHandler(
         effectivePreMin: Int,
         clampedPost: Int,
     ): ScheduleOutcome = runBlocking {
+        // Opt #6: perform read-only catalog, policy, fallback validation, and vault account grouping
+        // BEFORE acquiring SQLite's IMMEDIATE write lock (already serialized under scheduleLock).
+        val matchedChannel = resolveCompanionChannel(db, body)
+        val access = loadPolicy(db)
+        if (!access.canScheduleAllowedChannel || !access.allowsChannel(matchedChannel) ||
+            (fallbackUrl != null && access.hasChannelRestrictions)
+        ) {
+            return@runBlocking ScheduleOutcome.Error(403, "Scheduling access denied")
+        }
+        val resolvedChannelId = matchedChannel?.channelId ?: body.channelId
+        val resolvedSourceId = matchedChannel?.sourceId ?: body.sourceId
+        val resolvedFeedKey = matchedChannel?.canonicalKey?.takeIf { it.isNotBlank() } ?: body.feedKey
+        val resolvedGroupKey = if (matchedChannel != null) {
+            db.channelPrefDao().getById(matchedChannel.channelId)
+                ?.customGroup
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: matchedChannel.bucket
+        } else {
+            body.groupKey
+        }
+        val resolvedChannelTitle = body.channelTitle.ifBlank { matchedChannel?.title ?: body.channelId }
+
+        val sourceRow = db.playlistSourceDao().getById(resolvedSourceId)
+        if (sourceRow != null && !sourceRow.enabled) {
+            return@runBlocking ScheduleOutcome.Conflict("Playlist source is disabled", DvrScheduleErrorReason.SOURCE_DISABLED)
+        }
+        // H05: reject unmatched schedules that have neither a resolved enabled catalog channel nor a validated fallback URL
+        // before modifying neighboring schedules or creating OS tasks.
+        if (matchedChannel == null && fallbackUrl == null) {
+            return@runBlocking ScheduleOutcome.Conflict(
+                "Channel not found in desktop catalog; sync sources before scheduling",
+            )
+        }
+
+        // VP0-03: restrict companion streamUrl fallback strictly to an enabled source's configured origin.
+        val validatedFallback = if (fallbackUrl != null) {
+            val sourceSecrets = sourceRow?.let { creds.getSecrets(it.id) } ?: SourceSecrets()
+            when (
+                val verdict = CompanionStreamFallbackPolicy.validateFallbackUrl(
+                    rawUrl = fallbackUrl,
+                    source = sourceRow,
+                    secrets = sourceSecrets,
+                    allowLoopback = allowLoopback,
+                )
+            ) {
+                is CompanionStreamFallbackPolicy.ValidationResult.Allowed -> verdict
+                is CompanionStreamFallbackPolicy.ValidationResult.Rejected -> {
+                    return@runBlocking if (verdict.httpStatus == 409) {
+                        ScheduleOutcome.Conflict(verdict.message, verdict.scheduleReason)
+                    } else {
+                        ScheduleOutcome.Error(verdict.httpStatus, verdict.message, verdict.scheduleReason)
+                    }
+                }
+            }
+        } else {
+            null
+        }
+
+        val enabledSources = db.playlistSourceDao().getEnabled()
+        val groups = MultiViewBudgetPolicy.groupAccounts(enabledSources) { srcId ->
+            creds.getSecrets(srcId)
+        }
+        val (account, accountLimit) = ProviderQuota.forSource(resolvedSourceId, enabledSources, groups)
+
         try {
             db.runInWriteTransaction {
                 fun failTx(abortOutcome: ScheduleOutcome): Nothing {
                     throw AbortScheduleTxException(abortOutcome)
                 }
 
-                val matchedChannel = resolveCompanionChannel(db, body)
-                val access = loadPolicy(db)
-                if (!access.canScheduleAllowedChannel || !access.allowsChannel(matchedChannel) ||
-                    (fallbackUrl != null && access.hasChannelRestrictions)
-                ) {
-                    failTx(ScheduleOutcome.Error(403, "Scheduling access denied"))
-                }
-                val resolvedChannelId = matchedChannel?.channelId ?: body.channelId
-                val resolvedSourceId = matchedChannel?.sourceId ?: body.sourceId
-                val resolvedFeedKey = matchedChannel?.canonicalKey?.takeIf { it.isNotBlank() } ?: body.feedKey
-                val resolvedGroupKey = if (matchedChannel != null) {
-                    db.channelPrefDao().getById(matchedChannel.channelId)
-                        ?.customGroup
-                        ?.trim()
-                        ?.takeIf { it.isNotEmpty() }
-                        ?: matchedChannel.bucket
-                } else {
-                    body.groupKey
-                }
-                val resolvedChannelTitle = body.channelTitle.ifBlank { matchedChannel?.title ?: body.channelId }
-
-                val sourceRow = db.playlistSourceDao().getById(resolvedSourceId)
-                if (sourceRow != null && !sourceRow.enabled) {
+                // Revalidate source enabled state inside the write tx against concurrent source disable/delete.
+                val liveSourceRow = db.playlistSourceDao().getById(resolvedSourceId)
+                if (liveSourceRow != null && !liveSourceRow.enabled) {
                     failTx(ScheduleOutcome.Conflict("Playlist source is disabled", DvrScheduleErrorReason.SOURCE_DISABLED))
                 }
-
-                // VP0-03: restrict companion streamUrl fallback strictly to an enabled source's configured origin.
-                val validatedFallback = if (fallbackUrl != null) {
-                    val sourceSecrets = sourceRow?.let { creds.getSecrets(it.id) } ?: SourceSecrets()
-                    when (
-                        val verdict = CompanionStreamFallbackPolicy.validateFallbackUrl(
-                            rawUrl = fallbackUrl,
-                            source = sourceRow,
-                            secrets = sourceSecrets,
-                            allowLoopback = allowLoopback,
-                        )
-                    ) {
-                        is CompanionStreamFallbackPolicy.ValidationResult.Allowed -> verdict
-                        is CompanionStreamFallbackPolicy.ValidationResult.Rejected -> {
-                            if (verdict.httpStatus == 409) {
-                                failTx(ScheduleOutcome.Conflict(verdict.message, verdict.scheduleReason))
-                            } else {
-                                failTx(ScheduleOutcome.Error(verdict.httpStatus, verdict.message, verdict.scheduleReason))
-                            }
-                        }
-                    }
-                } else {
-                    null
-                }
-
-                val enabledSources = db.playlistSourceDao().getEnabled()
-                val groups = MultiViewBudgetPolicy.groupAccounts(enabledSources) { srcId ->
-                    creds.getSecrets(srcId)
-                }
-                val (account, accountLimit) = ProviderQuota.forSource(resolvedSourceId, enabledSources, groups)
 
                 val dao = db.recordingDao()
                 val appliedTrims = ArrayList<AppliedTrimRecord>(body.trims.size)

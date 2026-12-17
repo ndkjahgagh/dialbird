@@ -51,6 +51,7 @@ class EpgProgramEntityEqualityTest {
             normBlob = "news",
             isSpecificMatchup = false,
             feedKey = 42L,
+            catchupId = "cu-1",
         )
         val base = rawBase.withDisplayOffsetSeconds(120L)
 
@@ -70,6 +71,7 @@ class EpgProgramEntityEqualityTest {
             "normBlob" to rawBase.copy(normBlob = "other").withDisplayOffsetSeconds(120L),
             "isSpecificMatchup" to rawBase.copy(isSpecificMatchup = true).withDisplayOffsetSeconds(120L),
             "feedKey" to base.copyPreservingDisplayOffset(feedKey = 99L),
+            "catchupId" to rawBase.copy(catchupId = "cu-2").withDisplayOffsetSeconds(120L),
             "displayOffsetSeconds" to base.withDisplayOffsetSeconds(180L),
         )
         for ((fieldName, mutated) in variants) {

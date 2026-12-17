@@ -605,9 +605,11 @@ class WindowsSavedRecordingPlayer(
         if (!file.exists()) return 0L
         if (file.extension.equals("m3u8", ignoreCase = true)) {
             val parent = file.parentFile ?: return file.length()
-            val segBytes = parent.listFiles { f -> f.isFile && f.extension.equals("ts", ignoreCase = true) }
-                ?.sumOf { it.length() } ?: 0L
-            return file.length() + segBytes
+            // M06: sum TS, fragmented MP4/M4S, and child M3U8 playlists so dual-track & fMP4 growth is detected.
+            val segBytes = parent.listFiles { f ->
+                f.isFile && f.extension.lowercase(java.util.Locale.ROOT) in setOf("ts", "m4s", "mp4", "m3u8")
+            }?.sumOf { it.length() } ?: 0L
+            return segBytes.coerceAtLeast(file.length())
         }
         return file.length()
     }
@@ -645,8 +647,18 @@ class WindowsSavedRecordingPlayer(
                 }
                 // Baseline byte measurement executes strictly on Dispatchers.IO, never the event thread.
                 val baselineBytes = measurePartBytes(currentUri)
-                repeat(20) {
-                    delay(500L)
+                _state.update { it.copy(isBuffering = true, isEnded = false) }
+                var pollAttempt = 0
+                // M06: wait with bounded backoff for as long as the recording is actively growing
+                // instead of prematurely finalizing after 20x500ms (10s) during a transient NAS pause.
+                while (isActive && !released.get() && wantPlay) {
+                    val waitMs = when {
+                        pollAttempt < 6 -> 500L
+                        pollAttempt < 16 -> 1_000L
+                        else -> 2_000L
+                    }
+                    pollAttempt++
+                    delay(waitMs)
                     if (!isActive || released.get() || !wantPlay) return@launch
                     val nextAvailable = synchronized(jobLock) {
                         if (released.get() || openSeq != expectedSeq) null else advancePartLocked()
@@ -664,16 +676,27 @@ class WindowsSavedRecordingPlayer(
                         return@launch
                     }
                     if (!isGrowingProvider()) {
+                        // Recheck tail bytes and parts one final time after capture transitions to terminal status.
+                        val finalNext = synchronized(jobLock) {
+                            if (released.get() || openSeq != expectedSeq) null else advancePartLocked()
+                        }
+                        if (finalNext != null) {
+                            openPart(finalNext, 0L, autoPlay = true)
+                            return@launch
+                        }
+                        if (measurePartBytes(currentUri) > baselineBytes) {
+                            val stillCurrent = synchronized(jobLock) { !released.get() && openSeq == expectedSeq }
+                            if (stillCurrent) {
+                                openPart(partIdxSnapshot, resumePosSnapshot, autoPlay = true)
+                            }
+                            return@launch
+                        }
                         val stillCurrent = synchronized(jobLock) { !released.get() && openSeq == expectedSeq }
                         if (stillCurrent) {
                             _state.update { it.copy(isPlaying = false, isBuffering = false, isEnded = true) }
                         }
                         return@launch
                     }
-                }
-                val stillCurrent = synchronized(jobLock) { !released.get() && openSeq == expectedSeq }
-                if (isActive && stillCurrent) {
-                    _state.update { it.copy(isPlaying = false, isBuffering = false, isEnded = true) }
                 }
             }
         }

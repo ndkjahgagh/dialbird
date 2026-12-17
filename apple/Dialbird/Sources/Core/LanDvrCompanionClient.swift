@@ -53,6 +53,10 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
     var appliedTrims: [CompanionRecordingItem]? = nil
     /// D-45: `RecordingDetailCodes` value; the UI localizes it when `detail` is empty (nil from older companions).
     var detailCode: String? = nil
+    /// H14 / M10: multi-part & commercial-skip metadata (nil/default from older companions).
+    var failoverCount: Int? = nil
+    var partCount: Int? = nil
+    var adMarkersJson: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -73,6 +77,9 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
         case streamReady
         case appliedTrims
         case detailCode
+        case failoverCount
+        case partCount
+        case adMarkersJson
     }
 
     init(
@@ -93,7 +100,10 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
         localBytes: Int64 = 0,
         streamReady: Bool = false,
         appliedTrims: [CompanionRecordingItem]? = nil,
-        detailCode: String? = nil
+        detailCode: String? = nil,
+        failoverCount: Int? = nil,
+        partCount: Int? = nil,
+        adMarkersJson: String? = nil
     ) {
         self.id = id
         self.channelId = channelId
@@ -113,6 +123,9 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
         self.streamReady = streamReady
         self.appliedTrims = appliedTrims
         self.detailCode = detailCode
+        self.failoverCount = failoverCount
+        self.partCount = partCount
+        self.adMarkersJson = adMarkersJson
     }
 
     init(from decoder: Decoder) throws {
@@ -135,6 +148,9 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
         streamReady = try c.decodeIfPresent(Bool.self, forKey: .streamReady) ?? false
         appliedTrims = try c.decodeIfPresent([CompanionRecordingItem].self, forKey: .appliedTrims)
         detailCode = try c.decodeIfPresent(String.self, forKey: .detailCode)
+        failoverCount = try c.decodeIfPresent(Int.self, forKey: .failoverCount)
+        partCount = try c.decodeIfPresent(Int.self, forKey: .partCount)
+        adMarkersJson = try c.decodeIfPresent(String.self, forKey: .adMarkersJson)
     }
 }
 
@@ -1015,6 +1031,20 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
         return "http://127.0.0.1:\(p)/\(key)/stream.ts"
     }
 
+    func isRegisteredLoopbackUrl(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "http", url.host == "127.0.0.1" else { return false }
+        let comps = url.path.split(separator: "/").map(String.init)
+        guard comps.count >= 4 else { return false }
+        let key = "\(comps[0])/\(comps[1])/\(comps[2])"
+        condition.lock()
+        let activePort = port
+        let matches = !isStopped && activePort != 0 && url.port == Int(activePort) &&
+            AppleNetworkAddressPolicy.constantTimeEqual(comps[0], token) &&
+            targets[key] != nil
+        condition.unlock()
+        return matches
+    }
+
     private func removeTrackedConnection(_ connId: ObjectIdentifier) {
         condition.lock()
         activeConnections.removeValue(forKey: connId)
@@ -1113,15 +1143,35 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
             return
         }
         let method = String(requestLine[0]).uppercased()
-        let reqPath = String(requestLine[1]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let pathParts = reqPath.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
-        guard pathParts.count >= 2, AppleNetworkAddressPolicy.constantTimeEqual(pathParts[0], token) else {
+        let rawTarget = String(requestLine[1])
+        let reqPath = rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first
+            .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "/")) } ?? ""
+        let pathParts = reqPath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard pathParts.count >= 4, AppleNetworkAddressPolicy.constantTimeEqual(pathParts[0], token) else {
             conn.send(content: Data("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in
                 conn.cancel()
             })
             return
         }
-        let key = reqPath.replacingOccurrences(of: "/stream.ts", with: "")
+        let key = "\(pathParts[0])/\(pathParts[1])/\(pathParts[2])"
+        let tailSegments = Array(pathParts.dropFirst(3))
+        // H13: validate optional nested HLS child segment/playlist path (reject traversal).
+        let isTopLevel = tailSegments.count == 1 && (tailSegments[0] == "stream.ts" || tailSegments[0] == "stream.m3u8")
+        var nestedRelPath: String? = nil
+        if !isTopLevel {
+            let safe = tailSegments.allSatisfy { seg in
+                !seg.isEmpty && seg != "." && seg != ".." && !seg.contains("\\") &&
+                    !(seg.removingPercentEncoding?.contains("..") ?? true) &&
+                    !(seg.removingPercentEncoding?.contains("\\") ?? true)
+            }
+            guard safe else {
+                conn.send(content: Data("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
+                return
+            }
+            nestedRelPath = tailSegments.joined(separator: "/")
+        }
         condition.lock()
         let stopped = isStopped
         let entry = stopped ? nil : targets[key]
@@ -1144,6 +1194,8 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
             server: entry.server,
             recordingId: entry.recordingId,
             partIndex: entry.partIndex,
+            nestedRelPath: nestedRelPath,
+            localRoutePrefix: "/\(key)/",
             rangeHeader: rangeHeader
         )
     }
@@ -1155,10 +1207,17 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
         server: CompanionServerRecord,
         recordingId: String,
         partIndex: Int,
+        nestedRelPath: String? = nil,
+        localRoutePrefix: String,
         rangeHeader: String?
     ) {
+        let upstreamPath = if let rel = nestedRelPath, !rel.isEmpty {
+            "/api/dvr/recordings/\(recordingId)/stream/\(rel)?part=\(partIndex)"
+        } else {
+            "/api/dvr/recordings/\(recordingId)/stream?part=\(partIndex)"
+        }
         guard let urlHost = LanDvrCompanionClient.validatedLanHostForUrl(server.host),
-              let url = URL(string: "https://\(urlHost):\(server.port)/api/dvr/recordings/\(recordingId)/stream?part=\(partIndex)") else {
+              let url = URL(string: "https://\(urlHost):\(server.port)\(upstreamPath)") else {
             conn.cancel()
             return
         }
@@ -1170,7 +1229,10 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
         }
         let relay = CompanionStreamingRelayDelegate(
             conn: conn,
-            expectedFingerprintHex: server.serverFingerprint
+            expectedFingerprintHex: server.serverFingerprint,
+            recordingId: recordingId,
+            localRoutePrefix: localRoutePrefix,
+            isLikelyPlaylistPath: nestedRelPath?.lowercased().hasSuffix(".m3u8") == true
         )
         condition.lock()
         if isStopped {
@@ -1189,18 +1251,35 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
 }
 
 private final class CompanionStreamingRelayDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private static let maxBufferedPlaylistBytes = 4 * 1024 * 1024
     private let conn: NWConnection
     private let pinDelegate: CompanionPinnedSessionDelegate
+    private let recordingId: String
+    private let localRoutePrefix: String
+    private let isLikelyPlaylistPath: Bool
     private let stateLock = NSLock()
     private weak var session: URLSession?
     private weak var task: URLSessionDataTask?
     private let sendQueue = DispatchQueue(label: "com.dialbird.companion.relay.send")
     private var headersSent = false
+    private var bufferingPlaylist = false
+    private var bufferedStatusCode = 200
+    private var bufferedContentType = "application/vnd.apple.mpegurl; charset=utf-8"
+    private var playlistBuffer = Data()
     private let sendBudget = AppleProxySendBudget()
     private var isCancelled = false
 
-    init(conn: NWConnection, expectedFingerprintHex: String) {
+    init(
+        conn: NWConnection,
+        expectedFingerprintHex: String,
+        recordingId: String,
+        localRoutePrefix: String,
+        isLikelyPlaylistPath: Bool
+    ) {
         self.conn = conn
+        self.recordingId = recordingId
+        self.localRoutePrefix = localRoutePrefix
+        self.isLikelyPlaylistPath = isLikelyPlaylistPath
         self.pinDelegate = CompanionPinnedSessionDelegate(
             expectedFingerprintHex: expectedFingerprintHex,
             allowTrustOnFirstUseProbe: false
@@ -1271,9 +1350,22 @@ private final class CompanionStreamingRelayDelegate: NSObject, URLSessionDataDel
             completionHandler(.cancel)
             return
         }
+        let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? "video/mp2t"
+        let isPlaylist = http.statusCode == 200 &&
+            (contentType.lowercased().contains("mpegurl") || isLikelyPlaylistPath)
+        if isPlaylist {
+            stateLock.lock()
+            bufferingPlaylist = true
+            bufferedStatusCode = http.statusCode
+            bufferedContentType = contentType
+            let cancelled = isCancelled
+            stateLock.unlock()
+            completionHandler(cancelled ? .cancel : .allow)
+            return
+        }
         let reason = HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
         var hdr = "HTTP/1.1 \(http.statusCode) \(reason)\r\n"
-        hdr += "Content-Type: \(http.value(forHTTPHeaderField: "Content-Type") ?? "video/mp2t")\r\n"
+        hdr += "Content-Type: \(contentType)\r\n"
         hdr += "Accept-Ranges: bytes\r\n"
         if http.expectedContentLength >= 0 {
             hdr += "Content-Length: \(http.expectedContentLength)\r\n"
@@ -1298,6 +1390,19 @@ private final class CompanionStreamingRelayDelegate: NSObject, URLSessionDataDel
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard !data.isEmpty else { return }
+        stateLock.lock()
+        let isBuffering = bufferingPlaylist
+        if isBuffering {
+            if playlistBuffer.count + data.count > Self.maxBufferedPlaylistBytes {
+                stateLock.unlock()
+                cancelRelay()
+                return
+            }
+            playlistBuffer.append(data)
+            stateLock.unlock()
+            return
+        }
+        stateLock.unlock()
         guard sendBudget.admit(data.count, suspend: { dataTask.suspend() }) else {
             cancelRelay()
             return
@@ -1316,18 +1421,68 @@ private final class CompanionStreamingRelayDelegate: NSObject, URLSessionDataDel
         }
     }
 
+    private func rewriteCompanionHlsPlaylist(_ text: String) -> String {
+        let encodedId = recordingId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? recordingId
+        let prefixes = [
+            "/api/dvr/recordings/\(encodedId)/stream/",
+            "/api/dvr/recordings/\(recordingId)/stream/"
+        ]
+        func rewriteUri(_ raw: String) -> String {
+            for pfx in prefixes {
+                if raw.hasPrefix(pfx) {
+                    let tail = String(raw.dropFirst(pfx.count))
+                    let relPath = tail.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? tail
+                    return "\(localRoutePrefix)\(relPath)"
+                }
+            }
+            return raw
+        }
+        return text.components(separatedBy: "\n").map { rawLine in
+            let line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+            if line.isEmpty { return rawLine }
+            if line.hasPrefix("#") {
+                guard let range = line.range(of: "URI=\"") else { return line }
+                let after = line[range.upperBound...]
+                guard let endQuote = after.firstIndex(of: "\"") else { return line }
+                let origUri = String(after[..<endQuote])
+                let rewritten = rewriteUri(origUri)
+                return String(line[..<range.upperBound]) + rewritten + String(after[endQuote...])
+            }
+            return rewriteUri(line)
+        }.joined(separator: "\n")
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         stateLock.lock()
         let sentHeaders = headersSent
+        let wasBuffering = bufferingPlaylist
+        let statusCode = bufferedStatusCode
+        let contentType = bufferedContentType
+        let rawPlaylist = playlistBuffer
         let cancelled = isCancelled
         stateLock.unlock()
         guard !cancelled else {
             session.finishTasksAndInvalidate()
             return
         }
-        sendQueue.async { [conn = self.conn] in
+        sendQueue.async { [weak self, conn = self.conn] in
+            guard let self else { return }
             if error != nil && !sentHeaders {
                 conn.send(content: Data("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
+            } else if wasBuffering {
+                let text = String(data: rawPlaylist, encoding: .utf8) ?? ""
+                let rewritten = self.rewriteCompanionHlsPlaylist(text)
+                let bodyData = Data(rewritten.utf8)
+                let reason = HTTPURLResponse.localizedString(forStatusCode: statusCode)
+                var hdr = "HTTP/1.1 \(statusCode) \(reason)\r\n"
+                hdr += "Content-Type: \(contentType)\r\n"
+                hdr += "Content-Length: \(bodyData.count)\r\n"
+                hdr += "Connection: close\r\n\r\n"
+                var full = Data(hdr.utf8)
+                full.append(bodyData)
+                conn.send(content: full, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
                     conn.cancel()
                 })
             } else {

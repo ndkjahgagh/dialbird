@@ -1165,12 +1165,15 @@ private fun SavedPlayerProgressTracker(
             val snap = player.state.value
             if (snap.isPlaying) {
                 multipartTimeline.syncFromPartDurations(snap.partDurationsMs)
-                val partIdx = snap.currentPartIndex.coerceIn(0, (trackedPartCountState.value - 1).coerceAtLeast(0))
+                val partCount = trackedPartCountState.value.coerceAtLeast(1)
+                val partIdx = snap.currentPartIndex.coerceIn(0, (partCount - 1).coerceAtLeast(0))
                 val cumPos = multipartTimeline.cumulativePositionMsOrNull(partIdx, snap.currentPositionMs.coerceAtLeast(0L))
                 if (cumPos == null) {
                     latestAdBreak.value(null)
                 } else {
-                    val match = CommercialSkipMarkers.findActiveBreak(adMarkers, cumPos)
+                    val partStartOffsets = List(partCount) { idx -> multipartTimeline.cumulativePositionMsOrNull(idx, 0L) }
+                    val resolvedMarkers = CommercialSkipMarkers.resolveForTimeline(adMarkers, partStartOffsets)
+                    val match = CommercialSkipMarkers.findActiveBreak(resolvedMarkers, cumPos)
                     if (match != null && commercialSkipMode == CommercialSkipMode.AUTO_SKIP && match.startMs !in skippedBreakStarts) {
                         val target = multipartTimeline.resolvePartAndOffset(match.endMs)
                         if (target != null) {

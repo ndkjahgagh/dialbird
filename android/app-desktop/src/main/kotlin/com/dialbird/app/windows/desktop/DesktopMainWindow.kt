@@ -453,6 +453,29 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
         systemMediaControls.update(primaryWindow, mediaSessionState)
     }
 
+    // M12: track window monitor moves and display-configuration changes so steady-rate AFR re-evaluates on the new display.
+    var displayTopologyRevision by remember { mutableIntStateOf(0) }
+    DisposableEffect(primaryWindow) {
+        val w = primaryWindow ?: return@DisposableEffect onDispose {}
+        val compListener = object : java.awt.event.ComponentAdapter() {
+            override fun componentMoved(e: java.awt.event.ComponentEvent?) {
+                displayTopologyRevision++
+            }
+            override fun componentResized(e: java.awt.event.ComponentEvent?) {
+                displayTopologyRevision++
+            }
+        }
+        val gcListener = java.beans.PropertyChangeListener {
+            displayTopologyRevision++
+        }
+        w.addComponentListener(compListener)
+        w.addPropertyChangeListener("graphicsConfiguration", gcListener)
+        onDispose {
+            w.removeComponentListener(compListener)
+            w.removePropertyChangeListener("graphicsConfiguration", gcListener)
+        }
+    }
+
     // VP1-DSK-17: Require visible, unminimized window before holding a cinema AFR refresh rate.
     val currentAfrRequest by rememberUpdatedState(
         WindowsDisplayAfrManager.AfrUpdateRequest(
@@ -479,6 +502,7 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
                 uiState.catchupDiagnostics.isLoading ||
                 uiState.catchupDiagnostics.report != null,
             window = primaryWindow,
+            displayTopologyRevision = displayTopologyRevision,
         ),
     )
     LaunchedEffect(afrManager) {

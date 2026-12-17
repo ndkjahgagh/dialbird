@@ -137,22 +137,31 @@ internal data class GuideChannelProjection(
     }
 }
 
-private data class GuideProjectionKey(
+private data class GuideBaseProjectionKey(
     val allChannels: List<ChannelEntity>,
     val selectedBucket: String?,
     val unhealthyChannelIds: Set<String>,
     val showUnhealthyFeeds: Boolean,
     val favoriteChannelIds: Set<String>,
     val showFavoritesOnly: Boolean,
+)
+
+private data class GuideReplayProjectionKey(
+    val baseKey: GuideBaseProjectionKey,
     val showReplaysOnly: Boolean,
     val replayEpgInput: Map<String, List<EpgProgramEntity>>?,
     val replayWindowInput: Map<String, List<EpgProgramEntity>>?,
     val replayNowSec: Long,
 )
 
+private data class GuideBaseProjectionState(
+    val projection: GuideChannelProjection,
+    val key: GuideBaseProjectionKey?,
+)
+
 private data class GuideProjectionState(
     val projection: GuideChannelProjection,
-    val key: GuideProjectionKey?,
+    val key: GuideReplayProjectionKey?,
 )
 
 /**
@@ -215,21 +224,16 @@ internal fun mergeChannelEpgPrograms(
 }
 
 /**
- * Pure off-main-thread projection for TV Guide channel filtering, deduplication, and replay-window
- * EPG merging (UI-PB-P2-1).
+ * Opt #7: Time/EPG-independent base channel projection (dedup, bucket, unhealthy, favorites).
+ * Does not re-run on 60s clock ticks or EPG summary refreshes when Replays-Only is active.
  */
-internal fun computeGuideChannelProjection(
+internal fun computeGuideBaseChannelProjection(
     allChannels: List<ChannelEntity>,
     selectedBucket: String?,
     unhealthyChannelIds: Set<String>,
     showUnhealthyFeeds: Boolean,
     favoriteChannelIds: Set<String>,
     showFavoritesOnly: Boolean,
-    showReplaysOnly: Boolean,
-    epgByChannelId: Map<String, List<EpgProgramEntity>>,
-    replayWindowProgramsByChannelId: Map<String, List<EpgProgramEntity>>,
-    nowEpochSec: Long,
-    isCatchupAvailable: (ChannelEntity, EpgProgramEntity, Long) -> Boolean = StreamUrlResolver::isCatchupAvailable,
 ): GuideChannelProjection {
     if (allChannels.isEmpty()) return GuideChannelProjection.EMPTY
     val uniqueChannels = allChannels.distinctBy { it.channelId }
@@ -255,32 +259,81 @@ internal fun computeGuideChannelProjection(
         favs.filterNot { it.channelId in unhealthyChannelIds }
     }
     val baseDisplayedChannels = if (showFavoritesOnly) favoriteChannels else healthyBucketChannels
-    val replayFilterResult = if (!showReplaysOnly) {
-        null
-    } else {
-        val catchupIds = HashSet<String>()
-        for (ch in baseDisplayedChannels) {
-            if (ch.hasCatchup) catchupIds.add(ch.channelId)
-        }
-        val mergedPrograms = mergeChannelEpgPrograms(
-            epgByChannelId = epgByChannelId,
-            replayWindowProgramsByChannelId = replayWindowProgramsByChannelId,
-            channelIds = catchupIds,
-        )
-        ReplayGuideFilterPolicy.filterCatchupChannelsAndPrograms(
-            channels = baseDisplayedChannels,
-            programsByChannelId = mergedPrograms,
-            nowEpochSec = nowEpochSec,
-            isCatchupAvailable = isCatchupAvailable,
-        )
-    }
-    val displayedChannels = replayFilterResult?.channels ?: baseDisplayedChannels
     return GuideChannelProjection(
         offlineCount = offlineCount,
         favoriteChannels = favoriteChannels,
         baseDisplayedChannels = baseDisplayedChannels,
+        replayFilterResult = null,
+        displayedChannels = baseDisplayedChannels,
+    )
+}
+
+/**
+ * Opt #7: Replay-only filter step applied on top of [base] only when [showReplaysOnly] is true.
+ */
+internal fun applyGuideReplayFilter(
+    base: GuideChannelProjection,
+    showReplaysOnly: Boolean,
+    epgByChannelId: Map<String, List<EpgProgramEntity>>,
+    replayWindowProgramsByChannelId: Map<String, List<EpgProgramEntity>>,
+    nowEpochSec: Long,
+    isCatchupAvailable: (ChannelEntity, EpgProgramEntity, Long) -> Boolean = StreamUrlResolver::isCatchupAvailable,
+): GuideChannelProjection {
+    if (!showReplaysOnly || base.baseDisplayedChannels.isEmpty()) return base
+    val catchupIds = HashSet<String>()
+    for (ch in base.baseDisplayedChannels) {
+        if (ch.hasCatchup) catchupIds.add(ch.channelId)
+    }
+    val mergedPrograms = mergeChannelEpgPrograms(
+        epgByChannelId = epgByChannelId,
+        replayWindowProgramsByChannelId = replayWindowProgramsByChannelId,
+        channelIds = catchupIds,
+    )
+    val replayFilterResult = ReplayGuideFilterPolicy.filterCatchupChannelsAndPrograms(
+        channels = base.baseDisplayedChannels,
+        programsByChannelId = mergedPrograms,
+        nowEpochSec = nowEpochSec,
+        isCatchupAvailable = isCatchupAvailable,
+    )
+    return base.copy(
         replayFilterResult = replayFilterResult,
-        displayedChannels = displayedChannels,
+        displayedChannels = replayFilterResult.channels,
+    )
+}
+
+/**
+ * Pure off-main-thread projection for TV Guide channel filtering, deduplication, and replay-window
+ * EPG merging (UI-PB-P2-1). Preserved as a thin wrapper over [computeGuideBaseChannelProjection]
+ * and [applyGuideReplayFilter].
+ */
+internal fun computeGuideChannelProjection(
+    allChannels: List<ChannelEntity>,
+    selectedBucket: String?,
+    unhealthyChannelIds: Set<String>,
+    showUnhealthyFeeds: Boolean,
+    favoriteChannelIds: Set<String>,
+    showFavoritesOnly: Boolean,
+    showReplaysOnly: Boolean,
+    epgByChannelId: Map<String, List<EpgProgramEntity>>,
+    replayWindowProgramsByChannelId: Map<String, List<EpgProgramEntity>>,
+    nowEpochSec: Long,
+    isCatchupAvailable: (ChannelEntity, EpgProgramEntity, Long) -> Boolean = StreamUrlResolver::isCatchupAvailable,
+): GuideChannelProjection {
+    val base = computeGuideBaseChannelProjection(
+        allChannels = allChannels,
+        selectedBucket = selectedBucket,
+        unhealthyChannelIds = unhealthyChannelIds,
+        showUnhealthyFeeds = showUnhealthyFeeds,
+        favoriteChannelIds = favoriteChannelIds,
+        showFavoritesOnly = showFavoritesOnly,
+    )
+    return applyGuideReplayFilter(
+        base = base,
+        showReplaysOnly = showReplaysOnly,
+        epgByChannelId = epgByChannelId,
+        replayWindowProgramsByChannelId = replayWindowProgramsByChannelId,
+        nowEpochSec = nowEpochSec,
+        isCatchupAvailable = isCatchupAvailable,
     )
 }
 
@@ -372,25 +425,59 @@ fun TvGuideScreen(
     val replayNowSec = if (showReplaysOnly) nowSecState.value else 0L
     val replayEpgInput = if (showReplaysOnly) state.epgByChannelId else null
     val replayWindowInput = if (showReplaysOnly) state.replayWindowProgramsByChannelId else null
-    val projectionKey = remember(
+    // Opt #7: Split base channel projection (time/EPG-independent) from replay-only filtering.
+    val baseProjectionKey = remember(
         allChannels,
         state.selectedBucket,
         state.unhealthyChannelIds,
         state.showUnhealthyFeeds,
         state.favoriteChannelIds,
         showFavoritesOnly,
-        showReplaysOnly,
-        replayEpgInput,
-        replayWindowInput,
-        replayNowSec,
     ) {
-        GuideProjectionKey(
+        GuideBaseProjectionKey(
             allChannels = allChannels,
             selectedBucket = state.selectedBucket,
             unhealthyChannelIds = state.unhealthyChannelIds,
             showUnhealthyFeeds = state.showUnhealthyFeeds,
             favoriteChannelIds = state.favoriteChannelIds,
             showFavoritesOnly = showFavoritesOnly,
+        )
+    }
+    val baseProjectionState by produceState(
+        initialValue = GuideBaseProjectionState(
+            projection = GuideChannelProjection.EMPTY,
+            key = if (allChannels.isEmpty()) baseProjectionKey else null,
+        ),
+        key1 = baseProjectionKey,
+    ) {
+        if (baseProjectionKey.allChannels.isEmpty()) {
+            value = GuideBaseProjectionState(GuideChannelProjection.EMPTY, key = baseProjectionKey)
+            return@produceState
+        }
+        if (value.key == baseProjectionKey) {
+            return@produceState
+        }
+        val computedBase = withContext(Dispatchers.Default) {
+            computeGuideBaseChannelProjection(
+                allChannels = baseProjectionKey.allChannels,
+                selectedBucket = baseProjectionKey.selectedBucket,
+                unhealthyChannelIds = baseProjectionKey.unhealthyChannelIds,
+                showUnhealthyFeeds = baseProjectionKey.showUnhealthyFeeds,
+                favoriteChannelIds = baseProjectionKey.favoriteChannelIds,
+                showFavoritesOnly = baseProjectionKey.showFavoritesOnly,
+            )
+        }
+        value = GuideBaseProjectionState(computedBase, key = baseProjectionKey)
+    }
+    val replayProjectionKey = remember(
+        baseProjectionKey,
+        showReplaysOnly,
+        replayEpgInput,
+        replayWindowInput,
+        replayNowSec,
+    ) {
+        GuideReplayProjectionKey(
+            baseKey = baseProjectionKey,
             showReplaysOnly = showReplaysOnly,
             replayEpgInput = replayEpgInput,
             replayWindowInput = replayWindowInput,
@@ -400,44 +487,48 @@ fun TvGuideScreen(
     val projectionState by produceState(
         initialValue = GuideProjectionState(
             projection = GuideChannelProjection.EMPTY,
-            key = if (allChannels.isEmpty()) projectionKey else null,
+            key = if (allChannels.isEmpty()) replayProjectionKey else null,
         ),
-        key1 = projectionKey,
+        key1 = baseProjectionState,
+        key2 = replayProjectionKey,
     ) {
-        if (projectionKey.allChannels.isEmpty()) {
-            value = GuideProjectionState(GuideChannelProjection.EMPTY, key = projectionKey)
+        if (baseProjectionState.key != replayProjectionKey.baseKey) {
             return@produceState
         }
-        if (value.key == projectionKey) {
+        if (!replayProjectionKey.showReplaysOnly) {
+            value = GuideProjectionState(baseProjectionState.projection, key = replayProjectionKey)
+            return@produceState
+        }
+        if (value.key == replayProjectionKey) {
             return@produceState
         }
         val computed = withContext(Dispatchers.Default) {
-            computeGuideChannelProjection(
-                allChannels = projectionKey.allChannels,
-                selectedBucket = projectionKey.selectedBucket,
-                unhealthyChannelIds = projectionKey.unhealthyChannelIds,
-                showUnhealthyFeeds = projectionKey.showUnhealthyFeeds,
-                favoriteChannelIds = projectionKey.favoriteChannelIds,
-                showFavoritesOnly = projectionKey.showFavoritesOnly,
-                showReplaysOnly = projectionKey.showReplaysOnly,
-                epgByChannelId = projectionKey.replayEpgInput.orEmpty(),
-                replayWindowProgramsByChannelId = projectionKey.replayWindowInput.orEmpty(),
-                nowEpochSec = projectionKey.replayNowSec,
+            applyGuideReplayFilter(
+                base = baseProjectionState.projection,
+                showReplaysOnly = true,
+                epgByChannelId = replayProjectionKey.replayEpgInput.orEmpty(),
+                replayWindowProgramsByChannelId = replayProjectionKey.replayWindowInput.orEmpty(),
+                nowEpochSec = replayProjectionKey.replayNowSec,
             )
         }
-        value = GuideProjectionState(computed, key = projectionKey)
+        value = GuideProjectionState(computed, key = replayProjectionKey)
     }
-    val isProjectionReady = projectionState.key == projectionKey
+    val isProjectionReady = projectionState.key == replayProjectionKey
     val offlineCount = projectionState.projection.offlineCount
     val favoriteChannels = projectionState.projection.favoriteChannels
     val replayFilterResult = projectionState.projection.replayFilterResult
     val displayedChannels = projectionState.projection.displayedChannels
+    val displayedChannelEntriesById = remember(displayedChannels) {
+        HashMap<String, Pair<Int, ChannelEntity>>(displayedChannels.size).apply {
+            displayedChannels.forEachIndexed { idx, ch -> put(ch.channelId, idx to ch) }
+        }
+    }
     val distinctBuckets = remember(state.buckets) { state.buckets.distinct() }
 
-    LaunchedEffect(isProjectionReady, displayedChannels, state.guidePreviewChannelId) {
+    LaunchedEffect(isProjectionReady, displayedChannelEntriesById, state.guidePreviewChannelId) {
         if (!isProjectionReady) return@LaunchedEffect
         val prevId = state.guidePreviewChannelId
-        if (prevId != null && displayedChannels.none { it.channelId == prevId }) {
+        if (prevId != null && prevId !in displayedChannelEntriesById) {
             viewModel.stopGuidePreview()
         }
     }
@@ -560,7 +651,7 @@ fun TvGuideScreen(
         state.cast.isConnectingOrConnected,
         state.guidePreviewChannelId,
     ) {
-        val rowIdx = if (targetChannelId != null) displayedChannels.indexOfFirst { it.channelId == targetChannelId } else -1
+        val rowIdx = targetChannelId?.let { displayedChannelEntriesById[it]?.first } ?: -1
         if (rowIdx < 0) {
             -1
         } else {

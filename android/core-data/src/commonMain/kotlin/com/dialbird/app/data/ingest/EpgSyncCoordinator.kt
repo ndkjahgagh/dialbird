@@ -7,6 +7,7 @@ import com.dialbird.app.data.db.ChannelGuideAliasRow
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.db.runWithDeferredFtsRebuild
 import com.dialbird.app.data.db.toStaging
 import com.dialbird.app.data.mapping.SmartChannelMapper
@@ -426,8 +427,13 @@ internal object EpgSyncCoordinator {
                                 is ConditionalBufferedResult.Modified -> {
                                     val stats = ingestModifiedFeed(condRes, targetStaging, promoteToParentStaging, feedKey)
                                     val kept = if (commitSingleFeed) {
-                                        db.runWithDeferredFtsRebuild(deferEpgFts = true) {
-                                            commitStagedEpgLocked(stats.programsKept)
+                                        if (stats.programsKept == 0) {
+                                            // M14 / Opt #1: skip FTS4 trigger drop + full rebuild on zero-row import.
+                                            db.runInWriteTransaction { commitStagedEpgLocked(0) }
+                                        } else {
+                                            db.runWithDeferredFtsRebuild(deferEpgFts = true) {
+                                                commitStagedEpgLocked(stats.programsKept)
+                                            }
                                         }
                                     } else {
                                         stats.programsKept
@@ -486,8 +492,13 @@ internal object EpgSyncCoordinator {
                             feedErrors.add(providerError(exc, secrets))
                         }
                     }
-                    totalKept = db.runWithDeferredFtsRebuild(deferEpgFts = true) {
-                        commitStagedEpgLocked(totalKept)
+                    totalKept = if (totalKept == 0) {
+                        // M14 / Opt #1: skip FTS4 rebuild when no feed contributed any new rows.
+                        db.runInWriteTransaction { commitStagedEpgLocked(0) }
+                    } else {
+                        db.runWithDeferredFtsRebuild(deferEpgFts = true) {
+                            commitStagedEpgLocked(totalKept)
+                        }
                     }
                 } catch (c: CancellationException) {
                     runCatching {

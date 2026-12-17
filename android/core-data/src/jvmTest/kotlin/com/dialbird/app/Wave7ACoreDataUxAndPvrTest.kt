@@ -652,7 +652,7 @@ class Wave7ACoreDataUxAndPvrTest {
                     if (stmt.step()) stmt.getInt(0) else 0
                 }
             }
-            assertEquals(13, dbVersion) // Room v13 adds dedicated staging tables.
+            assertEquals(14, dbVersion) // Room v14 adds persisted catchupId & feed-horizon index.
             val storage = LinkedHashMap<String, String>()
             val transport = WebDavSyncTransport(
                 rawExecutor = { spec ->

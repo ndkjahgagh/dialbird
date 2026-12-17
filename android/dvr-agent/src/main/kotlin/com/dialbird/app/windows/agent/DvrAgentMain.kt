@@ -34,6 +34,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.system.exitProcess
 
 @Serializable
@@ -354,9 +355,10 @@ object DvrAgentRunner {
 
     internal data class StartedDaemonHandles(
         val boundPort: Int,
-        val companion: DaemonCompanionHandle,
-        val mdns: DaemonMdnsHandle,
+        val companion: DaemonCompanionHandle?,
+        val mdns: DaemonMdnsHandle?,
         val recoverJob: Job = Job().apply { complete() },
+        val companionRetryJob: Job? = null,
     )
 
     internal fun startDaemonSession(
@@ -364,34 +366,93 @@ object DvrAgentRunner {
         companionFactory: () -> DaemonCompanionHandle,
         mdnsFactory: (boundPort: Int, fingerprint: String) -> DaemonMdnsHandle,
         recoverAction: suspend () -> Unit,
+        retryBackoffMs: LongArray = longArrayOf(5_000L, 10_000L, 20_000L, 60_000L),
     ): StartedDaemonHandles {
-        val companion = companionFactory()
-        val boundPort = try {
-            companion.start()
-        } catch (t: Throwable) {
-            runCatching { companion.close() }
-            throw IllegalStateException("LanDvrCompanionServer failed to start: ${t.message}", t)
-        }
-        if (boundPort !in 1..65535) {
-            runCatching { companion.close() }
-            throw IllegalStateException("LanDvrCompanionServer bound invalid port: $boundPort")
+        fun tryBindOnce(): Pair<Int, DaemonCompanionHandle>? {
+            val candidate = runCatching { companionFactory() }.getOrNull() ?: return null
+            val port = try {
+                candidate.start()
+            } catch (t: Throwable) {
+                runCatching { candidate.close() }
+                System.err.println("LanDvrCompanionServer bind failed (will retry in background): ${t.message}")
+                return null
+            }
+            if (port !in 1..65535) {
+                runCatching { candidate.close() }
+                System.err.println("LanDvrCompanionServer bound invalid port $port (will retry in background)")
+                return null
+            }
+            return port to candidate
         }
 
-        // Only advertise via mDNS and launch supervised recovery AFTER Companion port is bound and verified.
-        val mdns = mdnsFactory(boundPort, companion.compactFingerprint)
-        runCatching { mdns.start() }.onFailure { err ->
-            System.err.println("mDNS companion advertiser failed to start on port $boundPort: ${err.message}")
+        val initial = tryBindOnce()
+        if (initial != null) {
+            val (boundPort, companion) = initial
+            val mdns = mdnsFactory(boundPort, companion.compactFingerprint)
+            runCatching { mdns.start() }.onFailure { err ->
+                System.err.println("mDNS companion advertiser failed to start on port $boundPort: ${err.message}")
+            }
+            val recoverJob = scope.launch {
+                runSuspendCatching { recoverAction() }.onFailure { err ->
+                    System.err.println("Supervised DVR recovery failed: ${err.message}")
+                }
+            }
+            return StartedDaemonHandles(
+                boundPort = boundPort,
+                companion = companion,
+                mdns = mdns,
+                recoverJob = recoverJob,
+            )
         }
+
+        // H07: Always launch local recording recovery independently when Companion bind fails
+        // so a busy Companion port never disables local DVR recovery, EPG refresh, or Auto-DVR evaluation.
         val recoverJob = scope.launch {
             runSuspendCatching { recoverAction() }.onFailure { err ->
                 System.err.println("Supervised DVR recovery failed: ${err.message}")
             }
         }
+
+        val activeCompanion = AtomicReference<DaemonCompanionHandle?>(null)
+        val activeMdns = AtomicReference<DaemonMdnsHandle?>(null)
+        val retryJob = scope.launch {
+            var attempt = 0
+            while (isActive) {
+                val waitMs = retryBackoffMs[minOf(attempt, retryBackoffMs.lastIndex)]
+                attempt++
+                delay(waitMs)
+                val bound = tryBindOnce() ?: continue
+                val (boundPort, companion) = bound
+                activeCompanion.set(companion)
+                val mdns = mdnsFactory(boundPort, companion.compactFingerprint)
+                activeMdns.set(mdns)
+                runCatching { mdns.start() }.onFailure { err ->
+                    System.err.println("mDNS companion advertiser failed to start on port $boundPort: ${err.message}")
+                }
+                break
+            }
+        }
+        val deferredCompanion = object : DaemonCompanionHandle {
+            override val fingerprint: String get() = activeCompanion.get()?.fingerprint.orEmpty()
+            override val compactFingerprint: String get() = activeCompanion.get()?.compactFingerprint.orEmpty()
+            override fun start(): Int = -1
+            override fun close() {
+                retryJob.cancel()
+                runCatching { activeCompanion.getAndSet(null)?.close() }
+            }
+        }
+        val deferredMdns = object : DaemonMdnsHandle {
+            override fun start() = Unit
+            override fun close() {
+                runCatching { activeMdns.getAndSet(null)?.close() }
+            }
+        }
         return StartedDaemonHandles(
-            boundPort = boundPort,
-            companion = companion,
-            mdns = mdns,
+            boundPort = -1,
+            companion = deferredCompanion,
+            mdns = deferredMdns,
             recoverJob = recoverJob,
+            companionRetryJob = retryJob,
         )
     }
 
@@ -651,8 +712,9 @@ object DvrAgentRunner {
                     if (hookRegistered && !fromShutdownHook) {
                         runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
                     }
-                    runCatching { handles.mdns.close() }
-                    runCatching { handles.companion.close() }
+                    runCatching { handles.companionRetryJob?.cancel() }
+                    runCatching { handles.mdns?.close() }
+                    runCatching { handles.companion?.close() }
                     scope.cancel()
                 },
             )

@@ -203,6 +203,11 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
     private val fallbackJobs = LinkedHashMap<Int, Job>()
     private val slotOpenGen = AtomicLong(0L)
     private val slotGenerations = LinkedHashMap<Int, Long>()
+    // M07: persist desired speed per slot and apply a non-colliding prepGen offset on Media3 -> libmpv
+    // fallback so playbackSpeed is preserved and VOD track restoration never collides on prepGen == 1L.
+    private val desiredPlaybackSpeeds = LinkedHashMap<Int, Float>()
+    private val slotLastPrepGen = LinkedHashMap<Int, Long>()
+    private val slotFallbackPrepGenOffset = LinkedHashMap<Int, Long>()
 
     private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
     override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
@@ -242,6 +247,9 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
             lastConfigs.clear()
             fallbackAttemptedSlots.clear()
             slotGenerations.clear()
+            desiredPlaybackSpeeds.clear()
+            slotLastPrepGen.clear()
+            slotFallbackPrepGenOffset.clear()
             slotOpenGen.incrementAndGet()
             jobsToCancel = fallbackJobs.values.toList()
             fallbackJobs.clear()
@@ -290,13 +298,21 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
                     media3Slots[id]
                 }
                 if (raw != null) {
-                    merged[id] = if (raw.activeEngineBackend == target.backendName) {
+                    val offset = if (target == DualEngineRoutingPolicy.EngineTarget.LIBMPV) {
+                        slotFallbackPrepGenOffset[id] ?: 0L
+                    } else {
+                        0L
+                    }
+                    val effectivePrepGen = raw.prepGen + offset
+                    slotLastPrepGen[id] = effectivePrepGen
+                    merged[id] = if (raw.activeEngineBackend == target.backendName && raw.prepGen == effectivePrepGen) {
                         raw
                     } else {
-                        raw.copy(activeEngineBackend = target.backendName)
+                        raw.copy(activeEngineBackend = target.backendName, prepGen = effectivePrepGen)
                     }
                 } else if (id in activeSlotEngines) {
                     val cfg = lastConfigs[id]
+                    val preservedGen = slotLastPrepGen[id] ?: 0L
                     merged[id] = PlayerSlotState(
                         slotId = id,
                         channelId = cfg?.channelId.orEmpty(),
@@ -305,6 +321,7 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
                         status = SlotPlaybackStatus.BUFFERING,
                         playWhenReady = cfg?.playWhenReady ?: true,
                         isBuffering = true,
+                        prepGen = preservedGen,
                         activeEngineBackend = target.backendName,
                     )
                 }
@@ -451,6 +468,9 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
             lastConfigs.clear()
             fallbackAttemptedSlots.clear()
             slotGenerations.clear()
+            desiredPlaybackSpeeds.clear()
+            slotLastPrepGen.clear()
+            slotFallbackPrepGenOffset.clear()
             slotOpenGen.incrementAndGet()
             jobs = fallbackJobs.values.toList()
             fallbackJobs.clear()
@@ -481,6 +501,8 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
                 return false
             }
             fallbackAttemptedSlots.add(slotId)
+            val priorPrepGen = maxOf(slotLastPrepGen[slotId] ?: 0L, media3.slots.value[slotId]?.prepGen ?: 0L)
+            slotFallbackPrepGenOffset[slotId] = priorPrepGen + 1L
             activeSlotEngines[slotId] = DualEngineRoutingPolicy.EngineTarget.LIBMPV
             val pos = if (!cfg.isLive && media3.hasSlot(slotId)) {
                 media3.acquireSlot(slotId).currentPositionMs()?.takeIf { it > 0L }
@@ -509,7 +531,12 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
                 } else {
                     config
                 }
-                mpv.acquireSlot(slotId).open(request, fallbackConfig)
+                val fallbackHandle = mpv.acquireSlot(slotId)
+                fallbackHandle.open(request, fallbackConfig)
+                val savedSpeed = synchronized(stateLock) { desiredPlaybackSpeeds[slotId] }
+                if (savedSpeed != null && savedSpeed != 1f) {
+                    fallbackHandle.setPlaybackSpeed(savedSpeed)
+                }
                 rebuildUnifiedSlots()
             } finally {
                 synchronized(stateLock) {
@@ -682,6 +709,8 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
                 slotGenerations[slotId] = openGen
                 prevJob = fallbackJobs.remove(slotId)
                 fallbackAttemptedSlots.remove(slotId)
+                desiredPlaybackSpeeds[slotId] = 1f
+                slotFallbackPrepGenOffset.remove(slotId)
                 lastRequests[slotId] = request
                 lastConfigs[slotId] = config
                 activeSlotEngines[slotId] = target
@@ -737,7 +766,10 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
         override fun stop() = child().stop()
         override fun stop(clearItems: Boolean) = child().stop(clearItems)
         override fun setVolume(volume: Float) = child().setVolume(volume)
-        override fun setPlaybackSpeed(speed: Float) = child().setPlaybackSpeed(speed)
+        override fun setPlaybackSpeed(speed: Float) {
+            synchronized(stateLock) { desiredPlaybackSpeeds[slotId] = speed }
+            child().setPlaybackSpeed(speed)
+        }
         override fun setAudioDelayMs(delayMs: Long) {
             val offset = delayMs.coerceIn(-1000L, 1000L).toInt()
             updateConfig { it.copy(engineConfig = it.engineConfig.copy(audioSyncOffsetMs = offset)) }

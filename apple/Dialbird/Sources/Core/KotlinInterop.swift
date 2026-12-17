@@ -245,14 +245,18 @@ enum DialbirdTimeFormatter {
     static func formatClockTime(
         epochSec: Int64,
         use24Hour: Bool,
-        timeZone: TimeZone = .current
+        timeZone: TimeZone = .current,
+        locale: Locale = .current
     ) -> String {
-        let key = "clock|\(use24Hour)|\(timeZone.identifier)"
+        let calId = Calendar.current.identifier
+        let key = "clock|\(use24Hour)|\(timeZone.identifier)|\(locale.identifier)|\(calId)"
         return cacheStore.format(forKey: key, date: Date(timeIntervalSince1970: TimeInterval(epochSec))) {
             let f = DateFormatter()
             f.timeZone = timeZone
-            f.locale = Locale(identifier: use24Hour ? "en_GB" : "en_US_POSIX")
-            f.dateFormat = use24Hour ? "HH:mm" : "h:mm a"
+            f.locale = locale
+            let template = use24Hour ? "Hm" : "hm"
+            f.dateFormat = DateFormatter.dateFormat(fromTemplate: template, options: 0, locale: locale)
+                ?? (use24Hour ? "HH:mm" : "h:mm a")
             return f
         }
     }
@@ -260,16 +264,19 @@ enum DialbirdTimeFormatter {
     static func formatDateAndTime(
         epochMs: Int64,
         use24Hour: Bool,
-        timeZone: TimeZone = .current
+        timeZone: TimeZone = .current,
+        locale: Locale = .current
     ) -> String {
-        let localeId = use24Hour ? "en_GB" : Locale.current.identifier
-        let key = "datetime|\(use24Hour)|\(timeZone.identifier)|\(localeId)"
+        // L02: respect the active app locale with localized date+time template instead of hardcoding en_GB.
+        let calId = Calendar.current.identifier
+        let key = "datetime|\(use24Hour)|\(timeZone.identifier)|\(locale.identifier)|\(calId)"
         return cacheStore.format(forKey: key, date: Date(timeIntervalSince1970: TimeInterval(epochMs) / 1000.0)) {
             let f = DateFormatter()
             f.timeZone = timeZone
-            f.locale = Locale(identifier: localeId)
-            f.dateStyle = .medium
-            f.timeStyle = .short
+            f.locale = locale
+            let template = use24Hour ? "yMMMdHm" : "yMMMdhm"
+            f.dateFormat = DateFormatter.dateFormat(fromTemplate: template, options: 0, locale: locale)
+                ?? (use24Hour ? "d MMM yyyy HH:mm" : "MMM d, yyyy h:mm a")
             return f
         }
     }

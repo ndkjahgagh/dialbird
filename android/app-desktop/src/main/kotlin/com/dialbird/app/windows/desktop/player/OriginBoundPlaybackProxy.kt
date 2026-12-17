@@ -269,7 +269,8 @@ class OriginBoundPlaybackProxy(
             "Blocked upstream playback target: ${parsed.host}"
         }
         sessions[sid] = session
-        return buildProxyFetchUrl(sid, parsed.toString())
+        // H08: return an opaque session-only URL with zero reversible upstream URL/credentials in argv.
+        return "http://127.0.0.1:$boundPort/$token/fetch?s=$sid"
     }
 
     fun registerExternalSubtitleSession(
@@ -520,9 +521,13 @@ class OriginBoundPlaybackProxy(
                 return ProxyHttpServer.RequestOutcome(keepAlive = false)
             }
             val rawEncodedUrl = query["u"].orEmpty()
-            val upstreamUrl = runCatching {
-                String(Base64.getUrlDecoder().decode(rawEncodedUrl), StandardCharsets.UTF_8)
-            }.getOrNull()
+            val upstreamUrl = if (rawEncodedUrl.isEmpty()) {
+                foundSession.primaryTarget
+            } else {
+                runCatching {
+                    String(Base64.getUrlDecoder().decode(rawEncodedUrl), StandardCharsets.UTF_8)
+                }.getOrNull()
+            }
             val candidateUpstream = upstreamUrl?.toParsedHttpUrlOrNull()
             primaryKey = candidateUpstream?.let { primaryKeyFor(foundSession, it.toString()) }
             if (candidateUpstream == null || !isAllowedUpstreamUrl(candidateUpstream, foundSession)) {

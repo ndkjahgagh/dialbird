@@ -333,45 +333,37 @@ internal fun VirtualizedTimelineEpgView(
     val gridWidth = 104.dp * slotCount
     val windowEndSec = windowStartSec + (slotCount * 1800L)
 
+    // Opt #10: Memoize O(1) channelId -> (index, ChannelEntity) map once per channels snapshot.
+    val channelEntriesById = remember(channels) {
+        HashMap<String, Pair<Int, ChannelEntity>>(channels.size).apply {
+            channels.forEachIndexed { idx, ch -> put(ch.channelId, idx to ch) }
+        }
+    }
+
     // Isolate spotlight focus state so D-pad navigation recomposes ONLY GuideSpotlightBanner, not the grid rows.
     val spotlightState = remember {
-        val initialId = state.guidePreviewChannelId?.takeIf { id -> channels.any { it.channelId == id } }
-            ?: targetChannelId?.takeIf { id -> channels.any { it.channelId == id } }
-            ?: channels.firstOrNull()?.channelId
-        val initialRow = if (initialId != null) {
-            channels.indexOfFirst { it.channelId == initialId }.coerceAtLeast(0)
-        } else {
-            0
-        }
+        val initialEntry = state.guidePreviewChannelId?.let { channelEntriesById[it] }
+            ?: targetChannelId?.let { channelEntriesById[it] }
+            ?: channels.firstOrNull()?.let { 0 to it }
+        val initialId = initialEntry?.second?.channelId
+        val initialRow = initialEntry?.first ?: 0
         GuideSpotlightFocusState(
             initialChannelId = initialId,
             initialAnchorEpoch = slotFloorSec,
         ).apply { focusedRowIndex = initialRow }
     }
-    LaunchedEffect(channels, targetChannelId, state.guidePreviewChannelId) {
+    LaunchedEffect(channels, channelEntriesById, targetChannelId, state.guidePreviewChannelId) {
         val currentId = spotlightState.focusedChannelId
-        if (currentId == null || channels.none { it.channelId == currentId }) {
-            val seededId = state.guidePreviewChannelId?.takeIf { id -> channels.any { it.channelId == id } }
-                ?: targetChannelId?.takeIf { id -> channels.any { it.channelId == id } }
-                ?: channels.firstOrNull()?.channelId
-            spotlightState.focusedChannelId = seededId
-            spotlightState.focusedRowIndex = if (seededId != null) {
-                channels.indexOfFirst { it.channelId == seededId }.coerceAtLeast(0)
-            } else {
-                0
-            }
+        if (currentId == null || currentId !in channelEntriesById) {
+            val seededEntry = state.guidePreviewChannelId?.let { channelEntriesById[it] }
+                ?: targetChannelId?.let { channelEntriesById[it] }
+                ?: channels.firstOrNull()?.let { 0 to it }
+            spotlightState.focusedChannelId = seededEntry?.second?.channelId
+            spotlightState.focusedRowIndex = seededEntry?.first ?: 0
         }
     }
     val eligibleForGridScrollSettle = !state.isTvDevice && !isPhoneCompact && previewVisible && state.autoPreviewInGuide && channels.isNotEmpty()
-    val gridScrollEntriesById = remember(channels, eligibleForGridScrollSettle) {
-        if (eligibleForGridScrollSettle) {
-            HashMap<String, Pair<Int, ChannelEntity>>(channels.size).apply {
-                channels.forEachIndexed { idx, ch -> put(ch.channelId, idx to ch) }
-            }
-        } else {
-            emptyMap()
-        }
-    }
+    val gridScrollEntriesById = if (eligibleForGridScrollSettle) channelEntriesById else emptyMap()
     LaunchedEffect(listState, channels, eligibleForGridScrollSettle) {
         if (!eligibleForGridScrollSettle) return@LaunchedEffect
         var wasScrolling = listState.isScrollInProgress
@@ -465,7 +457,7 @@ internal fun VirtualizedTimelineEpgView(
                 }
                 val fChTarget = if (focusedId != null && slice.none { it.channelId == focusedId }) {
                     channels.getOrNull(spotlightState.focusedRowIndex)?.takeIf { it.channelId == focusedId }
-                        ?: channels.firstOrNull { it.channelId == focusedId }
+                        ?: channelEntriesById[focusedId]?.second
                 } else {
                     null
                 }
@@ -503,8 +495,8 @@ internal fun VirtualizedTimelineEpgView(
     val tightTvGrid = design != null && state.isTvDevice
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(if (tightTvGrid) 3.dp else 8.dp)) {
         // Spotlight Banner + Preview-in-Guide (slot 0 state isolated inside GuideSpotlightBanner leaf)
-        val activePreview = remember(state.guidePreviewChannelId, channels) {
-            state.guidePreviewChannelId?.let { id -> channels.firstOrNull { it.channelId == id } }
+        val activePreview = remember(state.guidePreviewChannelId, channelEntriesById) {
+            state.guidePreviewChannelId?.let { id -> channelEntriesById[id]?.second }
         }
         LaunchedEffect(state.guidePreviewChannelId, activePreview?.channelId) {
             if (state.guidePreviewChannelId != null && activePreview == null) viewModel.stopGuidePreview()
@@ -541,7 +533,7 @@ internal fun VirtualizedTimelineEpgView(
                 .collectLatest { id ->
                     if (id == null) return@collectLatest
                     delay(GuideAutoPreviewPolicy.DWELL_DELAY_MS)
-                    val ch = channels.firstOrNull { it.channelId == id } ?: return@collectLatest
+                    val ch = channelEntriesById[id]?.second ?: return@collectLatest
                     viewModel.previewChannelInGuide(ch)
                 }
         }
@@ -758,7 +750,7 @@ internal fun VirtualizedTimelineEpgView(
         LaunchedEffect(activeProgramRestoreStart, windowStartSec, windowEndSec, targetChannelId, channels.size, sliceCache) {
             val retStart = activeProgramRestoreStart ?: return@LaunchedEffect
             if (retStart !in windowStartSec until windowEndSec) return@LaunchedEffect
-            val rowIdx = if (targetChannelId != null) channels.indexOfFirst { it.channelId == targetChannelId } else -1
+            val rowIdx = targetChannelId?.let { channelEntriesById[it]?.first } ?: -1
             if (rowIdx >= 0 && listState.layoutInfo.visibleItemsInfo.none { it.key == targetChannelId }) {
                 listState.scrollToItem(rowIdx + headerItemOffset)
             }

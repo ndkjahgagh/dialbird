@@ -457,7 +457,7 @@ internal object SlotWatchdogController {
                 if (fpsMeasurement.isDegradedCollapse && !slot.degradedCompositionDetected) {
                     slot.degradedCompositionDetected = true
                     if (slot.isMultiViewMode && !slot.isPrimaryOrFocusedMultiViewTile) {
-                        slot.forceTemporalDecimation = true
+                        slot.dropBurstForceDecimation = true
                     }
                     runCatching {
                         android.util.Log.w(

@@ -60,22 +60,31 @@ class WindowsDvrExecutor(
         val detail: String,
     )
 
+    enum class CaptureStopReason {
+        NORMAL_END,
+        USER_STOP,
+        DAEMON_SHUTDOWN,
+        EXTERNAL_CANCEL,
+    }
+
     private val activeLiveCaptures = ConcurrentHashMap<String, LiveCapture>()
+    private val activeStopReasons = ConcurrentHashMap<String, CaptureStopReason>()
     private val requestResolver = DvrStreamRequestResolver(paths, allowLoopbackStreams)
 
     /** Test seam: runs right before the claimed recording's stream is resolved (null in production). */
     internal var beforeResolveRequestForTest: (suspend () -> Unit)? = null
 
-    fun stopRecordingCapture(recordingId: String) {
+    fun stopRecordingCapture(recordingId: String, reason: CaptureStopReason = CaptureStopReason.NORMAL_END) {
+        activeStopReasons[recordingId] = reason
         activeLiveCaptures.remove(recordingId)?.also { capture ->
             globalLiveCaptures.remove(recordingId, capture)
             runCatching { capture.stop() }
         }
     }
 
-    fun stopAllActiveCaptures() {
+    fun stopAllActiveCaptures(reason: CaptureStopReason = CaptureStopReason.DAEMON_SHUTDOWN) {
         for (id in activeLiveCaptures.keys.toList()) {
-            stopRecordingCapture(id)
+            stopRecordingCapture(id, reason)
         }
     }
 
@@ -263,7 +272,18 @@ class WindowsDvrExecutor(
                 val smbBytesWritten = AtomicLong(0L)
                 val totalBytes = AtomicLong(0L)
                 val failovers = AtomicLong(activeRec.failoverCount.toLong())
-                val adMarkers = AtomicReference<List<AdBreakMarker>>(emptyList())
+                val adMarkers = AtomicReference<List<AdBreakMarker>>(
+                    if (resumed) CommercialSkipMarkers.decode(activeRec.adMarkersJson) else emptyList(),
+                )
+                val actualStartMs = System.currentTimeMillis()
+                val currentPartIndex = if (resumed) {
+                    val priorLocal = WindowsRecordingStorage.resolveLocalPlayableFiles(activeRec, paths, prefs).size
+                    val priorSmb = if (!activeRec.smbRelativePath.isNullOrBlank()) 1 else 0
+                    priorLocal + priorSmb
+                } else {
+                    0
+                }
+                val priorMarkersSnapshot = if (resumed) CommercialSkipMarkers.decode(activeRec.adMarkersJson) else emptyList()
                 val fallbackReason = AtomicReference<String?>(null)
                 var smbConfig = SmbDvrConfig()
                 var priorSmbConfig = SmbDvrConfig()
@@ -371,7 +391,16 @@ class WindowsDvrExecutor(
                         onBytesWritten = { total -> totalBytes.accumulateAndGet(total, ::maxOf) },
                         backupRequestProvider = backupProvider,
                         onBackupFailover = { count -> failovers.set(count.toLong()) },
-                        onAdMarkersUpdated = { markers -> adMarkers.set(markers) },
+                        onAdMarkersUpdated = { markers ->
+                            // M05: anchor markers from this capture session to its partIndex & relative media timeline.
+                            val anchored = markers.map { m -> m.copy(partIndex = currentPartIndex) }
+                            val merged = if (priorMarkersSnapshot.isEmpty()) {
+                                anchored
+                            } else {
+                                priorMarkersSnapshot.filter { it.partIndex != currentPartIndex } + anchored
+                            }
+                            adMarkers.set(merged)
+                        },
                     )
 
                     ensureShutdownHookRegistered()
@@ -487,7 +516,15 @@ class WindowsDvrExecutor(
                         WindowsRecordingStorage.hasLocalMediaParts(latestAfter, paths, prefs) ||
                         (resumed && DesktopRecordingRecovery.hasRecoverableMedia(latestAfter, paths, prefs) { priorSmbConfig })
 
-                    val stoppedByUser = wasCancelled || latestAfter.detailCode == RecordingDetailCodes.STOPPED_BY_USER
+                    val stopReason = activeStopReasons.remove(recordingId)
+                        ?: globalStopReasons.remove(recordingId)
+                        ?: CaptureStopReason.NORMAL_END
+                    val stoppedByUser = wasCancelled ||
+                        stopReason == CaptureStopReason.USER_STOP ||
+                        latestAfter.detailCode == RecordingDetailCodes.STOPPED_BY_USER
+                    val nowFinalizeMs = System.currentTimeMillis()
+                    val startedLate = !resumed && (actualStartMs - activeRec.startMs > 60_000L)
+                    val daemonShutdownMidWindow = stopReason == CaptureStopReason.DAEMON_SHUTDOWN && nowFinalizeMs < activeRec.endMs
                     val (nextStatus, detailCode, rawDiagnostic) = classifyCaptureOutcome(
                         hasMedia = hasMedia,
                         captureError = captureError,
@@ -496,6 +533,8 @@ class WindowsDvrExecutor(
                         captureNote = captureNote,
                         storageFallback = fallbackReason.get(),
                         resumed = resumed,
+                        daemonShutdownMidWindow = daemonShutdownMidWindow,
+                        startedLate = startedLate,
                     )
                     // Agent log / toast / ExecutionResult only, never the DB row.
                     val diagnostic = redactUrlAndSecrets(rawDiagnostic, sourceSecrets)
@@ -531,27 +570,26 @@ class WindowsDvrExecutor(
                         }
                     }
 
-                    if (showToast && !wasCancelled && virtualMachineError == null) {
-                        val toastTitle = when (nextStatus) {
-                            Recording.COMPLETE -> "Dialbird DVR Saved"
-                            Recording.PARTIAL -> "Dialbird DVR Saved (Partial)"
-                            else -> "Dialbird DVR Failed"
-                        }
+                    if (showToast && !wasCancelled && !daemonShutdownMidWindow && virtualMachineError == null) {
+                        val toastStrings = DvrToastStrings.forLanguageTag(
+                            prefs.getString(DvrToastStrings.PREF_APP_LANGUAGE_TAG),
+                        )
+                        val toastTitle = toastStrings.titleForStatus(nextStatus)
                         val canShowTitle = runSuspendCatching {
                             val parental = ParentalControls(prefs.openParentalStore(paths))
                             ExternalProfilePolicy.load(db, prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID), parental)
                                 .allowsRecording(activeRec)
                         }.getOrDefault(false)
                         val toastBody = when {
-                            !canShowTitle -> "Dialbird DVR"
+                            !canShowTitle -> toastStrings.redactedBody
                             diagnostic.isBlank() -> activeRec.title
                             else -> "${activeRec.title}: $diagnostic"
                         }
                         WindowsToastNotifier.notifyAsync(toastTitle, toastBody)
                     }
 
-                    shouldCleanupFallback = true
-                    shouldCleanupCompletedTask = true
+                    shouldCleanupFallback = !daemonShutdownMidWindow
+                    shouldCleanupCompletedTask = !daemonShutdownMidWindow
                     ExecutionResult(
                         success = nextStatus == Recording.COMPLETE || nextStatus == Recording.PARTIAL,
                         finalStatus = nextStatus,
@@ -660,6 +698,22 @@ class WindowsDvrExecutor(
         try {
             val now = System.currentTimeMillis()
             val dao = db.recordingDao()
+            // H02: also recover recordings interrupted by daemon shutdown while their broadcast window is still open.
+            for (interrupted in dao.interruptedRecoverable(now)) {
+                if (!WindowsRecordingStorage.isRecordingLockHeld(paths, interrupted.id)) {
+                    val moved = dao.transitionWithCode(
+                        id = interrupted.id,
+                        expected = Recording.PARTIAL,
+                        next = Recording.SCHEDULED,
+                        detail = "",
+                        detailCode = RecordingDetailCodes.INTERRUPTED_RESUMED,
+                    )
+                    if (moved > 0) {
+                        dueIds.add(interrupted.id)
+                        activeIds.add(interrupted.id)
+                    }
+                }
+            }
             val pending = dao.pending()
             val smbConfigProvider = { creds.getSmbDvrConfig() }
             for (rec in pending) {
@@ -810,17 +864,25 @@ class WindowsDvrExecutor(
             captureNote: String,
             storageFallback: String?,
             resumed: Boolean,
+            daemonShutdownMidWindow: Boolean = false,
+            startedLate: Boolean = false,
         ): Triple<String, String, String> {
             val captureFailure = captureError as? CaptureError
             val captureDiagnostic = captureFailure?.message?.takeIf { it.isNotBlank() }
             return when {
                 !hasMedia -> {
-                    val code = captureFailure?.detailCode ?: if (wasCancelled) {
-                        RecordingDetailCodes.STOPPED_BY_USER
-                    } else {
-                        RecordingDetailCodes.STREAM_ERROR
+                    val code = captureFailure?.detailCode ?: when {
+                        daemonShutdownMidWindow -> RecordingDetailCodes.INTERRUPTED
+                        wasCancelled -> RecordingDetailCodes.STOPPED_BY_USER
+                        else -> RecordingDetailCodes.STREAM_ERROR
                     }
                     Triple(Recording.FAILED, code, captureDiagnostic.orEmpty())
+                }
+                daemonShutdownMidWindow -> {
+                    // H02: graceful daemon shutdown while window is open must stay PARTIAL (INTERRUPTED)
+                    // so restart recovery appends a second part instead of permanently truncating as COMPLETE.
+                    val code = if (resumed) RecordingDetailCodes.INTERRUPTED_RESUMED else RecordingDetailCodes.INTERRUPTED
+                    Triple(Recording.PARTIAL, code, captureDiagnostic ?: storageFallback.orEmpty())
                 }
                 captureError != null || stoppedByUser || captureNote.isNotBlank() -> {
                     val code = when {
@@ -836,6 +898,10 @@ class WindowsDvrExecutor(
                 resumed -> {
                     // Part of the window was lost while no capture ran: never report it as complete.
                     Triple(Recording.PARTIAL, RecordingDetailCodes.INTERRUPTED_RESUMED, storageFallback.orEmpty())
+                }
+                startedLate -> {
+                    // H02: Android parity — initial capture starting >60s after scheduled start is PARTIAL.
+                    Triple(Recording.PARTIAL, RecordingDetailCodes.PARTIAL, storageFallback.orEmpty())
                 }
                 storageFallback != null -> {
                     // Clean NAS-to-local failover: full recording captured locally, surface STORAGE_FALLBACK.
@@ -939,6 +1005,7 @@ class WindowsDvrExecutor(
         }
 
         private val globalLiveCaptures = ConcurrentHashMap<String, LiveCapture>()
+        private val globalStopReasons = ConcurrentHashMap<String, CaptureStopReason>()
         private val shutdownHookRegistered = AtomicBoolean(false)
 
         private fun ensureShutdownHookRegistered() {
@@ -951,7 +1018,8 @@ class WindowsDvrExecutor(
             }
         }
 
-        fun stopCaptureById(recordingId: String) {
+        fun stopCaptureById(recordingId: String, reason: CaptureStopReason = CaptureStopReason.NORMAL_END) {
+            globalStopReasons[recordingId] = reason
             globalLiveCaptures.remove(recordingId)?.also { capture ->
                 runCatching { capture.stop() }
             }
@@ -959,6 +1027,7 @@ class WindowsDvrExecutor(
 
         fun shutdownAllActiveCaptures() {
             for ((id, capture) in globalLiveCaptures.entries.toList()) {
+                globalStopReasons[id] = CaptureStopReason.DAEMON_SHUTDOWN
                 if (globalLiveCaptures.remove(id, capture)) {
                     runCatching { capture.stop() }
                 }

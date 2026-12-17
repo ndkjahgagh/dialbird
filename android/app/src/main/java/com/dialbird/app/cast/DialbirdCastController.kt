@@ -379,12 +379,38 @@ class DialbirdCastController(
         override fun onRouteChanged(router: MediaRouter, route: MediaRouter.RouteInfo) = refreshRoutes()
     }
 
+    private val pendingOnInitialized = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+
+    /**
+     * Lightweight capability check (`H09`) that determines whether the Cast button can be shown on
+     * handhelds without initializing `CastContext` or `MediaRouter` on app startup.
+     */
+    fun checkSupportWithoutInit(isTvDevice: Boolean): Boolean {
+        if (released || isTvDevice) {
+            _state.update { it.copy(isSupported = false, hasRoutes = false) }
+            return false
+        }
+        val hasGms = runCatching {
+            GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(appContext) == ConnectionResult.SUCCESS
+        }.getOrDefault(false)
+        val allowed = PlayQualityPolicies.isCastAllowedForDevice(isTvDevice = false, hasGooglePlayServices = hasGms)
+        _state.update { it.copy(isSupported = allowed) }
+        return allowed
+    }
+
     /**
      * Initializes Google Cast asynchronously if and only if running on a handheld phone/tablet
      * with working Google Play Services. On TV devices, exits immediately without loading GMS.
      */
-    fun initializeIfAllowed(isTvDevice: Boolean) {
-        if (released || isTvDevice || initialized) return
+    fun initializeIfAllowed(isTvDevice: Boolean, onReady: (() -> Unit)? = null) {
+        if (released || isTvDevice) return
+        if (initialized) {
+            onReady?.invoke()
+            return
+        }
+        if (onReady != null) {
+            pendingOnInitialized.add(onReady)
+        }
         val nowMs = monotonicElapsedMs()
         val prevFail = lastInitFailureElapsedMs
         if (prevFail != Long.MIN_VALUE && nowMs - prevFail < INIT_RETRY_COOLDOWN_MS) return
@@ -396,6 +422,7 @@ class DialbirdCastController(
         if (!PlayQualityPolicies.isCastAllowedForDevice(isTvDevice = isTvDevice, hasGooglePlayServices = hasGms)) {
             lastInitFailureElapsedMs = monotonicElapsedMs()
             initInFlight.set(false)
+            pendingOnInitialized.clear()
             return
         }
 
@@ -404,7 +431,10 @@ class DialbirdCastController(
             CastContext.getSharedInstance(appContext, mainExecutor)
                 .addOnSuccessListener(mainExecutor) { ctx ->
                     initInFlight.set(false)
-                    if (released) return@addOnSuccessListener
+                    if (released) {
+                        pendingOnInitialized.clear()
+                        return@addOnSuccessListener
+                    }
                     castContext = ctx
                     initialized = true
                     lastInitFailureElapsedMs = Long.MIN_VALUE
@@ -425,15 +455,20 @@ class DialbirdCastController(
                     ctx.sessionManager.currentCastSession?.takeIf { it.isConnected }?.let {
                         attachSession(it, isResume = true)
                     }
+                    val callbacks = ArrayList(pendingOnInitialized)
+                    pendingOnInitialized.clear()
+                    callbacks.forEach { cb -> runCatching { cb() } }
                 }
                 .addOnFailureListener(mainExecutor) {
                     lastInitFailureElapsedMs = monotonicElapsedMs()
                     initInFlight.set(false)
+                    pendingOnInitialized.clear()
                     _state.update { it.copy(isSupported = false, hasRoutes = false) }
                 }
         }.onFailure {
             lastInitFailureElapsedMs = monotonicElapsedMs()
             initInFlight.set(false)
+            pendingOnInitialized.clear()
             _state.update { it.copy(isSupported = false, hasRoutes = false) }
         }
     }
@@ -778,6 +813,15 @@ class DialbirdCastController(
 
     fun showRoutePicker(activity: FragmentActivity, isDarkPalette: Boolean) {
         if (!_state.value.isSupported) return
+        if (!initialized || routeSelector == null) {
+            // H09: lazy-initialize Cast SDK on explicit user Cast tap and open picker once ready.
+            initializeIfAllowed(isTvDevice = false) {
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    showRoutePicker(activity, isDarkPalette)
+                }
+            }
+            return
+        }
         val selector = routeSelector ?: return
         val fm = activity.supportFragmentManager
         if (fm.isStateSaved) return

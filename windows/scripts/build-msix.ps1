@@ -23,7 +23,8 @@ param(
     [string]$ReleaseSourceMaterialsZip = "",
     [string]$ReleaseSourceMaterialsSha256 = "",
     [string]$ReleaseSourceUrl = "",
-    [switch]$RequireReleaseSourceMaterials
+    [switch]$RequireReleaseSourceMaterials,
+    [switch]$LocalDev
 )
 
 $ErrorActionPreference = "Stop"
@@ -55,8 +56,11 @@ $hasAnyReleaseSourceParam = (-not [string]::IsNullOrWhiteSpace($ReleaseSourceMat
 $hasAllReleaseSourceParams = (-not [string]::IsNullOrWhiteSpace($ReleaseSourceMaterialsZip)) -and
     (-not [string]::IsNullOrWhiteSpace($ReleaseSourceMaterialsSha256)) -and
     (-not [string]::IsNullOrWhiteSpace($ReleaseSourceUrl))
-if ($RequireReleaseSourceMaterials -and -not $hasAllReleaseSourceParams) {
-    throw "REFUSING TO PACKAGE: -RequireReleaseSourceMaterials requires non-empty -ReleaseSourceMaterialsZip, -ReleaseSourceMaterialsSha256, and -ReleaseSourceUrl."
+# M13: require verified LGPL source materials by default for public/release packaging;
+# local unpromoted development builds must opt out explicitly via -LocalDev.
+$requireMaterials = $RequireReleaseSourceMaterials -or (-not $LocalDev)
+if ($requireMaterials -and -not $hasAllReleaseSourceParams) {
+    throw "REFUSING TO PACKAGE: Public/release packaging requires -ReleaseSourceMaterialsZip, -ReleaseSourceMaterialsSha256, and -ReleaseSourceUrl (pass -LocalDev for non-promotable local development builds)."
 }
 if ($hasAnyReleaseSourceParam -and -not $hasAllReleaseSourceParams) {
     throw "REFUSING TO PACKAGE: -ReleaseSourceMaterialsZip, -ReleaseSourceMaterialsSha256, and -ReleaseSourceUrl must all be provided together."
@@ -625,6 +629,17 @@ try {
         }
         if ($portableVerifyResult.Output) {
             Write-Host $portableVerifyResult.Output
+        }
+        if ($hasAllReleaseSourceParams) {
+            $zipHandle = [System.IO.Compression.ZipFile]::OpenRead($stagedPortablePath)
+            try {
+                $hasOfferEntry = $zipHandle.Entries | Where-Object { $_.FullName -match '(^|/)WINDOWS-NATIVE-SOURCE-OFFER\.txt$' } | Select-Object -First 1
+                if (-not $hasOfferEntry) {
+                    throw "REFUSING TO PROMOTE: Portable ZIP missing embedded WINDOWS-NATIVE-SOURCE-OFFER.txt"
+                }
+            } finally {
+                $zipHandle.Dispose()
+            }
         }
         Move-Item -LiteralPath $stagedPortablePath -Destination $portableFullPath -Force
         $portableSize = (Get-Item -LiteralPath $portableFullPath).Length

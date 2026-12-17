@@ -349,6 +349,86 @@ fun AllChannelsScreen(
                 }
             }
 
+            if (state.directorySearchQuery.isNotBlank() && state.liveNowSearchResults.isNotEmpty()) {
+                Text(
+                    text = "${stringResource(Res.string.search_live_now_section)} (${state.liveNowSearchResults.size})",
+                    color = DialbirdLiveGreen,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() },
+                )
+                LazyRow(
+                    modifier = Modifier.focusRestorer(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    itemsIndexed(
+                        state.liveNowSearchResults,
+                        key = { idx, it -> "live_now_${it.channel.channelId}_$idx" },
+                        contentType = { _, _ -> "live_now_search_hit" },
+                    ) { idx, hit ->
+                        val ch = hit.channel
+                        val qualityTag = when {
+                            ch.heightPx >= 2160 -> "4K"
+                            ch.heightPx >= 720 -> "HD"
+                            ch.heightPx in 1..719 -> "SD"
+                            else -> null
+                        }
+                        val headline = hit.verifiedGameLabel.ifBlank { hit.program?.title.orEmpty() }.ifBlank { ch.title }
+                        val hitFocusKey = "live_now_${ch.channelId}_$idx"
+                        val hitFocus = overlayFocusRestore.rememberRequester(hitFocusKey)
+                        DialbirdDoubleRingCard(
+                            modifier = Modifier.focusRequester(hitFocus),
+                            onClick = { viewModel.openChannelInSinglePlayer(ch) },
+                        ) {
+                            Row(
+                                modifier = Modifier.widthIn(min = 220.dp, max = 300.dp).padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(9.dp),
+                            ) {
+                                ChannelBadgeOrLogo(channel = ch, size = 30.dp)
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = ch.title,
+                                            color = DialbirdWhite,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                        if (qualityTag != null) {
+                                            DialbirdMetadataTag(qualityTag, DialbirdAccentText)
+                                        }
+                                        DialbirdMetadataTag(stringResource(Res.string.common_live), DialbirdLiveGreen)
+                                        if (hit.isVerifiedLiveGame) {
+                                            DialbirdMetadataTag(stringResource(Res.string.search_verified_game_badge), DialbirdGold)
+                                        }
+                                    }
+                                    val timePart = hit.program?.let {
+                                        " · ${formatEpochClock(it.startEpochSec, activeTimeZone, state.use24HourTime, activeLocale)}"
+                                    }.orEmpty()
+                                    Text(
+                                        text = "$headline$timePart",
+                                        color = DialbirdTextMuted,
+                                        style = TabularTextStyle,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if (state.directorySearchQuery.isNotBlank() && state.epgSearchResults.isNotEmpty()) {
                 Text(
                     text = stringResource(Res.string.browse_matching_shows),
@@ -453,7 +533,7 @@ fun AllChannelsScreen(
                 },
             )
 
-            if (!state.hasLoadedCatalog && filtered.isEmpty() && state.epgSearchResults.isEmpty()) {
+            if (!state.hasLoadedCatalog && filtered.isEmpty() && state.epgSearchResults.isEmpty() && state.liveNowSearchResults.isEmpty()) {
                 val shimmer = rememberShimmerProgress()
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     repeat(6) {
@@ -464,7 +544,7 @@ fun AllChannelsScreen(
                         )
                     }
                 }
-            } else if (filtered.isEmpty() && state.epgSearchResults.isEmpty()) {
+            } else if (filtered.isEmpty() && state.epgSearchResults.isEmpty() && state.liveNowSearchResults.isEmpty()) {
                 val hasFilter = state.directorySearchQuery.isNotBlank() || state.directoryFavoritesOnly
                 val failingSources = remember(state.sources) {
                     state.sources.filter { it.enabled && it.lastSyncError.isNotBlank() }

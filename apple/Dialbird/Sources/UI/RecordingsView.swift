@@ -221,7 +221,9 @@ struct RecordingsView: View {
                             .foregroundStyle(theme.accentText)
                     }
                 }
-                ForEach(model.companionRecordings.prefix(6)) { item in
+                // M11: render the full authorized Companion list lazily instead of slicing .prefix(6).
+                LazyVStack(alignment: .leading, spacing: 10) {
+                ForEach(model.companionRecordings) { item in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.title).font(DialbirdTheme.font(13, weight: .semibold)).foregroundStyle(theme.textPrimary)
@@ -232,19 +234,22 @@ struct RecordingsView: View {
                         Spacer()
                         if item.streamReady {
                             Button(model.loc("common_play")) {
-                                // Re-check at tap time and mint the loopback URL lazily: profile, DVR module,
-                                // or parental lock may have changed since render.
+                                // Re-check at tap time and resolve all parts lazily (H14).
                                 let currentState = model.uiState
                                 guard currentState.enabledModules.effectiveDvr,
                                       model.canAccessCompanionRecording(item) else { return }
-                                guard let loop = model.companionClient.playbackLoopbackUrl(recordingId: item.id, partIndex: 0) else {
+                                let totalParts = max(1, min(16, item.partCount ?? ((item.failoverCount ?? 0) + 1)))
+                                let partUrls = (0..<totalParts).compactMap { idx in
+                                    model.companionClient.playbackLoopbackUrl(recordingId: item.id, partIndex: idx)
+                                }
+                                guard !partUrls.isEmpty else {
                                     model.store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
                                     return
                                 }
                                 activeSavedPlayback = SavedRecordingTarget(
                                     id: item.id,
                                     title: item.title,
-                                    urls: [loop],
+                                    urls: partUrls,
                                     ownerProfileId: currentState.activeProfile.id,
                                     recording: nil,
                                     companionItem: item,
@@ -256,6 +261,7 @@ struct RecordingsView: View {
                             .tint(theme.accent)
                         }
                     }
+                }
                 }
             }
         }
@@ -373,7 +379,7 @@ struct RecordingsView: View {
                             .background(Capsule().fill(rec.status == Recording.Companion.shared.ACTIVE ? theme.liveGreen.opacity(0.2) : theme.pillIdle))
                             .foregroundStyle(rec.status == Recording.Companion.shared.ACTIVE ? theme.liveGreen : theme.accentText)
                     }
-                    Text("\(rec.channelTitle) · \(rec.effectiveStorageLabel) · \(DialbirdTimeFormatter.formatDateAndTime(epochMs: rec.startMs, use24Hour: st.use24HourTime, timeZone: tz))")
+                    Text("\(rec.channelTitle) · \(rec.effectiveStorageLabel) · \(DialbirdTimeFormatter.formatDateAndTime(epochMs: rec.startMs, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))")
                         .font(DialbirdTheme.font(12))
                         .foregroundStyle(theme.textMuted)
                     let detailText = localizedRecordingDetail(rec)
@@ -581,9 +587,22 @@ private struct SavedRecordingPlayerSheet: View {
     @State private var hasClosed = false
     @State private var openPartTask: Task<Void, Never>?
     @State private var openPartGeneration: UInt64 = 0
+    @State private var activeAdPromptMarker: AdBreakMarker?
+    @State private var handledAdMarkerStarts: Set<Int64> = []
     #if os(tvOS)
     @FocusState private var focusedArea: PlayerFocusTarget?
     #endif
+
+    private var currentPartAdMarkers: [AdBreakMarker] {
+        let raw = target.recording?.adMarkersJson ?? target.companionItem?.adMarkersJson ?? ""
+        let decoded = CommercialSkipMarkers.shared.decode(rawJson: raw)
+        return decoded.filter { marker in
+            if let idx = marker.partIndex {
+                return idx.intValue == currentPartIndex
+            }
+            return currentPartIndex == 0
+        }
+    }
 
     private var isPlaybackAuthorized: Bool {
         let st = model.uiState
@@ -657,8 +676,9 @@ private struct SavedRecordingPlayerSheet: View {
                     .focused($focusedArea, equals: .playPause)
                     #endif
 
-                    Button("+30s") {
-                        seekRelative(deltaMs: 30_000)
+                    let jumpSec = Int64(max(15, model.uiState.commercialJumpSec))
+                    Button("+\(jumpSec)s") {
+                        seekRelative(deltaMs: jumpSec * 1_000)
                     }
                     .buttonStyle(.bordered)
 
@@ -704,6 +724,60 @@ private struct SavedRecordingPlayerSheet: View {
                 #else
                 Spacer()
                 #endif
+
+                if let adMarker = activeAdPromptMarker {
+                    HStack {
+                        Spacer()
+                        Button(model.loc("recordings_skip_commercial_btn")) {
+                            handledAdMarkerStarts.insert(adMarker.startMs)
+                            activeAdPromptMarker = nil
+                            let slot = model.playbackEngine.acquireSlot(slotId: 0)
+                            slot.seekTo(positionMs: adMarker.endMs)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button(model.loc("common_close")) {
+                            handledAdMarkerStarts.insert(adMarker.startMs)
+                            activeAdPromptMarker = nil
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(20)
+                }
+            }
+        }
+        .task(id: currentPartIndex) {
+            // M10: auto-advance multi-part recordings on EOF and drive AUTO_SKIP / PROMPT commercial markers.
+            let markers = currentPartAdMarkers
+            while !Task.isCancelled && !hasClosed {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled && !hasClosed else { break }
+                if let slotState = model.playbackEngine.slotState(slotId: 0),
+                   slotState.status == .ended,
+                   currentPartIndex + 1 < target.urls.count {
+                    switchPart(to: currentPartIndex + 1)
+                    break
+                }
+                let mode = model.uiState.commercialSkipMode
+                if mode == .off || markers.isEmpty {
+                    if activeAdPromptMarker != nil { activeAdPromptMarker = nil }
+                    continue
+                }
+                let slot = model.playbackEngine.acquireSlot(slotId: 0)
+                let pos = slot.currentPositionMs()?.int64Value ?? 0
+                if let hit = markers.first(where: { pos >= $0.startMs && pos < $0.endMs }) {
+                    if !handledAdMarkerStarts.contains(hit.startMs) {
+                        if mode == .autoSkip {
+                            handledAdMarkerStarts.insert(hit.startMs)
+                            activeAdPromptMarker = nil
+                            slot.seekTo(positionMs: hit.endMs)
+                            model.store.showToast(msg: model.loc("recordings_ad_skipped"), action: nil)
+                        } else if activeAdPromptMarker?.startMs != hit.startMs {
+                            activeAdPromptMarker = hit
+                        }
+                    }
+                } else if activeAdPromptMarker != nil {
+                    activeAdPromptMarker = nil
+                }
             }
         }
         .onChange(of: isPlaybackAuthorized, initial: true) { _, allowed in
@@ -717,7 +791,16 @@ private struct SavedRecordingPlayerSheet: View {
                 return
             }
             model.store.setSavedRecordingOpen(open: true)
-            openPart(index: 0, useSavedStartPos: true)
+            // H14: restore saved partIndex + partPositionMs instead of always reopening part 0 with cumulative offset.
+            let initialPartIndex: Int
+            if model.uiState.activeProfile.id == target.ownerProfileId,
+               let saved = model.store.getSavedWatchProgress(itemType: "recording", itemId: target.id) {
+                initialPartIndex = max(0, min(target.urls.count - 1, Int(saved.partIndex)))
+            } else {
+                initialPartIndex = 0
+            }
+            currentPartIndex = initialPartIndex
+            openPart(index: initialPartIndex, useSavedStartPos: true)
         }
         .onDisappear {
             closePlayback()
@@ -747,10 +830,15 @@ private struct SavedRecordingPlayerSheet: View {
             userAgent: model.uiState.defaultUserAgent,
             headers: target.headers
         )
-        let startMs: KotlinLong? = (useSavedStartPos && target.recording != nil && model.uiState.activeProfile.id == target.ownerProfileId) ? target.recording.map {
-            let saved = model.store.getSavedWatchProgressMs(itemType: "recording", itemId: $0.id)
-            return KotlinLong(value: saved)
-        } : nil
+        let startMs: KotlinLong? = (useSavedStartPos && model.uiState.activeProfile.id == target.ownerProfileId) ? {
+            if let saved = model.store.getSavedWatchProgress(itemType: "recording", itemId: target.id) {
+                let offset = Int(saved.partIndex) == index
+                    ? (saved.partPositionMs > 0 ? saved.partPositionMs : saved.positionMs)
+                    : 0
+                return offset > 0 ? KotlinLong(value: offset) : nil
+            }
+            return nil
+        }() : nil
         let cfg = AppleModelBuilders.shared.makeRecordingPlaybackConfig(
             recordingId: target.id,
             startPositionMs: startMs,
@@ -784,6 +872,8 @@ private struct SavedRecordingPlayerSheet: View {
         guard newIndex >= 0 && newIndex < target.urls.count else { return }
         currentPartIndex = newIndex
         isPaused = false
+        activeAdPromptMarker = nil
+        handledAdMarkerStarts.removeAll()
         openPart(index: newIndex, useSavedStartPos: false)
     }
 

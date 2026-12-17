@@ -113,6 +113,14 @@ interface RecordingDao {
     @Query("SELECT * FROM recordings ORDER BY startMs DESC")
     fun observe(): Flow<List<Recording>>
 
+    // Opt #9: observe only active/imminent rows so quota mirroring doesn't re-emit completed history.
+    @Query("SELECT * FROM recordings WHERE status IN ('Scheduled','Recording') AND sourceId != 'nas_shared' ORDER BY startMs ASC")
+    fun observePending(): Flow<List<Recording>>
+
+    // H02: recover recordings interrupted by daemon shutdown while their broadcast window is still open.
+    @Query("SELECT * FROM recordings WHERE status = 'Partial' AND detailCode IN ('interrupted','interrupted_resumed') AND endMs > :nowMs AND sourceId != 'nas_shared'")
+    suspend fun interruptedRecoverable(nowMs: Long): List<Recording>
+
     @Query("SELECT * FROM recordings ORDER BY startMs DESC")
     suspend fun getAll(): List<Recording>
 
@@ -158,6 +166,10 @@ interface RecordingDao {
 
     @Query("UPDATE recordings SET adMarkersJson=:adMarkersJson, failoverCount=:failoverCount WHERE id=:id")
     suspend fun updateCaptureMetadata(id: String, adMarkersJson: String?, failoverCount: Int): Int
+
+    // H06: update active sourceId when cross-source failover transfers a recording to a backup account.
+    @Query("UPDATE recordings SET sourceId=:sourceId WHERE id=:id AND status = 'Recording'")
+    suspend fun updateActiveSourceId(id: String, sourceId: String): Int
 
     // Recording has no foreign-key CASCADE links and schedulers enforce slot uniqueness via findBySlot;
     // @Upsert preserves Room v10 schema JSON while avoiding silent row deletion on secondary index collisions.

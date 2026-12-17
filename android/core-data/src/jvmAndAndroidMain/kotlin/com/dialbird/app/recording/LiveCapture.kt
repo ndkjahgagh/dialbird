@@ -108,7 +108,7 @@ class LiveCapture(
     private var failoverCount = 0
     private val buffer = ByteArray(STREAM_BUFFER_BYTES)
     private val scte35Scanner by lazy { Scte35TsScanner(elapsedRealtimeClock()) }
-    private var lastReportedMarkerCount = 0
+    private var lastReportedMarkers: List<AdBreakMarker> = emptyList()
     private val triedFeedUrls = HashSet<String>().apply { add(request.url) }
     private var feedCandidatesExhausted = false
     private val hlsChildRefreshRetries = mutableMapOf<String, Int>()
@@ -300,8 +300,8 @@ class LiveCapture(
     private fun maybePublishAdMarkers(nowElapsedMs: Long) {
         val cb = onAdMarkersUpdated ?: return
         val snapshot = scte35Scanner.snapshotMarkers(nowElapsedMs)
-        if (snapshot.size > lastReportedMarkerCount) {
-            lastReportedMarkerCount = snapshot.size
+        if (snapshot.isNotEmpty() && snapshot != lastReportedMarkers) {
+            lastReportedMarkers = snapshot
             cb.invoke(snapshot)
         }
     }

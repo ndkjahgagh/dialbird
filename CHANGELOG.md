@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [3.5.6] - 2026-12-17 (`versionCode 356`)
+
+Unified **"Live now"** Live TV Search with local Sports Hub corroboration, Room `v14` persistent `{catchup-id}` & horizon index migration, full remediation of all 34 engineering review findings (`H01`–`H14`, `M01`–`M17`, `L01`–`L03`), and all 10 cross-platform performance/architecture optimizations across Android, Android TV, Windows Desktop (MSIX `3.5.6.0`), Linux/macOS Desktop (`3.5.6`), and Apple (`3.5.6` / `356`).
+
+### Added & Optimized
+- **Unified "Live now" Live TV Search & Sports Hub Corroboration:** Added `searchLiveNowMatches` and `liveNowSearchResults` in `core-vm`, surfacing a top **"Live now"** band across Android TV (`GuideSearchDialog` with automatic reveal when Channels has 0 hits), Android Mobile, Desktop (`AllChannelsScreen`, `GuideSearchDialog`), and Apple (`LiveGuideView`) with one-click live tuning, separate HD/SD/alternate feed rows, local Sports Hub corroboration for generic EPG listings (e.g., `"NFL Football"`), and full parental/profile enforcement.
+- **Room `v14` Persistent `{catchup-id}` & Guide/Sync Optimizations (`M02`, `M14`, `Opt #1`–`#10`):**
+  - Added `catchupId` column (`MIGRATION_13_14`, schema `14.json`) across `epg_programs`, `epg_programs_staging`, and `StartupCatalogCache`, raised `CatchupTemplateEngine` bucket cap to 60k, added DB fallback, and refused blank required `{catchup-id}` URLs.
+  - Added composite EPG horizon index `(sourceId, feedKey, startEpochSec, endEpochSec)` (`Opt #3`, 158× faster) and skipped FTS rebuilds on 0-row EPG commits (`Opt #1` / `M14`, 0.011 ms / 0 WAL).
+  - Replaced 50k-row backup peer scans with indexed SQL (`Opt #2`), moved read-only Companion prep outside DB write transactions (`Opt #6`), wired reactive `RecordingDao.observePending()` (`Opt #9`), split Compose Guide base vs. replay projection (`Opt #7`), memoized O(1) `channelEntriesById` lookups (`Opt #10`), added O(1) `catalogRevision` list keys on Apple (`Opt #5`), off-main-queue proxy registration (`Opt #4`), and streaming 16 MiB artwork cap (`Opt #8`).
+
+### Fixed & Hardened
+- **Core Data & Sync (`M01`, `M03`, `M15`, `L03`):** Case-sensitive `GLOB` cleanup in `MIGRATION_12_13`, atomic profile deletion sync signaling inside mutex, exclusive `.dialbird-sync.lock` serialization for `SMB_NAS` `UserSyncRepository`, and ESPN throttle/expiry regression coverage.
+- **Android DVR, Playback, Thermal & Cast (`H01`, `H03`, `H09`, `H10`, `M04`, `M05`, `M07`, `M08`):** Tri-state `SafSizeProbe` preventing false empty-recording deletion; DB commit verification before SMB index publish; restart-resumed local-part continuation; `partIndex`-anchored commercial skip markers; non-colliding `slotFallbackPrepGenOffset` and preserved playback speed across Media3→libmpv fallback; separate thermal vs. drop-burst decimation; lazy `CastContext` initialization on explicit user Cast tap; and strict HTTPS non-LAN `X-Plex-Token` query stripping.
+- **Desktop DVR Agent, Companion, Proxy, AFR & Packaging (`H02`, `H04`–`H08`, `H14`, `M06`, `M12`, `M13`, `L01`):** Recoverable `PARTIAL (INTERRUPTED)` mid-window shutdown & late-start (>60s) classification; master `index.m3u8` validation; HTTP `409` rejection for unmatched Companion schedules without fallback; cross-source failover quota checks; decoupled DVR recovery with bounded-backoff Companion bind retry; opaque session-only external-player proxy URLs with fail-closed credential guard; bounded-backoff chase-play; multi-monitor Windows AFR tracking; default-required LGPL source materials in `build-msix.ps1` with `-LocalDev` opt-out; and 7-locale DVR toast strings.
+- **Apple DVR, HLS, Multi-Part, Commercial Skip, Audio Boost & Locale (`H12`–`H14`, `M09`–`M11`, `M17`, `L02`):** Verified app-owned loopback bypass for Companion/SMB proxies; nested HLS `.m3u8` URI rewriting and `..` rejection in `CompanionLoopbackStreamProxy`; optional `failoverCount`/`partCount`/`adMarkersJson` decoding and deduplicated Companion/SMB parts; EOF auto-advance, `(partIndex, partPositionMs)` resume, and `AUTO_SKIP`/`PROMPT` commercial skip in `SavedRecordingPlayerSheet`; synchronized `playWhenReady` on `pause()`/`play()`; EPG-only inspector resolution; and locale-aware `DialbirdTimeFormatter` across all Apple views.
+
 ## [3.5.5] - 2026-12-17 (`versionCode 355`)
 
 Full-codebase adversarial audit remediation (80 verified security, stability, lifecycle, and performance fixes), Room `v13` dedicated unindexed staging tables, and upgraded Windows code-signing / portable packaging pipeline across Android, Android TV, Windows Desktop (MSIX `3.5.5.0`), Linux/macOS Desktop (`3.5.5`), and Apple (`3.5.5` / `355`).

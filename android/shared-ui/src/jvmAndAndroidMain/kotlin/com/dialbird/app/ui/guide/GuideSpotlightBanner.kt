@@ -222,12 +222,17 @@ internal fun GuideSpotlightBanner(
     val focusedId = spotlightState.focusedChannelId
     val focusedStart = spotlightState.focusedProgramStart
     val focusedRowIdx = spotlightState.focusedRowIndex
-    val explicitFocused = remember(channels, focusedId, focusedRowIdx) {
+    val channelsById = remember(channels) {
+        HashMap<String, ChannelEntity>(channels.size).apply {
+            for (ch in channels) put(ch.channelId, ch)
+        }
+    }
+    val explicitFocused = remember(channels, channelsById, focusedId, focusedRowIdx) {
         if (focusedId == null) {
             null
         } else {
             channels.getOrNull(focusedRowIdx)?.takeIf { it.channelId == focusedId }
-                ?: channels.firstOrNull { it.channelId == focusedId }
+                ?: channelsById[focusedId]
         }
     }
     val fCh = explicitFocused ?: activePreview ?: channels.firstOrNull()

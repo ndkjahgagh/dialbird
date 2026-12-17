@@ -51,6 +51,17 @@ final class AppleGuideSearchTests: XCTestCase {
             [hit], visibleChannels: [current], activeSection: .favorites, favoriteChannelIds: [current.channelId],
             tvGuideFavoritesOnly: false, tvGuideReplaysOnly: false, selectedBucket: nil, channelPrefs: [:]
         ).count, 1)
+
+        // M17: EPG-only match resolves against eligibleProgramResults even when displayed station list is empty.
+        let resolved = LiveGuideView.resolveInspectedChannel(
+            inspectedChannel: current,
+            inspectedProgram: hit.program,
+            displayed: [],
+            eligiblePrograms: rehydrated,
+            query: "news"
+        )
+        XCTAssertEqual(resolved?.channelId, current.channelId)
+        XCTAssertEqual(resolved?.streamRef, "current")
     }
 
     private func searchKey(
@@ -93,7 +104,7 @@ final class AppleGuideSearchTests: XCTestCase {
                 id: 1, sourceId: channel.sourceId, tvgIdLower: channel.tvgIdLower, startEpochSec: 10,
                 endEpochSec: 20, title: "News at ten", subtitle: "", description: "", category: "",
                 isLive: true, isNew: false, iconUrl: "", normBlob: "", isSpecificMatchup: false,
-                feedKey: 0
+                feedKey: 0, catchupId: ""
             )
         )
     }

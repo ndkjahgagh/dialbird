@@ -363,7 +363,7 @@ object DesktopExternalPlayer {
                         expiryFutureRef.set(future)
                     }
                 }
-                // Pass only the local proxy URL to the external player; headers & auth stay inside the proxy.
+                // Pass only the opaque local proxy URL to the external player; target URL & auth stay inside the proxy.
                 val proxiedRequest = ResolvedPlaybackRequest(
                     url = proxyUrl,
                     userAgent = "",
@@ -377,7 +377,19 @@ object DesktopExternalPlayer {
                 )
             }
         }
+        // H08: fail closed if an HTTP stream carries credentials or private headers and safe proxy routing failed.
+        if (isHttp && requiresOpaqueProxy(trimmedUrl, request.headers)) {
+            throw IllegalStateException("Secure local playback proxy is required to hand off credentialed streams")
+        }
         return PreparedLaunch(command = buildCommand(player, request, title))
+    }
+
+    private fun requiresOpaqueProxy(url: String, headers: Map<String, String>): Boolean {
+        if (StreamUrlResolver.hasPrivateHeaders(headers)) return true
+        return !StreamUrlResolver.isCredentialSafeTransport(
+            url.replaceFirst("https://", "http://", ignoreCase = true),
+            knownSecrets = StreamUrlResolver.activeConfiguredSecrets(),
+        )
     }
 
     /**

@@ -298,6 +298,13 @@ class CompanionSecurityAndRollbackTest {
                             canonicalKey = "ch1_hd",
                             title = "Channel 1",
                         ),
+                        ChannelEntity(
+                            channelId = "ch-2",
+                            sourceId = "src-1",
+                            streamRef = "http://203.0.113.10/live/ch2.ts",
+                            canonicalKey = "ch2_hd",
+                            title = "Channel 2",
+                        ),
                     ),
                 )
                 // Seed replaceable FAILED bySlot occupant with its own staged companion stream fallback.
@@ -398,6 +405,18 @@ class CompanionSecurityAndRollbackTest {
                     .build(),
             ).execute().use { resp -> assertEquals(201, resp.code) }
             assertEquals(listOf("rec_imm_d46_ok"), launcherCalls)
+
+            // 4b. H05: Unmatched channel with no fallback streamUrl must be rejected with 409 Conflict before DB writes.
+            client.newCall(
+                Request.Builder()
+                    .url("$base/api/dvr/recordings/schedule")
+                    .header("Authorization", "Bearer $bearer")
+                    .post(
+                        """{"id":"rec_unmatched_h05","channelId":"ch-unmatched","sourceId":"src-1","title":"Unmatched","startMs":$start0,"endMs":$end0}"""
+                            .toRequestBody("application/json".toMediaType()),
+                    )
+                    .build(),
+            ).execute().use { resp -> assertEquals(409, resp.code) }
 
             // 4. VP1-OPS-04: Immediate recording where BOTH runTaskNow AND direct launcher fail rolls back -> 500!
             launcherResult.set(false)

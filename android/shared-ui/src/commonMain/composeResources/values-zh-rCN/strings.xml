@@ -243,6 +243,9 @@
     <string name="guide_no_channels_body">请同步播放源以刷新频道列表。</string>
     <string name="guide_show_all_channels">显示全部频道</string>
     <string name="guide_search_dialog_title">搜索频道与节目单</string>
+    <string name="search_live_now_section">正在直播</string>
+    <string name="search_upcoming_section">即将播出与回看</string>
+    <string name="search_verified_game_badge">体育赛事核验</string>
     <string name="guide_search_input_label">频道、节目或球队</string>
     <string name="guide_search_voice_prompt">语音搜索电视指南</string>
     <string name="guide_search_hint">按名称或频道号搜索直播频道，以及正在播出、即将播出和回看节目。</string>
@@ -833,7 +836,7 @@
     <string name="settings_privacy_h1">存储在您设备上的数据</string>
     <string name="settings_privacy_b1">Dialbird 会在您的设备上存储您添加的播放源、频道和节目单信息、关注的球队和频道、提醒、最近观看的频道以及播放偏好设置。录制文件使用您选择的存储位置或 DVR 服务器。Dialbird 还会在本地存储预约计划、家长控制规则和加盐 PIN 校验值。您可在“录制”页面删除单个录制文件。服务商凭据和私有流信息仅用于连接您选择的服务。本应用无需注册 Dialbird 账号。</string>
     <string name="settings_privacy_h2">与服务商及 ESPN 的连接</string>
-    <string name="settings_privacy_b2">您的设备直接向您配置的提供商和媒体主机请求播放列表、指南数据、频道图标、直播流和回放（包括 Jellyfin、Plex Media Server 以及可选的 plex.tv 登录）。这些服务会收到您的 IP 地址、请求的资源以及所需的身份验证。Stalker 门户还会收到您输入的设备 MAC。体育中心向 ESPN 请求联赛比分和所选球队赛程。您启用的可选功能会直接连接到 api.themoviedb.org（在您提供个人令牌时获取 TMDB 元数据）、api.introdb.app（可选片头跳过标记）、您配置的 DNS-over-HTTPS 提供商，或您自己的 SMB NAS / WebDAV 服务器以进行加密同步。在装有 Google Play 服务的手机和平板电脑上，可选的 Chromecast 功能使用 Google Cast SDK，会自动向 Google 发送加密的 Cast 发现、会话和诊断遥测数据（在 Android TV 上绝不初始化）。Dialbird 不运营中央观看历史服务器。</string>
+    <string name="settings_privacy_b2">您的设备直接向您配置的提供商和媒体主机请求播放列表、指南数据、频道图标、直播流和回放（包括 Jellyfin、Plex Media Server 以及可选的 plex.tv 登录）。这些服务会收到您的 IP 地址、请求的资源以及所需的身份验证。Stalker 门户还会收到您输入的设备 MAC。体育中心向 ESPN 请求联赛比分和所选球队赛程。您启用的可选功能会直接连接到 api.themoviedb.org（在您提供个人令牌时获取 TMDB 元数据）、api.introdb.app（可选片头跳过标记）、您配置的 DNS-over-HTTPS 提供商，或您自己的 SMB NAS / WebDAV 服务器以进行加密同步。在装有 Google Play 服务的手机和平板电脑上，可选的 Chromecast 功能仅在您点按投屏时初始化 Google Cast SDK（绝不在启动时初始化，也绝不在 Android TV 上初始化），随后向 Google 发送加密的 Cast 发现、会话和诊断遥测数据。Dialbird 不运营中央观看历史服务器。</string>
     <string name="settings_privacy_h3">配对、导出与其他播放器</string>
     <string name="settings_privacy_b3">启动手机配对或电视快速克隆会在本地网络上开启临时加密 HTTPS 服务。在输入提供商信息前，请核对显示的证书指纹。关闭设置即停止服务。含凭据的备份会使用您的口令加密；清理版选项不包含凭据。当您直接投屏到 Chromecast、选择外部播放器或分享备份时，所选设备或接收方将收到执行该操作所需的数据。</string>
     <string name="settings_privacy_h4">数据保留与删除</string>

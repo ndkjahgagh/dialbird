@@ -84,6 +84,7 @@ data class CachedProgramSummary(
     val isNew: Boolean = false,
     val displayOffsetSeconds: Long = 0L,
     val feedKey: Long = 0L,
+    val catchupId: String = "",
 )
 
 @OptIn(ExperimentalSerializationApi::class)
@@ -259,6 +260,7 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
                             isNew = p.isNew,
                             displayOffsetSeconds = p.startEpochSec - p.providerStartEpochSec(),
                             feedKey = p.feedKey,
+                            catchupId = p.catchupId,
                         )
                     }
                 }
@@ -371,6 +373,7 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
                         category = p.category,
                         isLive = p.isLive,
                         isNew = p.isNew,
+                        catchupId = p.catchupId,
                     ).withDisplayOffsetSeconds(p.displayOffsetSeconds)
                 }
                 val (cur, next) = com.dialbird.app.sports.EpgSelectionPolicy.selectCurrentAndNext(mapped, nowEpochSec)

@@ -543,7 +543,7 @@ struct SettingsView: View {
 
                             if st.userSyncStatus.lastSyncEpochMs > 0 {
                                 let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
-                                Text(DialbirdTimeFormatter.formatDateAndTime(epochMs: st.userSyncStatus.lastSyncEpochMs, use24Hour: st.use24HourTime, timeZone: tz))
+                                Text(DialbirdTimeFormatter.formatDateAndTime(epochMs: st.userSyncStatus.lastSyncEpochMs, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))
                                     .font(DialbirdTheme.font(11))
                                     .foregroundStyle(theme.textMuted)
                             }
@@ -1409,7 +1409,7 @@ struct SettingsView: View {
 
                     actionRow(
                         title: model.loc("settings_licenses_title"),
-                        subtitle: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.5.5") · MPVKit (LGPL), AMSMB2 (MIT/LGPL), KMP",
+                        subtitle: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.5.6") · MPVKit (LGPL), AMSMB2 (MIT/LGPL), KMP",
                         button: model.loc("settings_licenses_view_text")
                     ) { showLicensesSheet = true }
                 }

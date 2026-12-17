@@ -25,8 +25,13 @@ object CatchupTemplateEngine {
     private val NUMERIC_TZ_RE = Regex("""^(?:UTC|GMT)?\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?$""", RegexOption.IGNORE_CASE)
     private val SAFE_CATCHUP_ID_RE = Regex("""^[A-Za-z0-9_.\-:]+$""")
 
-    private const val MAX_IDS_PER_FEED_BUCKET = 25_000
+    private val CATCHUP_ID_PLACEHOLDER_RE = Regex("""\$?\{catchup-id(?::[^}]*)?\}""", RegexOption.IGNORE_CASE)
+
+    private const val MAX_IDS_PER_FEED_BUCKET = 60_000
     private const val MAX_FEED_BUCKETS = 64
+
+    fun requiresCatchupId(template: String): Boolean =
+        template.isNotBlank() && CATCHUP_ID_PLACEHOLDER_RE.containsMatchIn(template)
 
     private val catchupMetaLock = SynchronizedObject()
     // Indexed by (feedKey, sourceId) for O(1) per-feed eviction on publish (fixes P2-22 linear scan).
@@ -116,7 +121,7 @@ object CatchupTemplateEngine {
             return bucket[provKey] ?: dispKey?.let { bucket[it] }
         }
 
-        return synchronized(catchupMetaLock) {
+        val fromCache = synchronized(catchupMetaLock) {
             lookupIn(feedCatchupBuckets[program.feedKey to program.sourceId])
                 ?: lookupIn(directCatchupIdsBySource[program.sourceId])
                 ?: if (program.feedKey == 0L) {
@@ -127,6 +132,12 @@ object CatchupTemplateEngine {
                     null
                 }
         }
+        if (!fromCache.isNullOrEmpty()) return fromCache
+        // M02: fall back to DB-persisted catchupId for committed live rows so replays survive restart / HTTP 304 / LRU eviction.
+        if (program.id != 0L && !program.sourceId.contains("__staging")) {
+            return UrlSecurityPolicy.sanitizeHeaderValue(program.catchupId).takeIf { it.isNotEmpty() }
+        }
+        return null
     }
 
     fun clearProgrammeCatchupIds() {

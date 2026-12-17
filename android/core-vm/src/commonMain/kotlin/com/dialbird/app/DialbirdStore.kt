@@ -2306,6 +2306,11 @@ class DialbirdStore(
         limit: Int = 150,
     ): List<EpgSearchResult> = epgGuide.searchGuidePrograms(query, includeCatchupDays, limit)
 
+    suspend fun searchLiveNowMatches(
+        query: String,
+        limit: Int = 60,
+    ): List<LiveNowSearchHit> = epgGuide.searchLiveNowMatches(query, limit)
+
     suspend fun searchGuideChannels(query: String, limit: Int = 80): List<ChannelEntity> =
         epgGuide.searchGuideChannels(query, limit)
 

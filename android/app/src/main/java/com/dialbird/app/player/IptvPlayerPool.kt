@@ -402,7 +402,10 @@ class IptvPlayerPool(
     ) {
         @Volatile internal var currentResolutionTier: VideoResolutionTier? = null
         @Volatile internal var isPrimaryOrFocusedMultiViewTile: Boolean = slotIndex == 0
-        @Volatile internal var forceTemporalDecimation: Boolean = false
+        @Volatile internal var thermalForceDecimation: Boolean = false
+        @Volatile internal var dropBurstForceDecimation: Boolean = false
+        internal val forceTemporalDecimation: Boolean
+            get() = thermalForceDecimation || dropBurstForceDecimation
         @Volatile internal var hlsDiscontinuityStallSeen: Boolean = false
         @Volatile internal var lastAspectMode: VideoAspectMode = VideoAspectMode.FIT
         internal var transport: ViewerTransport? = null
@@ -754,6 +757,8 @@ class IptvPlayerPool(
         slot.audioUnderrunCount = 0
         slot.rebufferCount = 0
         slot.hfrDropBurstCount = 0
+        slot.thermalForceDecimation = false
+        slot.dropBurstForceDecimation = false
         slot.mpvRouteNotificationSent = false
         slot.activeVideoDecoderName = ""
         slot.renderedChannel.value = null
@@ -985,8 +990,10 @@ class IptvPlayerPool(
                     MultiViewTileVideoCap(854, 480, 30, 1_500_000)
                 }
                 for ((idx, slot) in slots) {
-                    if (slot.released || !slot.isMultiViewMode || idx == focusedAudioSlot) continue
-                    slot.forceTemporalDecimation = true
+                    if (slot.released || !slot.isMultiViewMode) continue
+                    val isSecondary = idx != focusedAudioSlot
+                    slot.thermalForceDecimation = isSecondary
+                    if (!isSecondary) continue
                     slot.trackSelector.parameters = slot.trackSelector.buildUponParameters()
                         .setMaxVideoSize(severeCap.maxWidth, severeCap.maxHeight)
                         .setMaxVideoFrameRate(severeCap.maxFrameRate)
@@ -996,6 +1003,10 @@ class IptvPlayerPool(
                         .build()
                 }
             } else {
+                // M08: always clear thermal decimation across ALL slots on cooling, even if layout snapshot is absent.
+                for ((_, slot) in slots) {
+                    if (!slot.released) slot.thermalForceDecimation = false
+                }
                 lastMultiViewLayoutParams?.let { mv ->
                     updateMultiViewTileVideoCaps(
                         layout = mv.layout,
@@ -2077,7 +2088,7 @@ class IptvPlayerPool(
                                 .build()
                         }
                         if (!managed.isPrimaryOrFocusedMultiViewTile) {
-                            managed.forceTemporalDecimation = true
+                            managed.dropBurstForceDecimation = true
                         }
                     } else if (managed.tunnelingActive && slotTunnelingFailed[slotIndex] != true) {
                         slotTunnelingFailed[slotIndex] = true
@@ -2613,7 +2624,8 @@ class IptvPlayerPool(
             slot.tileLivenessTracker.reset()
             slot.fpsCollapseDetector.reset()
             slot.hlsDiscontinuityStallSeen = false
-            slot.forceTemporalDecimation = false
+            slot.thermalForceDecimation = false
+            slot.dropBurstForceDecimation = false
             slotHdrFallbackAttempted.remove(slot.slotIndex)
             slotHdrForceMode.remove(slot.slotIndex)
             slotStripHdr10Plus.remove(slot.slotIndex)
@@ -3094,8 +3106,9 @@ class IptvPlayerPool(
             if (!slot.isMultiViewMode || slot.released) continue
             val isPrimaryOrFocused = idx == focusedSlotIndex
             slot.isPrimaryOrFocusedMultiViewTile = isPrimaryOrFocused
+            slot.thermalForceDecimation = thermal >= PowerManager.THERMAL_STATUS_SEVERE && !isPrimaryOrFocused
             if (isPrimaryOrFocused) {
-                slot.forceTemporalDecimation = false
+                slot.dropBurstForceDecimation = false
             }
             // V-NEW-3: Update surviving Multi-View tiles' LoadControl buffer policy in place when
             // transitioning tile counts (e.g., 1+3 -> PiP expands 6 MiB -> 10 MiB forward budget).

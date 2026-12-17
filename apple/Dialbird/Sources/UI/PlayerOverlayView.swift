@@ -1143,7 +1143,7 @@ struct PlayerOverlayView: View {
         let maxOffsetMin = max(120, Int(max(1, channel.catchupDays)) * 24 * 60)
         let targetEpochSec = nowSec - Int64(customCatchupOffsetMin) * 60
         let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
-        let targetClock = DialbirdTimeFormatter.formatClockTime(epochSec: targetEpochSec, use24Hour: st.use24HourTime, timeZone: tz)
+        let targetClock = DialbirdTimeFormatter.formatClockTime(epochSec: targetEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)
 
         NavigationStack {
             Form {

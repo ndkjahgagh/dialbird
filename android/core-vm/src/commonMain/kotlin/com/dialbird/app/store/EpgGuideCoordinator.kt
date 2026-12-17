@@ -4,6 +4,8 @@ import com.dialbird.app.DialbirdStore
 import com.dialbird.app.DialbirdStoreKeys
 import com.dialbird.app.EpgSearchResult
 import com.dialbird.app.GuideProgramFilter
+import com.dialbird.app.LiveNowSearchHit
+import com.dialbird.app.LiveSearchMatchKind
 import com.dialbird.app.MainUiState
 import com.dialbird.app.SavedGuideSearch
 import com.dialbird.app.SavedGuideSearches
@@ -14,6 +16,8 @@ import com.dialbird.app.data.db.EpgChannelOption
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.sports.EpgSelectionPolicy
+import com.dialbird.app.sports.GameEventItem
+import com.dialbird.app.sports.GameScorecardPolicy
 import com.dialbird.app.data.ingest.GuideHealthPolicy
 import com.dialbird.app.sports.GuideSummaryCache
 import com.dialbird.app.data.ingest.SyncRepository
@@ -435,7 +439,12 @@ internal class EpgGuideCoordinator(
         store.storePlatform.savedStateSetString(DialbirdStoreKeys.KEY_DIRECTORY_SEARCH, q)
         store.jobs.cancel(ParentalSessionCoordinator.JOB_SEARCH)
         store.uiStateHolder.update {
-            it.copy(directorySearchQuery = q, ftsSearchChannelIds = null, epgSearchResults = emptyList())
+            it.copy(
+                directorySearchQuery = q,
+                ftsSearchChannelIds = null,
+                epgSearchResults = emptyList(),
+                liveNowSearchResults = emptyList(),
+            )
         }
         val trimmed = q.trim()
         if (trimmed.isBlank()) return
@@ -475,10 +484,21 @@ internal class EpgGuideCoordinator(
             ensureActive()
             val mergedHits: Set<String> = directAndPrefHits + ftsHits.orEmpty() + likeHits
             val epgMatched = collectEligibleGuideMatches(stSnap, trimmed, includeCatchupDays = 0, limit = 30)
+            val liveNowMatched = collectLiveNowMatches(
+                state = stSnap,
+                trimmed = trimmed,
+                limit = 40,
+                precomputedEpg = epgMatched,
+                precomputedChannelIds = mergedHits,
+            )
             ensureActive()
             store.uiStateHolder.update { current ->
                 if (current.directorySearchQuery == q) {
-                    current.copy(ftsSearchChannelIds = mergedHits, epgSearchResults = epgMatched)
+                    current.copy(
+                        ftsSearchChannelIds = mergedHits,
+                        epgSearchResults = epgMatched,
+                        liveNowSearchResults = liveNowMatched,
+                    )
                 } else current
             }
         }
@@ -526,6 +546,138 @@ internal class EpgGuideCoordinator(
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@withContext emptyList()
         collectEligibleGuideMatches(store.uiStateHolder.value, trimmed, includeCatchupDays, limit.coerceIn(1, 150))
+    }
+
+    suspend fun searchLiveNowMatches(
+        query: String,
+        limit: Int = 60,
+    ): List<LiveNowSearchHit> = withContext(store.ioDispatcher) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@withContext emptyList()
+        collectLiveNowMatches(store.uiStateHolder.value, trimmed, limit.coerceIn(1, 150))
+    }
+
+    private fun gameMatchesLiveQuery(
+        game: GameEventItem,
+        rawTokens: List<String>,
+        normTokens: List<String>,
+    ): Boolean {
+        if (rawTokens.isEmpty()) return false
+        val hayRaw = buildString {
+            append(game.title).append(' ')
+            append(game.shortTitle).append(' ')
+            append(game.leagueLabel).append(' ')
+            append(game.homeTeam.name).append(' ')
+            append(game.homeTeam.shortName).append(' ')
+            append(game.homeTeam.abbreviation).append(' ')
+            append(game.awayTeam.name).append(' ')
+            append(game.awayTeam.shortName).append(' ')
+            append(game.awayTeam.abbreviation)
+        }
+        val hayNorm = SmartChannelMapper.normalizeProviderText(hayRaw).uppercase()
+        return rawTokens.indices.all { i ->
+            val raw = rawTokens[i]
+            val norm = normTokens.getOrElse(i) { "" }
+            hayRaw.contains(raw, ignoreCase = true) || (norm.isNotEmpty() && hayNorm.contains(norm))
+        }
+    }
+
+    internal suspend fun collectLiveNowMatches(
+        state: MainUiState,
+        trimmed: String,
+        limit: Int,
+        precomputedEpg: List<EpgSearchResult>? = null,
+        precomputedChannelIds: Set<String>? = null,
+    ): List<LiveNowSearchHit> {
+        if (trimmed.isEmpty() || state.visibleChannels.isEmpty()) return emptyList()
+        val nowSec = store.storePlatform.currentTimeMs() / 1000L
+        val visibleById = HashMap<String, ChannelEntity>(state.visibleChannels.size)
+        for (ch in state.visibleChannels) {
+            visibleById.putIfAbsent(ch.channelId, ch)
+        }
+        val byChannelId = LinkedHashMap<String, LiveNowSearchHit>()
+
+        // 1. Live EPG matches (every distinct HD/SD/alternate feed stays its own row).
+        val epgHits = precomputedEpg ?: collectEligibleGuideMatches(state, trimmed, includeCatchupDays = 0, limit = limit)
+        for (hit in epgHits) {
+            if (nowSec !in hit.program.startEpochSec until hit.program.endEpochSec) continue
+            val ch = visibleById[hit.channel.channelId] ?: continue
+            byChannelId.putIfAbsent(
+                ch.channelId,
+                LiveNowSearchHit(
+                    channel = ch,
+                    program = hit.program,
+                    matchKind = LiveSearchMatchKind.EPG_LIVE,
+                ),
+            )
+        }
+
+        // 2. Local Sports Hub corroboration (zero network calls; strictly filtered by visibleById / parental rules).
+        val rawTokens = trimmed.split(searchTokenSplitRe).map { it.trim() }.filter { it.isNotEmpty() }
+        val normTokens = rawTokens.map { SmartChannelMapper.normalizeProviderText(it).uppercase() }
+        for (game in state.games) {
+            if (!game.isLive || game.isCompleted) continue
+            if (!gameMatchesLiveQuery(game, rawTokens, normTokens)) continue
+            val gameLabel = game.shortTitle.ifBlank { game.title }
+            for (feed in game.feeds) {
+                if (!GameScorecardPolicy.isVerifiedLiveBroadcast(feed)) continue
+                val ch = visibleById[feed.channelId] ?: continue
+                val existing = byChannelId[ch.channelId]
+                if (existing != null) {
+                    byChannelId[ch.channelId] = existing.copy(
+                        verifiedGameLabel = existing.verifiedGameLabel.ifBlank { gameLabel },
+                        isVerifiedLiveGame = true,
+                    )
+                } else {
+                    val liveProg = EpgSelectionPolicy.selectCurrentAndNext(
+                        state.epgByChannelId[ch.channelId].orEmpty(),
+                        nowSec,
+                    ).first
+                    byChannelId[ch.channelId] = LiveNowSearchHit(
+                        channel = ch,
+                        program = liveProg,
+                        matchKind = LiveSearchMatchKind.SPORTS_VERIFIED_LIVE,
+                        verifiedGameLabel = gameLabel,
+                        isVerifiedLiveGame = true,
+                    )
+                }
+            }
+        }
+
+        // 3. Matching station names not already surfaced via live EPG or Sports Hub.
+        val matchingChannels: List<ChannelEntity> = if (precomputedChannelIds != null) {
+            precomputedChannelIds.mapNotNull { visibleById[it] }
+        } else {
+            searchGuideChannels(trimmed, limit = limit)
+        }
+        for (ch in matchingChannels) {
+            if (ch.channelId in byChannelId) continue
+            val liveProg = EpgSelectionPolicy.selectCurrentAndNext(
+                state.epgByChannelId[ch.channelId].orEmpty(),
+                nowSec,
+            ).first
+            byChannelId[ch.channelId] = LiveNowSearchHit(
+                channel = ch,
+                program = liveProg,
+                matchKind = LiveSearchMatchKind.CHANNEL_NAME,
+            )
+        }
+
+        return byChannelId.values.sortedWith(
+            compareBy<LiveNowSearchHit>(
+                {
+                    when {
+                        it.isVerifiedLiveGame -> 0
+                        it.matchKind == LiveSearchMatchKind.EPG_LIVE -> 1
+                        it.matchKind == LiveSearchMatchKind.SPORTS_VERIFIED_LIVE -> 1
+                        else -> 2
+                    }
+                },
+                { -it.channel.heightPx },
+                { it.channel.title.lowercase() },
+                { it.channel.channelId },
+            ),
+        ).take(limit.coerceIn(1, 150))
     }
 
     suspend fun searchGuideChannels(query: String, limit: Int = 80): List<ChannelEntity> = withContext(store.ioDispatcher) {

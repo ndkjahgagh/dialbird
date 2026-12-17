@@ -1,6 +1,7 @@
 package com.dialbird.app.data.ingest
 
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.UrlSecurityPolicy
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.mapping.CountryChannelFilter
 import com.dialbird.app.data.mapping.NormalizedEpgIdentity
@@ -240,17 +241,18 @@ object XmltvStreamParser : XmltvStreamParserBase() {
             targets: List<String>,
             catchupId: String = "",
         ) {
+            val cleanCatchupId = UrlSecurityPolicy.sanitizeHeaderValue(catchupId.ifEmpty { template.catchupId }).take(256)
             for (targetTvg in targets) {
-                batch.add(template.copy(tvgIdLower = targetTvg))
-                if (catchupId.isNotEmpty()) {
+                batch.add(template.copy(tvgIdLower = targetTvg, catchupId = cleanCatchupId))
+                if (cleanCatchupId.isNotEmpty()) {
                     if (catchupIdsByProgramKey.size < 50_000) {
-                        catchupIdsByProgramKey[programCatchupKey(canonicalSourceId, targetTvg, template.startEpochSec)] = catchupId
+                        catchupIdsByProgramKey[programCatchupKey(canonicalSourceId, targetTvg, template.startEpochSec)] = cleanCatchupId
                     }
                     if (!deferCatchupPublication) StreamUrlResolver.registerProgrammeCatchupId(
                         sourceId = canonicalSourceId,
                         tvgIdLower = targetTvg,
                         startEpochSec = template.startEpochSec,
-                        catchupId = catchupId,
+                        catchupId = cleanCatchupId,
                     )
                 }
                 kept++
@@ -449,6 +451,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                                 iconUrl = curIconUrl,
                                 normBlob = normBlob,
                                 isSpecificMatchup = isMatchup,
+                                catchupId = UrlSecurityPolicy.sanitizeHeaderValue(curCatchupId).take(256),
                             )
                             if (curTargetTvgIds.isNotEmpty()) {
                                 queueProgramme(template, curTargetTvgIds, curCatchupId)

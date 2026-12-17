@@ -1387,6 +1387,24 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         return RegisteredRoute(routeId: routeId, proxyUrl: proxyUrl)
     }
 
+    /// Opt #4: Off-main-queue route registration so NWListener readiness wait never stalls `.main`.
+    func registerRouteAsync(
+        targetUrl: URL,
+        headers: [String: String],
+        customAuthHeaderNames: Set<String> = []
+    ) async -> RegisteredRoute? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let route = self.registerRoute(
+                    targetUrl: targetUrl,
+                    headers: headers,
+                    customAuthHeaderNames: customAuthHeaderNames
+                )
+                continuation.resume(returning: route)
+            }
+        }
+    }
+
     static func encodeProxyTarget(_ url: URL) -> String {
         Data(url.absoluteString.utf8)
             .base64EncodedString()

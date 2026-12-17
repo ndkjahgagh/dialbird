@@ -52,6 +52,7 @@ class WindowsDisplayAfrManager(
         val isCasting: Boolean = false,
         val holdTransition: Boolean = false,
         val window: Window? = null,
+        val displayTopologyRevision: Int = 0,
     )
 
     interface AfrDisplayBackend {
@@ -120,13 +121,19 @@ class WindowsDisplayAfrManager(
                 }
                 return false
             }
+            val deviceName = backend.resolveDeviceName(request.window)
+            // M12: check monitor change even during holdTransition so moving monitors doesn't leave the old display stuck.
+            if (appliedMode != null && baselineDeviceName != deviceName) {
+                if (!restoreBaselineLocked()) {
+                    // Keep pending restore target until confirmed restoration succeeds before switching another display.
+                    return false
+                }
+            }
             if (request.holdTransition) {
                 return false
             }
-
-            val deviceName = backend.resolveDeviceName(request.window)
-            if (appliedMode != null && baselineDeviceName != deviceName) {
-                restoreBaselineLocked()
+            if (deviceName == null && request.window != null) {
+                return false
             }
 
             val current = backend.getCurrentMode(deviceName) ?: return false
@@ -209,11 +216,19 @@ class WindowsDisplayAfrManager(
         val base = baselineMode
         val dev = baselineDeviceName
         val hadApplied = appliedMode != null
-        appliedMode = null
-        baselineMode = null
-        baselineDeviceName = null
-        if (!hadApplied) return false
-        return runCatching { backend.restoreDefaultMode(dev, base) }.getOrDefault(false)
+        if (!hadApplied) {
+            baselineMode = null
+            baselineDeviceName = null
+            return true
+        }
+        val restored = runCatching { backend.restoreDefaultMode(dev, base) }.getOrDefault(false)
+        if (restored) {
+            // M12: clear baseline only after confirmed restoration so transient failures retry on next tick/shutdown.
+            appliedMode = null
+            baselineMode = null
+            baselineDeviceName = null
+        }
+        return restored
     }
 
     private fun registerShutdownHookLocked() {

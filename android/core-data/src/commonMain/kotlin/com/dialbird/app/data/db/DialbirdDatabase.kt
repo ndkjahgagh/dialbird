@@ -44,7 +44,7 @@ expect open class DialbirdDatabaseCompanionBase()
         PlexOfflineProgressOutboxEntity::class,
         PlexDownloadRuleEntity::class,
     ],
-    version = 13,
+    version = 14,
     exportSchema = true,
 )
 @ConstructedBy(DialbirdDatabaseConstructor::class)
@@ -347,9 +347,25 @@ abstract class DialbirdDatabase : RoomDatabase() {
                     "CREATE INDEX IF NOT EXISTS `index_epg_programs_staging_sourceId_feedKey` " +
                         "ON `epg_programs_staging` (`sourceId`, `feedKey`)",
                 )
-                // Clean up any orphaned legacy staging rows left in live tables by crashed v12 syncs.
-                connection.execSQL("DELETE FROM `channels` WHERE `sourceId` LIKE '%\\_\\_staging%' ESCAPE '\\' OR `channelId` LIKE '\\_\\_stg\\_\\_%' ESCAPE '\\'")
-                connection.execSQL("DELETE FROM `epg_programs` WHERE `sourceId` LIKE '%\\_\\_staging%' ESCAPE '\\'")
+                // Clean up any orphaned legacy staging rows left in live tables by crashed v12 syncs (L03: case-sensitive GLOB + live-source guard).
+                connection.execSQL("DELETE FROM `channels` WHERE (`sourceId` GLOB '*__staging*' OR `channelId` GLOB '__stg__*') AND `sourceId` NOT IN (SELECT `id` FROM `playlist_sources`)")
+                connection.execSQL("DELETE FROM `epg_programs` WHERE `sourceId` GLOB '*__staging*' AND `sourceId` NOT IN (SELECT `id` FROM `playlist_sources`)")
+            }
+        }
+
+        val MIGRATION_13_14 = object : Migration(13, 14) {
+            override fun migrate(connection: SQLiteConnection) {
+                // M02: persist XMLTV catchup-id on EPG rows so replays survive restarts & HTTP 304.
+                connection.execSQL("ALTER TABLE `epg_programs` ADD COLUMN `catchupId` TEXT NOT NULL DEFAULT ''")
+                connection.execSQL("ALTER TABLE `epg_programs_staging` ADD COLUMN `catchupId` TEXT NOT NULL DEFAULT ''")
+                // Opt #3: covering feed-horizon index for removeLiveProgramsInFeedHorizon & feed-scoped deletes.
+                connection.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_epg_programs_sourceId_feedKey_startEpochSec_endEpochSec` " +
+                        "ON `epg_programs` (`sourceId`, `feedKey`, `startEpochSec`, `endEpochSec`)",
+                )
+                // Revalidate the next guide sync once so existing databases hydrate persisted catchupId values.
+                connection.execSQL("UPDATE `playlist_sources` SET `epgEtag` = '', `epgLastModified` = ''")
+                connection.execSQL("UPDATE `extra_epg_sources` SET `etag` = ''")
             }
         }
 
@@ -366,6 +382,7 @@ abstract class DialbirdDatabase : RoomDatabase() {
             MIGRATION_10_11,
             MIGRATION_11_12,
             MIGRATION_12_13,
+            MIGRATION_13_14,
         )
 
         internal val CHANNELS_FTS_TRIGGER_NAMES = listOf(

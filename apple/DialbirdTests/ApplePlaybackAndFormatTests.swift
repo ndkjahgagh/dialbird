@@ -1016,5 +1016,40 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         slot.setVideoDecoderOverride(mode: .software)
         slot.setVideoDecoderOverride(mode: nil)
         engine.setSlotVolume(0.45, slotId: 0)
+
+        // M09: pause() must clear playWhenReady in currentConfig so subsequent reloads (e.g. audio boost) stay paused.
+        let m09EngineCfg = PlayerEngineConfig(
+            liveBufferProfile: .normal,
+            audioOutputMode: .auto,
+            videoDecoderMode: .hardware,
+            abrPolicy: .autoAbr,
+            tunneledPlayback: false,
+            stereoDownmix: false,
+            afrMode: .seamlessOnly,
+            audioSyncOffsetMs: 0,
+            multiViewTileCount: 1,
+            liveBackBufferMs: 0,
+            liveTimeshiftSec: 0,
+            broadcastLoudnessMode: .off,
+            audioGainPercent: 100,
+            playbackEnginePreference: .auto,
+            doviProfile7Mode: DoviProfile7Mode.companion.fromString(raw: "CONVERT_TO_8_1"),
+            pgsHdrBrightnessPercent: 70,
+            useLibassForAss: true,
+            forceTrueHdPassthrough: false,
+            plexAudioPassthroughCodecs: PlayerEngineConfig.Companion.shared.DEFAULT_PLEX_PASSTHROUGH_CODECS,
+            plexSubtitlePolicy: .clientSideNeverBurn
+        )
+        slot.currentConfig = AppleModelBuilders.shared.makeRecordingPlaybackConfig(
+            recordingId: "rec-m09",
+            startPositionMs: nil,
+            engineConfig: m09EngineCfg,
+            aspectMode: .fit
+        )
+        XCTAssertEqual(slot.currentConfig?.playWhenReady, true)
+        slot.pause()
+        XCTAssertEqual(slot.currentConfig?.playWhenReady, false)
+        slot.play()
+        XCTAssertEqual(slot.currentConfig?.playWhenReady, true)
     }
 }

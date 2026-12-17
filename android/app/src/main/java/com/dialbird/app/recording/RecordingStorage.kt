@@ -134,6 +134,16 @@ object RecordingStorage {
      * Pure short-circuiting size resolution helper: avoids opening a redundant file descriptor
      * Binder IPC when `ContentResolver.query(OpenableColumns.SIZE)` already returns a valid `> 0` size.
      */
+    /**
+     * Typed result for SAF document size probing (`H01`) so transient provider I/O failures or
+     * unseekable descriptors with stale `OpenableColumns.SIZE = 0` are never misclassified as empty.
+     */
+    sealed class SafSizeProbe {
+        data class Present(val bytes: Long) : SafSizeProbe()
+        data object Empty : SafSizeProbe()
+        data object Indeterminate : SafSizeProbe()
+    }
+
     internal fun resolveSafDocumentByteSize(
         querySize: () -> Long?,
         openStatSize: () -> Long?,
@@ -143,8 +153,18 @@ object RecordingStorage {
         val statSize = openStatSize() ?: return null
         return when {
             statSize >= 0L -> maxOf(statSize, queriedSize ?: 0L)
-            queriedSize != null && queriedSize >= 0L -> queriedSize
+            // H01: stale OpenableColumns.SIZE == 0 with unseekable/pipe descriptor (statSize == -1L)
+            // is indeterminate (-1L), NEVER confirmed empty (0L).
             else -> -1L
+        }
+    }
+
+    fun probeSafDocumentSize(context: Context, uri: Uri): SafSizeProbe {
+        val size = safDocumentByteSize(context, uri)
+        return when {
+            size == null || size < 0L -> SafSizeProbe.Indeterminate
+            size >= MIN_VALID_TS_BYTES -> SafSizeProbe.Present(size)
+            else -> SafSizeProbe.Empty
         }
     }
 

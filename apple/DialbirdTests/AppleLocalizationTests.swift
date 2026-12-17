@@ -65,6 +65,13 @@ final class AppleLocalizationTests: XCTestCase {
 
         let dt = DialbirdTimeFormatter.formatDateAndTime(epochMs: 1_700_000_000_000, use24Hour: true, timeZone: utc)
         XCTAssertFalse(dt.isEmpty)
+        let dtEn = DialbirdTimeFormatter.formatDateAndTime(
+            epochMs: 1_700_000_000_000, use24Hour: true, timeZone: utc, locale: Locale(identifier: "en_US")
+        )
+        let dtFr = DialbirdTimeFormatter.formatDateAndTime(
+            epochMs: 1_700_000_000_000, use24Hour: true, timeZone: utc, locale: Locale(identifier: "fr_FR")
+        )
+        XCTAssertNotEqual(dtEn, dtFr, "L02: DialbirdTimeFormatter must vary localized date/time output by Locale")
         XCTAssertEqual(DialbirdTimeFormatter.formatDuration(ms: 3_665_000), "1:01:05")
     }
 

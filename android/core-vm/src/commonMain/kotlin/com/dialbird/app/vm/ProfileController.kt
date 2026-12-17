@@ -243,6 +243,7 @@ class ProfileController(
             // Publish no outgoing guide rows while the new profile's filters are being applied.
             allEnabledChannels = emptyList(),
             visibleChannels = emptyList(),
+            catalogRevision = catalogRevision + 1L,
             buckets = emptyList(),
             selectedBucket = null,
             availableCustomGroups = emptyList(),
@@ -288,7 +289,7 @@ class ProfileController(
             catchupDiagnostics = CatchupDiagnosticsState(),
             unifiedContinueWatching = emptyList(), continueWatching = emptyList(), progressByKey = emptyMap(),
             favoriteChannelIds = emptySet(), favoriteOrderIds = emptyList(), recentChannelIds = emptyList(),
-            epgSearchResults = emptyList(), epgByChannelId = emptyMap(), ftsSearchChannelIds = null,
+            epgSearchResults = emptyList(), liveNowSearchResults = emptyList(), epgByChannelId = emptyMap(), ftsSearchChannelIds = null,
             guidePreviewChannelId = null,
             lastChannelId = readLastChannelId(next.id),
         )
@@ -716,6 +717,8 @@ class ProfileController(
                     db.plexOfflineProgressOutboxDao().deleteForProfile(cleanId)
                     db.plexDownloadRuleDao().deleteForProfile(cleanId)
                 }
+                // M01: record deletion tombstone before releasing mutex so concurrent sync exports never miss it.
+                host.onProfileMutated(cleanId, deleted = true)
                 ensureDefaultAndLoadProfiles()
             }
         } ?: return false
@@ -751,7 +754,6 @@ class ProfileController(
                 )
             }
         }
-        host.onProfileMutated(cleanId, deleted = true)
         return true
     }
 

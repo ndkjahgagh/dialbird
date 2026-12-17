@@ -218,6 +218,7 @@ data class ChannelFtsEntity(
         Index(value = ["sourceId"]),
         Index(value = ["endEpochSec", "startEpochSec"]),
         Index(value = ["tvgIdLower", "startEpochSec", "endEpochSec"]),
+        Index(value = ["sourceId", "feedKey", "startEpochSec", "endEpochSec"]),
     ],
 )
 data class EpgProgramEntity(
@@ -237,6 +238,8 @@ data class EpgProgramEntity(
     val isSpecificMatchup: Boolean = false,
     /** Stable within a playlist across XMLTV feed reordering. Zero denotes legacy/unattributed rows. */
     @ColumnInfo(defaultValue = "0") val feedKey: Long = 0L,
+    /** Sanitized XMLTV `catchup-id` persisted with the row so replays survive restarts and HTTP 304 (M02). */
+    @ColumnInfo(defaultValue = "") val catchupId: String = "",
 ) {
     @field:Ignore
     private var displayOffsetSeconds = 0L
@@ -259,6 +262,7 @@ data class EpgProgramEntity(
             isNew == other.isNew &&
             isSpecificMatchup == other.isSpecificMatchup &&
             feedKey == other.feedKey &&
+            catchupId == other.catchupId &&
             sourceId == other.sourceId &&
             tvgIdLower == other.tvgIdLower &&
             title == other.title &&
@@ -345,6 +349,7 @@ data class EpgProgramStagingEntity(
     val normBlob: String = "",
     val isSpecificMatchup: Boolean = false,
     @ColumnInfo(defaultValue = "0") val feedKey: Long = 0L,
+    @ColumnInfo(defaultValue = "") val catchupId: String = "",
 )
 
 fun EpgProgramEntity.toStaging(
@@ -365,6 +370,7 @@ fun EpgProgramEntity.toStaging(
     normBlob = normBlob,
     isSpecificMatchup = isSpecificMatchup,
     feedKey = feedKeyOverride,
+    catchupId = catchupId,
 )
 
 @Entity(

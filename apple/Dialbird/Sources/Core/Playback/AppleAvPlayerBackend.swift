@@ -131,10 +131,15 @@ extension ApplePlayerSlotHandle {
         boundRenderView = renderView
         stateLock.unlock()
 
-        // Route all header-bearing HTTP(S) AVPlayer streams through our loopback origin-bound proxy
+        // H12: App-owned Companion / SMB loopback proxies already enforce token auth and TLS pinning;
+        // pass them directly to AVPlayer without provider headers or double-proxying through AppleOriginBoundAuthProxy
+        // (which rightly blocks untrusted loopback SSRF upstreams with HTTP 403).
+        let isAppOwnedLoopback = CompanionLoopbackStreamProxy.shared.isRegisteredLoopbackUrl(url)
+            || AppleSmbClient.shared.isRegisteredLoopbackUrl(url)
+        // Route all header-bearing remote HTTP(S) AVPlayer streams through our loopback origin-bound proxy
         // instead of relying on undocumented private AVURLAsset HTTP header options.
         let isNetworkUrl = AppleStreamSecurity.isAllowedNetworkMediaURL(url)
-        let needsProxy = isNetworkUrl && (AppleOriginBoundAuthProxy.shouldProxy(url: url, headers: headers) || !headers.isEmpty)
+        let needsProxy = !isAppOwnedLoopback && isNetworkUrl && (AppleOriginBoundAuthProxy.shouldProxy(url: url, headers: headers) || !headers.isEmpty)
         let loadUrl: URL
         var createdRouteId: String? = nil
 

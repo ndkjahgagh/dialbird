@@ -33,6 +33,7 @@ interface CastDevice {
     fun isAwaitingResumeHydration(): Boolean
     fun currentSessionId(): String?
     fun currentDeviceId(): String? = null
+    fun checkSupportWithoutInit(isTvDevice: Boolean): Boolean = false
     fun initializeIfAllowed(isTvDevice: Boolean)
     fun hasActiveRemoteMedia(): Boolean
     fun load(payload: CastMediaPayload): Boolean
@@ -79,6 +80,7 @@ class DialbirdCastDevice(private val controller: DialbirdCastController) : CastD
     override fun isAwaitingResumeHydration(): Boolean = controller.isAwaitingResumeHydration()
     override fun currentSessionId(): String? = controller.currentSessionId()
     override fun currentDeviceId(): String? = controller.currentDeviceId()
+    override fun checkSupportWithoutInit(isTvDevice: Boolean): Boolean = controller.checkSupportWithoutInit(isTvDevice)
     override fun initializeIfAllowed(isTvDevice: Boolean) = controller.initializeIfAllowed(isTvDevice)
     override fun hasActiveRemoteMedia(): Boolean = controller.hasActiveRemoteMedia()
     override fun load(payload: CastMediaPayload): Boolean = controller.load(payload)

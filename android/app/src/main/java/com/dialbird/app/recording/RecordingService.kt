@@ -529,6 +529,15 @@ class RecordingService : Service() {
                 }
                 resolvedBackup
             }
+            val currentPartIndex = if (resumedAfterRestart) {
+                val priorExternal = if (!activeSmbPath.get().isNullOrBlank() || !activeSafUri.get().isNullOrBlank()) 1 else 0
+                val priorLocal = withContext(Dispatchers.IO) {
+                    item.mediaParts(this@RecordingService).size
+                }
+                priorExternal + priorLocal
+            } else {
+                0
+            }
             val directory = withContext(Dispatchers.IO) { item.newCaptureDirectory(this@RecordingService) }
             val (smbConfig, smbHostAllowed) = withContext(Dispatchers.IO) {
                 val cfg = store.getSmbDvrConfig()
@@ -537,10 +546,17 @@ class RecordingService : Service() {
             smbConfigSnapshot = smbConfig
             smbTargetIdSnapshot = SmbRecordingStorage.computeTargetId(smbConfig)
             val configuredSafTree = RecordingStorage.readSafTreeUri(this@RecordingService)
-            val canTrySmb = smbHostAllowed &&
+            // M04: when resuming a capture that already wrote local internal parts, stay local so
+            // chronological part order is never reversed by prepending a later external NAS/SAF part.
+            val hasPriorInternalMedia = resumedAfterRestart && withContext(Dispatchers.IO) {
+                item.mediaParts(this@RecordingService).isNotEmpty()
+            }
+            val canTrySmb = !hasPriorInternalMedia &&
+                smbHostAllowed &&
                 activeSmbPath.get().isNullOrBlank() &&
                 activeSafUri.get().isNullOrBlank()
-            val canTrySaf = configuredSafTree != null &&
+            val canTrySaf = !hasPriorInternalMedia &&
+                configuredSafTree != null &&
                 activeSafUri.get().isNullOrBlank() &&
                 activeSmbPath.get().isNullOrBlank()
             // Storage target cascade: SMB/NAS (LAN-valid & reachable) -> SAF External Folder -> Internal noBackupFilesDir
@@ -703,21 +719,16 @@ class RecordingService : Service() {
                     } else {
                         emptyList()
                     }
+                    // M05: anchor markers from this capture session to its partIndex & relative media timeline
+                    // rather than shifting by wall-clock elapsed downtime.
+                    val anchoredNew = markers.map { m -> m.copy(partIndex = currentPartIndex) }
                     val merged = if (priorMarkers.isEmpty()) {
-                        markers
+                        anchoredNew
                     } else {
-                        val priorOffsetMs = (actualStart - item.startMs).coerceAtLeast(0L)
-                        val shiftedNew = markers.map { m ->
-                            m.copy(startMs = m.startMs + priorOffsetMs, endMs = m.endMs + priorOffsetMs)
-                        }
-                        val combined = ArrayList<AdBreakMarker>(priorMarkers.size + shiftedNew.size)
-                        combined.addAll(priorMarkers)
-                        for (nm in shiftedNew) {
-                            if (combined.none { kotlin.math.abs(it.startMs - nm.startMs) < 5_000L }) {
-                                combined.add(nm)
-                            }
-                        }
-                        combined.sortedBy { it.startMs }
+                        val combined = ArrayList<AdBreakMarker>(priorMarkers.size + anchoredNew.size)
+                        combined.addAll(priorMarkers.filter { it.partIndex != currentPartIndex })
+                        combined.addAll(anchoredNew)
+                        combined
                     }
                     val encoded = CommercialSkipMarkers.encode(merged)
                     latestAdMarkersJson.set(encoded)
@@ -863,25 +874,44 @@ class RecordingService : Service() {
                                     null
                                 }
                                 smbUnreachableAtFinalize = smbCheck is SmbSizeResult.Unreachable
+                                val safProbeAtFinalize: RecordingStorage.SafSizeProbe? = if (!finalSafUri.isNullOrBlank()) {
+                                    withContext(Dispatchers.IO) {
+                                        val parsedUri = runCatching { android.net.Uri.parse(finalSafUri) }.getOrNull()
+                                        if (parsedUri != null) {
+                                            RecordingStorage.probeSafDocumentSize(this@RecordingService, parsedUri)
+                                        } else {
+                                            RecordingStorage.SafSizeProbe.Indeterminate
+                                        }
+                                    }
+                                } else {
+                                    null
+                                }
+                                val safIndeterminateWithWrittenBytes =
+                                    safProbeAtFinalize is RecordingStorage.SafSizeProbe.Indeterminate &&
+                                        (if (didFallback) extBytesBeforeFallback else writtenBytes) >= RecordingStorage.MIN_VALID_TS_BYTES
                                 val hasMedia = withContext(Dispatchers.IO) {
                                     when (smbCheck) {
                                         is SmbSizeResult.Found -> smbCheck.bytes >= RecordingStorage.MIN_VALID_TS_BYTES ||
+                                            safIndeterminateWithWrittenBytes ||
                                             effectiveItem.copy(smbRelativePath = null, smbTargetId = null).hasSavedMedia(this@RecordingService)
                                         is SmbSizeResult.Unreachable -> {
                                             val validExternalEstimate = if (didFallback) extBytesBeforeFallback else writtenBytes
                                             validExternalEstimate >= RecordingStorage.MIN_VALID_TS_BYTES ||
+                                                safIndeterminateWithWrittenBytes ||
                                                 effectiveItem.copy(smbRelativePath = null, smbTargetId = null).hasSavedMedia(this@RecordingService)
                                         }
-                                        is SmbSizeResult.NotFound, null -> effectiveItem.hasSavedMedia(
-                                            this@RecordingService,
-                                            allowSmbProbe = !isTimeoutShutdown.get(),
-                                        )
+                                        is SmbSizeResult.NotFound, null -> safIndeterminateWithWrittenBytes ||
+                                            effectiveItem.hasSavedMedia(
+                                                this@RecordingService,
+                                                allowSmbProbe = !isTimeoutShutdown.get(),
+                                            )
                                     }
                                 }
                                 if (!hasMedia) {
                                     withContext(Dispatchers.IO) {
                                         item.directory(this@RecordingService).deleteRecursively()
-                                        if (!finalSafUri.isNullOrBlank()) {
+                                        // H01: never delete a SAF document whose final size probe was indeterminate.
+                                        if (!finalSafUri.isNullOrBlank() && safProbeAtFinalize is RecordingStorage.SafSizeProbe.Empty) {
                                             val safDel = RecordingStorage.deleteSafDocumentResult(this@RecordingService, finalSafUri)
                                             if (safDel is SafDeleteResult.Deleted || safDel is SafDeleteResult.NotFound) {
                                                 persistSafUri = null
@@ -942,7 +972,8 @@ class RecordingService : Service() {
                             }
                             // Atomically persist final SMB/SAF paths, capture metadata, and status in one write transaction
                             // so Room NEVER commits COMPLETE/PARTIAL with null SMB/SAF paths.
-                            persistFinalRecordingState(
+                            // H03: require confirmed DB commit before publishing any terminal NAS manifest entry.
+                            val finalStateCommitted = persistFinalRecordingState(
                                 runInTransaction = { txBlock -> db.runInWriteTransaction(txBlock) },
                                 persistSmbPath = { dao.updateSmbRelativePath(id, persistSmbPath, persistSmbTargetId) },
                                 persistSafUri = { dao.updateSafDocumentUri(id, persistSafUri) },
@@ -950,7 +981,7 @@ class RecordingService : Service() {
                                 transitionStatus = { dao.transitionWithCode(id, Recording.ACTIVE, status, finalDetail, finalCode) },
                                 requireExternalPathPersisted = playable && (!persistSmbPath.isNullOrBlank() || !persistSafUri.isNullOrBlank()),
                             )
-                            if (!persistSmbPath.isNullOrBlank() && effectiveItem.matchesSmbConfig(smbConfigSnapshot)) {
+                            if (finalStateCommitted && !persistSmbPath.isNullOrBlank() && effectiveItem.matchesSmbConfig(smbConfigSnapshot)) {
                                 // Never publish split SMB+internal recordings (fallback OR process-restart split) to peer TVs.
                                 val splitWithInternalFallback = hasInternalMedia
                                 val finalSubdir = SmbRecordingStorage.sanitizeRelativeFilePath(persistSmbPath)?.substringBeforeLast('\\', "")
@@ -1247,8 +1278,11 @@ class RecordingService : Service() {
                         if (requireExternalPathPersisted && (smbRows <= 0 || safRows <= 0)) {
                             throw IllegalStateException("External recording destination path could not be persisted")
                         }
-                        persistCaptureMetadata()
-                        transitionStatus()
+                        val metaRows = persistCaptureMetadata()
+                        val statusRows = transitionStatus()
+                        if (metaRows <= 0 || statusRows <= 0) {
+                            throw IllegalStateException("Final recording status transition affected 0 rows (meta=$metaRows, status=$statusRows)")
+                        }
                     }
                     true
                 } catch (e: CancellationException) {

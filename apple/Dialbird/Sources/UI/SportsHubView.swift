@@ -143,7 +143,7 @@ struct SportsHubView: View {
                             return game.isLive ? model.loc("common_live") : model.loc("sports_status_final", fallback: "Final")
                         }
                         return game.statusDetail.isEmpty
-                            ? DialbirdTimeFormatter.formatClockTime(epochSec: game.startTs, use24Hour: st.use24HourTime, timeZone: tz)
+                            ? DialbirdTimeFormatter.formatClockTime(epochSec: game.startTs, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)
                             : game.statusDetail
                     }()
                     Text(statusText)

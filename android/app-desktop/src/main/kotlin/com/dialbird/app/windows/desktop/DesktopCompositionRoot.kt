@@ -488,7 +488,7 @@ internal class DesktopAppServices(
             appScope.launch {
                 val recordingDao = withContext(Dispatchers.IO) { getDb().recordingDao() }
                 combine(
-                    recordingDao.observe(),
+                    recordingDao.observePending(),
                     store.uiState
                         .map { Triple(it.sources, it.multiViewBudget.accountBySource, it.enabledModules.effectiveDvr) }
                         .distinctUntilChanged(),

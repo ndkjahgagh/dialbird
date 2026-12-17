@@ -465,7 +465,32 @@ class UserSyncRepository(
                 db.plexDownloadRuleDao().deleteForProfile(pid)
             }
 
-            val effectiveDeleteSet = effectiveDeletedProfileIds.toHashSet()
+            // M01: detect profiles deleted locally while remote sync I/O was in flight so they are never resurrected.
+            val midSyncDeletedProfileIds = HashSet<String>()
+            for (p in incomingProfiles) {
+                val pid = p.id
+                if (pid == UserProfileEntity.DEFAULT_ID) continue
+                val existing = existingProfilesById[pid]
+                val localDelTs = latestTombstonesBeforeTx.profileTombstones[pid] ?: 0L
+                val localModTs = latestTombstonesBeforeTx.profileUpdatedAt[pid] ?: 0L
+                val deletedByTombstone = localDelTs > 0L &&
+                    localDelTs >= localModTs &&
+                    (localDelTs >= p.updatedAtEpochMs || (snapshotTimestampMs != null && localDelTs > snapshotTimestampMs))
+                val deletedFromDbMidSync = existing == null && preSyncLocal != null && pid in preSyncProfileIds
+                if (deletedByTombstone || deletedFromDbMidSync) {
+                    midSyncDeletedProfileIds.add(pid)
+                }
+            }
+            val effectiveDeleteSet = (effectiveDeletedProfileIds + midSyncDeletedProfileIds).toHashSet()
+            for (pid in midSyncDeletedProfileIds) {
+                val localDelTs = latestTombstonesBeforeTx.profileTombstones[pid] ?: 0L
+                nextProfileTombstones[pid] = maxOf(
+                    nextProfileTombstones[pid] ?: 0L,
+                    localDelTs,
+                    (snapshotTimestampMs ?: 0L) + 1L,
+                )
+                nextProfileUpdatedAt.remove(pid)
+            }
             deletedProfileSet.addAll(effectiveDeleteSet)
             val finalProfilesById = LinkedHashMap<String, UserProfileEntity>()
             for (p in incomingProfiles) {
@@ -937,31 +962,87 @@ class UserSyncRepository(
                 while (true) {
                     val timestamp = nowMs()
                     val localPayload = exportLocalPayload(deviceId = deviceId, exportedAtMs = timestamp)
+                    if (config.backend == UserSyncBackend.NONE) return@withLock UserSyncResult.NotConfigured
+
+                    if (config.backend == UserSyncBackend.SMB_NAS) {
+                        val smbCfg = (smbConfigOverride ?: secretProvider.getSmbDvrConfig()
+                            ?: throw IOException("SMB NAS DVR configuration is required for SMB sync")).also {
+                            loadedSmbConfig = it
+                        }
+                        if (!smbCfg.isConfigured) throw IOException("SMB NAS is not configured")
+                        val cleanSyncPath = SmbRecordingStorage.sanitizeRelativeFilePath(config.smbRelativePath)
+                            ?: throw IOException("Invalid SMB sync file path")
+                        val slashIdx = cleanSyncPath.lastIndexOf('\\')
+                        val lockPath = if (slashIdx >= 0) {
+                            cleanSyncPath.substring(0, slashIdx + 1) + ".dialbird-sync.lock"
+                        } else {
+                            ".dialbird-sync.lock"
+                        }
+                        val shareLockKey = "${smbCfg.host.trim().lowercase()}|${smbCfg.share.trim().lowercase()}|$lockPath"
+                        var lockedFailure: Throwable? = null
+                        var mergedResult: UserSyncPayload? = null
+                        var hadRemote = false
+                        // M03: serialize cross-device SMB user sync read-merge-write under an exclusive NAS lock.
+                        val lockedOk = SmbRecordingStorage.withProcessShareLock(
+                            lockKey = shareLockKey,
+                            fallback = { block -> block() },
+                        ) {
+                            SmbRecordingStorage.withExclusiveIndexLockSession(
+                                config = smbCfg,
+                                lockRelativePath = lockPath,
+                            ) { session ->
+                                try {
+                                    val remoteEnvelope = when (val res = session.readTextFileResult(cleanSyncPath, ConfigBackupCodec.MAX_BACKUP_BYTES)) {
+                                        is SmbTextReadResult.Found -> res.text
+                                        SmbTextReadResult.NotFound -> null
+                                        SmbTextReadResult.ReadError -> throw IOException("Failed to read SMB sync file")
+                                    }
+                                    val remotePayload = remoteEnvelope?.let { env ->
+                                        val plainJson = ConfigBackupCodec.decryptBackupJson(env, config.syncPassphrase)
+                                        json.decodeFromString<UserSyncPayload>(plainJson)
+                                    }
+                                    hadRemote = remotePayload != null
+                                    val merged = if (remotePayload != null) {
+                                        mergeSyncPayloads(localPayload, remotePayload).copy(
+                                            exportedAtEpochMs = timestamp,
+                                            deviceId = deviceId,
+                                        )
+                                    } else {
+                                        localPayload
+                                    }
+                                    val encodedMerged = json.encodeToString(merged)
+                                    val encryptedEnvelope = ConfigBackupCodec.encryptBackupJson(encodedMerged, config.syncPassphrase)
+                                    ConfigBackupCodec.requireBackupEnvelopeSize(encryptedEnvelope)
+                                    if (!session.writeTextFileAtomic(cleanSyncPath, encryptedEnvelope)) {
+                                        throw IOException("Failed to write encrypted sync file to SMB NAS")
+                                    }
+                                    mergedResult = merged
+                                    true
+                                } catch (t: Throwable) {
+                                    lockedFailure = t
+                                    false
+                                }
+                            }
+                        }
+                        lockedFailure?.let { throw it }
+                        val finalMerged = if (lockedOk) mergedResult else null
+                        if (finalMerged == null) {
+                            throw IOException("Failed to acquire exclusive SMB sync lock on NAS")
+                        }
+                        applyMergedPayload(finalMerged, preSyncLocal = localPayload, snapshotTimestampMs = timestamp)
+                        return@withLock UserSyncResult.Success(
+                            mergedPayload = finalMerged,
+                            hadRemoteSnapshot = hadRemote,
+                            syncedAtEpochMs = timestamp,
+                        )
+                    }
+
                     var remoteEtag: String? = null
                     var remoteLastModified: String? = null
-                    var iterationSmbCfg: SmbDvrConfig? = null
-                    val remoteEnvelope: String? = when (config.backend) {
-                        UserSyncBackend.NONE -> return@withLock UserSyncResult.NotConfigured
-                        UserSyncBackend.WEBDAV -> {
-                            val readRes = webDavTransport.readTextWithEtag(config, DEFAULT_WEBDAV_SYNC_FILE)
-                            remoteEtag = readRes.etag
-                            remoteLastModified = readRes.lastModified
-                            readRes.text
-                        }
-                        UserSyncBackend.SMB_NAS -> {
-                            val smbCfg = (smbConfigOverride ?: secretProvider.getSmbDvrConfig()
-                                ?: throw IOException("SMB NAS DVR configuration is required for SMB sync")).also {
-                                loadedSmbConfig = it
-                                iterationSmbCfg = it
-                            }
-                            if (!smbCfg.isConfigured) throw IOException("SMB NAS is not configured")
-                            when (val res = SmbRecordingStorage.readTextFileResult(smbCfg, config.smbRelativePath, ConfigBackupCodec.MAX_BACKUP_BYTES)) {
-                                is SmbTextReadResult.Found -> res.text
-                                SmbTextReadResult.NotFound -> null
-                                SmbTextReadResult.ReadError -> throw IOException("Failed to read SMB sync file")
-                            }
-                        }
-                    }
+                    val readRes = webDavTransport.readTextWithEtag(config, DEFAULT_WEBDAV_SYNC_FILE)
+                    remoteEtag = readRes.etag
+                    remoteLastModified = readRes.lastModified
+                    val remoteEnvelope: String? = readRes.text
 
                     val remotePayload: UserSyncPayload? = remoteEnvelope?.let { env ->
                         val plainJson = ConfigBackupCodec.decryptBackupJson(env, config.syncPassphrase)
@@ -982,25 +1063,14 @@ class UserSyncRepository(
                     ConfigBackupCodec.requireBackupEnvelopeSize(encryptedEnvelope)
 
                     try {
-                        when (config.backend) {
-                            UserSyncBackend.WEBDAV -> webDavTransport.writeText(
-                                config = config,
-                                relativePath = DEFAULT_WEBDAV_SYNC_FILE,
-                                content = encryptedEnvelope,
-                                expectedEtag = remoteEtag,
-                                createOnly = remoteEnvelope == null,
-                                expectedLastModified = remoteLastModified,
-                            )
-                            UserSyncBackend.SMB_NAS -> {
-                                val smbCfg = iterationSmbCfg ?: smbConfigOverride ?: secretProvider.getSmbDvrConfig()?.also {
-                                    loadedSmbConfig = it
-                                } ?: throw IOException("SMB NAS DVR configuration is required for SMB sync")
-                                if (!SmbRecordingStorage.writeTextFileAtomic(smbCfg, config.smbRelativePath, encryptedEnvelope)) {
-                                    throw IOException("Failed to write encrypted sync file to SMB NAS")
-                                }
-                            }
-                            UserSyncBackend.NONE -> Unit
-                        }
+                        webDavTransport.writeText(
+                            config = config,
+                            relativePath = DEFAULT_WEBDAV_SYNC_FILE,
+                            content = encryptedEnvelope,
+                            expectedEtag = remoteEtag,
+                            createOnly = remoteEnvelope == null,
+                            expectedLastModified = remoteLastModified,
+                        )
                     } catch (e: WebDavSyncTransport.WebDavPreconditionFailedException) {
                         if (attempt < MAX_WEBDAV_PRECONDITION_RETRIES) {
                             attempt++

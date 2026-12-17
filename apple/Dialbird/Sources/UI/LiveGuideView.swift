@@ -23,6 +23,13 @@ struct AppleGuideProgramSearchKey: Equatable {
 struct AppleGuideProgramSearchSnapshot {
     let key: AppleGuideProgramSearchKey
     let hits: [EpgSearchResult]
+    let liveNowHits: [LiveNowSearchHit]
+
+    init(key: AppleGuideProgramSearchKey, hits: [EpgSearchResult], liveNowHits: [LiveNowSearchHit] = []) {
+        self.key = key
+        self.hits = hits
+        self.liveNowHits = liveNowHits
+    }
 
     func results(for currentKey: AppleGuideProgramSearchKey) -> [EpgSearchResult] {
         key == currentKey ? hits : []
@@ -30,16 +37,15 @@ struct AppleGuideProgramSearchSnapshot {
 }
 
 private struct AppleGuideChannelListKey: Equatable {
-    let channelsDigest: Int
+    let catalogRevision: Int64
     let channelsCount: Int
-    let prefsDigest: Int
-    let favoritesDigest: Int
+    let favoriteIds: Set<String>
     let section: String
     let favoritesOnly: Bool
     let replaysOnly: Bool
     let bucket: String?
     let query: String
-    let ftsDigest: Int
+    let ftsIds: Set<String>?
 }
 
 private struct AppleGuideProgramSearchTaskKey: Equatable {
@@ -142,12 +148,29 @@ struct LiveGuideView: View {
                   snap.key.query == searchTaskKey.query,
                   snap.key.queryRevision == searchTaskKey.queryRevision,
                   snap.key.profileId == st.activeProfile.id,
+                  snap.key.rules == st.effectiveParentRules,
                   snap.key.epgRevision == st.epgRevision else {
                 return []
             }
             return Self.eligibleProgramResults(snap.hits, state: st)
         }()
-        let currentInspection = currentInspectedChannel(state: st, displayed: displayed, query: searchTaskKey.query)
+        let eligibleLiveNow: [LiveNowSearchHit] = {
+            guard let snap = programSearchSnapshot,
+                  snap.key.query == searchTaskKey.query,
+                  snap.key.queryRevision == searchTaskKey.queryRevision,
+                  snap.key.profileId == st.activeProfile.id,
+                  snap.key.rules == st.effectiveParentRules,
+                  snap.key.epgRevision == st.epgRevision else {
+                return []
+            }
+            return Self.eligibleLiveNowResults(snap.liveNowHits, state: st)
+        }()
+        let currentInspection = currentInspectedChannel(
+            state: st,
+            displayed: displayed,
+            eligiblePrograms: eligiblePrograms,
+            query: searchTaskKey.query
+        )
         let selectedChannel = currentInspection ?? displayed.first
         let canShowPreview = canShowInlinePreview(for: st)
         let dwellTargetId: String? = (
@@ -196,7 +219,7 @@ struct LiveGuideView: View {
                         epgTimeGridPane(displayed, programMatches: eligiblePrograms, state: st, selectedId: selectedChannel?.channelId)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
-                        channelListPane(displayed, programMatches: eligiblePrograms, state: st, selectedId: selectedChannel?.channelId)
+                        channelListPane(displayed, liveNowMatches: eligibleLiveNow, programMatches: eligiblePrograms, state: st, selectedId: selectedChannel?.channelId)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
 
@@ -208,7 +231,7 @@ struct LiveGuideView: View {
                     }
                 }
             } else {
-                channelListPane(displayed, programMatches: eligiblePrograms, state: st, selectedId: selectedChannel?.channelId)
+                channelListPane(displayed, liveNowMatches: eligibleLiveNow, programMatches: eligiblePrograms, state: st, selectedId: selectedChannel?.channelId)
             }
         }
         .onChange(of: focusedChannelId) { _, fid in
@@ -602,7 +625,7 @@ struct LiveGuideView: View {
 
                     Spacer()
 
-                    Text(DialbirdTimeFormatter.formatDateAndTime(epochMs: windowStart * 1000, use24Hour: st.use24HourTime, timeZone: tz))
+                    Text(DialbirdTimeFormatter.formatDateAndTime(epochMs: windowStart * 1000, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))
                         .font(DialbirdTheme.font(12, weight: .semibold))
                         .foregroundStyle(theme.textMuted)
                 }
@@ -626,7 +649,7 @@ struct LiveGuideView: View {
                                             .font(DialbirdTheme.font(11, weight: .medium))
                                             .foregroundStyle(theme.accentText)
                                             .lineLimit(1)
-                                        Text("\(DialbirdTimeFormatter.formatClockTime(epochSec: hit.program.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz)) – \(DialbirdTimeFormatter.formatClockTime(epochSec: hit.program.endEpochSec, use24Hour: st.use24HourTime, timeZone: tz))")
+                                        Text("\(DialbirdTimeFormatter.formatClockTime(epochSec: hit.program.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)) – \(DialbirdTimeFormatter.formatClockTime(epochSec: hit.program.endEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))")
                                             .font(DialbirdTheme.font(10))
                                             .foregroundStyle(theme.textMuted)
                                     }
@@ -656,7 +679,7 @@ struct LiveGuideView: View {
 
                         ForEach(0..<slotCount, id: \.self) { idx in
                             let t = windowStart + Int64(idx) * slotSeconds
-                            Text(DialbirdTimeFormatter.formatClockTime(epochSec: t, use24Hour: st.use24HourTime, timeZone: tz))
+                            Text(DialbirdTimeFormatter.formatClockTime(epochSec: t, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))
                                 .font(DialbirdTheme.font(12, weight: .semibold))
                                 .foregroundStyle(theme.accentText)
                                 .frame(width: slotWidth, alignment: .leading)
@@ -759,7 +782,7 @@ struct LiveGuideView: View {
                                                         .font(DialbirdTheme.font(12, weight: isLiveNow ? .bold : .medium))
                                                         .foregroundStyle(theme.textPrimary)
                                                         .lineLimit(1)
-                                                    Text(DialbirdTimeFormatter.formatClockTime(epochSec: prog.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz))
+                                                    Text(DialbirdTimeFormatter.formatClockTime(epochSec: prog.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))
                                                         .font(DialbirdTheme.font(10))
                                                         .foregroundStyle(isLiveNow ? theme.liveGreen : theme.textMuted)
                                                         .lineLimit(1)
@@ -792,12 +815,70 @@ struct LiveGuideView: View {
     }
 
     @ViewBuilder
-    private func channelListPane(_ channels: [ChannelEntity], programMatches: [EpgSearchResult], state st: MainUiState, selectedId: String?) -> some View {
+    private func channelListPane(_ channels: [ChannelEntity], liveNowMatches: [LiveNowSearchHit], programMatches: [EpgSearchResult], state st: MainUiState, selectedId: String?) -> some View {
         let nowSec = Int64(Date().timeIntervalSince1970)
         let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
 
         ScrollView {
             LazyVStack(spacing: 8) {
+                if !liveNowMatches.isEmpty {
+                    Text("\(model.loc("search_live_now_section")) (\(liveNowMatches.count))")
+                        .font(DialbirdTheme.font(12, weight: .bold))
+                        .foregroundStyle(theme.liveGreen)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    ForEach(Array(liveNowMatches.enumerated()), id: \.offset) { _, hit in
+                        let ch = hit.channel
+                        let displayTitle = model.store.resolveDisplayChannelTitle(channel: ch, state: st)
+                        let headline = !hit.verifiedGameLabel.isEmpty ? hit.verifiedGameLabel : (hit.program?.title ?? displayTitle)
+                        DialbirdSurfaceCard(isSelected: inspectedChannel?.channelId == ch.channelId, padding: 10) {
+                            Button {
+                                model.store.openChannelInSinglePlayer(
+                                    channel: ch,
+                                    feedOptions: [],
+                                    activeFeedIdx: 0,
+                                    gameId: nil,
+                                    originTeamKey: nil,
+                                    guideProgramStartSec: hit.program.map { KotlinLong(value: $0.startEpochSec) }
+                                )
+                            } label: {
+                                HStack(spacing: 12) {
+                                    ChannelLogoBadge(logoUrl: ch.logoUrl, title: displayTitle, size: 36)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 6) {
+                                            Text(displayTitle)
+                                                .font(DialbirdTheme.font(14, weight: .semibold))
+                                                .foregroundStyle(theme.textPrimary)
+                                                .lineLimit(1)
+                                            QualityTagBadge(heightPx: ch.heightPx, fpsTier: ch.fpsTier)
+                                            if hit.isVerifiedLiveGame {
+                                                Text(model.loc("search_verified_game_badge"))
+                                                    .font(DialbirdTheme.font(10, weight: .bold))
+                                                    .foregroundStyle(theme.accentText)
+                                            }
+                                        }
+                                        if let prog = hit.program {
+                                            Text("\(headline) · \(DialbirdTimeFormatter.formatClockTime(epochSec: prog.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)) – \(DialbirdTimeFormatter.formatClockTime(epochSec: prog.endEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))")
+                                                .font(DialbirdTheme.font(12))
+                                                .foregroundStyle(theme.textMuted)
+                                                .lineLimit(1)
+                                        } else {
+                                            Text(headline)
+                                                .font(DialbirdTheme.font(12))
+                                                .foregroundStyle(theme.textMuted)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer()
+                                    Text(model.loc("common_live"))
+                                        .font(DialbirdTheme.font(10, weight: .bold))
+                                        .foregroundStyle(theme.liveGreen)
+                                }
+                            }
+                            .buttonStyle(.dialbirdFocus(cornerRadius: 10))
+                        }
+                    }
+                }
+
                 if !programMatches.isEmpty {
                     Text(model.loc("guide_showing_epg_matches", Int64(programMatches.count)))
                         .font(DialbirdTheme.font(12, weight: .semibold))
@@ -817,7 +898,7 @@ struct LiveGuideView: View {
                                             .font(DialbirdTheme.font(14, weight: .semibold))
                                             .foregroundStyle(theme.textPrimary)
                                             .lineLimit(1)
-                                        Text("\(displayTitle) · \(DialbirdTimeFormatter.formatClockTime(epochSec: hit.program.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz)) – \(DialbirdTimeFormatter.formatClockTime(epochSec: hit.program.endEpochSec, use24Hour: st.use24HourTime, timeZone: tz))")
+                                        Text("\(displayTitle) · \(DialbirdTimeFormatter.formatClockTime(epochSec: hit.program.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)) – \(DialbirdTimeFormatter.formatClockTime(epochSec: hit.program.endEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))")
                                             .font(DialbirdTheme.font(12))
                                             .foregroundStyle(theme.textMuted)
                                             .lineLimit(1)
@@ -839,7 +920,7 @@ struct LiveGuideView: View {
                     }
                 }
 
-                if channels.isEmpty && programMatches.isEmpty {
+                if channels.isEmpty && programMatches.isEmpty && liveNowMatches.isEmpty {
                     if !hasComputedChannels && !st.visibleChannels.isEmpty {
                         ProgressView()
                             .frame(maxWidth: .infinity)
@@ -896,8 +977,8 @@ struct LiveGuideView: View {
                                             }
 
                                             if let cur {
-                                                let tStart = DialbirdTimeFormatter.formatClockTime(epochSec: cur.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz)
-                                                let tEnd = DialbirdTimeFormatter.formatClockTime(epochSec: cur.endEpochSec, use24Hour: st.use24HourTime, timeZone: tz)
+                                                let tStart = DialbirdTimeFormatter.formatClockTime(epochSec: cur.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)
+                                                let tEnd = DialbirdTimeFormatter.formatClockTime(epochSec: cur.endEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)
                                                 Text("\(cur.title) (\(tStart) - \(tEnd))")
                                                     .font(DialbirdTheme.font(13, weight: .medium))
                                                     .foregroundStyle(theme.textMuted)
@@ -917,7 +998,8 @@ struct LiveGuideView: View {
                                                 let nextStart = DialbirdTimeFormatter.formatClockTime(
                                                     epochSec: next.startEpochSec,
                                                     use24Hour: st.use24HourTime,
-                                                    timeZone: tz
+                                                    timeZone: tz,
+                                                    locale: model.activeLocale
                                                 )
                                                 Text(model.loc("guide_next_program", nextStart, next.title))
                                                     .font(DialbirdTheme.font(11))
@@ -1069,7 +1151,7 @@ struct LiveGuideView: View {
                             Text(prog.title)
                                 .font(DialbirdTheme.font(15, weight: .bold))
                                 .foregroundStyle(theme.textPrimary)
-                            Text("\(DialbirdTimeFormatter.formatClockTime(epochSec: prog.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz)) - \(DialbirdTimeFormatter.formatClockTime(epochSec: prog.endEpochSec, use24Hour: st.use24HourTime, timeZone: tz))")
+                            Text("\(DialbirdTimeFormatter.formatClockTime(epochSec: prog.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)) - \(DialbirdTimeFormatter.formatClockTime(epochSec: prog.endEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))")
                                 .font(DialbirdTheme.font(12, weight: .medium))
                                 .foregroundStyle(theme.accentText)
                             if !prog.description_.isEmpty {
@@ -1163,7 +1245,7 @@ struct LiveGuideView: View {
                             inspectedProgram = prog
                         } label: {
                             HStack {
-                                Text(DialbirdTimeFormatter.formatClockTime(epochSec: prog.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz))
+                                Text(DialbirdTimeFormatter.formatClockTime(epochSec: prog.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))
                                     .font(DialbirdTheme.font(11, weight: .semibold))
                                     .foregroundStyle(theme.accentText)
                                 Text(prog.title)
@@ -1383,50 +1465,19 @@ struct LiveGuideView: View {
     }
 
     private static func makeListKey(_ st: MainUiState, query: String) -> AppleGuideChannelListKey {
-        var chHasher = Hasher()
-        chHasher.combine(st.visibleChannels.count)
-        for ch in st.visibleChannels {
-            chHasher.combine(ch.channelId)
-            chHasher.combine(ch.streamRef)
-            chHasher.combine(ch.bucket)
-            chHasher.combine(ch.canonicalKey)
-            chHasher.combine(ch.visibility)
-        }
-        var prefMix: UInt64 = UInt64(st.channelPrefs.count) &* 0x9E3779B97F4A7C15
-        for (key, pref) in st.channelPrefs {
-            var eh = Hasher()
-            eh.combine(key)
-            eh.combine(pref.customTitle ?? "")
-            eh.combine(pref.customGroup ?? "")
-            prefMix &+= UInt64(bitPattern: Int64(eh.finalize()))
-        }
-        var favMix: UInt64 = UInt64(st.favoriteChannelIds.count) &* 0x9E3779B97F4A7C15
-        for fid in st.favoriteChannelIds {
-            var eh = Hasher()
-            eh.combine(fid)
-            favMix &+= UInt64(bitPattern: Int64(eh.finalize()))
-        }
+        // Opt #5: O(1) catalog/prefs key via monotonic catalogRevision instead of hashing
+        // all 50k ChannelEntity rows synchronously on every SwiftUI body evaluation.
         let ftsIds = (query == st.directorySearchQuery) ? st.ftsSearchChannelIds : nil
-        var ftsMix: UInt64 = 0
-        if let ftsIds {
-            ftsMix = (UInt64(ftsIds.count) &+ 1) &* 0x9E3779B97F4A7C15
-            for id in ftsIds {
-                var eh = Hasher()
-                eh.combine(id)
-                ftsMix &+= UInt64(bitPattern: Int64(eh.finalize()))
-            }
-        }
         return AppleGuideChannelListKey(
-            channelsDigest: chHasher.finalize(),
+            catalogRevision: st.catalogRevision,
             channelsCount: st.visibleChannels.count,
-            prefsDigest: Int(truncatingIfNeeded: prefMix),
-            favoritesDigest: Int(truncatingIfNeeded: favMix),
+            favoriteIds: st.favoriteChannelIds,
             section: st.activeSection.name,
             favoritesOnly: st.tvGuideFavoritesOnly,
             replaysOnly: st.tvGuideReplaysOnly,
             bucket: st.selectedBucket,
             query: query.trimmingCharacters(in: .whitespacesAndNewlines),
-            ftsDigest: Int(truncatingIfNeeded: ftsMix)
+            ftsIds: ftsIds
         )
     }
 
@@ -1482,6 +1533,33 @@ struct LiveGuideView: View {
             }
         }
         return base
+    }
+
+    static func eligibleLiveNowResults(_ rawResults: [LiveNowSearchHit], state st: MainUiState) -> [LiveNowSearchHit] {
+        guard !rawResults.isEmpty else { return [] }
+        let visibleById = Dictionary(st.visibleChannels.map { ($0.channelId, $0) }, uniquingKeysWith: { first, _ in first })
+        return rawResults.compactMap { hit in
+            guard let ch = visibleById[hit.channel.channelId],
+                  ch.sourceId == hit.channel.sourceId,
+                  isChannelEligibleForGuideFilters(
+                      ch,
+                      activeSection: st.activeSection,
+                      favoriteChannelIds: st.favoriteChannelIds,
+                      tvGuideFavoritesOnly: st.tvGuideFavoritesOnly,
+                      tvGuideReplaysOnly: st.tvGuideReplaysOnly,
+                      selectedBucket: st.selectedBucket,
+                      channelPrefs: st.channelPrefs
+                  ) else {
+                return nil
+            }
+            return LiveNowSearchHit(
+                channel: ch,
+                program: hit.program,
+                matchKind: hit.matchKind,
+                verifiedGameLabel: hit.verifiedGameLabel,
+                isVerifiedLiveGame: hit.isVerifiedLiveGame
+            )
+        }
     }
 
     static func eligibleProgramResults(_ rawResults: [EpgSearchResult], state st: MainUiState) -> [EpgSearchResult] {
@@ -1670,15 +1748,54 @@ struct LiveGuideView: View {
         .background(theme.drawer.overlay(alignment: .bottom) { Divider().overlay(theme.cardDivider) })
     }
 
-    private func currentInspectedChannel(state: MainUiState, displayed: [ChannelEntity], query: String) -> ChannelEntity? {
+    static func resolveInspectedChannel(
+        inspectedChannel: ChannelEntity?,
+        inspectedProgram: EpgProgramEntity?,
+        displayed: [ChannelEntity],
+        eligiblePrograms: [EpgSearchResult],
+        query: String
+    ) -> ChannelEntity? {
         guard let inspectedChannel else { return nil }
-        if let inspectedSearchKey,
-           (inspectedSearchKey.query != query || inspectedSearchKey.queryRevision != queryRevision || inspectedSearchKey.profileId != state.activeProfile.id) {
-            return nil
+        // M17: For an EPG programme selection whose station name doesn't match the query, resolve
+        // against current eligibleProgramResults so the inspector never blanks or picks an unrelated channel.
+        if let prog = inspectedProgram {
+            if let matched = eligiblePrograms.first(where: {
+                $0.channel.channelId == inspectedChannel.channelId &&
+                    $0.channel.sourceId == inspectedChannel.sourceId &&
+                    $0.program == prog
+            }) {
+                return matched.channel
+            }
+            if !query.isEmpty {
+                return nil
+            }
         }
         return displayed.first {
             $0.channelId == inspectedChannel.channelId && $0.sourceId == inspectedChannel.sourceId
         }
+    }
+
+    private func currentInspectedChannel(
+        state: MainUiState,
+        displayed: [ChannelEntity],
+        eligiblePrograms: [EpgSearchResult],
+        query: String
+    ) -> ChannelEntity? {
+        if let inspectedSearchKey,
+           (inspectedSearchKey.query != query ||
+               inspectedSearchKey.queryRevision != queryRevision ||
+               inspectedSearchKey.profileId != state.activeProfile.id ||
+               inspectedSearchKey.rules != state.effectiveParentRules ||
+               inspectedSearchKey.epgRevision != state.epgRevision) {
+            return nil
+        }
+        return Self.resolveInspectedChannel(
+            inspectedChannel: inspectedChannel,
+            inspectedProgram: inspectedProgram,
+            displayed: displayed,
+            eligiblePrograms: eligiblePrograms,
+            query: query
+        )
     }
 
     private func handleProgramMatchTap(_ displayedHit: EpgSearchResult, nowSec: Int64) {
@@ -1760,6 +1877,7 @@ struct LiveGuideView: View {
         do {
             try await Task.sleep(nanoseconds: 150_000_000)
             let hits = try await model.store.searchGuidePrograms(query: taskKey.query, includeCatchupDays: 7, limit: 80)
+            let liveHits = try await model.store.searchLiveNowMatches(query: taskKey.query, limit: 40)
             let current = model.uiState
             let currentQuery = (pendingQuery ?? current.directorySearchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !Task.isCancelled,
@@ -1769,7 +1887,7 @@ struct LiveGuideView: View {
                   currentQuery == taskKey.query,
                   activeSavedSearch == nil else { return }
             let snapKey = programSearchKey(current, query: currentQuery)
-            programSearchSnapshot = AppleGuideProgramSearchSnapshot(key: snapKey, hits: hits)
+            programSearchSnapshot = AppleGuideProgramSearchSnapshot(key: snapKey, hits: hits, liveNowHits: liveHits)
         } catch {
             return
         }
@@ -1827,7 +1945,7 @@ struct LiveGuideView: View {
                             )
                         }
                     } label: {
-                        let clock = DialbirdTimeFormatter.formatClockTime(epochSec: match.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz)
+                        let clock = DialbirdTimeFormatter.formatClockTime(epochSec: match.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)
                         DialbirdPill(title: "\(match.programTitle) · \(match.channelTitle) · \(clock)", isSelected: false)
                     }
                     .buttonStyle(.dialbirdPillFocus)

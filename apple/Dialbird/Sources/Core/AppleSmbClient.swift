@@ -292,6 +292,10 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
         #endif
     }
 
+    func isRegisteredLoopbackUrl(_ url: URL) -> Bool {
+        loopbackProxy.isRegisteredLoopbackUrl(url)
+    }
+
     func revokeStreamingLoopbackUrl(_ urlString: String?) {
         #if canImport(AMSMB2)
         guard let urlString, !urlString.isEmpty else { return }
@@ -973,6 +977,20 @@ private final class SmbLoopbackStreamProxy: @unchecked Sendable {
         let ext = (cleanRelativePath as NSString).pathExtension.lowercased()
         let safeExt = ext.isEmpty || ext.contains("/") ? "ts" : ext
         return "http://127.0.0.1:\(p)/\(key)/stream.\(safeExt)"
+    }
+
+    func isRegisteredLoopbackUrl(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "http", url.host == "127.0.0.1" else { return false }
+        let comps = url.path.split(separator: "/").map(String.init)
+        guard comps.count >= 2 else { return false }
+        let key = "\(comps[0])/\(comps[1])"
+        readyCondition.lock()
+        let activePort = port
+        let matches = activePort != 0 && url.port == Int(activePort) &&
+            AppleNetworkAddressPolicy.constantTimeEqual(comps[0], token) &&
+            targets[key] != nil
+        readyCondition.unlock()
+        return matches
     }
 
     func revokeStreamUrl(_ urlString: String) {

@@ -560,11 +560,29 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
             ? ApplePlexArtworkAuthStore.shared.artworkSession
             : ApplePlexArtworkAuthStore.shared.publicArtworkSession
         do {
-            let (data, resp) = try await session.data(for: req)
+            // Opt #8: stream artwork bytes with upfront declared-length rejection and incremental 16 MiB cap
+            // so oversized responses are aborted before buffering in RAM.
+            let (asyncBytes, resp) = try await session.bytes(for: req)
             guard !Task.isCancelled,
                   let http = resp as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode),
-                  data.count <= Self.maxArtworkBytes else {
+                  (200...299).contains(http.statusCode) else {
+                return
+            }
+            if http.expectedContentLength > Int64(Self.maxArtworkBytes) {
+                return
+            }
+            var data = Data()
+            if http.expectedContentLength > 0 {
+                data.reserveCapacity(min(Int(http.expectedContentLength), 262_144))
+            }
+            for try await byte in asyncBytes {
+                if Task.isCancelled { return }
+                data.append(byte)
+                if data.count > Self.maxArtworkBytes {
+                    return
+                }
+            }
+            guard !Task.isCancelled, !data.isEmpty else {
                 return
             }
             let decoded: UIImage? = await Task.detached(priority: .utility) {

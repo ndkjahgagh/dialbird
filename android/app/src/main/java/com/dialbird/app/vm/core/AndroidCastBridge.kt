@@ -149,13 +149,20 @@ class AndroidCastBridge(
         }
         val allowPrivateLan = plan.allowPrivateLan || StreamUrlResolver.isPrivateLanHostString(parsed.host)
         val allowQueryToken = parsed.isHttps || allowPrivateLan || !StreamUrlResolver.isStrictHttpsCredentialsEnabled()
-        val finalUrl = if (!hasQueryToken && token.isNotEmpty() && allowQueryToken) {
-            parsed.newBuilder()
+        val finalUrl = when {
+            // H10: never pass a pre-existing X-Plex-Token query param over non-LAN plain HTTP when strict HTTPS is enabled.
+            hasQueryToken && !allowQueryToken -> {
+                val b = parsed.newBuilder()
+                parsed.queryParameterNames
+                    .filter { it.equals("X-Plex-Token", ignoreCase = true) }
+                    .forEach { b.removeAllQueryParameters(it) }
+                b.build().toString()
+            }
+            !hasQueryToken && token.isNotEmpty() && allowQueryToken -> parsed.newBuilder()
                 .addQueryParameter("X-Plex-Token", token)
                 .build()
                 .toString()
-        } else {
-            parsed.toString()
+            else -> parsed.toString()
         }
         return ResolvedPlaybackRequest(
             url = finalUrl,
@@ -249,7 +256,8 @@ class AndroidCastBridge(
     override fun onDeviceFormFactorConfigured(isTvDevice: Boolean) {
         if (!isTvDevice) {
             controller.wireCastControllerIfNeeded()
-            castDevice.initializeIfAllowed(isTvDevice = false)
+            // H09: do NOT initialize CastContext on startup; check capability only and defer SDK init to explicit Cast tap.
+            castDevice.checkSupportWithoutInit(isTvDevice = false)
         }
     }
 

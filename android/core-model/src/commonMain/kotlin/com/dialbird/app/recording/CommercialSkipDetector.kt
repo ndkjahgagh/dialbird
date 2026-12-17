@@ -9,6 +9,12 @@ data class AdBreakMarker(
     val startMs: Long,
     val endMs: Long,
     val source: String = SOURCE_SCTE35,
+    /**
+     * Optional 0-based recording part index (`M05`). When non-null, [startMs] and [endMs] are
+     * relative to that part's own media timeline and are resolved against cumulative preceding
+     * part durations once known; when null, legacy cumulative timeline milliseconds are assumed.
+     */
+    val partIndex: Int? = null,
 ) {
     val durationMs: Long
         get() = (endMs - startMs).coerceAtLeast(0L)
@@ -43,19 +49,17 @@ object CommercialSkipMarkers {
         if (markers.isEmpty()) return emptyList()
         val valid = markers
             .filter { it.startMs >= 0L && it.endMs > it.startMs && (it.endMs - it.startMs) in MIN_BREAK_MS..MAX_BREAK_MS }
-            .sortedBy { it.startMs }
+            .sortedWith(compareBy<AdBreakMarker>({ it.partIndex ?: -1 }, { it.startMs }))
         if (valid.isEmpty()) return emptyList()
         val merged = ArrayList<AdBreakMarker>(valid.size)
         for (m in valid) {
             val prev = merged.lastOrNull()
-            if (prev != null && m.startMs <= prev.endMs + 2_000L) {
+            if (prev != null && prev.partIndex == m.partIndex && m.startMs <= prev.endMs + 2_000L) {
                 val combinedEnd = maxOf(prev.endMs, m.endMs)
                 if (combinedEnd - prev.startMs <= MAX_BREAK_MS) {
                     merged[merged.lastIndex] = prev.copy(endMs = combinedEnd)
                     continue
                 }
-                // Cannot merge without exceeding MAX_BREAK_MS: clamp overlapping start to prev.endMs
-                // and drop if the non-overlapping remainder is shorter than MIN_BREAK_MS.
                 if (m.startMs < prev.endMs) {
                     val clampedStart = prev.endMs
                     if (m.endMs - clampedStart < MIN_BREAK_MS) continue
@@ -70,6 +74,36 @@ object CommercialSkipMarkers {
             }
         }
         return merged
+    }
+
+    /**
+     * Resolves mixed legacy cumulative and part-anchored (`partIndex != null`) markers onto the
+     * cumulative playback timeline (`M05`). Any part-anchored marker whose preceding part start
+     * offset is unknown (`partStartOffsetsMs.getOrNull(partIndex) == null`) is withheld until
+     * the anchor duration is known so auto-skip never jumps into programme content.
+     */
+    fun resolveForTimeline(
+        markers: List<AdBreakMarker>,
+        partStartOffsetsMs: List<Long?>,
+    ): List<AdBreakMarker> {
+        if (markers.isEmpty()) return emptyList()
+        val resolved = ArrayList<AdBreakMarker>(markers.size)
+        for (m in markers) {
+            val idx = m.partIndex
+            if (idx == null) {
+                resolved.add(m)
+            } else {
+                val offset = partStartOffsetsMs.getOrNull(idx) ?: continue
+                resolved.add(
+                    m.copy(
+                        startMs = offset + m.startMs,
+                        endMs = offset + m.endMs,
+                        partIndex = null,
+                    ),
+                )
+            }
+        }
+        return normalize(resolved)
     }
 
     fun findActiveBreak(markers: List<AdBreakMarker>, positionMs: Long): AdBreakMarker? {

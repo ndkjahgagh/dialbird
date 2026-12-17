@@ -1234,6 +1234,10 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         val durationSec = (endSec - startSec).coerceAtLeast(60L)
         val durationMin = ((durationSec + 59L) / 60L).coerceAtLeast(1L)
         val effectiveCatchupId = sanitizeHeaderValue(catchupId).ifEmpty { resolveProgrammeCatchupId(program).orEmpty() }
+        val rawTemplate = StreamFieldCipher.open(channel.catchupSource, secrets).trim()
+        if (CatchupTemplateEngine.requiresCatchupId(rawTemplate) && effectiveCatchupId.isEmpty()) {
+            return null
+        }
         return buildCatchupPlaybackRequest(
             channel = channel,
             source = source,

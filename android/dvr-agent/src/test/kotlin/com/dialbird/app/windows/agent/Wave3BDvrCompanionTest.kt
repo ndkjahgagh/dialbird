@@ -86,45 +86,56 @@ class Wave3BDvrCompanionTest {
             assertTrue(order.indexOf("mdns_start:44991") > order.indexOf("companion_start"))
             assertTrue(order.indexOf("recover") > order.indexOf("companion_start"))
 
-            // Failure case: boundPort == 0 or start() exception must NEVER start mDNS or recovery!
+            // H07: Companion bind failure must NEVER publish mDNS while unbound, MUST still run local
+            // recording recovery, and must retry cleanly once the port frees.
             for (badResult in listOf(0, -1)) {
                 val failOrder = CopyOnWriteArrayList<String>()
-                var mdnsCreated = false
-                var recovered = false
-                var threw = false
-                try {
-                    DvrAgentRunner.startDaemonSession(
-                        scope = scope,
-                        companionFactory = {
-                            object : DvrAgentRunner.DaemonCompanionHandle {
-                                override val fingerprint: String = "FP"
-                                override fun start(): Int {
+                val recoveredDeferred = CompletableDeferred<Unit>()
+                val retryMdnsStarted = CompletableDeferred<Int>()
+                var attempts = 0
+                val handlesOnFail = DvrAgentRunner.startDaemonSession(
+                    scope = scope,
+                    companionFactory = {
+                        attempts++
+                        val attemptNum = attempts
+                        object : DvrAgentRunner.DaemonCompanionHandle {
+                            override val fingerprint: String = "FP"
+                            override fun start(): Int {
+                                return if (attemptNum == 1) {
                                     failOrder.add("start:$badResult")
-                                    return badResult
-                                }
-                                override fun close() {
-                                    failOrder.add("close")
+                                    badResult
+                                } else {
+                                    failOrder.add("start:44992")
+                                    44992
                                 }
                             }
-                        },
-                        mdnsFactory = { _, _ ->
-                            mdnsCreated = true
-                            object : DvrAgentRunner.DaemonMdnsHandle {
-                                override fun start() {}
-                                override fun close() {}
+                            override fun close() {
+                                failOrder.add("close:$attemptNum")
                             }
-                        },
-                        recoverAction = {
-                            recovered = true
-                        },
-                    )
-                } catch (_: IllegalStateException) {
-                    threw = true
-                }
-                assertTrue("Expected bind failure exception for port $badResult", threw)
-                assertFalse("mDNS must never start when companion port invalid", mdnsCreated)
-                assertFalse("Recovery must never start when companion port invalid", recovered)
-                assertEquals(listOf("start:$badResult", "close"), failOrder.toList())
+                        }
+                    },
+                    mdnsFactory = { port, _ ->
+                        object : DvrAgentRunner.DaemonMdnsHandle {
+                            override fun start() {
+                                failOrder.add("mdns:$port")
+                                retryMdnsStarted.complete(port)
+                            }
+                            override fun close() {}
+                        }
+                    },
+                    recoverAction = {
+                        recoveredDeferred.complete(Unit)
+                    },
+                    retryBackoffMs = longArrayOf(50L),
+                )
+                assertEquals(-1, handlesOnFail.boundPort)
+                withTimeout(5_000L) { recoveredDeferred.await() }
+                val boundAfterRetry = withTimeout(5_000L) { retryMdnsStarted.await() }
+                assertEquals(44992, boundAfterRetry)
+                assertTrue(failOrder.contains("close:1"))
+                assertFalse("mDNS must never advertise invalid port", failOrder.any { it == "mdns:$badResult" })
+                handlesOnFail.mdns?.close()
+                handlesOnFail.companion?.close()
             }
         } finally {
             scope.cancel()

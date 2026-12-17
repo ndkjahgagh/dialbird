@@ -178,6 +178,20 @@ data class EpgSearchResult(
     val program: EpgProgramEntity,
 )
 
+enum class LiveSearchMatchKind {
+    EPG_LIVE,
+    CHANNEL_NAME,
+    SPORTS_VERIFIED_LIVE,
+}
+
+data class LiveNowSearchHit(
+    val channel: ChannelEntity,
+    val program: EpgProgramEntity? = null,
+    val matchKind: LiveSearchMatchKind,
+    val verifiedGameLabel: String = "",
+    val isVerifiedLiveGame: Boolean = false,
+)
+
 data class ReminderBannerState(
     val reminder: ReminderEntity,
     val channelTitle: String,
@@ -630,6 +644,7 @@ data class MainUiState(
     val sources: List<PlaylistSourceEntity> = emptyList(),
     val visibleChannels: List<ChannelEntity> = emptyList(),
     val allEnabledChannels: List<ChannelEntity> = emptyList(),
+    val catalogRevision: Long = 0L,
     val buckets: List<String> = emptyList(),
     val selectedBucket: String? = null,
     val tvGuideGridMode: Boolean = true,
@@ -641,6 +656,7 @@ data class MainUiState(
     val directoryFavoritesOnly: Boolean = false,
     val ftsSearchChannelIds: Set<String>? = null,
     val epgSearchResults: List<EpgSearchResult> = emptyList(),
+    val liveNowSearchResults: List<LiveNowSearchHit> = emptyList(),
     val groupPrefs: Map<String, GroupPrefEntity> = emptyMap(),
     val hiddenGroups: Set<String> = emptySet(),
     val channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
@@ -932,6 +948,7 @@ data class CatalogUiState(
     val sources: List<PlaylistSourceEntity> = emptyList(),
     val visibleChannels: List<ChannelEntity> = emptyList(),
     val allEnabledChannels: List<ChannelEntity> = emptyList(),
+    val catalogRevision: Long = 0L,
     val buckets: List<String> = emptyList(),
     val selectedBucket: String? = null,
     val groupPrefs: Map<String, GroupPrefEntity> = emptyMap(),
@@ -974,6 +991,7 @@ data class EpgUiState(
     val epgSummaryEpochSec: Long = 0L,
     val replayWindowProgramsByChannelId: Map<String, List<EpgProgramEntity>> = emptyMap(),
     val epgSearchResults: List<EpgSearchResult> = emptyList(),
+    val liveNowSearchResults: List<LiveNowSearchHit> = emptyList(),
     val guideSearchQuery: String = "",
     val tvGuideGridMode: Boolean = true,
     val tvGuideFavoritesOnly: Boolean = false,
@@ -1092,6 +1110,7 @@ fun MainUiState.toCatalogUiState(): CatalogUiState = CatalogUiState(
     sources = sources,
     visibleChannels = visibleChannels,
     allEnabledChannels = allEnabledChannels,
+    catalogRevision = catalogRevision,
     buckets = buckets,
     selectedBucket = selectedBucket,
     groupPrefs = groupPrefs,
@@ -1134,6 +1153,7 @@ fun MainUiState.toEpgUiState(): EpgUiState = EpgUiState(
     epgSummaryEpochSec = epgSummaryEpochSec,
     replayWindowProgramsByChannelId = replayWindowProgramsByChannelId,
     epgSearchResults = epgSearchResults,
+    liveNowSearchResults = liveNowSearchResults,
     guideSearchQuery = guideSearchQuery,
     tvGuideGridMode = tvGuideGridMode,
     tvGuideFavoritesOnly = tvGuideFavoritesOnly,
