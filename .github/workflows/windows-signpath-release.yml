@@ -22,7 +22,7 @@ on:
 
 permissions:
   contents: write
-  id-token: read
+  actions: read
 
 concurrency:
   group: windows-signpath-release-${{ github.ref }}
