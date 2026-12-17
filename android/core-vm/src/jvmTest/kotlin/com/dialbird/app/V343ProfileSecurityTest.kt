@@ -745,7 +745,12 @@ class V343ProfileSecurityTest {
         withTimeout(10_000) { store.uiState.first { !it.isProfileSelectionRequired && it.allEnabledChannels.size == 2 } }
         val verifiedChA = store.uiState.value.allEnabledChannels.first { it.channelId == "ch-a" }
         withContext(testDispatcher) { store.previewChannelInGuide(verifiedChA) }
-        withTimeout(10_000) { store.uiState.first { it.guidePreviewChannelId == "ch-a" } }
+        withTimeout(10_000) {
+            store.uiState.first { it.guidePreviewChannelId == "ch-a" }
+            while (f.engine.openedChannelIds.isEmpty()) {
+                delay(20)
+            }
+        }
         assertEquals(listOf("ch-a"), f.engine.openedChannelIds.toList())
 
         // Opening the picker again stops the running preview.
