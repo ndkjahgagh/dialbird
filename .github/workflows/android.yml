@@ -203,7 +203,7 @@ jobs:
     name: Android instrumentation tests (emulator)
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 35
     defaults:
       run:
         working-directory: android
@@ -217,10 +217,16 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Install Linux emulator runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgl1 libpulse0 libnss3 libxcomposite1 libxcursor1 libxi6 libxtst6
+
       - name: Set up Android SDK and emulator image
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
         with:
-          packages: "platforms;android-36 build-tools;35.0.0 platform-tools emulator system-images;android-35;default;x86_64"
+          packages: "cmdline-tools;latest platforms;android-36 build-tools;35.0.0 platform-tools emulator system-images;android-35;default;x86_64"
           log-accepted-android-sdk-licenses: false
 
       - name: Set up Gradle
@@ -237,12 +243,17 @@ jobs:
             echo "::error::/dev/kvm is required for Android emulator instrumentation tests"
             exit 1
           fi
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
           sudo chmod a+rw /dev/kvm
           echo "no" | "${ANDROID_HOME}/cmdline-tools/latest/bin/avdmanager" create avd \
             --force \
             --name dialbird-ci-api35 \
             --package "system-images;android-35;default;x86_64" \
-            --abi x86_64
+            --abi x86_64 \
+            --device "pixel_6"
+          adb start-server
           nohup "${ANDROID_HOME}/emulator/emulator" \
             -avd dialbird-ci-api35 \
             -no-window \
@@ -250,29 +261,41 @@ jobs:
             -no-boot-anim \
             -gpu swiftshader_indirect \
             -no-snapshot \
-            -wipe-data >/tmp/android-emulator.log 2>&1 &
-          adb wait-for-device
+            -wipe-data \
+            -no-metrics \
+            -memory 3072 \
+            -cores 2 </dev/null >/tmp/android-emulator.log 2>&1 &
+          EMU_PID=$!
           booted=""
-          for _ in $(seq 1 120); do
-            status="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
-            if [ "$status" = "1" ]; then
-              booted="1"
-              break
+          for i in $(seq 1 150); do
+            if ! kill -0 "$EMU_PID" 2>/dev/null; then
+              echo "::error::Android emulator process exited prematurely after $((i * 2))s"
+              cat /tmp/android-emulator.log || true
+              exit 1
+            fi
+            if adb get-state 2>/dev/null | grep -q '^device$'; then
+              status="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+              if [ "$status" = "1" ]; then
+                booted="1"
+                break
+              fi
             fi
             sleep 2
           done
           if [ "$booted" != "1" ]; then
-            echo "::error::Android emulator failed to complete boot within 240s"
+            echo "::error::Android emulator failed to complete boot within 300s"
+            adb devices || true
             cat /tmp/android-emulator.log || true
             exit 1
           fi
+          echo "Android API 35 emulator booted successfully."
           adb shell settings put global window_animation_scale 0 || true
           adb shell settings put global transition_animation_scale 0 || true
           adb shell settings put global animator_duration_scale 0 || true
           adb shell wm dismiss-keyguard || true
 
       - name: Run connectedDebugAndroidTest
-        run: ./gradlew --stacktrace :app:connectedDebugAndroidTest
+        run: ./gradlew --no-daemon --max-workers=2 --stacktrace :app:connectedDebugAndroidTest
 
       - name: Verify non-empty instrumentation test results
         working-directory: .
