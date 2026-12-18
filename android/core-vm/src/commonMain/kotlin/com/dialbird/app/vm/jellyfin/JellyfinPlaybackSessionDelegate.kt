@@ -41,6 +41,52 @@ internal class JellyfinPlaybackSessionDelegate(
     private val autoSkippedSegmentIds = LinkedHashSet<String>()
     private val segmentSkipLock = SynchronizedObject()
 
+    // H09: Track requested start position and whether playback has reached it so closing/failing
+    // before the initial seek completes never reports PositionTicks=0 and wipes server resume state.
+    private val sessionStartLock = SynchronizedObject()
+    private var activeSessionId: String = ""
+    private var activeSessionStartPosMs: Long = 0L
+    private var activeSessionReachedStart: Boolean = true
+
+    fun recordSessionStartPosition(playSessionId: String, requestedStartPosMs: Long) {
+        val safeStart = requestedStartPosMs.takeIf { it != PlaybackConstants.TIME_UNSET && it > 0L } ?: 0L
+        synchronized(sessionStartLock) {
+            activeSessionId = playSessionId
+            activeSessionStartPosMs = safeStart
+            activeSessionReachedStart = safeStart <= 0L
+        }
+    }
+
+    fun currentSessionStartPositionMs(playSessionId: String): Long? = synchronized(sessionStartLock) {
+        if (activeSessionId == playSessionId && activeSessionStartPosMs > 0L) activeSessionStartPosMs else null
+    }
+
+    internal fun resolveSafeReportPositionMs(playSessionId: String, observedPosMs: Long?): Long? =
+        synchronized(sessionStartLock) {
+            if (activeSessionId != playSessionId || activeSessionStartPosMs <= 0L) {
+                return@synchronized observedPosMs
+            }
+            val threshold = (activeSessionStartPosMs - 2_000L).coerceAtLeast(0L)
+            if (observedPosMs != null && observedPosMs >= threshold) {
+                activeSessionReachedStart = true
+                return@synchronized observedPosMs
+            }
+            if (!activeSessionReachedStart) {
+                if (observedPosMs == null || observedPosMs <= 0L) {
+                    return@synchronized activeSessionStartPosMs
+                }
+            }
+            observedPosMs
+        }
+
+    private fun clearTrackedSessionStart() {
+        synchronized(sessionStartLock) {
+            activeSessionId = ""
+            activeSessionStartPosMs = 0L
+            activeSessionReachedStart = true
+        }
+    }
+
     internal data class PendingStopSnapshot(
         val client: JellyfinClient,
         val plan: JellyfinPlaybackPlan,
@@ -314,7 +360,8 @@ internal class JellyfinPlaybackSessionDelegate(
                 if (ctx.ui.value.singlePlayer.upNextCountdownSec > 0 || ctx.ui.value.singlePlayer.isPaused) {
                     continue
                 }
-                val posMs = ctx.playback.slot0PositionMs()?.takeIf { it >= 0L } ?: 0L
+                val rawPosMs = ctx.playback.slot0PositionMs()?.takeIf { it >= 0L }
+                val posMs = resolveSafeReportPositionMs(curTarget.plan.playSessionId, rawPosMs) ?: continue
                 val activePlan = curTarget.plan
                 val method = JellyfinClient.resolveEffectivePlayMethod(activePlan, curTarget.usingTranscode)
                 reportJellyfinProgressAsync(
@@ -342,7 +389,7 @@ internal class JellyfinPlaybackSessionDelegate(
         val jfTarget = target as? ActivePlaybackTarget.JellyfinItemTarget ?: return
         val activePlan = jfTarget.plan
         if (activePlan.playSessionId.isBlank()) return
-        val reportPosMs = posMs
+        val rawPosMs = posMs
             ?: (if (jfTarget === ctx.host.activeCastTarget || ctx.ui.value.cast.isConnected) {
                 ctx.host.castPositionMs().takeIf { it > 0L }
             } else {
@@ -350,7 +397,9 @@ internal class JellyfinPlaybackSessionDelegate(
             })
             ?: ctx.playback.slot0PositionMs()?.takeIf { it >= 0L }
             ?: ctx.jellyfinBackgroundResumePosMs.takeIf { it > 0L }
-            ?: 0L
+        val reportPosMs = resolveSafeReportPositionMs(activePlan.playSessionId, rawPosMs)
+            ?: activeSessionStartPosMs.coerceAtLeast(0L)
+        clearTrackedSessionStart()
         reportJellyfinProgressAsync(
             plan = activePlan,
             positionMs = reportPosMs,

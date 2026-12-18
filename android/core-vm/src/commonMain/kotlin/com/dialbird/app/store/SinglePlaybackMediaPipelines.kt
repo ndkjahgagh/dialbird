@@ -825,6 +825,7 @@ internal class SinglePlaybackMediaPipelines(
                 }
             }
         }
+        store.jellyfin.recordSessionStartPosition(target.plan.playSessionId, initialStartPositionMs)
         store.jellyfin.startJellyfinProgressHeartbeat(target)
     }
 
@@ -1447,13 +1448,13 @@ internal class SinglePlaybackMediaPipelines(
         val trimmed = raw.trim()
         if (trimmed.isEmpty() ||
             trimmed.startsWith("http://", ignoreCase = true) ||
-            trimmed.startsWith("https://", ignoreCase = true) ||
-            trimmed.startsWith("file://", ignoreCase = true)
+            trimmed.startsWith("https://", ignoreCase = true)
         ) {
             return trimmed
         }
-        val cleanPath = trimmed.replace('\\', '/')
-        return if (cleanPath.startsWith("/")) "file://$cleanPath" else "file:///$cleanPath"
+        // H19: Always percent-encode local file paths and raw file:// URIs (e.g., spaces in titles or
+        // macOS "Application Support") so desktop java.net.URI validation accepts offline Plex files & sidecars.
+        return localPathToFileUri(trimmed)
     }
 
     fun toExternalSubtitleConfigs(subs: List<PlexExternalSubtitle>): List<ExternalSubtitleConfig> =
@@ -1600,7 +1601,9 @@ internal class SinglePlaybackMediaPipelines(
         val plexTarget = target as? ActivePlaybackTarget.PlexItemTarget ?: return
         if (playback.activePlexSessionId == null) return
         playback.activePlexSessionId = null
-        val finalPosMs = (posMs ?: if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs() ?: 0L else 0L).coerceAtLeast(0L)
+        val rawPos = posMs ?: if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs() else null
+        val safeFallback = store.plexController.plexBackgroundResumePosMs.takeIf { it > 0L }
+        val finalPosMs = (rawPos?.takeIf { it > 0L } ?: safeFallback ?: rawPos ?: 0L).coerceAtLeast(0L)
         val durMs = (if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().durationMs() else null)
             ?.takeIf { it > 0L }
             ?: plexTarget.item.primaryPart?.durationMs?.takeIf { it > 0L }

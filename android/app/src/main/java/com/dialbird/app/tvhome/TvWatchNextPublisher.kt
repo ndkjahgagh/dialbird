@@ -495,6 +495,7 @@ internal object TvWatchNextPublisher {
         context: Context,
         items: List<PlexMediaItem>,
         plexConfig: PlexConfig,
+        activeBaseUrl: String = "",
     ) = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
         if (!TvHomeChannelPublisher.isTvHomeSupported(appContext)) return@withContext
@@ -514,7 +515,11 @@ internal object TvWatchNextPublisher {
             plexModuleEnabled = prePlexModuleEnabled,
             rulesRestrictedLockedReplays = preRules.restricted && preRules.lockReplays,
         )
-        val plexBase = plexConfig.lanBaseUrls.firstOrNull()
+        // H33: Prefer the active raced endpoint URL and never overwrite the app-wide Plex artwork auth binding.
+        val configuredOrigins = plexConfig.lanBaseUrls + plexConfig.tailscaleBaseUrls + plexConfig.wanBaseUrls
+        val plexBase = activeBaseUrl.trim().takeIf { candidate ->
+            candidate.isNotBlank() && configuredOrigins.any { it.trim().trimEnd('/').equals(candidate.trimEnd('/'), ignoreCase = true) }
+        } ?: plexConfig.lanBaseUrls.firstOrNull()
             ?: plexConfig.tailscaleBaseUrls.firstOrNull()
             ?: plexConfig.wanBaseUrls.firstOrNull()
             ?: ""
@@ -522,9 +527,6 @@ internal object TvWatchNextPublisher {
         val fallbackPoster = TvPosterCache.defaultBannerUri(appContext)
         val preResolvedPosters: Map<String, Uri> = if (preAuthorized) {
             LanArtworkOriginPolicy.updateFromPlexConfig(plexConfig)
-            if (plexBase.isNotBlank() && effectiveToken.isNotBlank()) {
-                IptvHttpClient.setPlexArtworkAuth(plexBase, effectiveToken)
-            }
             val dismissedPre = TvHomeDismissalStore.readDismissedMap(
                 appContext,
                 TvHomeDismissalStore.PREF_WATCH_NEXT_DISMISSED_MAP,

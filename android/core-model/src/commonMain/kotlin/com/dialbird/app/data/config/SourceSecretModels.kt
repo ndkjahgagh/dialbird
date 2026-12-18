@@ -224,6 +224,8 @@ data class PlexConfig(
     val smbAllowUnencryptedSmb2Fallback: Boolean = false,
     val smbPathMappings: List<PlexSmbPathMapping> = emptyList(),
     val homeSessionLocked: Boolean = false,
+    /** H36: Persisted owner UUID verified by a hydrated Home roster as a single unprotected owner (allows offline cold start). */
+    val verifiedSingleUnprotectedOwnerUuid: String = "",
 ) {
     override fun toString(): String = "PlexConfig([redacted])"
 

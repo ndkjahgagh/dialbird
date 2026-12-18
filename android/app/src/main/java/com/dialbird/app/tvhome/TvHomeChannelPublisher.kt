@@ -273,7 +273,8 @@ object TvHomeChannelPublisher {
         context: Context,
         items: List<PlexMediaItem>,
         plexConfig: PlexConfig,
-    ) = TvWatchNextPublisher.publishPlexWatchNext(context, items, plexConfig)
+        activeBaseUrl: String = "",
+    ) = TvWatchNextPublisher.publishPlexWatchNext(context, items, plexConfig, activeBaseUrl)
 
     // ==================== DISMISSALS ====================
 

@@ -185,6 +185,15 @@ class JellyfinController(
     /** Cast handoff: stop the local progress heartbeat without reporting. */
     fun cancelProgressHeartbeat() = playbackDelegate.cancelProgressHeartbeat()
 
+    fun recordSessionStartPosition(playSessionId: String, requestedStartPosMs: Long) =
+        playbackDelegate.recordSessionStartPosition(playSessionId, requestedStartPosMs)
+
+    fun currentSessionStartPositionMs(playSessionId: String): Long? =
+        playbackDelegate.currentSessionStartPositionMs(playSessionId)
+
+    internal fun resolveSafeReportPositionMs(playSessionId: String, observedPosMs: Long?): Long? =
+        playbackDelegate.resolveSafeReportPositionMs(playSessionId, observedPosMs)
+
     /**
      * Backup restore with a new Jellyfin config: cancel every Jellyfin job and detach the
      * current client. Returns the old client so the caller can report/clear it.

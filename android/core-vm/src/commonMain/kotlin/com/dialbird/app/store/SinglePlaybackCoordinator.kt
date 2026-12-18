@@ -2607,7 +2607,7 @@ internal class SinglePlaybackCoordinator(
         val closedLiveChannel = (closingTarget as? ActivePlaybackTarget.LiveChannel)?.channel
         val closedCleanly = snapBeforeClose.singlePlayer.errorMessage == null &&
             snapBeforeClose.singlePlayer.errorCode == PlaybackErrorCode.NONE
-        val closingPosMs = if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs() ?: 0L else 0L
+        val closingPosMs: Long? = if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs() else null
         store.jellyfin.jellyfinBackgroundResumePosMs = PlaybackConstants.TIME_UNSET
         store.plexController.plexBackgroundResumePosMs = PlaybackConstants.TIME_UNSET
         persistActiveNonLiveProgress(includeJellyfin = isCasting)
@@ -4188,7 +4188,10 @@ internal class SinglePlaybackCoordinator(
             )
         ) {
             slot0.markJellyfinTranscodeFallbackAttempted()
-            val resumePos = slot0.currentPositionMs()?.takeIf { it > 0L } ?: PlaybackConstants.TIME_UNSET
+            // H09: Fall back to active session start position when player reports 0 before initial seek.
+            val resumePos = slot0.currentPositionMs()?.takeIf { it > 0L }
+                ?: store.jellyfin.currentSessionStartPositionMs(curTarget.plan.playSessionId)?.takeIf { it > 0L }
+                ?: PlaybackConstants.TIME_UNSET
             val expectedSessionGen = store.jellyfin.jellyfinSessionGen.get()
             val jfClient = store.jellyfin.client
             store.showToast(store.str(VmStringKey.JELLYFIN_TRANSCODE_FALLBACK))

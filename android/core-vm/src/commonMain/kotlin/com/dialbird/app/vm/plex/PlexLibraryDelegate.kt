@@ -286,7 +286,7 @@ internal class PlexLibraryDelegate(
                         ?.items.orEmpty()
                     ctx.loadedHomeRevision.set(requestedRevision)
                     ctx.homeLoadedAtMs.set(ctx.clock())
-                    ctx.platform.publishWatchNext(continueItems, cfg)
+                    ctx.platform.publishWatchNext(continueItems, cfg, ep.baseUrl)
                     ctx.ui.update { cur ->
                         if (cur.plex.homeSessionLocked || ctx.plexSessionGen.get() != sessionGen) return@update cur
                         cur.copy(

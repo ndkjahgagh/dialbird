@@ -76,6 +76,8 @@ internal class PlexAuthAndHomeDelegate(
                 ctx.interactiveHomeSession = null
                 ctx.plexSessionGen.incrementAndGet()
                 ctx.platform.clearPlexArtworkAuth()
+                // M19: Clear previous account's Plex Continue Watching rows from the Android TV launcher.
+                ctx.platform.publishWatchNext(emptyList(), PlexConfig())
                 ctx.ui.update { with(ctx) { it.lockPlexHome() } }
             }
         }
@@ -336,6 +338,12 @@ internal class PlexAuthAndHomeDelegate(
                                 activeHomeUserUuid = adminUser?.uuid.orEmpty(),
                                 activeHomeUserTitle = adminUser?.title.orEmpty(),
                                 homeUserTokens = emptyMap(),
+                                verifiedSingleUnprotectedOwnerUuid = if (
+                                    users.size == 1 &&
+                                    adminUser != null &&
+                                    !adminUser.protected &&
+                                    !adminUser.restricted
+                                ) adminUser.uuid else "",
                                 homeSessionLocked = false,
                                 lanBaseUrls = primaryServer.lanBaseUrls,
                                 tailscaleBaseUrls = primaryServer.tailscaleBaseUrls,
@@ -438,23 +446,59 @@ internal class PlexAuthAndHomeDelegate(
             rosterRequestSession = sessionGen
         }
         ctx.scope.launch {
-            val usersRes = withContext(ctx.ioDispatcher) {
-                runSuspendCatching {
-                    val cfg = ctx.secretStore.getPlexConfig()
-                    if (!cfg.isConfigured) return@runSuspendCatching emptyList()
-                    plexClient.fetchHomeUsers(
-                        accountToken = cfg.accountToken,
-                        clientIdentifier = cfg.clientIdentifier,
-                        platform = ctx.plexPlatformName(),
-                        platformVersion = ctx.plexPlatformVersion(),
-                        device = ctx.plexDevice(),
-                        deviceName = ctx.plexDeviceName(),
-                    )
+            val usersRes = try {
+                withContext(ctx.ioDispatcher) {
+                    runSuspendCatching {
+                        val cfg = ctx.secretStore.getPlexConfig()
+                        if (!cfg.isConfigured) return@runSuspendCatching emptyList()
+                        plexClient.fetchHomeUsers(
+                            accountToken = cfg.accountToken,
+                            clientIdentifier = cfg.clientIdentifier,
+                            platform = ctx.plexPlatformName(),
+                            platformVersion = ctx.plexPlatformVersion(),
+                            device = ctx.plexDevice(),
+                            deviceName = ctx.plexDeviceName(),
+                        )
+                    }
+                }
+            } finally {
+                synchronized(rosterLock) {
+                    if (rosterRequestSession == sessionGen) rosterRequestSession = null
                 }
             }
             if (!ctx.isPlexModuleEnabled() || ctx.plexSessionGen.get() != sessionGen) return@launch
             usersRes.onSuccess { users ->
-                val cfg = withContext(ctx.ioDispatcher) { runCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig()) }
+                // H36: Persist or clear the verified single-unprotected-owner marker BEFORE publishing
+                // hydrated state so observers and subsequent loadHomeUsers() calls see the updated config.
+                val cfg = if (users.isNotEmpty() && ctx.plexSessionGen.get() == sessionGen) {
+                    withContext(NonCancellable + ctx.ioDispatcher) {
+                        ctx.configMutex.withLock {
+                            val latest = runCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
+                            if (latest.isConfigured) {
+                                val owner = latest.ownerUserUuid.trim()
+                                val singleUser = users.singleOrNull()
+                                val verifiedOwner = if (
+                                    owner.isNotEmpty() &&
+                                    singleUser != null &&
+                                    singleUser.uuid.equals(owner, ignoreCase = true) &&
+                                    !singleUser.protected && !singleUser.restricted &&
+                                    latest.homeUserTokens.keys.all { it.equals(owner, ignoreCase = true) }
+                                ) owner else ""
+                                if (latest.verifiedSingleUnprotectedOwnerUuid != verifiedOwner) {
+                                    latest.copy(verifiedSingleUnprotectedOwnerUuid = verifiedOwner).also {
+                                        runCatching { ctx.secretStore.setPlexConfig(it) }
+                                    }
+                                } else {
+                                    latest
+                                }
+                            } else {
+                                latest
+                            }
+                        }
+                    }
+                } else {
+                    withContext(ctx.ioDispatcher) { runCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig()) }
+                }
                 if (!ctx.isPlexModuleEnabled() || ctx.plexSessionGen.get() != sessionGen) return@launch
                 var reevaluateProfile: UserProfileEntity? = null
                 withContext(ctx.mainImmediate) {
@@ -488,6 +532,19 @@ internal class PlexAuthAndHomeDelegate(
                 }
                 reevaluateProfile?.let {
                     if (ctx.plexSessionGen.get() == sessionGen && ctx.ui.value.activeProfile.id == it.id) onAppProfileSwitched(it)
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                withContext(ctx.mainImmediate) {
+                    ctx.ui.update { cur ->
+                        if (ctx.plexSessionGen.get() != sessionGen || !ctx.isPlexModuleEnabled(cur)) return@update cur
+                        if (!cur.plex.homeSessionLocked || cur.plex.homeUsersHydrated) return@update cur
+                        cur.copy(
+                            plex = cur.plex.copy(
+                                errorMessage = ctx.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE),
+                            ),
+                        )
+                    }
                 }
             }
         }.invokeOnCompletion {
@@ -551,13 +608,20 @@ internal class PlexAuthAndHomeDelegate(
                             return@withLock null
                         }
                         val latest = ctx.secretStore.getPlexConfig()
+                        val resolvedOwner = if (switchedUser.admin && latest.ownerUserUuid.isBlank()) switchedUser.uuid else latest.ownerUserUuid
+                        val updatedTokens = latest.homeUserTokens + (switchedUser.uuid to userToken)
+                        val clearVerifiedOwner = !switchedUser.uuid.equals(resolvedOwner.trim(), ignoreCase = true) ||
+                            switchedUser.protected ||
+                            switchedUser.restricted ||
+                            !updatedTokens.keys.all { it.equals(resolvedOwner.trim(), ignoreCase = true) }
                         val next = latest.copy(
-                            ownerUserUuid = if (switchedUser.admin && latest.ownerUserUuid.isBlank()) switchedUser.uuid else latest.ownerUserUuid,
+                            ownerUserUuid = resolvedOwner,
                             activeHomeUserUuid = switchedUser.uuid,
                             activeHomeUserTitle = switchedUser.title.ifBlank {
                                 ctx.ui.value.plex.homeUsers.firstOrNull { it.uuid.equals(cleanUuid, ignoreCase = true) }?.title.orEmpty()
                             },
-                            homeUserTokens = latest.homeUserTokens + (switchedUser.uuid to userToken),
+                            homeUserTokens = updatedTokens,
+                            verifiedSingleUnprotectedOwnerUuid = if (clearVerifiedOwner) "" else latest.verifiedSingleUnprotectedOwnerUuid,
                             homeSessionLocked = false,
                         )
                         ctx.secretStore.setPlexConfig(next)
@@ -675,11 +739,13 @@ internal class PlexAuthAndHomeDelegate(
             cfg.effectiveTokenForUser(targetHomeUuid, strict = cfg.hasTrackedHomeUsers).isNotBlank()
         if (targetHomeUuid != null && curHomeUuid.equals(targetHomeUuid, ignoreCase = true) && hasTargetToken) {
             var shouldLoadHubs = false
+            var shouldClearWatchNext = false
             withContext(ctx.mainImmediate) {
                 ctx.ui.update { cur ->
                     val nextSt = cur.copy(activeProfile = next)
                     val effRules = ParentalGate.effectiveRules(cur.parent, next)
                     val lockVod = effRules.restricted && effRules.lockReplays
+                    shouldClearWatchNext = lockVod
                     val filteredSections = if (lockVod) emptyList() else cur.plex.sections.filter { ctx.allowsCategory(it.title, nextSt) }
                     val keptSectionKey = cur.plex.selectedSectionKey?.takeIf { k -> filteredSections.any { it.key == k } }
                     val filteredDetail = if (lockVod) null else cur.plex.detailItem?.takeIf {
@@ -714,6 +780,10 @@ internal class PlexAuthAndHomeDelegate(
                         ),
                     )
                 }
+            }
+            if (shouldClearWatchNext) {
+                // M19: Clear launcher Watch Next cards when switching into a restricted/locked-VOD profile.
+                ctx.platform.publishWatchNext(emptyList(), PlexConfig())
             }
             if (shouldLoadHubs && ctx.activeEndpoint != null) {
                 onLoadHomeHubs(false)
@@ -934,6 +1004,8 @@ internal class PlexAuthAndHomeDelegate(
                 withContext(ctx.mainImmediate) {
                     if (isProfileSwitchSuperseded() || ctx.plexSessionGen.get() != expectedSessionGen) return@withContext
                     ctx.platform.clearPlexArtworkAuth()
+                // M19: Clear previous account's Plex Continue Watching rows from the Android TV launcher.
+                ctx.platform.publishWatchNext(emptyList(), PlexConfig())
                     ctx.ui.update { cur ->
                         cur.copy(
                             plex = cur.plex.copy(
@@ -986,7 +1058,7 @@ internal class PlexAuthAndHomeDelegate(
         }
         val plexClient = ctx.getOrCreateClient()
         val probe = withContext(ctx.ioDispatcher) {
-            runSuspendCatching { plexClient.probeIdentity(normalizedUrl, cleanToken) }.getOrNull()
+            runSuspendCatching { plexClient.probeIdentity(normalizedUrl, "") }.getOrNull()
         }
         val resolvedMachineId = serverMachineId.trim().ifBlank { probe?.machineIdentifier.orEmpty() }
         val tier = probe?.tier ?: PlexClient.classifyConnectionTier(
@@ -994,6 +1066,46 @@ internal class PlexAuthAndHomeDelegate(
             address = normalizedUrl.toParsedHttpUrlOrNull()?.host.orEmpty(),
             local = false,
         )
+        // M87: When already configured and the change would reset identity/routes, verify reachability AND
+        // token authentication BEFORE overwriting the working Plex configuration and SMB credentials.
+        val preCheckPrev = withContext(ctx.ioDispatcher) {
+            runCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
+        }
+        if (preCheckPrev.isConfigured) {
+            val preTokenChanged = cleanToken != preCheckPrev.accountToken.trim() &&
+                (preCheckPrev.serverAccessToken.trim().isEmpty() || cleanToken != preCheckPrev.serverAccessToken.trim())
+            val preMachineId = preCheckPrev.serverMachineId.trim()
+            val prePrimaryUrl = preCheckPrev.lanBaseUrls.firstOrNull()
+                ?: preCheckPrev.tailscaleBaseUrls.firstOrNull()
+                ?: preCheckPrev.wanBaseUrls.firstOrNull()
+            val preHost = prePrimaryUrl?.toParsedHttpUrlOrNull()?.host.orEmpty()
+            val newHostPre = normalizedUrl.toParsedHttpUrlOrNull()?.host.orEmpty()
+            val preServerChanged = (preMachineId.isNotEmpty() && resolvedMachineId.isNotEmpty() &&
+                !preMachineId.equals(resolvedMachineId, ignoreCase = true)) ||
+                ((preMachineId.isEmpty() || resolvedMachineId.isEmpty()) &&
+                    prePrimaryUrl != null && !preHost.equals(newHostPre, ignoreCase = true))
+            if (preTokenChanged || preServerChanged) {
+                if (probe == null) {
+                    ctx.ui.update { cur ->
+                        cur.copy(plex = cur.plex.copy(errorMessage = ctx.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE)))
+                    }
+                    return false
+                }
+                val verifyClientId = preCheckPrev.clientIdentifier.ifBlank { PlexClient.generateClientIdentifier() }
+                val authOk = withContext(ctx.ioDispatcher) {
+                    runSuspendCatching {
+                        plexClient.fetchSections(normalizedUrl, cleanToken, verifyClientId)
+                        true
+                    }.getOrDefault(false)
+                }
+                if (!authOk) {
+                    ctx.ui.update { cur ->
+                        cur.copy(plex = cur.plex.copy(errorMessage = ctx.str(VmStringKey.PLEX_ERR_AUTH_FAILED)))
+                    }
+                    return false
+                }
+            }
+        }
         val saveResult = withContext(NonCancellable + ctx.ioDispatcher) {
             ctx.configMutex.withLock {
                 if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return@withLock null
@@ -1050,6 +1162,7 @@ internal class PlexAuthAndHomeDelegate(
                     activeHomeUserUuid = if (resetIdentityAndRoutes) "" else prev.activeHomeUserUuid,
                     activeHomeUserTitle = if (resetIdentityAndRoutes) "" else prev.activeHomeUserTitle,
                     homeUserTokens = if (resetIdentityAndRoutes) emptyMap() else prev.homeUserTokens,
+                    verifiedSingleUnprotectedOwnerUuid = if (resetIdentityAndRoutes) "" else prev.verifiedSingleUnprotectedOwnerUuid,
                     homeSessionLocked = false,
                     lanBaseUrls = if (tier == PlexRouteTier.LAN_HTTP) listOf(normalizedUrl) else if (resetIdentityAndRoutes) emptyList() else prev.lanBaseUrls,
                     tailscaleBaseUrls = if (tier == PlexRouteTier.TAILSCALE) listOf(normalizedUrl) else if (resetIdentityAndRoutes) emptyList() else prev.tailscaleBaseUrls,
@@ -1376,6 +1489,8 @@ internal class PlexAuthAndHomeDelegate(
                 cancelAllJobs()
                 onCancelAllNonAuthJobs()
                 ctx.platform.clearPlexArtworkAuth()
+                // M19: Clear previous account's Plex Continue Watching rows from the Android TV launcher.
+                ctx.platform.publishWatchNext(emptyList(), PlexConfig())
                 if (ctx.host.pendingCastTarget is ActivePlaybackTarget.PlexItemTarget) {
                     ctx.host.cancelCastCredentialWarning()
                 }

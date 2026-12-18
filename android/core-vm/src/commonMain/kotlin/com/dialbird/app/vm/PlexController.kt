@@ -321,11 +321,13 @@ class PlexController(
     fun onNetworkConnectivityChanged() = endpointRouter.onNetworkConnectivityChanged(
         onLoadHomeHubs = { forceRefresh -> libraryDelegate.loadHomeHubs(forceRefresh) },
         onFlushOutbox = { timelineDelegate.flushOfflineProgressOutbox() },
+        onRetryHomeUsers = { authAndHomeDelegate.loadHomeUsers() },
     )
 
     fun onForeground() = endpointRouter.onForeground(
         onLoadHomeHubs = { forceRefresh -> libraryDelegate.loadHomeHubs(forceRefresh) },
         onFlushOutbox = { timelineDelegate.flushOfflineProgressOutbox() },
+        onRetryHomeUsers = { authAndHomeDelegate.loadHomeUsers() },
     )
 
     // ---- Browsing, Detail, Markers & Subtitles ----

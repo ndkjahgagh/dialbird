@@ -526,13 +526,14 @@ class AndroidPlexPlatform(private val app: Application) : PlexPlatform {
         }
     }
 
-    override fun publishWatchNext(items: List<PlexMediaItem>, plexConfig: PlexConfig) {
+    override fun publishWatchNext(items: List<PlexMediaItem>, plexConfig: PlexConfig, activeBaseUrl: String) {
         if (!TvHomeChannelPublisher.isTvHomeSupported(app)) return
         tvHomePublishScope.launch {
             TvHomeChannelPublisher.publishPlexWatchNext(
                 context = app,
                 items = items,
                 plexConfig = plexConfig,
+                activeBaseUrl = activeBaseUrl,
             )
         }
     }

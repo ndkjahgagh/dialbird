@@ -183,7 +183,8 @@ class PlexEndpointRacer(
                 val jobs = cleanUrls.map { url ->
                     launch {
                         val res = try {
-                            identityProbe(url, token, timeoutMs)
+                            // M01: Never send live X-Plex-Token on unverified /identity probes.
+                            identityProbe(url, "", timeoutMs)
                         } catch (c: CancellationException) {
                             throw c
                         } catch (_: Throwable) {

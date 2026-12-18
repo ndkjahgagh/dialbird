@@ -200,13 +200,17 @@ internal class PlexControllerContext(
 
     fun isVerifiedUnboundHomeOwner(cfg: PlexConfig, profile: UserProfileEntity, roster: PlexUiState): Boolean {
         val owner = cfg.ownerUserUuid.trim()
-        val user = roster.homeUsers.singleOrNull() ?: return false
-        return !profile.isKidsProfile &&
-            profile.plexHomeUserUuid.isNullOrBlank() &&
-            owner.isNotEmpty() &&
-            user.uuid.equals(owner, ignoreCase = true) &&
-            !user.protected && !user.restricted &&
-            cfg.homeUserTokens.keys.all { it.equals(owner, ignoreCase = true) }
+        if (profile.isKidsProfile || !profile.plexHomeUserUuid.isNullOrBlank() || owner.isEmpty()) return false
+        if (!cfg.homeUserTokens.keys.all { it.equals(owner, ignoreCase = true) }) return false
+        val user = roster.homeUsers.singleOrNull()
+        if (user != null) {
+            return user.uuid.equals(owner, ignoreCase = true) && !user.protected && !user.restricted
+        }
+        // H36: On offline cold start before the Home roster is hydrated, accept a previously verified
+        // single-unprotected-owner marker so offline Plex downloads and LAN playback remain accessible.
+        return !roster.homeUsersHydrated &&
+            roster.homeUsers.isEmpty() &&
+            cfg.verifiedSingleUnprotectedOwnerUuid.equals(owner, ignoreCase = true)
     }
 
     fun mustLockStoredHomeSession(cfg: PlexConfig, profile: UserProfileEntity, roster: PlexUiState): Boolean {

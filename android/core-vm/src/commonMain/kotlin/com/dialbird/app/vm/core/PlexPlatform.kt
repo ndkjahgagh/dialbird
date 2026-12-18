@@ -31,7 +31,7 @@ interface PlexPlatform {
         shareName = shareName,
         relativePath = if (isConnectivityProbe && relativePath.isBlank()) "probe" else relativePath,
     )
-    fun publishWatchNext(items: List<PlexMediaItem>, plexConfig: PlexConfig) {}
+    fun publishWatchNext(items: List<PlexMediaItem>, plexConfig: PlexConfig, activeBaseUrl: String = "") {}
 
     companion object {
         val NoOp: PlexPlatform = NoOpPlexPlatform

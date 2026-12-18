@@ -426,6 +426,8 @@ class DialbirdV340AuditRemediationCoreVmTest {
                         jsonResponse(req, 200, """{"MediaContainer":{"machineIdentifier":"machine-a","friendlyName":"PlexOne"}}""")
                     url.startsWith("https://other.example.com:32400/identity") ->
                         jsonResponse(req, 200, """{"MediaContainer":{"machineIdentifier":"machine-b","friendlyName":"PlexTwo"}}""")
+                    url.startsWith("https://other.example.com:32400/library/sections") ->
+                        jsonResponse(req, 200, """{"MediaContainer":{"Directory":[]}}""")
                     else -> jsonResponse(req, 404, "{}")
                 }
             }

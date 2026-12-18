@@ -179,12 +179,20 @@ internal class PlexEndpointRouter(
     fun onNetworkConnectivityChanged(
         onLoadHomeHubs: (Boolean) -> Unit,
         onFlushOutbox: suspend () -> Int,
+        onRetryHomeUsers: () -> Unit = {},
     ) {
         val epoch = ctx.networkEpoch.incrementAndGet()
         val session = ctx.plexSessionGen.get()
         ctx.activeProbe?.cancel()
         ctx.activeEndpoint = null
-        if (!ctx.ui.value.enabledModules.plex || ctx.ui.value.plex.homeSessionLocked) return
+        if (!ctx.ui.value.enabledModules.plex) return
+        if (ctx.ui.value.plex.homeSessionLocked) {
+            // H36: If locked only because the Home roster has not been hydrated yet (offline cold start), retry hydration.
+            if (!ctx.ui.value.plex.homeUsersHydrated && ctx.ui.value.plex.homeUsers.isEmpty()) {
+                onRetryHomeUsers()
+            }
+            return
+        }
         ctx.scope.launch {
             val cfg = withContext(ctx.ioDispatcher) {
                 runCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
@@ -211,8 +219,16 @@ internal class PlexEndpointRouter(
     fun onForeground(
         onLoadHomeHubs: (Boolean) -> Unit,
         onFlushOutbox: suspend () -> Int,
+        onRetryHomeUsers: () -> Unit = {},
     ) {
-        if (!ctx.ui.value.enabledModules.plex || ctx.ui.value.plex.homeSessionLocked) return
+        if (!ctx.ui.value.enabledModules.plex) return
+        if (ctx.ui.value.plex.homeSessionLocked) {
+            // H36: Retry Home roster hydration when returning to foreground if still un-hydrated.
+            if (!ctx.ui.value.plex.homeUsersHydrated && ctx.ui.value.plex.homeUsers.isEmpty()) {
+                onRetryHomeUsers()
+            }
+            return
+        }
         ctx.scope.launch {
             val cfg = withContext(ctx.ioDispatcher) {
                 runCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
