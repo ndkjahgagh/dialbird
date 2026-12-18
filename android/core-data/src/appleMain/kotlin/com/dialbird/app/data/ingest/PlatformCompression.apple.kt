@@ -22,12 +22,19 @@ import platform.posix.memset
 import platform.zlib.ZLIB_VERSION
 import platform.zlib.Z_BUF_ERROR
 import platform.zlib.Z_DATA_ERROR
+import platform.zlib.Z_DEFAULT_COMPRESSION
+import platform.zlib.Z_DEFAULT_STRATEGY
+import platform.zlib.Z_DEFLATED
+import platform.zlib.Z_FINISH
 import platform.zlib.Z_MEM_ERROR
 import platform.zlib.Z_NEED_DICT
 import platform.zlib.Z_NO_FLUSH
 import platform.zlib.Z_OK
 import platform.zlib.Z_STREAM_END
 import platform.zlib.Z_STREAM_ERROR
+import platform.zlib.deflate
+import platform.zlib.deflateEnd
+import platform.zlib.deflateInit2_
 import platform.zlib.inflate
 import platform.zlib.inflateEnd
 import platform.zlib.inflateInit2_
@@ -243,3 +250,64 @@ internal actual fun wrapGzipBufferedSource(source: BufferedSource): BufferedSour
 
 internal actual fun wrapXzBufferedSource(source: BufferedSource): BufferedSource =
     PureXzSource(source).buffer()
+
+@OptIn(ExperimentalForeignApi::class)
+internal actual fun platformGzipCompress(input: ByteArray): ByteArray {
+    val stream = nativeHeap.alloc<z_stream>().apply {
+        memset(ptr, 0, sizeOf<z_stream>().convert())
+        zalloc = null
+        zfree = null
+        opaque = null
+    }
+    var initialized = false
+    try {
+        // windowBits = 31 (15 + 16) emits an RFC 1952 gzip header and CRC32 trailer.
+        val initRc = deflateInit2_(
+            stream.ptr,
+            Z_DEFAULT_COMPRESSION,
+            Z_DEFLATED,
+            31,
+            8,
+            Z_DEFAULT_STRATEGY,
+            ZLIB_VERSION,
+            sizeOf<z_stream>().convert(),
+        )
+        if (initRc != Z_OK) {
+            throw IOException("Failed to initialize gzip compressor (code=$initRc)")
+        }
+        initialized = true
+        val outBuffer = Buffer()
+        val chunk = ByteArray(16_384)
+        val inputToPin = if (input.isEmpty()) ByteArray(1) else input
+        inputToPin.usePinned { inPinned ->
+            stream.next_in = if (input.isEmpty()) null else inPinned.addressOf(0).reinterpret()
+            stream.avail_in = input.size.convert()
+            chunk.usePinned { outPinned ->
+                while (true) {
+                    stream.next_out = outPinned.addressOf(0).reinterpret()
+                    stream.avail_out = chunk.size.convert()
+                    val rc = deflate(stream.ptr, Z_FINISH)
+                    val produced = chunk.size - stream.avail_out.toInt()
+                    if (produced > 0) {
+                        outBuffer.write(chunk, 0, produced)
+                    }
+                    when (rc) {
+                        Z_STREAM_END -> break
+                        Z_OK, Z_BUF_ERROR -> {
+                            if (produced == 0 && rc == Z_BUF_ERROR) {
+                                throw IOException("Gzip compression stalled (Z_BUF_ERROR)")
+                            }
+                        }
+                        else -> throw IOException("Gzip compression error (code=$rc)")
+                    }
+                }
+            }
+        }
+        return outBuffer.readByteArray()
+    } finally {
+        if (initialized) {
+            deflateEnd(stream.ptr)
+        }
+        nativeHeap.free(stream)
+    }
+}

@@ -259,7 +259,7 @@ internal class SinglePlaybackMediaPipelines(
         val effRules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
         if (effRules.restricted && effRules.lockReplays) return false
         val rating = iptvVodParentalRating(item, state)
-        return ParentalGate.allowsVodCategory(effectiveCategory, effRules, contentRating = rating) &&
+        return ParentalGate.allowsVodItem(effectiveCategory, effRules, contentRating = rating, isAdult = item.isAdult) &&
             ParentalGate.allowsRating(rating, effRules) &&
             ProfileController.allowsVodCategory(effectiveCategory, state.activeProfile)
     }
@@ -280,7 +280,7 @@ internal class SinglePlaybackMediaPipelines(
         if (!st.enabledModules.iptvVod ||
             !st.iptvVodEnabled ||
             (effRules.restricted && effRules.lockReplays) ||
-            !ParentalGate.allowsVodCategory(effectiveCategory, effRules) ||
+            !ParentalGate.allowsVodItem(effectiveCategory, effRules, isAdult = item.isAdult) ||
             !ParentalGate.allowsRating(item.rating, effRules) ||
             !ProfileController.allowsVodCategory(effectiveCategory, st.activeProfile)
         ) {

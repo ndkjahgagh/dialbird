@@ -118,6 +118,8 @@ data class ChannelEntity(
     @ColumnInfo(defaultValue = "0") val catchupCorrectionMinutes: Int = 0,
     /** Sealed [com.dialbird.app.data.config.StoredStreamHeaders] blob (per-entry `Cookie` / `Origin`). */
     @ColumnInfo(defaultValue = "''") val streamHeadersRef: String = "",
+    /** Provider-declared adult flag (e.g. Xtream `is_adult=1`), enforced by Parental Controls (Room v15). */
+    @ColumnInfo(defaultValue = "0") val isAdult: Boolean = false,
 )
 
 /**
@@ -164,6 +166,7 @@ data class ChannelStagingEntity(
     @ColumnInfo(defaultValue = "0") val tvgShiftMinutes: Int = 0,
     @ColumnInfo(defaultValue = "0") val catchupCorrectionMinutes: Int = 0,
     @ColumnInfo(defaultValue = "''") val streamHeadersRef: String = "",
+    @ColumnInfo(defaultValue = "0") val isAdult: Boolean = false,
 )
 
 fun ChannelEntity.toStaging(stagingSourceId: String): ChannelStagingEntity = ChannelStagingEntity(
@@ -199,6 +202,7 @@ fun ChannelEntity.toStaging(stagingSourceId: String): ChannelStagingEntity = Cha
     tvgShiftMinutes = tvgShiftMinutes,
     catchupCorrectionMinutes = catchupCorrectionMinutes,
     streamHeadersRef = streamHeadersRef,
+    isAdult = isAdult,
 )
 
 @Fts4(contentEntity = ChannelEntity::class)
@@ -465,6 +469,11 @@ data class ChannelPrefEntity(
             backupChannelId == null &&
             preferredEngine == "AUTO" &&
             audioGainPercent == 100
+
+    companion object {
+        const val MAX_CUSTOM_TITLE_LENGTH = 80
+        const val MAX_CUSTOM_GROUP_LENGTH = 60
+    }
 }
 
 @Entity(

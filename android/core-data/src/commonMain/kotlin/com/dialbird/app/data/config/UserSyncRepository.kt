@@ -26,6 +26,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import okio.IOException
+import kotlin.concurrent.Volatile
 
 /**
  * 100% user-owned, end-to-end encrypted cross-device sync repository.
@@ -46,73 +47,130 @@ class UserSyncRepository(
     private val applyMutex = Mutex()
     private val syncMutex = Mutex()
 
-    private fun loadTombstonesLocked(): UserSyncTombstoneState {
-        val raw = prefs.getString(PREF_SYNC_TOMBSTONES, null) ?: return UserSyncTombstoneState()
-        val parsed = runCatching { json.decodeFromString<UserSyncTombstoneState>(raw) }.getOrDefault(UserSyncTombstoneState())
-        return sanitizeTombstones(parsed, nowMs())
+    @Volatile
+    private var syncConfiguredHint: Boolean? = null
+
+    fun setSyncConfiguredHint(configured: Boolean) {
+        syncConfiguredHint = configured
     }
 
-    private fun saveTombstonesLocked(state: UserSyncTombstoneState, alreadySanitized: Boolean = false) {
-        val sanitized = if (alreadySanitized) state else sanitizeTombstones(state, nowMs())
+    private fun isSyncConfiguredOutsideLock(): Boolean {
+        syncConfiguredHint?.let { return it }
+        val configured = runCatching { secretProvider.getUserSyncConfig()?.isConfigured == true }.getOrDefault(false)
+        syncConfiguredHint = configured
+        return configured
+    }
+
+    private fun loadTombstonesLocked(protectUnsyncedHint: Boolean): UserSyncTombstoneState {
+        val raw = prefs.getString(PREF_SYNC_TOMBSTONES, null) ?: return UserSyncTombstoneState()
+        val parsed = runCatching { json.decodeFromString<UserSyncTombstoneState>(raw) }.getOrDefault(UserSyncTombstoneState())
+        return sanitizeTombstones(parsed, nowMs(), protectUnsynced = protectUnsyncedHint || parsed.lastSuccessfulUploadEpochMs > 0L)
+    }
+
+    private fun saveTombstonesLocked(
+        state: UserSyncTombstoneState,
+        protectUnsyncedHint: Boolean,
+        alreadySanitized: Boolean = false,
+    ) {
+        val sanitized = if (alreadySanitized) {
+            state
+        } else {
+            sanitizeTombstones(state, nowMs(), protectUnsynced = protectUnsyncedHint || state.lastSuccessfulUploadEpochMs > 0L)
+        }
         prefs.edit(commit = true) {
             putString(PREF_SYNC_TOMBSTONES, json.encodeToString(sanitized))
         }
     }
 
-    private inline fun updateTombstones(transform: (UserSyncTombstoneState) -> UserSyncTombstoneState): UserSyncTombstoneState =
-        synchronized(tombstoneLock) {
-            val cur = loadTombstonesLocked()
-            val next = sanitizeTombstones(transform(cur), nowMs())
+    private inline fun updateTombstones(transform: (UserSyncTombstoneState) -> UserSyncTombstoneState): UserSyncTombstoneState {
+        val syncConfigured = isSyncConfiguredOutsideLock()
+        return synchronized(tombstoneLock) {
+            val cur = loadTombstonesLocked(syncConfigured)
+            val updated = transform(cur)
+            val next = sanitizeTombstones(
+                updated,
+                nowMs(),
+                protectUnsynced = syncConfigured || updated.lastSuccessfulUploadEpochMs > 0L,
+            )
             if (next != cur) {
-                saveTombstonesLocked(next, alreadySanitized = true)
+                saveTombstonesLocked(next, protectUnsyncedHint = syncConfigured, alreadySanitized = true)
             }
             next
         }
-
-    fun loadTombstones(): UserSyncTombstoneState = synchronized(tombstoneLock) {
-        loadTombstonesLocked()
     }
 
-    fun saveTombstones(state: UserSyncTombstoneState) = synchronized(tombstoneLock) {
-        saveTombstonesLocked(state)
+    fun loadTombstones(): UserSyncTombstoneState {
+        val syncConfigured = isSyncConfiguredOutsideLock()
+        return synchronized(tombstoneLock) {
+            loadTombstonesLocked(syncConfigured)
+        }
+    }
+
+    fun saveTombstones(state: UserSyncTombstoneState) {
+        val syncConfigured = isSyncConfiguredOutsideLock()
+        synchronized(tombstoneLock) {
+            saveTombstonesLocked(state, protectUnsyncedHint = syncConfigured)
+        }
+    }
+
+    fun recordModulesChanged(modules: EnabledAppModules, timestampMs: Long = nowMs()) {
+        val normalized = modules.ensureValidSelection()
+        updateTombstones { cur ->
+            val ts = maxOf(timestampMs.coerceAtLeast(1L), cur.enabledModulesUpdatedAtMs + 1L)
+            cur.copy(
+                lastKnownEnabledModules = normalized,
+                enabledModulesUpdatedAtMs = ts,
+            )
+        }
     }
 
     fun recordFavoriteChange(profileId: String, channelId: String, deleted: Boolean, timestampMs: Long = nowMs()) {
         val key = scopedKey(profileId, channelId)
         updateTombstones { cur ->
+            val known = maxOf(cur.favoriteUpdatedAt[key] ?: 0L, cur.favoriteTombstones[key] ?: 0L)
+            val ts = maxOf(timestampMs.coerceAtLeast(1L), known + 1L)
             if (deleted) {
                 cur.copy(
-                    favoriteTombstones = cur.favoriteTombstones + (key to timestampMs),
+                    favoriteTombstones = cur.favoriteTombstones + (key to ts),
                     favoriteUpdatedAt = cur.favoriteUpdatedAt - key,
                 )
             } else {
                 cur.copy(
                     favoriteTombstones = cur.favoriteTombstones - key,
-                    favoriteUpdatedAt = cur.favoriteUpdatedAt + (key to timestampMs),
+                    favoriteUpdatedAt = cur.favoriteUpdatedAt + (key to ts),
                 )
             }
         }
     }
 
-    fun recordProgressDeleted(profileId: String, itemKey: String, timestampMs: Long = nowMs()) {
+    fun recordProgressDeleted(
+        profileId: String,
+        itemKey: String,
+        timestampMs: Long = nowMs(),
+        previousUpdatedAtMs: Long = 0L,
+    ) {
         if (itemKey.startsWith("dispatcharr_dvr:")) return
         val key = scopedKey(profileId, itemKey)
         updateTombstones { cur ->
-            cur.copy(progressTombstones = cur.progressTombstones + (key to timestampMs))
+            val known = maxOf(cur.progressTombstones[key] ?: 0L, previousUpdatedAtMs)
+            val ts = maxOf(timestampMs.coerceAtLeast(1L), known + 1L)
+            cur.copy(progressTombstones = cur.progressTombstones + (key to ts))
         }
     }
 
     fun recordProfileChange(profileId: String, deleted: Boolean, timestampMs: Long = nowMs()) {
         updateTombstones { cur ->
+            val known = maxOf(cur.profileUpdatedAt[profileId] ?: 0L, cur.profileTombstones[profileId] ?: 0L)
+            val ts = maxOf(timestampMs.coerceAtLeast(1L), known + 1L)
             if (deleted && profileId != UserProfileEntity.DEFAULT_ID) {
                 cur.copy(
-                    profileTombstones = cur.profileTombstones + (profileId to timestampMs),
+                    profileTombstones = cur.profileTombstones + (profileId to ts),
                     profileUpdatedAt = cur.profileUpdatedAt - profileId,
                 )
             } else {
                 cur.copy(
                     profileTombstones = cur.profileTombstones - profileId,
-                    profileUpdatedAt = cur.profileUpdatedAt + (profileId to timestampMs),
+                    profileUpdatedAt = cur.profileUpdatedAt + (profileId to ts),
                 )
             }
         }
@@ -120,8 +178,10 @@ class UserSyncRepository(
 
     fun recordChannelPrefUpdated(channelId: String, timestampMs: Long = nowMs()) {
         updateTombstones { cur ->
+            val known = maxOf(cur.channelPrefUpdatedAt[channelId] ?: 0L, cur.channelPrefTombstones[channelId] ?: 0L)
+            val ts = maxOf(timestampMs.coerceAtLeast(1L), known + 1L)
             cur.copy(
-                channelPrefUpdatedAt = cur.channelPrefUpdatedAt + (channelId to timestampMs.coerceAtLeast(1L)),
+                channelPrefUpdatedAt = cur.channelPrefUpdatedAt + (channelId to ts),
                 channelPrefTombstones = cur.channelPrefTombstones - channelId,
             )
         }
@@ -129,8 +189,10 @@ class UserSyncRepository(
 
     fun recordChannelPrefDeleted(channelId: String, timestampMs: Long = nowMs()) {
         updateTombstones { cur ->
+            val known = maxOf(cur.channelPrefUpdatedAt[channelId] ?: 0L, cur.channelPrefTombstones[channelId] ?: 0L)
+            val ts = maxOf(timestampMs.coerceAtLeast(1L), known + 1L)
             cur.copy(
-                channelPrefTombstones = cur.channelPrefTombstones + (channelId to timestampMs.coerceAtLeast(1L)),
+                channelPrefTombstones = cur.channelPrefTombstones + (channelId to ts),
                 channelPrefUpdatedAt = cur.channelPrefUpdatedAt - channelId,
             )
         }
@@ -138,8 +200,10 @@ class UserSyncRepository(
 
     fun recordGroupPrefUpdated(groupKey: String, timestampMs: Long = nowMs()) {
         updateTombstones { cur ->
+            val known = maxOf(cur.groupPrefUpdatedAt[groupKey] ?: 0L, cur.groupPrefTombstones[groupKey] ?: 0L)
+            val ts = maxOf(timestampMs.coerceAtLeast(1L), known + 1L)
             cur.copy(
-                groupPrefUpdatedAt = cur.groupPrefUpdatedAt + (groupKey to timestampMs.coerceAtLeast(1L)),
+                groupPrefUpdatedAt = cur.groupPrefUpdatedAt + (groupKey to ts),
                 groupPrefTombstones = cur.groupPrefTombstones - groupKey,
             )
         }
@@ -147,8 +211,10 @@ class UserSyncRepository(
 
     fun recordGroupPrefDeleted(groupKey: String, timestampMs: Long = nowMs()) {
         updateTombstones { cur ->
+            val known = maxOf(cur.groupPrefUpdatedAt[groupKey] ?: 0L, cur.groupPrefTombstones[groupKey] ?: 0L)
+            val ts = maxOf(timestampMs.coerceAtLeast(1L), known + 1L)
             cur.copy(
-                groupPrefTombstones = cur.groupPrefTombstones + (groupKey to timestampMs.coerceAtLeast(1L)),
+                groupPrefTombstones = cur.groupPrefTombstones + (groupKey to ts),
                 groupPrefUpdatedAt = cur.groupPrefUpdatedAt - groupKey,
             )
         }
@@ -156,12 +222,13 @@ class UserSyncRepository(
 
     fun recordGroupPrefsUpdated(groupKeys: Collection<String>, timestampMs: Long = nowMs()) {
         if (groupKeys.isEmpty()) return
-        val ts = timestampMs.coerceAtLeast(1L)
+        val baseTs = timestampMs.coerceAtLeast(1L)
         updateTombstones { cur ->
             val nextUpdated = LinkedHashMap(cur.groupPrefUpdatedAt)
             val nextTombstones = LinkedHashMap(cur.groupPrefTombstones)
             for (groupKey in groupKeys) {
-                nextUpdated[groupKey] = ts
+                val known = maxOf(nextUpdated[groupKey] ?: 0L, nextTombstones[groupKey] ?: 0L)
+                nextUpdated[groupKey] = maxOf(baseTs, known + 1L)
                 nextTombstones.remove(groupKey)
             }
             cur.copy(
@@ -173,12 +240,13 @@ class UserSyncRepository(
 
     fun recordChannelPrefsUpdated(channelIds: Collection<String>, timestampMs: Long = nowMs()) {
         if (channelIds.isEmpty()) return
-        val ts = timestampMs.coerceAtLeast(1L)
+        val baseTs = timestampMs.coerceAtLeast(1L)
         updateTombstones { cur ->
             val nextUpdated = LinkedHashMap(cur.channelPrefUpdatedAt)
             val nextTombstones = LinkedHashMap(cur.channelPrefTombstones)
             for (channelId in channelIds) {
-                nextUpdated[channelId] = ts
+                val known = maxOf(nextUpdated[channelId] ?: 0L, nextTombstones[channelId] ?: 0L)
+                nextUpdated[channelId] = maxOf(baseTs, known + 1L)
                 nextTombstones.remove(channelId)
             }
             cur.copy(
@@ -190,12 +258,13 @@ class UserSyncRepository(
 
     fun recordChannelPrefsDeleted(channelIds: Collection<String>, timestampMs: Long = nowMs()) {
         if (channelIds.isEmpty()) return
-        val ts = timestampMs.coerceAtLeast(1L)
+        val baseTs = timestampMs.coerceAtLeast(1L)
         updateTombstones { cur ->
             val nextTombstones = LinkedHashMap(cur.channelPrefTombstones)
             val nextUpdated = LinkedHashMap(cur.channelPrefUpdatedAt)
             for (channelId in channelIds) {
-                nextTombstones[channelId] = ts
+                val known = maxOf(nextUpdated[channelId] ?: 0L, nextTombstones[channelId] ?: 0L)
+                nextTombstones[channelId] = maxOf(baseTs, known + 1L)
                 nextUpdated.remove(channelId)
             }
             cur.copy(
@@ -212,18 +281,21 @@ class UserSyncRepository(
         timestampMs: Long = nowMs(),
     ) {
         if (addedChannelIds.isEmpty() && removedChannelIds.isEmpty()) return
+        val baseTs = timestampMs.coerceAtLeast(1L)
         updateTombstones { cur ->
             val nextUpdated = LinkedHashMap(cur.favoriteUpdatedAt)
             val nextTombstones = LinkedHashMap(cur.favoriteTombstones)
             for (cid in addedChannelIds) {
                 val key = scopedKey(profileId, cid)
+                val known = maxOf(nextUpdated[key] ?: 0L, nextTombstones[key] ?: 0L)
                 nextTombstones.remove(key)
-                nextUpdated[key] = timestampMs
+                nextUpdated[key] = maxOf(baseTs, known + 1L)
             }
             for (cid in removedChannelIds) {
                 val key = scopedKey(profileId, cid)
+                val known = maxOf(nextUpdated[key] ?: 0L, nextTombstones[key] ?: 0L)
                 nextUpdated.remove(key)
-                nextTombstones[key] = timestampMs
+                nextTombstones[key] = maxOf(baseTs, known + 1L)
             }
             cur.copy(
                 favoriteUpdatedAt = nextUpdated,
@@ -393,13 +465,19 @@ class UserSyncRepository(
         val enabledModules = ModuleGatingPolicy.readPersistedModulesOrNull(prefs)?.ensureValidSelection()
         val enabledModulesUpdatedAtMs = if (enabledModules != null) {
             val updatedState = updateTombstones { cur ->
-                if (enabledModules != cur.lastKnownEnabledModules || cur.enabledModulesUpdatedAtMs <= 0L) {
-                    cur.copy(
+                when {
+                    // M20: First sync on a fresh device (never explicitly changed via recordModulesChanged)
+                    // stamps 1L so any timestamped remote household module selection wins.
+                    cur.lastKnownEnabledModules == null -> cur.copy(
                         lastKnownEnabledModules = enabledModules,
-                        enabledModulesUpdatedAtMs = exportedAtMs.coerceAtLeast(1L),
+                        enabledModulesUpdatedAtMs = 1L,
                     )
-                } else {
-                    cur
+                    enabledModules != cur.lastKnownEnabledModules -> cur.copy(
+                        lastKnownEnabledModules = enabledModules,
+                        enabledModulesUpdatedAtMs = maxOf(exportedAtMs.coerceAtLeast(1L), cur.enabledModulesUpdatedAtMs + 1L),
+                    )
+                    cur.enabledModulesUpdatedAtMs <= 0L -> cur.copy(enabledModulesUpdatedAtMs = 1L)
+                    else -> cur
                 }
             }
             updatedState.enabledModulesUpdatedAtMs
@@ -729,8 +807,12 @@ class UserSyncRepository(
                 )
                 val updatedAfterSnap = snapshotTimestampMs != null && localModTs > snapshotTimestampMs
                 val currentLocal = currentCpMap[cp.channelId]
+                val currentNormalized = currentLocal?.toNormalizedForSyncComparison()
                 val preSyncEntity = preSyncActiveCpMap[cp.channelId]?.toEntity()
-                val modifiedLocallyMidSync = preSyncLocal != null && currentLocal != preSyncEntity
+                val modifiedLocallyMidSync = preSyncLocal != null && when {
+                    preSyncEntity == null && currentLocal?.isDefault() == true -> false
+                    else -> currentNormalized != preSyncEntity
+                }
                 if (updatedAfterSnap || modifiedLocallyMidSync) {
                     val effectiveTs = maxOf(localModTs, (snapshotTimestampMs ?: 0L) + 1L)
                     if (currentLocal != null) {
@@ -754,7 +836,7 @@ class UserSyncRepository(
                 for ((cid, curCp) in currentCpMap) {
                     if (cid !in cpUpserts && cid !in cpDeletes) {
                         val localModTs = latestTombstonesBeforeTx.channelPrefUpdatedAt[cid] ?: 0L
-                        val addedMidSync = cid !in preSyncActiveCpMap
+                        val addedMidSync = cid !in preSyncActiveCpMap && !curCp.isDefault()
                         val updatedAfterSnap = snapshotTimestampMs != null && localModTs > snapshotTimestampMs
                         if (addedMidSync || updatedAfterSnap) {
                             cpUpserts[cid] = curCp
@@ -1033,8 +1115,10 @@ class UserSyncRepository(
         syncMutex.withLock {
             val config = configOverride ?: secretProvider.getUserSyncConfig() ?: return@withLock UserSyncResult.NotConfigured
             if (!config.isConfigured) return@withLock UserSyncResult.NotConfigured
+            syncConfiguredHint = true
 
             var loadedSmbConfig: SmbDvrConfig? = null
+            var lastAttemptedPayload: UserSyncPayload? = null
             try {
                 var attempt = 0
                 while (true) {
@@ -1077,7 +1161,7 @@ class UserSyncRepository(
                                     }
                                     val remotePayload = remoteEnvelope?.let { env ->
                                         val plainJson = ConfigBackupCodec.decryptBackupJson(env, config.syncPassphrase)
-                                        json.decodeFromString<UserSyncPayload>(plainJson)
+                                        syncPayloadJson.decodeFromString<UserSyncPayload>(plainJson)
                                     }
                                     hadRemote = remotePayload != null
                                     val merged = if (remotePayload != null) {
@@ -1088,8 +1172,9 @@ class UserSyncRepository(
                                     } else {
                                         localPayload
                                     }
-                                    val encodedMerged = json.encodeToString(merged)
-                                    val encryptedEnvelope = ConfigBackupCodec.encryptBackupJson(encodedMerged, config.syncPassphrase)
+                                    lastAttemptedPayload = merged
+                                    val encodedMerged = syncPayloadJson.encodeToString(merged)
+                                    val encryptedEnvelope = ConfigBackupCodec.encryptCompressedBackupJson(encodedMerged, config.syncPassphrase)
                                     ConfigBackupCodec.requireBackupEnvelopeSize(encryptedEnvelope)
                                     if (!session.writeTextFileAtomic(cleanSyncPath, encryptedEnvelope)) {
                                         throw IOException("Failed to write encrypted sync file to SMB NAS")
@@ -1108,6 +1193,9 @@ class UserSyncRepository(
                             throw IOException("Failed to acquire exclusive SMB sync lock on NAS")
                         }
                         applyMergedPayload(finalMerged, preSyncLocal = localPayload, snapshotTimestampMs = timestamp)
+                        updateTombstones { cur ->
+                            cur.copy(lastSuccessfulUploadEpochMs = maxOf(cur.lastSuccessfulUploadEpochMs, timestamp))
+                        }
                         return@withLock UserSyncResult.Success(
                             mergedPayload = finalMerged,
                             hadRemoteSnapshot = hadRemote,
@@ -1124,7 +1212,7 @@ class UserSyncRepository(
 
                     val remotePayload: UserSyncPayload? = remoteEnvelope?.let { env ->
                         val plainJson = ConfigBackupCodec.decryptBackupJson(env, config.syncPassphrase)
-                        json.decodeFromString<UserSyncPayload>(plainJson)
+                        syncPayloadJson.decodeFromString<UserSyncPayload>(plainJson)
                     }
 
                     val merged = if (remotePayload != null) {
@@ -1135,9 +1223,10 @@ class UserSyncRepository(
                     } else {
                         localPayload
                     }
+                    lastAttemptedPayload = merged
 
-                    val encodedMerged = json.encodeToString(merged)
-                    val encryptedEnvelope = ConfigBackupCodec.encryptBackupJson(encodedMerged, config.syncPassphrase)
+                    val encodedMerged = syncPayloadJson.encodeToString(merged)
+                    val encryptedEnvelope = ConfigBackupCodec.encryptCompressedBackupJson(encodedMerged, config.syncPassphrase)
                     ConfigBackupCodec.requireBackupEnvelopeSize(encryptedEnvelope)
 
                     try {
@@ -1158,6 +1247,9 @@ class UserSyncRepository(
                     }
 
                     applyMergedPayload(merged, preSyncLocal = localPayload, snapshotTimestampMs = timestamp)
+                    updateTombstones { cur ->
+                        cur.copy(lastSuccessfulUploadEpochMs = maxOf(cur.lastSuccessfulUploadEpochMs, timestamp))
+                    }
                     return@withLock UserSyncResult.Success(
                         mergedPayload = merged,
                         hadRemoteSnapshot = remotePayload != null,
@@ -1168,6 +1260,14 @@ class UserSyncRepository(
                 error("Unreachable")
             } catch (c: CancellationException) {
                 throw c
+            } catch (e: BackupValidationException) {
+                if (e.code == BackupValidationError.TOO_LARGE) {
+                    val detail = lastAttemptedPayload?.let(::describeOversizedSyncPayload)
+                        ?: "Sync payload exceeds the 2 MiB size limit."
+                    UserSyncResult.Failed(detail)
+                } else {
+                    UserSyncResult.Failed((e.message ?: "Sync validation failed").take(240))
+                }
             } catch (t: Throwable) {
                 val safeReason = t.message?.let { raw ->
                     val extraSecrets = buildList {
@@ -1200,13 +1300,43 @@ class UserSyncRepository(
         const val MAX_FAVORITE_TOMBSTONES = 500
         const val MAX_GROUP_PREF_TIMESTAMPS = 500
         const val MAX_PROFILE_TOMBSTONES = 500
+        const val MAX_UNSYNCED_TOMBSTONE_ENTRIES = ConfigBackupCodec.MAX_CHANNEL_PREFS
 
         private fun pruneTimestampMap(
             map: Map<String, Long>,
             maxEntries: Int,
             cutoffMs: Long,
+            protectAfterMs: Long? = null,
+            hardCap: Int = MAX_UNSYNCED_TOMBSTONE_ENTRIES,
         ): Map<String, Long> {
             if (map.isEmpty()) return map
+            if (protectAfterMs != null) {
+                val protectedEntries = ArrayList<Map.Entry<String, Long>>()
+                val syncedEntries = ArrayList<Map.Entry<String, Long>>()
+                for (entry in map.entries) {
+                    if (entry.value > protectAfterMs) {
+                        protectedEntries.add(entry)
+                    } else if (cutoffMs <= 0L || entry.value >= cutoffMs) {
+                        syncedEntries.add(entry)
+                    }
+                }
+                val keptProtected = if (protectedEntries.size <= hardCap) {
+                    protectedEntries
+                } else {
+                    protectedEntries.sortedByDescending { it.value }.take(hardCap)
+                }
+                val keptSynced = if (syncedEntries.size <= maxEntries) {
+                    syncedEntries
+                } else {
+                    syncedEntries.sortedByDescending { it.value }.take(maxEntries)
+                }
+                val totalSize = keptProtected.size + keptSynced.size
+                if (totalSize == map.size) return map
+                return LinkedHashMap<String, Long>(totalSize).apply {
+                    for (e in keptProtected) put(e.key, e.value)
+                    for (e in keptSynced) put(e.key, e.value)
+                }
+            }
             val filtered = if (cutoffMs > 0L) {
                 map.entries.filter { it.value >= cutoffMs }
             } else {
@@ -1227,18 +1357,20 @@ class UserSyncRepository(
         internal fun sanitizeTombstones(
             state: UserSyncTombstoneState,
             nowEpochMs: Long,
+            protectUnsynced: Boolean = false,
         ): UserSyncTombstoneState {
             val cutoffMs = if (nowEpochMs > TOMBSTONE_TTL_MS) nowEpochMs - TOMBSTONE_TTL_MS else 0L
+            val protectAfterMs = if (protectUnsynced) state.lastSuccessfulUploadEpochMs else null
             return state.copy(
-                favoriteTombstones = pruneTimestampMap(state.favoriteTombstones, MAX_FAVORITE_TOMBSTONES, cutoffMs),
-                progressTombstones = pruneTimestampMap(state.progressTombstones, MAX_PROGRESS_TOMBSTONES, cutoffMs),
-                profileTombstones = pruneTimestampMap(state.profileTombstones, MAX_PROFILE_TOMBSTONES, cutoffMs),
-                favoriteUpdatedAt = pruneTimestampMap(state.favoriteUpdatedAt, MAX_FAVORITE_UPDATED_TIMESTAMPS, cutoffMs),
-                channelPrefUpdatedAt = pruneTimestampMap(state.channelPrefUpdatedAt, MAX_CHANNEL_PREF_TIMESTAMPS, cutoffMs),
-                groupPrefUpdatedAt = pruneTimestampMap(state.groupPrefUpdatedAt, MAX_GROUP_PREF_TIMESTAMPS, cutoffMs),
-                profileUpdatedAt = pruneTimestampMap(state.profileUpdatedAt, MAX_PROFILE_TOMBSTONES, cutoffMs),
-                channelPrefTombstones = pruneTimestampMap(state.channelPrefTombstones, MAX_CHANNEL_PREF_TIMESTAMPS, cutoffMs),
-                groupPrefTombstones = pruneTimestampMap(state.groupPrefTombstones, MAX_GROUP_PREF_TIMESTAMPS, cutoffMs),
+                favoriteTombstones = pruneTimestampMap(state.favoriteTombstones, MAX_FAVORITE_TOMBSTONES, cutoffMs, protectAfterMs),
+                progressTombstones = pruneTimestampMap(state.progressTombstones, MAX_PROGRESS_TOMBSTONES, cutoffMs, protectAfterMs),
+                profileTombstones = pruneTimestampMap(state.profileTombstones, MAX_PROFILE_TOMBSTONES, cutoffMs, protectAfterMs),
+                favoriteUpdatedAt = pruneTimestampMap(state.favoriteUpdatedAt, MAX_FAVORITE_UPDATED_TIMESTAMPS, cutoffMs, protectAfterMs),
+                channelPrefUpdatedAt = pruneTimestampMap(state.channelPrefUpdatedAt, MAX_CHANNEL_PREF_TIMESTAMPS, cutoffMs, protectAfterMs),
+                groupPrefUpdatedAt = pruneTimestampMap(state.groupPrefUpdatedAt, MAX_GROUP_PREF_TIMESTAMPS, cutoffMs, protectAfterMs),
+                profileUpdatedAt = pruneTimestampMap(state.profileUpdatedAt, MAX_PROFILE_TOMBSTONES, cutoffMs, protectAfterMs),
+                channelPrefTombstones = pruneTimestampMap(state.channelPrefTombstones, MAX_CHANNEL_PREF_TIMESTAMPS, cutoffMs, protectAfterMs),
+                groupPrefTombstones = pruneTimestampMap(state.groupPrefTombstones, MAX_GROUP_PREF_TIMESTAMPS, cutoffMs, protectAfterMs),
             )
         }
 
@@ -1246,6 +1378,31 @@ class UserSyncRepository(
             ignoreUnknownKeys = true
             encodeDefaults = true
             prettyPrint = false
+        }
+
+        /** Dedicated compact serializer for [UserSyncPayload] (`encodeDefaults = false`, `@EncodeDefault(ALWAYS)` on `app`/`schemaVersion`, M66). */
+        internal val syncPayloadJson = Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = false
+            prettyPrint = false
+        }
+
+        internal fun describeOversizedSyncPayload(payload: UserSyncPayload): String {
+            val collections = listOf(
+                "channel customizations" to payload.channelPrefs.size,
+                "favorites" to payload.favorites.size,
+                "watch history" to payload.watchProgress.size,
+                "group customizations" to payload.groupPrefs.size,
+                "watchlist items" to payload.vodWatchlist.size,
+                "profiles" to payload.profiles.size,
+                "followed programmes" to payload.followedProgrammes.size,
+            )
+            val largest = collections.maxByOrNull { it.second }
+            return if (largest != null && largest.second > 0) {
+                "Sync payload exceeds the 2 MiB limit (largest collection: ${largest.first} with ${largest.second} items)."
+            } else {
+                "Sync payload exceeds the 2 MiB size limit."
+            }
         }
 
         private fun collectDownloadLocalFiles(
@@ -1283,11 +1440,27 @@ class UserSyncRepository(
             preferredAudioMode = preferredAudioMode,
             audioOffsetMs = audioOffsetMs.coerceIn(-1000, 1000),
             customSortOrder = customSortOrder,
-            customTitle = customTitle?.trim()?.take(80)?.takeIf { it.isNotEmpty() },
-            customGroup = customGroup?.trim()?.take(60)?.takeIf { it.isNotEmpty() },
+            customTitle = customTitle?.trim()?.take(ChannelPrefEntity.MAX_CUSTOM_TITLE_LENGTH)?.takeIf { it.isNotEmpty() },
+            customGroup = customGroup?.trim()?.take(ChannelPrefEntity.MAX_CUSTOM_GROUP_LENGTH)?.takeIf { it.isNotEmpty() },
             backupChannelId = backupChannelId?.trim()?.takeIf { it.isNotEmpty() && it != channelId },
             preferredEngine = preferredEngine.ifBlank { "AUTO" },
             // Preserve -100 as the explicit 100% per-channel override sentinel (P2-07 / #140).
+            audioGainPercent = if (audioGainPercent == -100) -100 else audioGainPercent.coerceIn(100, 200),
+        )
+
+        private fun ChannelPrefEntity.toNormalizedForSyncComparison(): ChannelPrefEntity = ChannelPrefEntity(
+            channelId = channelId,
+            hidden = hidden,
+            customEpgTvgId = customEpgTvgId,
+            epgOffsetMinutes = epgOffsetMinutes.coerceIn(-720, 720),
+            preferredVideoDecoder = preferredVideoDecoder,
+            preferredAudioMode = preferredAudioMode,
+            audioOffsetMs = audioOffsetMs.coerceIn(-1000, 1000),
+            customSortOrder = customSortOrder,
+            customTitle = customTitle?.trim()?.take(ChannelPrefEntity.MAX_CUSTOM_TITLE_LENGTH)?.takeIf { it.isNotEmpty() },
+            customGroup = customGroup?.trim()?.take(ChannelPrefEntity.MAX_CUSTOM_GROUP_LENGTH)?.takeIf { it.isNotEmpty() },
+            backupChannelId = backupChannelId?.trim()?.takeIf { it.isNotEmpty() && it != channelId },
+            preferredEngine = preferredEngine.ifBlank { "AUTO" },
             audioGainPercent = if (audioGainPercent == -100) -100 else audioGainPercent.coerceIn(100, 200),
         )
 

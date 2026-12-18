@@ -29,25 +29,56 @@ data class ParentRules(
 ) {
     val restricted get() = enabled && !unlocked
     val hasRatingCeiling: Boolean get() = restricted && !maxRating.isNullOrBlank()
+
+    // P18: Memoized immutable lookup tables and bounded per-group adult regex cache so 40k-channel
+    // restricted projections avoid repeated string concatenations, linear group scans, and regex finds.
+    private val foldedGroups: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (groups.isEmpty()) emptySet() else groups.mapTo(HashSet(groups.size * 2)) { it.trim().lowercase() }
+    }
+    private val feedIds: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (channels.isEmpty()) emptySet()
+        else channels.mapNotNullTo(HashSet()) { if (it.startsWith("feed:")) it.removePrefix("feed:") else null }
+    }
+    private val adultCacheLock = SynchronizedObject()
+    private val adultGroupCache = HashMap<String, Boolean>()
+
+    internal fun isAdultGroupCached(raw: String): Boolean {
+        if (raw.isBlank()) return false
+        synchronized(adultCacheLock) {
+            adultGroupCache[raw]?.let { return it }
+        }
+        val match = ParentalGate.isAdultCategory(raw)
+        synchronized(adultCacheLock) {
+            if (adultGroupCache.size < MAX_ADULT_GROUP_CACHE_ENTRIES) {
+                adultGroupCache[raw] = match
+            }
+        }
+        return match
+    }
+
     fun blocks(id: String, group: String, identity: String): Boolean {
         if (!restricted) return false
         if (id in channels ||
-            (identity.isNotEmpty() && "feed:$identity" in channels) ||
-            (group.isNotBlank() && groups.any { it.trim().equals(group.trim(), ignoreCase = true) })
+            (identity.isNotEmpty() && identity in feedIds) ||
+            (group.isNotBlank() && foldedGroups.isNotEmpty() && group.trim().lowercase() in foldedGroups)
         ) {
             return true
         }
-        return blockAdult && ParentalGate.isAdultCategory(group)
+        return blockAdult && isAdultGroupCached(group)
     }
 
     fun allows(channel: ChannelEntity): Boolean {
         if (blocks(channel.channelId, channel.bucket, channel.canonicalKey)) return false
         if (restricted && blockAdult &&
-            (ParentalGate.isAdultCategory(channel.rawGroup) || ParentalGate.isAdultCategory(channel.title))
+            (channel.isAdult || isAdultGroupCached(channel.rawGroup) || ParentalGate.isAdultCategory(channel.title))
         ) {
             return false
         }
         return true
+    }
+
+    companion object {
+        private const val MAX_ADULT_GROUP_CACHE_ENTRIES = 4096
     }
 }
 

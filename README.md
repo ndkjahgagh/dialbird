@@ -180,7 +180,7 @@ Start a recording four ways: **Record** in the live player, schedule from the TV
 ## Parental Controls & Household Profiles
 
 1. In **Settings → Parental controls**, set a 4- to 8-digit PIN (plus optional **Biometric unlock** on Android/iOS, failing closed if the keystore key is invalidated).
-2. Configure **Restricted content** across channel groups, individual channels, Sports Replays, **Block adult content**, and **Maximum rating** (`G/TV-G`, `PG/TV-PG`, `PG-13/TV-14`, `R/TV-MA`) across live TV, Plex, Jellyfin, IPTV VOD, and DVR recordings.
+2. Configure **Restricted content** across channel groups, individual channels, Sports Replays, and **Block adult content** (across live TV, Plex, Jellyfin, IPTV VOD, and DVR recordings), plus **Maximum rating** (`G/TV-G`, `PG/TV-PG`, `PG-13/TV-14`, `R/TV-MA`) across Plex, Jellyfin, and IPTV on-demand titles.
 3. Create **Household Profiles** (including PIN-protected profiles and **Kids Mode** with per-profile watch history and last channel). **Lock now**, app backgrounding, Windows session lock / minimize, and configurable idle timeout automatically re-lock restricted viewing.
 
 ---
@@ -194,7 +194,7 @@ Start a recording four ways: **Record** in the live player, schedule from the TV
 
 ## Build & Release Output
 
-Dialbird `v3.5.6` builds as `com.dialbird.app` with `versionCode = 356`, `minSdk = 29`, `targetSdk = 36`, and Room schema `v14` (Windows Desktop MSIX `3.5.6.0`, Linux/macOS Desktop `3.5.6`, Apple `3.5.6` / `356`).
+Dialbird `v3.5.6` builds as `com.dialbird.app` with `versionCode = 356`, `minSdk = 29`, `targetSdk = 36`, and Room schema `v15` (Windows Desktop MSIX `3.5.6.0`, Linux/macOS Desktop `3.5.6`, Apple `3.5.6` / `356`).
 
 - **Toolchain:** Checked-in Gradle wrapper (`8.11.1`, JDK 17), Python 3, Android SDK 36 + build-tools + cmdline-tools, and NDK `30.0.16248370`.
 - **Android Local Build:** [`android/build-local.ps1`](android/build-local.ps1) builds, tests, lints, R8-minifies, and verifies signed APKs/AAB locally on Windows.

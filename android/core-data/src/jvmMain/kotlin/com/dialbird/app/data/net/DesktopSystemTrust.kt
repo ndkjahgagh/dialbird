@@ -1,5 +1,6 @@
 package com.dialbird.app.data.net
 
+import com.sun.jna.platform.win32.Crypt32
 import java.net.Socket
 import java.security.KeyStore
 import java.security.MessageDigest
@@ -26,7 +27,7 @@ import javax.net.ssl.X509TrustManager
  */
 object DesktopSystemTrust {
     const val WINDOWS_ROOT_STORE_TYPE = "Windows-ROOT"
-    const val WINDOWS_DISALLOWED_STORE_TYPE = "Windows-DISALLOWED"
+    const val WINDOWS_DISALLOWED_STORE_NAME = "Disallowed"
     private val log: Logger = Logger.getLogger("com.dialbird.app.tls")
 
     fun isWindowsOs(osName: String = System.getProperty("os.name").orEmpty()): Boolean =
@@ -87,25 +88,49 @@ object DesktopSystemTrust {
         }
     }
 
-    /** Loads SHA-256 thumbprints of certificates explicitly distrusted by Windows (`Windows-DISALLOWED`). */
+    /**
+     * Loads SHA-256 thumbprints of certificates explicitly distrusted by Windows via Win32 CryptoAPI
+     * (`CertOpenSystemStore(null, "Disallowed")`), because JDK 17 SunMSCAPI only exposes `Windows-MY`
+     * and `Windows-ROOT`. The current-user logical `Disallowed` store includes LocalMachine physical
+     * disallowed entries on Windows.
+     */
     fun loadWindowsDisallowedThumbprints(): Set<String> {
-        val ks = runCatching {
-            KeyStore.getInstance(WINDOWS_DISALLOWED_STORE_TYPE).apply { load(null, null) }
-        }.getOrNull() ?: return emptySet()
-        return runCatching {
+        if (!isWindowsOs()) return emptySet()
+        val handle = runCatching {
+            Crypt32.INSTANCE.CertOpenSystemStore(null, WINDOWS_DISALLOWED_STORE_NAME)
+        }.getOrElse { t ->
+            log.log(Level.WARNING, "Opening Windows $WINDOWS_DISALLOWED_STORE_NAME certificate store failed (${t.javaClass.simpleName})")
+            return emptySet()
+        }
+        if (handle == null) {
+            log.warning("Windows $WINDOWS_DISALLOWED_STORE_NAME certificate store returned null handle")
+            return emptySet()
+        }
+        return try {
             val out = LinkedHashSet<String>()
-            val aliases = ks.aliases()
-            while (aliases.hasMoreElements()) {
-                val cert = ks.getCertificate(aliases.nextElement()) as? X509Certificate ?: continue
-                out.add(certSha256Hex(cert))
+            var ctx = Crypt32.INSTANCE.CertEnumCertificatesInStore(handle, null)
+            while (ctx != null) {
+                val encodedPtr = ctx.pbCertEncoded
+                val encodedLen = ctx.cbCertEncoded
+                if (encodedPtr != null && encodedLen > 0) {
+                    out.add(sha256Hex(encodedPtr.getByteArray(0, encodedLen)))
+                }
+                ctx = Crypt32.INSTANCE.CertEnumCertificatesInStore(handle, ctx.pointer)
             }
             out
-        }.getOrDefault(emptySet())
+        } catch (t: Throwable) {
+            log.log(Level.WARNING, "Enumerating Windows $WINDOWS_DISALLOWED_STORE_NAME certificate store failed (${t.javaClass.simpleName})")
+            emptySet()
+        } finally {
+            runCatching { Crypt32.INSTANCE.CertCloseStore(handle, 0) }
+        }
     }
 
-    internal fun certSha256Hex(cert: X509Certificate): String =
-        MessageDigest.getInstance("SHA-256").digest(cert.encoded)
+    internal fun sha256Hex(der: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(der)
             .joinToString("") { "%02x".format(it) }
+
+    internal fun certSha256Hex(cert: X509Certificate): String = sha256Hex(cert.encoded)
 
     /**
      * Rebuilds [delegate] as an in-memory trust manager omitting any accepted issuer whose SHA-256

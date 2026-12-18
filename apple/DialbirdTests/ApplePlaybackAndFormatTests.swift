@@ -203,7 +203,8 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             drmLicenseRef: "",
             tvgShiftMinutes: 0,
             catchupCorrectionMinutes: 0,
-            streamHeadersRef: ""
+            streamHeadersRef: "",
+            isAdult: false
         )
 
         let resolved = StreamUrlResolver.shared.resolveManualArchivePlayback(
@@ -917,7 +918,8 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             drmLicenseRef: "",
             tvgShiftMinutes: 0,
             catchupCorrectionMinutes: 0,
-            streamHeadersRef: ""
+            streamHeadersRef: "",
+            isAdult: false
         )
         let pref = ChannelPrefEntity(
             channelId: ch.channelId,

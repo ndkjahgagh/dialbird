@@ -191,6 +191,7 @@ internal class SettingsCoordinator(
         }
         val prev = store.uiStateHolder.value.enabledModules
         persistEnabledAppModules(normalized, configured = true, commit = false)
+        store.userSync.recordModulesChanged(normalized)
         store.uiStateHolder.update { cur ->
             val provisionallyUpdated = cur.copy(
                 enabledModules = normalized,

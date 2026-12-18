@@ -629,6 +629,10 @@ class UserSyncController(
         runCatching { repository.recordFavoriteChanges(profileId, addedChannelIds, removedChannelIds) }
     }
 
+    fun recordModulesChanged(modules: com.dialbird.app.data.config.EnabledAppModules) {
+        runCatching { repository.recordModulesChanged(modules) }
+    }
+
     private fun refreshActiveConfiguredSecrets(userSyncConfig: UserSyncConfig) {
         runCatching {
             StreamUrlResolver.updateActiveConfiguredSecrets(
@@ -644,6 +648,7 @@ class UserSyncController(
     }
 
     private fun publishConfigAndStatus(config: UserSyncConfig, clearError: Boolean = false) {
+        runCatching { repository.setSyncConfiguredHint(config.isConfigured) }
         ui.update { cur ->
             val configured = config.isConfigured
             cur.copy(

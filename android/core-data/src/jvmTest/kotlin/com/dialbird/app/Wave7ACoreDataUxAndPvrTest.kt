@@ -652,7 +652,7 @@ class Wave7ACoreDataUxAndPvrTest {
                     if (stmt.step()) stmt.getInt(0) else 0
                 }
             }
-            assertEquals(14, dbVersion) // Room v14 adds persisted catchupId & feed-horizon index.
+            assertEquals(15, dbVersion) // Room v15 adds channels.isAdult.
             val storage = LinkedHashMap<String, String>()
             val transport = WebDavSyncTransport(
                 rawExecutor = { spec ->

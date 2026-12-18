@@ -381,13 +381,13 @@ interface ChannelDao {
             "visibility, channelNumber, logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, " +
             "fpsTier, heightPx, hasCatchup, catchupType, catchupDays, catchupSource, streamUserAgent, " +
             "streamReferer, normBlob, paddedBlob, sortOrder, drmScheme, drmLicenseRef, tvgShiftMinutes, " +
-            "catchupCorrectionMinutes, streamHeadersRef" +
+            "catchupCorrectionMinutes, streamHeadersRef, isAdult" +
             ") SELECT " +
             "channelId, :liveSourceId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, " +
             "visibility, channelNumber, logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, " +
             "fpsTier, heightPx, hasCatchup, catchupType, catchupDays, catchupSource, streamUserAgent, " +
             "streamReferer, normBlob, paddedBlob, sortOrder, drmScheme, drmLicenseRef, tvgShiftMinutes, " +
-            "catchupCorrectionMinutes, streamHeadersRef " +
+            "catchupCorrectionMinutes, streamHeadersRef, isAdult " +
             "FROM channels_staging WHERE sourceId = :stagingSourceId"
     )
     suspend fun copyStagingChannelsToLive(stagingSourceId: String, liveSourceId: String)

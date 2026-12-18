@@ -145,6 +145,10 @@ internal object DesktopEncryptedVaultCodec {
     /**
      * Seals raw bytes with AES-256-GCM using the OS vault key provider for [targetFile], returning
      * `iv(12 bytes) || ciphertext || gcmTag(16 bytes)`. Used for non-Windows sealed parental stores.
+     *
+     * Note: callers (`WindowsPreferencesStore`) enforce the fail-closed `Tampered` invariant before
+     * calling [sealAesGcmRaw], and may migrate an existing legacy plaintext file on first seal, so
+     * creating the key on first use here is safe only under that caller invariant.
      */
     fun sealAesGcmRaw(
         targetFile: File,

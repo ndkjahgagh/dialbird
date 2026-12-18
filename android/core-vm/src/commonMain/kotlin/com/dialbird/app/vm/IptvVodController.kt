@@ -86,11 +86,13 @@ class IptvVodController(
         categoryName: String,
         state: MainUiState = ui.value,
         contentRating: String? = ParentalGate.CATEGORY_ONLY_RATING,
+        isAdult: Boolean = false,
     ): Boolean =
-        ParentalGate.allowsVodCategory(
+        ParentalGate.allowsVodItem(
             categoryName,
             ParentalGate.effectiveRules(state.parent, state.activeProfile),
             contentRating = contentRating,
+            isAdult = isAdult,
         ) && ProfileController.allowsVodCategory(categoryName, state.activeProfile)
 
     private fun isVodRestricted(st: MainUiState): Boolean {
@@ -384,6 +386,7 @@ class IptvVodController(
                         item.categoryName.ifBlank { categoryName },
                         postSt,
                         contentRating = item.rating,
+                        isAdult = item.isAdult,
                     )
                 }
                 ui.update { cur ->
@@ -431,7 +434,7 @@ class IptvVodController(
     fun openIptvVodDetail(item: VodCatalogItem) {
         val st = ui.value
         val effectiveCategory = resolveVodCategoryName(item, st)
-        if (isVodRestricted(st) || !allowsVodCategory(effectiveCategory, st, contentRating = item.rating)) {
+        if (isVodRestricted(st) || !allowsVodCategory(effectiveCategory, st, contentRating = item.rating, isAdult = item.isAdult)) {
             return
         }
         val normalizedItem = if (item.categoryName == effectiveCategory) item else item.copy(categoryName = effectiveCategory)
@@ -462,7 +465,12 @@ class IptvVodController(
             }
             val afterDetailSt = ui.value
             if (isVodRestricted(afterDetailSt) ||
-                !allowsVodCategory(finalCategory, afterDetailSt, contentRating = normalizedDetail.item.rating)
+                !allowsVodCategory(
+                    finalCategory,
+                    afterDetailSt,
+                    contentRating = normalizedDetail.item.rating,
+                    isAdult = normalizedDetail.item.isAdult || item.isAdult,
+                )
             ) {
                 ui.update { cur ->
                     if (cur.iptvVod.selectedDetail?.item?.id == item.id) {

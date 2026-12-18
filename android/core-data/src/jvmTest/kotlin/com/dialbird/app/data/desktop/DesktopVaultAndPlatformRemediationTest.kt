@@ -150,14 +150,23 @@ class DesktopVaultAndPlatformRemediationTest {
         fallbackKeyFile.writeText(Base64.getEncoder().encodeToString(legacyKey))
 
         val recordedCommands = mutableListOf<List<String>>()
+        var storedSecret: String? = null
         val runner = object : DesktopCredentialStore.VaultCommandRunner {
             override fun run(cmd: List<String>, stdinText: String?): DesktopCredentialStore.VaultCommandResult {
                 recordedCommands += cmd
                 return when {
-                    cmd.getOrNull(1) == "lookup" ->
-                        DesktopCredentialStore.VaultCommandResult(exitCode = 1, stdout = "", stderr = "", timedOut = false, spawnError = null)
-                    else ->
+                    cmd.getOrNull(1) == "lookup" -> {
+                        val value = storedSecret
+                        if (value != null) {
+                            DesktopCredentialStore.VaultCommandResult(exitCode = 0, stdout = value, stderr = "", timedOut = false, spawnError = null)
+                        } else {
+                            DesktopCredentialStore.VaultCommandResult(exitCode = 1, stdout = "", stderr = "", timedOut = false, spawnError = null)
+                        }
+                    }
+                    else -> {
+                        storedSecret = stdinText
                         DesktopCredentialStore.VaultCommandResult(exitCode = 0, stdout = "", stderr = "", timedOut = false, spawnError = null)
+                    }
                 }
             }
         }

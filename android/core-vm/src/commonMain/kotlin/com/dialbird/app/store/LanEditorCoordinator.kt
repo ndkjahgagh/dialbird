@@ -135,9 +135,9 @@ internal class LanEditorCoordinator(
                             if (updatedTvg != existing.customEpgTvgId) epgTouched = true
                             accumulatedPrefs[p.channelId] = existing.copy(
                                 hidden = p.hidden ?: existing.hidden,
-                                customTitle = p.customTitle?.trim()?.take(120)?.takeIf { it.isNotEmpty() }
+                                customTitle = p.customTitle?.trim()?.take(ChannelPrefEntity.MAX_CUSTOM_TITLE_LENGTH)?.takeIf { it.isNotEmpty() }
                                     ?: if (p.customTitle != null) null else existing.customTitle,
-                                customGroup = p.customGroup?.trim()?.take(80)?.takeIf { it.isNotEmpty() }
+                                customGroup = p.customGroup?.trim()?.take(ChannelPrefEntity.MAX_CUSTOM_GROUP_LENGTH)?.takeIf { it.isNotEmpty() }
                                     ?: if (p.customGroup != null) null else existing.customGroup,
                                 customEpgTvgId = updatedTvg,
                                 backupChannelId = p.backupChannelId?.trim()?.take(128)?.takeIf { it.isNotEmpty() }

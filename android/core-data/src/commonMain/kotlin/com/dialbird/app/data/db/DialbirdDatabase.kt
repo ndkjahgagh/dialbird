@@ -47,7 +47,7 @@ expect open class DialbirdDatabaseCompanionBase()
         PlexOfflineProgressOutboxEntity::class,
         PlexDownloadRuleEntity::class,
     ],
-    version = 14,
+    version = 15,
     exportSchema = true,
 )
 @ConstructedBy(DialbirdDatabaseConstructor::class)
@@ -372,6 +372,14 @@ abstract class DialbirdDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_14_15 = object : Migration(14, 15) {
+            override fun migrate(connection: SQLiteConnection) {
+                // M10: persist provider-declared adult flag (e.g. Xtream is_adult=1) on live channels.
+                connection.execSQL("ALTER TABLE `channels` ADD COLUMN `isAdult` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `channels_staging` ADD COLUMN `isAdult` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             RECORDING_MIGRATION,
             SOURCE_CAPABILITIES,
@@ -386,6 +394,7 @@ abstract class DialbirdDatabase : RoomDatabase() {
             MIGRATION_11_12,
             MIGRATION_12_13,
             MIGRATION_13_14,
+            MIGRATION_14_15,
         )
 
         internal val CHANNELS_FTS_TRIGGER_NAMES = listOf(

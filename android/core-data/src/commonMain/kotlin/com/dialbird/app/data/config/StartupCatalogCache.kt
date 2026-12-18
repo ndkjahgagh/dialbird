@@ -69,6 +69,7 @@ data class CachedChannelProjection(
     val catchupDays: Int = 0,
     val sortOrder: Int = 0,
     val tvgShiftMinutes: Int = 0,
+    val isAdult: Boolean = false,
 )
 
 @Serializable
@@ -233,6 +234,7 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
                 catchupDays = ch.catchupDays,
                 sortOrder = ch.sortOrder,
                 tvgShiftMinutes = ch.tvgShiftMinutes,
+                isAdult = ch.isAdult,
             )
         }
         val guideMap = LinkedHashMap<String, List<CachedProgramSummary>>()
@@ -345,6 +347,7 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
                 catchupDays = c.catchupDays,
                 sortOrder = c.sortOrder,
                 tvgShiftMinutes = c.tvgShiftMinutes.coerceIn(-1440, 1440),
+                isAdult = c.isAdult,
             )
             if (ParentalGate.allowsChannel(entity, effective, channelPrefs[entity.channelId]?.customGroup)) entity else null
         }

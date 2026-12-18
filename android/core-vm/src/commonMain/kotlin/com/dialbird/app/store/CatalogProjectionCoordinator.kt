@@ -283,6 +283,7 @@ internal class CatalogProjectionCoordinator(
         parent: ParentRules = store.uiStateHolder.value.parent,
         sources: List<PlaylistSourceEntity> = store.uiStateHolder.value.sources,
         activeProfile: UserProfileEntity = store.uiStateHolder.value.activeProfile,
+        parentAlreadyFiltered: Boolean = false,
     ): Pair<List<ChannelEntity>, List<String>> {
         val st = store.uiStateHolder.value
         val sourceTypes = HashMap<String, String>(sources.size)
@@ -300,7 +301,7 @@ internal class CatalogProjectionCoordinator(
             hiddenGroups = hiddenGroups,
             groupPrefs = groupPrefs,
             channelPrefs = channelPrefs,
-            parent = parent,
+            parent = if (parentAlreadyFiltered) null else parent,
             countryFilter = effectiveCountryFilter,
             titleOptimizer = TitleOptimizerConfig(
                 enabled = st.titleOptimizerEnabled,
@@ -458,6 +459,7 @@ internal class CatalogProjectionCoordinator(
                 parent = effParent,
                 sources = effSources,
                 activeProfile = effProfile,
+                parentAlreadyFiltered = true,
             )
             val useRawIndexes = rawAllEnabled === latestRawEnabledChannels.get() &&
                 rawEnabledChannelsById.size == rawAllEnabled.size &&
@@ -1557,7 +1559,7 @@ internal class CatalogProjectionCoordinator(
 
     fun renameChannel(channelId: String, customTitle: String?) {
         if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
-        val clean = customTitle?.trim()?.take(80)?.takeIf { it.isNotEmpty() }
+        val clean = customTitle?.trim()?.take(ChannelPrefEntity.MAX_CUSTOM_TITLE_LENGTH)?.takeIf { it.isNotEmpty() }
         updateChannelPrefAsync(channelId) { it.copy(customTitle = clean) }
         if (store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen &&
             store.uiStateHolder.value.singlePlayer.isLiveStream &&
@@ -1593,7 +1595,7 @@ internal class CatalogProjectionCoordinator(
 
     fun assignChannelCustomGroup(channelId: String, customGroup: String?) {
         if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
-        val clean = customGroup?.trim()?.take(60)?.takeIf { it.isNotEmpty() }
+        val clean = customGroup?.trim()?.take(ChannelPrefEntity.MAX_CUSTOM_GROUP_LENGTH)?.takeIf { it.isNotEmpty() }
         if (clean != null &&
             store.uiStateHolder.value.effectiveParentRules.restricted &&
             clean in store.uiStateHolder.value.effectiveParentRules.groups

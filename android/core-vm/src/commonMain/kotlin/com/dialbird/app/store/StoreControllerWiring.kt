@@ -805,11 +805,13 @@ internal fun DialbirdStore.createVod(): IptvVodController = IptvVodController(
     secretStore = secretStore,
     strings = strings,
     persistEnabled = { enabled ->
+        val updated = uiStateHolder.value.enabledModules.copy(iptvVod = enabled)
         ModuleGatingPolicy.persistModules(
             prefs,
-            uiStateHolder.value.enabledModules.copy(iptvVod = enabled),
+            updated,
             configured = true,
         )
+        userSync.recordModulesChanged(updated)
     },
     repoFactory = { storePlatform.createVodRepository(httpClient) },
     ioDispatcher = ioDispatcher,

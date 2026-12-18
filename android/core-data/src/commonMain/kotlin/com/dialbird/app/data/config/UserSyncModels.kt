@@ -1,6 +1,7 @@
 package com.dialbird.app.data.config
 
 import com.dialbird.app.data.db.UserProfileEntity
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Required
 import kotlinx.serialization.Serializable
@@ -151,10 +152,10 @@ data class SpeedTestHistoryEntry(
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class UserSyncPayload(
-    @Required val app: String = "Dialbird",
-    @Required val schemaVersion: Int = CURRENT_SYNC_SCHEMA_VERSION,
-    @Required val exportedAtEpochMs: Long = 0L,
-    @Required val deviceId: String = "",
+    @Required @EncodeDefault(EncodeDefault.Mode.ALWAYS) val app: String = "Dialbird",
+    @Required @EncodeDefault(EncodeDefault.Mode.ALWAYS) val schemaVersion: Int = CURRENT_SYNC_SCHEMA_VERSION,
+    @Required @EncodeDefault(EncodeDefault.Mode.ALWAYS) val exportedAtEpochMs: Long = 0L,
+    @Required @EncodeDefault(EncodeDefault.Mode.ALWAYS) val deviceId: String = "",
     val profiles: List<SyncedProfile> = emptyList(),
     val favorites: List<SyncedFavorite> = emptyList(),
     val watchProgress: List<SyncedWatchProgress> = emptyList(),
@@ -185,6 +186,8 @@ data class UserSyncTombstoneState(
     val enabledModulesUpdatedAtMs: Long = 0L,
     val channelPrefTombstones: Map<String, Long> = emptyMap(),
     val groupPrefTombstones: Map<String, Long> = emptyMap(),
+    /** Epoch ms of the most recent successful remote upload; entries newer than this are protected from pruning while sync is configured (M22). */
+    val lastSuccessfulUploadEpochMs: Long = 0L,
 )
 
 sealed class UserSyncResult {

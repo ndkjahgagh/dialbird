@@ -151,7 +151,12 @@ internal class ParentalSessionCoordinator(
             is ActivePlaybackTarget.IptvVodItem -> {
                 val cat = store.resolveVodCategoryName(target.item, st)
                 !(effRules.restricted && effRules.lockReplays) &&
-                    ParentalGate.allowsVodCategory(cat, effRules, contentRating = store.singlePlayback.iptvVodParentalRating(target.item, st)) &&
+                    ParentalGate.allowsVodItem(
+                        cat,
+                        effRules,
+                        contentRating = store.singlePlayback.iptvVodParentalRating(target.item, st),
+                        isAdult = target.item.isAdult,
+                    ) &&
                     ProfileController.allowsVodCategory(cat, profile)
             }
             is ActivePlaybackTarget.JellyfinItemTarget -> {
@@ -333,7 +338,7 @@ internal class ParentalSessionCoordinator(
         store.jobs.cancel(JOB_EPG_RELOAD)
         store.epgGuide.epgIndexGen.incrementAndGet()
         store.multiView.cancelBudgetRefresh()
-        val gen = store.catalogProjection.catalogProjectionGen.incrementAndGet()
+        store.catalogProjection.catalogProjectionGen.incrementAndGet()
         store.sports.catalogIndex = null
         store.sports.invalidateMatchCache()
         val curSnap = store.uiStateHolder.value
@@ -403,12 +408,12 @@ internal class ParentalSessionCoordinator(
                     val selCatAllowed = cur.iptvVod.selectedCategoryId?.let { selId -> allowedCats.any { it.id == selId } } ?: false
                     val allowedItems = if (cur.iptvVod.selectedCategoryId == null || selCatAllowed) {
                         cur.iptvVod.items.filter {
-                            ParentalGate.allowsVodCategory(it.categoryName, effRules, contentRating = it.rating) &&
+                            ParentalGate.allowsVodItem(it.categoryName, effRules, contentRating = it.rating, isAdult = it.isAdult) &&
                                 ProfileController.allowsVodCategory(it.categoryName, cur.activeProfile)
                         }
                     } else emptyList()
                     val allowedDetail = cur.iptvVod.selectedDetail?.takeIf {
-                        ParentalGate.allowsVodCategory(it.item.categoryName, effRules, contentRating = it.item.rating) &&
+                        ParentalGate.allowsVodItem(it.item.categoryName, effRules, contentRating = it.item.rating, isAdult = it.item.isAdult) &&
                             ProfileController.allowsVodCategory(it.item.categoryName, cur.activeProfile)
                     }
                     cur.iptvVod.copy(
@@ -539,6 +544,7 @@ internal class ParentalSessionCoordinator(
                 base
             }
         }
+        val postUpdateGen = store.catalogProjection.catalogProjectionGen.incrementAndGet()
         val shouldResyncJellyfinAuth = curSnap.enabledModules.jellyfin && curSnap.jellyfin.isConfigured && !(effRules.restricted && effRules.lockReplays)
         val shouldResyncPlexAuth = curSnap.enabledModules.plex && curSnap.plex.isConfigured && !(effRules.restricted && effRules.lockReplays)
         val resyncSessionGen = store.jellyfin.jellyfinSessionGen.get()
@@ -569,7 +575,9 @@ internal class ParentalSessionCoordinator(
                     }
                 }
             }
-            if (store.catalogProjection.catalogProjectionGen.get() != gen || store.uiStateHolder.value.parent != rules) return@launchKeyed
+            val latestState = store.uiStateHolder.value
+            if (latestState.parent != rules) return@launchKeyed
+            if (store.catalogProjection.catalogProjectionGen.get() != postUpdateGen && latestState.hasLoadedCatalog) return@launchKeyed
             if (!store.uiStateHolder.value.enabledModules.iptvLive) {
                 val cwItems = store.catalogProjection.rawContinueWatching
                 withContext(store.mainImmediate) {

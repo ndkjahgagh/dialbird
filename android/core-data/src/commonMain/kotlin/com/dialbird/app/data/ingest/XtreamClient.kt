@@ -782,6 +782,7 @@ class XtreamClient(
             var added = 0L
             var tvArchive = 0
             var tvArchiveDuration = 0
+            var isAdult = false
 
             reader.beginObject()
             while (reader.hasNext()) {
@@ -795,6 +796,7 @@ class XtreamClient(
                     "added" -> added = (readFlexibleString(reader, "").toLongOrNull() ?: 0L).coerceAtLeast(0L)
                     "tv_archive" -> tvArchive = readFlexibleInt(reader, 0)
                     "tv_archive_duration" -> tvArchiveDuration = readFlexibleInt(reader, 0)
+                    "is_adult" -> isAdult = readFlexibleInt(reader, 0) > 0
                     else -> reader.skipValue()
                 }
             }
@@ -821,6 +823,7 @@ class XtreamClient(
                 catchupDays = normalizedDays,
                 addedEpochSec = added,
                 sortOrder = orderIdx,
+                isAdult = isAdult,
             )
         }
 
@@ -895,6 +898,7 @@ class XtreamClient(
                     var ext = "mp4"
                     var added = 0L
                     var icon = ""
+                    var isAdult = false
 
                     reader.beginObject()
                     while (reader.hasNext()) {
@@ -915,12 +919,13 @@ class XtreamClient(
                             }
                             "added" -> added = (readFlexibleString(reader, "").toLongOrNull() ?: 0L).coerceAtLeast(0L)
                             "stream_icon" -> icon = readFlexibleString(reader, "").trim()
+                            "is_adult" -> isAdult = readFlexibleInt(reader, 0) > 0
                             else -> reader.skipValue()
                         }
                     }
                     reader.endObject()
 
-                    if (episodic || vodId < 1 || !SportsReplayFilter.isReplayItem(categoryName, name)) return@forEachArrayOrObjectItem
+                    if (isAdult || episodic || vodId < 1 || !SportsReplayFilter.isReplayItem(categoryName, name)) return@forEachArrayOrObjectItem
                     val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(name))
                     val streamRef = "xtream:vod:${vodId}.$ext"
                     val replayId = makeReplayId(sourceId, streamRef)
@@ -974,6 +979,7 @@ class XtreamClient(
                     var added = 0L
                     var ext = "mp4"
                     var itemCatId = categoryId
+                    var isAdult = false
 
                     reader.beginObject()
                     while (reader.hasNext()) {
@@ -1002,6 +1008,7 @@ class XtreamClient(
                                 val c = readFlexibleString(reader, "").trim()
                                 if (c.isNotEmpty()) itemCatId = c
                             }
+                            "is_adult" -> isAdult = readFlexibleInt(reader, 0) > 0
                             else -> reader.skipValue()
                         }
                     }
@@ -1027,6 +1034,7 @@ class XtreamClient(
                             streamRef = "xtream:vod:$streamId.$ext",
                             containerExt = ext,
                             providerItemId = streamId.toString(),
+                            isAdult = isAdult,
                         ),
                     )
                 }
@@ -1065,6 +1073,7 @@ class XtreamClient(
                     var year = ""
                     var lastMod = 0L
                     var itemCatId = categoryId
+                    var isAdult = false
 
                     reader.beginObject()
                     while (reader.hasNext()) {
@@ -1089,6 +1098,7 @@ class XtreamClient(
                                 val c = readFlexibleString(reader, "").trim()
                                 if (c.isNotEmpty()) itemCatId = c
                             }
+                            "is_adult" -> isAdult = readFlexibleInt(reader, 0) > 0
                             else -> reader.skipValue()
                         }
                     }
@@ -1114,6 +1124,7 @@ class XtreamClient(
                             streamRef = "",
                             containerExt = "mp4",
                             providerItemId = seriesId.toString(),
+                            isAdult = isAdult,
                         ),
                     )
                 }

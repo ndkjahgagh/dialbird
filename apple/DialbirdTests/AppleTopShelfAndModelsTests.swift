@@ -206,7 +206,8 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
             drmLicenseRef: "",
             tvgShiftMinutes: 0,
             catchupCorrectionMinutes: 0,
-            streamHeadersRef: ""
+            streamHeadersRef: "",
+            isAdult: false
         )
         let sportsChannel = ChannelEntity(
             channelId: "ch-sports",
@@ -240,7 +241,8 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
             drmLicenseRef: "",
             tvgShiftMinutes: 0,
             catchupCorrectionMinutes: 0,
-            streamHeadersRef: ""
+            streamHeadersRef: "",
+            isAdult: false
         )
 
         XCTAssertTrue(ProfileController.Companion.shared.allowsChannel(channel: kidsChannel, profile: kidsProfile, customGroup: nil, sourceType: nil))

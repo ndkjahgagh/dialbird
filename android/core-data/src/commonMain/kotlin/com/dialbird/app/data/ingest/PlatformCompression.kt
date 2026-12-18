@@ -5,6 +5,8 @@ import okio.BufferedSource
 import okio.IOException
 import okio.Source
 import okio.Timeout
+import okio.buffer
+import okio.use
 
 /**
  * Bounded [Source] wrapper that enforces a hard byte cap and checks cooperative [SyncRequests]
@@ -51,3 +53,11 @@ class BoundedBufferedSource(
 internal expect fun wrapGzipBufferedSource(source: BufferedSource): BufferedSource
 
 internal expect fun wrapXzBufferedSource(source: BufferedSource): BufferedSource
+
+internal expect fun platformGzipCompress(input: ByteArray): ByteArray
+
+internal fun platformGzipDecompressBounded(input: ByteArray, maxBytes: Int): ByteArray =
+    BoundedBufferedSource(
+        delegate = wrapGzipBufferedSource(Buffer().write(input)),
+        maxBytes = maxBytes.toLong(),
+    ).buffer().use { it.readByteArray() }

@@ -25,6 +25,15 @@ class FtsSearchDeviceTest {
         ).build()
         try {
             val nowSec = System.currentTimeMillis() / 1000L
+            db.playlistSourceDao().upsert(
+                PlaylistSourceEntity(
+                    id = "s1",
+                    name = "Test Source",
+                    sourceType = SourceType.M3U_PLAYLIST.name,
+                    classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
+                    enabled = true,
+                ),
+            )
             db.epgProgramDao().insertBatch(
                 listOf(
                     EpgProgramEntity(

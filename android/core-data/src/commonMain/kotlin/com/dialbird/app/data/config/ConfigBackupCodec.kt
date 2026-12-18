@@ -11,6 +11,8 @@ import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.mapping.CountryFilterMode
+import com.dialbird.app.data.ingest.platformGzipCompress
+import com.dialbird.app.data.ingest.platformGzipDecompressBounded
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.recording.Recording
@@ -119,8 +121,8 @@ data class BackupChannelPrefEntry(
         preferredAudioMode = preferredAudioMode,
         audioOffsetMs = audioOffsetMs.coerceIn(-1000, 1000),
         customSortOrder = customSortOrder,
-        customTitle = customTitle?.trim()?.take(80)?.takeIf { it.isNotEmpty() },
-        customGroup = customGroup?.trim()?.take(60)?.takeIf { it.isNotEmpty() },
+        customTitle = customTitle?.trim()?.take(ChannelPrefEntity.MAX_CUSTOM_TITLE_LENGTH)?.takeIf { it.isNotEmpty() },
+        customGroup = customGroup?.trim()?.take(ChannelPrefEntity.MAX_CUSTOM_GROUP_LENGTH)?.takeIf { it.isNotEmpty() },
         backupChannelId = backupChannelId?.trim()?.takeIf { it.isNotEmpty() && it != channelId },
         preferredEngine = preferredEngine.ifBlank { "AUTO" },
         // Preserve -100 as the explicit 100% per-channel override sentinel (P2-07 / #140).
@@ -409,8 +411,10 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             PRE_DISPATCHARR_SCHEMA_VERSION
         }
 
+    const val GZIP_ENCRYPTED_ENVELOPE_VERSION = 8
     const val ENCRYPTED_ENVELOPE_VERSION = 7
     const val LEGACY_ENCRYPTED_ENVELOPE_VERSION = 6
+    const val MAX_DECOMPRESSED_SYNC_JSON_BYTES = 16 * 1024 * 1024
     const val ENCRYPTED_FORMAT = "dialbird-encrypted-backup"
     private val ENCRYPTED_ENVELOPE_KEYS = setOf(
         "app",
@@ -499,7 +503,9 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
     }
 
     private fun isSupportedEncryptedEnvelopeVersion(ver: Int?): Boolean =
-        ver == ENCRYPTED_ENVELOPE_VERSION || ver == LEGACY_ENCRYPTED_ENVELOPE_VERSION
+        ver == GZIP_ENCRYPTED_ENVELOPE_VERSION ||
+            ver == ENCRYPTED_ENVELOPE_VERSION ||
+            ver == LEGACY_ENCRYPTED_ENVELOPE_VERSION
 
     private fun buildEnvelopeAad(
         app: String,
@@ -538,7 +544,31 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
     }
 
     @OptIn(ExperimentalEncodingApi::class)
-    fun encryptBackupJson(plaintextJson: String, passphrase: String): String {
+    fun encryptBackupJson(plaintextJson: String, passphrase: String): String =
+        encryptBackupBytes(
+            payloadBytes = plaintextJson.encodeToByteArray(),
+            passphrase = passphrase,
+            envelopeVersion = ENCRYPTED_ENVELOPE_VERSION,
+        )
+
+    /**
+     * Gzip-compresses [plaintextJson] before AES-256-GCM encryption under [GZIP_ENCRYPTED_ENVELOPE_VERSION] (v8)
+     * so large sync payloads (e.g. 5k-20k channel prefs) fit comfortably under the 2 MiB envelope cap (M66).
+     */
+    @OptIn(ExperimentalEncodingApi::class)
+    fun encryptCompressedBackupJson(plaintextJson: String, passphrase: String): String =
+        encryptBackupBytes(
+            payloadBytes = platformGzipCompress(plaintextJson.encodeToByteArray()),
+            passphrase = passphrase,
+            envelopeVersion = GZIP_ENCRYPTED_ENVELOPE_VERSION,
+        )
+
+    @OptIn(ExperimentalEncodingApi::class)
+    private fun encryptBackupBytes(
+        payloadBytes: ByteArray,
+        passphrase: String,
+        envelopeVersion: Int,
+    ): String {
         require(passphrase.length >= MIN_PASSPHRASE_LENGTH) {
             "Backup passphrase must be at least $MIN_PASSPHRASE_LENGTH characters"
         }
@@ -549,7 +579,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         val aad = buildEnvelopeAad(
             app = "Dialbird",
             format = ENCRYPTED_FORMAT,
-            envelopeVersion = ENCRYPTED_ENVELOPE_VERSION,
+            envelopeVersion = envelopeVersion,
             kdf = PBKDF2_ALGORITHM,
             iterations = PBKDF2_ITERATIONS,
             saltB64 = saltB64,
@@ -557,13 +587,13 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         )
         val keyBytes = deriveAesKey(passphrase, salt, PBKDF2_ITERATIONS)
         val ciphertext = try {
-            PlatformCrypto.sealAesGcmWithAad(keyBytes, iv, plaintextJson.encodeToByteArray(), aad)
+            PlatformCrypto.sealAesGcmWithAad(keyBytes, iv, payloadBytes, aad)
         } finally {
             keyBytes.fill(0)
         }
         val envelope = json.encodeToString(
             EncryptedBackupEnvelope(
-                envelopeVersion = ENCRYPTED_ENVELOPE_VERSION,
+                envelopeVersion = envelopeVersion,
                 saltB64 = saltB64,
                 ivB64 = ivB64,
                 ciphertextB64 = Base64.Default.encode(ciphertext),
@@ -579,7 +609,15 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         requireBackupEnvelopeSize(envelopeJson)
         val env = runCatching { json.decodeFromString<EncryptedBackupEnvelope>(envelopeJson) }.getOrNull()
             ?: throw InvalidBackupPassphraseException("Invalid encrypted backup envelope")
-        require(env.format == ENCRYPTED_FORMAT && isSupportedEncryptedEnvelopeVersion(env.envelopeVersion)) {
+        require(env.format == ENCRYPTED_FORMAT) {
+            "Unsupported encrypted backup envelope"
+        }
+        if (env.envelopeVersion > GZIP_ENCRYPTED_ENVELOPE_VERSION) {
+            throw IllegalArgumentException(
+                "This encrypted sync/backup uses format v${env.envelopeVersion} and requires a newer version of Dialbird — please update the app",
+            )
+        }
+        require(isSupportedEncryptedEnvelopeVersion(env.envelopeVersion)) {
             "Unsupported encrypted backup envelope"
         }
         require(env.kdf == PBKDF2_ALGORITHM && env.iterations in 100_000..2_000_000) {
@@ -593,7 +631,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             ?.takeIf { it.size >= 16 } ?: throw InvalidBackupPassphraseException()
         val keyBytes = deriveAesKey(passphrase, salt, env.iterations)
         val plainBytes = try {
-            if (env.envelopeVersion == ENCRYPTED_ENVELOPE_VERSION) {
+            if (env.envelopeVersion >= ENCRYPTED_ENVELOPE_VERSION) {
                 val aad = buildEnvelopeAad(
                     app = env.app,
                     format = env.format,
@@ -611,6 +649,20 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             throw InvalidBackupPassphraseException()
         } finally {
             keyBytes.fill(0)
+        }
+        if (env.envelopeVersion == GZIP_ENCRYPTED_ENVELOPE_VERSION) {
+            val decompressed = try {
+                platformGzipDecompressBounded(plainBytes, MAX_DECOMPRESSED_SYNC_JSON_BYTES)
+            } catch (e: okio.IOException) {
+                if (e.message?.contains("exceeded", ignoreCase = true) == true) {
+                    throw BackupValidationException(
+                        BackupValidationError.TOO_LARGE,
+                        "Decrypted sync payload exceeds the ${MAX_DECOMPRESSED_SYNC_JSON_BYTES / (1024 * 1024)} MiB decompressed limit",
+                    )
+                }
+                throw InvalidBackupPassphraseException("Corrupt compressed encrypted backup payload")
+            }
+            return decompressed.decodeToString()
         }
         if (plainBytes.size > MAX_BACKUP_BYTES) {
             throw BackupValidationException(BackupValidationError.TOO_LARGE, "Decrypted backup exceeds the 2 MiB size limit")

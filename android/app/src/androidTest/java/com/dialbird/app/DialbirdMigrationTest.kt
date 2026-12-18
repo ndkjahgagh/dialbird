@@ -478,7 +478,7 @@ class DialbirdMigrationTest {
 
             helper.runMigrationsAndValidate(
                 dbName,
-                13,
+                15,
                 true,
                 *DialbirdDatabase.ALL_MIGRATIONS,
             ).use { migrated ->
@@ -587,6 +587,55 @@ class DialbirdMigrationTest {
                 assertEquals("xt", c.getString(0))
                 assertEquals("keep", c.getString(1))
                 assertEquals("keep-lm", c.getString(2))
+            }
+        }
+    }
+
+    @Test
+    fun migrate14To15AddsIsAdultColumnToChannelsAndStaging() {
+        val dbName = "dialbird_migration_v14_v15_test.db"
+        helper.createDatabase(dbName, 14).use { db ->
+            db.execSQL(
+                """
+                INSERT INTO channels (
+                    channelId, sourceId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, visibility,
+                    logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, fpsTier, heightPx, hasCatchup,
+                    catchupType, catchupDays, catchupSource, streamUserAgent, streamReferer, normBlob, paddedBlob, sortOrder
+                ) VALUES (
+                    'ch14', 'src1', 'ref', '', '', '', 'Legacy Channel', 'General', 'General', 'visible', '', '', '', '', '', 1, 720, 0,
+                    '', 0, '', '', '', '', ' ', 0
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                """
+                INSERT INTO channels_staging (
+                    channelId, sourceId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, visibility,
+                    logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, fpsTier, heightPx, hasCatchup,
+                    catchupType, catchupDays, catchupSource, streamUserAgent, streamReferer, normBlob, paddedBlob, sortOrder
+                ) VALUES (
+                    'ch14_stg', 'src1__staging', 'ref', '', '', '', 'Staged Channel', 'General', 'General', 'visible', '', '', '', '', '', 1, 720, 0,
+                    '', 0, '', '', '', '', ' ', 0
+                )
+                """.trimIndent(),
+            )
+        }
+
+        helper.runMigrationsAndValidate(
+            dbName,
+            15,
+            true,
+            DialbirdDatabase.MIGRATION_14_15,
+        ).use { dbV15 ->
+            dbV15.query("SELECT title, isAdult FROM channels WHERE channelId = 'ch14'").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("Legacy Channel", c.getString(0))
+                assertEquals(0, c.getInt(1))
+            }
+            dbV15.query("SELECT title, isAdult FROM channels_staging WHERE channelId = 'ch14_stg'").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("Staged Channel", c.getString(0))
+                assertEquals(0, c.getInt(1))
             }
         }
     }

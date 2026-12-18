@@ -30,6 +30,8 @@ data class VodCatalogItem(
     val providerItemId: String = "",
     /** M3U per-entry request headers (`Cookie`, `Origin`) in `StoredStreamHeaders` form (in-memory only, like `streamReferer`). */
     val streamHeadersRef: String = "",
+    /** Provider-declared adult flag (e.g. Xtream `is_adult=1`), enforced by Parental Controls independently of category/title keywords. */
+    val isAdult: Boolean = false,
 )
 
 data class VodEpisodeItem(

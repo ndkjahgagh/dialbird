@@ -556,16 +556,27 @@ class DesktopCredentialStore internal constructor(
 
         private fun secretToolExecutable(): String = resolveTrustedLinuxSecretToolPath()
 
+        private fun isSecretServiceUnavailable(res: VaultCommandResult): Boolean =
+            res.spawnError != null ||
+                res.exitCode == 127 ||
+                (
+                    res.exitCode == 1 &&
+                        !res.timedOut &&
+                        res.stderr.isNotBlank() &&
+                        LINUX_SECRET_SERVICE_UNAVAILABLE_RE.containsMatchIn(res.stderr)
+                    )
+
         internal fun lookupKey(): VaultKeyLookupResult {
             val bin = secretToolExecutable()
             val res = commandRunner.run(
                 listOf(bin, "lookup", "service", KEYCHAIN_SERVICE, "account", keychainAccount),
             )
-            if (res.spawnError != null || res.exitCode == 127) {
-                return VaultKeyLookupResult.ToolUnavailable("Linux '$bin' is unavailable", res.spawnError)
-            }
             if (res.timedOut) {
                 return VaultKeyLookupResult.Failure("Linux Secret Service lookup timed out")
+            }
+            if (isSecretServiceUnavailable(res)) {
+                val detail = res.stderr.trim().ifBlank { "Linux '$bin' is unavailable" }
+                return VaultKeyLookupResult.ToolUnavailable("Linux Secret Service is unavailable ($detail)", res.spawnError)
             }
             if (res.exitCode == 0) {
                 val decoded = decodeBase64Key(res.stdout)
@@ -591,7 +602,17 @@ class DesktopCredentialStore internal constructor(
         private fun migrateFallbackKeyIfPossible(existingFallback: ByteArray) {
             val storeRes = storeInSecretTool(Base64.getEncoder().encodeToString(existingFallback))
             if (storeRes.exitCode == 0 && !storeRes.timedOut && storeRes.spawnError == null) {
-                securelyDeleteFallbackKeyFile(fallbackKeyFile)
+                val verified = when (val readBack = lookupKey()) {
+                    is VaultKeyLookupResult.Found -> try {
+                        readBack.key.contentEquals(existingFallback)
+                    } finally {
+                        readBack.key.fill(0)
+                    }
+                    else -> false
+                }
+                if (verified) {
+                    securelyDeleteFallbackKeyFile(fallbackKeyFile)
+                }
             }
         }
 
@@ -601,7 +622,7 @@ class DesktopCredentialStore internal constructor(
             is VaultKeyLookupResult.ToolUnavailable -> fallback.readExistingKey()
             is VaultKeyLookupResult.NotFound -> {
                 val existingFallback = fallback.readExistingKey() ?: return null
-                // Migrate per-file fallback .key into Secret Service and wipe plaintext .key once stored.
+                // Migrate per-file fallback .key into Secret Service and wipe plaintext .key once verified.
                 migrateFallbackKeyIfPossible(existingFallback)
                 existingFallback
             }
@@ -621,7 +642,7 @@ class DesktopCredentialStore internal constructor(
                 val storeRes = storeInSecretTool(b64)
                 if (storeRes.exitCode == 0) {
                     key
-                } else if (storeRes.spawnError != null || storeRes.exitCode == 127) {
+                } else if (!storeRes.timedOut && isSecretServiceUnavailable(storeRes)) {
                     key.fill(0)
                     fallback.createKeyOnFirstUse()
                 } else {
@@ -707,6 +728,10 @@ class DesktopCredentialStore internal constructor(
         private val DPAPI_ENTROPY = "Dialbird.Windows.CredentialVault.DPAPI.v1".toByteArray(Charsets.UTF_8)
         private const val DPAPI_DESCRIPTION = "Dialbird Windows Credential Vault"
         private const val KEYCHAIN_SERVICE = "com.dialbird.desktop.vault"
+        private val LINUX_SECRET_SERVICE_UNAVAILABLE_RE = Regex(
+            """org\.freedesktop\.secrets|ServiceUnknown|Cannot autolaunch D-Bus|Could not connect|NoReply|No such interface""",
+            RegexOption.IGNORE_CASE,
+        )
         private const val KEYCHAIN_ACCOUNT = "dialbird"
         private const val MACOS_SECURITY_BIN = "/usr/bin/security"
         private val LINUX_SECRET_TOOL_CANDIDATES = listOf(

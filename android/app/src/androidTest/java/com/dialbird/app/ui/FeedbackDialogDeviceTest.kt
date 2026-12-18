@@ -1,13 +1,16 @@
 package com.dialbird.app.ui
 
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dialbird.app.data.mapping.SmartChannelMapper
@@ -48,7 +51,12 @@ class FeedbackDialogDeviceTest {
         ).assertExists()
         compose.onNodeWithText("Send").assertIsEnabled()
 
-        compose.onNodeWithText("Include diagnostic log").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Include diagnostic log")
+            .performScrollTo()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithText("Include diagnostic log").assertIsOn()
+        compose.waitForIdle()
         compose.onNode(hasText("Dialbird ", substring = true)).performScrollTo().assertExists()
     }
 

@@ -57,6 +57,8 @@ data class MappedChannelCandidate(
     val catchupCorrectionMinutes: Int = 0,
     /** Extra per-entry request headers (`Cookie`, `Origin`) from `#EXTVLCOPT`, `cookies=` or `|Cookie=&Origin=` suffixes. */
     val streamHeaders: Map<String, String> = emptyMap(),
+    /** Provider-declared adult flag (e.g. Xtream `is_adult=1`). */
+    val isAdult: Boolean = false,
 )
 
 object SmartChannelMapper {
@@ -1271,6 +1273,7 @@ object SmartChannelMapper {
             tvgShiftMinutes = cand.tvgShiftMinutes.coerceIn(-1440, 1440),
             catchupCorrectionMinutes = cand.catchupCorrectionMinutes.coerceIn(-1440, 1440),
             streamHeadersRef = StoredStreamHeaders.encode(cand.streamHeaders),
+            isAdult = cand.isAdult,
         )
     }
 
@@ -1366,6 +1369,7 @@ object SmartChannelMapper {
             tvgShiftMinutes = cand.tvgShiftMinutes.coerceIn(-1440, 1440),
             catchupCorrectionMinutes = cand.catchupCorrectionMinutes.coerceIn(-1440, 1440),
             streamHeadersRef = StoredStreamHeaders.encode(cand.streamHeaders),
+            isAdult = cand.isAdult,
         )
     }
 

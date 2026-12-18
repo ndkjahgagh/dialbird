@@ -17,7 +17,7 @@ object ParentalGate {
     private val REPLAY_LIKE_TYPES = setOf("replay", "vod", "catchup", "iptv_vod")
     private val RECORDING_TYPES = setOf("recording", "dvr")
     private val ADULT_CATEGORY_RE = Regex(
-        """\b(?:adults?|xxx\w*|porn\w*|eroti\w*|playboy|hustler|penthouse|brazzers|sex\w*|after[\s-]*dark|nsfw|nc[\s-]*17|tv[\s-]*ma|r[\s-]*rated)\b|(?:^|[^A-Za-z0-9]|[xr])18\s*\+""",
+        """\b(?:adult(?:o|a|e|i)?s?|xxx\w*|porn\w*|eroti\w*|playboy|hustler|penthouse|brazzers|sex\w*|after[\s-]*dark|nsfw|nc[\s-]*17|tv[\s-]*ma|r[\s-]*rated)\b|(?:^|[^A-Za-z0-9]|[xr])18\s*\+|(?:^|[^A-Za-z0-9])\+\s*18(?:\b|[^0-9])""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -247,6 +247,22 @@ object ParentalGate {
         if (rules.groups.isEmpty()) return true
         if (clean.isEmpty()) return false
         return rules.groups.none { it.trim().equals(clean, ignoreCase = true) }
+    }
+
+    /**
+     * Item-level VOD parental gate that additionally enforces a provider-declared [isAdult] flag
+     * (e.g. Xtream `is_adult=1`) independently of category/title keyword matching (M10).
+     */
+    fun allowsVodItem(
+        categoryName: String,
+        rules: ParentRules,
+        contentRating: String? = CATEGORY_ONLY_RATING,
+        isAdult: Boolean = false,
+    ): Boolean {
+        if (!rules.restricted) return true
+        if (rules.lockReplays) return false
+        if (rules.blockAdult && isAdult) return false
+        return allowsVodCategory(categoryName, rules, contentRating)
     }
 
     fun allowsChannel(
