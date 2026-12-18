@@ -14,7 +14,8 @@ data class SourceGroupSummary(
  * trimmed `rawGroup` matches one of the selected group names (case-insensitively) are ingested into Room.
  */
 object SourceGroupFilter {
-    const val MAX_ALLOWED_GROUPS = 500
+    // M27: High DoS-guard ceiling well above real IPTV provider group counts (~500-2,000) so selective imports never silently drop groups.
+    const val MAX_ALLOWED_GROUPS = 5_000
     const val UNGROUPED_LABEL = "(No group)"
     const val UNCATEGORIZED_LABEL = "Uncategorized"
     private const val UNGROUPED_KEY = "__dialbird_ungrouped__"

@@ -178,7 +178,7 @@ object AutoDvrRuleEvaluator {
                 if (clean.length < 2) continue
                 val tokens = clean.split(NON_ALNUM_SPLIT_RE).filter { it.length >= 2 }
                 val ftsExpr = if (tokens.isNotEmpty() && tokens.size == clean.trim().split(WHITESPACE_SPLIT_RE).size) {
-                    tokens.joinToString(" AND ") { "${it.lowercase()}*" }
+                    tokens.joinToString(" ") { "${it.lowercase()}*" }
                 } else {
                     null
                 }

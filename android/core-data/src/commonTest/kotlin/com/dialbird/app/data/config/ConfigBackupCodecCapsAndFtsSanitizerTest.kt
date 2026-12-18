@@ -100,18 +100,18 @@ class ConfigBackupCodecCapsAndFtsSanitizerTest {
 
     @Test
     fun ftsQuerySanitizerPreservesValidPrefixQueriesAndNeutralizesSyntaxErrors() {
-        assertEquals("espn* AND news*", FtsQuerySanitizer.sanitize("espn* AND news*"))
-        assertEquals("title AND espn", FtsQuerySanitizer.sanitize("title:espn"))
-        assertEquals("espn AND fox AND nfl", FtsQuerySanitizer.sanitize("(espn OR fox) -nfl +\""))
+        assertEquals("espn* news*", FtsQuerySanitizer.sanitize("espn* AND news*"))
+        assertEquals("title espn", FtsQuerySanitizer.sanitize("title:espn"))
+        assertEquals("espn fox nfl", FtsQuerySanitizer.sanitize("(espn OR fox) -nfl +\""))
         assertEquals("foobar", FtsQuerySanitizer.sanitize("foo*bar"))
         assertNull(FtsQuerySanitizer.sanitize(""))
         assertNull(FtsQuerySanitizer.sanitize("   "))
         assertNull(FtsQuerySanitizer.sanitize("*** \"\" ()"))
         assertNull(FtsQuerySanitizer.sanitize("AND OR NOT NEAR NEAR/3"))
         // P1-47: Caps-Lock TV remote queries preserve words like NOT/OR/AND as harmless lowercase literals.
-        assertEquals("not AND dead AND yet", FtsQuerySanitizer.sanitize("NOT DEAD YET"))
-        assertEquals("us AND or AND them", FtsQuerySanitizer.sanitize("US OR THEM"))
-        assertEquals("espn* AND news*", FtsQuerySanitizer.sanitize(FtsQuerySanitizer.sanitize("espn* AND news*")!!))
+        assertEquals("not dead yet", FtsQuerySanitizer.sanitize("NOT DEAD YET"))
+        assertEquals("us or them", FtsQuerySanitizer.sanitize("US OR THEM"))
+        assertEquals("espn* news*", FtsQuerySanitizer.sanitize(FtsQuerySanitizer.sanitize("espn* AND news*")!!))
     }
 
     @Test

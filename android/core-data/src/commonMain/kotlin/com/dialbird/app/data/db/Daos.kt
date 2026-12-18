@@ -65,7 +65,9 @@ object FtsQuerySanitizer {
             }
         }
         if (outTerms.isEmpty()) return null
-        return outTerms.distinct().take(16).joinToString(" AND ")
+        // H26: Join with a single space (implicit AND in both standard FTS3/4 and ENHANCED_QUERY_SYNTAX).
+        // Android's framework SQLite omits SQLITE_ENABLE_FTS3_PARENTHESIS, where literal "AND" is tokenized as a search word.
+        return outTerms.distinct().take(16).joinToString(" ")
     }
 }
 
@@ -1914,7 +1916,8 @@ interface PlexOfflineProgressOutboxDao {
             }
         }
         val keepWatched = entity.markedWatched || (existing != null && existing.markedWatched)
-        val keepRetries = if (existing != null && existing.syncedAtEpochMs == null) existing.retryCount else entity.retryCount
+        val isStrictlyNewer = existing != null && entity.updatedAtEpochMs > existing.updatedAtEpochMs
+        val keepRetries = if (existing != null && existing.syncedAtEpochMs == null && !isStrictlyNewer) existing.retryCount else 0
         upsert(
             entity.copy(
                 markedWatched = keepWatched,

@@ -460,6 +460,7 @@ class SourceSyncController(
             return
         }
         val encoded = SourceGroupFilter.encodeAllowedGroups(selectedGroups)
+        val savedCount = if (encoded == null) 0 else SourceGroupFilter.parseDisplayGroups(encoded).size
         scope.launch {
             syncJob?.cancel()
             var blockedByParental = false
@@ -487,7 +488,7 @@ class SourceSyncController(
             }
             showToast(
                 if (encoded == null) str(VmStringKey.SOURCE_GROUPS_FILTER_CLEARED)
-                else quantity(VmPluralKey.SOURCE_GROUPS_FILTER_SAVED_PLURAL, selectedGroups.size)
+                else quantity(VmPluralKey.SOURCE_GROUPS_FILTER_SAVED_PLURAL, savedCount)
             )
             syncSingleSource(sourceId)
         }

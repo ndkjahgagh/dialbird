@@ -279,11 +279,23 @@ class SyncRepository(
                     } else {
                         okCount++
                         val afterIds = db.channelDao().getChannelIdsForSource(source.id)
+                        val afterCount = afterIds.size
                         val prevIdSet = prevIds.toHashSet()
                         val retainedCount = afterIds.count { it in prevIdSet }
-                        // Block orphan pruning if a previously populated source shrank OR churned >50% of its IDs (D-H1, P1-SYNC-02).
-                        if (prevSourceCount >= 10 && (afterIds.size < prevSourceCount / 2 || retainedCount < prevSourceCount / 2)) {
+                        val persistedHealthy = effectiveGuideHealthStore.getLastHealthyChannelCount(source.id)
+                        val durableBaseline = maxOf(prevSourceCount, persistedHealthy)
+                        val belowDurableBaseline = durableBaseline >= 10 && afterCount < durableBaseline / 2
+                        val churnedFromPrev = prevSourceCount >= 10 && retainedCount < prevSourceCount / 2
+                        // Block orphan pruning if a previously populated source shrank below 50% of its durable
+                        // healthy baseline (protecting across consecutive short/empty syncs) OR churned >50% of
+                        // its IDs in this sync (H06, D-H1, P1-SYNC-02).
+                        if (belowDurableBaseline || churnedFromPrev) {
                             suppressOrphanPrune = true
+                            if (persistedHealthy < durableBaseline) {
+                                effectiveGuideHealthStore.recordHealthyChannelCount(source.id, source.name, durableBaseline)
+                            }
+                        } else if (afterCount > 0) {
+                            effectiveGuideHealthStore.recordHealthyChannelCount(source.id, source.name, afterCount)
                         }
                         pendingMetaUpdates[source.id] = res
                         epgTargets.add(Triple(res.updatedSource, secretProvider.getSecrets(source.id), res.discoveredEpgUrls))

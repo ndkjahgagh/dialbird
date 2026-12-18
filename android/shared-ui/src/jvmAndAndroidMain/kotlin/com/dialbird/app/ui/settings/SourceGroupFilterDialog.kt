@@ -80,6 +80,8 @@ fun SourceGroupFilterDialog(
         }
     }
 
+    val exceedsGroupLimit = selectedKeys.size > SourceGroupFilter.MAX_ALLOWED_GROUPS
+
     AdaptiveDialogScaffold(
         title = stringResource(Res.string.source_groups_dialog_title, source.name),
         onDismissRequest = onDismiss,
@@ -96,7 +98,7 @@ fun SourceGroupFilterDialog(
                     label = stringResource(Res.string.source_groups_save_sync),
                     selected = true,
                     accentTint = DialbirdGold,
-                    enabled = !loading,
+                    enabled = !loading && !exceedsGroupLimit,
                 ) {
                     val chosenDisplay = selectedKeys.map { displayByKey[it] ?: it }
                     onSaveGroups(chosenDisplay)
@@ -118,6 +120,14 @@ fun SourceGroupFilterDialog(
             color = DialbirdTextMuted,
             fontSize = 13.sp,
         )
+        if (exceedsGroupLimit) {
+            Text(
+                text = "Maximum ${SourceGroupFilter.MAX_ALLOWED_GROUPS} groups can be selected individually (${selectedKeys.size} selected). Use Import all or deselect some groups.",
+                color = DialbirdRose,
+                fontSize = 12.sp,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
         ClubhouseTextField(
             value = search,
             onValueChange = { search = it },

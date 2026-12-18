@@ -36,6 +36,7 @@ data class SourceGuideHealthEntry(
     val programsUnmatchedChannel: Int = 0,
     val programsKept: Int = 0,
     val emptyFeedReturned: Boolean = false,
+    val lastHealthyChannelCount: Int = 0,
     val updatedAtMs: Long = 0L,
 )
 
@@ -345,6 +346,37 @@ class GuideHealthStore(
                 programsUnmatchedChannel = programsUnmatchedChannel,
                 programsKept = programsKept,
                 emptyFeedReturned = emptyFeedReturned,
+                updatedAtMs = nowMs,
+            )
+            trimLocked()
+            persistLocked()
+        }
+    }
+
+    fun getLastHealthyChannelCount(sourceId: String): Int {
+        if (sourceId.isBlank()) return 0
+        return synchronized(lock) {
+            ensureLoadedLocked()
+            entries[sourceId]?.lastHealthyChannelCount ?: 0
+        }
+    }
+
+    fun recordHealthyChannelCount(
+        sourceId: String,
+        sourceName: String,
+        channelCount: Int,
+        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+    ) {
+        if (sourceId.isBlank() || channelCount < 0) return
+        synchronized(lock) {
+            ensureLoadedLocked()
+            val prev = entries[sourceId] ?: SourceGuideHealthEntry(sourceId = sourceId)
+            if (prev.lastHealthyChannelCount == channelCount && (sourceName.isBlank() || prev.sourceName == sourceName)) {
+                return
+            }
+            entries[sourceId] = prev.copy(
+                sourceName = sourceName.ifBlank { prev.sourceName },
+                lastHealthyChannelCount = channelCount,
                 updatedAtMs = nowMs,
             )
             trimLocked()

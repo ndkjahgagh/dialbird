@@ -1,5 +1,8 @@
 package com.dialbird.app.data
 
+import com.dialbird.app.data.config.CustomSeedImporter
+import com.dialbird.app.data.config.InMemoryPreferencesStore
+import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.PlatformTlsKeyStore
 import com.dialbird.app.data.config.PlatformTlsKeyStoreRegistry
 import com.dialbird.app.data.config.SourceSecretProvider
@@ -7,15 +10,22 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StoredTlsKeyMaterial
 import com.dialbird.app.data.config.StreamFieldCipher
 import com.dialbird.app.data.config.loadOrCreateTlsIdentity
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.FavoriteChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.ingest.ChannelIdRemapper
+import com.dialbird.app.data.ingest.GuideHealthStore
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.LocalDocumentOpener
 import com.dialbird.app.data.ingest.SourceGroupFilter
 import com.dialbird.app.data.ingest.SyncRepository
+import com.dialbird.app.recording.Recording
+import okio.Path.Companion.toPath
 import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.sun.jna.Platform
@@ -348,6 +358,202 @@ class CoreDataRemediationJvmTest {
             assertEquals(1, wipeAttempt.failedSources)
             assertEquals(2, db.channelDao().countForSource("src-m3u"))
             assertFalse(wipeAttempt.errorMessages.isEmpty())
+        } finally {
+            db.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun h06_orphanPruneGuardSurvivesConsecutiveShortSyncsUsingDurableHealthyBaseline() = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-h06-test-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
+        try {
+            val fullPlaylist = buildString {
+                appendLine("#EXTM3U")
+                for (i in 1..20) {
+                    appendLine("#EXTINF:-1 tvg-id=\"ch$i.us\" group-title=\"Sports\",Channel $i")
+                    appendLine("https://cdn.example.com/live/ch$i.ts")
+                }
+            }
+            val stubPlaylist = buildString {
+                appendLine("#EXTM3U")
+                appendLine("#EXTINF:-1 tvg-id=\"ch1.us\" group-title=\"Sports\",Channel 1")
+                appendLine("https://cdn.example.com/live/ch1.ts")
+            }
+            var currentBody = fullPlaylist
+            val opener = object : LocalDocumentOpener {
+                override fun openBufferedSource(uriString: String): BufferedSource =
+                    Buffer().writeUtf8(currentBody)
+            }
+            val secrets = InMemorySecretProvider()
+            secrets.setSecrets("src-h06", SourceSecrets(playlistUrl = "content://local/h06.m3u"))
+            db.playlistSourceDao().upsert(
+                PlaylistSourceEntity(
+                    id = "src-h06",
+                    name = "H06 Provider",
+                    sourceType = SourceType.M3U_PLAYLIST.name,
+                    classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+                    maxConnections = 2,
+                ),
+            )
+            val healthStore = GuideHealthStore(storagePath = tempDir.resolve(GuideHealthStore.FILE_NAME).absolutePath.toPath())
+            val repo = SyncRepository(
+                db = db,
+                secretProvider = secrets,
+                localDocumentOpener = opener,
+                guideHealthStore = healthStore,
+            )
+
+            // Sync 1: Healthy 20-channel catalog + user favorite & pref on Channel 20.
+            assertEquals(20, repo.syncAllEnabledSources().totalVisibleChannels)
+            assertEquals(20, healthStore.getLastHealthyChannelCount("src-h06"))
+            val ch20 = db.channelDao().getBySource("src-h06").first { it.title == "Channel 20" }
+            db.favoriteDao().upsert(FavoriteChannelEntity(profileId = "default", channelId = ch20.channelId, addedEpochSec = 100L))
+            db.channelPrefDao().upsert(ChannelPrefEntity(channelId = ch20.channelId, customTitle = "My Ch 20"))
+
+            // Sync 2 & Sync 3: Two consecutive 1-channel stub syncs must NOT prune favorites or channel prefs.
+            currentBody = stubPlaylist
+            repo.syncAllEnabledSources()
+            assertTrue(db.favoriteDao().getAllIdsAcrossProfiles().contains(ch20.channelId))
+            assertEquals("My Ch 20", db.channelPrefDao().getById(ch20.channelId)?.customTitle)
+
+            repo.syncAllEnabledSources()
+            assertTrue(db.favoriteDao().getAllIdsAcrossProfiles().contains(ch20.channelId))
+            assertEquals("My Ch 20", db.channelPrefDao().getById(ch20.channelId)?.customTitle)
+            assertEquals(20, healthStore.getLastHealthyChannelCount("src-h06"))
+
+            // Sync 4: Provider recovers -> favorite and pref still intact.
+            currentBody = fullPlaylist
+            assertEquals(20, repo.syncAllEnabledSources().totalVisibleChannels)
+            assertTrue(db.favoriteDao().getAllIdsAcrossProfiles().contains(ch20.channelId))
+            assertEquals("My Ch 20", db.channelPrefDao().getById(ch20.channelId)?.customTitle)
+        } finally {
+            db.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun m50_customSeedReapplyPreservesUserDataForKeptSourceId() = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-m50-test-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
+        try {
+            val prefs = InMemoryPreferencesStore()
+            val secretStore = InMemorySecretStore()
+            val keptSecrets = SourceSecrets(playlistUrl = "https://seed.example/kept.m3u")
+            val removedSecrets = SourceSecrets(playlistUrl = "https://seed.example/removed.m3u")
+
+            val seed1 = CustomSeedImporter.CustomSeedPayload(
+                seedId = "seed-v1",
+                replaceExisting = true,
+                entries = listOf(
+                    CustomSeedImporter.SeedEntry(
+                        entity = PlaylistSourceEntity(
+                            id = "src-kept",
+                            name = "Kept Source",
+                            sourceType = SourceType.M3U_PLAYLIST.name,
+                            classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+                        ),
+                        secrets = keptSecrets,
+                    ),
+                    CustomSeedImporter.SeedEntry(
+                        entity = PlaylistSourceEntity(
+                            id = "src-removed",
+                            name = "Removed Source",
+                            sourceType = SourceType.M3U_PLAYLIST.name,
+                            classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+                        ),
+                        secrets = removedSecrets,
+                    ),
+                ),
+            )
+            assertTrue(CustomSeedImporter.applyPayloadSuspend(seed1, prefs, db, secretStore, digest = "digest-1"))
+
+            db.channelDao().insertBatch(
+                listOf(
+                    ChannelEntity(channelId = "ch-kept", sourceId = "src-kept", title = "Kept Ch", streamRef = "u1"),
+                    ChannelEntity(channelId = "ch-removed", sourceId = "src-removed", title = "Removed Ch", streamRef = "u2"),
+                ),
+            )
+            db.favoriteDao().upsert(FavoriteChannelEntity(profileId = "default", channelId = "ch-kept", addedEpochSec = 10L))
+            db.favoriteDao().upsert(FavoriteChannelEntity(profileId = "default", channelId = "ch-removed", addedEpochSec = 11L))
+            db.channelPrefDao().upsert(ChannelPrefEntity(channelId = "ch-kept", customTitle = "Renamed Kept"))
+            db.channelPrefDao().upsert(ChannelPrefEntity(channelId = "ch-removed", customTitle = "Renamed Removed"))
+
+            // Re-apply seed with changed digest & updated name for src-kept, removing src-removed.
+            val seed2 = CustomSeedImporter.CustomSeedPayload(
+                seedId = "seed-v1",
+                replaceExisting = true,
+                entries = listOf(
+                    CustomSeedImporter.SeedEntry(
+                        entity = PlaylistSourceEntity(
+                            id = "src-kept",
+                            name = "Kept Source Updated",
+                            sourceType = SourceType.M3U_PLAYLIST.name,
+                            classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+                        ),
+                        secrets = keptSecrets,
+                    ),
+                ),
+            )
+            assertTrue(CustomSeedImporter.applyPayloadSuspend(seed2, prefs, db, secretStore, digest = "digest-2"))
+
+            // Kept source preserves favorites, prefs, and channels; removed source is cleaned up.
+            val favIds = db.favoriteDao().getAllIdsAcrossProfiles()
+            assertTrue("ch-kept" in favIds)
+            assertFalse("ch-removed" in favIds)
+            assertEquals("Renamed Kept", db.channelPrefDao().getById("ch-kept")?.customTitle)
+            assertEquals(null, db.channelPrefDao().getById("ch-removed"))
+            assertEquals("Kept Ch", db.channelDao().getById("ch-kept")?.title)
+            assertEquals(null, db.channelDao().getById("ch-removed"))
+        } finally {
+            db.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun m51_channelIdRemapperUpdatesScheduledRecordingsSafelyAcrossChainSwaps() = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-m51-test-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
+        try {
+            val recA = Recording(
+                id = "rec-a",
+                channelId = "old1",
+                sourceId = "src-1",
+                channelTitle = "Sports 1",
+                groupKey = "sports",
+                feedKey = "sports1",
+                title = "Game A",
+                startMs = 1_000_000L,
+                endMs = 2_000_000L,
+                status = "Scheduled",
+            )
+            val recB = Recording(
+                id = "rec-b",
+                channelId = "old2",
+                sourceId = "src-1",
+                channelTitle = "Sports 2",
+                groupKey = "sports",
+                feedKey = "sports2",
+                title = "Game B",
+                startMs = 1_000_000L,
+                endMs = 2_000_000L,
+                status = "Scheduled",
+            )
+            db.recordingDao().insert(recA)
+            db.recordingDao().insert(recB)
+
+            // Pending recording channelIds must be reported by collectUserReferencedIds.
+            val refs = ChannelIdRemapper.collectUserReferencedIds(db)
+            assertTrue("old1" in refs)
+            assertTrue("old2" in refs)
+
+            // Chained swap (old1 -> old2, old2 -> new3) with identical startMs must remap cleanly without collision.
+            ChannelIdRemapper.remapChannelIdsLocked(db, mapOf("old1" to "old2", "old2" to "new3"))
+            assertEquals("old2", db.recordingDao().find("rec-a")?.channelId)
+            assertEquals("new3", db.recordingDao().find("rec-b")?.channelId)
         } finally {
             db.close()
             tempDir.deleteRecursively()

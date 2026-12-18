@@ -380,9 +380,9 @@ internal class EpgGuideCoordinator(
         ) {
             return null
         }
-        val terms = FtsQuerySanitizer.sanitize(raw)?.split(" AND ") ?: return null
+        val terms = FtsQuerySanitizer.sanitize(raw)?.split(' ')?.filter { it.isNotEmpty() } ?: return null
         if (terms.isEmpty() || terms.any { it.length < 2 }) return null
-        return terms.joinToString(" AND ") { "$it*" }
+        return terms.joinToString(" ") { "$it*" }
     }
 
     private fun matchesQueryTerm(candidate: String?, rawTrimmed: String, normTrimmed: String): Boolean {

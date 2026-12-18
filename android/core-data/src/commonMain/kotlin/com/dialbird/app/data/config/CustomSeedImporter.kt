@@ -252,7 +252,12 @@ object CustomSeedImporter {
         } else {
             emptyList()
         }
+        val entriesById = payload.entries.associateBy { it.entity.id }
         val updates = payload.entries.associate { it.entity.id to it.secrets }
+        val oldSecretsById = existingSources
+            .filter { it.id in updates }
+            .associate { it.id to secretStore.getSecrets(it.id) }
+        val existingById = existingSources.associateBy { it.id }
         val snapshots = secretStore.rawSecretSnapshot(updates.keys)
         check(snapshots.keys == updates.keys) { "Could not snapshot source credentials for seed recovery" }
         val recovery = Recovery(
@@ -283,26 +288,65 @@ object CustomSeedImporter {
                             "CREATE TABLE IF NOT EXISTS dialbird_seed_commit (slot INTEGER PRIMARY KEY, token TEXT NOT NULL)",
                         ) { it.step() }
                         for (old in existingSources) {
-                            db.favoriteDao().deleteForSource(old.id)
-                            db.recentChannelDao().deleteForSource(old.id)
-                            db.channelPrefDao().deleteForSource(old.id)
-                            db.reminderDao().deleteForSource(old.id)
-                            db.playbackProgressDao().deleteForSource(old.id)
-                            db.channelDao().deleteBySource(old.id)
-                            db.channelDao().deleteBySource("${old.id}__staging")
-                            db.channelDao().deleteStagingBySource("${old.id}__staging")
-                            if (db.extraEpgSourceDao().getById(old.id) == null) {
-                                db.epgProgramDao().deleteBySource(old.id)
+                            val keptEntry = entriesById[old.id]
+                            if (keptEntry == null) {
+                                // Source removed by new seed: clean up user-owned references and catalog rows.
+                                db.favoriteDao().deleteForSource(old.id)
+                                db.recentChannelDao().deleteForSource(old.id)
+                                db.channelPrefDao().deleteForSource(old.id)
+                                db.reminderDao().deleteForSource(old.id)
+                                db.playbackProgressDao().deleteForSource(old.id)
+                                db.channelDao().deleteBySource(old.id)
+                                db.channelDao().deleteBySource("${old.id}__staging")
+                                db.channelDao().deleteStagingBySource("${old.id}__staging")
+                                if (db.extraEpgSourceDao().getById(old.id) == null) {
+                                    db.epgProgramDao().deleteBySource(old.id)
+                                }
+                                db.epgProgramDao().deleteBySource("${old.id}__staging")
+                                db.epgProgramDao().deleteBySource("${old.id}__staging_feed")
+                                db.epgProgramDao().deleteStagingBySource("${old.id}__staging")
+                                db.epgProgramDao().deleteStagingBySource("${old.id}__staging_feed")
+                                db.sportsReplayDao().deleteBySource(old.id)
+                                db.playlistSourceDao().deleteById(old.id)
+                            } else {
+                                // M50: Kept source IDs preserve favorites, recents, channel prefs, reminders, and progress.
+                                // Drop cached catalog/EPG/replays only when the source type or endpoint secrets changed.
+                                val catalogInvalidated = old.sourceType != keptEntry.entity.sourceType ||
+                                    oldSecretsById[old.id] != keptEntry.secrets
+                                if (catalogInvalidated) {
+                                    db.channelDao().deleteBySource(old.id)
+                                    db.channelDao().deleteBySource("${old.id}__staging")
+                                    db.channelDao().deleteStagingBySource("${old.id}__staging")
+                                    if (db.extraEpgSourceDao().getById(old.id) == null) {
+                                        db.epgProgramDao().deleteBySource(old.id)
+                                    }
+                                    db.epgProgramDao().deleteBySource("${old.id}__staging")
+                                    db.epgProgramDao().deleteBySource("${old.id}__staging_feed")
+                                    db.epgProgramDao().deleteStagingBySource("${old.id}__staging")
+                                    db.epgProgramDao().deleteStagingBySource("${old.id}__staging_feed")
+                                    db.sportsReplayDao().deleteBySource(old.id)
+                                }
                             }
-                            db.epgProgramDao().deleteBySource("${old.id}__staging")
-                            db.epgProgramDao().deleteBySource("${old.id}__staging_feed")
-                            db.epgProgramDao().deleteStagingBySource("${old.id}__staging")
-                            db.epgProgramDao().deleteStagingBySource("${old.id}__staging_feed")
-                            db.sportsReplayDao().deleteBySource(old.id)
-                            db.playlistSourceDao().deleteById(old.id)
                         }
                         for (entry in payload.entries) {
-                            db.playlistSourceDao().upsert(entry.entity)
+                            val old = existingById[entry.entity.id]
+                            val entityToUpsert = if (old != null &&
+                                old.sourceType == entry.entity.sourceType &&
+                                oldSecretsById[old.id] == entry.secrets
+                            ) {
+                                entry.entity.copy(
+                                    lastSyncEpochSec = old.lastSyncEpochSec,
+                                    lastSyncChannelCount = old.lastSyncChannelCount,
+                                    lastSyncEpgCount = old.lastSyncEpgCount,
+                                    playlistEtag = old.playlistEtag,
+                                    playlistLastModified = old.playlistLastModified,
+                                    epgEtag = old.epgEtag,
+                                    epgLastModified = old.epgLastModified,
+                                )
+                            } else {
+                                entry.entity
+                            }
+                            db.playlistSourceDao().upsert(entityToUpsert)
                         }
                         connection.usePrepared(
                             "INSERT OR REPLACE INTO dialbird_seed_commit (slot, token) VALUES (1, ?)",

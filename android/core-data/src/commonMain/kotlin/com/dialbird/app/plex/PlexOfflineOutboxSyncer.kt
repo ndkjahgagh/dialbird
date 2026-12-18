@@ -4,6 +4,9 @@ import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.serialization.SerializationException
+import okio.IOException
 
 /**
  * Conflict-safe replay of queued offline Plex playback progress and watched completions.
@@ -13,6 +16,7 @@ import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
 object PlexOfflineOutboxSyncer {
     private const val SCROBBLE_THRESHOLD_RATIO = 0.90
     const val MAX_RETRY_ATTEMPTS = 10
+    const val MAX_TRANSIENT_AGE_MS = 30L * 24L * 60L * 60L * 1000L
 
     private data class OutboxTargetKey(
         val plexUserUuid: String,
@@ -62,8 +66,9 @@ object PlexOfflineOutboxSyncer {
         var flushedCount = 0
         for ((groupMembers, entry) in deduplicatedGroups) {
             if (!shouldContinue()) break
-            if (groupMembers.all { it.retryCount >= MAX_RETRY_ATTEMPTS }) {
-                val evictedAt = nowEpochMs()
+            val checkNow = nowEpochMs()
+            val expiredByAge = entry.updatedAtEpochMs > 0L && (checkNow - entry.updatedAtEpochMs) >= MAX_TRANSIENT_AGE_MS
+            if (groupMembers.all { it.retryCount >= MAX_RETRY_ATTEMPTS } || expiredByAge) {
                 for (member in groupMembers) {
                     runSuspendCatching {
                         dao.markSyncedIfRevisionMatches(
@@ -72,7 +77,7 @@ object PlexOfflineOutboxSyncer {
                             serverMachineId = member.serverMachineId,
                             ratingKey = member.ratingKey,
                             expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
-                            syncedAtEpochMs = evictedAt,
+                            syncedAtEpochMs = checkNow,
                         )
                     }
                 }
@@ -183,68 +188,125 @@ object PlexOfflineOutboxSyncer {
                 }
                 true
             }
+            var stopLoopOnTransportFailure = false
             syncRes.onSuccess { didFlush ->
                 if (didFlush) flushedCount++
             }.onFailure { err ->
-                if (isPermanentNotFoundError(err)) {
-                    // Item permanently deleted on server (HTTP 404): evict instead of infinite poison-pill retry loop.
-                    val evictedAt = nowEpochMs()
-                    for (member in groupMembers) {
-                        runSuspendCatching {
-                            dao.markSyncedIfRevisionMatches(
-                                profileId = member.profileId,
-                                plexUserUuid = member.plexUserUuid,
-                                serverMachineId = member.serverMachineId,
-                                ratingKey = member.ratingKey,
-                                expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
-                                syncedAtEpochMs = evictedAt,
-                            )
-                        }
-                    }
-                } else {
-                    val errMsg = (err.message ?: err::class.simpleName ?: "Sync failed").take(240)
-                    val now = nowEpochMs()
-                    for (member in groupMembers) {
-                        runSuspendCatching {
-                            dao.recordAttemptFailureIfRevisionMatches(
-                                profileId = member.profileId,
-                                plexUserUuid = member.plexUserUuid,
-                                serverMachineId = member.serverMachineId,
-                                ratingKey = member.ratingKey,
-                                expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
-                                lastError = errMsg,
-                            )
-                            if (member.retryCount + 1 >= MAX_RETRY_ATTEMPTS) {
+                when {
+                    isPermanentNotFoundError(err) -> {
+                        // Item permanently deleted on server (HTTP 404/410): evict instead of infinite poison-pill retry loop.
+                        val evictedAt = nowEpochMs()
+                        for (member in groupMembers) {
+                            runSuspendCatching {
                                 dao.markSyncedIfRevisionMatches(
                                     profileId = member.profileId,
                                     plexUserUuid = member.plexUserUuid,
                                     serverMachineId = member.serverMachineId,
                                     ratingKey = member.ratingKey,
                                     expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
-                                    syncedAtEpochMs = now,
+                                    syncedAtEpochMs = evictedAt,
                                 )
+                            }
+                        }
+                    }
+                    isTransportFailure(err) -> {
+                        // H07: Offline/unreachable server or timeout must not burn retry budget or loop through remaining rows.
+                        stopLoopOnTransportFailure = true
+                    }
+                    isPermanentClientRejection(err) -> {
+                        val errMsg = (err.message ?: err::class.simpleName ?: "Sync failed").take(240)
+                        val now = nowEpochMs()
+                        for (member in groupMembers) {
+                            runSuspendCatching {
+                                dao.recordAttemptFailureIfRevisionMatches(
+                                    profileId = member.profileId,
+                                    plexUserUuid = member.plexUserUuid,
+                                    serverMachineId = member.serverMachineId,
+                                    ratingKey = member.ratingKey,
+                                    expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
+                                    lastError = errMsg,
+                                )
+                                if (member.retryCount + 1 >= MAX_RETRY_ATTEMPTS) {
+                                    dao.markSyncedIfRevisionMatches(
+                                        profileId = member.profileId,
+                                        plexUserUuid = member.plexUserUuid,
+                                        serverMachineId = member.serverMachineId,
+                                        ratingKey = member.ratingKey,
+                                        expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
+                                        syncedAtEpochMs = now,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    else -> {
+                        // H07: Transient server/auth failures (401/403/429/5xx) keep the row pending without
+                        // burning retryCount; only age-based expiry (MAX_TRANSIENT_AGE_MS) evicts abandoned rows.
+                        val now = nowEpochMs()
+                        if (entry.updatedAtEpochMs > 0L && (now - entry.updatedAtEpochMs) >= MAX_TRANSIENT_AGE_MS) {
+                            for (member in groupMembers) {
+                                runSuspendCatching {
+                                    dao.markSyncedIfRevisionMatches(
+                                        profileId = member.profileId,
+                                        plexUserUuid = member.plexUserUuid,
+                                        serverMachineId = member.serverMachineId,
+                                        ratingKey = member.ratingKey,
+                                        expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
+                                        syncedAtEpochMs = now,
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
+            if (stopLoopOnTransportFailure) break
         }
         return flushedCount
     }
 
-    private fun isPermanentNotFoundError(err: Throwable): Boolean {
+    private fun extractPlexHttpStatus(err: Throwable): Int? {
         var cur: Throwable? = err
         var depth = 0
         while (cur != null && depth++ < 8) {
-            if (cur is PlexHttpException && (cur.statusCode == 404 || cur.statusCode == 410)) {
-                return true
-            }
+            if (cur is PlexHttpException) return cur.statusCode
             val msg = cur.message.orEmpty()
-            if ("(404)" in msg || "HTTP 404" in msg || "(410)" in msg || "HTTP 410" in msg) {
-                return true
+            HTTP_STATUS_REGEX.find(msg)?.let { match ->
+                val code = (match.groupValues[1].ifEmpty { match.groupValues[2] }).toIntOrNull()
+                if (code != null && code in 400..599) return code
             }
+            cur = cur.cause
+        }
+        return null
+    }
+
+    private fun isPermanentNotFoundError(err: Throwable): Boolean {
+        val code = extractPlexHttpStatus(err)
+        return code == 404 || code == 410
+    }
+
+    private fun isPermanentClientRejection(err: Throwable): Boolean {
+        val code = extractPlexHttpStatus(err)
+        if (code == 400 || code == 422) return true
+        var cur: Throwable? = err
+        var depth = 0
+        while (cur != null && depth++ < 8) {
+            if (cur is SerializationException || cur is IllegalArgumentException) return true
             cur = cur.cause
         }
         return false
     }
+
+    private fun isTransportFailure(err: Throwable): Boolean {
+        if (extractPlexHttpStatus(err) != null) return false
+        var cur: Throwable? = err
+        var depth = 0
+        while (cur != null && depth++ < 8) {
+            if (cur is IOException || cur is TimeoutCancellationException) return true
+            cur = cur.cause
+        }
+        return false
+    }
+
+    private val HTTP_STATUS_REGEX = Regex("""HTTP\s+(\d{3})|\((\d{3})\)""")
 }

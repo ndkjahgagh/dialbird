@@ -289,10 +289,19 @@ class RecordingService : Service() {
                 detailCode = RecordingDetailCodes.SOURCE_DISABLED
                 throw CaptureError(locStr(R.string.recordings_detail_source_disabled_removed), RecordingDetailCodes.SOURCE_DISABLED)
             }
-            val channel = db.channelDao().getById(item.channelId) ?: run {
-                detailCode = RecordingDetailCodes.STREAM_ERROR
-                throw CaptureError(locStr(R.string.recordings_detail_channel_removed), RecordingDetailCodes.STREAM_ERROR)
-            }
+            // M51: Fall back to canonical feedKey and source-scoped exact title if a channel ID transitioned
+            // after a source auth-mode or tuner swap, mirroring DvrStreamRequestResolver.resolveMatchedChannel.
+            val channel = db.channelDao().getById(item.channelId)
+                ?: item.feedKey.takeIf { it.isNotBlank() }?.let { db.channelDao().getFirstEnabledByCanonicalKey(it) }
+                ?: item.channelTitle.takeIf { it.isNotBlank() }?.let { wantedTitle ->
+                    db.channelDao().getBySource(item.sourceId).firstOrNull {
+                        it.title.equals(wantedTitle, ignoreCase = true)
+                    }
+                }
+                ?: run {
+                    detailCode = RecordingDetailCodes.STREAM_ERROR
+                    throw CaptureError(locStr(R.string.recordings_detail_channel_removed), RecordingDetailCodes.STREAM_ERROR)
+                }
             val store = withContext(Dispatchers.IO) {
                 val cs = CredentialStore.getInstance(this@RecordingService)
                 runCatching {

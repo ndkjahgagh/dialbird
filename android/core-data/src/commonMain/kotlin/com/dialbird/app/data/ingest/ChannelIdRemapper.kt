@@ -26,6 +26,7 @@ internal object ChannelIdRemapper {
         db.reminderDao().getAll().forEach { if (it.channelId.isNotEmpty()) ids.add(it.channelId) }
         db.playbackProgressDao().getAllWithChannelId().forEach { it.channelId?.takeIf(String::isNotEmpty)?.let(ids::add) }
         db.autoDvrRuleDao().getAll().forEach { it.channelId?.takeIf(String::isNotEmpty)?.let(ids::add) }
+        db.recordingDao().pending().forEach { if (it.channelId.isNotEmpty()) ids.add(it.channelId) }
         for (preset in db.multiViewPresetDao().getAll()) {
             runCatching { Json.decodeFromString<List<String>>(preset.channelIdsJson) }
                 .getOrNull()
@@ -186,5 +187,26 @@ internal object ChannelIdRemapper {
             )
         }
         if (presetUpdates.isNotEmpty()) db.multiViewPresetDao().upsertAll(presetUpdates)
+
+        // M51: Chain-swap & cycle-safe Scheduled recording remapping respecting unique (channelId, startMs).
+        val recsToRemap = db.recordingDao().pending()
+            .filter { it.status == "Scheduled" }
+            .mapNotNull { rec ->
+                val nextId = oldToNew[rec.channelId]?.takeIf { it != rec.channelId } ?: return@mapNotNull null
+                rec to nextId
+            }
+        if (recsToRemap.isNotEmpty()) {
+            for ((rec, _) in recsToRemap) {
+                db.recordingDao().updateScheduledChannelId(rec.id, "__remap_tmp_${rec.id}")
+            }
+            for ((rec, targetId) in recsToRemap) {
+                val occupant = db.recordingDao().findBySlot(targetId, rec.startMs)
+                if (occupant != null && occupant.id != rec.id) {
+                    db.recordingDao().deleteIdle(rec.id)
+                } else {
+                    db.recordingDao().updateScheduledChannelId(rec.id, targetId)
+                }
+            }
+        }
     }
 }

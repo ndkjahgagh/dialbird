@@ -1301,7 +1301,7 @@ class V340RemediationCoreDataTest {
             val stillPending = db.plexOfflineProgressOutboxDao().getByKey("prof-unmapped", "u-unmapped", "mach-outbox", "55")
             assertNull(stillPending?.syncedAtEpochMs)
 
-            // Valid Home user u-kid when metadata fetch returns HTTP 500: error is NOT flattened, row stays unsynced with retryCount=1
+            // Valid Home user u-kid when metadata fetch returns HTTP 500: error is NOT flattened, row stays unsynced without burning retry budget (H07)
             failMetadataWith500 = true
             db.plexOfflineProgressOutboxDao().upsert(
                 PlexOfflineProgressOutboxEntity(
@@ -1328,8 +1328,7 @@ class V340RemediationCoreDataTest {
             val kidRow = db.plexOfflineProgressOutboxDao().getByKey("prof-kid", "u-kid", "mach-outbox", "55")
             assertNotNull(kidRow)
             assertNull(kidRow.syncedAtEpochMs)
-            assertEquals(1, kidRow.retryCount)
-            assertTrue(kidRow.lastError.isNotBlank())
+            assertEquals(0, kidRow.retryCount)
         } finally {
             db.close()
             tempDir.deleteRecursively()

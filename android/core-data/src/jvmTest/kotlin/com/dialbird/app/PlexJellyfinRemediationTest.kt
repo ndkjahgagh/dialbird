@@ -1032,6 +1032,7 @@ class PlexJellyfinRemediationTest {
                 when {
                     "/library/metadata/404-item" in url -> jsonResponse(req, 404, "{}")
                     "/library/metadata/deleted-item" in url -> jsonResponse(req, 200, """{"MediaContainer":{"Metadata":[]}}""")
+                    "/library/metadata/400-item" in url -> jsonResponse(req, 400, "{}")
                     "/library/metadata/500-item" in url -> jsonResponse(req, 500, "{}")
                     "/:/timeline" in url -> {
                         timelineKeys.add(url)
@@ -1069,18 +1070,55 @@ class PlexJellyfinRemediationTest {
             dao.upsert(
                 PlexOfflineProgressOutboxEntity(
                     profileId = "default", plexUserUuid = "u1", serverMachineId = "srv-1",
+                    ratingKey = "400-item", positionMs = 25_000L, durationMs = 100_000L,
+                    markedWatched = false, updatedAtEpochMs = 2_500L,
+                    retryCount = PlexOfflineOutboxSyncer.MAX_RETRY_ATTEMPTS - 1,
+                ),
+            )
+            dao.upsert(
+                PlexOfflineProgressOutboxEntity(
+                    profileId = "default", plexUserUuid = "u1", serverMachineId = "srv-1",
                     ratingKey = "500-item", positionMs = 30_000L, durationMs = 100_000L,
                     markedWatched = false, updatedAtEpochMs = 3_000L,
-                    retryCount = PlexOfflineOutboxSyncer.MAX_RETRY_ATTEMPTS - 1,
+                    retryCount = 0,
                 ),
             )
 
             val client = PlexClient(IptvHttpClient(okClient))
-            PlexOfflineOutboxSyncer.flushPending(db, client, cfg, baseUrl, "Test", { 10_000L })
+            // Run 12 flushes (> MAX_RETRY_ATTEMPTS): 404/deleted/400-exhausted are evicted, while transient 500 survives.
+            repeat(12) {
+                PlexOfflineOutboxSyncer.flushPending(db, client, cfg, baseUrl, "Test", { 10_000L })
+            }
 
-            // 404-item, deleted-item, and exhausted 500-item MUST all be evicted cleanly with zero timeline spam
-            assertTrue(dao.getPendingForServerMachine("srv-1").isEmpty())
+            val remaining = dao.getPendingForServerMachine("srv-1")
+            assertEquals(listOf("500-item"), remaining.map { it.ratingKey })
+            assertEquals(0, remaining.single().retryCount)
             assertTrue(timelineKeys.isEmpty())
+
+            // H07: Transport failures (IOException) break the loop immediately without incrementing retryCount or evicting.
+            val ioClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
+                .newBuilder()
+                .addInterceptor { throw java.io.IOException("LAN unreachable") }
+                .build()
+            val offlinePlexClient = PlexClient(IptvHttpClient(ioClient))
+            repeat(12) {
+                PlexOfflineOutboxSyncer.flushPending(db, offlinePlexClient, cfg, baseUrl, "Test", { 20_000L })
+            }
+            val afterOffline = dao.getPendingForServerMachine("srv-1")
+            assertEquals(listOf("500-item"), afterOffline.map { it.ratingKey })
+            assertEquals(0, afterOffline.single().retryCount)
+
+            // H07: Strictly newer revision via upsertIfNewer resets retryCount to 0.
+            dao.recordAttemptFailureIfRevisionMatches("default", "u1", "srv-1", "500-item", 3_000L, "err")
+            assertEquals(1, dao.getPendingForServerMachine("srv-1").single().retryCount)
+            dao.upsertIfNewer(
+                PlexOfflineProgressOutboxEntity(
+                    profileId = "default", plexUserUuid = "u1", serverMachineId = "srv-1",
+                    ratingKey = "500-item", positionMs = 45_000L, durationMs = 100_000L,
+                    markedWatched = false, updatedAtEpochMs = 5_000L,
+                ),
+            )
+            assertEquals(0, dao.getPendingForServerMachine("srv-1").single().retryCount)
         } finally {
             db.close()
             dir.deleteRecursively()

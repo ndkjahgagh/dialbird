@@ -154,18 +154,70 @@ class CredentialStore(context: Context) :
             }
         }
         keystoreRecoveredFlag.set(true)
+        missingAliasCountedThisProcess.set(false)
+        runCatching {
+            startupPrefs.edit()
+                .remove(KEY_ACTIVE_MASTER_ALIAS)
+                .putInt(KEY_MISSING_ALIAS_LAUNCHES, 0)
+                .apply()
+        }
         return createEncryptedPrefs(forceDedicatedAlias = true)
+    }
+
+    private fun vaultFilesExist(): Boolean {
+        val prefsDir = java.io.File(appCtx.applicationInfo.dataDir, "shared_prefs")
+        return java.io.File(prefsDir, "$PREFS_FILE.xml").exists() ||
+            java.io.File(prefsDir, "$PREFS_FILE.xml.bak").exists()
+    }
+
+    private fun recordMissingAliasLaunchAndThrow(detail: String): Nothing {
+        val launches = if (missingAliasCountedThisProcess.compareAndSet(false, true)) {
+            val next = startupPrefs.getInt(KEY_MISSING_ALIAS_LAUNCHES, 0) + 1
+            runCatching { startupPrefs.edit().putInt(KEY_MISSING_ALIAS_LAUNCHES, next).apply() }
+            next
+        } else {
+            startupPrefs.getInt(KEY_MISSING_ALIAS_LAUNCHES, 1)
+        }
+        if (launches >= MAX_MISSING_ALIAS_LAUNCHES) {
+            throw java.security.GeneralSecurityException(
+                "Corrupted key material: $detail after $launches launches",
+            )
+        }
+        throw IOException("$detail (launch $launches/$MAX_MISSING_ALIAS_LAUNCHES)")
     }
 
     private fun resolveMasterKeyAlias(forceDedicatedAlias: Boolean): String {
         if (forceDedicatedAlias) return DIALBIRD_MASTER_KEY_ALIAS
+        val hasVault = vaultFilesExist()
+        val savedAlias = runCatching { startupPrefs.getString(KEY_ACTIVE_MASTER_ALIAS, null) }
+            .getOrNull()
+            ?.takeIf { it == DIALBIRD_MASTER_KEY_ALIAS || it == MasterKey.DEFAULT_MASTER_KEY_ALIAS }
         val store = runCatching {
             java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        }.getOrNull() ?: return DIALBIRD_MASTER_KEY_ALIAS
-        if (store.containsAlias(DIALBIRD_MASTER_KEY_ALIAS)) return DIALBIRD_MASTER_KEY_ALIAS
-        val prefsXml = java.io.File(java.io.File(appCtx.applicationInfo.dataDir, "shared_prefs"), "$PREFS_FILE.xml")
-        if (prefsXml.exists() && store.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)) {
-            return MasterKey.DEFAULT_MASTER_KEY_ALIAS
+        }.getOrNull()
+        if (store == null) {
+            // M49: Never mint a new dedicated key while a vault exists and KeyStore cannot be queried.
+            if (hasVault) throw IOException("AndroidKeyStore unavailable while credential vault exists")
+            return savedAlias ?: DIALBIRD_MASTER_KEY_ALIAS
+        }
+        val hasDedicated = runCatching { store.containsAlias(DIALBIRD_MASTER_KEY_ALIAS) }.getOrNull()
+        val hasDefault = runCatching { store.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS) }.getOrNull()
+        if (hasDedicated == null || hasDefault == null) {
+            if (hasVault) throw IOException("AndroidKeyStore alias lookup failed while credential vault exists")
+            return savedAlias ?: DIALBIRD_MASTER_KEY_ALIAS
+        }
+        if (savedAlias != null) {
+            if (savedAlias == DIALBIRD_MASTER_KEY_ALIAS && hasDedicated) return DIALBIRD_MASTER_KEY_ALIAS
+            if (savedAlias == MasterKey.DEFAULT_MASTER_KEY_ALIAS && hasDefault) return MasterKey.DEFAULT_MASTER_KEY_ALIAS
+            if (!hasVault) return savedAlias
+            recordMissingAliasLaunchAndThrow("Persisted credential master key alias missing")
+        }
+        if (hasDedicated) return DIALBIRD_MASTER_KEY_ALIAS
+        if (hasVault) {
+            if (hasDefault) return MasterKey.DEFAULT_MASTER_KEY_ALIAS
+            // M49: Both aliases absent while vault files (.xml or .xml.bak) exist — refuse to mint a new key
+            // until missing across MAX_MISSING_ALIAS_LAUNCHES consecutive launches.
+            recordMissingAliasLaunchAndThrow("Credential master key alias missing while vault exists")
         }
         return DIALBIRD_MASTER_KEY_ALIAS
     }
@@ -175,13 +227,21 @@ class CredentialStore(context: Context) :
         val masterKey = MasterKey.Builder(appCtx, alias)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
             .build()
-        return EncryptedSharedPreferences.create(
+        val created = EncryptedSharedPreferences.create(
             appCtx,
             PREFS_FILE,
             masterKey,
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
         )
+        missingAliasCountedThisProcess.set(false)
+        runCatching {
+            startupPrefs.edit()
+                .putString(KEY_ACTIVE_MASTER_ALIAS, alias)
+                .putInt(KEY_MISSING_ALIAS_LAUNCHES, 0)
+                .apply()
+        }
+        return created
     }
 
     private fun ensureSeedRecoveryComplete() {
@@ -647,6 +707,10 @@ class CredentialStore(context: Context) :
         }
 
         private const val INIT_FAILURE_COOLDOWN_MS = 5_000L
+        private const val KEY_ACTIVE_MASTER_ALIAS = "dialbird_credential_master_alias"
+        private const val KEY_MISSING_ALIAS_LAUNCHES = "dialbird_credential_missing_alias_launches"
+        private const val MAX_MISSING_ALIAS_LAUNCHES = 3
+        private val missingAliasCountedThisProcess = java.util.concurrent.atomic.AtomicBoolean(false)
 
         @Volatile
         private var lastInitFailure: Exception? = null

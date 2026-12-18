@@ -116,6 +116,15 @@ class CoreModelCommonTest {
         assertTrue(SourceGroupFilter.shouldInclude("SPORTS", keys))
         assertFalse(SourceGroupFilter.shouldInclude("Movies", keys))
 
+        // M27: Large providers (>500 groups) must round-trip without silent truncation.
+        val largeGroups = (1..650).map { "Group $it" }
+        val encodedLarge = SourceGroupFilter.encodeAllowedGroups(largeGroups)
+        val parsedLargeKeys = SourceGroupFilter.parseAllowedKeys(encodedLarge)
+        val parsedLargeDisplay = SourceGroupFilter.parseDisplayGroups(encodedLarge)
+        assertEquals(650, parsedLargeKeys.size)
+        assertEquals(650, parsedLargeDisplay.size)
+        assertTrue(SourceGroupFilter.shouldInclude("Group 650", parsedLargeKeys))
+
         assertTrue(SourceGroupFilter.isUngrouped(""))
         assertTrue(SourceGroupFilter.isUngrouped("   "))
         assertTrue(SourceGroupFilter.isUngrouped(SourceGroupFilter.UNGROUPED_LABEL))

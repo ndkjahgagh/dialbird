@@ -122,8 +122,8 @@ class V320HardeningAndFeaturesTest {
         }
         startedValidation.await()
         abortedJob.cancel()
-        holdValidation.complete(Unit)
         abortedJob.join()
+        holdValidation.complete(Unit)
         assertFalse(committedOnCancelledValidation)
     }
 
