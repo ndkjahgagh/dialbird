@@ -19,6 +19,7 @@ import com.dialbird.app.plex.PlexEndpointRacer
 import com.dialbird.app.plex.PlexExternalSubtitle
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.vm.core.PlexPlatform
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -64,6 +65,7 @@ class Wave3BRemediationTest {
 
     private class RecordingPlexPlatform : PlexPlatform {
         val watchNextCalls = CopyOnWriteArrayList<Pair<Int, String>>()
+        @Volatile var clearedDeferred: CompletableDeferred<Unit>? = null
         override fun platformName(): String = "JVM"
         override fun clearPlexArtworkAuth() = Unit
         override fun setPlexArtworkAuth(origin: ParsedHttpUrl, token: String) = Unit
@@ -71,6 +73,7 @@ class Wave3BRemediationTest {
         override fun elapsedRealtime(): Long = System.currentTimeMillis()
         override fun publishWatchNext(items: List<PlexMediaItem>, plexConfig: PlexConfig, activeBaseUrl: String) {
             watchNextCalls += items.size to activeBaseUrl
+            if (items.isEmpty()) clearedDeferred?.complete(Unit)
         }
     }
 
@@ -288,9 +291,12 @@ class Wave3BRemediationTest {
                 store.uiState.first { it.plex.isConfigured }
             }
             platform.watchNextCalls.clear()
+            val cleared = CompletableDeferred<Unit>()
+            platform.clearedDeferred = cleared
             store.plexController.disconnectPlex()
             withTimeout(5_000) {
                 store.uiState.first { !it.plex.isConfigured }
+                cleared.await()
             }
             assertTrue(
                 "disconnectPlex must clear Watch Next with empty list",

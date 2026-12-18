@@ -143,6 +143,21 @@ class SyncRepository(
     private val xtreamClient = XtreamClient(httpClient)
     private val hdHomeRunClient = HdHomeRunClient(httpClient)
     private val dispatcharrClient = DispatcharrClient(httpClient)
+    private val playlistIngest = SourcePlaylistIngest(
+        db = db,
+        secretProvider = secretProvider,
+        httpClient = httpClient,
+        localDocumentOpener = localDocumentOpener,
+        xtreamClient = xtreamClient,
+        hdHomeRunClient = hdHomeRunClient,
+        dispatcharrClient = dispatcharrClient,
+        guidePublications = guidePublications,
+        msg = { key, fallback -> msg(key, fallback) },
+        pluralMsg = { key, count, fallback -> pluralMsg(key, count, fallback) },
+        persistStreamStorageKeyPreCommit = ::persistStreamStorageKeyPreCommit,
+        remapChannelIdsLocked = ::remapChannelIdsLocked,
+        retryTransient = { maxRetries, block -> retryOnTransientStreamAbort(maxRetries = maxRetries) { block() } },
+    )
 
     private suspend fun <T> retryOnTransientStreamAbort(
         maxRetries: Int = 2,
@@ -1122,591 +1137,45 @@ class SyncRepository(
 
         return runCatching {
             val sType = SourceType.fromString(source.sourceType)
-            val discoveredEpgUrls = mutableListOf<String>()
             val configuredMax = (secrets.configuredMaxConnections ?: source.maxConnections).coerceIn(1, ProviderQuota.DEVICE_LIMIT)
-            var effectiveMaxConn = configuredMax
-            var accountExpiry = source.accountExpiryEpochSec
-            var newPlaylistEtag = source.playlistEtag
-            var newPlaylistLastMod = source.playlistLastModified
-            var newServerTz = source.serverTimezone
-            var preferredXtreamDnsIndex = 0
-            var visibleCount = source.lastSyncChannelCount
-            var replayWarning = ""
-            var inlineGuideOutcome: EpgSyncOutcome? = null
             val primaryMapper = SmartChannelMapper.streamingMapper(source, nowSec, marketPrefs)
             val originalMapper = SmartChannelMapper.streamingMapper(
-                source.copy(classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name), nowSec, marketPrefs)
-            var sawVisible = false
-            var rawCount = 0
-            var freshCatalog = true
-            var fallbackNotice = ""
+                source.copy(classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name),
+                nowSec,
+                marketPrefs,
+            )
             val resolvedPrevSourceCount = previousSourceCount ?: db.channelDao().countForSource(source.id)
             val allowedGroupKeys = SourceGroupFilter.parseAllowedKeys(source.includedGroupsJson)
-            fun guardEmptyCatalogOverwrite() {
-                // D-H1: Never wipe a previously populated source when provider returns 0 channels.
-                if (resolvedPrevSourceCount > 0 && rawCount == 0) {
-                    throw IOException(msg(SyncStringKey.ERR_INVALID_PLAYLIST, "Invalid playlist. Existing catalog retained."))
-                }
+            val ingestCtx = PlaylistIngestContext(
+                source = source,
+                secrets = secrets,
+                ua = ua,
+                stagingId = stagingId,
+                configuredMax = configuredMax,
+                resolvedPrevSourceCount = resolvedPrevSourceCount,
+                allowedGroupKeys = allowedGroupKeys,
+                primaryMapper = primaryMapper,
+                originalMapper = originalMapper,
+                prefetchedDispatcharrPlaylist = prefetchedDispatcharrPlaylist,
+                db = db,
+                msg = { key, fallback -> msg(key, fallback) },
+                pluralMsg = { key, count, fallback -> pluralMsg(key, count, fallback) },
+            )
+            val outcome = when (sType) {
+                SourceType.XTREAM -> playlistIngest.syncXtream(ingestCtx)
+                SourceType.STALKER -> playlistIngest.syncStalker(ingestCtx)
+                SourceType.M3U_PLAYLIST -> playlistIngest.syncM3u(ingestCtx)
+                SourceType.DISPATCHARR -> playlistIngest.syncDispatcharr(ingestCtx)
+                SourceType.HDHOMERUN -> playlistIngest.syncHdHomeRun(ingestCtx)
             }
-            fun mapChannel(candidate: MappedChannelCandidate): ChannelEntity? {
-                if (!SourceGroupFilter.shouldInclude(candidate.rawGroup, allowedGroupKeys)) return null
-                rawCount++
-                val row = primaryMapper(candidate)
-                return row ?: if (!sawVisible && source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name)
-                    originalMapper(candidate)?.copy(visibility = "import_fallback") else null
-            }
-            suspend fun finishGroups(visible: Int): Int {
-                if (visible > 0) {
-                    db.channelDao().discardStagingFallback(stagingId)
-                    return visible
-                }
-                val count = db.channelDao().keepStagingOriginalGroups(stagingId)
-                // Only treat zero-channel outcomes as a sync warning; graceful fallback to original groups is informational, not an error.
-                fallbackNotice = when {
-                    count > 0 -> ""
-                    rawCount > 0 -> pluralMsg(SyncStringKey.PLURAL_READ_ENTRIES_NONE_SHOWN, rawCount, "Read $rawCount live entries. None could be shown.")
-                    else -> ""
-                }
-                return count
-            }
-            val authenticated: suspend (XtreamAccountInfo) -> Unit = { account ->
-                val allowed = account.maxConnections.coerceIn(1, ProviderQuota.DEVICE_LIMIT)
-                db.playlistSourceDao().saveVerifiedLimit(source.id, allowed, minOf(configuredMax, allowed))
-            }
-
-            when (sType) {
-                SourceType.XTREAM -> {
-                    val batch = ArrayList<ChannelStagingEntity>(500)
-                    val seenIds = HashSet<String>()
-                    var vis = 0
-                    suspend fun acceptXtreamCandidate(cand: MappedChannelCandidate) {
-                        val ent = mapChannel(cand)
-                        if (ent != null && seenIds.add(ent.channelId)) {
-                            if (ent.visibility == "visible") {
-                                sawVisible = true
-                                vis++
-                            }
-                            batch.add(ent.toStaging(stagingId))
-                            if (batch.size >= 500) {
-                                db.channelDao().insertStagingBatch(batch)
-                                batch.clear()
-                            }
-                        }
-                    }
-                    suspend fun ingestXtreamAttempt(backupDnsIndex: Int): XtreamStreamingStats {
-                        batch.clear()
-                        seenIds.clear()
-                        vis = 0
-                        sawVisible = false
-                        rawCount = 0
-                        fallbackNotice = ""
-                        try {
-                            db.channelDao().deleteStagingBySource(stagingId)
-                            val stats = xtreamClient.fetchXtreamSourceStreamingAtDnsIndexAsync(
-                                sourceId = source.id,
-                                secrets = secrets,
-                                userAgent = ua,
-                                includeSportsReplayVod = source.includeSportsReplayVod,
-                                backupDnsIndex = backupDnsIndex,
-                                onAuthenticated = authenticated,
-                                onLiveCandidate = ::acceptXtreamCandidate,
-                            )
-                            if (batch.isNotEmpty()) {
-                                db.channelDao().insertStagingBatch(batch)
-                                batch.clear()
-                            }
-                            return db.runWithDeferredFtsRebuild(deferChannelsFts = true) {
-                                guardEmptyCatalogOverwrite()
-                                vis = finishGroups(vis)
-                                val xtreamRemap = if (resolvedPrevSourceCount > 0) {
-                                    ChannelIdRemapper.computeRemapByStreamRef(db, source.id, seenIds)
-                                } else {
-                                    emptyMap()
-                                }
-                                db.channelDao().commitStagingChannels(stagingId, source.id)
-                                db.playlistSourceDao().saveProvisionalCounts(source.id, rawCount, vis)
-                                remapChannelIdsLocked(xtreamRemap)
-                                if (!stats.replayRefreshFailed) {
-                                    db.sportsReplayDao().replaceSourceReplays(source.id, stats.sportsReplays)
-                                }
-                                stats
-                            }
-                        } catch (e: Exception) {
-                            batch.clear()
-                            runCatching { withContext(NonCancellable) { db.channelDao().deleteStagingBySource(stagingId) } }
-                            throw e
-                        }
-                    }
-                    var usedXtreamDnsIndex = 0
-                    val xtreamCandidates = StreamUrlResolver.resolveXtreamBaseCandidates(secrets)
-                    val fetchStats = try {
-                        retryOnTransientStreamAbort { ingestXtreamAttempt(backupDnsIndex = 0) }
-                    } catch (primaryErr: Exception) {
-                        if (primaryErr is CancellationException) throw primaryErr
-                        if (xtreamCandidates.size <= 1) {
-                            throw primaryErr
-                        }
-                        var succeededStats: XtreamStreamingStats? = null
-                        var lastBackupErr: Exception = primaryErr
-                        for (idx in 1 until xtreamCandidates.size) {
-                            try {
-                                succeededStats = retryOnTransientStreamAbort(maxRetries = 1) { ingestXtreamAttempt(backupDnsIndex = idx) }
-                                usedXtreamDnsIndex = idx
-                                break
-                            } catch (e: Exception) {
-                                if (e is CancellationException) throw e
-                                lastBackupErr = e
-                            }
-                        }
-                        succeededStats ?: throw lastBackupErr
-                    }
-                    preferredXtreamDnsIndex = usedXtreamDnsIndex
-                    val latestXtreamSecrets = secretProvider.getSecrets(source.id)
-                    if (latestXtreamSecrets.configuredMaxConnections == null) {
-                        secretProvider.setSecrets(source.id, latestXtreamSecrets.copy(configuredMaxConnections = configuredMax))
-                    }
-                    effectiveMaxConn = minOf(configuredMax, fetchStats.accountInfo.maxConnections.coerceIn(1, ProviderQuota.DEVICE_LIMIT))
-                    accountExpiry = fetchStats.accountInfo.expiryEpochSec
-                    newServerTz = fetchStats.accountInfo.serverTimezone
-                    visibleCount = vis
-                    if (fetchStats.replayRefreshFailed) {
-                        replayWarning = msg(SyncStringKey.ERR_REPLAY_INCOMPLETE, "Replay refresh incomplete. Existing replays retained.")
-                    }
-                }
-
-                SourceType.STALKER -> {
-                    val stalkerKeyRotated = secrets.streamStorageKey.isBlank()
-                    val secured = if (stalkerKeyRotated) {
-                        secrets.copy(streamStorageKey = StreamFieldCipher.newKey())
-                    } else secrets
-                    val cipher = StreamFieldCipher(secured.streamStorageKey)
-                    val portal = StalkerPortal(secured, ua, httpClient).connectAsync()
-                    val batch = ArrayList<ChannelStagingEntity>(500)
-                    val epgIds = mutableMapOf<String, String>()
-                    val seen = HashSet<String>()
-                    visibleCount = 0
-                    try {
-                        db.channelDao().deleteStagingBySource(stagingId)
-                        portal.channelsAsync { candidate, command ->
-                            SyncRequests.checkActive()
-                            val channel = mapChannel(candidate)
-                            if (channel != null && seen.add(channel.channelId)) {
-                                epgIds[candidate.streamRef.removePrefix("stalker:")] = channel.tvgId
-                                if (channel.visibility == "visible") {
-                                    sawVisible = true
-                                    visibleCount++
-                                }
-                                batch += channel.copy(streamRef = cipher.seal(command)).toStaging(stagingId)
-                                if (batch.size == 500) {
-                                    db.channelDao().insertStagingBatch(batch)
-                                    batch.clear()
-                                }
-                            }
-                        }
-                        if (batch.isNotEmpty()) {
-                            db.channelDao().insertStagingBatch(batch)
-                            batch.clear()
-                        }
-                        db.runWithDeferredFtsRebuild(deferChannelsFts = true) {
-                            guardEmptyCatalogOverwrite()
-                            visibleCount = finishGroups(visibleCount)
-                            // Stage 2: Durably persist streamStorageKey BEFORE committing live rows so published
-                            // sealed rows can never outlive an unpersisted key, while failed fetches never mutate Keystore.
-                            persistStreamStorageKeyPreCommit(
-                                sourceId = source.id,
-                                initialKey = secrets.streamStorageKey,
-                                targetKey = secured.streamStorageKey,
-                                keyRotated = stalkerKeyRotated,
-                            )
-                            db.channelDao().commitStagingChannels(stagingId, source.id)
-                            db.playlistSourceDao().saveProvisionalCounts(source.id, rawCount, visibleCount)
-                        }
-                    } catch (e: Exception) {
-                        batch.clear()
-                        runCatching { withContext(NonCancellable) { db.channelDao().deleteStagingBySource(stagingId) } }
-                        throw e
-                    }
-                    try {
-                        val replays = if (source.includeSportsReplayVod) portal.sportsReplaysAsync(source.id, cipher::seal) else emptyList()
-                        db.sportsReplayDao().replaceSourceReplays(source.id, replays)
-                    } catch (e: IOException) {
-                        replayWarning = msg(SyncStringKey.ERR_PORTAL_REPLAYS_UNAVAILABLE, "Portal replay catalog unavailable. Existing sports replays retained.")
-                    }
-                    if (secured.epgUrl.isBlank()) {
-                        inlineGuideOutcome = EpgSyncCoordinator.syncStalkerInlineGuideLocked(
-                            db = db,
-                            source = source,
-                            portal = portal,
-                            epgIds = epgIds,
-                            onPublished = { guidePublications.update { it + 1 } },
-                            unavailableMessage = {
-                                msg(
-                                    SyncStringKey.ERR_PORTAL_GUIDE_UNAVAILABLE,
-                                    "Portal guide unavailable. You can add an XMLTV URL.",
-                                )
-                            },
-                        )
-                    }
-                }
-
-                SourceType.M3U_PLAYLIST -> {
-                    val url = secrets.playlistUrl.trim()
-                    require(url.isNotEmpty()) { msg(SyncStringKey.ERR_PLAYLIST_URL_BLANK, "Playlist URL is blank") }
-                    val hasExistingChannels = resolvedPrevSourceCount > 0
-                    val keyRotated = secrets.streamStorageKey.isBlank()
-                    val storedSecrets = if (keyRotated) {
-                        secrets.copy(streamStorageKey = StreamFieldCipher.newKey())
-                    } else secrets
-                    val allowLanM3u = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.M3U_PLAYLIST, storedSecrets)
-                    val cipher = StreamFieldCipher(storedSecrets.streamStorageKey)
-                    val tokenContext = StreamUrlResolver.buildRedactionContext(source.id, storedSecrets)
-                    suspend fun parseAndCommit(stream: BufferedSource): Pair<M3uStreamStats, Int> {
-                        val storage = M3uChannelStorage(db.channelDao().storedIdentities(source.id), storedSecrets)
-                        val batch = ArrayList<ChannelStagingEntity>(500)
-                        val seenIds = HashSet<String>()
-                        var visible = 0
-                        rawCount = 0
-                        sawVisible = false
-                        fallbackNotice = ""
-                        try {
-                            db.channelDao().deleteStagingBySource(stagingId)
-                            val stats = M3uStreamParser.parseStreamingAsync(
-                                stream,
-                                tokenContext,
-                                includeSportsReplayVod = source.includeSportsReplayVod,
-                                allowPrivateLan = allowLanM3u,
-                            ) { candidate ->
-                                val mapped = mapChannel(candidate)
-                                if (mapped != null && seenIds.add(mapped.channelId)) {
-                                    val row = storage.prepare(mapped)
-                                    if (row.visibility == "visible") {
-                                        sawVisible = true
-                                        visible++
-                                    }
-                                    batch.add(row.toStaging(stagingId))
-                                    if (batch.size >= 500) {
-                                        db.channelDao().insertStagingBatch(batch)
-                                        batch.clear()
-                                    }
-                                }
-                            }
-                            if (stats.truncated) throw IOException(msg(SyncStringKey.ERR_PLAYLIST_CATALOG_LIMIT, "Playlist exceeds the catalog limit. Existing channels retained."))
-                            if (batch.isNotEmpty()) {
-                                db.channelDao().insertStagingBatch(batch)
-                                batch.clear()
-                            }
-                            return db.runWithDeferredFtsRebuild(deferChannelsFts = true) {
-                                guardEmptyCatalogOverwrite()
-                                visible = finishGroups(visible)
-                                if ((stats.parsedCount == 0 && stats.discoveredReplays.isEmpty() && !stats.validHeader) ||
-                                    (hasExistingChannels && stats.parsedCount == 0 && stats.discoveredReplays.isEmpty())
-                                ) {
-                                    throw IOException(msg(SyncStringKey.ERR_INVALID_PLAYLIST, "Invalid playlist. Existing catalog retained."))
-                                }
-                                val replays = stats.discoveredReplays.map { it.copy(streamRef = cipher.seal(it.streamRef)) }
-                                // Stage 2: Durably persist streamStorageKey BEFORE atomic Room commit so published
-                                // sealed rows never reference a lost key (while failed fetches/parses never mutate Keystore).
-                                persistStreamStorageKeyPreCommit(
-                                    sourceId = source.id,
-                                    initialKey = secrets.streamStorageKey,
-                                    targetKey = storedSecrets.streamStorageKey,
-                                    keyRotated = keyRotated,
-                                )
-                                db.channelDao().commitStagingChannels(stagingId, source.id)
-                                db.playlistSourceDao().saveProvisionalCounts(source.id, rawCount, visible)
-                                db.sportsReplayDao().replaceSourceReplays(source.id, replays)
-                                stats to visible
-                            }
-                        } catch (e: Exception) {
-                            batch.clear()
-                            runCatching { withContext(NonCancellable) { db.channelDao().deleteStagingBySource(stagingId) } }
-                            throw e
-                        }
-                    }
-                    val result = if (isLocalPlaylistDocument(url)) {
-                        val opener = localDocumentOpener?.takeIf { it.handles(url) }
-                            ?: throw IOException(msg(SyncStringKey.ERR_LOCAL_DOC_UNAVAILABLE, "Local document access unavailable"))
-                        require(opener.hasPersistedReadPermission(url)) {
-                            msg(SyncStringKey.ERR_SELECT_DOC_AGAIN, "Select the playlist document again to grant read access")
-                        }
-                        newPlaylistEtag = ""
-                        newPlaylistLastMod = ""
-                        opener.openBufferedSource(url)?.use { parseAndCommit(it) } ?: throw IOException(msg(SyncStringKey.ERR_PLAYLIST_DOC_UNAVAILABLE, "Playlist document unavailable"))
-                    } else {
-                        // Legacy, key-rotated, or undecryptable rows (channels or replays) must be re-read and re-encrypted even if ETag is unchanged.
-                        val sampleRef = if (hasExistingChannels && !keyRotated) db.channelDao().sampleSealedStreamRef(source.id) else null
-                        val keyMatchesRows = sampleRef == null || runCatching {
-                            cipher.open(sampleRef, allowLegacyV1WithoutAad = true)
-                        }.isSuccess
-                        val sampleReplayRef = if (hasExistingChannels && !keyRotated && keyMatchesRows) {
-                            db.sportsReplayDao().sampleSealedStreamRef(source.id)
-                        } else {
-                            null
-                        }
-                        val replaysKeyMatch = sampleReplayRef == null || runCatching {
-                            cipher.open(sampleReplayRef, allowLegacyV1WithoutAad = true)
-                        }.isSuccess
-                        fun hasUnexpandableField(raw: String): Boolean {
-                            if (raw.isEmpty()) return false
-                            val plain = runCatching {
-                                cipher.open(raw, allowLegacyPlaintext = true, allowLegacyV1WithoutAad = true)
-                            }.getOrNull() ?: return false
-                            return StreamUrlResolver.hasUnexpandablePlaceholder(plain, storedSecrets)
-                        }
-                        val canCheckPlaceholders = hasExistingChannels && !keyRotated && keyMatchesRows && replaysKeyMatch &&
-                            (source.playlistEtag.isNotBlank() || source.playlistLastModified.isNotBlank()) &&
-                            !db.channelDao().needsStreamProtection(source.id) &&
-                            !db.sportsReplayDao().needsStreamProtection(source.id)
-                        val hasLegacyPlaceholder = canCheckPlaceholders &&
-                            db.channelDao().storedChannelRefs(source.id).any { refs ->
-                                hasUnexpandableField(refs.streamRef) ||
-                                    hasUnexpandableField(refs.catchupSource) ||
-                                    hasUnexpandableField(refs.drmLicenseRef)
-                            }
-                        val canUseCache = canCheckPlaceholders && !hasLegacyPlaceholder
-                        retryOnTransientStreamAbort {
-                            when (val response = httpClient.openStreamConditionalBufferedAsync(url, ua,
-                                StreamUrlResolver.safeCustomHeadersForUrl(url, storedSecrets),
-                                etag = if (canUseCache) source.playlistEtag else "",
-                                lastModified = if (canUseCache) source.playlistLastModified else "",
-                                longGuideImport = true,
-                                allowPrivateLan = allowLanM3u)) {
-                                ConditionalBufferedResult.NotModified -> null
-                                is ConditionalBufferedResult.Modified -> {
-                                    val committed = response.response.use { parseAndCommit(it.source) }
-                                    newPlaylistEtag = response.etag
-                                    newPlaylistLastMod = response.lastModified
-                                    committed
-                                }
-                            }
-                        }
-                    }
-                    if (result == null) {
-                        freshCatalog = false
-                        discoveredEpgUrls.addAll(
-                            storedSecrets.discoveredEpgUrls.filter {
-                                if (allowLanM3u) StreamUrlResolver.isSafeHttpUrl(it) else StreamUrlResolver.isPublicNonLanHttpUrl(it)
-                            }
-                        )
-                    } else {
-                        val (stats, visible) = result
-                        if (stats.insecureLiveEntries > 0 && StreamUrlResolver.isStrictHttpsCredentialsEnabled()) replayWarning = pluralMsg(
-                            SyncStringKey.PLURAL_INSECURE_LIVE_ENTRIES,
-                            stats.insecureLiveEntries,
-                            "Playback requires HTTPS for ${stats.insecureLiveEntries} credentialed channel addresses. Ask your provider for secure stream URLs.",
-                        )
-                        visibleCount = visible
-                        discoveredEpgUrls.addAll(stats.discoveredEpgUrls)
-                        val safeUrls = discoveredEpgUrls.filter {
-                            if (allowLanM3u) StreamUrlResolver.isSafeHttpUrl(it) else StreamUrlResolver.isPublicNonLanHttpUrl(it)
-                        }.distinct().take(4)
-                        val latestM3uPost = secretProvider.getSecrets(source.id)
-                        if (safeUrls != latestM3uPost.discoveredEpgUrls) {
-                            secretProvider.setSecrets(
-                                source.id,
-                                latestM3uPost.copy(discoveredEpgUrls = safeUrls),
-                            )
-                        }
-                    }
-                }
-
-                SourceType.DISPATCHARR -> {
-                    // Dispatcharr is the single source of truth: no group filter, no smart mapper, no fallback.
-                    val cfg = DispatcharrConfig.fromSecrets(secrets)
-                        ?: throw IOException(
-                            msg(SyncStringKey.ERR_DISPATCHARR_URL_INVALID, "The Dispatcharr server address is missing or invalid. Edit the source."),
-                        )
-                    val hasExistingChannels = resolvedPrevSourceCount > 0
-                    val keyRotated = secrets.streamStorageKey.isBlank()
-                    val storedSecrets = if (keyRotated) {
-                        secrets.copy(streamStorageKey = StreamFieldCipher.newKey())
-                    } else secrets
-                    val allowLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.DISPATCHARR, storedSecrets)
-                    val cipher = StreamFieldCipher(storedSecrets.streamStorageKey)
-                    val tokenContext = StreamUrlResolver.buildRedactionContext(source.id, storedSecrets)
-                    val bytes = prefetchedDispatcharrPlaylist ?: dispatcharrClient.fetchPlaylistBytesAsync(cfg, ua)
-                    val fp = DispatcharrIngest.fingerprint(cfg, bytes)
-                    val sampleRef = if (hasExistingChannels && !keyRotated) db.channelDao().sampleSealedStreamRef(source.id) else null
-                    val keyMatchesRows = sampleRef == null || runCatching { StreamFieldCipher.open(sampleRef, storedSecrets) }.isSuccess
-                    val canUseCache = hasExistingChannels && !keyRotated && keyMatchesRows &&
-                        fp == source.playlistEtag && !db.channelDao().needsStreamProtection(source.id)
-                    if (canUseCache) {
-                        freshCatalog = false
-                    } else {
-                        var vis = 0
-                        val batch = ArrayList<ChannelStagingEntity>(500)
-                        val seenIds = HashSet<String>()
-                        val newIdByTvgLower = HashMap<String, String>()
-                        val newIdByNum = HashMap<Int, String?>()
-                        // Parse, seal, and stage OUTSIDE runWithDeferredFtsRebuild so UI writes are not blocked (P1-45).
-                        try {
-                            db.channelDao().deleteStagingBySource(stagingId)
-                            val stats = DispatcharrIngest.parsePlaylistAsync(
-                                source = Buffer().write(bytes),
-                                cfg = cfg,
-                                redactionCtx = tokenContext,
-                                allowPrivateLan = allowLan,
-                            ) { cand ->
-                                SyncRequests.checkActive()
-                                rawCount++
-                                val ent = SmartChannelMapper.mapDispatcharrCandidate(source, cand)
-                                if (seenIds.add(ent.channelId)) {
-                                    if (!ent.tvgIdLower.startsWith("dialbird-name:") && ent.tvgIdLower !in newIdByTvgLower) {
-                                        newIdByTvgLower[ent.tvgIdLower] = ent.channelId
-                                    }
-                                    ent.channelNumber?.let { num ->
-                                        if (newIdByNum.containsKey(num)) newIdByNum[num] = null else newIdByNum[num] = ent.channelId
-                                    }
-                                    sawVisible = true
-                                    vis++
-                                    batch.add(
-                                        ent.copy(
-                                            streamRef = cipher.seal(ent.streamRef),
-                                            streamReferer = cipher.seal(ent.streamReferer),
-                                            catchupSource = cipher.seal(ent.catchupSource),
-                                            drmLicenseRef = cipher.seal(ent.drmLicenseRef),
-                                            streamHeadersRef = cipher.seal(ent.streamHeadersRef),
-                                        ).toStaging(stagingId),
-                                    )
-                                    if (batch.size >= 500) {
-                                        db.channelDao().insertStagingBatch(batch)
-                                        batch.clear()
-                                    }
-                                }
-                            }
-                            if (stats.truncated) {
-                                throw IOException(msg(SyncStringKey.ERR_PLAYLIST_CATALOG_LIMIT, "Playlist exceeds the catalog limit. Existing channels retained."))
-                            }
-                            if (batch.isNotEmpty()) {
-                                db.channelDao().insertStagingBatch(batch)
-                                batch.clear()
-                            }
-                            val emptyValidDispatcharrExport = stats.isGenuinelyEmptyValidExport
-                            if (!emptyValidDispatcharrExport &&
-                                ((stats.parsedCount == 0 && !stats.validHeader) || (hasExistingChannels && stats.parsedCount == 0))
-                            ) {
-                                throw IOException(msg(SyncStringKey.ERR_INVALID_PLAYLIST, "Invalid playlist. Existing catalog retained."))
-                            }
-                            db.runWithDeferredFtsRebuild(deferChannelsFts = true) {
-                                if (!emptyValidDispatcharrExport) {
-                                    guardEmptyCatalogOverwrite()
-                                }
-                                // Durably persist streamStorageKey BEFORE committing sealed rows (same contract as M3U).
-                                persistStreamStorageKeyPreCommit(
-                                    sourceId = source.id,
-                                    initialKey = secrets.streamStorageKey,
-                                    targetKey = storedSecrets.streamStorageKey,
-                                    keyRotated = keyRotated,
-                                )
-                                // Keep favorites/prefs when a channel's identity changes (e.g. auth mode switch) by
-                                // re-pointing them via tvg-id (Dispatcharr default: the channel number) or number.
-                                val dspRemap = if (hasExistingChannels) {
-                                    ChannelIdRemapper.computeRemapByTvgOrNumber(
-                                        db = db,
-                                        sourceId = source.id,
-                                        seenIds = seenIds,
-                                        newIdByTvgLower = newIdByTvgLower,
-                                        newIdByNum = newIdByNum,
-                                    )
-                                } else {
-                                    emptyMap()
-                                }
-                                db.channelDao().commitStagingChannels(stagingId, source.id)
-                                db.playlistSourceDao().saveProvisionalCounts(source.id, rawCount, vis)
-                                remapChannelIdsLocked(dspRemap)
-                                db.sportsReplayDao().replaceSourceReplays(source.id, emptyList())
-                            }
-                        } catch (e: Exception) {
-                            batch.clear()
-                            runCatching { withContext(NonCancellable) { db.channelDao().deleteStagingBySource(stagingId) } }
-                            throw e
-                        }
-                        visibleCount = vis
-                    }
-                    newPlaylistEtag = fp
-                    newPlaylistLastMod = ""
-                    // Discovery describes aggregate tuners, not account capacity. Only probe on demand.
-                    effectiveMaxConn = DispatcharrConnectionBudget.effective(secrets.configuredMaxConnections)
-                    if (source.providerConnectionLimit != null || source.maxConnections != effectiveMaxConn) {
-                        db.playlistSourceDao().clearVerifiedLimit(source.id, effectiveMaxConn)
-                    }
-                }
-
-                SourceType.HDHOMERUN -> {
-                    val host = hdHomeRunClient.normalizeBase(secrets.hdhomerunHost)
-                    require(host.isNotEmpty() && hdHomeRunClient.isValidLanBase(host)) {
-                        "HDHomeRun host must be a private LAN IP address or local hostname."
-                    }
-                    val lineup = hdHomeRunClient.fetchLineupAsync(host, ua)
-                    val batch = ArrayList<ChannelStagingEntity>(128)
-                    val seenIds = HashSet<String>()
-                    val newIdByTvgLower = HashMap<String, String>()
-                    val newIdByNum = HashMap<Int, String?>()
-                    var vis = 0
-                    // Map and stage OUTSIDE runWithDeferredFtsRebuild so UI writes are not blocked (P1-45).
-                    try {
-                        db.channelDao().deleteStagingBySource(stagingId)
-                        for (cand in lineup.candidates) {
-                            SyncRequests.checkActive()
-                            val ent = mapChannel(cand)
-                            if (ent != null && seenIds.add(ent.channelId)) {
-                                if (ent.tvgIdLower.isNotEmpty() && !ent.tvgIdLower.startsWith("dialbird-name:") && ent.tvgIdLower !in newIdByTvgLower) {
-                                    newIdByTvgLower[ent.tvgIdLower] = ent.channelId
-                                }
-                                ent.channelNumber?.let { num ->
-                                    if (newIdByNum.containsKey(num)) newIdByNum[num] = null else newIdByNum[num] = ent.channelId
-                                }
-                                if (ent.visibility == "visible") {
-                                    sawVisible = true
-                                    vis++
-                                }
-                                batch.add(ent.toStaging(stagingId))
-                                if (batch.size >= 500) {
-                                    db.channelDao().insertStagingBatch(ArrayList(batch))
-                                    batch.clear()
-                                }
-                            }
-                        }
-                        if (batch.isNotEmpty()) {
-                            db.channelDao().insertStagingBatch(batch)
-                            batch.clear()
-                        }
-                        db.runWithDeferredFtsRebuild(deferChannelsFts = true) {
-                            guardEmptyCatalogOverwrite()
-                            vis = finishGroups(vis)
-                            val hdhrRemap = if (resolvedPrevSourceCount > 0) {
-                                ChannelIdRemapper.computeRemapByTvgOrNumber(
-                                    db = db,
-                                    sourceId = source.id,
-                                    seenIds = seenIds,
-                                    newIdByTvgLower = newIdByTvgLower,
-                                    newIdByNum = newIdByNum,
-                                )
-                            } else {
-                                emptyMap()
-                            }
-                            db.channelDao().commitStagingChannels(stagingId, source.id)
-                            db.playlistSourceDao().saveProvisionalCounts(source.id, rawCount, vis)
-                            remapChannelIdsLocked(hdhrRemap)
-                            db.sportsReplayDao().replaceSourceReplays(source.id, emptyList())
-                        }
-                    } catch (e: Exception) {
-                        batch.clear()
-                        runCatching { withContext(NonCancellable) { db.channelDao().deleteStagingBySource(stagingId) } }
-                        throw e
-                    }
-                    val tunerLimit = lineup.info.tunerCount.coerceIn(1, ProviderQuota.DEVICE_LIMIT)
-                    db.playlistSourceDao().saveVerifiedLimit(source.id, tunerLimit, minOf(configuredMax, tunerLimit))
-                    effectiveMaxConn = minOf(configuredMax, tunerLimit)
-                    visibleCount = vis
-                }
-            }
-
+            var fallbackNotice = ingestCtx.fallbackNotice
+            val visibleCount = outcome.visibleCount
+            val freshCatalog = outcome.freshCatalog
             val savedReplayCount = db.sportsReplayDao().countReplaysForSource(source.id)
             if (freshCatalog && visibleCount == 0 && savedReplayCount == 0 && fallbackNotice.isEmpty()) {
                 fallbackNotice = msg(SyncStringKey.ERR_NO_LIVE_CHANNELS, "No live channels in this source.")
             }
-            val combinedPlaylistWarn = listOf(fallbackNotice, replayWarning).filter(String::isNotBlank).joinToString(" ")
+            val combinedPlaylistWarn = listOf(fallbackNotice, outcome.replayWarning).filter(String::isNotBlank).joinToString(" ")
             val playlistSyncSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
             effectiveGuideHealthStore.recordPlaylistSync(
                 sourceId = source.id,
@@ -1715,12 +1184,12 @@ class SyncRepository(
                 errorMessage = "",
             )
             val updatedSrc = source.copy(
-                maxConnections = effectiveMaxConn,
+                maxConnections = outcome.effectiveMaxConn,
                 providerConnectionLimit = source.providerConnectionLimit.takeUnless { sType == SourceType.DISPATCHARR },
-                accountExpiryEpochSec = accountExpiry,
-                playlistEtag = newPlaylistEtag,
-                playlistLastModified = newPlaylistLastMod,
-                serverTimezone = newServerTz,
+                accountExpiryEpochSec = outcome.accountExpiry,
+                playlistEtag = outcome.newPlaylistEtag,
+                playlistLastModified = outcome.newPlaylistLastMod,
+                serverTimezone = outcome.newServerTz,
             )
             if (freshCatalog) {
                 withContext(NonCancellable) {
@@ -1745,10 +1214,10 @@ class SyncRepository(
             PlaylistSyncInternalResult(
                 updatedSource = updatedSrc,
                 channelCount = visibleCount,
-                discoveredEpgUrls = discoveredEpgUrls,
+                discoveredEpgUrls = outcome.discoveredEpgUrls,
                 replayWarning = combinedPlaylistWarn,
-                inlineGuideOutcome = inlineGuideOutcome,
-                preferredXtreamDnsIndex = preferredXtreamDnsIndex,
+                inlineGuideOutcome = outcome.inlineGuideOutcome,
+                preferredXtreamDnsIndex = outcome.preferredXtreamDnsIndex,
             )
         }.getOrElse { exc ->
             withContext(NonCancellable) {
