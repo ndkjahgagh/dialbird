@@ -261,6 +261,10 @@ fun ParentPinDialog(store: DialbirdStore, create: Boolean, onDismiss: () -> Unit
                                     busy = false
                                     error = msg?.takeIf { it.isNotBlank() } ?: biometricUnavailableMsg
                                 },
+                                onCancelled = {
+                                    // H57: Always clear busy when user cancels biometric prompt so dialog stays interactive.
+                                    busy = false
+                                },
                             )
                         }
                         if (launched.isFailure) {

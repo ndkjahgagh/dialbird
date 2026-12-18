@@ -144,6 +144,9 @@ jobs:
           rm -rf ../apple/Frameworks/DialbirdCore.xcframework
           mkdir -p ../apple/Frameworks
           cp -R core-vm/build/XCFrameworks/debug/DialbirdCore.xcframework ../apple/Frameworks/
+          for fw in ../apple/Frameworks/DialbirdCore.xcframework/*/DialbirdCore.framework; do
+            cp ../apple/DialbirdCore/PrivacyInfo.xcprivacy "$fw/PrivacyInfo.xcprivacy"
+          done
 
       - name: Generate Xcode Project with XcodeGen
         working-directory: apple
@@ -326,6 +329,9 @@ jobs:
           rm -rf ../apple/Frameworks/DialbirdCore.xcframework
           mkdir -p ../apple/Frameworks
           cp -R core-vm/build/XCFrameworks/release/DialbirdCore.xcframework ../apple/Frameworks/
+          for fw in ../apple/Frameworks/DialbirdCore.xcframework/*/DialbirdCore.framework; do
+            cp ../apple/DialbirdCore/PrivacyInfo.xcprivacy "$fw/PrivacyInfo.xcprivacy"
+          done
 
       - name: Import Distribution Certificate and Provisioning Profiles
         env:

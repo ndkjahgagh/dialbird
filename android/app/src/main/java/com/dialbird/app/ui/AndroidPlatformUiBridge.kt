@@ -219,6 +219,7 @@ class AndroidPlatformUiBridge(
         onSuccess: () -> Unit,
         onKeyInvalidated: () -> Unit,
         onFailure: (String?) -> Unit,
+        onCancelled: () -> Unit,
     ) {
         val localized = AppLocaleContext.wrap(appContext)
         val unavailableMsg = localized.getString(R.string.parental_biometric_unavailable)
@@ -281,7 +282,10 @@ class AndroidPlatformUiBridge(
                                 val cancelled = errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
                                     errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
                                     errorCode == BiometricPrompt.ERROR_CANCELED
-                                if (!cancelled) {
+                                if (cancelled) {
+                                    // H57: Notify caller so ParentPinDialog clears busy state instead of freezing.
+                                    onCancelled()
+                                } else {
                                     onFailure(errString.toString().takeIf { it.isNotBlank() } ?: openFailedMsg)
                                 }
                             }

@@ -319,9 +319,33 @@ class AppleNativeReleaseTest(unittest.TestCase):
             '  DialbirdTopShelf:\n'
             '    sources:\n'
             '      - path: DialbirdTopShelf/Sources\n'
-            '      - path: DialbirdTopShelf/Resources/TopShelf.xcstrings\n',
+            '      - path: DialbirdTopShelf/Resources/TopShelf.xcstrings\n'
+            '      - path: DialbirdTopShelf/Resources/PrivacyInfo.xcprivacy\n',
             encoding="utf-8",
         )
+        # H46: Minimal valid PrivacyInfo.xcprivacy manifests for app, TopShelf, and DialbirdCore.
+        full_privacy = plistlib.dumps({
+            "NSPrivacyTracking": False,
+            "NSPrivacyTrackingDomains": [],
+            "NSPrivacyCollectedDataTypes": [],
+            "NSPrivacyAccessedAPITypes": [
+                {"NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategoryUserDefaults", "NSPrivacyAccessedAPITypeReasons": ["CA92.1"]},
+                {"NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategorySystemBootTime", "NSPrivacyAccessedAPITypeReasons": ["35F9.1"]},
+            ],
+        })
+        topshelf_privacy = plistlib.dumps({
+            "NSPrivacyTracking": False,
+            "NSPrivacyTrackingDomains": [],
+            "NSPrivacyCollectedDataTypes": [],
+            "NSPrivacyAccessedAPITypes": [
+                {"NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategoryUserDefaults", "NSPrivacyAccessedAPITypeReasons": ["CA92.1"]},
+            ],
+        })
+        (apple_root / "Dialbird/Resources/PrivacyInfo.xcprivacy").write_bytes(full_privacy)
+        (apple_root / "DialbirdTopShelf/Resources/PrivacyInfo.xcprivacy").write_bytes(topshelf_privacy)
+        core_privacy_dir = apple_root / "DialbirdCore"
+        core_privacy_dir.mkdir(parents=True, exist_ok=True)
+        (core_privacy_dir / "PrivacyInfo.xcprivacy").write_bytes(full_privacy)
         return apple_root
 
     def test_verify_static_checks_repo_and_rejects_regressions(self):
@@ -361,6 +385,16 @@ class AppleNativeReleaseTest(unittest.TestCase):
             })
         )
         verify_static(fixture)
+
+        # H46: Reject missing PrivacyInfo.xcprivacy manifest
+        app_privacy = fixture / "Dialbird/Resources/PrivacyInfo.xcprivacy"
+        saved_privacy = app_privacy.read_bytes()
+        app_privacy.unlink()
+        try:
+            with self.assertRaisesRegex(ValueError, "Missing required Apple privacy manifest"):
+                verify_static(fixture)
+        finally:
+            app_privacy.write_bytes(saved_privacy)
 
         # Reject missing Swift localization key
         (fixture / "Dialbird/Sources/Sample.swift").write_text('let x = loc("missing_key_xyz")\n', encoding="utf-8")

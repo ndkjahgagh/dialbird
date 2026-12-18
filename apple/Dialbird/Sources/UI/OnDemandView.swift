@@ -531,8 +531,11 @@ struct OnDemandView: View {
             .padding(.top, 10)
 
             ScrollView {
+                // H32: Show browseItems whenever a library is selected OR a search query is active.
+                let showBrowse = jf.selectedViewId != nil ||
+                    !jf.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 let rawItems: [JellyfinItem] = {
-                    if jf.selectedViewId == nil {
+                    if !showBrowse {
                         let base = deduplicateJellyfinItems(jf.resumeItems + jf.nextUpItems + jf.latestItems)
                         if st.personFilterQuery.isEmpty { return base }
                         return base.filter { item in
@@ -574,7 +577,7 @@ struct OnDemandView: View {
                     }
                     .padding(18)
 
-                    if jf.browseHasMore && jf.selectedViewId != nil {
+                    if jf.browseHasMore && showBrowse {
                         Button(model.loc("vod_load_more")) {
                             model.store.loadMoreJellyfinBrowseItems()
                         }

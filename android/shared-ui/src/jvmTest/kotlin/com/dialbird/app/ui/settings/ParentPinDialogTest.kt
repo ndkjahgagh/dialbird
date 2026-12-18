@@ -207,6 +207,7 @@ class ParentPinDialogTest {
             val bioUnavailableErr = runBlocking { getString(Res.string.parental_biometric_unavailable) }
             var launchCount = 0
             var pendingSuccess: (() -> Unit)? = null
+            var pendingCancelled: (() -> Unit)? = null
             var dismissals = 0
 
             val fakeBridge = object : PlatformUiBridge {
@@ -217,9 +218,11 @@ class ParentPinDialogTest {
                     onSuccess: () -> Unit,
                     onKeyInvalidated: () -> Unit,
                     onFailure: (String?) -> Unit,
+                    onCancelled: () -> Unit,
                 ) {
                     launchCount++
                     pendingSuccess = onSuccess
+                    pendingCancelled = onCancelled
                 }
             }
 
@@ -254,12 +257,22 @@ class ParentPinDialogTest {
             onNodeWithText(bioUnavailableErr).assertIsDisplayed()
             onNodeWithText(useBioLbl).assertIsEnabled()
 
+            // 1b. H57: Cancelling the biometric prompt must clear busy without showing an error so dialog stays interactive.
+            onNodeWithText(useBioLbl).performClick()
+            waitForIdle()
+            assertEquals(2, launchCount)
+            onNodeWithText(useBioLbl).assertIsNotEnabled()
+            runOnIdle { pendingCancelled?.invoke() }
+            waitForIdle()
+            onNodeWithText(useBioLbl).assertIsEnabled()
+            assertEquals(0, dismissals)
+
             // 2. Once foregrounded, biometric unlock succeeds and dismisses the dialog.
             runOnIdle { store.onForegroundStart() }
             waitForIdle()
             onNodeWithText(useBioLbl).performClick()
             waitForIdle()
-            assertEquals(2, launchCount)
+            assertEquals(3, launchCount)
             onNodeWithText(useBioLbl).assertIsNotEnabled()
 
             runOnIdle { pendingSuccess?.invoke() }

@@ -470,6 +470,31 @@ def verify_static(apple_root):
             f"Localizable.xcstrings is missing VmStringKey/VmPluralKey entries: {sorted(missing_vm_keys)}",
         )
 
+    # H46: Validate PrivacyInfo.xcprivacy manifests for app, TopShelf extension, and DialbirdCore framework.
+    if (apple_root / "Dialbird/Sources").is_dir() and (apple_root / "project.yml").is_file():
+        privacy_specs = [
+            (
+                apple_root / "Dialbird/Resources/PrivacyInfo.xcprivacy",
+                {"NSPrivacyAccessedAPICategoryUserDefaults", "NSPrivacyAccessedAPICategorySystemBootTime"},
+            ),
+            (
+                apple_root / "DialbirdTopShelf/Resources/PrivacyInfo.xcprivacy",
+                {"NSPrivacyAccessedAPICategoryUserDefaults"},
+            ),
+            (
+                apple_root / "DialbirdCore/PrivacyInfo.xcprivacy",
+                {"NSPrivacyAccessedAPICategoryUserDefaults", "NSPrivacyAccessedAPICategorySystemBootTime"},
+            ),
+        ]
+        for manifest_path, req_cats in privacy_specs:
+            require(manifest_path.is_file(), f"Missing required Apple privacy manifest: {manifest_path}")
+            plist = plistlib.loads(manifest_path.read_bytes())
+            require(plist.get("NSPrivacyTracking") is False, f"{manifest_path} must declare NSPrivacyTracking=false")
+            api_types = plist.get("NSPrivacyAccessedAPITypes") or []
+            declared = {entry.get("NSPrivacyAccessedAPIType") for entry in api_types if isinstance(entry, dict)}
+            missing_cats = sorted(req_cats - declared)
+            require(not missing_cats, f"{manifest_path} missing required API categories: {missing_cats}")
+
     return {
         "xcstrings_keys": len(strings),
         "topshelf_keys": len(topshelf_strings),

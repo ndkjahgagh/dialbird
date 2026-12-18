@@ -211,6 +211,7 @@ interface PlatformUiBridge {
         onSuccess: () -> Unit,
         onKeyInvalidated: () -> Unit,
         onFailure: (String?) -> Unit,
+        onCancelled: () -> Unit = {},
     ) {
         onFailure(null)
     }

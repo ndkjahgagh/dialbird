@@ -89,6 +89,7 @@ targets:
       - path: DialbirdTopShelf/Sources
       - path: Dialbird/Sources/Core/TopShelfDeepLink.swift
       - path: DialbirdTopShelf/Resources/TopShelf.xcstrings
+      - path: DialbirdTopShelf/Resources/PrivacyInfo.xcprivacy
     settings:
       base:
         PRODUCT_NAME: DialbirdTopShelf

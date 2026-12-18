@@ -92,3 +92,20 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 }
+
+// H46: Embed DialbirdCore PrivacyInfo.xcprivacy into every assembled XCFramework slice.
+tasks.matching {
+    it.name.startsWith("assembleDialbirdCore") && it.name.endsWith("XCFramework")
+}.configureEach {
+    val privacyManifest = rootProject.file("../apple/DialbirdCore/PrivacyInfo.xcprivacy")
+    val xcfRoot = layout.buildDirectory.dir("XCFrameworks")
+    doLast {
+        if (privacyManifest.isFile) {
+            xcfRoot.get().asFile.walkTopDown()
+                .filter { it.isDirectory && it.name == "DialbirdCore.framework" }
+                .forEach { fwDir ->
+                    privacyManifest.copyTo(fwDir.resolve("PrivacyInfo.xcprivacy"), overwrite = true)
+                }
+        }
+    }
+}
