@@ -66,8 +66,8 @@ object LanTvCloneClient : LanTvCloneClientBase() {
     /** Hex length of the visual Security Code from [formatVisualVerificationCode] (80 bits). */
     const val SAS_HEX_CHARS = 20
 
-    /** Minimum leading Security Code characters (32 bits) the user must type from the sharing TV. */
-    const val MIN_SAS_ENTRY_CHARS = 8
+    /** H01: Minimum leading Security Code characters (64 bits) the user must type from the sharing TV. */
+    const val MIN_SAS_ENTRY_CHARS = 16
     private val SAS_SEPARATORS = setOf('-', ':', '.', '·', '‐', '‑', '‒', '–', '—', '−')
     private val HEX_UPPER = "0123456789ABCDEF".toCharArray()
     internal const val MAX_RESPONSE_BYTES = ConfigBackupCodec.MAX_BACKUP_BYTES + 512 * 1024

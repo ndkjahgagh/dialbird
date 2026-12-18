@@ -328,7 +328,7 @@ fun TvCloneImportDialog(
                             }
                         },
                         label = { Text(stringResource(Res.string.tv_clone_sas_entry_label)) },
-                        placeholder = { Text("XXXX-XXXX") },
+                        placeholder = { Text("XXXX-XXXX-XXXX-XXXX") },
                         singleLine = true,
                         forceLtr = true,
                         enabled = !pulling,

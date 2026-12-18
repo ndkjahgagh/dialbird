@@ -66,7 +66,9 @@ struct OnboardingView: View {
     @State private var discoveredTvs: [DiscoveredCloneTv] = []
     @State private var selectedCloneTv: DiscoveredCloneTv?
     @State private var clonePin = ""
-    @State private var cloneFingerprint = ""
+    // H02: Keep probed TLS SHA-256 private; user must type the Security Code (SAS) shown on the sharing TV.
+    @State private var probedCloneFingerprint: String? = nil
+    @State private var cloneSasCode = ""
     @State private var cloneStatus = ""
     @State private var isWorking = false
 
@@ -532,7 +534,8 @@ struct OnboardingView: View {
                 ForEach(discoveredTvs, id: \.hostIp) { tv in
                     Button {
                         selectedCloneTv = tv
-                        cloneFingerprint = ""
+                        probedCloneFingerprint = nil
+                        cloneSasCode = ""
                         cloneStatus = ""
                     } label: {
                         DialbirdPill(
@@ -546,8 +549,13 @@ struct OnboardingView: View {
                 if let tv = selectedCloneTv {
                     TextField(model.loc("tv_clone_pin_label"), text: $clonePin)
                         .dialbirdTextFieldStyle()
-                    TextField(model.loc("tv_clone_fp_label"), text: $cloneFingerprint)
-                        .dialbirdTextFieldStyle()
+                    if probedCloneFingerprint != nil {
+                        Text(model.loc("tv_clone_sas_entry_label"))
+                            .font(DialbirdTheme.font(12, weight: .semibold))
+                            .foregroundStyle(theme.textMuted)
+                        TextField("XXXX-XXXX-XXXX-XXXX", text: $cloneSasCode)
+                            .dialbirdTextFieldStyle()
+                    }
                     Button(model.loc("tv_clone_import_btn")) {
                         pullClone(from: tv)
                     }
@@ -727,23 +735,36 @@ struct OnboardingView: View {
     }
 
     private func pullClone(from tv: DiscoveredCloneTv) {
-        let trimmedFp = cloneFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPin = clonePin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let typedSas = cloneSasCode.trimmingCharacters(in: .whitespacesAndNewlines)
         isWorking = true
         Task {
             do {
-                if trimmedFp.isEmpty {
-                    let probed = try await model.store.probeLanCloneFingerprint(host: tv.hostIp, port: tv.port)
-                    cloneFingerprint = probed
+                guard let probed = probedCloneFingerprint, !probed.isEmpty else {
+                    let probedHex = try await model.store.probeLanCloneFingerprint(host: tv.hostIp, port: tv.port)
+                    probedCloneFingerprint = probedHex
+                    cloneSasCode = ""
                     cloneStatus = model.loc("onboarding_clone_confirm_fp")
                     isWorking = false
                     return
                 }
-                let msg = try await model.store.pullLanCloneAndImport(
+                let check = LanTvCloneClient.shared.checkTypedVerificationCode(
+                    certSha256ColonHex: probed,
+                    typed: typedSas
+                )
+                guard check == .match else {
+                    cloneStatus = check == .tooShort
+                        ? model.loc("tv_clone_sas_entry_label")
+                        : model.loc("tv_clone_err_mismatch")
+                    isWorking = false
+                    return
+                }
+                let msg = try await model.store.pullLanCloneAndImportVerified(
                     host: tv.hostIp,
                     port: tv.port,
                     pin: cleanPin,
-                    expectedFingerprintPrefix: trimmedFp
+                    expectedFingerprintPrefix: probed,
+                    typedVerificationCode: typedSas
                 )
                 cloneStatus = msg
             } catch {

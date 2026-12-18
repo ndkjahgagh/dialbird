@@ -2959,6 +2959,15 @@ class DialbirdStore(
         pin: String,
         expectedFingerprintPrefix: String,
     ): String = lan.pullLanCloneAndImport(host, port, pin, expectedFingerprintPrefix)
+
+    @Throws(Exception::class)
+    suspend fun pullLanCloneAndImportVerified(
+        host: String,
+        port: Int,
+        pin: String,
+        expectedFingerprintPrefix: String,
+        typedVerificationCode: String,
+    ): String = lan.pullLanCloneAndImport(host, port, pin, expectedFingerprintPrefix, typedVerificationCode)
     fun stopLanOnboarding() = lan.stopLanOnboarding()
 
     @Throws(Exception::class)

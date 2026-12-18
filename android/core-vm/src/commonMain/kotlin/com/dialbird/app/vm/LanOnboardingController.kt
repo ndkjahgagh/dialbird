@@ -282,10 +282,19 @@ class LanOnboardingController(
         port: Int,
         pin: String,
         expectedFingerprintPrefix: String,
+        typedVerificationCode: String? = null,
     ): String {
         val st = ui.value
         check(!ControllerAccessPolicy.isMutationBlocked(st) && !ParentalGate.effectiveRules(st.parent, st.activeProfile).restricted) {
             str(VmStringKey.PARENTAL_UNLOCK_BEFORE_EXPORT)
+        }
+        // H02: When a Security Code (SAS) is supplied (probed TV flow), enforce exact prefix match before
+        // releasing the pairing PIN to the network.
+        if (typedVerificationCode != null) {
+            val sasResult = LanTvCloneClient.checkTypedVerificationCode(expectedFingerprintPrefix, typedVerificationCode)
+            require(sasResult == com.dialbird.app.data.config.SasEntryResult.MATCH) {
+                str(VmStringKey.TV_CLONE_ERR_MISMATCH)
+            }
         }
         val rawJson = try {
             withContext(ioDispatcher) {

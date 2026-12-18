@@ -225,6 +225,22 @@ class LanOnboardingControllerTest {
         e.parent.cancel()
     }
 
+    @Test fun pullRejectsMismatchedOrShortSasCodeBeforeNetwork() = runTest(dispatcher) {
+        val e = env()
+        val certHex = (0 until 32).joinToString(":") { "%02X".format(it) }
+        val fullSas = com.dialbird.app.data.config.LanTvCloneClient.formatVisualVerificationCode(certHex)
+        try {
+            e.c.pullLanCloneAndImport("10.0.0.3", 8443, "123456", certHex, typedVerificationCode = "0000-0000-0000-0000")
+            fail("expected IllegalArgumentException for mismatched SAS")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+        assertTrue(e.platform.pullArgs.isEmpty())
+        assertEquals("imported", e.c.pullLanCloneAndImport("10.0.0.3", 8443, "123456", certHex, typedVerificationCode = fullSas))
+        assertEquals(1, e.platform.pullArgs.size)
+        e.parent.cancel()
+    }
+
     @Test fun pullWhileRestrictedThrowsBeforeNetwork() = runTest(dispatcher) {
         val e = env(MainUiState(parent = restricted))
         try {

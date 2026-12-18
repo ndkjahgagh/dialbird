@@ -34,18 +34,21 @@ class CloneSecurityCodeEntryTest {
     }
 
     @Test
-    fun leadingEightCharsCaseInsensitiveIgnoringSpacesAndDashesMatches() {
-        val first8 = LanTvCloneClient.normalizeFingerprintHex(sharingTvDisplay(realCert)).take(8)
-        val typed = " " + first8.substring(0, 4).lowercase() + " - " + first8.substring(4) + " "
+    fun leadingSixteenCharsCaseInsensitiveIgnoringSpacesAndDashesMatches() {
+        val first16 = LanTvCloneClient.normalizeFingerprintHex(sharingTvDisplay(realCert)).take(16)
+        val typed = " " + first16.substring(0, 4).lowercase() + " - " + first16.substring(4, 8) +
+            " - " + first16.substring(8, 12).lowercase() + " - " + first16.substring(12) + " "
         assertEquals(SasEntryResult.MATCH, LanTvCloneClient.checkTypedVerificationCode(realCert, typed))
     }
 
     @Test
     fun fewerThanMinimumCharsIsTooShort() {
-        val first7 = LanTvCloneClient.normalizeFingerprintHex(sharingTvDisplay(realCert)).take(7)
-        assertEquals(SasEntryResult.TOO_SHORT, LanTvCloneClient.checkTypedVerificationCode(realCert, first7))
+        val first8 = LanTvCloneClient.normalizeFingerprintHex(sharingTvDisplay(realCert)).take(8)
+        assertEquals(SasEntryResult.TOO_SHORT, LanTvCloneClient.checkTypedVerificationCode(realCert, first8))
+        val first15 = LanTvCloneClient.normalizeFingerprintHex(sharingTvDisplay(realCert)).take(15)
+        assertEquals(SasEntryResult.TOO_SHORT, LanTvCloneClient.checkTypedVerificationCode(realCert, first15))
         assertEquals(SasEntryResult.TOO_SHORT, LanTvCloneClient.checkTypedVerificationCode(realCert, ""))
-        assertEquals(8, LanTvCloneClient.MIN_SAS_ENTRY_CHARS)
+        assertEquals(16, LanTvCloneClient.MIN_SAS_ENTRY_CHARS)
     }
 
     @Test
@@ -58,7 +61,7 @@ class CloneSecurityCodeEntryTest {
         assertEquals(SasEntryResult.MISMATCH, LanTvCloneClient.checkTypedVerificationCode(impostorCert, realShown))
         assertEquals(
             SasEntryResult.MISMATCH,
-            LanTvCloneClient.checkTypedVerificationCode(impostorCert, realShown.take(9)),
+            LanTvCloneClient.checkTypedVerificationCode(impostorCert, realShown.take(19)),
         )
     }
 
@@ -66,7 +69,7 @@ class CloneSecurityCodeEntryTest {
     fun nonPrefixOrOverlongEntryIsMismatch() {
         val norm = LanTvCloneClient.normalizeFingerprintHex(sharingTvDisplay(realCert))
         // Correct characters but not from the start of the code.
-        assertEquals(SasEntryResult.MISMATCH, LanTvCloneClient.checkTypedVerificationCode(realCert, norm.substring(1, 10)))
+        assertEquals(SasEntryResult.MISMATCH, LanTvCloneClient.checkTypedVerificationCode(realCert, norm.substring(1, 17)))
         // Longer than the 20-char code.
         assertEquals(SasEntryResult.MISMATCH, LanTvCloneClient.checkTypedVerificationCode(realCert, norm + "0"))
     }
