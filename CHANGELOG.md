@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [3.5.8] - 2026-12-18 (`versionCode 358`)
+
+Real-world multi-provider Xtream compatibility and GitHub-only release hygiene update across Android, Android TV, Windows Desktop (MSIX `3.5.8.0`), Linux/macOS Desktop (`3.5.8`), DVR Agent, and Apple (`3.5.8` / `358`).
+
+### Fixed & Improved
+- **Reseller Smart Paste & Multi-Mirror Import (`XtreamSetupParser`, `SourceEditorDialog`):** Added support for `Account:`, `User:`, `Login:`, asterisk-suffixed labels (`Username*:`, `Password*:`, `URL*:`), `Host/Url:`, `Private domain URL:` (with trailing parenthetical notes stripped safely), `Alternate private domain URL:`, `Alternate URL:`, numbered `LINK N:` mirrors, semicolon-delimited inline orders stopping cleanly at `Additional Information:`, and emoji-prefixed VPN-only vs. no-VPN mirror lists (automatically prioritizing non-VPN hosts ahead of VPN-only fallbacks). Populates both primary backup DNS and additional fallback mirrors on paste while keeping strict conflict, credential-bearing backup, unsafe-host, and mixed-scheme rejection intact.
+- **Duplicate Scheme Normalization (`StreamUrlResolver`):** Collapses repeated identical HTTP/HTTPS scheme prefixes (e.g., `https://https://...` → `https://`) across manual input, Smart Paste, and mirror normalization without altering mixed schemes.
+- **Xtream Transient Radio-Only Edge Retry (`XtreamClient`):** Buffers up to 500 initial `radio_streams`-only rows during `get_live_streams` (zero extra RAM on normal TV lineups) and retries once if a provider with `>= 20` live categories transiently returns only radio streams on a cold edge cache.
+- **GitHub-Only Release Channel Hygiene:** Switched remaining Dialbird-owned Windows LGPL release-channel and verifier references from GitLab to GitHub Releases.
+
+---
+
 ## [3.5.7] - 2026-12-18 (`versionCode 357`)
 
 Full multi-phase security, stability, performance, parity, and compliance overhaul across Android, Android TV, Windows Desktop (MSIX `3.5.7.0`), Linux/macOS Desktop (`3.5.7`), DVR Agent, and Apple (`3.5.7` / `357`), remediating all 4 Critical blockers, all 12 deployment blockers, all 58 High findings, and Phases 2–3 Medium hardening & optimization workstreams across the codebase.

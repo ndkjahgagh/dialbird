@@ -494,8 +494,8 @@ fun SourceEditorDialog(
                                     xtreamBase = setup.server
                                     xtreamUser = setup.username
                                     xtreamPass = setup.password
-                                    xtreamMirrors = setup.backup
                                     xtreamBackup = setup.backup
+                                    xtreamMirrors = formatXtreamMirrorInputs(setup.backup, setup.fallbacks)
                                     xtreamMirrorsEditedByUser = false
                                     if (isTvEditor) runCatching { xtreamServerFocus.requestFocus() }
                                 }

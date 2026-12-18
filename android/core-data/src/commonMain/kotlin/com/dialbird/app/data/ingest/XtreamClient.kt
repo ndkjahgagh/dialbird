@@ -149,21 +149,97 @@ class XtreamClient(
             parseCategoriesMap(resp.source)
         }
 
-        val liveCount = httpClient.openStreamBufferedAsync(
-            url = "$apiBase?$authQs&action=get_live_streams",
-            userAgent = effectiveUa,
-            longCatalogImport = true,
-            allowPrivateLan = allowLan,
-        ).use { resp ->
-            val preferredExt = pickPreferredLiveExtension(accountInfo.allowedOutputFormats)
-            parseLiveStreamsStreamingAsync(
-                source = resp.source,
-                categoriesById = liveCats,
-                maxEntries = maxEntries,
-                liveExtension = preferredExt,
-                lanOrigin = lanPin,
-                onCandidate = onLiveCandidate,
-            )
+        val preferredExt = pickPreferredLiveExtension(accountInfo.allowedOutputFormats)
+        val liveUrl = "$apiBase?$authQs&action=get_live_streams"
+        suspend fun fetchLiveBatch(emit: suspend (MappedChannelCandidate, Boolean) -> Unit): Pair<Int, Int> =
+            httpClient.openStreamBufferedAsync(
+                url = liveUrl,
+                userAgent = effectiveUa,
+                longCatalogImport = true,
+                allowPrivateLan = allowLan,
+            ).use { resp ->
+                parseLiveItemsStreamingAsync(
+                    source = resp.source,
+                    categoriesById = liveCats,
+                    maxEntries = maxEntries,
+                    liveExtension = preferredExt,
+                    lanOrigin = lanPin,
+                    onItem = emit,
+                )
+            }
+
+        // Some Xtream edge caches transiently return only the radio_streams slice on a cold request
+        // even when dozens of live TV categories exist. Buffer small radio-only prefixes (<= 500)
+        // so normal TV responses still stream with near-zero RAM, and retry once before emitting.
+        val radioBufferCap = 500
+        var sawNonRadio = false
+        val radioOnlyBuffer = ArrayList<MappedChannelCandidate>(64)
+        var emittedCount = 0
+        val (firstTotal, firstNonRadio) = fetchLiveBatch { cand, isRadio ->
+            if (!sawNonRadio && isRadio && radioOnlyBuffer.size < radioBufferCap) {
+                radioOnlyBuffer.add(cand)
+            } else {
+                if (!sawNonRadio) {
+                    sawNonRadio = true
+                    for (buffered in radioOnlyBuffer) {
+                        emittedCount++
+                        onLiveCandidate(buffered)
+                    }
+                    radioOnlyBuffer.clear()
+                }
+                emittedCount++
+                onLiveCandidate(cand)
+            }
+        }
+        val liveCount = if (firstNonRadio == 0 && firstTotal > 0 && radioOnlyBuffer.isNotEmpty() && !sawNonRadio && liveCats.size >= 20) {
+            kotlinx.coroutines.delay(300L)
+            var retrySawNonRadio = false
+            val retryRadioBuffer = ArrayList<MappedChannelCandidate>(64)
+            var retryEmitted = 0
+            val retryOutcome = try {
+                fetchLiveBatch { cand, isRadio ->
+                    if (!retrySawNonRadio && isRadio && retryRadioBuffer.size < radioBufferCap) {
+                        retryRadioBuffer.add(cand)
+                    } else {
+                        if (!retrySawNonRadio) {
+                            retrySawNonRadio = true
+                            for (buffered in retryRadioBuffer) {
+                                retryEmitted++
+                                onLiveCandidate(buffered)
+                            }
+                            retryRadioBuffer.clear()
+                        }
+                        retryEmitted++
+                        onLiveCandidate(cand)
+                    }
+                }
+            } catch (e: Exception) {
+                SyncRequests.checkActiveSuspend()
+                if (e is CancellationException) throw e
+                null
+            }
+            if (retrySawNonRadio) {
+                retryEmitted
+            } else {
+                val chosen = if (retryOutcome != null && retryRadioBuffer.size > radioOnlyBuffer.size) {
+                    retryRadioBuffer
+                } else {
+                    radioOnlyBuffer
+                }
+                for (buffered in chosen) {
+                    onLiveCandidate(buffered)
+                }
+                chosen.size
+            }
+        } else {
+            if (radioOnlyBuffer.isNotEmpty()) {
+                for (buffered in radioOnlyBuffer) {
+                    emittedCount++
+                    onLiveCandidate(buffered)
+                }
+                radioOnlyBuffer.clear()
+            }
+            emittedCount
         }
 
         var replayRefreshFailed = false
@@ -762,13 +838,18 @@ class XtreamClient(
             return out
         }
 
-        private fun readNextLiveCandidate(
+        private data class ParsedLiveItem(
+            val candidate: MappedChannelCandidate,
+            val isRadio: Boolean,
+        )
+
+        private fun readNextLiveItem(
             reader: PureJsonReader,
             categoriesById: Map<String, String>,
             safeExt: String,
             orderIdx: Int,
             lanOrigin: LanArtworkOriginPolicy.Pin? = null,
-        ): MappedChannelCandidate? {
+        ): ParsedLiveItem? {
             if (reader.peek() != PureJsonToken.BEGIN_OBJECT) {
                 reader.skipValue()
                 return null
@@ -783,6 +864,7 @@ class XtreamClient(
             var tvArchive = 0
             var tvArchiveDuration = 0
             var isAdult = false
+            var streamType = ""
 
             reader.beginObject()
             while (reader.hasNext()) {
@@ -793,6 +875,7 @@ class XtreamClient(
                     "category_id" -> catId = readFlexibleString(reader, "").trim()
                     "stream_icon" -> icon = readFlexibleString(reader, "").trim()
                     "epg_channel_id" -> epgId = readFlexibleString(reader, "").trim()
+                    "stream_type" -> streamType = readFlexibleString(reader, "").trim().lowercase()
                     "added" -> added = (readFlexibleString(reader, "").toLongOrNull() ?: 0L).coerceAtLeast(0L)
                     "tv_archive" -> tvArchive = readFlexibleInt(reader, 0)
                     "tv_archive_duration" -> tvArchiveDuration = readFlexibleInt(reader, 0)
@@ -809,50 +892,67 @@ class XtreamClient(
             val hasCatchup = tvArchive > 0
             val rawDays = tvArchiveDuration.coerceAtLeast(0)
             val normalizedDays = if (rawDays > 30) ((rawDays + 12) / 24).coerceIn(1, 30) else rawDays
+            val isRadio = streamType == "radio_streams" || streamType == "radio"
 
-            return MappedChannelCandidate(
-                streamRef = "xtream:live:${streamId}.$safeExt",
-                tvgId = epgId,
-                tvgName = name,
-                title = name,
-                rawGroup = groupName,
-                channelNumber = num,
-                logoUrl = safeIcon,
-                hasCatchup = hasCatchup,
-                catchupType = if (hasCatchup) "xc" else "",
-                catchupDays = normalizedDays,
-                addedEpochSec = added,
-                sortOrder = orderIdx,
-                isAdult = isAdult,
+            return ParsedLiveItem(
+                candidate = MappedChannelCandidate(
+                    streamRef = "xtream:live:${streamId}.$safeExt",
+                    tvgId = epgId,
+                    tvgName = name,
+                    title = name,
+                    rawGroup = groupName,
+                    channelNumber = num,
+                    logoUrl = safeIcon,
+                    hasCatchup = hasCatchup,
+                    catchupType = if (hasCatchup) "xc" else "",
+                    catchupDays = normalizedDays,
+                    addedEpochSec = added,
+                    sortOrder = orderIdx,
+                    isAdult = isAdult,
+                ),
+                isRadio = isRadio,
             )
         }
 
-        private inline fun parseLiveStreamsCore(
+        private inline fun parseLiveItemsCore(
             source: BufferedSource,
             categoriesById: Map<String, String>,
             maxEntries: Int,
             liveExtension: String,
             lanOrigin: LanArtworkOriginPolicy.Pin?,
-            emit: (MappedChannelCandidate) -> Unit,
-        ): Int {
+            emit: (MappedChannelCandidate, Boolean) -> Unit,
+        ): Pair<Int, Int> {
             val safeExt = if (SAFE_EXT_RE.matches(liveExtension)) liveExtension else "ts"
             var orderIdx = 0
+            var nonRadioCount = 0
             val bounded = BoundedBufferedSource(source, MAX_JSON_STREAM_BYTES).buffer()
             PureJsonReader(bounded, lenient = true).use { reader ->
                 val ok = forEachArrayOrObjectItem(reader) {
                     if ((orderIdx and 0xFF) == 0) SyncRequests.checkActive()
                     if (orderIdx >= maxEntries) throw IOException("Live catalog exceeds $maxEntries channels")
-                    val cand = readNextLiveCandidate(reader, categoriesById, safeExt, orderIdx, lanOrigin)
-                    if (cand != null) {
+                    val item = readNextLiveItem(reader, categoriesById, safeExt, orderIdx, lanOrigin)
+                    if (item != null) {
                         orderIdx++
-                        emit(cand)
+                        if (!item.isRadio) nonRadioCount++
+                        emit(item.candidate, item.isRadio)
                     }
                 }
                 if (!ok) {
                     throw IOException("Xtream get_live_streams did not return a JSON array or object")
                 }
             }
-            return orderIdx
+            return orderIdx to nonRadioCount
+        }
+
+        internal suspend fun parseLiveItemsStreamingAsync(
+            source: BufferedSource,
+            categoriesById: Map<String, String>,
+            maxEntries: Int = M3uStreamParser.DEFAULT_MAX_ENTRIES,
+            liveExtension: String = "ts",
+            lanOrigin: LanArtworkOriginPolicy.Pin? = null,
+            onItem: suspend (MappedChannelCandidate, Boolean) -> Unit,
+        ): Pair<Int, Int> = parseLiveItemsCore(source, categoriesById, maxEntries, liveExtension, lanOrigin) { cand, isRadio ->
+            onItem(cand, isRadio)
         }
 
         suspend fun parseLiveStreamsStreamingAsync(
@@ -862,9 +962,9 @@ class XtreamClient(
             liveExtension: String = "ts",
             lanOrigin: LanArtworkOriginPolicy.Pin? = null,
             onCandidate: suspend (MappedChannelCandidate) -> Unit,
-        ): Int = parseLiveStreamsCore(source, categoriesById, maxEntries, liveExtension, lanOrigin) { cand ->
+        ): Int = parseLiveItemsCore(source, categoriesById, maxEntries, liveExtension, lanOrigin) { cand, _ ->
             onCandidate(cand)
-        }
+        }.first
 
         fun parseLiveStreamsStreaming(
             source: BufferedSource,
@@ -873,7 +973,9 @@ class XtreamClient(
             liveExtension: String = "ts",
             lanOrigin: LanArtworkOriginPolicy.Pin? = null,
             onCandidate: (MappedChannelCandidate) -> Unit,
-        ): Int = parseLiveStreamsCore(source, categoriesById, maxEntries, liveExtension, lanOrigin, onCandidate)
+        ): Int = parseLiveItemsCore(source, categoriesById, maxEntries, liveExtension, lanOrigin) { cand, _ ->
+            onCandidate(cand)
+        }.first
 
         fun parseReplayVodStreams(
             source: BufferedSource,

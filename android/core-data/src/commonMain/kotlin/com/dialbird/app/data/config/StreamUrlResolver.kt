@@ -143,6 +143,13 @@ object StreamUrlResolver : StreamUrlResolverBase() {
     }
 
     private val XTREAM_ENDPOINT_SUFFIX_RE = Regex("""/(?:player_api|get|xmltv)\.php$""", RegexOption.IGNORE_CASE)
+    private val DUPLICATE_HTTP_SCHEME_RE = Regex("""^(https?://)(?:\1)+""", RegexOption.IGNORE_CASE)
+
+    fun collapseDuplicateHttpScheme(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        return DUPLICATE_HTTP_SCHEME_RE.replace(trimmed, "$1")
+    }
 
     private data class XtreamPathParts(
         val base: String,
@@ -391,7 +398,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
     }
 
     fun normalizeXtreamBaseUrl(raw: String): String {
-        val trimmed = raw.trim().trimEnd('/')
+        val trimmed = collapseDuplicateHttpScheme(raw).trimEnd('/')
         if (trimmed.isEmpty()) return ""
         return trimmed
             .replace(XTREAM_ENDPOINT_SUFFIX_RE, "")

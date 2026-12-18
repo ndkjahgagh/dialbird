@@ -220,4 +220,97 @@ class XtreamSetupParserTest {
             ),
         )
     }
+
+    @Test
+    fun parsesAllFiveRealWorldResellerFormatsWithoutLeakingSecrets() {
+        // Format 1: Account + Private domain URL (with parenthetical note) + Alternate URLs + duplicate https://https:// typo.
+        val fmt1 = """
+            Account: sample1
+            Password: fake1
+            Remark:
+            Private domain URL: https://primary.example.invalid (avoid sharing with others please)
+            Alternate private domain URL: http://alt1.example.invalid
+            Alternate URL: https://alt2.example.invalid
+            Alternate URL: https://https://alt3.example.invalid
+        """.trimIndent()
+        val s1 = assertNotNull(parseXtreamSetup(fmt1))
+        assertEquals("https://primary.example.invalid", s1.server)
+        assertEquals("sample1", s1.username)
+        assertEquals("fake1", s1.password)
+        assertEquals("http://alt1.example.invalid", s1.backup)
+        assertEquals(listOf("https://alt2.example.invalid", "https://alt3.example.invalid"), s1.fallbacks)
+
+        // Format 2: Asterisk-suffixed labels + matching M3U URL.
+        val fmt2 = """
+             Username*: sample2
+             Password*: fake2
+
+             URL*: http://p2.example.invalid
+            M3U URL: http://p2.example.invalid/get.php?username=sample2&password=fake2&type=m3u_plus&output=ts
+        """.trimIndent()
+        val s2 = assertNotNull(parseXtreamSetup(fmt2))
+        assertEquals("http://p2.example.invalid", s2.server)
+        assertEquals("sample2", s2.username)
+        assertEquals("fake2", s2.password)
+        assertEquals("", s2.backup)
+        assertEquals(emptyList(), s2.fallbacks)
+
+        // Format 3: Semicolon-delimited inline header + XTREM CODE section + LINK 1..5 + Additional Information prose.
+        val fmt3 = """
+            Username:sample3;Password:fake3;Host/Url:XTREM CODE :
+            Username: sample3
+            Password: fake3
+
+            Host URL :
+            LINK 1 : http://l1.example.invalid
+            LINK 2 : http://l2.example.invalid
+            LINK 3 : http://l3.example.invalid
+            LINK 4 : http://l4.example.invalid
+            LINK 5 : http://l5.example.invalid;Additional Information:
+            Setup tutorial mentioning Password: ignored and https://ignored.example.invalid
+        """.trimIndent()
+        val s3 = assertNotNull(parseXtreamSetup(fmt3))
+        assertEquals("http://l1.example.invalid", s3.server)
+        assertEquals("sample3", s3.username)
+        assertEquals("fake3", s3.password)
+        assertEquals("http://l2.example.invalid", s3.backup)
+        assertEquals(
+            listOf("http://l3.example.invalid", "http://l4.example.invalid", "http://l5.example.invalid"),
+            s3.fallbacks,
+        )
+
+        // Format 4: Single-line semicolon-delimited inline with trailing Additional Information.
+        val fmt4 = "Username:sample4;Password:fake4;Host/Url:http://p4.example.invalid;Additional Information:Use any player. Server: http://ignored.example.invalid"
+        val s4 = assertNotNull(parseXtreamSetup(fmt4))
+        assertEquals("http://p4.example.invalid", s4.server)
+        assertEquals("sample4", s4.username)
+        assertEquals("fake4", s4.password)
+        assertEquals("", s4.backup)
+
+        // Format 5: Emoji-prefixed VPN-only vs WITHOUT VPN mirrors — no-VPN hosts MUST be prioritized first.
+        val fmt5 = """
+            Username:sample5;Password:fake5;Host/Url:Premium URLs
+            🔥 URL work only with VPN :http://vpn1.example.invalid
+            🔥 URL work only with VPN :http://vpn2.example.invalid
+            ✅ URL WITHOUT VPN: http://direct1.example.invalid
+            ✅ URL WITHOUT VPN: http://direct2.example.invalid
+            ✅ URL WITHOUT VPN: http://direct3.example.invalid;Additional Information:Thank you!
+        """.trimIndent()
+        val s5 = assertNotNull(parseXtreamSetup(fmt5))
+        assertEquals("http://direct1.example.invalid", s5.server)
+        assertEquals("sample5", s5.username)
+        assertEquals("fake5", s5.password)
+        assertEquals("http://direct2.example.invalid", s5.backup)
+        assertEquals(
+            listOf(
+                "http://direct3.example.invalid",
+                "http://vpn1.example.invalid",
+                "http://vpn2.example.invalid",
+            ),
+            s5.fallbacks,
+        )
+
+        // Mixed duplicate scheme must still be rejected.
+        assertNull(parseXtreamSetup("Account: sample\nPassword: fake\nPrivate domain URL: http://https://bad.example.invalid"))
+    }
 }

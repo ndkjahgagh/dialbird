@@ -1,6 +1,6 @@
-# Dialbird Build, Verification & Release Deployment (`v3.5.7`)
+# Dialbird Build, Verification & Release Deployment (`v3.5.8`)
 
-**Dialbird** (`com.dialbird.app`, `versionCode = 357`, `versionName = "3.5.7"`, Windows MSIX `3.5.7.0`, Apple `3.5.7` / `357`, Room schema `v15`) is built, tested, and published via **GitHub Actions & GitHub Releases** (`https://github.com/ndkjahgagh/dialbird/releases`), with local signed builds on Windows for Google Play (`.aab`/`.apk`) and Windows Desktop (`DialbirdDesktop-*.zip` / `DialbirdDesktop.msix`).
+**Dialbird** (`com.dialbird.app`, `versionCode = 358`, `versionName = "3.5.8"`, Windows MSIX `3.5.8.0`, Apple `3.5.8` / `358`, Room schema `v15`) is built, tested, and published via **GitHub Actions & GitHub Releases** (`https://github.com/ndkjahgagh/dialbird/releases`), with local signed builds on Windows for Google Play (`.aab`/`.apk`) and Windows Desktop (`DialbirdDesktop-*.zip` / `DialbirdDesktop.msix`).
 
 - **Android Dual Engine (Zero GPL):** `Media3 ExoPlayer` (`1.11.1`) primary engine + Apache-2.0 Media3 FFmpeg audio decoder JNI (`libffmpegJNI.so`, dynamically linked against LGPL-3.0 FFmpeg `9.0.1`) + LGPL-2.1+ `libmpv` (`0.41.0`) compatibility engine + `#KODIPROP` Widevine/ClearKey DRM + `LoudnessEnhancer` `100%–200%` audio gain.
 - **Cross-Platform Parity (Unified 7 Languages: `en`, `es`, `fr`, `pt-BR`, `zh-CN`, `hi`, `ar`):** Includes EPG-less manual catch-up + diagnostics, Household Profiles & Kids Mode, Plex & Jellyfin libraries with `MediaSegments` Intro/Outro skip, Offline VOD Downloads, opt-in user-key TMDB metadata, and 100% user-owned encrypted sync over **SMB NAS or WebDAV**.
@@ -106,19 +106,19 @@ Every public Windows release publishes a companion LGPL corresponding-source arc
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\windows\scripts\build-msix.ps1 `
-  -Version 3.5.7.0 `
+  -Version 3.5.8.0 `
   -CertPfxPath C:\path\to\release-signing.pfx `
   -RequireReleaseSourceMaterials `
-  -ReleaseSourceMaterialsZip .\windows\dist\DialbirdDesktop-3.5.7-windows-x86_64-lgpl-sources.zip `
+  -ReleaseSourceMaterialsZip .\windows\dist\DialbirdDesktop-3.5.8-windows-x86_64-lgpl-sources.zip `
   -ReleaseSourceMaterialsSha256 <64-hex-sha256> `
-  -ReleaseSourceUrl https://github.com/ndkjahgagh/dialbird/releases/download/v3.5.7/DialbirdDesktop-3.5.7-windows-x86_64-lgpl-sources.zip
+  -ReleaseSourceUrl https://github.com/ndkjahgagh/dialbird/releases/download/v3.5.8/DialbirdDesktop-3.5.8-windows-x86_64-lgpl-sources.zip
 ```
 
 - You can also run the Windows LGPL verifier standalone (locally with `windows/.tools/mpv-lgpl/libmpv-2.dll`, or in source-only CI with `--allow-missing-dll`):
 
 ```text
 python windows/scripts/verify_windows_lgpl_release.py --verify-local
-python windows/scripts/verify_windows_lgpl_release.py --verify-materials windows/dist/DialbirdDesktop-3.5.7-windows-x86_64-lgpl-sources.zip --expected-sha256 <64-hex-sha256> --source-url https://github.com/ndkjahgagh/dialbird/releases/download/v3.5.7/DialbirdDesktop-3.5.7-windows-x86_64-lgpl-sources.zip --app-version 3.5.7 --msix windows/dist/DialbirdDesktop.msix --require-msix-offer
+python windows/scripts/verify_windows_lgpl_release.py --verify-materials windows/dist/DialbirdDesktop-3.5.8-windows-x86_64-lgpl-sources.zip --expected-sha256 <64-hex-sha256> --source-url https://github.com/ndkjahgagh/dialbird/releases/download/v3.5.8/DialbirdDesktop-3.5.8-windows-x86_64-lgpl-sources.zip --app-version 3.5.8 --msix windows/dist/DialbirdDesktop.msix --require-msix-offer
 ```
 
 ### Continuous Integration
