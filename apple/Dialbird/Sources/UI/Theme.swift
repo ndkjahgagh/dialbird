@@ -453,7 +453,9 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
             return false
         }
         if !attachMediaServerAuth && AppleNetworkAddressPolicy.isPrivateOrLanHost(rawHost) {
-            return false
+            // M237: Allow channel logos from user-configured private-LAN sources (Dispatcharr, TVHeadend, Jellyfin, LAN M3U)
+            // while keeping unconfigured LAN hosts strictly blocked.
+            return LanArtworkOriginPolicy.shared.isConfiguredLanArtworkUrl(rawUrl: url.absoluteString)
         }
         return true
     }

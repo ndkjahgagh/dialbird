@@ -510,6 +510,10 @@ extension ApplePlayerSlotHandle {
         activeProxyRouteId = createdRouteId
         let aspectSnapshot = currentAspectMode
         let loudnessSnapshot = currentLoudnessMode
+        let audioDelaySnapshot: Int64 = (currentAudioDelayMs != 0)
+            ? currentAudioDelayMs
+            : Int64(config.engineConfig.audioSyncOffsetMs)
+        let bgAudioOnlySnapshot = (engine?.backgroundAudioOnly == true)
         // H31: Keep currentVolume set by openResolvedStream (focused audio slot = 1.0, others = 0.0).
         stateLock.unlock()
 
@@ -521,6 +525,9 @@ extension ApplePlayerSlotHandle {
         let aspectApplied = coordinator.withActiveHandle { handle -> Bool in
             applyMpvAspect(handle, aspectMode: aspectSnapshot)
             applyMpvPgsHdrBrightness(handle, percent: Int(config.engineConfig.clampedPgsHdrBrightnessPercent))
+            if bgAudioOnlySnapshot {
+                _ = mpv_set_property_string(handle, "vid", "no")
+            }
             return true
         } ?? false
         if aspectApplied {
@@ -532,6 +539,10 @@ extension ApplePlayerSlotHandle {
         }
         applyEffectiveVolume()
         setLoudnessMode(mode: loudnessSnapshot)
+        // M233: Apply active global or per-channel A/V sync offset on every fresh mpv_create.
+        if audioDelaySnapshot != 0 {
+            setAudioDelayMs(delayMs: audioDelaySnapshot)
+        }
         if initialSubOffsetMs != 0 {
             setSubtitleDelayMs(initialSubOffsetMs)
         }

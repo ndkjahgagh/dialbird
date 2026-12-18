@@ -363,9 +363,15 @@ struct LiveGuideView: View {
             let snapshotBox = UncheckedSendable(value: st)
             let q = filterKey.query
             let ftsIds = (query == st.directorySearchQuery) ? st.ftsSearchChannelIds : nil
-            let computedBox = await Task.detached(priority: .userInitiated) {
+            // P04: Propagate .task(id:) cancellation into the detached filter scan so superseded keystrokes stop immediately.
+            let worker = Task.detached(priority: .userInitiated) {
                 UncheckedSendable(value: Self.computeFilteredChannels(snapshotBox.value, query: q, ftsIds: ftsIds))
-            }.value
+            }
+            let computedBox = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
             if !Task.isCancelled {
                 cachedChannels = computedBox.value
                 lastFilterKey = filterKey
@@ -636,6 +642,70 @@ struct LiveGuideView: View {
                 .padding(.vertical, 8)
                 .background(theme.drawer.overlay(alignment: .bottom) { Divider().overlay(theme.cardDivider) })
 
+                // M235: Render Live Now search matches in the default time-grid guide (tvOS & iPad).
+                if !liveNowMatches.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("\(model.loc("search_live_now_section")) (\(liveNowMatches.count))")
+                            .font(DialbirdTheme.font(12, weight: .bold))
+                            .foregroundStyle(theme.liveGreen)
+                            .padding(.horizontal, 14)
+                            .padding(.top, 8)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 10) {
+                                ForEach(Array(liveNowMatches.enumerated()), id: \.offset) { _, hit in
+                                    let ch = hit.channel
+                                    let displayTitle = model.store.resolveDisplayChannelTitle(channel: ch, state: st)
+                                    let headline = !hit.verifiedGameLabel.isEmpty ? hit.verifiedGameLabel : (hit.program?.title ?? displayTitle)
+                                    Button {
+                                        model.store.openChannelInSinglePlayer(
+                                            channel: ch,
+                                            feedOptions: [],
+                                            activeFeedIdx: 0,
+                                            gameId: nil,
+                                            originTeamKey: nil,
+                                            guideProgramStartSec: hit.program.map { KotlinLong(value: $0.startEpochSec) }
+                                        )
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack(spacing: 6) {
+                                                Text(displayTitle)
+                                                    .font(DialbirdTheme.font(13, weight: .semibold))
+                                                    .foregroundStyle(theme.textPrimary)
+                                                    .lineLimit(1)
+                                                Spacer(minLength: 4)
+                                                Text(model.loc("common_live"))
+                                                    .font(DialbirdTheme.font(10, weight: .bold))
+                                                    .foregroundStyle(theme.liveGreen)
+                                            }
+                                            Text(headline)
+                                                .font(DialbirdTheme.font(11, weight: .medium))
+                                                .foregroundStyle(theme.accentText)
+                                                .lineLimit(1)
+                                            if let prog = hit.program {
+                                                Text("\(DialbirdTimeFormatter.formatClockTime(epochSec: prog.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)) – \(DialbirdTimeFormatter.formatClockTime(epochSec: prog.endEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))")
+                                                    .font(DialbirdTheme.font(10))
+                                                    .foregroundStyle(theme.textMuted)
+                                            } else if hit.isVerifiedLiveGame {
+                                                Text(model.loc("search_verified_game_badge"))
+                                                    .font(DialbirdTheme.font(10, weight: .bold))
+                                                    .foregroundStyle(theme.accentText)
+                                            }
+                                        }
+                                        .padding(10)
+                                        .frame(width: 240, alignment: .leading)
+                                        .background(theme.drawer)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    }
+                                    .buttonStyle(.dialbirdFocus(cornerRadius: 10))
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 8)
+                        }
+                    }
+                    Divider().overlay(theme.cardDivider)
+                }
+
                 if !programMatches.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 10) {
@@ -692,12 +762,16 @@ struct LiveGuideView: View {
                     .padding(.vertical, 6)
                     .background(theme.drawer)
 
+                    // M206: Hoist Kotlin map/set bridges once per grid body instead of per row.
+                    let epgByChannel = st.epgByChannelId
+                    let favoriteIds = st.favoriteChannelIds
+
                     ForEach(Array(channels.enumerated()), id: \.element.channelId) { rowIdx, ch in
-                        let progs = (windowPrograms[ch.channelId] ?? st.epgByChannelId[ch.channelId] ?? [])
+                        let progs = (windowPrograms[ch.channelId] ?? epgByChannel[ch.channelId] ?? [])
                             .filter { $0.endEpochSec > windowStart && $0.startEpochSec < windowEnd }
                             .sorted { $0.startEpochSec < $1.startEpochSec }
                         let isSelected = (ch.channelId == selectedId)
-                        let isFav = st.favoriteChannelIds.contains(ch.channelId)
+                        let isFav = favoriteIds.contains(ch.channelId)
 
                         HStack(spacing: 4) {
                             HStack(spacing: 8) {
@@ -918,6 +992,7 @@ struct LiveGuideView: View {
                     }
                 }
 
+                // M235: Keep channelListPane's existing Live Now section without duplicating the grid strip.
                 if !programMatches.isEmpty {
                     Text(model.loc("guide_showing_epg_matches", Int64(programMatches.count)))
                         .font(DialbirdTheme.font(12, weight: .semibold))
@@ -978,11 +1053,14 @@ struct LiveGuideView: View {
                         }
                     }
                 } else {
+                    // M206: Hoist Kotlin map/set bridges once per list body instead of per row.
+                    let epgByChannel = st.epgByChannelId
+                    let favoriteIds = st.favoriteChannelIds
                     ForEach(channels, id: \.channelId) { ch in
-                        let progs = st.epgByChannelId[ch.channelId] ?? []
+                        let progs = epgByChannel[ch.channelId] ?? []
                         let cur = progs.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
                         let next = progs.first { $0.startEpochSec >= (cur?.endEpochSec ?? nowSec) }
-                        let isFav = st.favoriteChannelIds.contains(ch.channelId)
+                        let isFav = favoriteIds.contains(ch.channelId)
                         let isSelected = (ch.channelId == selectedId)
 
                         // Keep row action and accessory buttons as siblings (never nested Button inside Button).
@@ -1573,38 +1651,55 @@ struct LiveGuideView: View {
     }
 
     nonisolated private static func computeFilteredChannels(_ st: MainUiState, query: String, ftsIds: Set<String>?) -> [ChannelEntity] {
-        var base = st.visibleChannels
-        if st.activeSection == .favorites || st.tvGuideFavoritesOnly {
-            base = base.filter { st.favoriteChannelIds.contains($0.channelId) }
-        }
-        if st.tvGuideReplaysOnly {
-            base = base.filter { $0.hasCatchup }
-        }
-        if let bucket = st.selectedBucket {
-            base = base.filter { ch in
+        // P04: Hoist bridged Kotlin Set/Map once outside the per-channel loop and check cancellation periodically.
+        let visible = st.visibleChannels
+        let favoritesOnly = (st.activeSection == .favorites || st.tvGuideFavoritesOnly)
+        let replaysOnly = st.tvGuideReplaysOnly
+        let selectedBucket = st.selectedBucket
+        let lowerQuery = query.lowercased()
+        let hasQuery = !lowerQuery.isEmpty
+        let favs: Set<String> = favoritesOnly ? st.favoriteChannelIds : []
+        let prefs: [String: ChannelPrefEntity] = (selectedBucket != nil || hasQuery) ? st.channelPrefs : [:]
+
+        var result: [ChannelEntity] = []
+        result.reserveCapacity(min(visible.count, 512))
+        for (idx, ch) in visible.enumerated() {
+            if (idx & 1023) == 0 && Task.isCancelled {
+                return []
+            }
+            if favoritesOnly && !favs.contains(ch.channelId) {
+                continue
+            }
+            if replaysOnly && !ch.hasCatchup {
+                continue
+            }
+            let pref = (selectedBucket != nil || hasQuery) ? prefs[ch.channelId] : nil
+            if let bucket = selectedBucket {
                 let effectiveGroup: String
-                if let customGroup = st.channelPrefs[ch.channelId]?.customGroup, !customGroup.isEmpty {
+                if let customGroup = pref?.customGroup, !customGroup.isEmpty {
                     effectiveGroup = customGroup
                 } else {
                     effectiveGroup = ch.bucket
                 }
-                return effectiveGroup == bucket
+                if effectiveGroup != bucket {
+                    continue
+                }
             }
-        }
-        if !query.isEmpty {
-            let lower = query.lowercased()
-            base = base.filter { ch in
-                let pref = st.channelPrefs[ch.channelId]
+            if hasQuery {
                 let customTitle = pref?.customTitle?.lowercased() ?? ""
                 let customGroup = pref?.customGroup?.lowercased() ?? ""
-                return ch.title.lowercased().contains(lower) ||
-                    ch.bucket.lowercased().contains(lower) ||
-                    customTitle.contains(lower) ||
-                    customGroup.contains(lower) ||
-                    (ftsIds?.contains(ch.channelId) ?? false)
+                let matched = ch.title.lowercased().contains(lowerQuery)
+                    || ch.bucket.lowercased().contains(lowerQuery)
+                    || customTitle.contains(lowerQuery)
+                    || customGroup.contains(lowerQuery)
+                    || (ftsIds?.contains(ch.channelId) ?? false)
+                if !matched {
+                    continue
+                }
             }
+            result.append(ch)
         }
-        return base
+        return result
     }
 
     static func eligibleLiveNowResults(_ rawResults: [LiveNowSearchHit], state st: MainUiState) -> [LiveNowSearchHit] {

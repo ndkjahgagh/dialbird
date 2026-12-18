@@ -800,6 +800,7 @@ struct SettingsView: View {
                         .pickerStyle(.segmented)
                     }
 
+                    #if os(tvOS)
                     VStack(alignment: .leading, spacing: 6) {
                         Text(model.loc("settings_afr_title"))
                             .font(DialbirdTheme.font(13, weight: .semibold))
@@ -861,6 +862,7 @@ struct SettingsView: View {
                             }
                         }
                     }
+                    #endif
 
                     VStack(alignment: .leading, spacing: 6) {
                         Text(model.loc("settings_live_buffer_title"))

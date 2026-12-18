@@ -36,6 +36,10 @@ struct PlayerOverlayView: View {
     @State private var dragStartBrightness: CGFloat?
     @State private var currentSlotVolume: Float = 1.0
     @State private var dragStartVolume: Float?
+    #if os(tvOS)
+    @FocusState private var tvTimelineFocused: Bool
+    @State private var tvScrubCommitTask: Task<Void, Never>?
+    #endif
 
     var body: some View {
         let st = model.uiState
@@ -193,6 +197,37 @@ struct PlayerOverlayView: View {
                     sideMiniGuide(state: st)
                 }
                 .transition(.move(edge: .trailing))
+            }
+
+            if st.showCornerClock && !showControls && !showSideGuide {
+                let tz = DialbirdTimeFormatter.resolvedTimeZone(
+                    useDeviceLocal: st.useDeviceLocalTimezone,
+                    manualId: st.manualTimezoneId
+                )
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Text(
+                                DialbirdTimeFormatter.formatClockTime(
+                                    epochSec: Int64(context.date.timeIntervalSince1970),
+                                    use24Hour: st.use24HourTime,
+                                    timeZone: tz,
+                                    locale: model.activeLocale
+                                )
+                            )
+                            .font(DialbirdTheme.font(13, weight: .semibold))
+                            .foregroundStyle(theme.overlayText)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(theme.overlayCard.opacity(0.78)))
+                            .overlay(Capsule().strokeBorder(theme.overlayBorder.opacity(0.6), lineWidth: 1))
+                        }
+                        Spacer()
+                    }
+                    .padding(20)
+                }
+                .allowsHitTesting(false)
             }
 
             if st.showStatsForNerds, let snap = model.store.captureCurrentDiagnostics(slotIndex: 0) {
@@ -538,8 +573,84 @@ struct PlayerOverlayView: View {
                             )
                             .tint(theme.accent)
                             #else
-                            ProgressView(value: Double(currentPosMs), total: Double(totalDurMs))
-                                .tint(theme.accent)
+                            // M239: Focusable tvOS scrub bar enabling fast timeline seeking and Jellyfin/Plex trickplay previews.
+                            let displayedMs = isScrubbing ? scrubPosMs : Double(currentPosMs)
+                            let fraction = max(0.0, min(1.0, displayedMs / max(1.0, Double(totalDurMs))))
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule()
+                                        .fill(theme.overlayPillIdle)
+                                        .frame(height: tvTimelineFocused ? 10 : 6)
+                                    Capsule()
+                                        .fill(theme.accent)
+                                        .frame(width: max(6, geo.size.width * CGFloat(fraction)), height: tvTimelineFocused ? 10 : 6)
+                                    Circle()
+                                        .fill(tvTimelineFocused ? Color.white : theme.accent)
+                                        .frame(width: tvTimelineFocused ? 18 : 12, height: tvTimelineFocused ? 18 : 12)
+                                        .offset(x: max(0, min(geo.size.width - (tvTimelineFocused ? 18 : 12), geo.size.width * CGFloat(fraction) - (tvTimelineFocused ? 9 : 6))))
+                                }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                            }
+                            .frame(height: 28)
+                            .padding(.horizontal, 4)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(tvTimelineFocused ? Color.white.opacity(0.9) : Color.clear, lineWidth: 2)
+                            )
+                            .focusable(true)
+                            .focused($tvTimelineFocused)
+                            .onMoveCommand { direction in
+                                switch direction {
+                                case .left, .right:
+                                    let delta: Double = (direction == .right) ? 15_000 : -15_000
+                                    if !isScrubbing {
+                                        scrubPosMs = Double(currentPosMs)
+                                        isScrubbing = true
+                                    }
+                                    scrubPosMs = min(Double(totalDurMs), max(0, scrubPosMs + delta))
+                                    scheduleOsdAutoHide(for: sp)
+                                    tvScrubCommitTask?.cancel()
+                                    let capturedTarget = Int64(scrubPosMs)
+                                    tvScrubCommitTask = Task { @MainActor in
+                                        try? await Task.sleep(nanoseconds: 650_000_000)
+                                        guard !Task.isCancelled else { return }
+                                        isScrubbing = false
+                                        currentPosMs = capturedTarget
+                                        model.store.seekToSinglePlayer(positionMs: capturedTarget)
+                                        scheduleOsdAutoHide(for: sp)
+                                    }
+                                default:
+                                    break
+                                }
+                            }
+                            .onPlayPauseCommand {
+                                if isScrubbing {
+                                    tvScrubCommitTask?.cancel()
+                                    tvScrubCommitTask = nil
+                                    let target = Int64(scrubPosMs)
+                                    isScrubbing = false
+                                    currentPosMs = target
+                                    model.store.seekToSinglePlayer(positionMs: target)
+                                    scheduleOsdAutoHide(for: sp)
+                                } else {
+                                    model.store.togglePauseSinglePlayer()
+                                    scheduleOsdAutoHide(for: sp)
+                                }
+                            }
+                            .onChange(of: tvTimelineFocused) { _, focused in
+                                if !focused && isScrubbing {
+                                    tvScrubCommitTask?.cancel()
+                                    tvScrubCommitTask = nil
+                                    let target = Int64(scrubPosMs)
+                                    isScrubbing = false
+                                    currentPosMs = target
+                                    model.store.seekToSinglePlayer(positionMs: target)
+                                }
+                            }
+                            .onDisappear {
+                                tvScrubCommitTask?.cancel()
+                                tvScrubCommitTask = nil
+                            }
                             #endif
                             Text(DialbirdTimeFormatter.formatDuration(ms: totalDurMs))
                                 .font(DialbirdTheme.font(12, weight: .medium))
@@ -736,9 +847,11 @@ struct PlayerOverlayView: View {
                 .buttonStyle(.bordered)
             }
             ScrollView {
+                // M206: Hoist st.epgByChannelId bridge once per side-guide body instead of per channel row.
+                let epgByChannel = st.epgByChannelId
                 LazyVStack(spacing: 8) {
                     ForEach(st.visibleChannels, id: \.channelId) { ch in
-                        let cur = st.epgByChannelId[ch.channelId]?.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+                        let cur = epgByChannel[ch.channelId]?.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
                         let isCur = ch.channelId == st.singlePlayer.activeChannelId
                         Button {
                             model.store.openChannelInSinglePlayer(

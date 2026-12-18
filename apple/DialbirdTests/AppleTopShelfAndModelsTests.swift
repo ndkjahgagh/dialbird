@@ -509,5 +509,33 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
         let publicLogoUrl = try XCTUnwrap(URL(string: "https://cdn.example.com/logos/espn.png"))
         XCTAssertTrue(ApplePlexArtworkAuthStore.isSafeImageUrl(publicLogoUrl, attachMediaServerAuth: false))
         XCTAssertTrue(ApplePlexArtworkAuthStore.isSafeImageUrl(publicLogoUrl, attachMediaServerAuth: true))
+
+        // - M237: Configured LAN source logos are allowed even when attachMediaServerAuth == false.
+        let dispatcharrLogoUrl = try XCTUnwrap(URL(string: "http://192.168.1.20:9191/api/channels/logos/12/cache/"))
+        LanArtworkOriginPolicy.shared.clear()
+        XCTAssertFalse(ApplePlexArtworkAuthStore.isSafeImageUrl(dispatcharrLogoUrl, attachMediaServerAuth: false))
+        LanArtworkOriginPolicy.shared.updateFromSecrets(allSecrets: [
+            AppleModelBuilders.shared.makeSourceSecrets(
+                playlistUrl: "",
+                epgUrl: "",
+                xtreamBaseUrl: "",
+                xtreamBackupBaseUrl: "",
+                xtreamUsername: "",
+                xtreamPassword: "",
+                portalUrl: "",
+                portalMac: "",
+                portalUser: "",
+                portalPassword: "",
+                hdhomerunHost: "",
+                dispatcharrUrl: "http://192.168.1.20:9191",
+                dispatcharrProfile: "",
+                dispatcharrApiUsername: "",
+                dispatcharrApiPassword: "",
+                dispatcharrApiToken: ""
+            )
+        ])
+        defer { LanArtworkOriginPolicy.shared.clear() }
+        XCTAssertTrue(ApplePlexArtworkAuthStore.isSafeImageUrl(dispatcharrLogoUrl, attachMediaServerAuth: false))
+        XCTAssertFalse(ApplePlexArtworkAuthStore.isSafeImageUrl(lanPlexUrl, attachMediaServerAuth: false))
     }
 }

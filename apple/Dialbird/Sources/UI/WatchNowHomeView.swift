@@ -191,27 +191,32 @@ struct WatchNowHomeView: View {
                         }
                     }
 
-                    if !favoriteChannels.isEmpty {
-                        sectionHeader(model.loc("home_on_now_favorites"), icon: "star.fill")
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 12) {
-                                ForEach(favoriteChannels, id: \.channelId) { ch in
-                                    channelShortcutCard(ch, state: st)
+                    if !favoriteChannels.isEmpty || !recentChannels.isEmpty {
+                        // P03: Bridge st.epgByChannelId once per body evaluation instead of once per shortcut card.
+                        let epgByChannel = st.epgByChannelId
+                        let shortcutNowSec = Int64(Date().timeIntervalSince1970)
+                        if !favoriteChannels.isEmpty {
+                            sectionHeader(model.loc("home_on_now_favorites"), icon: "star.fill")
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 12) {
+                                    ForEach(favoriteChannels, id: \.channelId) { ch in
+                                        channelShortcutCard(ch, programs: epgByChannel[ch.channelId] ?? [], nowSec: shortcutNowSec, state: st)
+                                    }
                                 }
+                                .padding(.horizontal, 2)
                             }
-                            .padding(.horizontal, 2)
                         }
-                    }
 
-                    if !recentChannels.isEmpty {
-                        sectionHeader(model.loc("home_on_now"), icon: "clock.arrow.circlepath")
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 12) {
-                                ForEach(recentChannels, id: \.channelId) { ch in
-                                    channelShortcutCard(ch, state: st)
+                        if !recentChannels.isEmpty {
+                            sectionHeader(model.loc("home_on_now"), icon: "clock.arrow.circlepath")
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 12) {
+                                    ForEach(recentChannels, id: \.channelId) { ch in
+                                        channelShortcutCard(ch, programs: epgByChannel[ch.channelId] ?? [], nowSec: shortcutNowSec, state: st)
+                                    }
                                 }
+                                .padding(.horizontal, 2)
                             }
-                            .padding(.horizontal, 2)
                         }
                     }
 
@@ -406,9 +411,8 @@ struct WatchNowHomeView: View {
     }
 
     @ViewBuilder
-    private func channelShortcutCard(_ ch: ChannelEntity, state st: MainUiState) -> some View {
-        let nowSec = Int64(Date().timeIntervalSince1970)
-        let curProg = st.epgByChannelId[ch.channelId]?.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+    private func channelShortcutCard(_ ch: ChannelEntity, programs: [EpgProgramEntity], nowSec: Int64, state st: MainUiState) -> some View {
+        let curProg = programs.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
         Button {
             model.store.openChannelInSinglePlayer(
                 channel: ch,

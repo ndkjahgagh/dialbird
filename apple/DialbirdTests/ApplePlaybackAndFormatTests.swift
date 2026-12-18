@@ -1052,4 +1052,60 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         slot.play()
         XCTAssertEqual(slot.currentConfig?.playWhenReady, true)
     }
+
+    func testWaveP23B_audioDspRoutingAndStereoDownmixAndForceMaxAbr() throws {
+        // M234: HLS channels route to libmpv when Broadcast Loudness, Audio Sync, or Stereo Downmix is active.
+        let hlsUrl = "https://cdn.example.com/live/channel1.m3u8"
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.resolveBackendName(
+                forUrlString: hlsUrl,
+                preference: .auto,
+                hasLibmpv: true,
+                requiresAudioDsp: false
+            ),
+            "AVPlayer"
+        )
+        XCTAssertEqual(
+            ApplePlayerSlotHandle.resolveBackendName(
+                forUrlString: hlsUrl,
+                preference: .auto,
+                hasLibmpv: true,
+                requiresAudioDsp: true
+            ),
+            "libmpv"
+        )
+
+        // M236: AppleMpvOptionBuilder honors stereoDownmix and AbrPolicy.forceMax.
+        let cfg = PlayerEngineConfig(
+            liveBufferProfile: .normal,
+            audioOutputMode: .auto,
+            videoDecoderMode: .hardware,
+            abrPolicy: .forceMax,
+            tunneledPlayback: false,
+            stereoDownmix: true,
+            afrMode: .seamlessOnly,
+            audioSyncOffsetMs: 0,
+            multiViewTileCount: 1,
+            liveBackBufferMs: 0,
+            liveTimeshiftSec: 0,
+            broadcastLoudnessMode: .off,
+            audioGainPercent: 100,
+            playbackEnginePreference: .auto,
+            doviProfile7Mode: DoviProfile7Mode.companion.fromString(raw: "CONVERT_TO_8_1"),
+            pgsHdrBrightnessPercent: 70,
+            useLibassForAss: true,
+            forceTrueHdPassthrough: false,
+            plexAudioPassthroughCodecs: PlayerEngineConfig.Companion.shared.DEFAULT_PLEX_PASSTHROUGH_CODECS,
+            plexSubtitlePolicy: .clientSideNeverBurn
+        )
+        let profile = AppleMpvOptionBuilder.build(
+            url: try XCTUnwrap(URL(string: hlsUrl)),
+            engineConfig: cfg,
+            isHdmiOutput: true,
+            isMultiView: false
+        )
+        XCTAssertEqual(profile.options["audio-channels"], "stereo")
+        XCTAssertEqual(profile.options["ad-lavc-downmix"], "yes")
+        XCTAssertEqual(profile.options["hls-bitrate"], "max")
+    }
 }

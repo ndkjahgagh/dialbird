@@ -59,6 +59,8 @@ enum AppleMpvOptionBuilder {
         let cacheSecs = timeshiftSec > 0 ? max(baseReadAhead, timeshiftSec) : baseReadAhead
         let backBytes = max(0, Int(engineConfig.liveBackBufferMs)) * 1024
 
+        let forceStereo = engineConfig.stereoDownmix
+        let channelsOpt = forceStereo ? "stereo" : (isHdmiOutput ? "7.1,5.1,stereo" : "auto-safe")
         var opts: [String: String] = [
             "vo": "gpu-next",
             "gpu-api": "vulkan",
@@ -73,7 +75,7 @@ enum AppleMpvOptionBuilder {
             "sub-ass-override": "no",
             "sub-use-margins": subUseMargins ? "yes" : "no",
             "image-subs-video-resolution": "yes",
-            "ad-lavc-downmix": "no",
+            "ad-lavc-downmix": forceStereo ? "yes" : "no",
             "demuxer-mkv-probe-start-time": "no",
             "demuxer-lavf-analyzeduration": "1.2",
             "demuxer-lavf-probesize": "1048576",
@@ -82,13 +84,17 @@ enum AppleMpvOptionBuilder {
             "demuxer-max-bytes": "\(maxBytes)",
             "demuxer-readahead-secs": "\(baseReadAhead)",
             "cache-secs": "\(cacheSecs)",
-            "audio-channels": isHdmiOutput ? "7.1,5.1,stereo" : "auto-safe",
+            "audio-channels": channelsOpt,
             // Decode DTS:X / DTS-HD / TrueHD on-device via FFmpeg -> 7.1 LPCM on Apple (never trigger PMS 7.1 DTS:X -> 5.1 FLAC).
             "audio-spdif": "",
             "target-colorspace-hint": "yes",
             "load-unsafe-playlists": "no",
             "input-default-bindings": "no",
         ]
+
+        if engineConfig.abrPolicy == .forceMax {
+            opts["hls-bitrate"] = "max"
+        }
 
         if backBytes > 0 || timeshiftSec > 0 {
             let clampedBack = min(64 * 1024 * 1024, max(backBytes, 16 * 1024 * 1024))

@@ -197,6 +197,13 @@ extension ApplePlayerSlotHandle {
 
         let asset = AVURLAsset(url: loadUrl)
         let item = AVPlayerItem(asset: asset)
+        // M236: Honor ABR policy on AVPlayer (Force Max lifts peak bitrate caps).
+        if config.engineConfig.abrPolicy == .forceMax {
+            item.preferredPeakBitRate = 0
+            if #available(iOS 15.0, tvOS 15.0, *) {
+                item.preferredPeakBitRateForExpensiveNetworks = 0
+            }
+        }
         let player = AVPlayer(playerItem: item)
         // H31: Respect focused audio slot volume in Multi-View instead of unconditionally muting at open.
         let effectiveVolume = Self.computeAvPlayerVolume(baseVolume: volSnapshot, audioGainPercent: gainSnapshot)
@@ -693,15 +700,26 @@ extension ApplePlayerSlotHandle {
         )
         guard status == noErr, let desc = formatDesc else { return }
 
-        Self.runOnMainAsync {
+        let switchDelayMs = max(0, Int(cfg.engineConfig.afrSwitchDelayMs))
+        let expectedGen = currentOpenGeneration()
+        Self.runOnMainAsync { [weak self] in
+            guard let self, self.isCurrentGeneration(expectedGen) else { return }
             guard let window = UIApplication.shared.connectedScenes
                 .compactMap({ $0 as? UIWindowScene })
                 .flatMap({ $0.windows })
                 .first(where: { $0.isKeyWindow }) else { return }
-            window.avDisplayManager.preferredDisplayCriteria = AVDisplayCriteria(
-                refreshRate: fps,
-                formatDescription: desc
-            )
+            let applyCriteria = {
+                guard self.isCurrentGeneration(expectedGen) else { return }
+                window.avDisplayManager.preferredDisplayCriteria = AVDisplayCriteria(
+                    refreshRate: fps,
+                    formatDescription: desc
+                )
+            }
+            if switchDelayMs > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(switchDelayMs), execute: applyCriteria)
+            } else {
+                applyCriteria()
+            }
         }
         #else
         _ = (fps, hdrFormat, width, height)

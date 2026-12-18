@@ -988,6 +988,18 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     }
 
     func setBackgroundAudioOnly(_ enabled: Bool) {
+        stateLock.lock()
+        let isMpvBackend = (backend == .mpv)
+        let lifecycle = mpvLifecycle
+        stateLock.unlock()
+        #if canImport(Libmpv) || canImport(MPVKit)
+        if isMpvBackend {
+            // M214: Disable video track decoding & Metal/Vulkan presentation while background audio-only is active on iOS.
+            lifecycle?.withActiveHandle { mpv in
+                _ = mpv_set_property_string(mpv, "vid", enabled ? "no" : "auto")
+            }
+        }
+        #endif
         Self.runOnMainAsync { [weak self] in
             guard let self else { return }
             let renderView = self.currentBoundRenderView()
@@ -1635,10 +1647,12 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         preferExtensionAudio: Bool = false,
         forceSoftwareDecoder: Bool = false,
         hasExternalSubtitles: Bool = false,
-        requiresAudioBoost: Bool = false
+        requiresAudioBoost: Bool = false,
+        requiresAudioDsp: Bool = false
     ) -> String {
         guard hasLibmpv else { return "AVPlayer" }
-        if forceSoftwareDecoder || isMultiView || preferExtensionAudio || requiresAudioBoost {
+        // M234/M236: Route HLS to libmpv when Broadcast Loudness, Audio Sync, or Stereo Downmix is active.
+        if forceSoftwareDecoder || isMultiView || preferExtensionAudio || requiresAudioBoost || requiresAudioDsp {
             return "libmpv"
         }
         switch preference {
@@ -1675,6 +1689,11 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         ) == .software
         stateLock.lock()
         let effectiveGain = max(config.engineConfig.clampedAudioGainPercent, currentAudioGainPercent)
+        let effectiveLoudnessActive = config.loudnessMode != .off
+            || currentLoudnessMode != .off
+            || config.engineConfig.broadcastLoudnessMode != .off
+        let effectiveAudioDelayActive = config.engineConfig.audioSyncOffsetMs != 0
+            || currentAudioDelayMs != 0
         stateLock.unlock()
         return Self.resolveBackendName(
             forUrlString: url.absoluteString,
@@ -1685,7 +1704,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             preferExtensionAudio: config.preferExtensionAudio,
             forceSoftwareDecoder: effectiveSoftware,
             hasExternalSubtitles: !config.activeSubtitles.isEmpty,
-            requiresAudioBoost: effectiveGain > 100
+            requiresAudioBoost: effectiveGain > 100,
+            requiresAudioDsp: effectiveLoudnessActive || effectiveAudioDelayActive || config.engineConfig.stereoDownmix
         ) == "libmpv"
     }
 

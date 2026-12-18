@@ -84,6 +84,20 @@ object LanArtworkOriginPolicy : LanArtworkOriginPolicyBase() {
         return candidate.takeIf { it in configuredLanOrigins && StreamUrlResolver.isPrivateLanHostString(host) }
     }
 
+    /**
+     * M237: Returns `true` iff [rawUrl] is an HTTP(S) URL whose host+port matches a user-configured
+     * private-LAN source origin (e.g. Dispatcharr, TVHeadend, Jellyfin Live TV, LAN M3U), while
+     * strictly rejecting loopback and link-local/metadata hosts.
+     */
+    fun isConfiguredLanArtworkUrl(rawUrl: String): Boolean {
+        val parsed = rawUrl.trim().toParsedHttpUrlOrNull() ?: return false
+        val scheme = parsed.scheme.lowercase()
+        if (scheme != "http" && scheme != "https") return false
+        val host = normalizeHost(parsed.host)
+        if (host.isEmpty() || !StreamUrlResolver.isSafeHostString(host)) return false
+        return pinnedLanOriginFor(host, parsed.port, configuredLanOrigins()) != null
+    }
+
     fun isHopAllowed(pin: Pin, hopHost: String, hopPort: Int, peerIsPrivateLan: Boolean): Boolean =
         !peerIsPrivateLan || (normalizeHost(hopHost) == pin.host && portKey(hopPort) == pin.port)
 
