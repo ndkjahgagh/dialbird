@@ -583,8 +583,9 @@ internal class DesktopAppServices(
                     recordingId = recId.orEmpty(),
                     sharedPrefs = prefs,
                     sharedProxy = rawPlaybackEngine.sharedOrOwnedPlaybackProxy(),
-                    engineConfigProvider = { store.currentEngineConfig() },
-                )
+                    engineConfigProvider = { store.currentEngineConfig(channelId = recId) },
+                    onReleased = { uiBridge.unregisterSavedRecordingPlayer(it) },
+                ).also { uiBridge.registerSavedRecordingPlayer(it) }
             }
 
             val savedBounds = loadInitialWindowBounds(prefs)

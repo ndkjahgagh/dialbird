@@ -9,6 +9,8 @@ import com.sun.jna.Structure
 import com.sun.jna.ptr.IntByReference
 import com.sun.jna.win32.StdCallLibrary
 import com.sun.jna.win32.W32APIOptions
+import java.io.File
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -105,6 +107,8 @@ interface WindowsDisplayHdrBackend {
 class WindowsDisplayHdrController(
     private val backend: WindowsDisplayHdrBackend = Win32DisplayHdrBackend(),
     initialAutoToggleEnabled: Boolean = true,
+    /** M178: Optional persistent marker file so a crash/kill while HDR is active is restored on next run. */
+    private val markerFile: File? = null,
 ) : AutoCloseable {
     private val stateLock = Any()
     private val backendLock = Any()
@@ -131,6 +135,7 @@ class WindowsDisplayHdrController(
 
     private var shutdownHook: Thread? = null
     private val closed = AtomicBoolean(false)
+    private val crashMarkerChecked = AtomicBoolean(false)
     private val asyncDirty = AtomicBoolean(false)
     private val drainScheduled = AtomicBoolean(false)
     private val executorLock = Any()
@@ -325,6 +330,41 @@ class WindowsDisplayHdrController(
         }
     }
 
+    private fun persistCrashMarker(monitorKey: String) {
+        val file = markerFile ?: return
+        runCatching {
+            file.parentFile?.mkdirs()
+            file.writeText(monitorKey.trim(), StandardCharsets.UTF_8)
+        }
+    }
+
+    private fun deleteCrashMarker() {
+        val file = markerFile ?: return
+        runCatching { if (file.exists()) file.delete() }
+    }
+
+    /** M178: If a prior session crashed while Dialbird had switched a monitor to HDR, adopt ownership so exit/stop restores SDR. */
+    internal fun adoptOrClearCrashMarkerLocked() {
+        if (!crashMarkerChecked.compareAndSet(false, true)) return
+        val file = markerFile ?: return
+        if (!file.isFile) return
+        val savedKey = runCatching { file.readText(StandardCharsets.UTF_8).trim() }.getOrNull()
+        if (savedKey.isNullOrEmpty()) {
+            deleteCrashMarker()
+            return
+        }
+        val cap = runCatching { backend.queryDisplayCapability(activeTargetHwnd) }.getOrNull()
+        val liveKey = runCatching { backend.resolveMonitorKey(activeTargetHwnd) }.getOrNull()
+            ?: cap?.displayName?.trim()?.takeIf { it.isNotEmpty() }
+        if (cap != null && cap.currentlyEnabled && (liveKey == null || liveKey.equals(savedKey, ignoreCase = true))) {
+            toggledToHdrByDialbird = true
+            activeMonitorKey = savedKey
+            registerShutdownHookLocked()
+        } else {
+            deleteCrashMarker()
+        }
+    }
+
     private fun restoreActiveMonitorLocked(): Boolean {
         val key = activeMonitorKey
         val hwnd = switchedTargetHwnd
@@ -339,11 +379,13 @@ class WindowsDisplayHdrController(
             toggledToHdrByDialbird = false
             switchedTargetHwnd = 0L
             activeMonitorKey = null
+            deleteCrashMarker()
         }
         return restored
     }
 
     private fun reconcileFromCurrentStateLocked(): HdrToggleDecision {
+        adoptOrClearCrashMarkerLocked()
         val (autoEnabled, anyHdrActive, targetHwnd) = synchronized(stateLock) {
             Triple(autoToggleEnabled, activeSlotHdr.values.any { it }, activeTargetHwnd)
         }
@@ -391,7 +433,10 @@ class WindowsDisplayHdrController(
             toggledToHdrByDialbird = toggledToHdrByDialbird,
         )
         if (decision == HdrToggleDecision.ENABLE_SYSTEM_HDR) {
-            val effectiveKey = cap?.displayName?.trim()?.takeIf { it.isNotEmpty() } ?: currentMonitorKey
+            val effectiveKey = currentMonitorKey ?: cap?.displayName?.trim()?.takeIf { it.isNotEmpty() }
+            if (effectiveKey != null) {
+                persistCrashMarker(effectiveKey)
+            }
             val switched = runCatching {
                 if (effectiveKey != null) {
                     backend.setAdvancedColorEnabledForMonitor(effectiveKey, targetHwnd, true)
@@ -405,6 +450,8 @@ class WindowsDisplayHdrController(
                 activeMonitorKey = effectiveKey
                 registerShutdownHookLocked()
                 return HdrToggleDecision.ENABLE_SYSTEM_HDR
+            } else {
+                deleteCrashMarker()
             }
             return if (restoredPreviousMonitor) HdrToggleDecision.RESTORE_SYSTEM_SDR else HdrToggleDecision.NO_OP
         }
@@ -434,7 +481,8 @@ class WindowsDisplayHdrController(
         override fun resolveMonitorKey(targetHwnd: Long): String? {
             if (!Platform.isWindows()) return null
             return runCatching {
-                resolveGdiDeviceName(User32DisplayConfig.INSTANCE, targetHwnd)
+                resolveTargetDisplayPath(targetHwnd)?.monitorKey
+                    ?: resolveGdiDeviceName(User32DisplayConfig.INSTANCE, targetHwnd)
             }.getOrNull()
         }
 
@@ -506,9 +554,12 @@ class WindowsDisplayHdrController(
             val adapterHighPart: Int,
             val targetId: Int,
             val capability: DisplayHdrCapability,
+            val monitorDevicePath: String = "",
         ) {
             val monitorKey: String
-                get() = capability.displayName.trim().ifEmpty { "$adapterLowPart:$adapterHighPart:$targetId" }
+                get() = monitorDevicePath.trim()
+                    .ifEmpty { capability.displayName.trim() }
+                    .ifEmpty { "$adapterLowPart:$adapterHighPart:$targetId" }
         }
 
         private fun resolveTargetDisplayPath(
@@ -576,11 +627,18 @@ class WindowsDisplayHdrController(
                     targetId = path.targetInfo.id,
                 ) ?: continue
 
+                val targetDevicePath = queryTargetDevicePath(
+                    user32 = user32,
+                    adapterLow = path.targetInfo.adapterId.LowPart,
+                    adapterHigh = path.targetInfo.adapterId.HighPart,
+                    targetId = path.targetInfo.id,
+                ).orEmpty()
                 val candidate = ResolvedDisplayTarget(
                     adapterLowPart = path.targetInfo.adapterId.LowPart,
                     adapterHighPart = path.targetInfo.adapterId.HighPart,
                     targetId = path.targetInfo.id,
                     capability = advInfo.copy(displayName = srcName.orEmpty()),
+                    monitorDevicePath = targetDevicePath,
                 )
 
                 if (preferredTarget != null &&
@@ -590,7 +648,10 @@ class WindowsDisplayHdrController(
                 ) {
                     return candidate
                 }
-                if (desiredDeviceName != null && desiredDeviceName.equals(srcName, ignoreCase = true)) {
+                if (desiredDeviceName != null &&
+                    (desiredDeviceName.equals(targetDevicePath, ignoreCase = true) ||
+                        desiredDeviceName.equals(srcName, ignoreCase = true))
+                ) {
                     return candidate
                 }
                 if (fallbackTarget == null || (!fallbackTarget.capability.supported && candidate.capability.supported)) {
@@ -626,6 +687,25 @@ class WindowsDisplayHdrController(
             if (user32.DisplayConfigGetDeviceInfo(req.pointer) != ERROR_SUCCESS) return null
             req.read()
             return Native.toString(req.viewGdiDeviceName).trim().takeIf { it.isNotEmpty() }
+        }
+
+        private fun queryTargetDevicePath(
+            user32: User32DisplayConfig,
+            adapterLow: Int,
+            adapterHigh: Int,
+            targetId: Int,
+        ): String? {
+            val req = DISPLAYCONFIG_TARGET_DEVICE_NAME().apply {
+                header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME
+                header.size = size()
+                header.adapterId.LowPart = adapterLow
+                header.adapterId.HighPart = adapterHigh
+                header.id = targetId
+                write()
+            }
+            if (user32.DisplayConfigGetDeviceInfo(req.pointer) != ERROR_SUCCESS) return null
+            req.read()
+            return Native.toString(req.monitorDevicePath).trim().takeIf { it.isNotEmpty() }
         }
 
         private fun queryAdvancedColorInfo(
@@ -726,6 +806,21 @@ class WindowsDisplayHdrController(
         @JvmField var viewGdiDeviceName: CharArray = CharArray(32)
     }
 
+    @Structure.FieldOrder(
+        "header", "flags", "outputTechnology", "edidManufactureId",
+        "edidProductCodeId", "connectorInstance", "monitorFriendlyDeviceName", "monitorDevicePath",
+    )
+    internal class DISPLAYCONFIG_TARGET_DEVICE_NAME : Structure() {
+        @JvmField var header: DISPLAYCONFIG_DEVICE_INFO_HEADER = DISPLAYCONFIG_DEVICE_INFO_HEADER()
+        @JvmField var flags: Int = 0
+        @JvmField var outputTechnology: Int = 0
+        @JvmField var edidManufactureId: Short = 0
+        @JvmField var edidProductCodeId: Short = 0
+        @JvmField var connectorInstance: Int = 0
+        @JvmField var monitorFriendlyDeviceName: CharArray = CharArray(64)
+        @JvmField var monitorDevicePath: CharArray = CharArray(128)
+    }
+
     @Structure.FieldOrder("header", "value", "colorEncoding", "bitsPerColorChannel")
     internal class DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO : Structure() {
         @JvmField var header: DISPLAYCONFIG_DEVICE_INFO_HEADER = DISPLAYCONFIG_DEVICE_INFO_HEADER()
@@ -775,6 +870,7 @@ class WindowsDisplayHdrController(
         const val MONITOR_DEFAULTTOPRIMARY = 1
 
         const val DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME = 1
+        const val DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2
         const val DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO = 9
         const val DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE = 10
 

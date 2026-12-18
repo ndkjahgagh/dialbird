@@ -7,6 +7,8 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.MultiViewPresetEntity
 import com.dialbird.app.data.db.runInWriteTransaction
+import com.dialbird.app.player.DeviceMemoryTier
+import com.dialbird.app.player.MultiViewBudgetPolicy
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.VideoAspectMode
@@ -314,6 +316,21 @@ class PlaybackEngineTilePlayback(
                     engine.applyLiveSettings(slotId, updated, VideoAspectMode.FIT)
                 }
             }
+            // M248: Forward per-slot video cap so hero/focused/zoomed Multi-View tiles lift the qHD@30 ceiling.
+            val cap = MultiViewBudgetPolicy.computeTileVideoCap(
+                layout = layout,
+                tileIndex = slotId,
+                focusedTileIndex = focusedSlotIndex,
+                tileCount = clampedCount,
+                memoryTier = DeviceMemoryTier.STANDARD,
+                smartScalingEnabled = smartScalingEnabled,
+            )
+            engine.updateMultiViewSlotVideoCap(
+                slotId = slotId,
+                maxWidth = cap.maxWidth,
+                maxHeight = cap.maxHeight,
+                maxFps = cap.maxFrameRate,
+            )
         }
         onVideoCapsChanged?.invoke(layout, focusedSlotIndex, clampedCount, smartScalingEnabled)
     }

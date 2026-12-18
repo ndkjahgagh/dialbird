@@ -1,6 +1,7 @@
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
@@ -994,6 +995,8 @@ fun finalizeStagedLinuxMpvDir(dir: File) {
             }
         }
     }
+    // P27: Rename versioned libraries to their SONAME instead of keeping duplicate symlink copies
+    // (Gradle Sync dereferences symlinks and ships every library twice when filename != SONAME).
     for (stagedFile in stagedSoFiles) {
         val readelfLines = runBoundedToolOutput(listOf("readelf", "-d", stagedFile.absolutePath))
             ?: throw GradleException("Could not inspect staged Linux library: ${stagedFile.absolutePath}")
@@ -1005,12 +1008,11 @@ fun finalizeStagedLinuxMpvDir(dir: File) {
         if (aliasFile.name == stagedFile.name) continue
         val aliasPath = aliasFile.toPath()
         if (Files.isSymbolicLink(aliasPath)) {
-            if (Files.readSymbolicLink(aliasPath).toString() == stagedFile.name) continue
             Files.delete(aliasPath)
         } else if (Files.exists(aliasPath, LinkOption.NOFOLLOW_LINKS)) {
             continue
         }
-        Files.createSymbolicLink(aliasPath, Paths.get(stagedFile.name))
+        Files.move(stagedFile.toPath(), aliasPath, StandardCopyOption.REPLACE_EXISTING)
     }
     runLinuxNativeClosure("--verify", dir.absolutePath)
 }

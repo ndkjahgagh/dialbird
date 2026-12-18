@@ -77,17 +77,21 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.awt.AWTEvent
+import java.awt.Desktop
 import java.awt.Dimension
 import java.awt.Frame
 import java.awt.GraphicsEnvironment
 import java.awt.Toolkit
 import java.awt.Window
+import java.awt.desktop.AppReopenedListener
+import java.awt.desktop.QuitResponse
 import java.awt.event.AWTEventListener
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
 import java.awt.event.WindowStateListener
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.swing.SwingUtilities
 import kotlin.math.roundToInt
 
@@ -134,13 +138,15 @@ internal object DesktopMainWindowPolicies {
         state.activeSection == NavSection.SETTINGS ||
         state.playerEngineUnavailable
 
-    /** VP1-DSK-17: Never hold a matched cinema refresh rate (e.g., 24 Hz) while hidden to tray or minimized. */
+    /** VP1-DSK-17 / M256: Never hold a matched cinema refresh rate outside fullscreen or while hidden/minimized. */
     fun isAfrVideoActive(
         windowVisible: Boolean,
         windowMinimized: Boolean,
         state: MainUiState,
+        isFullscreen: Boolean = true,
     ): Boolean = windowVisible &&
         !windowMinimized &&
+        isFullscreen &&
         state.singlePlayer.isSinglePlayerOpen &&
         state.singlePlayer.errorMessage == null
 
@@ -221,9 +227,16 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
     val mediaAndTaskbarBridge = remember { WindowsMediaAndTaskbarBridge() }
     val desktopWindowIcon = remember { DesktopTrayManager.loadTrayAwtImage() }
     val shuttingDown = remember { AtomicBoolean(false) }
+    val pendingQuitResponse = remember { AtomicReference<QuitResponse?>(null) }
 
     fun showVolumeOsd(fraction: Float) {
-        volumeOsdPercent = (fraction * 100f).roundToInt().coerceIn(0, 100)
+        val pct = (fraction * 100f).roundToInt().coerceIn(0, 100)
+        // M179: Render transient volume changes via mpv's native OSD in WID mode instead of tearing down HWND/HDR.
+        if (rawPlaybackEngine.isUsingNativeWidSurface(0)) {
+            rawPlaybackEngine.showTransientOsd(0, "Volume $pct%", 1_400L)
+            return
+        }
+        volumeOsdPercent = pct
         volumeOsdSeq++
     }
 
@@ -291,8 +304,50 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
             powerInhibitor = powerInhibitor,
             afrManager = afrManager,
             mediaAndTaskbarBridge = mediaAndTaskbarBridge,
-            onCompleteOnEdt = { exitApplication() },
+            onCompleteOnEdt = {
+                val quitResponse = pendingQuitResponse.getAndSet(null)
+                if (quitResponse != null) {
+                    runCatching { quitResponse.performQuit() }.onFailure { exitApplication() }
+                } else {
+                    exitApplication()
+                }
+            },
         )
+    }
+
+    // M176: Route macOS Cmd+Q through ordered shutdown and Dock click reopen through raiseMainWindowOnEdt.
+    DisposableEffect(Unit) {
+        if (!Desktop.isDesktopSupported()) {
+            onDispose { }
+        } else {
+            val desktop = Desktop.getDesktop()
+            val installedQuit = runCatching {
+                if (desktop.isSupported(Desktop.Action.APP_QUIT_HANDLER)) {
+                    desktop.setQuitHandler { _, response ->
+                        pendingQuitResponse.set(response)
+                        if (!shuttingDown.get()) {
+                            SwingUtilities.invokeLater { shutdownUiKeepDvrActive() }
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            }.getOrDefault(false)
+            val reopenListener = AppReopenedListener { raiseMainWindowOnEdt() }
+            val installedReopen = runCatching {
+                if (desktop.isSupported(Desktop.Action.APP_EVENT_REOPENED)) {
+                    desktop.addAppEventListener(reopenListener)
+                    true
+                } else {
+                    false
+                }
+            }.getOrDefault(false)
+            onDispose {
+                if (installedQuit) runCatching { desktop.setQuitHandler(null) }
+                if (installedReopen) runCatching { desktop.removeAppEventListener(reopenListener) }
+            }
+        }
     }
 
     fun toggleActiveSlotMute() {
@@ -350,6 +405,10 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
             withContext(Dispatchers.IO) { DesktopTimeZoneRefresher.refresh() }
             periodicSyncScheduler.nudge()
         }
+    }
+
+    LaunchedEffect(uiState.captionStyle) {
+        rawPlaybackEngine.updateCaptionStyle(uiState.captionStyle)
     }
 
     LaunchedEffect(uiState.activeSection, uiState.multiView.tileChannels.size) {
@@ -491,6 +550,7 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
                 windowVisible = isVisible,
                 windowMinimized = windowState.isMinimized,
                 state = uiState,
+                isFullscreen = fullscreenState.isFullscreen,
             ),
             isLiveStream = uiState.singlePlayer.isLiveStream,
             videoFpsFloat = DesktopMainWindowPolicies.quantizeAfrFps(

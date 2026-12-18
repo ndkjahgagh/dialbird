@@ -315,7 +315,7 @@ class V343DesktopPlayerHooksTest {
             request,
             "News One",
         )
-        assertEquals(listOf("vlc.exe", request.url), vlc.take(2))
+        assertEquals(listOf("vlc.exe", "--no-one-instance", request.url), vlc.take(3))
         assertTrue(vlc.contains(":http-user-agent=DialbirdTest/1.0"))
         assertTrue(vlc.contains(":http-referrer=https://portal.example.invalid/"))
 

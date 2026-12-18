@@ -5,7 +5,11 @@ import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import okhttp3.Call
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.Credentials
 import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -39,10 +43,9 @@ class OriginBoundPlaybackProxy(
 ) : Closeable {
 
     private val ownsUpstreamClient: Boolean = providedUpstreamClient == null
-    private val proxyCookieJar: ProxyTrustStore.PlaybackProxyCookieJar? =
-        if (providedUpstreamClient == null) ProxyTrustStore.PlaybackProxyCookieJar() else null
+    // M226: Manage cookies strictly per ProxySession so cookies never leak across sessions.
     private val upstreamClient: OkHttpClient = providedUpstreamClient
-        ?: ProxyTrustStore.defaultClient(proxyCookieJar!!)
+        ?: ProxyTrustStore.defaultClient(CookieJar.NO_COOKIES)
 
     data class OriginKey(
         val scheme: String,
@@ -95,6 +98,10 @@ class OriginBoundPlaybackProxy(
         val credentialed: Boolean = false,
         /** Upstream URL the session was registered for; its responses are the session's primary status. */
         val primaryTarget: String? = null,
+        /** Parsed [primaryTarget] cached for same-origin Basic-auth fallback (`M113`). */
+        val primaryParsedUrl: ParsedHttpUrl? = primaryTarget?.toParsedHttpUrlOrNull(),
+        /** M226: Per-session cookie jar cleared immediately on [unregisterSession]. */
+        val cookieJar: ProxyTrustStore.PlaybackProxyCookieJar = ProxyTrustStore.PlaybackProxyCookieJar(),
         /** Pinned origin IP zone resolved at registration. */
         val originZone: OriginIpZone = ProxySsrfPolicy.defaultOriginZone(allowedOrigin, allowPrivateLan, allowLoopback),
         /** Canonical IP addresses pinned for [allowedOrigin] at registration. */
@@ -265,6 +272,7 @@ class OriginBoundPlaybackProxy(
             allowLoopback = allowLoopback,
             verifyHost = verifyHost?.trim()?.takeIf { it.isNotEmpty() },
             primaryTarget = parsed.toString(),
+            primaryParsedUrl = parsed,
             originZone = originPin.zone,
             pinnedOriginIps = originPin.pinnedOriginIps,
         )
@@ -302,7 +310,7 @@ class OriginBoundPlaybackProxy(
     fun unregisterSession(proxyUrlOrSessionId: String) {
         val sid = sessionIdOf(proxyUrlOrSessionId)
         if (!sid.isNullOrBlank()) {
-            sessions.remove(sid)
+            sessions.remove(sid)?.cookieJar?.clear()
             sessionFailures.remove(sid)
             manifestTargets.remove(sid)
             manifestLineages.remove(sid)
@@ -733,9 +741,45 @@ class OriginBoundPlaybackProxy(
             } else {
                 reqBuilder.get()
             }
+            var hasAuthHeader = false
+            var configuredCookieHeader: String? = null
             for ((k, v) in outboundHeaders) {
                 if (k.equals("user-agent", ignoreCase = true)) continue
+                if (k.equals("authorization", ignoreCase = true)) hasAuthHeader = true
+                if (k.equals("cookie", ignoreCase = true)) {
+                    configuredCookieHeader = v
+                    continue
+                }
                 reqBuilder.header(k, v)
+            }
+            // M113: Convert URL userinfo (direct or same-origin primaryTarget) into Basic Authorization.
+            if (sendAuth && !hasAuthHeader) {
+                val strictHttpsBlock = !current.isHttps && StreamUrlResolver.isStrictHttpsCredentialsEnabled()
+                if (!strictHttpsBlock) {
+                    val credSource = when {
+                        current.encodedUsername.isNotEmpty() || current.encodedPassword.isNotEmpty() -> current
+                        else -> session.primaryParsedUrl?.takeIf {
+                            it.encodedUsername.isNotEmpty() || it.encodedPassword.isNotEmpty()
+                        }
+                    }
+                    if (credSource != null) {
+                        reqBuilder.header(
+                            "Authorization",
+                            Credentials.basic(credSource.username, credSource.password, StandardCharsets.UTF_8),
+                        )
+                    }
+                }
+            }
+            // M226: Merge session cookies matching this hop URL without leaking across zones or sessions.
+            val currentHttpUrl = current.toString().toHttpUrlOrNull()
+            val mergedCookie = if (currentHttpUrl != null && (sendAuth || !currentIsLoopback)) {
+                val jarCookies = session.cookieJar.loadForRequest(currentHttpUrl)
+                mergeCookieHeaders(configuredCookieHeader, jarCookies)
+            } else {
+                configuredCookieHeader
+            }
+            if (!mergedCookie.isNullOrBlank()) {
+                reqBuilder.header("Cookie", mergedCookie)
             }
             if (rangeHeader != null) {
                 reqBuilder.header("Range", LibMpvNative.stripCrlfAndControl(rangeHeader))
@@ -753,6 +797,12 @@ class OriginBoundPlaybackProxy(
                         writeProxyFailure(output, session, kind, 502, "Upstream connection failed", primaryKey, allowKeepAlive)
                     } else {
                         writeProxyFailure(output, session, kind, 403, "Blocked upstream connection", primaryKey, allowKeepAlive)
+                    }
+                }
+                if (currentHttpUrl != null) {
+                    val setCookies = Cookie.parseAll(currentHttpUrl, resp.headers)
+                    if (setCookies.isNotEmpty()) {
+                        session.cookieJar.saveFromResponse(currentHttpUrl, setCookies)
                     }
                 }
 
@@ -887,13 +937,41 @@ class OriginBoundPlaybackProxy(
         val checkEmpty = primaryGet && finalResp.code == 200 && session.mediaBytes.get() == 0L
         if (primaryGet) session.emptyHttpResponse = checkEmpty && contentLenHint == 0L
 
-        val sniffedHls = !declaredHls && !explicitDash && !candidateXml &&
+        val sniffedBytes = if (!declaredHls && !explicitDash && !candidateXml &&
             method != "HEAD" &&
             finalResp.isSuccessful &&
-            contentLenHint <= MAX_PLAYLIST_BYTES &&
-            ProxyManifestRewriter.bodyStartsWithExtM3u(finalResp)
+            contentLenHint <= MAX_PLAYLIST_BYTES
+        ) {
+            ProxyManifestRewriter.peekPrefixBytes(finalResp)
+        } else {
+            ByteArray(0)
+        }
+        val sniffedText = if (sniffedBytes.isNotEmpty()) sniffedBytes.toString(StandardCharsets.UTF_8) else ""
+        val sniffedHls = sniffedText.isNotEmpty() && ProxyManifestRewriter.looksLikeHlsPlaylistText(sniffedText)
+        val declaredPls = !declaredHls && !explicitDash && !candidateXml &&
+            ProxyManifestRewriter.isPlsPlaylistResponse(current, contentType)
+        val sniffedPls = !declaredHls && !explicitDash && !candidateXml && !sniffedHls &&
+            sniffedText.isNotEmpty() && ProxyManifestRewriter.looksLikePlsPlaylistText(sniffedText)
+        val sniffedBlockedPlaylist = !declaredHls && !explicitDash && !candidateXml && !sniffedHls && !sniffedPls &&
+            sniffedText.isNotEmpty() && ProxyManifestRewriter.looksLikeBlockedMpvPlaylistText(sniffedText)
+        val declaredOtherPlaylist = !declaredHls && !explicitDash && !candidateXml && !sniffedHls && !declaredPls && !sniffedPls &&
+            ProxyManifestRewriter.isM3uOrPlsHint(current, contentType) &&
+            sniffedBytes.isNotEmpty() &&
+            ProxyManifestRewriter.looksLikeHeaderlessPlaylistText(sniffedBytes, sniffedText)
+        if (sniffedBlockedPlaylist || declaredOtherPlaylist) {
+            return writeProxyFailure(
+                output,
+                session,
+                ProxyFailureKind.BLOCKED_BY_POLICY,
+                403,
+                "Blocked external playlist format",
+                primaryKey,
+                allowKeepAlive,
+            )
+        }
         val looksLikeHls = declaredHls || sniffedHls
-        val rewritesManifest = finalResp.isSuccessful && (looksLikeHls || explicitDash || candidateXml)
+        val looksLikePls = declaredPls || sniffedPls
+        val rewritesManifest = finalResp.isSuccessful && (looksLikeHls || looksLikePls || explicitDash || candidateXml)
         val shouldBufferForInspection = method != "HEAD" &&
             rewritesManifest &&
             (!candidateXml || contentLenHint <= MAX_PLAYLIST_BYTES)
@@ -926,6 +1004,41 @@ class OriginBoundPlaybackProxy(
                     code = finalResp.code,
                     reason = finalResp.message.ifBlank { "OK" },
                     contentType = ProxyManifestRewriter.HLS_PLAYLIST_CONTENT_TYPE,
+                    contentLength = outBytes.size.toLong(),
+                    extraHeaders = "",
+                    keepAlive = allowKeepAlive,
+                    chunked = false,
+                    keepAliveTimeoutSeconds = keepAliveTimeoutSeconds,
+                )
+                if (outBytes.isNotEmpty()) {
+                    output.write(outBytes)
+                }
+                output.flush()
+                return allowKeepAlive
+            } else if ((looksLikePls || ProxyManifestRewriter.looksLikePlsPlaylistText(rawText)) &&
+                ProxyManifestRewriter.looksLikePlsPlaylistText(rawText)
+            ) {
+                val rewritten = manifestRewriter.rewritePlsPlaylistForProxy(
+                    manifestText = rawText,
+                    playlistBaseUrl = current,
+                    session = session,
+                    manifestLeftLanZone = manifestLeftLanZone,
+                    manifestStillSameOrigin = manifestStillSameOrigin,
+                ) ?: return writeProxyFailure(
+                    output,
+                    session,
+                    ProxyFailureKind.BLOCKED_BY_POLICY,
+                    403,
+                    "Blocked external playlist",
+                    primaryKey,
+                    allowKeepAlive,
+                )
+                val outBytes = rewritten.toByteArray(StandardCharsets.UTF_8)
+                ProxyHttpServer.writeHttpHeaders(
+                    output = output,
+                    code = finalResp.code,
+                    reason = finalResp.message.ifBlank { "OK" },
+                    contentType = "audio/x-scpls; charset=utf-8",
                     contentLength = outBytes.size.toLong(),
                     extraHeaders = "",
                     keepAlive = allowKeepAlive,
@@ -973,6 +1086,18 @@ class OriginBoundPlaybackProxy(
                 }
                 output.flush()
                 return allowKeepAlive
+            } else if (ProxyManifestRewriter.looksLikeBlockedMpvPlaylistText(rawText) ||
+                ((looksLikeHls || looksLikePls) && ProxyManifestRewriter.looksLikeHeaderlessPlaylistText(bodyBytes, rawText))
+            ) {
+                return writeProxyFailure(
+                    output,
+                    session,
+                    ProxyFailureKind.BLOCKED_BY_POLICY,
+                    403,
+                    "Blocked external playlist format",
+                    primaryKey,
+                    allowKeepAlive,
+                )
             }
             ProxyHttpServer.writeHttpHeaders(
                 output = output,
@@ -1119,6 +1244,7 @@ class OriginBoundPlaybackProxy(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        sessions.values.forEach { it.cookieJar.clear() }
         sessions.clear()
         sessionFailures.clear()
         manifestTargets.clear()
@@ -1127,7 +1253,6 @@ class OriginBoundPlaybackProxy(
             cancelSessionCalls(sid)
         }
         derivedClients.clear()
-        proxyCookieJar?.clear()
         httpServer.close()
         if (ownsUpstreamClient) {
             runCatching { upstreamClient.dispatcher.executorService.shutdown() }
@@ -1156,6 +1281,26 @@ class OriginBoundPlaybackProxy(
 
         internal fun looksLikeHlsPlaylistText(text: String): Boolean =
             ProxyManifestRewriter.looksLikeHlsPlaylistText(text)
+
+        internal fun mergeCookieHeaders(configuredCookie: String?, jarCookies: List<Cookie>): String? {
+            if (jarCookies.isEmpty()) return configuredCookie?.takeIf { it.isNotBlank() }
+            val parts = LinkedHashMap<String, String>()
+            if (!configuredCookie.isNullOrBlank()) {
+                for (pair in configuredCookie.split(';')) {
+                    val trimmed = pair.trim()
+                    if (trimmed.isEmpty()) continue
+                    val eq = trimmed.indexOf('=')
+                    if (eq > 0) {
+                        parts[trimmed.substring(0, eq).trim()] = trimmed.substring(eq + 1).trim()
+                    }
+                }
+            }
+            for (c in jarCookies) {
+                parts.putIfAbsent(c.name, c.value)
+            }
+            if (parts.isEmpty()) return null
+            return parts.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        }
 
         internal fun sanitizeRetryAfter(raw: String?): String? =
             ProxySsrfPolicy.sanitizeRetryAfter(raw)

@@ -416,6 +416,67 @@ internal object LibMpvNative {
 
     private interface CLibrary : Library {
         fun setlocale(category: Int, locale: String?): String?
+        fun setenv(name: String, value: String, overwrite: Int): Int
+    }
+
+    private interface WinCrtEnv : Library {
+        fun _putenv_s(name: String, value: String): Int
+    }
+
+    private val winCrtEnv: WinCrtEnv? by lazy {
+        if (detectDesktopOs() != DesktopOs.WINDOWS) null
+        else runCatching { Native.load("ucrtbase", WinCrtEnv::class.java) }.getOrNull()
+            ?: runCatching { Native.load("msvcrt", WinCrtEnv::class.java) }.getOrNull()
+    }
+
+    /** M189: Pure helper ensuring literal `127.0.0.1`, `localhost`, and `::1` are in `no_proxy`. */
+    internal fun mergeLoopbackNoProxy(existing: String?): String {
+        val entries = existing.orEmpty()
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toMutableList()
+        val seenLower = entries.mapTo(HashSet()) { it.lowercase() }
+        for (req in LOOPBACK_NO_PROXY_ENTRIES) {
+            if (seenLower.add(req.lowercase())) {
+                entries.add(req)
+            }
+        }
+        return entries.joinToString(",")
+    }
+
+    private val LOOPBACK_NO_PROXY_ENTRIES = listOf("127.0.0.1", "localhost", "::1")
+
+    /**
+     * M189: FFmpeg's HTTP protocol reads `http_proxy` from the CRT environment and does not treat
+     * `localhost` or CIDR ranges as matching `127.0.0.1`. Patch `no_proxy` (and `NO_PROXY` if set)
+     * in the process CRT environment before `libmpv` initializes whenever `http_proxy`/`HTTP_PROXY` is set.
+     */
+    fun ensureLoopbackNoProxy(
+        envGetter: (String) -> String? = System::getenv,
+        envSetter: ((String, String) -> Unit)? = null,
+    ) {
+        val hasHttpProxy = !envGetter("http_proxy").isNullOrBlank() || !envGetter("HTTP_PROXY").isNullOrBlank()
+        if (!hasHttpProxy) return
+        val setter = envSetter ?: { name, value ->
+            if (detectDesktopOs() == DesktopOs.WINDOWS) {
+                runCatching { winCrtEnv?._putenv_s(name, value) }
+            } else {
+                runCatching { cLibrary?.setenv(name, value, 1) }
+            }
+        }
+        val curLower = envGetter("no_proxy")
+        val mergedLower = mergeLoopbackNoProxy(curLower)
+        if (mergedLower != curLower?.trim()) {
+            setter("no_proxy", mergedLower)
+        }
+        val curUpper = envGetter("NO_PROXY")
+        if (curUpper != null) {
+            val mergedUpper = mergeLoopbackNoProxy(curUpper)
+            if (mergedUpper != curUpper.trim()) {
+                setter("NO_PROXY", mergedUpper)
+            }
+        }
     }
 
     private val cLibrary: CLibrary? by lazy {
@@ -443,6 +504,7 @@ internal object LibMpvNative {
     /** H21: Verifies both library loading and `mpv_create()` succeed (used by `--probe`). */
     fun probeCreateAndDestroy(): Boolean = runCatching {
         ensureCLocaleNumeric()
+        ensureLoopbackNoProxy()
         val handle = api.mpv_create() ?: return@runCatching false
         try {
             true
@@ -845,6 +907,7 @@ internal object LibMpvNative {
     }
 
     private fun loadApi(): LibMpvApi {
+        ensureLoopbackNoProxy()
         val os = detectDesktopOs()
         val libFile = findLibMpvFile(os = os)
         if (libFile != null) {

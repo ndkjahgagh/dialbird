@@ -151,6 +151,56 @@ internal class ProxyManifestRewriter(
         return out.joinToString("\n")
     }
 
+    /**
+     * M03: Rewrites `[playlist]` (PLS) `FileN=` lines through [buildQueryFetchUrl] and drops blocked
+     * entries so libmpv never opens upstream or LAN URLs directly outside the proxy.
+     * Returns `null` when no valid playable `FileN=` entry survives policy filtering.
+     */
+    fun rewritePlsPlaylistForProxy(
+        manifestText: String,
+        playlistBaseUrl: ParsedHttpUrl,
+        session: OriginBoundPlaybackProxy.ProxySession,
+        manifestLeftLanZone: Boolean = false,
+        manifestStillSameOrigin: Boolean = ProxySsrfPolicy.isEquivalentSessionOrigin(
+            OriginBoundPlaybackProxy.OriginKey.from(playlistBaseUrl),
+            session,
+        ),
+    ): String? {
+        val lines = manifestText.removePrefix("\uFEFF").replace("\r\n", "\n").replace('\r', '\n').split('\n')
+        val out = ArrayList<String>(lines.size)
+        var rewrittenCount = 0
+        for (rawLine in lines) {
+            val match = PLS_FILE_LINE_RE.matchEntire(rawLine)
+            if (match != null) {
+                val rawUri = match.groupValues[2]
+                val resolved = resolvePlaylistEntry(
+                    rawUri = rawUri,
+                    playlistBaseUrl = playlistBaseUrl,
+                    session = session,
+                    manifestLeftLanZone = manifestLeftLanZone,
+                    manifestStillSameOrigin = manifestStillSameOrigin,
+                )
+                if (resolved != null) {
+                    rewrittenCount++
+                    val proxied = buildQueryFetchUrl(session.sessionId, resolved.url.toString(), resolved.lineage)
+                    out.add("File$rewrittenCount=$proxied")
+                }
+            } else {
+                val trimmed = rawLine.trim()
+                if (trimmed.startsWith("NumberOfEntries=", ignoreCase = true) ||
+                    trimmed.startsWith("Title", ignoreCase = true) && trimmed.contains('=') ||
+                    trimmed.startsWith("Length", ignoreCase = true) && trimmed.contains('=')
+                ) {
+                    continue
+                }
+                out.add(rawLine)
+            }
+        }
+        if (rewrittenCount == 0) return null
+        out.add("NumberOfEntries=$rewrittenCount")
+        return out.joinToString("\n")
+    }
+
     fun rewriteDashManifestForProxy(
         manifestText: String,
         manifestBaseUrl: ParsedHttpUrl,
@@ -494,6 +544,9 @@ internal class ProxyManifestRewriter(
 
         private val EXPLICIT_SCHEME_RE = Regex("""^([A-Za-z][A-Za-z0-9+.\-]*):""")
         private val URI_ATTR_RE = Regex("""URI="([^"]*)"""", RegexOption.IGNORE_CASE)
+        private val PLS_FILE_LINE_RE = Regex("""^(\s*File\d+\s*=\s*)(.+?)\s*$""", RegexOption.IGNORE_CASE)
+        private val BLOCKED_MPV_PLAYLIST_PREFIXES = listOf("[reference]", "[internetshortcut]", "# mpv edl")
+        private val HEADERLESS_URL_SCHEME_RE = Regex("""^(?:[A-Za-z][A-Za-z0-9+.\-]*://|//)""")
 
         /**
          * A `URI=` attribute whose value is not double-quoted. FFmpeg starts an attribute key after the tag's `:`,
@@ -537,6 +590,57 @@ internal class ProxyManifestRewriter(
             val ct = contentType?.lowercase(Locale.ROOT).orEmpty()
             if ("mpegurl" in ct) return true
             return url.encodedPath.endsWith(".m3u8", ignoreCase = true)
+        }
+
+        internal fun isM3uOrPlsHint(url: ParsedHttpUrl, contentType: String?): Boolean {
+            val ct = contentType?.lowercase(Locale.ROOT).orEmpty()
+            if ("scpls" in ct || "audio/x-pls" in ct || "application/pls" in ct || "mpegurl" in ct) return true
+            val path = url.encodedPath.lowercase(Locale.ROOT)
+            return path.endsWith(".pls") || path.endsWith(".m3u") || path.endsWith(".m3u8") ||
+                path.endsWith(".asx") || path.endsWith(".wax") || path.endsWith(".wvx")
+        }
+
+        internal fun isPlsPlaylistResponse(url: ParsedHttpUrl, contentType: String?): Boolean {
+            val ct = contentType?.lowercase(Locale.ROOT).orEmpty()
+            if ("scpls" in ct || "audio/x-pls" in ct || "application/pls" in ct) return true
+            return url.encodedPath.endsWith(".pls", ignoreCase = true)
+        }
+
+        internal fun looksLikePlsPlaylistText(text: String): Boolean =
+            text.trimStart('\uFEFF', ' ', '\t', '\r', '\n').startsWith("[playlist]", ignoreCase = true)
+
+        /** True for mpv playlist/EDL formats that bypass our proxy if relayed raw (`M03`). */
+        internal fun looksLikeBlockedMpvPlaylistText(text: String): Boolean {
+            val trimmed = text.trimStart('\uFEFF', ' ', '\t', '\r', '\n').lowercase(Locale.ROOT)
+            if (trimmed.isEmpty()) return false
+            return BLOCKED_MPV_PLAYLIST_PREFIXES.any { trimmed.startsWith(it) }
+        }
+
+        /** True when a non-binary body under an M3U/PLS MIME or extension looks like a headerless URL list. */
+        internal fun looksLikeHeaderlessPlaylistText(bytes: ByteArray, rawText: String): Boolean {
+            if (bytes.isEmpty()) return false
+            // Binary MPEG-TS starts with sync byte 0x47 or contains NUL bytes.
+            if (bytes[0] == 0x47.toByte() || bytes.take(512).any { it == 0.toByte() }) return false
+            val lines = rawText.removePrefix("\uFEFF").lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.startsWith("#") }
+                .take(16)
+                .toList()
+            if (lines.isEmpty()) return false
+            return lines.any { line ->
+                HEADERLESS_URL_SCHEME_RE.containsMatchIn(line) ||
+                    line.contains(".m3u8", ignoreCase = true) ||
+                    line.contains(".ts", ignoreCase = true) ||
+                    line.contains(".aac", ignoreCase = true) ||
+                    line.contains(".mp3", ignoreCase = true) ||
+                    line.startsWith("/")
+            }
+        }
+
+        internal fun peekPrefixBytes(resp: Response, maxBytes: Long = HLS_SNIFF_BYTES): ByteArray = try {
+            resp.peekBody(maxBytes).bytes()
+        } catch (_: IOException) {
+            ByteArray(0)
         }
 
         internal fun isExplicitDashManifest(url: ParsedHttpUrl, contentType: String?): Boolean {

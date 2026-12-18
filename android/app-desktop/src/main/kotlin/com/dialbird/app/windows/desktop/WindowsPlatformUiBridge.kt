@@ -13,11 +13,13 @@ import com.dialbird.app.i18n.ComposeResourceStrings
 import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.PlaybackRecoveryPolicy
+import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.settings.OssComponent
 import com.dialbird.app.ui.settings.OssLicense
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
+import com.dialbird.app.windows.desktop.player.WindowsSavedRecordingPlayer
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.cast_reject_dns_blocked
 import com.dialbird.shared.ui.generated.resources.err_external_disclosure_required
@@ -59,6 +61,7 @@ import java.text.SimpleDateFormat
 import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.TimeUnit
 import javax.swing.JFileChooser
 import javax.swing.SwingUtilities
@@ -272,8 +275,22 @@ class WindowsPlatformUiBridge(
 
     private val preferenceWriter = DesktopPreferenceWriter()
     private val diagnosticsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeSavedPlayers = CopyOnWriteArraySet<WindowsSavedRecordingPlayer>()
+    @Volatile private var savedPlayersMuted: Boolean = false
+
+    /** M246: Tracks active saved-recording players so desktop volume and mute changes apply live. */
+    fun registerSavedRecordingPlayer(player: WindowsSavedRecordingPlayer) {
+        activeSavedPlayers.add(player)
+        player.setVolume(volumeFraction)
+        player.setMuted(savedPlayersMuted || volumeFraction <= 0.001f)
+    }
+
+    fun unregisterSavedRecordingPlayer(player: WindowsSavedRecordingPlayer) {
+        activeSavedPlayers.remove(player)
+    }
 
     override fun close() {
+        activeSavedPlayers.clear()
         diagnosticsScope.cancel()
         preferenceWriter.close()
     }
@@ -295,6 +312,11 @@ class WindowsPlatformUiBridge(
             prefs.edit { putInt(PREF_DESKTOP_VOLUME_PERCENT, percent) }
         }
         val muted = clamped <= 0.001f
+        savedPlayersMuted = muted
+        activeSavedPlayers.forEach { sp ->
+            sp.setVolume(clamped)
+            sp.setMuted(muted)
+        }
         val activeSlots = playbackEngine.slots.value
         val focusedAudioSlot = playbackEngine.focusedAudioSlotId()
         activeSlots.forEach { (slotId, slotState) ->
@@ -320,6 +342,8 @@ class WindowsPlatformUiBridge(
         val slot = playbackEngine.acquireSlot(slotId)
         val nextMute = !playbackEngine.getSlotMute(slotId)
         playbackEngine.setSlotMute(slotId, nextMute)
+        savedPlayersMuted = nextMute
+        activeSavedPlayers.forEach { sp -> sp.setMuted(nextMute) }
         if (nextMute) {
             slot.setVolume(0f)
         } else {
@@ -581,12 +605,37 @@ class WindowsPlatformUiBridge(
         }
         val player = DesktopExternalPlayer.discover(DesktopExternalPlayer.configuredPath(prefs))
         val launched = if (player != null) {
+            val quota = selected.quota
             val prepared = DesktopExternalPlayer.prepareLaunchCommand(
                 player = player,
                 request = selected,
                 title = title,
                 proxy = runCatching { playbackEngine.sharedOrOwnedPlaybackProxy() }.getOrNull(),
             )
+            // M116: Account external-player HTTP sessions in StreamCapacity and free slot 0 on contention.
+            if (quota != null && prepared.proxySessionUrl != null) {
+                val capacity = StreamCapacity.device
+                val sameSlot0 = playbackEngine.hasSlot(0) &&
+                    store.uiState.value.singlePlayer.isSinglePlayerOpen
+                if (sameSlot0) {
+                    withContext(Dispatchers.Main) {
+                        runCatching { onLaunched() }
+                        runCatching { playbackEngine.acquireSlot(0).stop() }
+                    }
+                }
+                val acquired = capacity.watch(
+                    owner = prepared,
+                    quota = quota,
+                    isAudible = { true },
+                    pause = prepared.unregisterProxySession,
+                )
+                if (!acquired) {
+                    runCatching { prepared.unregisterProxySession() }
+                    toast(store, uiString(Res.string.err_external_unavailable))
+                    return
+                }
+                prepared.onUnregistered { capacity.release(prepared) }
+            }
             DesktopExternalPlayer.launchPrepared(prepared)
         } else {
             false

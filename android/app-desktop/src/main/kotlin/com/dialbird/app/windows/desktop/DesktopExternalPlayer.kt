@@ -42,6 +42,11 @@ object DesktopExternalPlayer {
         val command: List<String>,
         val proxySessionUrl: String? = null,
         val unregisterProxySession: () -> Unit = {},
+        /** M159: Cancels the fixed fallback expiry once `Process.onExit()` is registered. */
+        val cancelExpiry: () -> Unit = {},
+        /** M163: Used when a child exits within the fast-exit grace window (e.g., VLC/wrapper hand-off). */
+        val activeCallCount: () -> Int = { 0 },
+        val onUnregistered: ((() -> Unit) -> Unit) = {},
     )
 
     /** Optional explicit player path (mpv or VLC executable) persisted in desktop prefs. */
@@ -347,11 +352,16 @@ object DesktopExternalPlayer {
             if (proxyUrl != null) {
                 val unregistered = AtomicBoolean(false)
                 val expiryFutureRef = AtomicReference<ScheduledFuture<*>?>(null)
+                val unregisterHookRef = AtomicReference<(() -> Unit)?>(null)
                 val unregister: () -> Unit = {
                     if (unregistered.compareAndSet(false, true)) {
                         runCatching { expiryFutureRef.getAndSet(null)?.cancel(false) }
                         runCatching { proxy.unregisterSession(proxyUrl) }
+                        runCatching { unregisterHookRef.getAndSet(null)?.invoke() }
                     }
+                }
+                val cancelExpiry: () -> Unit = {
+                    runCatching { expiryFutureRef.getAndSet(null)?.cancel(false) }
                 }
                 if (sessionTtlMs > 0L) {
                     val future = runCatching {
@@ -374,6 +384,12 @@ object DesktopExternalPlayer {
                     command = buildCommand(player, proxiedRequest, title),
                     proxySessionUrl = proxyUrl,
                     unregisterProxySession = unregister,
+                    cancelExpiry = cancelExpiry,
+                    activeCallCount = { proxy.activeCallCount(proxyUrl) },
+                    onUnregistered = { hook ->
+                        if (unregistered.get()) runCatching { hook() }
+                        else unregisterHookRef.set(hook)
+                    },
                 )
             }
         }
@@ -431,6 +447,8 @@ object DesktopExternalPlayer {
             }
             Kind.VLC -> buildList {
                 add(exe)
+                // M163: Prevent VLC single-instance IPC hand-off from exiting the tracked process immediately.
+                add("--no-one-instance")
                 add(url)
                 if (userAgent.isNotEmpty()) add(":http-user-agent=$userAgent")
                 referrer?.let { add(":http-referrer=$it") }
@@ -445,25 +463,95 @@ object DesktopExternalPlayer {
 
     /**
      * Launches a [PreparedLaunch] and ties any short-lived proxy session to the child process lifetime,
-     * unregistering immediately if launch fails or as soon as the external player exits.
+     * cancelling the fallback 4 h TTL once `onExit()` attaches (`M159`) and keeping fast-exiting wrapper
+     * hand-offs alive until idle (`M163`).
      */
     internal fun launchPrepared(
         prepared: PreparedLaunch,
+        scheduler: ScheduledExecutorService = externalProxyTtlScheduler,
+        clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
         starter: (List<String>) -> Process? = ::startDetached,
     ): Boolean {
+        val startedAtMs = clockMs()
         val proc = runCatching { starter(prepared.command) }.getOrNull()
         if (proc == null) {
             runCatching { prepared.unregisterProxySession() }
             return false
         }
-        runCatching {
-            proc.onExit().whenComplete { _, _ -> runCatching { prepared.unregisterProxySession() } }
+        val onExitAttached = runCatching {
+            proc.onExit().whenComplete { _, _ ->
+                val livedMs = (clockMs() - startedAtMs).coerceAtLeast(0L)
+                if (prepared.proxySessionUrl != null && livedMs < FAST_EXIT_GRACE_MS) {
+                    // M163: Child exited quickly (e.g. wrapper/IPC shim); keep session until idle.
+                    scheduleIdleUnregister(prepared, scheduler, idleDeadlineMs = clockMs() + FAST_EXIT_IDLE_MS, hardDeadlineMs = clockMs() + EXTERNAL_PROXY_SESSION_TTL_MS, clockMs = clockMs)
+                } else {
+                    runCatching { prepared.unregisterProxySession() }
+                }
+            }
+        }.isSuccess
+        if (onExitAttached) {
+            // M159: Keep live playback open past 4 h while the tracked player process is running.
+            runCatching { prepared.cancelExpiry() }
         }
         return true
     }
 
+    private fun scheduleIdleUnregister(
+        prepared: PreparedLaunch,
+        scheduler: ScheduledExecutorService,
+        idleDeadlineMs: Long,
+        hardDeadlineMs: Long,
+        clockMs: () -> Long,
+    ) {
+        val check = object : Runnable {
+            override fun run() {
+                val now = clockMs()
+                if (now >= hardDeadlineMs) {
+                    runCatching { prepared.unregisterProxySession() }
+                    return
+                }
+                val active = runCatching { prepared.activeCallCount() }.getOrDefault(0)
+                if (active > 0) {
+                    val nextIdle = now + FAST_EXIT_IDLE_MS
+                    runCatching {
+                        scheduler.schedule(
+                            Runnable { checkWithDeadline(nextIdle) },
+                            FAST_EXIT_POLL_MS,
+                            TimeUnit.MILLISECONDS,
+                        )
+                    }
+                } else if (now >= idleDeadlineMs) {
+                    runCatching { prepared.unregisterProxySession() }
+                } else {
+                    runCatching { scheduler.schedule(this, FAST_EXIT_POLL_MS, TimeUnit.MILLISECONDS) }
+                }
+            }
+
+            fun checkWithDeadline(nextIdle: Long) {
+                scheduleIdleUnregister(prepared, scheduler, nextIdle, hardDeadlineMs, clockMs)
+            }
+        }
+        val scheduled = runCatching { scheduler.schedule(check, FAST_EXIT_POLL_MS, TimeUnit.MILLISECONDS) }.isSuccess
+        if (!scheduled) {
+            runCatching { prepared.unregisterProxySession() }
+        }
+    }
+
+    private const val FAST_EXIT_GRACE_MS = 15_000L
+    private const val FAST_EXIT_IDLE_MS = 180_000L
+    private const val FAST_EXIT_POLL_MS = 30_000L
+
     private fun startDetached(command: List<String>): Process =
         ProcessBuilder(command)
+            .apply {
+                val env = environment()
+                if (!env["http_proxy"].isNullOrBlank() || !env["HTTP_PROXY"].isNullOrBlank()) {
+                    env["no_proxy"] = com.dialbird.app.windows.desktop.player.LibMpvNative.mergeLoopbackNoProxy(env["no_proxy"])
+                    if (env.containsKey("NO_PROXY")) {
+                        env["NO_PROXY"] = com.dialbird.app.windows.desktop.player.LibMpvNative.mergeLoopbackNoProxy(env["NO_PROXY"])
+                    }
+                }
+            }
             .redirectOutput(ProcessBuilder.Redirect.DISCARD)
             .redirectError(ProcessBuilder.Redirect.DISCARD)
             .start()

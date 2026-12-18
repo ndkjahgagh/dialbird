@@ -145,6 +145,7 @@ internal class MpvRenderPipeline(
     private val isWidMode: () -> Boolean,
     private val isPausedState: () -> Boolean,
     private val isMultiView: () -> Boolean,
+    private val multiViewMinFrameIntervalNs: () -> Long = { MULTI_VIEW_MIN_FRAME_INTERVAL_NS },
     private val currentOpenGeneration: () -> Long,
     private val isCurrentMpv: (Pointer) -> Boolean,
     private val currentTargetDimensions: () -> Pair<Int, Int>,
@@ -469,6 +470,7 @@ internal class MpvRenderPipeline(
             isPaused = paused,
             nowNs = nowNs,
             lastRenderNs = lastMultiViewRenderNs.get(),
+            minIntervalNs = multiViewMinFrameIntervalNs(),
         )
         if (delayNs > 0L) {
             synchronized(pacingLock) {
@@ -787,9 +789,11 @@ internal class MpvRenderPipeline(
             videoW: Int,
             videoH: Int,
             isMultiView: Boolean,
+            maxMultiViewW: Int = MULTI_VIEW_MAX_READBACK_W,
+            maxMultiViewH: Int = MULTI_VIEW_MAX_READBACK_H,
         ): Pair<Int, Int> {
-            val maxW = if (isMultiView) MULTI_VIEW_MAX_READBACK_W else 3840
-            val maxH = if (isMultiView) MULTI_VIEW_MAX_READBACK_H else 2160
+            val maxW = if (isMultiView) maxMultiViewW.coerceIn(160, 3840) else 3840
+            val maxH = if (isMultiView) maxMultiViewH.coerceIn(90, 2160) else 2160
             val vw = viewportW.coerceIn(160, maxW)
             val vh = viewportH.coerceIn(90, maxH)
             if (videoW <= 0 || videoH <= 0) return vw to vh

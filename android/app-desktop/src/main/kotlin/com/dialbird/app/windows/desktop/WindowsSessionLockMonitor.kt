@@ -385,8 +385,8 @@ internal class WindowsSessionLockMonitor private constructor(
         private val onSessionUnlocked: (() -> Unit)?,
     ) : AutoCloseable {
         private val closed = AtomicBoolean(false)
-        private val runLoopLock = Any()
-        private var runLoopRef: Pointer? = null
+        @Volatile
+        private var centerRef: Pointer? = null
         // Pinned unique token & callback for the lifetime of the observer so JNA never GCs them.
         private val observerToken = Memory(8)
         private val callback = object : CoreFoundation.CFNotificationCallback {
@@ -411,31 +411,16 @@ internal class WindowsSessionLockMonitor private constructor(
             }
         }
 
+        // M16: Distributed notifications are always delivered to the main AppKit/AWT run loop on macOS,
+        // so register directly in start() and keep observers active until close() instead of running
+        // an empty private CFRunLoop that exits immediately and removes every observer.
         fun start(): Boolean {
-            if (CoreFoundation.INSTANCE == null) return false
-            Thread({ runCatching { runLoop() } }, "dialbird-macos-session-lock-monitor").apply {
-                isDaemon = true
-                start()
-            }
-            return true
-        }
-
-        private fun runLoop() {
-            val cf = CoreFoundation.INSTANCE ?: return
-            val center = cf.CFNotificationCenterGetDistributedCenter() ?: return
-            val currentLoop = cf.CFRunLoopGetCurrent() ?: return
-            cf.CFRetain(currentLoop)
-            synchronized(runLoopLock) {
-                runLoopRef = currentLoop
-            }
+            val cf = CoreFoundation.INSTANCE ?: return false
+            val center = cf.CFNotificationCenterGetDistributedCenter() ?: return false
+            centerRef = center
             val lockName = cf.CFStringCreateWithCString(null, MACOS_SCREEN_LOCKED_NOTIFICATION, K_CF_STRING_ENCODING_UTF8)
             val unlockName = cf.CFStringCreateWithCString(null, MACOS_SCREEN_UNLOCKED_NOTIFICATION, K_CF_STRING_ENCODING_UTF8)
-            var ownedRunLoopMode: Pointer? = null
-            val runLoopMode = CoreFoundation.DEFAULT_RUN_LOOP_MODE ?: cf.CFStringCreateWithCString(
-                null,
-                "kCFRunLoopDefaultMode",
-                K_CF_STRING_ENCODING_UTF8,
-            ).also { ownedRunLoopMode = it }
+            var registered = false
             try {
                 if (lockName != null) {
                     cf.CFNotificationCenterAddObserver(
@@ -446,6 +431,7 @@ internal class WindowsSessionLockMonitor private constructor(
                         obj = null,
                         suspensionBehavior = NativeLong(CF_NOTIFICATION_DELIVER_IMMEDIATELY),
                     )
+                    registered = true
                 }
                 if (unlockName != null) {
                     cf.CFNotificationCenterAddObserver(
@@ -456,45 +442,24 @@ internal class WindowsSessionLockMonitor private constructor(
                         obj = null,
                         suspensionBehavior = NativeLong(CF_NOTIFICATION_DELIVER_IMMEDIATELY),
                     )
-                }
-                if (lockName != null) cf.CFRelease(lockName)
-                if (unlockName != null) cf.CFRelease(unlockName)
-
-                // Use bounded CFRunLoopRunInMode slices so close() calling CFRunLoopStop() before
-                // the run loop enters its Mach port wait can never hang the thread indefinitely.
-                if (runLoopMode != null) {
-                    while (!closed.get()) {
-                        val result = cf.CFRunLoopRunInMode(runLoopMode, 1.0, 0.toByte())
-                        if (result == K_CF_RUN_LOOP_RUN_FINISHED) break
-                    }
-                } else if (!closed.get()) {
-                    cf.CFRunLoopRun()
+                    registered = true
                 }
             } finally {
-                ownedRunLoopMode?.let { mode ->
-                    runCatching { cf.CFRelease(mode) }
-                }
-                runCatching { cf.CFNotificationCenterRemoveEveryObserver(center, observerToken) }
-                val toRelease: Pointer?
-                synchronized(runLoopLock) {
-                    toRelease = runLoopRef
-                    runLoopRef = null
-                }
-                if (toRelease != null) {
-                    runCatching { cf.CFRelease(toRelease) }
-                }
+                if (lockName != null) runCatching { cf.CFRelease(lockName) }
+                if (unlockName != null) runCatching { cf.CFRelease(unlockName) }
             }
+            if (!registered) {
+                centerRef = null
+            }
+            return registered
         }
 
         override fun close() {
             if (!closed.compareAndSet(false, true)) return
             val cf = CoreFoundation.INSTANCE ?: return
-            synchronized(runLoopLock) {
-                val rl = runLoopRef
-                if (rl != null) {
-                    runCatching { cf.CFRunLoopStop(rl) }
-                }
-            }
+            val center = centerRef ?: return
+            centerRef = null
+            runCatching { cf.CFNotificationCenterRemoveEveryObserver(center, observerToken) }
         }
     }
 

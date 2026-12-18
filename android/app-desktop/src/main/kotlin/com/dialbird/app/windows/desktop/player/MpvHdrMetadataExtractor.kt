@@ -42,6 +42,8 @@ data class ClassifiedStreamFormats(
     val hdr10PlusPresent: Boolean = false,
     val audioObjectFormat: String = "",
     val isImaxEnhanced: Boolean = false,
+    /** M257: False when `video-params/gamma` has not yet been populated (pre-first-frame container metadata). */
+    val transferKnown: Boolean = true,
 )
 
 /**
@@ -315,6 +317,7 @@ internal object MpvHdrMetadataExtractor {
             hdr10PlusPresent = effectiveHdr10Plus,
             audioObjectFormat = audioObjectFormat,
             isImaxEnhanced = isImaxEnhanced,
+            transferKnown = gamma.isNotBlank(),
         )
     }
 }

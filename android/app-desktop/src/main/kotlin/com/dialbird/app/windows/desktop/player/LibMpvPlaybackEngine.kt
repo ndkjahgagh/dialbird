@@ -1,5 +1,6 @@
 package com.dialbird.app.windows.desktop.player
 
+import com.dialbird.app.data.config.CaptionStylePrefs
 import com.dialbird.app.data.config.PlexAudioPassthroughCodec
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
@@ -81,7 +82,9 @@ class LibMpvPlaybackEngine(
     private val useCustomGlRender: Boolean = true,
     private val plexConfigProvider: (() -> PlexConfig?)? = null,
     private val fallbackSmbDvrConfigProvider: (() -> SmbDvrConfig?)? = null,
-    val displayHdrController: WindowsDisplayHdrController = WindowsDisplayHdrController(),
+    val displayHdrController: WindowsDisplayHdrController = WindowsDisplayHdrController(
+        markerFile = File(paths.rootDir, "hdr-auto-toggle.marker"),
+    ),
     private val audioEndpointMonitor: DesktopAudioEndpointMonitor? = Win32AudioEndpointMonitor,
     private val extraAllowedLocalRootsProvider: () -> List<File> = { emptyList() },
     private val sharedPlaybackProxy: OriginBoundPlaybackProxy? = null,
@@ -114,6 +117,9 @@ class LibMpvPlaybackEngine(
 
     @Volatile
     private var globalCaptionOffsetMs: Long = 0L
+
+    @Volatile
+    private var globalCaptionStyle: CaptionStylePrefs = CaptionStylePrefs()
 
     @Volatile
     private var globalAudioSyncOffsetMs: Int = 0
@@ -341,6 +347,15 @@ class LibMpvPlaybackEngine(
         slotPlayers.values.forEach { it.setVideoRenderPaused(enabled) }
     }
 
+    /** M179: True when [slotId] is actively presenting through a heavyweight Windows HWND surface. */
+    fun isUsingNativeWidSurface(slotId: Int): Boolean =
+        slotPlayers[slotId]?.isUsingNativeWidSurface() == true
+
+    /** M179: Displays a transient message via libmpv's native OSD without detaching the HWND surface. */
+    fun showTransientOsd(slotId: Int, text: String, durationMs: Long = 1_400L) {
+        slotPlayers[slotId]?.showTransientOsd(text, durationMs)
+    }
+
     override fun setFocusedAudioSlot(slotId: Int) {
         focusedAudioSlotId = slotId
         slotPlayers.values.forEach { it.syncEffectiveAudioMute() }
@@ -349,6 +364,18 @@ class LibMpvPlaybackEngine(
     override fun updateCaptionOffsetMs(offsetMs: Long) {
         globalCaptionOffsetMs = offsetMs
         slotPlayers.values.forEach { it.applySubDelayMs(offsetMs) }
+    }
+
+    /** M266: Applies visual caption style preferences live across all active libmpv slots. */
+    override fun updateCaptionStyle(style: CaptionStylePrefs) {
+        val norm = style.normalized()
+        globalCaptionStyle = norm
+        slotPlayers.values.forEach { it.applyCaptionStyle(norm) }
+    }
+
+    /** M248: Updates per-slot Multi-View render resolution and frame pacing cap. */
+    override fun updateMultiViewSlotVideoCap(slotId: Int, maxWidth: Int, maxHeight: Int, maxFps: Int) {
+        slotPlayers[slotId]?.updateMultiViewCap(maxWidth, maxHeight, maxFps)
     }
 
     override fun updateAudioSyncOffsetMs(offsetMs: Int) {
@@ -515,6 +542,9 @@ class LibMpvPlaybackEngine(
 
         @Volatile private var viewportW: Int = 1280
         @Volatile private var viewportH: Int = 720
+        @Volatile private var mvCapW: Int = MpvRenderPipeline.MULTI_VIEW_MAX_READBACK_W
+        @Volatile private var mvCapH: Int = MpvRenderPipeline.MULTI_VIEW_MAX_READBACK_H
+        @Volatile private var mvCapIntervalNs: Long = MpvRenderPipeline.MULTI_VIEW_MIN_FRAME_INTERVAL_NS
         @Volatile private var nativeVideoW: Int = 0
         @Volatile private var nativeVideoH: Int = 0
         @Volatile private var displayVideoW: Int = 0
@@ -528,6 +558,10 @@ class LibMpvPlaybackEngine(
         @Volatile private var cachedPositionMs: Long = 0L
         @Volatile private var cachedTimePosSec: Double = Double.NaN
         @Volatile private var cachedDurationMs: Long = 0L
+        // M44: Gate time-pos / duration updates and getters until MPV_EVENT_START_FILE for loadedOpenGen.
+        @Volatile private var positionGen: Long = -1L
+        @Volatile private var savedVidBeforeBgAudio: String? = null
+        @Volatile private var vidSuppressedForBgAudio: Boolean = false
         @Volatile private var cachedBufferSec: Double = 0.0
         @Volatile private var cachedCacheEndSec: Double = Double.NaN
         @Volatile private var cachedSeekable: Boolean = false
@@ -561,6 +595,7 @@ class LibMpvPlaybackEngine(
             isWidMode = { initializedInWidMode },
             isPausedState = { isPausedState },
             isMultiView = { currentConfig.isMultiView },
+            multiViewMinFrameIntervalNs = { mvCapIntervalNs },
             currentOpenGeneration = { openGeneration.get() },
             isCurrentMpv = { ptr -> mpvPtr === ptr },
             currentTargetDimensions = ::chooseRenderTargetSize,
@@ -658,6 +693,7 @@ class LibMpvPlaybackEngine(
                 var wasPaused = false
                 var expectedGen = 0L
                 var shouldReopen = false
+                var reopenState: InternalReopenState? = null
                 slotCommandMutex.withLock {
                     synchronized(initLock) {
                         val (wantWid, widSnapshot) = synchronized(surfaceAttachLock) {
@@ -677,6 +713,14 @@ class LibMpvPlaybackEngine(
                                 savedCfg = currentConfig
                                 resumeMs = cachedPositionMs
                                 wasPaused = isPausedState
+                                val livePtr = mpvPtr
+                                // M177: Preserve speed and chosen audio/sub/video tracks across surface-mode reopen.
+                                reopenState = InternalReopenState(
+                                    speed = currentSpeed,
+                                    aid = livePtr?.let { LibMpvNative.getStringProp(it, "aid") }?.takeIf { it.isNotBlank() },
+                                    sid = livePtr?.let { LibMpvNative.getStringProp(it, "sid") }?.takeIf { it.isNotBlank() },
+                                    vid = livePtr?.let { LibMpvNative.getStringProp(it, "vid") }?.takeIf { it.isNotBlank() },
+                                )
                             }
                             teardownMpvInstanceLocked(shutdownRenderExecutorAfter = false)
                         }
@@ -688,7 +732,7 @@ class LibMpvPlaybackEngine(
                         playWhenReady = !wasPaused,
                         startPositionMs = if (!savedCfg.isLive && resumeMs > 0L) resumeMs else savedCfg.startPositionMs,
                     )
-                    openInternal(reqToReopen, resumeCfg, expectedOpenGen = expectedGen)
+                    openInternal(reqToReopen, resumeCfg, expectedOpenGen = expectedGen, internalReopenState = reopenState)
                 }
             }
         }
@@ -985,6 +1029,10 @@ class LibMpvPlaybackEngine(
                                 }
                             }
                         }
+                        LibMpvNative.MPV_EVENT_START_FILE -> {
+                            // M44: Now all queued events belong to loadedOpenGen; allow time-pos/duration updates.
+                            positionGen = loadedOpenGen
+                        }
                         LibMpvNative.MPV_EVENT_FILE_LOADED -> {
                             lastObservedHttpError.set(null)
                             refreshTracksFromMpv(mpv)
@@ -1083,7 +1131,13 @@ class LibMpvPlaybackEngine(
                 if (!fallbackUrl.isNullOrBlank() && !smbFallbackAttemptedForGen && !released.get()) {
                     smbFallbackAttemptedForGen = true
                     pendingSmbFallbackUrl = null
-                    val resumeMs = cachedPositionMs.takeIf { it > 0L } ?: pendingSmbFallbackResumePosMs
+                    val resumeMs = cachedPositionMs.takeIf { positionGen == gen && it > 0L } ?: pendingSmbFallbackResumePosMs
+                    val fallbackReopenState = InternalReopenState(
+                        speed = currentSpeed,
+                        aid = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "aid") }?.takeIf { it.isNotBlank() },
+                        sid = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "sid") }?.takeIf { it.isNotBlank() },
+                        vid = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "vid") }?.takeIf { it.isNotBlank() },
+                    )
                     val fallbackReq = savedReq.copy(
                         url = fallbackUrl,
                         headers = MpvSlotSecurity.stripSmbFallbackHeader(savedReq.headers),
@@ -1093,7 +1147,7 @@ class LibMpvPlaybackEngine(
                     val fallbackCfg = currentConfig.copy(startPositionMs = resumeMs)
                     engineScope.launch {
                         if (!released.get() && openGeneration.get() == gen) {
-                            openInternal(fallbackReq, fallbackCfg, expectedOpenGen = gen)
+                            openInternal(fallbackReq, fallbackCfg, expectedOpenGen = gen, internalReopenState = fallbackReopenState)
                         }
                     }
                     return
@@ -1228,14 +1282,20 @@ class LibMpvPlaybackEngine(
                     }
                 }
                 "time-pos" -> if (prop.format == LibMpvNative.MPV_FORMAT_DOUBLE) {
-                    val sec = data.getDouble(0)
-                    if (sec.isFinite() && sec >= 0.0) {
-                        cachedTimePosSec = sec
-                        cachedPositionMs = (sec * 1000.0).toLong().coerceAtLeast(0L)
+                    val curGen = openGeneration.get()
+                    if (positionGen == curGen && loadedOpenGen == curGen) {
+                        val sec = data.getDouble(0)
+                        if (sec.isFinite() && sec >= 0.0) {
+                            cachedTimePosSec = sec
+                            cachedPositionMs = (sec * 1000.0).toLong().coerceAtLeast(0L)
+                        }
                     }
                 }
                 "duration" -> if (prop.format == LibMpvNative.MPV_FORMAT_DOUBLE) {
-                    cachedDurationMs = (data.getDouble(0) * 1000.0).toLong().coerceAtLeast(0L)
+                    val curGen = openGeneration.get()
+                    if (positionGen == curGen && loadedOpenGen == curGen) {
+                        cachedDurationMs = (data.getDouble(0) * 1000.0).toLong().coerceAtLeast(0L)
+                    }
                 }
                 "demuxer-cache-duration" -> if (prop.format == LibMpvNative.MPV_FORMAT_DOUBLE) {
                     cachedBufferSec = data.getDouble(0).coerceAtLeast(0.0)
@@ -1383,6 +1443,10 @@ class LibMpvPlaybackEngine(
                 )
             }
 
+            // M257: Skip HDR controller dispatch until transfer function is known (avoid HDR -> SDR -> HDR flicker on zap).
+            val unknownTransferPreFrame = !classified.transferKnown &&
+                classified.dolbyVisionProfile == 0 &&
+                classified.hdrFormat != "Dolby Vision"
             val snapChanged: Boolean
             val bt2408Changed: Boolean
             val hdrDispatchChanged: Boolean
@@ -1398,9 +1462,13 @@ class LibMpvPlaybackEngine(
                 if (bt2408Changed) {
                     lastAppliedBt2408 = bt2408
                 }
-                hdrDispatchChanged = hdrKey != lastHdrDispatchKey
-                if (hdrDispatchChanged) {
-                    lastHdrDispatchKey = hdrKey
+                if (unknownTransferPreFrame) {
+                    hdrDispatchChanged = false
+                } else {
+                    hdrDispatchChanged = hdrKey != lastHdrDispatchKey
+                    if (hdrDispatchChanged) {
+                        lastHdrDispatchKey = hdrKey
+                    }
                 }
             }
 
@@ -1428,7 +1496,7 @@ class LibMpvPlaybackEngine(
                 hdrWhiteLevelFlows.getOrPut(slotId) { MutableStateFlow(Bt2408WhiteLevelMetadata.SDR_DEFAULT) }.value = bt2408
                 val gen = openGeneration.get()
                 withLiveMpv(expectedGen = gen) { liveMpv ->
-                    LibMpvNative.api.mpv_set_property_string(liveMpv, "sub-color", bt2408.mpvSubColorArg)
+                    applyCaptionStyleLocked(liveMpv, globalCaptionStyle, bt2408)
                 }
             }
 
@@ -1506,19 +1574,31 @@ class LibMpvPlaybackEngine(
                     },
                     slotCommandMutex = slotCommandMutex,
                     commitToMpv = { resolvedSubs ->
-                        synchronized(handleLifecycleLock) {
+                        // M151: Track all subtitle sessions upfront and issue async sub-add without blocking locks on network I/O.
+                        val registeredAll = synchronized(handleLifecycleLock) {
                             if (released.get() || openGeneration.get() != expectedGen || mpvPtr !== mpv) {
                                 false
                             } else {
                                 for (entry in resolvedSubs) {
                                     entry.proxySessionUrl?.let(activeSubtitleProxySessionUrls::add)
-                                    val flag = if (entry.config.isDefault) "select" else "auto"
-                                    val cleanLabel = LibMpvNative.stripCrlfAndControl(entry.config.label)
-                                    val cleanLang = LibMpvNative.stripCrlfAndControl(entry.config.language)
-                                    LibMpvNative.command(mpv, "sub-add", entry.mpvTargetUrl, flag, cleanLabel, cleanLang)
                                 }
                                 true
                             }
+                        }
+                        if (!registeredAll) {
+                            false
+                        } else {
+                            for (entry in resolvedSubs) {
+                                val flag = if (entry.config.isDefault) "select" else "auto"
+                                val cleanLabel = LibMpvNative.stripCrlfAndControl(entry.config.label)
+                                val cleanLang = LibMpvNative.stripCrlfAndControl(entry.config.language)
+                                synchronized(handleLifecycleLock) {
+                                    if (!released.get() && openGeneration.get() == expectedGen && mpvPtr === mpv) {
+                                        LibMpvNative.commandAsync(mpv, 0L, "sub-add", entry.mpvTargetUrl, flag, cleanLabel, cleanLang)
+                                    }
+                                }
+                            }
+                            true
                         }
                     },
                 )
@@ -1534,6 +1614,8 @@ class LibMpvPlaybackEngine(
                 videoW = if (dw > 0 && dh > 0) dw else nativeVideoW,
                 videoH = if (dw > 0 && dh > 0) dh else nativeVideoH,
                 isMultiView = currentConfig.isMultiView,
+                maxMultiViewW = mvCapW,
+                maxMultiViewH = mvCapH,
             )
         }
 
@@ -1647,6 +1729,7 @@ class LibMpvPlaybackEngine(
             request: ResolvedPlaybackRequest,
             config: SlotPlaybackConfig,
             expectedOpenGen: Long?,
+            internalReopenState: InternalReopenState? = null,
         ) {
             if (released.get()) return
             val gen = synchronized(openGenerationLock) {
@@ -1723,12 +1806,30 @@ class LibMpvPlaybackEngine(
                     )
                     when (route) {
                         is MpvSlotSecurity.PlexSmbPlaybackRoute.WindowsUnc -> {
-                            loadTargetUrl = route.uncPath
-                            verifyHost = null
-                            targetVerifiedLocal = true
-                            nextPendingSmbFallbackUrl = smbFallbackUrl
-                            nextSmbFallbackAttempted = false
-                            nextPendingSmbFallbackResumePosMs = config.startPositionMs
+                            // M101: Never open a UNC directory as media (defense in depth alongside URI encoding).
+                            val isDirectory = withContext(Dispatchers.IO) {
+                                runCatching { File(route.uncPath).isDirectory }.getOrDefault(false)
+                            }
+                            if (isDirectory) {
+                                if (!smbFallbackUrl.isNullOrBlank()) {
+                                    loadTargetUrl = smbFallbackUrl
+                                    verifyHost = null
+                                    targetVerifiedLocal = false
+                                    nextPendingSmbFallbackUrl = null
+                                    nextSmbFallbackAttempted = true
+                                    nextPendingSmbFallbackResumePosMs = config.startPositionMs
+                                } else {
+                                    emitOpenError(config.channelId, "SMB playback path is a directory, not a media file.")
+                                    return@withLock
+                                }
+                            } else {
+                                loadTargetUrl = route.uncPath
+                                verifyHost = null
+                                targetVerifiedLocal = true
+                                nextPendingSmbFallbackUrl = smbFallbackUrl
+                                nextSmbFallbackAttempted = false
+                                nextPendingSmbFallbackResumePosMs = config.startPositionMs
+                            }
                         }
                         is MpvSlotSecurity.PlexSmbPlaybackRoute.LoopbackSmbProxy -> {
                             pendingSmbProxyTarget = route.target
@@ -1856,37 +1957,55 @@ class LibMpvPlaybackEngine(
                 val effectiveLoadUrl: String
                 val effectiveMpvHeaders: Map<String, String> = emptyMap()
                 if (pendingSmbProxyTarget != null) {
-                    val smbProxy = runCatching { getOrCreatePlexSmbProxy() }.getOrElse {
-                        emitOpenError(config.channelId, "Failed to start local SMB stream bridge.")
-                        return@withLock
+                    // M247: Keep proxy startup/registration off the Swing UI thread.
+                    val target = pendingSmbProxyTarget
+                    val smbRes = withContext(Dispatchers.IO) {
+                        val smbProxy = runCatching { getOrCreatePlexSmbProxy() }.getOrNull()
+                            ?: return@withContext null to "Failed to start local SMB stream bridge."
+                        val proxiedSmbUrl = smbProxy.registerDirectTarget(
+                            config = target.smbConfig,
+                            relativePath = target.relativePathWindows,
+                            fileName = target.fileName,
+                        )
+                        if (proxiedSmbUrl.isBlank()) {
+                            null to "Failed to register local SMB stream target."
+                        } else {
+                            proxiedSmbUrl to null
+                        }
                     }
-                    val proxiedSmbUrl = smbProxy.registerDirectTarget(
-                        config = pendingSmbProxyTarget.smbConfig,
-                        relativePath = pendingSmbProxyTarget.relativePathWindows,
-                        fileName = pendingSmbProxyTarget.fileName,
-                    )
-                    if (proxiedSmbUrl.isBlank()) {
-                        emitOpenError(config.channelId, "Failed to register local SMB stream target.")
+                    if (released.get() || openGeneration.get() != gen) return@withLock
+                    val proxiedSmbUrl = smbRes.first
+                    if (proxiedSmbUrl == null) {
+                        emitOpenError(config.channelId, smbRes.second ?: "Failed to start local SMB stream bridge.")
                         return@withLock
                     }
                     activeSmbProxyTargetUrl = proxiedSmbUrl
                     effectiveLoadUrl = proxiedSmbUrl
                 } else if (isHttpTarget) {
-                    val proxy = getOrCreatePlaybackProxy()
-                    val proxiedUrl = runCatching {
-                        proxy.registerSession(
-                            targetUrl = loadTargetUrl,
-                            userAgent = resolvedReq.userAgent,
-                            headers = outboundHeaders,
-                            allowPrivateLan = resolvedReq.allowPrivateLan,
-                            verifyHost = verifyHost,
-                        )
-                    }.getOrElse {
+                    // M247: Run blocking DNS pinning & macOS Keychain TLS trust setup on Dispatchers.IO.
+                    val proxyReg = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val proxy = getOrCreatePlaybackProxy()
+                            proxy to proxy.registerSession(
+                                targetUrl = loadTargetUrl,
+                                userAgent = resolvedReq.userAgent,
+                                headers = outboundHeaders,
+                                allowPrivateLan = resolvedReq.allowPrivateLan,
+                                verifyHost = verifyHost,
+                            )
+                        }
+                    }
+                    val regPair = proxyReg.getOrNull()
+                    if (regPair == null) {
                         emitOpenError(config.channelId, "Blocked HTTP playback target.")
                         return@withLock
                     }
-                    activeProxySessionUrl = proxiedUrl
-                    effectiveLoadUrl = proxiedUrl
+                    if (released.get() || openGeneration.get() != gen) {
+                        runCatching { regPair.first.unregisterSession(regPair.second) }
+                        return@withLock
+                    }
+                    activeProxySessionUrl = regPair.second
+                    effectiveLoadUrl = regPair.second
                 } else if (targetVerifiedLocal && loadTargetUrl.startsWith("file:", ignoreCase = true)) {
                     effectiveLoadUrl = MpvSlotSecurity.resolveVerifiedLocalFilePath(loadTargetUrl) ?: loadTargetUrl
                 } else {
@@ -1934,10 +2053,13 @@ class LibMpvPlaybackEngine(
                         }
                         sceneMaxLatch.reset(gen)
                         decoderOverride = config.videoDecoderOverride
-                        currentSpeed = 1.0f
+                        currentSpeed = internalReopenState?.speed?.coerceIn(0.25f, 4.0f) ?: 1.0f
                         cachedPositionMs = 0L
                         cachedTimePosSec = Double.NaN
                         cachedDurationMs = 0L
+                        positionGen = -1L
+                        savedVidBeforeBgAudio = null
+                        vidSuppressedForBgAudio = false
                         cachedBufferSec = 0.0
                         cachedCacheEndSec = Double.NaN
                         cachedSeekable = false
@@ -2029,7 +2151,25 @@ class LibMpvPlaybackEngine(
                         }
 
                         loadedOpenGen = gen
-                        config.mpvSubtitleSelection?.let { sid -> api.mpv_set_property_string(mpv, "sid", sid) }
+                        // M112 / M177 / P26: Restore saved track IDs on internal reopen; otherwise reset aid/vid to auto
+                        // (or vid=no when hidden to tray for background audio-only) so prior selections never bleed across zaps.
+                        val targetAid = internalReopenState?.aid ?: "auto"
+                        val targetSid = internalReopenState?.sid ?: config.mpvSubtitleSelection ?: "auto"
+                        val isBgAudioHide = renderPaused && backgroundAudioOnly && slots.value[slotId]?.isRadio != true
+                        val targetVid = when {
+                            isBgAudioHide -> {
+                                savedVidBeforeBgAudio = internalReopenState?.vid ?: "auto"
+                                vidSuppressedForBgAudio = true
+                                "no"
+                            }
+                            internalReopenState?.vid != null -> internalReopenState.vid
+                            else -> "auto"
+                        }
+                        api.mpv_set_property_string(mpv, "aid", targetAid)
+                        api.mpv_set_property_string(mpv, "vid", targetVid)
+                        if (internalReopenState?.sid != null || config.mpvSubtitleSelection != null) {
+                            api.mpv_set_property_string(mpv, "sid", targetSid)
+                        }
                         LibMpvNative.command(mpv, "loadfile", effectiveLoadUrl, "replace")
                     }
                 }
@@ -2118,7 +2258,26 @@ class LibMpvPlaybackEngine(
                 lastAppliedBt2408 = bt2408
             }
             hdrWhiteLevelFlows.getOrPut(slotId) { MutableStateFlow(Bt2408WhiteLevelMetadata.SDR_DEFAULT) }.value = bt2408
-            api.mpv_set_property_string(mpv, "sub-color", bt2408.mpvSubColorArg)
+            applyCaptionStyleLocked(mpv, globalCaptionStyle, bt2408)
+        }
+
+        private fun applyCaptionStyleLocked(
+            mpv: Pointer,
+            style: CaptionStylePrefs,
+            bt2408: Bt2408WhiteLevelMetadata,
+        ) {
+            val api = LibMpvNative.api
+            buildMpvCaptionStyleOptions(style, bt2408).forEach { (key, value) ->
+                api.mpv_set_property_string(mpv, key, value)
+            }
+        }
+
+        fun applyCaptionStyle(style: CaptionStylePrefs) {
+            withLiveMpv { mpv ->
+                val bt2408 = synchronized(videoFormatMemoLock) { lastAppliedBt2408 }
+                    ?: Bt2408WhiteLevelMetadata.SDR_DEFAULT
+                applyCaptionStyleLocked(mpv, style, bt2408)
+            }
         }
 
         private fun applyEngineConfigLocked(mpv: Pointer, config: PlayerEngineConfig, isLive: Boolean) {
@@ -2180,9 +2339,52 @@ class LibMpvPlaybackEngine(
             }
         }
 
+        fun isUsingNativeWidSurface(): Boolean =
+            initializedInWidMode && activeRenderMode == MpvRenderBackendMode.WID_GPU_NEXT && attachedNativeWid != 0L
+
+        fun showTransientOsd(text: String, durationMs: Long = 1_400L) {
+            val clean = LibMpvNative.stripCrlfAndControl(text).trim()
+            if (clean.isEmpty()) return
+            withLiveMpv { mpv ->
+                LibMpvNative.commandAsync(mpv, 0L, "show-text", clean, durationMs.coerceIn(200L, 10_000L).toString())
+            }
+        }
+
+        fun updateMultiViewCap(maxWidth: Int, maxHeight: Int, maxFps: Int) {
+            mvCapW = maxWidth.coerceIn(160, 3840)
+            mvCapH = maxHeight.coerceIn(90, 2160)
+            mvCapIntervalNs = if (maxFps >= 50 || maxFps == Int.MAX_VALUE) {
+                0L
+            } else {
+                (1_000_000_000L / maxFps.coerceIn(1, 60)).coerceAtLeast(16_666_666L)
+            }
+        }
+
         fun setVideoRenderPaused(paused: Boolean) {
-            if (renderPaused != paused) interruptVideoObservation()
+            val changed = renderPaused != paused
+            if (changed) interruptVideoObservation()
             renderPaused = paused
+            if (!changed) return
+            // P26 / P61: Stop decoding video frames while hidden to tray for background audio-only playback.
+            val isRadio = slots.value[slotId]?.isRadio == true
+            if (paused && backgroundAudioOnly && !isRadio) {
+                withLiveMpv { mpv ->
+                    if (!vidSuppressedForBgAudio) {
+                        val curVid = LibMpvNative.getStringProp(mpv, "vid")?.takeIf { it.isNotBlank() && it != "no" }
+                        savedVidBeforeBgAudio = curVid ?: "auto"
+                        vidSuppressedForBgAudio = true
+                        LibMpvNative.api.mpv_set_property_string(mpv, "vid", "no")
+                    }
+                }
+            } else if (!paused && vidSuppressedForBgAudio) {
+                val restoreVid = savedVidBeforeBgAudio ?: "auto"
+                vidSuppressedForBgAudio = false
+                savedVidBeforeBgAudio = null
+                withLiveMpv { mpv ->
+                    LibMpvNative.api.mpv_set_property_string(mpv, "vid", restoreVid)
+                    if (!initializedInWidMode) renderPipeline.triggerPausedFrameDrain()
+                }
+            }
         }
 
         fun setUserMuted(muted: Boolean) {
@@ -2429,9 +2631,11 @@ class LibMpvPlaybackEngine(
             }
         }
 
-        override fun currentPositionMs(): Long? = if (mpvPtr != null) cachedPositionMs else null
+        override fun currentPositionMs(): Long? =
+            if (mpvPtr != null && positionGen == openGeneration.get()) cachedPositionMs else null
 
-        override fun durationMs(): Long? = if (mpvPtr != null && cachedDurationMs > 0L) cachedDurationMs else null
+        override fun durationMs(): Long? =
+            if (mpvPtr != null && positionGen == openGeneration.get() && cachedDurationMs > 0L) cachedDurationMs else null
 
         override fun bufferedPositionMs(): Long = cachedPositionMs + (cachedBufferSec * 1000.0).toLong()
 
@@ -2824,13 +3028,66 @@ class LibMpvPlaybackEngine(
             dheight: Int? = null,
         ): Pair<Int, Int> = MpvRenderPipeline.computeDisplayVideoSize(storageW, storageH, displayAspect, dwidth, dheight)
 
+        private data class InternalReopenState(
+            val speed: Float,
+            val aid: String?,
+            val sid: String?,
+            val vid: String?,
+        )
+
+        /** M266: Maps [CaptionStylePrefs] + BT.2408 HDR dimming factor to live `libmpv` subtitle properties. */
+        internal fun buildMpvCaptionStyleOptions(
+            style: CaptionStylePrefs,
+            bt2408: Bt2408WhiteLevelMetadata = Bt2408WhiteLevelMetadata.SDR_DEFAULT,
+        ): Map<String, String> {
+            val norm = style.normalized()
+            val argb = norm.textColorArgb
+            val a = ((argb ushr 24) and 0xFF) / 255f
+            val dim = bt2408.subtitleDimmingFactor.coerceIn(0.1f, 1.0f)
+            val r = (((argb ushr 16) and 0xFF) / 255f) * dim
+            val g = (((argb ushr 8) and 0xFF) / 255f) * dim
+            val b = ((argb and 0xFF) / 255f) * dim
+            val subColor = String.format(Locale.US, "%.3f/%.3f/%.3f/%.3f", r, g, b, a)
+            val scale = String.format(Locale.US, "%.3f", norm.textScalePercent / 100.0)
+            val bgAlpha = norm.bgAlphaPercent / 100f
+            val borderStyle = if (bgAlpha > 0f) "background-box" else "outline-and-shadow"
+            val backColor = String.format(Locale.US, "0.000/0.000/0.000/%.3f", bgAlpha)
+            val borderSize = when (norm.edgeType) {
+                0 -> "0"
+                1 -> "2.5"
+                else -> "1.0"
+            }
+            val shadowOffset = when (norm.edgeType) {
+                2 -> "2.0"
+                else -> "0"
+            }
+            return linkedMapOf(
+                "sub-scale" to scale,
+                "sub-color" to subColor,
+                "sub-border-style" to borderStyle,
+                "sub-back-color" to backColor,
+                "sub-border-size" to borderSize,
+                "sub-shadow-offset" to shadowOffset,
+            )
+        }
+
         internal fun computeRenderTargetSize(
             viewportW: Int,
             viewportH: Int,
             videoW: Int,
             videoH: Int,
             isMultiView: Boolean,
-        ): Pair<Int, Int> = MpvRenderPipeline.computeRenderTargetSize(viewportW, viewportH, videoW, videoH, isMultiView)
+            maxMultiViewW: Int = MpvRenderPipeline.MULTI_VIEW_MAX_READBACK_W,
+            maxMultiViewH: Int = MpvRenderPipeline.MULTI_VIEW_MAX_READBACK_H,
+        ): Pair<Int, Int> = MpvRenderPipeline.computeRenderTargetSize(
+            viewportW = viewportW,
+            viewportH = viewportH,
+            videoW = videoW,
+            videoH = videoH,
+            isMultiView = isMultiView,
+            maxMultiViewW = maxMultiViewW,
+            maxMultiViewH = maxMultiViewH,
+        )
 
         internal fun resolveEffectiveAspectMpvOptions(
             initializedInWidMode: Boolean,

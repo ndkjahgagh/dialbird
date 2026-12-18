@@ -258,13 +258,38 @@ class PlexEndpointRacer(
                 .filter { it.isNotEmpty() }
             if (relParts.isEmpty() || relParts.any { it == "." || it == ".." }) return null
             val relPath = relParts.joinToString("/")
+            val encodedShare = encodePlexSmbSegment(cleanShare)
+            val encodedRelPath = relParts.joinToString("/") { encodePlexSmbSegment(it) }
             return ResolvedPlexSmbTarget(
                 host = rawHost,
                 share = cleanShare,
                 relativePath = relPath,
-                plexSmbUri = "plexsmb://$cleanShare/$relPath",
+                plexSmbUri = "plexsmb://$encodedShare/$encodedRelPath",
             )
         }
+
+        /** M101: Percent-encodes SMB URI segments so `#`, `?`, `%`, and spaces round-trip cleanly. */
+        internal fun encodePlexSmbSegment(raw: String): String {
+            val bytes = raw.encodeToByteArray()
+            val sb = StringBuilder(bytes.size)
+            for (b in bytes) {
+                val c = b.toInt() and 0xFF
+                val unreserved = (c in 'A'.code..'Z'.code) ||
+                    (c in 'a'.code..'z'.code) ||
+                    (c in '0'.code..'9'.code) ||
+                    c == '-'.code || c == '.'.code || c == '_'.code || c == '~'.code
+                if (unreserved) {
+                    sb.append(c.toChar())
+                } else {
+                    sb.append('%')
+                    sb.append(HEX_DIGITS[c ushr 4])
+                    sb.append(HEX_DIGITS[c and 0x0F])
+                }
+            }
+            return sb.toString()
+        }
+
+        private const val HEX_DIGITS = "0123456789ABCDEF"
 
         private fun isWindowsDrivePath(normalizedPath: String): Boolean =
             normalizedPath.length >= 2 && normalizedPath[0].isLetter() && normalizedPath[1] == ':'

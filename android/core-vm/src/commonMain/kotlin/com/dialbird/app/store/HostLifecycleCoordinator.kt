@@ -352,7 +352,20 @@ internal class HostLifecycleCoordinator(
         setHostWindowHidden(true, playbackVisibleElsewhere = playbackVisibleElsewhere)
         store.stopGuidePreview()
         if (store.uiStateHolder.value.parent.unlocked) store.lockParentalControls() else store.lockKidsSettings()
-        if (playbackVisibleElsewhere) return false
+        if (playbackVisibleElsewhere) {
+            // M111: Reassign released Multi-View tiles when popping out while hidden to the tray.
+            if (multiViewReleasedByTrayHide) {
+                multiViewReleasedByTrayHide = false
+                val st = store.uiStateHolder.value
+                if (isHostForeground && st.enabledModules.iptvLive &&
+                    st.activeSection == NavSection.MULTI_VIEW &&
+                    st.multiView.tileChannels.isNotEmpty()
+                ) {
+                    store.assignMultiViewChannels(st.multiView.tileChannels)
+                }
+            }
+            return false
+        }
         val st = store.uiStateHolder.value
         if (st.cast.isConnectingOrConnected) return false
         if (st.singlePlayer.isSinglePlayerOpen) {

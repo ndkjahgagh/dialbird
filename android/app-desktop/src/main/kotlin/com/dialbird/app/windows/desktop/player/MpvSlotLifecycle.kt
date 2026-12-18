@@ -842,7 +842,7 @@ internal object MpvSlotSecurity {
             if ('\\' in decoded || '/' in decoded) return null
             if (decoded.any { it.code < 0x20 || it == '\u007F' }) return null
             val seg = decoded.trim()
-            if (seg.isEmpty() || seg == "." || seg == ".." || ".." in seg) return null
+            if (seg.isEmpty() || seg == "." || seg == "..") return null
             if (DRIVE_LETTER_PREFIX.matches(seg)) return null
             if (seg.length > 255 || SMB_FORBIDDEN_CHARS.containsMatchIn(seg)) return null
             cleanSegments.add(seg)

@@ -1,5 +1,6 @@
 package com.dialbird.app.player.api
 
+import com.dialbird.app.data.config.CaptionStylePrefs
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.MediaTrackOption
@@ -203,6 +204,10 @@ interface PlaybackEngine {
     fun setBackgroundAudioOnly(enabled: Boolean) {}
     fun setFocusedAudioSlot(slotId: Int) {}
     fun updateCaptionOffsetMs(offsetMs: Long) {}
+    /** M266: Applies visual caption style preferences (scale, text color, background box, edge). */
+    fun updateCaptionStyle(style: CaptionStylePrefs) {}
+    /** M248: Pushes per-slot Multi-View resolution/FPS caps so hero/zoomed tiles stay crisp. */
+    fun updateMultiViewSlotVideoCap(slotId: Int, maxWidth: Int, maxHeight: Int, maxFps: Int) {}
     fun updateAudioSyncOffsetMs(offsetMs: Int) {}
     fun updateBroadcastLoudnessMode(mode: BroadcastLoudnessMode) {}
     fun applyLiveSettings(slotId: Int, config: PlayerEngineConfig, aspectMode: VideoAspectMode) {}
