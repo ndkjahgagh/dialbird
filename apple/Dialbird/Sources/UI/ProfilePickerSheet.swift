@@ -14,6 +14,7 @@ struct ProfilePickerSheet: View {
     @State private var switchPinError: String = ""
     /// Step-1 (parent/admin) PIN captured while a two-step Kids exit asks for the target profile's PIN.
     @State private var capturedKidsExitPin: String?
+    @State private var pendingConfirmDeleteProfile: UserProfileEntity?
     @State private var pendingDeleteProfile: UserProfileEntity?
     @State private var deleteAuthPinInput: String = ""
     @State private var deleteAuthPinError: String = ""
@@ -80,6 +81,42 @@ struct ProfilePickerSheet: View {
             }
             .onAppear {
                 manageMode = initialManageMode && !st.isProfileSelectionRequired && !st.parent.restricted
+            }
+            .alert(
+                model.loc("profiles_delete_confirm_title"),
+                isPresented: Binding(
+                    get: { pendingConfirmDeleteProfile != nil },
+                    set: { if !$0 { pendingConfirmDeleteProfile = nil } }
+                ),
+                presenting: pendingConfirmDeleteProfile
+            ) { profile in
+                Button(model.loc("common_delete"), role: .destructive) {
+                    pendingConfirmDeleteProfile = nil
+                    if editingProfileId == profile.id {
+                        resetEditor()
+                    }
+                    let needsPin = ProfileController.Companion.shared.manageAuthPinRequired(
+                        state: st,
+                        existing: profile,
+                        changesPin: false,
+                        turnsOffKids: false,
+                        deleting: true
+                    )
+                    if needsPin {
+                        deleteAuthPinInput = ""
+                        deleteAuthPinError = ""
+                        pendingDeleteProfile = profile
+                    } else {
+                        Task {
+                            _ = await model.deleteProfile(profileId: profile.id)
+                        }
+                    }
+                }
+                Button(model.loc("common_cancel"), role: .cancel) {
+                    pendingConfirmDeleteProfile = nil
+                }
+            } message: { profile in
+                Text(model.loc("profiles_delete_confirm_body", profile.name))
             }
         }
         .interactiveDismissDisabled(st.isProfileSelectionRequired)
@@ -276,25 +313,7 @@ struct ProfilePickerSheet: View {
 
                             if profile.id != UserProfileEntity.companion.DEFAULT_ID && profile.id != st.activeProfile.id {
                                 Button(model.loc("common_delete"), role: .destructive) {
-                                    if editingProfileId == profile.id {
-                                        resetEditor()
-                                    }
-                                    let needsPin = ProfileController.Companion.shared.manageAuthPinRequired(
-                                        state: st,
-                                        existing: profile,
-                                        changesPin: false,
-                                        turnsOffKids: false,
-                                        deleting: true
-                                    )
-                                    if needsPin {
-                                        deleteAuthPinInput = ""
-                                        deleteAuthPinError = ""
-                                        pendingDeleteProfile = profile
-                                    } else {
-                                        Task {
-                                            _ = await model.deleteProfile(profileId: profile.id)
-                                        }
-                                    }
+                                    pendingConfirmDeleteProfile = profile
                                 }
                                 .buttonStyle(.bordered)
                             }

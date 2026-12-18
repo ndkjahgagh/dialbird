@@ -702,6 +702,11 @@ class DialbirdStore(
                     if (next.isKidsProfile || next.id == ProfileController.LOCKED_PROFILE_ID) {
                         lan.stopLanOnboarding()
                     }
+                    // H04: Switching into a Kids profile must relock any unlocked Parental Controls session.
+                    if (next.isKidsProfile && uiStateHolder.value.parent.unlocked) {
+                        parentalSession.parentSession++
+                        uiStateHolder.update { it.copy(parent = parental.rules(unlocked = false)) }
+                    }
                     // VP2-05: Clear profile-scoped projection caches before activeProfile publishes.
                     uxPersonalization.cancelFollowedEvaluation()
                     catalogProjection.enabledChannelsById = emptyMap()

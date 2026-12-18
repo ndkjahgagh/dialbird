@@ -446,6 +446,30 @@ def verify_static(apple_root):
                 f"Inventory source_provenance.{comp} has empty references without explicit reference_exemptions entry",
             )
 
+    # M216: App Store Guideline 5.1.1(i) — privacy_policy_url must be referenced in Apple Swift UI sources.
+    if (apple_root / "Dialbird/Sources").is_dir() and "privacy_policy_url" in strings:
+        require(
+            "privacy_policy_url" in used_keys,
+            "Apple Swift UI sources must reference 'privacy_policy_url' (App Store Guideline 5.1.1(i))",
+        )
+
+    # M265: Every VmStringKey / VmPluralKey from core-vm Strings.kt must exist in Localizable.xcstrings.
+    strings_kt = apple_root.parent / "android/core-vm/src/commonMain/kotlin/com/dialbird/app/vm/core/Strings.kt"
+    if strings_kt.is_file():
+        sk_text = strings_kt.read_text(encoding="utf-8")
+        missing_vm_keys = []
+        for enum_name in ("VmStringKey", "VmPluralKey"):
+            m_enum = re.search(rf"enum class {enum_name}\s*\{{(.*?)\}}", sk_text, re.S)
+            if m_enum:
+                for entry in re.findall(r"\b([A-Z][A-Z0-9_]+)\b", m_enum.group(1)):
+                    key_lower = entry.lower()
+                    if key_lower not in strings:
+                        missing_vm_keys.append(key_lower)
+        require(
+            not missing_vm_keys,
+            f"Localizable.xcstrings is missing VmStringKey/VmPluralKey entries: {sorted(missing_vm_keys)}",
+        )
+
     return {
         "xcstrings_keys": len(strings),
         "topshelf_keys": len(topshelf_strings),

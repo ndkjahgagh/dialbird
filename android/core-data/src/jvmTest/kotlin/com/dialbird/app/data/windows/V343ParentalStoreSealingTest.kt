@@ -219,6 +219,23 @@ class V343ParentalStoreSealingTest {
     }
 
     @Test
+    fun parentalDisableRemovesOnlyParentalKeysAndPreservesUnrelatedPrefs() = withPaths { paths ->
+        // H56: ParentalControls.disable() must never call clear() on a shared PreferencesStore.
+        val sharedPrefs = WindowsPreferencesStore(paths)
+        sharedPrefs.edit(commit = true) {
+            putBoolean("onboarding_completed", true)
+            putString("app_language_tag", "es")
+        }
+        val pc = ParentalControls(sharedPrefs)
+        pc.setPin("4321")
+        assertTrue(pc.rules().enabled)
+        pc.disable()
+        assertFalse(pc.rules().enabled)
+        assertTrue(sharedPrefs.getBoolean("onboarding_completed", false))
+        assertEquals("es", sharedPrefs.getString("app_language_tag", null))
+    }
+
+    @Test
     fun tamperedSealedStoreRefusesEditOverwriteAndKeepsSealedMarker() = withPaths { paths ->
         ParentalControls(open(paths)).setPin("2468")
         // Corrupt the sealed file so it enters Tampered state.

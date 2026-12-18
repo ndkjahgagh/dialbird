@@ -268,7 +268,9 @@ internal class ParentalSessionCoordinator(
     }
 
     fun changeParentRules(rules: ParentRules) {
-        if (!store.uiStateHolder.value.parent.unlocked) return
+        val st = store.uiStateHolder.value
+        // H04: Never allow parental rule mutation while Kids mode is restricted.
+        if (!st.parent.unlocked || st.isKidsModeRestricted) return
         store.parental.save(rules)
         val saved = store.parental.rules(true)
         store.uiStateHolder.update { it.copy(parent = saved) }
@@ -288,7 +290,9 @@ internal class ParentalSessionCoordinator(
     }
 
     fun disableParentalControls() {
-        if (!store.uiStateHolder.value.parent.unlocked) return
+        val st = store.uiStateHolder.value
+        // H04: Never allow disabling Parental Controls while Kids mode is restricted.
+        if (!st.parent.unlocked || st.isKidsModeRestricted) return
         store.parental.disable()
         store.prefs.edit { putBoolean("biometric_parental_enabled", false) }
         store.uiStateHolder.update { it.copy(biometricParentalEnabled = false) }

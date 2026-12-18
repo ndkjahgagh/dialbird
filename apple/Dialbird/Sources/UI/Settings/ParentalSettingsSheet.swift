@@ -7,6 +7,7 @@ struct ParentalSheet: View {
     @State private var pin = ""
     @State private var errorMsg = ""
     @State private var filterText = ""
+    @State private var showDisablePinConfirm = false
 
     var body: some View {
         let st = model.uiState
@@ -26,7 +27,7 @@ struct ParentalSheet: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(st.isKidsModeRestricted)
                     }
-                } else if p.restricted {
+                } else if p.restricted || st.isKidsModeRestricted {
                     Section {
                         SecureField(model.loc("parental_pin_label"), text: $pin)
                         if !errorMsg.isEmpty {
@@ -36,6 +37,7 @@ struct ParentalSheet: View {
                             submitPin(create: false)
                         }
                         .buttonStyle(.borderedProminent)
+                        .disabled(st.isKidsModeRestricted)
                     }
                 } else {
                     Section {
@@ -101,8 +103,7 @@ struct ParentalSheet: View {
                             dismiss()
                         }
                         Button(model.loc("parental_turn_off_pin"), role: .destructive) {
-                            model.store.disableParentalControls()
-                            dismiss()
+                            showDisablePinConfirm = true
                         }
                     }
 
@@ -179,6 +180,15 @@ struct ParentalSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(model.loc("common_close")) { dismiss() }
                 }
+            }
+            .alert(model.loc("parental_disable_pin_confirm_title"), isPresented: $showDisablePinConfirm) {
+                Button(model.loc("parental_turn_off_pin"), role: .destructive) {
+                    model.store.disableParentalControls()
+                    dismiss()
+                }
+                Button(model.loc("common_cancel"), role: .cancel) {}
+            } message: {
+                Text(model.loc("parental_disable_pin_confirm_body"))
             }
         }
     }

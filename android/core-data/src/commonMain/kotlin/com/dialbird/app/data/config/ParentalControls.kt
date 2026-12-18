@@ -317,7 +317,25 @@ class ParentalControls(
     }
 
     fun disable() = synchronized(lock) {
-        check(prefs.edit(commit = true) { clear() })
+        // H56: Remove only ParentalControls' own keys rather than calling clear() so shared prefs stores
+        // (e.g., Apple UserDefaults if ever passed directly) never lose unrelated app preferences.
+        check(
+            prefs.edit(commit = true) {
+                remove("salt")
+                remove("verifier")
+                remove("channels")
+                remove("groups")
+                remove("replays")
+                remove("blockAdult")
+                remove("maxRating")
+                remove("attempts")
+                remove("lockoutLevel")
+                remove("lockoutDurationMs")
+                remove("retry")
+                remove("retryElapsed")
+                remove("retryBoot")
+            },
+        )
     }
 
     @OptIn(ExperimentalEncodingApi::class)

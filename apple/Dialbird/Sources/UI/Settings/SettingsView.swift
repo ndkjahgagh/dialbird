@@ -12,6 +12,7 @@ struct SettingsView: View {
     @State private var showParentalSheet = false
     @State private var showBackupSheet = false
     @State private var showLicensesSheet = false
+    @State private var showPrivacySheet = false
     @State private var showJellyfinSheet = false
     @State private var showPlexAuthSheet = false
     @State private var showPlexSmbSheet = false
@@ -1373,7 +1374,11 @@ struct SettingsView: View {
                             ? (st.parent.restricted ? model.loc("parental_locked_status") : model.loc("parental_card_unlocked_sub"))
                             : model.loc("parental_card_disabled_sub"),
                         button: model.loc("common_edit")
-                    ) { showParentalSheet = true }
+                    ) {
+                        guard !model.uiState.isKidsModeRestricted else { return }
+                        showParentalSheet = true
+                    }
+                    .disabled(st.isKidsModeRestricted)
 
                     Divider().overlay(theme.cardDivider)
 
@@ -1408,6 +1413,14 @@ struct SettingsView: View {
                     Divider().overlay(theme.cardDivider)
 
                     actionRow(
+                        title: model.loc("common_privacy_policy"),
+                        subtitle: model.loc("privacy_policy_url"),
+                        button: model.loc("settings_licenses_view_text")
+                    ) { showPrivacySheet = true }
+
+                    Divider().overlay(theme.cardDivider)
+
+                    actionRow(
                         title: model.loc("settings_licenses_title"),
                         subtitle: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.5.6") · MPVKit (LGPL), AMSMB2 (MIT/LGPL), KMP",
                         button: model.loc("settings_licenses_view_text")
@@ -1432,6 +1445,7 @@ struct SettingsView: View {
         .sheet(isPresented: $showCompanionSheet) { CompanionPairingSheet() }
         .sheet(isPresented: $showParentalSheet) { ParentalSheet() }
         .sheet(isPresented: $showBackupSheet) { BackupAndCloneSheet() }
+        .sheet(isPresented: $showPrivacySheet) { ApplePrivacyPolicySheet() }
         .sheet(isPresented: $showLicensesSheet) { LicensesSheet() }
         .sheet(isPresented: $showJellyfinSheet) { JellyfinAuthSheet() }
         .sheet(isPresented: $showPlexAuthSheet) { PlexAuthSettingsSheet() }
@@ -1474,7 +1488,7 @@ struct SettingsView: View {
             showChannelGroupingSheet = false
             showDemoSheet = false
         }
-        if !st.parent.enabled && st.isKidsModeRestricted {
+        if st.isKidsModeRestricted {
             showParentalSheet = false
         }
     }
@@ -1502,6 +1516,71 @@ struct SettingsView: View {
             Spacer()
             Button(button, action: action)
                 .buttonStyle(.bordered)
+        }
+    }
+}
+
+/// M216: In-app privacy policy sheet (App Store Guideline 5.1.1(i)) supporting both iOS (with web link) and tvOS.
+struct ApplePrivacyPolicySheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let policyUrlString = model.loc("privacy_policy_url")
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(model.loc("settings_privacy_effective"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    policySection("settings_privacy_h1", "settings_privacy_b1")
+                    policySection("settings_privacy_h2", "settings_privacy_b2")
+                    policySection("settings_privacy_h3", "settings_privacy_b3")
+                    policySection("settings_privacy_h4", "settings_privacy_b4")
+                    policySection("settings_privacy_h5", "settings_privacy_b5")
+                    Text(model.loc("settings_privacy_b6"))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+
+                    Divider()
+
+                    #if os(tvOS)
+                    Text(model.loc("settings_privacy_browser_unavailable"))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Text(policyUrlString)
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(.primary)
+                    #else
+                    if let url = URL(string: policyUrlString) {
+                        Link(model.loc("settings_privacy_open_public"), destination: url)
+                            .buttonStyle(.borderedProminent)
+                    } else {
+                        Text(policyUrlString)
+                            .font(.footnote.monospaced())
+                    }
+                    #endif
+                }
+                .padding(20)
+            }
+            .navigationTitle(model.loc("settings_privacy_title"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.loc("common_close")) { dismiss() }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func policySection(_ headingKey: String, _ bodyKey: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(model.loc(headingKey))
+                .font(.headline)
+            Text(model.loc(bodyKey))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
 }

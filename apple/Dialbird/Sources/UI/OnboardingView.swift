@@ -42,6 +42,7 @@ struct OnboardingView: View {
     @Environment(\.dialbirdTheme) private var theme
 
     @State private var stepIndex = 0
+    @State private var showPrivacySheet = false
     @State private var draftModules = EnabledAppModules(
         iptvLive: true,
         sportsHub: true,
@@ -229,6 +230,14 @@ struct OnboardingView: View {
                     }
                     .buttonStyle(.dialbirdPillFocus)
                 }
+            }
+
+            Button(model.loc("common_privacy_policy")) {
+                showPrivacySheet = true
+            }
+            .buttonStyle(.bordered)
+            .sheet(isPresented: $showPrivacySheet) {
+                ApplePrivacyPolicySheet()
             }
         }
     }

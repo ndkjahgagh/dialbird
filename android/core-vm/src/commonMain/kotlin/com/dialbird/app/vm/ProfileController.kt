@@ -311,6 +311,24 @@ class ProfileController(
             val resolved = loaded.firstOrNull { it.id == prevActive.id }
                 ?: loaded.firstOrNull { it.id == UserProfileEntity.DEFAULT_ID }
                 ?: loaded.first()
+            // M12: If the active profile disappeared (e.g., deleted via sync) and either we were in a Kids
+            // profile or the fallback profile is PIN-protected, enter the D-17 locked placeholder + picker
+            // instead of silently bypassing Kids-exit or target-profile PIN gates.
+            if (resolved.id != prevActive.id && (prevActive.isKidsProfile || !resolved.pinHash.isNullOrBlank())) {
+                val locked = lockedPlaceholderProfile()
+                kidsLockGen.incrementAndGet()
+                host.onBeforeProfileSwitchCommitted(prevActive, locked)
+                withContext(mainImmediate) {
+                    ui.update { cur ->
+                        cur.forProfile(locked).copy(
+                            profiles = loaded,
+                            showProfilePicker = true,
+                            kidsSettingsUnlocked = false,
+                        )
+                    }
+                }
+                return@withLock prevActive to locked
+            }
             if (prevActive.id != resolved.id) {
                 kidsLockGen.incrementAndGet()
                 host.onBeforeProfileSwitchCommitted(prevActive, resolved)
