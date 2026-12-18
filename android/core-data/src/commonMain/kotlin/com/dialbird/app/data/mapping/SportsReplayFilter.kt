@@ -1,5 +1,6 @@
 ﻿package com.dialbird.app.data.mapping
 
+import com.dialbird.app.data.UnicodeTextUtils
 import com.dialbird.app.data.db.SportsReplayEntity
 import kotlinx.datetime.Instant
 import kotlinx.datetime.TimeZone
@@ -36,7 +37,6 @@ object SportsReplayFilter {
     private val RACING = Regex("""(?i)\b(?:f1|formula\s*1|motogp|nascar|indycar|racing)\b""")
     private val RACE_FORMAT = Regex("""(?i)\b(?:race|grand prix|qualifying|practice|sprint|gp)\b""")
     private val EXTRA = Regex("""(?i)\b(?:countdown|documentary|docuseries|the monday night war|(?:monday night|friday night)\s+(?:raw|smackdown)|smackdown|wwe raw|best of|highlights?|trailer|weigh[- ]in|press conference|recap)\b""")
-    private val PERSON = Regex("""[\p{L}'’.-]+(?:\s+[\p{L}'’.-]+){1,3}""")
     private val SPECIFIC_LEAGUE_CAT_RE = Regex(
         """(?i)\b(?:nfl|ncaaf|cfb|nba|ncaab|wnba|nhl|mlb|mls|ufc|mma|wwe|aew|soccer|premier\s+league|ucl|la\s+liga|bundesliga|serie\s+a|tennis|rugby|cricket|afl|nrl|full\s+games?)\b""",
     )
@@ -55,7 +55,7 @@ object SportsReplayFilter {
             // categories (e.g., "NBA Replays", "Sports Replays"), or specific league/combat-sport categories.
             if (opponents.size != 2 || !opponents.all { it.any(Char::isLetter) }) return false
             if (category.contains("boxing", true)) {
-                return opponents.all { PERSON.matches(it.substringAfterLast(" - ").trim()) }
+                return opponents.all { UnicodeTextUtils.isPersonName(it.substringAfterLast(" - ").trim()) }
             }
             val atVenue = normalized.contains(" at ", ignoreCase = true)
             if (atVenue && !DATED_EVENT.containsMatchIn(normalized)) return false
@@ -78,7 +78,6 @@ object SportsReplayFilter {
 
     private val QUALITY_TAG_RE = Regex("""(?i)\b(?:4k|uhd|fhd|full\s*hd|hd|sd|2160p|1080p|720p|60fps|50fps|hevc|h\.?265|h\.?264|x265|x264|raw)\b""")
     private val GENERIC_CAT_RE = Regex("""(?i)\b(?:vod|replays?|archive|sports?)\b""")
-    private val NON_ALNUM_RE = Regex("""[^\p{L}\p{N}]+""")
     private val YMD_DATE_RE = Regex("""\b((?:19|20)\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\b""")
     private val MDY_OR_DMY_DATE_RE = Regex("""\b(\d{1,2})[-/.](\d{1,2})[-/.]((?:19|20)?\d{2})\b""")
     private val MONTH_DAY_YEAR_RE = Regex(
@@ -154,24 +153,24 @@ object SportsReplayFilter {
     private fun normalizeCategoryForKey(category: String): String {
         val raw = SmartChannelMapper.normalizeProviderText(category)
         if (raw.isBlank()) return ""
-        val stripped = raw
-            .replace(QUALITY_TAG_RE, " ")
-            .replace(GENERIC_CAT_RE, " ")
-            .lowercase()
-            .replace(NON_ALNUM_RE, " ")
-            .trim()
+        val stripped = UnicodeTextUtils.replaceNonAlnumWithSpace(
+            raw
+                .replace(QUALITY_TAG_RE, " ")
+                .replace(GENERIC_CAT_RE, " ")
+                .lowercase(),
+        ).trim()
         return stripped.ifEmpty {
-            raw.lowercase().replace(NON_ALNUM_RE, " ").trim()
+            UnicodeTextUtils.replaceNonAlnumWithSpace(raw.lowercase()).trim()
         }
     }
 
     private fun normalizeTitleWithoutDate(normalizedTitle: String, matchedDateRaw: String): String {
         val withoutDate = if (matchedDateRaw.isNotEmpty()) normalizedTitle.replace(matchedDateRaw, " ") else normalizedTitle
-        return withoutDate
-            .replace(QUALITY_TAG_RE, " ")
-            .lowercase()
-            .replace(NON_ALNUM_RE, " ")
-            .trim()
+        return UnicodeTextUtils.replaceNonAlnumWithSpace(
+            withoutDate
+                .replace(QUALITY_TAG_RE, " ")
+                .lowercase(),
+        ).trim()
     }
 
     fun canonicalReplayKey(

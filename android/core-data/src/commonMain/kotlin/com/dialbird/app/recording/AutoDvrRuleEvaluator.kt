@@ -1,5 +1,6 @@
 ﻿package com.dialbird.app.recording
 
+import com.dialbird.app.data.UnicodeTextUtils
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.AutoDvrRuleEntity
@@ -176,7 +177,7 @@ object AutoDvrRuleEvaluator {
             for (term in searchTerms.take(6)) {
                 val clean = term.trim()
                 if (clean.length < 2) continue
-                val tokens = clean.split(NON_ALNUM_SPLIT_RE).filter { it.length >= 2 }
+                val tokens = UnicodeTextUtils.splitAlnum(clean).filter { it.length >= 2 }
                 val ftsExpr = if (tokens.isNotEmpty() && tokens.size == clean.trim().split(WHITESPACE_SPLIT_RE).size) {
                     tokens.joinToString(" ") { "${it.lowercase()}*" }
                 } else {
@@ -261,13 +262,12 @@ object AutoDvrRuleEvaluator {
         return matchedPrograms to winners
     }
 
-    private val NON_ALNUM_SPLIT_RE = Regex("""[^\p{L}\p{N}]+""")
     private val WHITESPACE_SPLIT_RE = Regex("""\s+""")
 
     fun buildTeamWordBoundaryRegex(term: String): Regex? {
         val clean = term.trim()
         if (clean.length < 2) return null
-        return Regex("""(?i)(?<![\p{L}\p{N}])${Regex.escape(clean)}(?![\p{L}\p{N}])""")
+        return Regex("""(?i)(?<![A-Za-z0-9])${Regex.escape(clean)}(?![A-Za-z0-9])""")
     }
 
     private fun defaultGameDurationSec(league: String): Long = when (league.trim().lowercase()) {
@@ -430,8 +430,8 @@ object AutoDvrRuleEvaluator {
             when (ruleType) {
                 AutoDvrRuleTypes.TEAM -> {
                     val terms = sanitizeTeamAliasTerms(query, teamAliasesByQuery)
-                    val regexes = terms.mapNotNull(::buildTeamWordBoundaryRegex)
-                    if (regexes.isEmpty()) continue
+                    val cleanTerms = terms.map { it.trim() }.filter { it.length >= 2 }
+                    if (cleanTerms.isEmpty()) continue
 
                     // 1. Match EPG programs against title + subtitle ONLY (not description) to prevent false team triggers (P1-DVR-01).
                     for (prog in validPrograms) {
@@ -439,7 +439,7 @@ object AutoDvrRuleEvaluator {
                             append(prog.title)
                             if (prog.subtitle.isNotBlank()) append(' ').append(prog.subtitle)
                         }
-                        if (regexes.none { it.containsMatchIn(haystack) }) continue
+                        if (cleanTerms.none { UnicodeTextUtils.containsWordMatch(haystack, it) }) continue
                         val ch = resolveChannelForProgram(prog, rule.channelId, channelById, channelsByTvg, effectiveTvgByChannelId, winningSourceByChannelId)
                             ?: continue
                         val effProg = applyChannelEpgOffset(prog, ch, channelPrefs, nowSec) ?: continue
@@ -469,7 +469,7 @@ object AutoDvrRuleEvaluator {
                             append(game.awayTeam.nickname)
                         }
                         val teamKeyHit = game.myTeamKeys.any { it.equals(query, ignoreCase = true) }
-                        if (!teamKeyHit && regexes.none { it.containsMatchIn(gameHaystack) }) continue
+                        if (!teamKeyHit && cleanTerms.none { UnicodeTextUtils.containsWordMatch(gameHaystack, it) }) continue
 
                         val matchedCh = game.feeds.firstNotNullOfOrNull { feed ->
                             val candidate = channelById[feed.channelId] ?: return@firstNotNullOfOrNull null

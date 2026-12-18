@@ -1,0 +1,85 @@
+package com.dialbird.app.data
+
+import com.dialbird.app.data.db.FtsQuerySanitizer
+import com.dialbird.app.data.mapping.SmartChannelMapper
+import com.dialbird.app.data.mapping.SportsReplayFilter
+import com.dialbird.app.data.mapping.TitleOptimizer
+import com.dialbird.app.data.mapping.TitleOptimizerConfig
+import com.dialbird.app.recording.AutoDvrRuleEvaluator
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+class UnicodeTextUtilsCommonTest {
+
+    @Test
+    fun ftsSanitizerSupportsAsciiAndNonLatinScriptsWithoutRegexCrash() {
+        assertEquals("espn* news*", FtsQuerySanitizer.sanitize("ESPN* AND News*"))
+        assertEquals("münchen bayern", FtsQuerySanitizer.sanitize("München / Bayern!"))
+        assertEquals("спартак москва", FtsQuerySanitizer.sanitize("Спартак: Москва"))
+        assertEquals("العربية أخبار", FtsQuerySanitizer.sanitize("العربية - أخبار"))
+        assertEquals("東京 ニュース", FtsQuerySanitizer.sanitize("東京・ニュース"))
+    }
+
+    @Test
+    fun smartChannelMapperInitializesAndHandlesUnicodeMatchupsAndIdentity() {
+        assertTrue(SmartChannelMapper.isNamedProviderEvent("Houston Texans vs Dallas Cowboys"))
+        assertTrue(SmartChannelMapper.isNamedProviderEvent("München vs Köln"))
+        assertTrue(SmartChannelMapper.isNamedProviderEvent("UFC 310"))
+        assertFalse(SmartChannelMapper.isNamedProviderEvent("Sports Documentary"))
+        val (espnKey, _) = SmartChannelMapper.canonicalChannelIdentity(
+            channelId = "ch-1",
+            title = "ESPN HD",
+            rawGroup = "Sports",
+            bucket = "US Sports",
+            visibility = "visible",
+            callSign = "",
+            network = "ESPN",
+        )
+        assertTrue(espnKey.isNotEmpty())
+        val (arKey, _) = SmartChannelMapper.canonicalChannelIdentity(
+            channelId = "ch-2",
+            title = "العربية HD",
+            rawGroup = "Arabic",
+            bucket = "International",
+            visibility = "visible",
+            callSign = "",
+            network = "",
+        )
+        assertTrue(arKey.isNotEmpty())
+    }
+
+    @Test
+    fun sportsReplayFilterHandlesUnicodeNamesAndCanonicalKeys() {
+        assertTrue(SportsReplayFilter.isReplayItem("Boxing Replays", "Canelo Álvarez vs Edgar Berlanga (2024)"))
+        assertFalse(SportsReplayFilter.isReplayItem("Sports", "Ford v Ferrari (2019)"))
+        val key = SportsReplayFilter.canonicalReplayKey("Bayern München vs Köln 2026-04-01 HD", "Soccer Replays")
+        assertTrue(key.contains("münchen") || key.contains("munchen"))
+    }
+
+    @Test
+    fun titleOptimizerCleansBracketedAndUnicodeBoundaryTokens() {
+        val cfg = TitleOptimizerConfig(
+            enabled = true,
+            stripCountryPrefixes = true,
+            words = listOf("HD", "4K", "RAW", "Спорт"),
+        )
+        assertEquals("ESPN", TitleOptimizer.cleanSingle("US | ESPN [HD] (4K)", cfg))
+        assertEquals("AHD Channel", TitleOptimizer.cleanSingle("AHD Channel", cfg))
+        assertEquals("Канал", TitleOptimizer.cleanSingle("Канал Спорт", cfg))
+    }
+
+    @Test
+    fun autoDvrRuleEvaluatorBoundaryAndUnicodeWordMatchingWork() {
+        val re = AutoDvrRuleEvaluator.buildTeamWordBoundaryRegex("Texans")
+        assertNotNull(re)
+        assertTrue(re.containsMatchIn("Houston Texans Live"))
+        assertFalse(re.containsMatchIn("Texansville"))
+
+        assertTrue(UnicodeTextUtils.containsWordMatch("FC Bayern München Live", "München"))
+        assertFalse(UnicodeTextUtils.containsWordMatch("Münchener Freiheit", "München"))
+        assertTrue(UnicodeTextUtils.containsWordMatch("Спартак Москва", "Спартак"))
+    }
+}

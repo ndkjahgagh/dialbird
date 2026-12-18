@@ -1,5 +1,6 @@
 package com.dialbird.app.data.mapping
 
+import com.dialbird.app.data.UnicodeTextUtils
 import com.dialbird.app.data.unicodeIgnoreCaseRegex
 
 data class TitleOptimizerConfig(
@@ -34,6 +35,9 @@ object TitleOptimizer {
     class CompiledRule constructor(
         val anchorUpper: String,
         val regex: Regex,
+        val isWordOrPhrase: Boolean = false,
+        val hasWordStart: Boolean = false,
+        val hasWordEnd: Boolean = false,
     )
 
     class Compiled constructor(
@@ -55,7 +59,13 @@ object TitleOptimizer {
                 var changed = false
                 for (rule in rules) {
                     if (rule.anchorUpper.isNotEmpty() && !asciiUpper.contains(rule.anchorUpper)) continue
-                    val next = rule.regex.replace(working, " ")
+                    val next = UnicodeTextUtils.replaceTokenWithBoundaries(
+                        text = working,
+                        tokenRegex = rule.regex,
+                        isWordOrPhrase = rule.isWordOrPhrase,
+                        hasWordStart = rule.hasWordStart,
+                        hasWordEnd = rule.hasWordEnd,
+                    )
                     if (next != working) {
                         working = next
                         asciiUpper = toAsciiUpper(working)
@@ -138,17 +148,15 @@ object TitleOptimizer {
             val hasWordEnd = token.last().isLetterOrDigit()
             val isWordOrPhrase = hasWordStart && hasWordEnd &&
                 token.all { it.isLetterOrDigit() || it == ' ' || it == '.' || it == '-' || it == '+' }
-            val pattern = when {
-                isWordOrPhrase ->
-                    """(?:\(\s*$escaped\s*\)|\[\s*$escaped\s*\]|\{\s*$escaped\s*\}|(?<![\p{L}\p{N}])$escaped(?![\p{L}\p{N}]))"""
-                hasWordStart || hasWordEnd -> {
-                    val startBoundary = if (hasWordStart) """(?<![\p{L}\p{N}])""" else ""
-                    val endBoundary = if (hasWordEnd) """(?![\p{L}\p{N}])""" else ""
-                    "$startBoundary$escaped$endBoundary"
-                }
-                else -> escaped
-            }
-            compiledRules.add(CompiledRule(anchor, unicodeIgnoreCaseRegex(pattern)))
+            compiledRules.add(
+                CompiledRule(
+                    anchorUpper = anchor,
+                    regex = unicodeIgnoreCaseRegex(escaped),
+                    isWordOrPhrase = isWordOrPhrase,
+                    hasWordStart = hasWordStart,
+                    hasWordEnd = hasWordEnd,
+                ),
+            )
         }
         return Compiled(
             enabled = true,

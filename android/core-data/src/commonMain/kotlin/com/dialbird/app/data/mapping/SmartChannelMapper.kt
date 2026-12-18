@@ -11,6 +11,7 @@ import com.dialbird.app.sports.MetroRegionConfig
 import com.dialbird.app.sports.UserMarketPrefs
 import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.StoredStreamHeaders
+import com.dialbird.app.data.UnicodeTextUtils
 import com.dialbird.app.data.platformNormalizeNfc
 import com.dialbird.app.data.platformNormalizeNfkd
 import kotlinx.datetime.Clock
@@ -78,7 +79,6 @@ object SmartChannelMapper {
 
     private val MULTI_SPACE_RE = Regex("""\s+""")
     private val NON_ALNUM_RE = Regex("""[^A-Z0-9]+""")
-    private val CANONICAL_NON_ALNUM_RE = Regex("""[^\p{L}\p{N}]+""")
     private val GROUP_SUFFIX_RE = Regex(
         """(?:\s+(?:RAW|60FPS|30FPS|HD|FHD|UHD|4K|HEVC|VIP))+$""",
         RegexOption.IGNORE_CASE,
@@ -774,13 +774,34 @@ object SmartChannelMapper {
         "DOCUMENTARY" to "Documentary", "MUSIC" to "Music", "UNCATEGORIZED" to "Live TV",
     )
     private val eventContext = Regex("""(?i)sport|event|fight|boxing|racing|motorsport|espn|ppv|flo[rw]|ufc|dazn|tennis|basketball|football|baseball|wrestling|hockey|soccer|cricket|rugby|college|olympic|grand prix""")
-    private val namedEvent = Regex("""(?i)\b[\p{L}\d][\p{L}\d.'-]*\s+(?:v\.?|vs\.?|versus|at|@)\s+[\p{L}\d]|\b(?:grand prix|fight night|(?:\d+-cylinder|[a-z]+cross) nationals|UFC\s+\d{2,3}|wrestlemania|world (?:cup|series) (?:final|qualifier)|championship (?:final|semifinal))\b""")
+    private val namedEventKeyword = Regex(
+        """(?i)\b(?:grand prix|fight night|(?:\d+-cylinder|[a-z]+cross) nationals|UFC\s+\d{2,3}|wrestlemania|world (?:cup|series) (?:final|qualifier)|championship (?:final|semifinal))\b""",
+    )
+    private val namedEventMatchupSep = Regex("""(?i)\s+(?:v\.?|vs\.?|versus|at|@)\s+""")
     private val nonEvent = Regex("""(?i)\b(?:24\s*/\s*7|events? only|placeholder|trailers?|preview|countdown|documentary|adult|xxx|porn|erotic|highlights?)\b""")
+
+    private fun hasUnicodeMatchup(title: String): Boolean {
+        for (m in namedEventMatchupSep.findAll(title)) {
+            val rightIdx = m.range.last + 1
+            if (rightIdx >= title.length || !title[rightIdx].isLetterOrDigit()) continue
+            val leftEnd = m.range.first - 1
+            if (leftEnd < 0) continue
+            var i = leftEnd
+            while (i >= 0 && (title[i].isLetterOrDigit() || title[i] == '.' || title[i] == '\'' || title[i] == '-')) {
+                i--
+            }
+            val tokenStart = i + 1
+            if (tokenStart <= leftEnd && title[tokenStart].isLetterOrDigit()) {
+                return true
+            }
+        }
+        return false
+    }
 
     fun isEventContext(group: String): Boolean = eventContext.containsMatchIn(group)
 
     fun isNamedProviderEvent(title: String): Boolean =
-        namedEvent.containsMatchIn(title) && !nonEvent.containsMatchIn(title)
+        (namedEventKeyword.containsMatchIn(title) || hasUnicodeMatchup(title)) && !nonEvent.containsMatchIn(title)
 
     fun isActiveDynamicEvent(
         titleClean: String,
@@ -1089,7 +1110,7 @@ object SmartChannelMapper {
         var cleaned = LINEAR_PREFIX_RE.replace(normalizeProviderText(title).uppercase(), "")
         cleaned = TRAILING_VARIANT_TAG_RE.replace(cleaned, " ")
         cleaned = normalizeCanonicalNetworkAliases(cleaned)
-        val rawWords = CANONICAL_NON_ALNUM_RE.split(cleaned).filter { it.isNotEmpty() }
+        val rawWords = UnicodeTextUtils.splitAlnum(cleaned)
         val filteredWords = rawWords.filter { it !in QUALITY_NOISE_WORDS }
         // Fallback to raw title tokens when quality-noise stripping empties a legitimate network name
         // like "USA Network" (SP-L5).

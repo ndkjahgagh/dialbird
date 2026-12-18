@@ -5,11 +5,11 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import com.dialbird.app.data.UnicodeTextUtils
 import kotlinx.coroutines.flow.Flow
 
 object FtsQuerySanitizer {
     private val WHITESPACE_RE = Regex("""\s+""")
-    private val TOKEN_SPLIT_RE = Regex("""[^\p{L}\p{N}*]+""")
     private val NEAR_OP_RE = Regex("""^NEAR(?:/\d+)?$""")
 
     /**
@@ -28,7 +28,7 @@ object FtsQuerySanitizer {
             if (part == "AND" || part == "OR" || part == "NOT" || NEAR_OP_RE.matches(part)) {
                 false
             } else {
-                part.split(TOKEN_SPLIT_RE).any { sub ->
+                UnicodeTextUtils.splitAlnum(part, allowStar = true).any { sub ->
                     val core = sub.replace("*", "")
                     core.isNotEmpty() &&
                         core != "AND" &&
@@ -49,7 +49,7 @@ object FtsQuerySanitizer {
             ) {
                 continue
             }
-            val subTokens = part.split(TOKEN_SPLIT_RE)
+            val subTokens = UnicodeTextUtils.splitAlnum(part, allowStar = true)
             for (sub in subTokens) {
                 if (sub.isEmpty()) continue
                 val hasTrailingStar = sub.endsWith('*')
