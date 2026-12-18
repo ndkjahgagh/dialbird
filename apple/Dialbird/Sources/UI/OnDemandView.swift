@@ -474,7 +474,9 @@ struct OnDemandView: View {
                                     title: item.title,
                                     subtitle: item.year.isEmpty ? item.categoryName : item.year,
                                     imageUrl: item.posterUrl,
-                                    ratingVoteAvg: meta?.ratingVoteAvg ?? 0.0
+                                    ratingVoteAvg: meta?.ratingVoteAvg ?? 0.0,
+                                    // M08: Never send media-server auth or allow LAN pivots for untrusted IPTV playlist posters.
+                                    attachMediaServerAuth: false
                                 )
                             }
                             .buttonStyle(.dialbirdFocus)
@@ -638,7 +640,13 @@ struct OnDemandView: View {
     }
 
     @ViewBuilder
-    private func vodPosterCard(title: String, subtitle: String, imageUrl: String, ratingVoteAvg: Double = 0.0) -> some View {
+    private func vodPosterCard(
+        title: String,
+        subtitle: String,
+        imageUrl: String,
+        ratingVoteAvg: Double = 0.0,
+        attachMediaServerAuth: Bool = true
+    ) -> some View {
         DialbirdSurfaceCard(padding: 10) {
             VStack(alignment: .leading, spacing: 8) {
                 ZStack(alignment: .topTrailing) {
@@ -646,7 +654,7 @@ struct OnDemandView: View {
                         RoundedRectangle(cornerRadius: 10)
                             .fill(theme.pillIdle)
                         if !imageUrl.isEmpty, URL(string: imageUrl) != nil {
-                            DialbirdAsyncImage(urlString: imageUrl, contentMode: .fill) {
+                            DialbirdAsyncImage(urlString: imageUrl, contentMode: .fill, attachMediaServerAuth: attachMediaServerAuth) {
                                 Image(systemName: "film")
                                     .font(.system(size: 28))
                                     .foregroundStyle(theme.textSubtle)

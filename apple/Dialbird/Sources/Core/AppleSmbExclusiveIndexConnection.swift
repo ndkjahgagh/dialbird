@@ -110,14 +110,25 @@ final class AppleSmbExclusiveIndexConnection: @unchecked Sendable {
                 }
                 let connection = AppleSmbExclusiveIndexConnection(context: context)
                 smb2_set_timeout(context, operationTimeout)
-                smb2_set_security_mode(context, UInt16(SMB2_NEGOTIATE_SIGNING_ENABLED))
-                smb2_set_authentication(context, Int32(SMB2_SEC_NTLMSSP.rawValue))
-                smb2_set_seal(context, requireEncryption ? 1 : 0)
-                smb2_set_user(context, user)
-                smb2_set_password(context, password)
-                smb2_set_domain(context, domain)
+                // M07: Always try SMB3 encryption first; only retry seal=0 (with mandatory signing for auth users) when fallback is enabled.
                 let formattedHost = Self.formatHostForConnect(host)
-                guard smb2_connect_share(context, formattedHost, share, user) == 0 else {
+                let attemptConnect: (Bool, Bool) -> Bool = { seal, requireSigning in
+                    let secMode: UInt16 = requireSigning
+                        ? (UInt16(SMB2_NEGOTIATE_SIGNING_ENABLED) | 0x0002)
+                        : UInt16(SMB2_NEGOTIATE_SIGNING_ENABLED)
+                    smb2_set_security_mode(context, secMode)
+                    smb2_set_authentication(context, Int32(SMB2_SEC_NTLMSSP.rawValue))
+                    smb2_set_seal(context, seal ? 1 : 0)
+                    smb2_set_user(context, user)
+                    smb2_set_password(context, password)
+                    smb2_set_domain(context, domain)
+                    return smb2_connect_share(context, formattedHost, share, user) == 0
+                }
+                var connectedOk = attemptConnect(true, false)
+                if !connectedOk && !requireEncryption {
+                    connectedOk = attemptConnect(false, !user.isEmpty)
+                }
+                guard connectedOk else {
                     connection.close()
                     cont.resume(returning: nil)
                     return

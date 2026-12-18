@@ -38,8 +38,10 @@ struct PlayerOverlayView: View {
     @State private var dragStartVolume: Float?
     #if os(tvOS)
     @FocusState private var tvTimelineFocused: Bool
+    @FocusState private var tvChromeFocus: String?
     @State private var tvScrubCommitTask: Task<Void, Never>?
     #endif
+    @State private var liveBehindMs: Int64 = 0
 
     var body: some View {
         let st = model.uiState
@@ -114,6 +116,9 @@ struct PlayerOverlayView: View {
 
             if let err = sp.errorMessage {
                 errorRecoveryOverlay(sp, state: st, message: err)
+            } else if sp.stallDetected {
+                // M252: Surface the shared 14s stall recovery panel instead of spinning indefinitely.
+                errorRecoveryOverlay(sp, state: st, message: model.loc("player_stall_prompt"))
             } else if sp.isBuffering {
                 ProgressView(model.loc("player_buffering_stream"))
                     .padding(18)
@@ -122,6 +127,12 @@ struct PlayerOverlayView: View {
 
             if showControls {
                 controlsChrome(sp, state: st)
+                    #if os(tvOS)
+                    // M261: Reset the 5s auto-hide timer whenever Siri Remote focus moves between OSD controls.
+                    .onChange(of: tvChromeFocus) { _, _ in
+                        scheduleOsdAutoHide(for: model.uiState.singlePlayer)
+                    }
+                    #endif
             }
 
             // Plex-style auto-fading stream-lock format badge pop-up (gated by showFormatBadges)
@@ -674,6 +685,9 @@ struct PlayerOverlayView: View {
                             )
                         }
                         .buttonStyle(.dialbirdPillFocus)
+                        #if os(tvOS)
+                        .focused($tvChromeFocus, equals: "play_pause")
+                        #endif
 
                         if sp.isLiveStream {
                             Button {
@@ -682,6 +696,9 @@ struct PlayerOverlayView: View {
                             } label: {
                                 DialbirdPill(title: model.loc("player_ch_down"), icon: "chevron.down")
                             }.buttonStyle(.dialbirdPillFocus)
+                            #if os(tvOS)
+                            .focused($tvChromeFocus, equals: "ch_down")
+                            #endif
 
                             Button {
                                 scheduleOsdAutoHide(for: sp)
@@ -689,6 +706,9 @@ struct PlayerOverlayView: View {
                             } label: {
                                 DialbirdPill(title: model.loc("player_ch_up"), icon: "chevron.up")
                             }.buttonStyle(.dialbirdPillFocus)
+                            #if os(tvOS)
+                            .focused($tvChromeFocus, equals: "ch_up")
+                            #endif
 
                             if st.lastChannelId != nil {
                                 Button {
@@ -697,15 +717,60 @@ struct PlayerOverlayView: View {
                                 } label: {
                                     DialbirdPill(title: model.loc("player_last_ch"), icon: "arrow.uturn.backward")
                                 }.buttonStyle(.dialbirdPillFocus)
+                                #if os(tvOS)
+                                .focused($tvChromeFocus, equals: "last_ch")
+                                #endif
                             }
 
-                            if sp.canStartOverCurrentProgram {
+                            // M254: Expose live timeshift seek & Jump-to-Live when the live stream is seekable.
+                            if sp.isSeekable {
+                                Button {
+                                    scheduleOsdAutoHide(for: sp)
+                                    model.store.seekRelativeSinglePlayer(deltaMs: -15_000)
+                                } label: {
+                                    DialbirdPill(title: "-15s", icon: "gobackward.15")
+                                }.buttonStyle(.dialbirdPillFocus)
+                                #if os(tvOS)
+                                .focused($tvChromeFocus, equals: "live_back_15")
+                                #endif
+
+                                Button {
+                                    scheduleOsdAutoHide(for: sp)
+                                    model.store.seekRelativeSinglePlayer(deltaMs: 15_000)
+                                } label: {
+                                    DialbirdPill(title: "+15s", icon: "goforward.15")
+                                }.buttonStyle(.dialbirdPillFocus)
+                                #if os(tvOS)
+                                .focused($tvChromeFocus, equals: "live_fwd_15")
+                                #endif
+
+                                if liveBehindMs > 5_000 {
+                                    Button {
+                                        scheduleOsdAutoHide(for: sp)
+                                        model.store.jumpToLiveEdgeSinglePlayer()
+                                    } label: {
+                                        DialbirdPill(
+                                            title: model.loc("player_jump_to_live"),
+                                            isSelected: true,
+                                            icon: "dot.radiowaves.left.and.right"
+                                        )
+                                    }.buttonStyle(.dialbirdPillFocus)
+                                    #if os(tvOS)
+                                    .focused($tvChromeFocus, equals: "jump_live")
+                                    #endif
+                                }
+                            }
+
+                            if sp.canStartOverCurrentProgram && !(st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays) {
                                 Button {
                                     scheduleOsdAutoHide(for: sp)
                                     model.store.startOverCurrentProgram()
                                 } label: {
                                     DialbirdPill(title: model.loc("guide_start_over_catchup"), icon: "backward.end.fill")
                                 }.buttonStyle(.dialbirdPillFocus)
+                                #if os(tvOS)
+                                .focused($tvChromeFocus, equals: "start_over")
+                                #endif
                             }
                         } else {
                             Button {
@@ -714,6 +779,9 @@ struct PlayerOverlayView: View {
                             } label: {
                                 DialbirdPill(title: "-15s", icon: "gobackward.15")
                             }.buttonStyle(.dialbirdPillFocus)
+                            #if os(tvOS)
+                            .focused($tvChromeFocus, equals: "vod_back_15")
+                            #endif
 
                             Button {
                                 scheduleOsdAutoHide(for: sp)
@@ -721,9 +789,14 @@ struct PlayerOverlayView: View {
                             } label: {
                                 DialbirdPill(title: "+30s", icon: "goforward.30")
                             }.buttonStyle(.dialbirdPillFocus)
+                            #if os(tvOS)
+                            .focused($tvChromeFocus, equals: "vod_fwd_30")
+                            #endif
                         }
 
-                        if let activeCh = activeChannel(for: sp, state: st),
+                        // M15: Hide manual catch-up pill when parental Lock replays is active.
+                        if !(st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays),
+                           let activeCh = activeChannel(for: sp, state: st),
                            (sp.isLiveStream || sp.isCatchupPlayback),
                            (activeCh.hasCatchup || sp.canStartOverCurrentProgram) {
                             Button {
@@ -731,6 +804,9 @@ struct PlayerOverlayView: View {
                             } label: {
                                 DialbirdPill(title: model.loc("catchup_go_back_to_btn"), icon: "clock.arrow.2.circlepath")
                             }.buttonStyle(.dialbirdPillFocus)
+                            #if os(tvOS)
+                            .focused($tvChromeFocus, equals: "go_back_to")
+                            #endif
                         }
 
                         Button {
@@ -1928,19 +2004,34 @@ struct PlayerOverlayView: View {
             while !Task.isCancelled {
                 if model.playbackEngine.hasSlot(slotId: 0) {
                     let handle = model.playbackEngine.acquireSlot(slotId: 0)
-                    let pos = handle.currentPositionMs()?.int64Value ?? 0
-                    let dur = handle.durationMs()?.int64Value ?? 0
-                    totalDurMs = dur
-                    if !isScrubbing {
-                        currentPosMs = pos
-                        scrubPosMs = Double(pos)
-                    }
+                    let rawPos = handle.currentPositionMs()?.int64Value ?? 0
+                    let rawDur = handle.durationMs()?.int64Value ?? 0
+                    // M138: Convert stacked multi-part Plex positions/durations into title time.
+                    let pos = model.store.playerTitlePosition(local: rawPos)
+                    let dur = model.store.playerTitleDuration(local: rawDur)
                     let st = model.uiState
                     let sp = st.singlePlayer
+                    // P66: Avoid invalidating the full overlay twice per second while chrome is hidden.
+                    if showControls || isScrubbing {
+                        if totalDurMs != dur { totalDurMs = dur }
+                        if !isScrubbing && currentPosMs != pos {
+                            currentPosMs = pos
+                            scrubPosMs = Double(pos)
+                        }
+                        if sp.isLiveStream && sp.isSeekable {
+                            let behind = handle.liveBehindOffsetMs()
+                            let crossed = (liveBehindMs > 5_000) != (behind > 5_000)
+                            if crossed || abs(liveBehindMs - behind) >= 2_000 {
+                                liveBehindMs = behind
+                            }
+                        } else if liveBehindMs != 0 {
+                            liveBehindMs = 0
+                        }
+                    }
                     if st.jellyfinSkipMode == .autoSkip && !isScrubbing {
                         if sp.isJellyfinPlayback || sp.isPlexPlayback,
-                           let skipped = model.evaluateJellyfinAutoSkipAtPosition(positionMs: pos) {
-                            currentPosMs = skipped.endMs
+                           let skipped = model.evaluateJellyfinAutoSkipAtPosition(positionMs: rawPos) {
+                            currentPosMs = model.store.playerTitlePosition(local: skipped.endMs)
                             triggerAutoSkipBanner(for: skipped)
                         } else if sp.isIptvVodPlayback && st.introDbEnabled,
                                   let seg = sp.activeMediaSegments.first(where: {

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import DialbirdCore
 
 struct BackupAndCloneSheet: View {
@@ -9,6 +10,9 @@ struct BackupAndCloneSheet: View {
     @State private var restorePassphrase = ""
     @State private var backupText = ""
     @State private var status = ""
+    #if !os(tvOS)
+    @State private var showFileImporter = false
+    #endif
 
     var body: some View {
         let restricted = model.uiState.isMutationRestricted
@@ -39,13 +43,31 @@ struct BackupAndCloneSheet: View {
                         }
                     }
                     .disabled(restricted)
+                    #if !os(tvOS)
+                    if !backupText.isEmpty {
+                        ShareLink(item: backupText) {
+                            Label(model.loc("settings_backup_export_settings"), systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    #endif
                 }
 
                 Section(model.loc("settings_backup_restore_action")) {
                     #if !os(tvOS)
                     TextEditor(text: $backupText).frame(minHeight: 120)
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        Label(model.loc("settings_backup_json_label"), systemImage: "doc")
+                    }
+                    .disabled(restricted)
                     #else
-                    TextField(model.loc("settings_backup_json_label"), text: $backupText)
+                    // M255: Avoid dumping hundreds of KB of JSON into a single-line tvOS TextField.
+                    if !backupText.isEmpty {
+                        Text("\(backupText.count) B")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     #endif
                     // Always expose a dedicated Restore passphrase field regardless of the Export toggle
                     // so encrypted backups can always be decrypted on restore (VP1-APP-10).
@@ -81,6 +103,22 @@ struct BackupAndCloneSheet: View {
                 }
             }
             .navigationTitle(model.loc("settings_backup_title"))
+            #if !os(tvOS)
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: [.json],
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                    if let data = try? Data(contentsOf: url),
+                       let text = String(data: data, encoding: .utf8) {
+                        backupText = text
+                    }
+                }
+            }
+            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(model.loc("common_close")) { dismiss() }

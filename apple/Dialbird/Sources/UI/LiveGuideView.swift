@@ -131,6 +131,10 @@ struct LiveGuideView: View {
         let st = model.uiState
         let query = pendingQuery ?? st.directorySearchQuery
         let filterKey = Self.makeListKey(st, query: query)
+        // P34: Exclude debounced ftsSearchChannelIds and catalogRevision so EPG search runs once per settled query.
+        let searchScopeKey = (st.activeSection == .favorites || st.favoritesOnly)
+            ? "fav:\(st.favoriteChannelIds.sorted().joined(separator: ","))"
+            : "all"
         let searchTaskKey = AppleGuideProgramSearchTaskKey(
             query: query.trimmingCharacters(in: .whitespacesAndNewlines),
             queryRevision: queryRevision,
@@ -143,7 +147,7 @@ struct LiveGuideView: View {
             rulesRestricted: st.effectiveParentRules.restricted,
             rulesLockReplays: st.effectiveParentRules.lockReplays,
             epgRevision: st.epgRevision,
-            listKey: filterKey
+            listKey: searchScopeKey
         )
         let displayed = cachedChannels
         let eligiblePrograms: [EpgSearchResult] = {
@@ -1212,6 +1216,7 @@ struct LiveGuideView: View {
                 }
 
                 let isCatchupCapable = model.store.isChannelOrSourceCatchupCapable(channel: ch, state: st)
+                let replaysLocked = st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays
 
                 HStack(spacing: 8) {
                     Button(model.loc("guide_watch_live")) {
@@ -1228,7 +1233,7 @@ struct LiveGuideView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(theme.accent)
 
-                    if isCatchupCapable {
+                    if isCatchupCapable && !replaysLocked {
                         Button(model.loc("guide_synthetic_catchup")) {
                             showCompactInspector = false
                             model.store.playSyntheticCatchup(
@@ -1285,7 +1290,8 @@ struct LiveGuideView: View {
                                             channelName: ch.title,
                                             notifyBeforeMinutes: 10,
                                             notifyEnabled: true,
-                                            autoRecord: st.enabledModules.effectiveDvr && !st.isMutationRestricted
+                                            // M251: Follow Program should not silently enable auto-record (Android/Desktop parity).
+                                            autoRecord: false
                                         )
                                     } label: {
                                         Label(
@@ -1356,7 +1362,7 @@ struct LiveGuideView: View {
                                             )
                                         }
                                         .buttonStyle(.bordered)
-                                    } else if isCatchupCapable {
+                                    } else if isCatchupCapable && !replaysLocked {
                                         Button(model.loc("common_catchup")) {
                                             showCompactInspector = false
                                             if ch.hasCatchup {
@@ -1567,7 +1573,9 @@ struct LiveGuideView: View {
         var results: [(peer: ChannelEntity, choice: AppleChannelGroupingChoice)] = []
         results.reserveCapacity(32)
         for peer in allChannels {
+            // P35: Skip same-source peers before crossing the Kotlin bridge for grouping eligibility.
             guard peer.channelId != primary.channelId,
+                  peer.sourceId != primary.sourceId,
                   let choice = choiceForPeer(peer) else { continue }
             if !trimmed.isEmpty {
                 let providerName = (providerBySourceId[peer.sourceId] ?? "").lowercased()

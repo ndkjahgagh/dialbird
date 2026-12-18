@@ -308,7 +308,7 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
             if let failed = del as? SmbDeleteResult.Failed {
                 return AppleResultFactories.shared.recordingStorageDeleteFailed(storage: "NAS", reason: failed.reason)
             }
-            _ = SmbSharedDvrIndex.shared.removeRecording(config: cfg, recordingId: item.id, subdirOverride: nil)
+            // M52: Shared NAS manifest removal runs in Kotlin AppleDvrPlatform.removeRecording so failures queue retry.
         }
         return AppleResultFactories.shared.recordingRemoved()
     }
@@ -319,36 +319,67 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
 
     func resolvePlaybackUris(item: Recording, knownPartCount: Int?) -> [String] {
         var uris: [String] = []
+        let smbUrl: String? = {
+            guard let smbRel = item.smbRelativePath, !smbRel.isEmpty,
+                  let cfg = smbSecretProvider(), cfg.isConfigured else { return nil }
+            return smb.streamingLoopbackUrl(config: cfg, relativePath: smbRel)
+        }()
+        // M134: Prefer direct SMB for NAS-shared recordings when SMB is configured.
+        if item.sourceId == Recording.Companion.shared.NAS_SHARED_SOURCE_ID, let smbUrl {
+            return [smbUrl]
+        }
         if !isCompanionReplayLocked(),
            let safeId = Self.sanitizedRecordingId(item.id),
-           let firstLoop = companion.playbackLoopbackUrl(recordingId: safeId, partIndex: 0) {
-            uris.append(firstLoop)
-            // H14: prefer explicit Companion partCount when provided; otherwise probe bounded additional parts
-            // independently of failoverCount so restarted/resumed multi-part recordings never drop later sessions.
-            if let explicitCount = knownPartCount, explicitCount > 1 {
-                for idx in 1..<min(16, explicitCount) {
-                    if let partUrl = companion.playbackLoopbackUrl(recordingId: safeId, partIndex: idx) {
-                        uris.append(partUrl)
+           companion.currentServer != nil {
+            let companionHasPart0: Bool = {
+                guard smbUrl != nil else { return true }
+                return probeCompanionPart0Exists(recordingId: safeId) == true
+            }()
+            if companionHasPart0,
+               let firstLoop = companion.playbackLoopbackUrl(recordingId: safeId, partIndex: 0) {
+                uris.append(firstLoop)
+                // H14: prefer explicit Companion partCount when provided; otherwise probe bounded additional parts
+                // independently of failoverCount so restarted/resumed multi-part recordings never drop later sessions.
+                if let explicitCount = knownPartCount, explicitCount > 1 {
+                    for idx in 1..<min(16, explicitCount) {
+                        if let partUrl = companion.playbackLoopbackUrl(recordingId: safeId, partIndex: idx) {
+                            uris.append(partUrl)
+                        }
+                    }
+                } else {
+                    let expectedExtra = max(0, min(15, Int(item.failoverCount)))
+                    let extraParts = resolveAdditionalCompanionPartIndices(recordingId: safeId, expectedExtraParts: expectedExtra)
+                    for idx in extraParts {
+                        if let partUrl = companion.playbackLoopbackUrl(recordingId: safeId, partIndex: idx) {
+                            uris.append(partUrl)
+                        }
                     }
                 }
-            } else {
-                let expectedExtra = max(0, min(15, Int(item.failoverCount)))
-                let extraParts = resolveAdditionalCompanionPartIndices(recordingId: safeId, expectedExtraParts: expectedExtra)
-                for idx in extraParts {
-                    if let partUrl = companion.playbackLoopbackUrl(recordingId: safeId, partIndex: idx) {
-                        uris.append(partUrl)
-                    }
-                }
+                // H14: Companion already streams the leading NAS part at partIndex 0 — do NOT append SMB as a duplicate extra part.
+                return uris
             }
-            // H14: Companion already streams the leading NAS part at partIndex 0 — do NOT append SMB as a duplicate extra part.
-            return uris
         }
-        if let smbRel = item.smbRelativePath, !smbRel.isEmpty,
-           let cfg = smbSecretProvider(), cfg.isConfigured,
-           let smbUrl = smb.streamingLoopbackUrl(config: cfg, relativePath: smbRel) {
+        if let smbUrl {
             uris.append(smbUrl)
         }
         return uris
+    }
+
+    private func probeCompanionPart0Exists(recordingId: String) -> Bool? {
+        let box = LockedBox<Bool>()
+        let semaphore = DispatchSemaphore(value: 0)
+        let companion = self.companion
+        let task = Task.detached(priority: .userInitiated) {
+            defer { semaphore.signal() }
+            if let exists = await companion.probeRecordingPartExists(id: recordingId, partIndex: 0) {
+                box.set(exists)
+            }
+        }
+        if semaphore.wait(timeout: .now() + 2.0) == .timedOut {
+            task.cancel()
+            return nil
+        }
+        return box.get()
     }
 
     static func fallbackAdditionalPartIndices(expectedExtraParts: Int) -> [Int] {

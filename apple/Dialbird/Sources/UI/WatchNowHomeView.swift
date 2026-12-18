@@ -13,9 +13,22 @@ struct WatchNowHomeView: View {
         let vodParentalLocked = st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays
         let showPlex = mods.plex && !vodParentalLocked && !st.plex.homeSessionLocked
 
-        let channelById = showIptv
-            ? Dictionary(st.visibleChannels.map { ($0.channelId, $0) }, uniquingKeysWith: { first, _ in first })
-            : [:]
+        // P30: Resolve only favorite/recent channels in one bounded pass instead of building a full-catalog Dictionary.
+        let channelById: [String: ChannelEntity] = {
+            guard showIptv else { return [:] }
+            var wanted = Set<String>(st.favoriteOrderIds)
+            for id in st.recentChannelIds.prefix(10) { wanted.insert(id) }
+            guard !wanted.isEmpty else { return [:] }
+            var found: [String: ChannelEntity] = [:]
+            found.reserveCapacity(wanted.count)
+            for ch in st.visibleChannels {
+                if wanted.contains(ch.channelId), found[ch.channelId] == nil {
+                    found[ch.channelId] = ch
+                    if found.count == wanted.count { break }
+                }
+            }
+            return found
+        }()
         let favoriteChannels = showIptv ? st.favoriteOrderIds.compactMap { channelById[$0] } : []
         let recentChannels = showIptv ? Array(st.recentChannelIds.compactMap { channelById[$0] }.prefix(10)) : []
         let liveGames = showSports ? Array(st.games.filter { $0.isLive }.prefix(8)) : []

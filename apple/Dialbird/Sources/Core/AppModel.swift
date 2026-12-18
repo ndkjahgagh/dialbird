@@ -1217,7 +1217,10 @@ final class AppModel {
                         ApplePlexArtworkAuthStore.shared.clearAndPurgeCache()
                     }
                 }
+                #if os(tvOS)
+                // P36: Top Shelf extension only exists on tvOS; skip snapshot building on iOS/iPadOS.
                 self.scheduleTopShelfSnapshotUpdate(from: state)
+                #endif
             }
         }
         toastTask = Task { @MainActor [weak self] in
@@ -1269,11 +1272,19 @@ final class AppModel {
         if !restricted {
             if mods.iptvLive {
                 let nowSec = Int64(Date().timeIntervalSince1970)
-                let channelById = Dictionary(
-                    state.visibleChannels.map { ($0.channelId, $0) },
-                    uniquingKeysWith: { first, _ in first }
-                )
-                let favOrdered = state.favoriteOrderIds.compactMap { channelById[$0] }
+                // P36: Single bounded pass over visibleChannels instead of building a 40k-entry Dictionary.
+                let wantedIds = Set(state.favoriteOrderIds.prefix(8))
+                var matchedById: [String: ChannelEntity] = [:]
+                matchedById.reserveCapacity(wantedIds.count)
+                if !wantedIds.isEmpty {
+                    for ch in state.visibleChannels {
+                        if wantedIds.contains(ch.channelId), matchedById[ch.channelId] == nil {
+                            matchedById[ch.channelId] = ch
+                            if matchedById.count == wantedIds.count { break }
+                        }
+                    }
+                }
+                let favOrdered = state.favoriteOrderIds.compactMap { matchedById[$0] }
                 let channelsForShelf = favOrdered.isEmpty ? Array(state.visibleChannels.prefix(8)) : Array(favOrdered.prefix(8))
                 favEntries = channelsForShelf.map { ch in
                     let curProg = state.epgByChannelId[ch.channelId]?.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }

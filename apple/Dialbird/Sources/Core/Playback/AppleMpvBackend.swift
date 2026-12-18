@@ -353,12 +353,18 @@ extension ApplePlayerSlotHandle {
     ) {
         guard isCurrentGeneration(expectedGeneration) else { return }
 
-        let needsAuthProxy = AppleOriginBoundAuthProxy.shouldProxy(url: url, headers: headers)
+        // M193: Load app-owned Companion / SMB loopback URLs directly (auth proxy forbids loopback upstreams).
+        let isAppOwnedLoopback = LanDvrCompanionClient.shared.isRegisteredLoopbackUrl(url)
+            || AppleSmbClient.shared.isRegisteredLoopbackUrl(url)
+        let needsAuthProxy = !isAppOwnedLoopback && AppleOriginBoundAuthProxy.shouldProxy(url: url, headers: headers)
         let loadUrl: URL
         let effectiveMpvHeaders: [String: String]
         var createdRouteId: String? = nil
 
-        if needsAuthProxy {
+        if isAppOwnedLoopback {
+            loadUrl = url
+            effectiveMpvHeaders = [:]
+        } else if needsAuthProxy {
             let allowLan = currentAllowPrivateLanSnapshot()
             guard let registered = AppleOriginBoundAuthProxy.shared.registerRoute(
                 targetUrl: url,

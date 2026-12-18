@@ -1922,6 +1922,25 @@ class DialbirdStore(
         smbAllowUnencryptedSmb2Fallback = smbAllowUnencryptedSmb2Fallback,
     )
 
+    @Throws(Exception::class)
+    suspend fun updatePlexSmbCredentialsAndGet(
+        allowSmbDirectPath: Boolean,
+        smbHostOverride: String = "",
+        smbUsername: String = "",
+        smbPassword: String = "",
+        keepExistingPassword: Boolean = true,
+        smbDomain: String = "",
+        smbAllowUnencryptedSmb2Fallback: Boolean = false,
+    ): PlexConfig? = plexController.updateSmbCredentialsAndGet(
+        allowSmbDirectPath = allowSmbDirectPath,
+        smbHostOverride = smbHostOverride,
+        smbUsername = smbUsername,
+        smbPassword = smbPassword,
+        keepExistingPassword = keepExistingPassword,
+        smbDomain = smbDomain,
+        smbAllowUnencryptedSmb2Fallback = smbAllowUnencryptedSmb2Fallback,
+    )
+
     fun setPlexPreferredPlaybackMode(mode: PlexPlaybackMode) = plexController.setPreferredPlaybackMode(mode)
     fun setPlexRemoteMaxBitrateKbps(kbps: Int) = plexController.setRemoteMaxBitrateKbps(kbps)
     fun setPlexTranscodeMaxBitrateKbps(kbps: Int) = plexController.setTranscodeMaxBitrateKbps(kbps)

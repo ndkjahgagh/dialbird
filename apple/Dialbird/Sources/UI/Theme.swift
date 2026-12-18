@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import CoreImage
+import ImageIO
 import DialbirdCore
 
 /// Shared GPU-backed Core Image context to avoid per-render allocations (e.g. QR code rendering).
@@ -587,7 +588,19 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
             guard !Task.isCancelled, !data.isEmpty else {
                 return
             }
+            // P63: Downsample oversized provider posters via ImageIO instead of decoding full-res bitmaps into memory.
             let decoded: UIImage? = await Task.detached(priority: .utility) {
+                if let src = CGImageSourceCreateWithData(data as CFData, nil) {
+                    let opts: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceShouldCacheImmediately: true,
+                        kCGImageSourceThumbnailMaxPixelSize: 640
+                    ]
+                    if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+                        return UIImage(cgImage: cg)
+                    }
+                }
                 guard let raw = UIImage(data: data) else { return nil }
                 return raw.preparingForDisplay() ?? raw
             }.value

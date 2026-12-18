@@ -580,6 +580,7 @@ private struct SavedRecordingPlayerSheet: View {
     }
 
     @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
     let target: SavedRecordingTarget
     let onClose: () -> Void
     @State private var isPaused = false
@@ -805,6 +806,15 @@ private struct SavedRecordingPlayerSheet: View {
         .onDisappear {
             closePlayback()
         }
+        .onChange(of: scenePhase) { _, phase in
+            // M139/M173: Persist progress and sync paused state whenever the app leaves active.
+            if phase != .active && !hasClosed {
+                persistCurrentProgress()
+                if phase == .background && !isPaused {
+                    isPaused = true
+                }
+            }
+        }
         #if os(tvOS)
         .onPlayPauseCommand {
             togglePlayPause()
@@ -879,7 +889,12 @@ private struct SavedRecordingPlayerSheet: View {
 
     private func togglePlayPause() {
         let slot = model.playbackEngine.acquireSlot(slotId: 0)
-        if isPaused { slot.play() } else { slot.pause() }
+        if isPaused {
+            slot.play()
+        } else {
+            slot.pause()
+            persistCurrentProgress()
+        }
         isPaused.toggle()
     }
 
@@ -889,16 +904,12 @@ private struct SavedRecordingPlayerSheet: View {
         slot.seekTo(positionMs: max(0, cur + deltaMs))
     }
 
-    private func closePlayback() {
-        guard !hasClosed else { return }
-        hasClosed = true
-        openPartTask?.cancel()
-        openPartTask = nil
-        openPartGeneration &+= 1
+    private func persistCurrentProgress() {
         let handle = model.playbackEngine.acquireSlot(slotId: 0)
+        let pos = handle.currentPositionMs()?.int64Value ?? 0
+        let dur = handle.durationMs()?.int64Value ?? 0
+        guard pos > 0 || dur > 0 else { return }
         if let rec = target.recording {
-            let pos = handle.currentPositionMs()?.int64Value ?? 0
-            let dur = handle.durationMs()?.int64Value ?? 0
             let isLast = currentPartIndex >= max(0, target.urls.count - 1)
             model.store.saveRecordingWatchProgress(
                 recording: rec,
@@ -909,7 +920,31 @@ private struct SavedRecordingPlayerSheet: View {
                 isLastPart: isLast,
                 profileId: target.ownerProfileId
             )
+        } else {
+            // M139: Persist Companion and Dispatcharr recording progress so resume & Continue Watching work.
+            let channelId = target.companionItem?.channelId ?? target.dispatcharrRecording?.channelId
+            let completed = dur > 0 && pos >= Int64(Double(dur) * 0.92)
+            model.store.recordExternalWatchProgress(
+                profileId: target.ownerProfileId,
+                itemType: "recording",
+                itemId: target.id,
+                title: target.title,
+                channelId: channelId,
+                positionMs: pos,
+                durationMs: dur,
+                completed: completed,
+                legacyKey: nil
+            )
         }
+    }
+
+    private func closePlayback() {
+        guard !hasClosed else { return }
+        hasClosed = true
+        openPartTask?.cancel()
+        openPartTask = nil
+        openPartGeneration &+= 1
+        persistCurrentProgress()
         model.playbackEngine.releaseSlot(slotId: 0)
         model.store.setSavedRecordingOpen(open: false)
         onClose()

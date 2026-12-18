@@ -321,7 +321,14 @@ internal class HostLifecycleCoordinator(
             backgroundGuidePreviewChannelId = state.guidePreviewChannelId
             store.stopGuidePreview()
             store.multiView.releaseMultiViewSlotsOnly()
-            store.playbackEngine.releaseAll()
+            // M173: Preserve Apple's Swift-owned saved-recording slot 0 paused across background transitions.
+            if (savedRecordingOpen) {
+                if (store.playbackEngine.hasSlot(0)) {
+                    store.slot0HandleInternal().pause()
+                }
+            } else {
+                store.playbackEngine.releaseAll()
+            }
         }
     }
 

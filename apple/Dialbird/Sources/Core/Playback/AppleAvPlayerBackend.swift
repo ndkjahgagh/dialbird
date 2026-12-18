@@ -230,6 +230,17 @@ extension ApplePlayerSlotHandle {
                 self.handleAvPresentationSizeChange(item, expectedGeneration: expectedGeneration)
             }
         }
+        // M136: Re-inspect HLS video/audio format metrics once AVPlayerItem.tracks populates.
+        let newTracksObserver = item.observe(\.tracks, options: [.new]) { [weak self] item, _ in
+            Self.runOnMainAsync {
+                guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
+                self.refreshAvVideoFormatAndTelemetry(
+                    item: item,
+                    expectedGeneration: expectedGeneration,
+                    requireNonZeroDimensions: false
+                )
+            }
+        }
         let newRateObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
             Self.runOnMainAsync {
                 guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
@@ -274,6 +285,7 @@ extension ApplePlayerSlotHandle {
             stateLock.unlock()
             newStatusObserver.invalidate()
             newPresentationSizeObserver.invalidate()
+            newTracksObserver.invalidate()
             newRateObserver.invalidate()
             NotificationCenter.default.removeObserver(newEndObserver)
             NotificationCenter.default.removeObserver(newErrorObserver)
@@ -283,6 +295,7 @@ extension ApplePlayerSlotHandle {
         }
         statusObserver = newStatusObserver
         presentationSizeObserver = newPresentationSizeObserver
+        tracksObserver = newTracksObserver
         lastAvPresentationSize = .zero
         rateObserver = newRateObserver
         endObserver = newEndObserver
@@ -426,9 +439,20 @@ extension ApplePlayerSlotHandle {
         var hdr = "SDR"
         var videoSubType = ""
         var trackSize: CGSize = .zero
-        if let tracks = try? await item.asset.loadTracks(withMediaType: .video),
-           let videoTrack = tracks.first {
-            nominalFps = (try? await videoTrack.load(.nominalFrameRate)) ?? 0
+        // M136: For HLS assets, AVURLAsset exposes no tracks; fall back to AVPlayerItem.tracks[].assetTrack.
+        var videoTrack: AVAssetTrack? = nil
+        var liveTrackFps: Float = 0
+        if let assetTracks = try? await item.asset.loadTracks(withMediaType: .video),
+           let first = assetTracks.first {
+            videoTrack = first
+        } else if let itemTrack = item.tracks.first(where: { $0.assetTrack?.mediaType == .video }),
+                  let assetTrack = itemTrack.assetTrack {
+            videoTrack = assetTrack
+            liveTrackFps = itemTrack.currentVideoFrameRate
+        }
+        if let videoTrack {
+            let loadedFps = (try? await videoTrack.load(.nominalFrameRate)) ?? 0
+            nominalFps = loadedFps > 0 ? loadedFps : liveTrackFps
             if let rawNatural = try? await videoTrack.load(.naturalSize),
                rawNatural.width > 0, rawNatural.height > 0 {
                 let transform = (try? await videoTrack.load(.preferredTransform)) ?? .identity
@@ -700,6 +724,16 @@ extension ApplePlayerSlotHandle {
         )
         guard status == noErr, let desc = formatDesc else { return }
 
+        // M149: Cache last applied AFR key so identical rate/dynamic range never triggers a redundant HDMI mode switch.
+        let afrKey = "\(Int32((fps * 100.0).rounded()))|\(normalizedHdr)"
+        stateLock.lock()
+        let alreadyApplied = (lastAppliedAfrKey == afrKey)
+        if !alreadyApplied {
+            lastAppliedAfrKey = afrKey
+        }
+        stateLock.unlock()
+        if alreadyApplied { return }
+
         let switchDelayMs = max(0, Int(cfg.engineConfig.afrSwitchDelayMs))
         let expectedGen = currentOpenGeneration()
         Self.runOnMainAsync { [weak self] in
@@ -729,6 +763,9 @@ extension ApplePlayerSlotHandle {
     func clearDisplayCriteriaAfrIfNeeded() {
         #if os(tvOS)
         guard slotId == 0 else { return }
+        stateLock.lock()
+        lastAppliedAfrKey = nil
+        stateLock.unlock()
         Self.runOnMainAsync {
             for scene in UIApplication.shared.connectedScenes {
                 guard let ws = scene as? UIWindowScene else { continue }

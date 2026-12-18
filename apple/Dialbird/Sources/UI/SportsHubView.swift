@@ -65,15 +65,29 @@ struct SportsHubView: View {
                 .buttonStyle(.dialbirdPillFocus)
             }
 
+            let replaysLocked = st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays
             Picker("", selection: Binding(
                 get: { st.activeSportsTab },
                 set: { model.store.selectSportsSubTab(tab: $0) }
             )) {
                 Text(model.loc("nav_sports_event_guide")).tag(SportsSubTab.gameHub)
                 Text(model.loc("nav_sports_my_teams")).tag(SportsSubTab.myTeams)
-                Text(model.loc("nav_sports_game_replays")).tag(SportsSubTab.replays)
+                // M15: Hide Replays tab when parental Lock replays is active.
+                if !replaysLocked {
+                    Text(model.loc("nav_sports_game_replays")).tag(SportsSubTab.replays)
+                }
             }
             .pickerStyle(.segmented)
+            .onChange(of: replaysLocked) { _, locked in
+                if locked && st.activeSportsTab == .replays {
+                    model.store.selectSportsSubTab(tab: .gameHub)
+                }
+            }
+            .onAppear {
+                if replaysLocked && st.activeSportsTab == .replays {
+                    model.store.selectSportsSubTab(tab: .gameHub)
+                }
+            }
 
             if st.activeSportsTab == .gameHub {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -188,7 +202,8 @@ struct SportsHubView: View {
                                 model.store.addGameToMultiView(game: game, feedIndex: 0)
                             }
                             .buttonStyle(.bordered)
-                        } else if game.matchedReplay != nil || game.catchupProgram != nil {
+                        } else if !(st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays),
+                                  (game.matchedReplay != nil || game.catchupProgram != nil) {
                             Button(model.loc("sports_action_watch_replay")) {
                                 model.store.openGameReplayIfAvailable(game: game, originTeamKey: nil)
                             }
@@ -336,7 +351,9 @@ struct SportsHubView: View {
     private func standingsSheet(_ st: MainUiState) -> some View {
         let leagues = st.availableLeagues.filter { $0.key != "all" }
         let selectedKey = standingsLeagueKey.isEmpty ? (leagues.first?.key ?? "nfl") : standingsLeagueKey
-        let standings = st.sports.standingsByLeague[selectedKey.lowercased()] ?? st.sports.activeStandings
+        // M141: Only fall back to activeStandings when it matches the selected league key.
+        let standings = st.sports.standingsByLeague[selectedKey.lowercased()]
+            ?? st.sports.activeStandings.flatMap { $0.leagueKey.caseInsensitiveCompare(selectedKey) == .orderedSame ? $0 : nil }
 
         NavigationStack {
             VStack(spacing: 12) {
@@ -435,7 +452,13 @@ struct SportsHubView: View {
     @ViewBuilder
     private func boxScoreSheet(_ st: MainUiState) -> some View {
         let game = boxScoreGame
-        let box = game.flatMap { st.sports.boxScoresByEventId[$0.espnEventId] } ?? st.sports.activeBoxScore
+        // M141: Only fall back to activeBoxScore when it matches the selected game.
+        let box = game.flatMap { g in
+            st.sports.boxScoresByEventId[g.espnEventId]
+                ?? st.sports.activeBoxScore.flatMap {
+                    ($0.espnEventId == g.espnEventId || $0.gameId == g.gameId) ? $0 : nil
+                }
+        }
 
         NavigationStack {
             Group {

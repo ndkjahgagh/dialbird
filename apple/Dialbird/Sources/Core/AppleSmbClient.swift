@@ -24,6 +24,24 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
         AppleSmbBridge.shared.register(delegate: self)
     }
 
+    #if canImport(AMSMB2)
+    /// M07: Always attempt SMB3 encryption first; retry unencrypted only when the user enabled the fallback.
+    fileprivate static func connectShareEncryptedFirst(
+        client: SMB2Manager,
+        share: String,
+        allowFallback: Bool
+    ) async throws -> Bool {
+        do {
+            try await client.connectShare(name: share, encrypted: true)
+            return true
+        } catch {
+            guard allowFallback else { throw error }
+            try await client.connectShare(name: share, encrypted: false)
+            return false
+        }
+    }
+    #endif
+
     func testConnection(config: SmbDvrConfig) -> SmbTestResult {
         #if canImport(AMSMB2)
         let configBox = UncheckedSendable(value: config)
@@ -40,7 +58,11 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
             do {
                 let cfg = configBox.value
                 let (client, share) = try self.makeClient(config: cfg, timeoutSeconds: 8.0)
-                try await client.connectShare(name: share, encrypted: requireEncryption)
+                let negotiatedEncrypted = try await Self.connectShareEncryptedFirst(
+                    client: client,
+                    share: share,
+                    allowFallback: cfg.allowUnencryptedSmb2Fallback
+                )
                 let cleanSubdir = Self.cleanSubdir(cfg.subdir)
                 if !cleanSubdir.isEmpty {
                     try await self.ensureDirectory(client: client, path: cleanSubdir)
@@ -52,7 +74,7 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
                 try? await client.removeItem(atPath: probeName)
                 return AppleResultFactories.shared.smbTestResult(
                     ok: true,
-                    encrypted: requireEncryption,
+                    encrypted: negotiatedEncrypted,
                     detail: "",
                     errorCode: nil
                 )
@@ -86,7 +108,7 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
             do {
                 let cfg = configBox.value
                 let (client, share) = try self.makeClient(config: cfg)
-                try await client.connectShare(name: share, encrypted: !cfg.allowUnencryptedSmb2Fallback)
+                _ = try await Self.connectShareEncryptedFirst(client: client, share: share, allowFallback: cfg.allowUnencryptedSmb2Fallback)
                 let clean = Self.cleanRelativePath(relativePath)
                 guard !clean.isEmpty else {
                     return AppleResultFactories.shared.smbDeleteFailed(reason: "INVALID_PATH")
@@ -125,7 +147,7 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
             do {
                 let cfg = configBox.value
                 (client, share) = try self.makeClient(config: cfg, timeoutSeconds: 2.5)
-                try await client.connectShare(name: share, encrypted: !cfg.allowUnencryptedSmb2Fallback)
+                _ = try await Self.connectShareEncryptedFirst(client: client, share: share, allowFallback: cfg.allowUnencryptedSmb2Fallback)
             } catch {
                 return AppleResultFactories.shared.smbSizeUnreachable()
             }
@@ -155,7 +177,7 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
             do {
                 let cfg = configBox.value
                 let (client, share) = try self.makeClient(config: cfg)
-                try await client.connectShare(name: share, encrypted: !cfg.allowUnencryptedSmb2Fallback)
+                _ = try await Self.connectShareEncryptedFirst(client: client, share: share, allowFallback: cfg.allowUnencryptedSmb2Fallback)
                 return await self.readTextFileInternal(client: client, cleanPath: Self.cleanRelativePath(relativePath), maxBytes: Int(maxBytes))
             } catch {
                 return AppleResultFactories.shared.smbTextReadError()
@@ -173,7 +195,7 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
             do {
                 let cfg = configBox.value
                 let (client, share) = try self.makeClient(config: cfg)
-                try await client.connectShare(name: share, encrypted: !cfg.allowUnencryptedSmb2Fallback)
+                _ = try await Self.connectShareEncryptedFirst(client: client, share: share, allowFallback: cfg.allowUnencryptedSmb2Fallback)
                 return await self.writeTextAtomicInternal(client: client, cleanPath: Self.cleanRelativePath(relativePath), content: content)
             } catch {
                 return false
@@ -344,7 +366,7 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
                 do {
                     let cfg = smbConfigBox.value
                     let (client, share) = try self.makeClient(config: cfg, timeoutSeconds: boundedTimeout)
-                    try await client.connectShare(name: share, encrypted: !cfg.allowUnencryptedSmb2Fallback)
+                    _ = try await Self.connectShareEncryptedFirst(client: client, share: share, allowFallback: cfg.allowUnencryptedSmb2Fallback)
                     let attrs = try await client.attributesOfItem(atPath: relPath)
                     let fileSize = (attrs[.fileSizeKey] as? NSNumber)?.int64Value ?? 0
                     guard fileSize > 0 else { return false }
@@ -425,11 +447,15 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
             do {
                 let cfg = smbConfigBox.value
                 let (client, share) = try self.makeClient(config: cfg, timeoutSeconds: 5.0)
-                try await client.connectShare(name: share, encrypted: requireEncryption)
+                let negotiatedEncrypted = try await Self.connectShareEncryptedFirst(
+                    client: client,
+                    share: share,
+                    allowFallback: cfg.allowUnencryptedSmb2Fallback
+                )
                 _ = try? await client.contentsOfDirectory(atPath: "")
                 return AppleResultFactories.shared.smbTestResult(
                     ok: true,
-                    encrypted: requireEncryption,
+                    encrypted: negotiatedEncrypted,
                     detail: "SMB share /\(share) reachable on \(cfg.host)",
                     errorCode: nil
                 )
@@ -1182,7 +1208,11 @@ private final class SmbLoopbackStreamProxy: @unchecked Sendable {
         var headersSent = false
         do {
             let (client, share) = try smbClient.makeClient(config: config, timeoutSeconds: 15.0)
-            try await client.connectShare(name: share, encrypted: !config.allowUnencryptedSmb2Fallback)
+            _ = try await AppleSmbClient.connectShareEncryptedFirst(
+                client: client,
+                share: share,
+                allowFallback: config.allowUnencryptedSmb2Fallback
+            )
             let attrs = try await client.attributesOfItem(atPath: cleanPath)
             let fileSize = UInt64(max(0, (attrs[.fileSizeKey] as? NSNumber)?.int64Value ?? 0))
 

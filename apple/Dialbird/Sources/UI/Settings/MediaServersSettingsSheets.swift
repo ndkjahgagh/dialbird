@@ -244,31 +244,38 @@ struct PlexSmbSettingsSheet: View {
     }
 
     private func saveAndTestRoute(plex: PlexUiState) {
-        model.updatePlexSmbCredentials(
-            allowSmbDirectPath: allowDirect,
-            smbHostOverride: hostOverride,
-            smbUsername: username,
-            smbPassword: password,
-            keepExistingPassword: password.isEmpty && plex.hasSmbPassword,
-            smbDomain: domain,
-            smbAllowUnencryptedSmb2Fallback: allowUnencrypted
-        )
-        password = ""
-        model.racePlexEndpoints(forceRefresh: true)
-
         let shareToTest = newShare.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? (plex.smbMappings.first?.smbShare ?? "")
             : newShare.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !shareToTest.isEmpty else {
-            testSucceeded = true
-            testResultMessage = model.loc("common_saved")
-            return
-        }
-
-        let cfgBox = UncheckedSendable(value: model.store.plexSecretStore.getPlexConfig())
+        let enteredPassword = password
+        let keepExisting = enteredPassword.isEmpty && plex.hasSmbPassword
         let activeBaseUrl = plex.activeBaseUrl
-        isTesting = true
+        let allowDirectSnap = allowDirect
+        let hostOverrideSnap = hostOverride
+        let usernameSnap = username
+        let domainSnap = domain
+        let allowUnencryptedSnap = allowUnencrypted
+        password = ""
+        isTesting = !shareToTest.isEmpty
+
+        // M140: Await credential persistence before testing so the test never runs against stale keychain data.
         Task { @MainActor in
+            let savedCfg = (try? await model.store.updatePlexSmbCredentialsAndGet(
+                allowSmbDirectPath: allowDirectSnap,
+                smbHostOverride: hostOverrideSnap,
+                smbUsername: usernameSnap,
+                smbPassword: enteredPassword,
+                keepExistingPassword: keepExisting,
+                smbDomain: domainSnap,
+                smbAllowUnencryptedSmb2Fallback: allowUnencryptedSnap
+            )) ?? model.store.plexSecretStore.getPlexConfig()
+            guard !shareToTest.isEmpty else {
+                isTesting = false
+                testSucceeded = true
+                testResultMessage = model.loc("common_saved")
+                return
+            }
+            let cfgBox = UncheckedSendable(value: savedCfg)
             let res = await Task.detached(priority: .userInitiated) {
                 AppleSmbClient.shared.testPlexSmbShare(
                     plexConfig: cfgBox.value,

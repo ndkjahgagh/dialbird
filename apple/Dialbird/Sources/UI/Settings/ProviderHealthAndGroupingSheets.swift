@@ -311,7 +311,9 @@ struct ChannelGroupingSheet: View {
                             let pq = peerQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                             let cappedPeers: [(ChannelEntity, AppleChannelGroupingChoice)] = Array(
                                 st.allEnabledChannels.lazy.compactMap { peer -> (ChannelEntity, AppleChannelGroupingChoice)? in
-                                    guard peer.channelId != primary.channelId else { return nil }
+                                    // P35: Skip same-source peers before calling across Kotlin bridge.
+                                    guard peer.channelId != primary.channelId,
+                                          peer.sourceId != primary.sourceId else { return nil }
                                     if !pq.isEmpty {
                                         let prov = providerDisplayName(sourceId: peer.sourceId, sourcesById: sourceNameById).lowercased()
                                         guard peer.title.lowercased().contains(pq)

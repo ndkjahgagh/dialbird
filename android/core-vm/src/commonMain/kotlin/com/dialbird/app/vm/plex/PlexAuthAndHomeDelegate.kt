@@ -1394,37 +1394,63 @@ internal class PlexAuthAndHomeDelegate(
             return
         }
         ctx.scope.launch {
-            val updated = mutatePlexConfig(
-                requireMutationAllowed = true,
-                bumpSessionGen = true,
-                refreshSecrets = true,
-                uiUpdate = { cur, next -> cur.copy(plex = ctx.plexConfigToUiState(next, cur.plex)) },
-            ) { cur ->
-                val cleanHost = smbHostOverride.trim()
-                val cleanUser = smbUsername.trim()
-                val cleanDomain = smbDomain.trim()
-                val sameEndpoint = cur.smbHostOverride.trim().equals(cleanHost, ignoreCase = true) &&
-                    cur.smbUsername.trim() == cleanUser &&
-                    cur.smbDomain.trim() == cleanDomain
-                val downgradeEncryption = !cur.smbAllowUnencryptedSmb2Fallback && smbAllowUnencryptedSmb2Fallback
-                val resolvedPass = if (keepExistingPassword && smbPassword.isEmpty() && sameEndpoint && !downgradeEncryption) {
-                    cur.smbPassword
-                } else {
-                    smbPassword
-                }
-                cur.copy(
-                    allowSmbDirectPath = allowSmbDirectPath,
-                    smbHostOverride = cleanHost,
-                    smbUsername = cleanUser,
-                    smbPassword = resolvedPass,
-                    smbDomain = cleanDomain,
-                    smbAllowUnencryptedSmb2Fallback = smbAllowUnencryptedSmb2Fallback,
-                )
-            } ?: return@launch
-            if (ctx.isPlexModuleEnabled() && updated.isConfigured) {
-                router.raceEndpoints(forceRefresh = true)
-            }
+            updateSmbCredentialsAndGet(
+                allowSmbDirectPath = allowSmbDirectPath,
+                smbHostOverride = smbHostOverride,
+                smbUsername = smbUsername,
+                smbPassword = smbPassword,
+                keepExistingPassword = keepExistingPassword,
+                smbDomain = smbDomain,
+                smbAllowUnencryptedSmb2Fallback = smbAllowUnencryptedSmb2Fallback,
+            )
         }
+    }
+
+    /** M140: Saves Plex SMB credentials and returns the persisted [PlexConfig] so Save & Test uses fresh values. */
+    suspend fun updateSmbCredentialsAndGet(
+        allowSmbDirectPath: Boolean,
+        smbHostOverride: String = "",
+        smbUsername: String = "",
+        smbPassword: String = "",
+        keepExistingPassword: Boolean = true,
+        smbDomain: String = "",
+        smbAllowUnencryptedSmb2Fallback: Boolean = false,
+    ): PlexConfig? {
+        if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
+            ctx.showToast(ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+            return null
+        }
+        val updated = mutatePlexConfig(
+            requireMutationAllowed = true,
+            bumpSessionGen = true,
+            refreshSecrets = true,
+            uiUpdate = { cur, next -> cur.copy(plex = ctx.plexConfigToUiState(next, cur.plex)) },
+        ) { cur ->
+            val cleanHost = smbHostOverride.trim()
+            val cleanUser = smbUsername.trim()
+            val cleanDomain = smbDomain.trim()
+            val sameEndpoint = cur.smbHostOverride.trim().equals(cleanHost, ignoreCase = true) &&
+                cur.smbUsername.trim() == cleanUser &&
+                cur.smbDomain.trim() == cleanDomain
+            val downgradeEncryption = !cur.smbAllowUnencryptedSmb2Fallback && smbAllowUnencryptedSmb2Fallback
+            val resolvedPass = if (keepExistingPassword && smbPassword.isEmpty() && sameEndpoint && !downgradeEncryption) {
+                cur.smbPassword
+            } else {
+                smbPassword
+            }
+            cur.copy(
+                allowSmbDirectPath = allowSmbDirectPath,
+                smbHostOverride = cleanHost,
+                smbUsername = cleanUser,
+                smbPassword = resolvedPass,
+                smbDomain = cleanDomain,
+                smbAllowUnencryptedSmb2Fallback = smbAllowUnencryptedSmb2Fallback,
+            )
+        } ?: return null
+        if (ctx.isPlexModuleEnabled() && updated.isConfigured) {
+            router.raceEndpoints(forceRefresh = true)
+        }
+        return updated
     }
 
     fun setPreferredPlaybackMode(mode: PlexPlaybackMode) {

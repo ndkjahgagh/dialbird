@@ -624,6 +624,18 @@ class AppleDvrPlatform(
                 val dao = db.recordingDao()
                 val localRows = dao.getAll()
                 for (row in localRows) {
+                    // M171: Release orphaned DELETING rows left behind by an interrupted kill/suspend.
+                    if (row.status == Recording.DELETING) {
+                        val remote = byId[row.id]
+                        if (remote != null) {
+                            dao.releaseDeleting(row.id, remote.status)
+                        } else if (!row.smbRelativePath.isNullOrBlank()) {
+                            dao.releaseDeleting(row.id, Recording.PARTIAL)
+                        } else {
+                            dao.releaseDeleting(row.id, Recording.FAILED)
+                        }
+                        continue
+                    }
                     if (row.sourceId == Recording.NAS_SHARED_SOURCE_ID) continue
                     val remote = byId[row.id]
                     if (remote != null) {
@@ -671,7 +683,30 @@ class AppleDvrPlatform(
             }
             val res = try {
                 if (delegate != null) {
-                    delegate.removeRecording(item, forceRemoveRowOnly)
+                    val delegateRes = delegate.removeRecording(item, forceRemoveRowOnly)
+                    // M52: Update the shared NAS manifest in Kotlin so failures enter the durable pending-removal retry queue.
+                    if (delegateRes is RecordingRemoveResult.Removed &&
+                        !forceRemoveRowOnly &&
+                        !item.smbRelativePath.isNullOrBlank()
+                    ) {
+                        val cfg = smbSecretStore?.getSmbDvrConfig()
+                        if (cfg != null && cfg.isConfigured) {
+                            val currentTarget = SmbRecordingStorage.computeTargetId(cfg)
+                            val manifestOk = runCatching {
+                                SmbSharedDvrIndex.removeRecording(cfg, item.id)
+                            }.getOrDefault(false)
+                            if (!manifestOk && !currentTarget.isNullOrBlank()) {
+                                recordPendingNasManifestRemoval(
+                                    PendingNasManifestRemoval(
+                                        targetId = currentTarget,
+                                        subdir = cfg.subdir,
+                                        recordingId = item.id,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    delegateRes
                 } else if (item.originDevice?.contains("Companion") == true && !forceRemoveRowOnly) {
                     RecordingRemoveResult.StorageDeleteFailed(
                         storage = "Companion",
@@ -974,27 +1009,41 @@ class AppleStorePlatformHost(
     private val vodOffsetEntries = LinkedHashMap<String, AppleVodCaptionOffsetEntry>()
     private var vodOffsetLoaded = false
 
+    // M172: Keep transient Android-style savedState strictly in memory (D-12 parity) and purge legacy UserDefaults keys.
+    private val savedStateLock = SynchronizedObject()
+    private val savedStateStrings = LinkedHashMap<String, String>()
+    private val savedStateLists = LinkedHashMap<String, List<String>>()
+
+    init {
+        val defaults = NSUserDefaults.standardUserDefaults
+        for (rawKey in defaults.dictionaryRepresentation().keys) {
+            val k = rawKey as? String ?: continue
+            if (k.startsWith("saved_state_") || k.startsWith("saved_state_list_")) {
+                defaults.removeObjectForKey(k)
+            }
+        }
+    }
+
     override fun isTvDevice(): Boolean = isTvDeviceFlag
     override fun supportsHandheldPip(): Boolean = supportsPip && !isTvDeviceFlag
     override fun appVersionName(): String = appVersion
     override fun elapsedRealtimeMs(): Long = platformOsElapsedRealtimeMs()
     override fun bootCount(): Int = platformOsBootCount()
     override fun consumeCredentialStoreCorruptionRecoveryFlag(): Boolean = keychain?.consumeCorruptionFlag() ?: false
-    override fun savedStateGetString(key: String): String? = prefs.getString("saved_state_$key")
+    override fun savedStateGetString(key: String): String? = synchronized(savedStateLock) {
+        savedStateStrings[key]
+    }
     override fun savedStateSetString(key: String, value: String?) {
-        prefs.edit {
-            if (value == null) remove("saved_state_$key")
-            else putString("saved_state_$key", value)
+        synchronized(savedStateLock) {
+            if (value == null) savedStateStrings.remove(key) else savedStateStrings[key] = value
         }
     }
-    override fun savedStateGetStringList(key: String): List<String>? {
-        val raw = prefs.getString("saved_state_list_$key") ?: return null
-        return raw.split('\u0001').filter { it.isNotEmpty() }
+    override fun savedStateGetStringList(key: String): List<String>? = synchronized(savedStateLock) {
+        savedStateLists[key]
     }
     override fun savedStateSetStringList(key: String, value: List<String>?) {
-        prefs.edit {
-            if (value == null) remove("saved_state_list_$key")
-            else putString("saved_state_list_$key", value.joinToString("\u0001"))
+        synchronized(savedStateLock) {
+            if (value == null) savedStateLists.remove(key) else savedStateLists[key] = value.toList()
         }
     }
 

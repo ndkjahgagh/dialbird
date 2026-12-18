@@ -134,6 +134,7 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
 
         for handle in remaining {
             handle.teardown(syncMain: syncMain)
+            handle.clearDisplayCriteriaAfrIfNeeded()
             removeSlotState(slotId: handle.slotId)
         }
 
@@ -181,6 +182,7 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         let existing = handles.removeValue(forKey: slotId)
         handlesLock.unlock()
         existing?.teardown(syncMain: false)
+        existing?.clearDisplayCriteriaAfrIfNeeded()
 
         surfaceLock.lock()
         surfaceRefs.removeValue(forKey: slotId)
@@ -531,7 +533,9 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     var avPlayer: AVPlayer?
     var statusObserver: NSKeyValueObservation?
     var presentationSizeObserver: NSKeyValueObservation?
+    var tracksObserver: NSKeyValueObservation?
     var lastAvPresentationSize: CGSize = .zero
+    var lastAppliedAfrKey: String? = nil
     var rateObserver: NSKeyValueObservation?
     var endObserver: NSObjectProtocol?
     var errorObserver: NSObjectProtocol?
@@ -1148,6 +1152,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     override func stop(clearItems: Bool) {
         _ = clearItems
         teardown(syncMain: false)
+        clearDisplayCriteriaAfrIfNeeded()
         engine?.deactivateAudioSessionIfNoActiveSlots()
         engine?.updateSlotPlaybackStatus(
             slotId: slotId,
@@ -1616,13 +1621,23 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             #if canImport(Libmpv) || canImport(MPVKit)
             if let dur = durationMs()?.int64Value, dur > 0 {
                 seekTo(positionMs: max(0, dur - 1500))
-            } else {
-                lifecycle?.withActiveHandle { mpv in
-                    mpvCommand(mpv, args: ["seek", "100", "absolute-percent"])
-                }
+                return true
             }
+            // M137: Seek to demuxer-cache seekable end when duration is unknown; return false if unavailable
+            // so the store reloads the live stream instead of silently succeeding on a rejected percent seek.
+            return lifecycle?.withActiveHandle { mpv -> Bool in
+                guard let cacheJson = mpvGetString(mpv, "demuxer-cache-state"),
+                      let seekableEnd = Self.parseMpvSeekableEndSeconds(fromCacheStateJson: cacheJson),
+                      seekableEnd.isFinite, seekableEnd > 0 else {
+                    return false
+                }
+                let targetSec = max(0, seekableEnd - 1.5)
+                mpvCommand(mpv, args: ["seek", String(format: "%.3f", targetSec), "absolute"])
+                return true
+            } ?? false
+            #else
+            return false
             #endif
-            return true
         case .none:
             return true
         }
@@ -1752,6 +1767,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         statusObserver = nil
         let presentationSizeObsToInvalidate = presentationSizeObserver
         presentationSizeObserver = nil
+        let tracksObsToInvalidate = tracksObserver
+        tracksObserver = nil
         lastAvPresentationSize = .zero
         let rateObsToInvalidate = rateObserver
         rateObserver = nil
@@ -1782,6 +1799,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             playerToRelease?.replaceCurrentItem(with: nil)
             statusObsToInvalidate?.invalidate()
             presentationSizeObsToInvalidate?.invalidate()
+            tracksObsToInvalidate?.invalidate()
             rateObsToInvalidate?.invalidate()
             if let endObsToRemove {
                 NotificationCenter.default.removeObserver(endObsToRemove)
@@ -1809,7 +1827,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             }
         }
 
-        clearDisplayCriteriaAfrIfNeeded()
+        // M149: Keep tvOS preferredDisplayCriteria across zaps; stop(clearItems:)/releaseSlot clear it on exit.
         #if canImport(MediaPlayer)
         if shouldClearMediaSession {
             Self.runOnMainAsync {

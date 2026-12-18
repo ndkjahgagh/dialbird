@@ -297,6 +297,24 @@ class PlexController(
         smbAllowUnencryptedSmb2Fallback = smbAllowUnencryptedSmb2Fallback,
     )
 
+    suspend fun updateSmbCredentialsAndGet(
+        allowSmbDirectPath: Boolean,
+        smbHostOverride: String = "",
+        smbUsername: String = "",
+        smbPassword: String = "",
+        keepExistingPassword: Boolean = true,
+        smbDomain: String = "",
+        smbAllowUnencryptedSmb2Fallback: Boolean = false,
+    ): PlexConfig? = authAndHomeDelegate.updateSmbCredentialsAndGet(
+        allowSmbDirectPath = allowSmbDirectPath,
+        smbHostOverride = smbHostOverride,
+        smbUsername = smbUsername,
+        smbPassword = smbPassword,
+        keepExistingPassword = keepExistingPassword,
+        smbDomain = smbDomain,
+        smbAllowUnencryptedSmb2Fallback = smbAllowUnencryptedSmb2Fallback,
+    )
+
     fun setPreferredPlaybackMode(mode: PlexPlaybackMode) =
         authAndHomeDelegate.setPreferredPlaybackMode(mode)
 
