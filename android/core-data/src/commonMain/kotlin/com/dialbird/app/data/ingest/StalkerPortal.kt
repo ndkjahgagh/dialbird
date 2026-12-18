@@ -131,10 +131,11 @@ class StalkerPortal(
         val currentEndpoint = endpointRef.value ?: throw IOException("Portal endpoint not initialized")
         val effectiveLanPin = lanOrigin ?: lanPinForEndpoint(currentEndpoint)
         val groups = callAsync("itv", "get_genres").rows().associate { it.string("id") to it.string("title") }
-        val rawBytes = callRawBytesAsync("itv", "get_all_channels")
         var emitted = 0
         var idx = 0
-        PureJsonReader(Buffer().write(rawBytes), lenient = true).use { reader ->
+        callStreamAsync("itv", "get_all_channels").use { resp ->
+            val bounded = BoundedBufferedSource(resp.source, 32L * 1024L * 1024L).buffer()
+            PureJsonReader(bounded, lenient = true).use { reader ->
             if (reader.peek() != PureJsonToken.BEGIN_OBJECT) throw IOException("Unexpected portal channel list")
             reader.beginObject()
             var sawJs = false
@@ -180,6 +181,7 @@ class StalkerPortal(
             }
             reader.endObject()
             if (!sawJs) throw IOException("Invalid reply to portal get_all_channels")
+            }
         }
         if (emitted == 0) throw IOException("Portal returned no live channels")
     }

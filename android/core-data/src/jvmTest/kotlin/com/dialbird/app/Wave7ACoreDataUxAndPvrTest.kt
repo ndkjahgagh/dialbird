@@ -208,9 +208,9 @@ class Wave7ACoreDataUxAndPvrTest {
                 nowEpochSec = nowSec,
             )
             assertNotNull(req)
-            // With +1h catchup-correction: start becomes 01:00Z (1796432400), end clamps to nowSec 02:00Z (1796436000) -> 60m duration, 60m offset
+            // With +1h catchup-correction (negated per M63 to -60m): start becomes 2026-12-04T23:00Z, end becomes 2026-12-05T00:30Z -> 90m duration, 180m offset, ${timestamp} -> nowSec (M62)
             assertEquals(
-                "https://archive.example.com/replay/cid-98765/start=202612050100&s2=20261205-01-00&end=2026-12-05T02:00:00&now=$nowSec&lutc=$nowSec&ts=${startSec + 3600L}&off=60&dur=60.m3u8",
+                "https://archive.example.com/replay/cid-98765/start=202612042300&s2=20261204-23-00&end=2026-12-05T00:30:00&now=$nowSec&lutc=$nowSec&ts=$nowSec&off=180&dur=90.m3u8",
                 req.url,
             )
         } finally {

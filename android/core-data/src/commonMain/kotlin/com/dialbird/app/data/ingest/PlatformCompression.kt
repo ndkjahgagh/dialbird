@@ -9,13 +9,44 @@ import okio.buffer
 import okio.use
 
 /**
- * Bounded [Source] wrapper that enforces a hard byte cap and checks cooperative [SyncRequests]
- * cancellation on every read across JVM, Android, and Apple targets.
+ * Thrown when an XMLTV stream exceeds the decompressed byte cap, decompression ratio guard,
+ * or per-feed kept programme cap (`M69`). Non-retryable across transient retry and backup DNS loops.
+ */
+class XmltvLimitExceededException(message: String) : IOException(message)
+
+/**
+ * Pass-through [Source] that tracks raw compressed bytes read from an underlying [BufferedSource].
+ */
+internal class CountingSource(
+    private val delegate: BufferedSource,
+) : Source {
+    var bytesRead: Long = 0L
+        private set
+
+    override fun read(sink: Buffer, byteCount: Long): Long {
+        val n = delegate.read(sink, byteCount)
+        if (n > 0L) bytesRead += n
+        return n
+    }
+
+    override fun timeout(): Timeout = delegate.timeout()
+
+    override fun close() {
+        delegate.close()
+    }
+}
+
+/**
+ * Bounded [Source] wrapper that enforces a hard byte cap, optional compression-ratio zip-bomb guard,
+ * and checks cooperative [SyncRequests] cancellation on every read across JVM, Android, and Apple targets.
  */
 class BoundedBufferedSource(
     private val delegate: BufferedSource,
     private val maxBytes: Long,
     private val syncRequests: SyncRequests? = SyncRequests.currentOrNull(),
+    private val compressedBytesRead: (() -> Long)? = null,
+    private val ratioCheckMinBytes: Long = DEFAULT_RATIO_CHECK_MIN_BYTES,
+    private val maxCompressionRatio: Long = DEFAULT_MAX_COMPRESSION_RATIO,
 ) : Source {
     private var bytesRead = 0L
 
@@ -28,7 +59,7 @@ class BoundedBufferedSource(
             val probe = delegate.read(probeBuf, 1L)
             if (probe > 0L) {
                 probeBuf.clear()
-                throw IOException("Decompressed stream exceeded $maxBytes byte limit")
+                throw XmltvLimitExceededException("Decompressed stream exceeded $maxBytes byte limit")
             }
             return probe
         }
@@ -37,7 +68,15 @@ class BoundedBufferedSource(
         if (n > 0L) {
             bytesRead += n
             if (bytesRead > maxBytes) {
-                throw IOException("Decompressed stream exceeded $maxBytes byte limit")
+                throw XmltvLimitExceededException("Decompressed stream exceeded $maxBytes byte limit")
+            }
+            if (compressedBytesRead != null && bytesRead > ratioCheckMinBytes) {
+                val compressed = compressedBytesRead.invoke().coerceAtLeast(1L)
+                if (bytesRead / compressed > maxCompressionRatio) {
+                    throw XmltvLimitExceededException(
+                        "Decompressed stream exceeded ${maxCompressionRatio}x compression ratio guard ($bytesRead bytes from $compressed compressed bytes)",
+                    )
+                }
             }
         }
         return n
@@ -47,6 +86,11 @@ class BoundedBufferedSource(
 
     override fun close() {
         delegate.close()
+    }
+
+    companion object {
+        const val DEFAULT_RATIO_CHECK_MIN_BYTES = 64L * 1024L * 1024L
+        const val DEFAULT_MAX_COMPRESSION_RATIO = 200L
     }
 }
 

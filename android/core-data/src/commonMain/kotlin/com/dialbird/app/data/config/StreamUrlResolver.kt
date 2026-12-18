@@ -93,6 +93,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
     fun isValidMacAddress(mac: String): Boolean = UrlSecurityPolicy.isValidMacAddress(mac)
 
     private val activeConfiguredSecretsRef = atomic<Set<String>>(emptySet())
+    private val activeCompiledSecretsRef = atomic<List<UrlSecurityPolicy.CompiledSecretMatcher>>(emptyList())
     private val dispatcharrOriginsRef = atomic<Set<LanArtworkOriginPolicy.Pin>>(emptySet())
     private val httpsOnlyConfiguredSecretsRef = atomic<Set<String>>(emptySet())
     private val configuredSecretsInitialized = atomic(false)
@@ -735,6 +736,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
             }
         }
         activeConfiguredSecretsRef.value = combined
+        activeCompiledSecretsRef.value = UrlSecurityPolicy.compileSecrets(combined)
         httpsOnlyConfiguredSecretsRef.value = httpsSecrets
         LanArtworkOriginPolicy.updateFromSecrets(allSecrets)
         if (plexConfig != null) {
@@ -752,6 +754,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
 
     fun resetConfiguredSecretsForTest() {
         activeConfiguredSecretsRef.value = emptySet()
+        activeCompiledSecretsRef.value = emptyList()
         httpsOnlyConfiguredSecretsRef.value = emptySet()
         LanArtworkOriginPolicy.clear()
         dispatcharrOriginsRef.value = emptySet()
@@ -762,6 +765,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
 
     fun areConfiguredSecretsInitialized(): Boolean = configuredSecretsInitialized.value
     fun activeConfiguredSecrets(): Set<String> = activeConfiguredSecretsRef.value
+    internal fun activeCompiledSecrets(): List<UrlSecurityPolicy.CompiledSecretMatcher> = activeCompiledSecretsRef.value
     fun httpsOnlyConfiguredSecrets(): Set<String> = httpsOnlyConfiguredSecretsRef.value
 
     fun containsCredentialPlaceholder(raw: String): Boolean = hasUnexpandedCredentialPlaceholder(raw)
@@ -1232,11 +1236,13 @@ object StreamUrlResolver : StreamUrlResolverBase() {
     ): ResolvedPlaybackRequest? {
         if (!isCatchupAvailable(channel, program, nowEpochSec)) return null
         val effectiveCorrectionMin = effectiveCatchupCorrectionMinutes(channel, catchupCorrectionMinutes)
-        val totalShiftMin = (catchupOffsetMinutes + effectiveCorrectionMin).coerceIn(-1440, 1440)
+        val totalShiftMin = (catchupOffsetMinutes - effectiveCorrectionMin).coerceIn(-1440, 1440)
         val archiveShiftSec = totalShiftMin.toLong() * 60L
-        val startSec = (program.providerStartEpochSec() + archiveShiftSec).coerceAtLeast(0L)
-        val rawEndSec = (program.providerEndEpochSec() + archiveShiftSec).coerceAtLeast(startSec + 60L)
-        val endSec = if (startSec < nowEpochSec && rawEndSec > nowEpochSec) nowEpochSec else rawEndSec
+        val baseStartSec = program.providerStartEpochSec().coerceAtLeast(0L)
+        val rawBaseEndSec = program.providerEndEpochSec().coerceAtLeast(baseStartSec + 60L)
+        val clampedBaseEndSec = if (baseStartSec < nowEpochSec && rawBaseEndSec > nowEpochSec) nowEpochSec else rawBaseEndSec
+        val startSec = (baseStartSec + archiveShiftSec).coerceAtLeast(0L)
+        val endSec = (clampedBaseEndSec + archiveShiftSec).coerceAtLeast(startSec + 60L)
         val durationSec = (endSec - startSec).coerceAtLeast(60L)
         val durationMin = ((durationSec + 59L) / 60L).coerceAtLeast(1L)
         val effectiveCatchupId = sanitizeHeaderValue(catchupId).ifEmpty { resolveProgrammeCatchupId(program).orEmpty() }
@@ -1312,13 +1318,14 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         val minStartSec = (nowEpochSec - maxLookbackSec).coerceAtLeast(1L)
         val maxStartSec = (nowEpochSec - 60L).coerceAtLeast(minStartSec)
         val clampedBaseStart = startEpochSec.coerceIn(minStartSec, maxStartSec)
-        val effectiveCorrectionMin = effectiveCatchupCorrectionMinutes(channel, catchupCorrectionMinutes)
-        val totalShiftMin = (catchupOffsetMinutes + effectiveCorrectionMin).coerceIn(-1440, 1440)
-        val archiveShiftSec = totalShiftMin.toLong() * 60L
-        val startSec = (clampedBaseStart + archiveShiftSec).coerceIn(1L, maxStartSec)
         val clampedDurationMin = durationMinutes.coerceIn(1, 720)
-        val rawEndSec = startSec + clampedDurationMin.toLong() * 60L
-        val endSec = minOf(rawEndSec, nowEpochSec).coerceAtLeast(startSec + 60L)
+        val clampedBaseEnd = minOf(clampedBaseStart + clampedDurationMin.toLong() * 60L, nowEpochSec)
+            .coerceAtLeast(clampedBaseStart + 60L)
+        val effectiveCorrectionMin = effectiveCatchupCorrectionMinutes(channel, catchupCorrectionMinutes)
+        val totalShiftMin = (catchupOffsetMinutes - effectiveCorrectionMin).coerceIn(-1440, 1440)
+        val archiveShiftSec = totalShiftMin.toLong() * 60L
+        val startSec = (clampedBaseStart + archiveShiftSec).coerceAtLeast(1L)
+        val endSec = (clampedBaseEnd + archiveShiftSec).coerceAtLeast(startSec + 60L)
         val durationSec = (endSec - startSec).coerceAtLeast(60L)
         val durationMin = ((durationSec + 59L) / 60L).coerceAtLeast(1L)
 
@@ -1492,7 +1499,10 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         ).ifBlank { DEFAULT_USER_AGENT }
         val cType = channel.catchupType.trim().lowercase()
         val rawTemplate = StreamFieldCipher.open(channel.catchupSource, secrets).trim()
-        val tz = resolveCatchupServerTimeZone(source?.serverTimezone)
+        val tz = resolveCatchupServerTimeZone(
+            rawTz = source?.serverTimezone,
+            fallbackToSystemDefault = rawTemplate.isNotBlank() && source?.sourceType != SourceType.XTREAM.name,
+        )
 
         val openedStreamRef = openStreamRefForPlayback(channel.streamRef, secrets)
         val finalUrl = when {
@@ -1696,7 +1706,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         return expandTokens(swapped, secrets)
     }
 
-    private fun expandTokens(raw: String, secrets: SourceSecrets): String {
+    internal fun expandTokens(raw: String, secrets: SourceSecrets): String {
         if (raw.isEmpty()) return raw
         val hasSecretPlaceholder = PLACEHOLDER_TOKEN in raw ||
             PLACEHOLDER_XTREAM_USER in raw ||
@@ -1775,6 +1785,6 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         return unshieldPlaceholders(builder.build().toString())
     }
 
-    fun resolveCatchupServerTimeZone(rawTz: String?): TimeZone =
-        CatchupTemplateEngine.resolveCatchupServerTimeZone(rawTz)
+    fun resolveCatchupServerTimeZone(rawTz: String?, fallbackToSystemDefault: Boolean = false): TimeZone =
+        CatchupTemplateEngine.resolveCatchupServerTimeZone(rawTz, fallbackToSystemDefault)
 }

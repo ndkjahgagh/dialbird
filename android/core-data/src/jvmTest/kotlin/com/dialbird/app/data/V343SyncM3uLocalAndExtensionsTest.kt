@@ -267,13 +267,13 @@ class V343SyncM3uLocalAndExtensionsTest {
             assertEquals("https://site.example.invalid", live.headers["Origin"])
             assertEquals("token=xyz", StreamUrlResolver.resolveLivePlayback(sports, source, stored).headers["Cookie"])
 
-            // catchup-correction (-30 min) shifts the archive start used in the catch-up URL.
+            // catchup-correction (-30 min, negated per M63 to +30 min) shifts the archive start used in the catch-up URL.
             val start = 1_796_428_800L
             val program = EpgProgramEntity(sourceId = "src-local", tvgIdLower = "sports.us", startEpochSec = start, endEpochSec = start + 3600L, title = "Game")
             val catchup = assertNotNull(
                 StreamUrlResolver.resolveCatchupPlayback(sports, program, source, stored, nowEpochSec = start + 7200L),
             )
-            assertTrue(catchup.url.contains("utc=${start - 1800L}"), catchup.url)
+            assertTrue(catchup.url.contains("utc=${start + 1800L}"), catchup.url)
             // AND-PARITY-4: the catch-up archive is on another host than the live entry, so its cookie stays home.
             assertTrue(catchup.url.startsWith("https://archive.example.invalid/"), catchup.url)
             assertNull(catchup.headers["Cookie"])

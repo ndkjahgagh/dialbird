@@ -42,6 +42,17 @@ internal data class EpgSyncOutcome(
  */
 internal object EpgSyncCoordinator {
 
+    private fun isXmltvLimitExceeded(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        var hops = 0
+        while (cur != null && hops < 16) {
+            if (cur is XmltvLimitExceededException) return true
+            cur = cur.cause
+            hops++
+        }
+        return false
+    }
+
     /**
      * Computes a strict per-URL [IptvHttpClient.OriginZonePolicy] for an EPG fetch (`P0-08`):
      * - Public hostnames NEVER inherit `allowPrivateLan = true` from a LAN/local source, blocking
@@ -80,7 +91,7 @@ internal object EpgSyncCoordinator {
         val ambiguous = hashSetOf<String>()
         fun recordAlias(label: String, tvgIdLower: String) {
             val name = SmartChannelMapper.normalizeSearchBlob(label)
-            if (name.isEmpty()) return
+            if (name.none(Char::isLetter) || name.count(Char::isLetterOrDigit) < 2) return
             val previous = aliases[name]
             if (previous == null) {
                 aliases[name] = tvgIdLower
@@ -455,6 +466,7 @@ internal object EpgSyncCoordinator {
                     } catch (exc: Exception) {
                         runCatching { withContext(NonCancellable) { db.epgProgramDao().deleteStagingBySource(targetStaging) } }
                         if (exc is CancellationException) throw exc
+                        if (isXmltvLimitExceeded(exc)) throw exc
                         lastErr = exc
                     }
                 }

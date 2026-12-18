@@ -14,6 +14,7 @@ import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.runWithDeferredFtsRebuild
 import com.dialbird.app.data.db.toStaging
 import com.dialbird.app.data.mapping.MappedChannelCandidate
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.recording.ProviderQuota
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -392,6 +393,37 @@ internal class SourcePlaylistIngest(
         val allowLanM3u = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.M3U_PLAYLIST, storedSecrets)
         val cipher = StreamFieldCipher(storedSecrets.streamStorageKey)
         val tokenContext = StreamUrlResolver.buildRedactionContext(source.id, storedSecrets)
+        var detectedXtreamProbeSecrets: SourceSecrets? = null
+
+        fun tryCaptureXtreamProbe(streamRef: String) {
+            if (detectedXtreamProbeSecrets != null) return
+            val expanded = StreamUrlResolver.expandTokens(streamRef, storedSecrets)
+            val parsed = expanded.toParsedHttpUrlOrNull() ?: return
+            val segs = parsed.pathSegments
+            val liveIdx = segs.indexOfFirst { it.equals("live", ignoreCase = true) }
+            if (liveIdx < 0 || liveIdx + 3 >= segs.size) return
+            val user = segs[liveIdx + 1].trim()
+            val pass = segs[liveIdx + 2].trim()
+            val streamLeaf = segs[liveIdx + 3].substringBefore('.').trim()
+            if (user.isEmpty() || pass.isEmpty() || streamLeaf.isEmpty()) return
+            val portSuffix = if ((parsed.scheme.equals("http", true) && parsed.port == 80) ||
+                (parsed.scheme.equals("https", true) && parsed.port == 443)
+            ) "" else ":${parsed.port}"
+            val hostFormatted = if (':' in parsed.host && !parsed.host.startsWith("[")) "[${parsed.host}]" else parsed.host
+            val prefixPath = if (liveIdx > 0) "/" + segs.subList(0, liveIdx).joinToString("/") else ""
+            val baseUrl = "${parsed.scheme.lowercase()}://$hostFormatted$portSuffix$prefixPath"
+            val urlAllowed = if (allowLanM3u) {
+                StreamUrlResolver.isSafeHttpUrl(baseUrl)
+            } else {
+                StreamUrlResolver.isPublicNonLanHttpUrl(baseUrl)
+            }
+            if (!urlAllowed) return
+            detectedXtreamProbeSecrets = SourceSecrets(
+                xtreamBaseUrl = baseUrl,
+                xtreamUsername = user,
+                xtreamPassword = pass,
+            )
+        }
 
         suspend fun parseAndCommit(stream: BufferedSource): Pair<M3uStreamStats, Int> {
             val storage = M3uChannelStorage(db.channelDao().storedIdentities(source.id), storedSecrets)
@@ -409,6 +441,7 @@ internal class SourcePlaylistIngest(
                     includeSportsReplayVod = source.includeSportsReplayVod,
                     allowPrivateLan = allowLanM3u,
                 ) { candidate ->
+                    tryCaptureXtreamProbe(candidate.streamRef)
                     val mapped = ctx.mapChannel(candidate)
                     if (mapped != null && seenIds.add(mapped.channelId)) {
                         val row = storage.prepare(mapped)
@@ -527,12 +560,21 @@ internal class SourcePlaylistIngest(
                 )
             }
         }
+        val probedServerTz = detectedXtreamProbeSecrets?.let { probeSecrets ->
+            try {
+                xtreamClient.checkAccount(probeSecrets, ctx.ua).serverTimezone.trim()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Exception) {
+                ""
+            }
+        }.orEmpty()
         return SourcePlaylistOutcome(
             effectiveMaxConn = ctx.configuredMax,
             accountExpiry = source.accountExpiryEpochSec,
             newPlaylistEtag = newPlaylistEtag,
             newPlaylistLastMod = newPlaylistLastMod,
-            newServerTz = source.serverTimezone,
+            newServerTz = probedServerTz.ifBlank { source.serverTimezone },
             visibleCount = visibleCount,
             freshCatalog = freshCatalog,
             replayWarning = replayWarning,
@@ -685,6 +727,9 @@ internal class SourcePlaylistIngest(
             "HDHomeRun host must be a private LAN IP address or local hostname."
         }
         val lineup = hdHomeRunClient.fetchLineupAsync(host, ctx.ua)
+        if (!lineup.discoverVerified && ctx.resolvedPrevSourceCount > 0) {
+            throw IOException("HDHomeRun discovery failed; existing channels retained.")
+        }
         val batch = ArrayList<ChannelStagingEntity>(128)
         val seenIds = HashSet<String>()
         val newIdByTvgLower = HashMap<String, String>()
@@ -742,9 +787,13 @@ internal class SourcePlaylistIngest(
             runCatching { withContext(NonCancellable) { db.channelDao().deleteStagingBySource(stagingId) } }
             throw e
         }
-        val tunerLimit = lineup.info.tunerCount.coerceIn(1, ProviderQuota.DEVICE_LIMIT)
-        db.playlistSourceDao().saveVerifiedLimit(source.id, tunerLimit, minOf(ctx.configuredMax, tunerLimit))
-        val effectiveMaxConn = minOf(ctx.configuredMax, tunerLimit)
+        val effectiveMaxConn = if (lineup.discoverVerified) {
+            val tunerLimit = lineup.info.tunerCount.coerceIn(1, ProviderQuota.DEVICE_LIMIT)
+            db.playlistSourceDao().saveVerifiedLimit(source.id, tunerLimit, minOf(ctx.configuredMax, tunerLimit))
+            minOf(ctx.configuredMax, tunerLimit)
+        } else {
+            source.providerConnectionLimit?.let { minOf(ctx.configuredMax, it) } ?: ctx.configuredMax
+        }
         return SourcePlaylistOutcome(
             effectiveMaxConn = effectiveMaxConn,
             accountExpiry = source.accountExpiryEpochSec,

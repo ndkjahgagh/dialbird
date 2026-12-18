@@ -6,6 +6,7 @@ import java.io.EOFException
 import java.net.BindException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
+import java.net.ProtocolException
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -28,27 +29,36 @@ internal actual fun platformClassifySyncNetworkError(e: Throwable): SyncStringKe
 
 internal actual fun platformIsTransientSyncStreamAbort(e: Throwable): Boolean {
     var t: Throwable? = e
-    while (t != null) {
+    var hops = 0
+    while (t != null && hops < 32) {
         when (t) {
             is SSLException,
             is UnknownHostException,
             is ConnectException,
             is NoRouteToHostException,
             is BindException,
-            is CredentialTransportException -> return false
+            is CredentialTransportException,
+            is XmltvLimitExceededException -> return false
+        }
+        t = t.cause
+        hops++
+    }
+    t = e
+    hops = 0
+    while (t != null && hops < 32) {
+        when (t) {
             is ConnectionShutdownException,
             is StreamResetException,
-            is SocketException -> return true
-            is EOFException -> {
-                val msg = t.message.orEmpty()
-                if (msg.contains("unexpected end of stream", ignoreCase = true) ||
-                    msg.contains("EOF", ignoreCase = true)
-                ) {
+            is SocketException,
+            is EOFException -> return true
+            is ProtocolException -> {
+                if (t.message.orEmpty().contains("unexpected end of stream", ignoreCase = true)) {
                     return true
                 }
             }
         }
         t = t.cause
+        hops++
     }
     return false
 }

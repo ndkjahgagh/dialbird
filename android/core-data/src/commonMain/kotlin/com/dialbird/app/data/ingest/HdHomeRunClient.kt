@@ -2,14 +2,17 @@ package com.dialbird.app.data.ingest
 
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.mapping.MappedChannelCandidate
+import com.dialbird.app.data.net.DialbirdIpUtils
 import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.SmbRecordingStorage
+import com.dialbird.app.recording.platformResolveSmbHostBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
@@ -91,17 +94,26 @@ class HdHomeRunClient internal constructor(
         if (host.isEmpty() || !isValidLanBase(host)) {
             throw IOException("HDHomeRun host must be a private LAN IP address or local hostname.")
         }
+        var discoverVerified = true
         val info = try {
             fetchDiscoverInfoAsync(host, userAgent)
         } catch (c: CancellationException) {
             throw c
         } catch (_: Exception) {
-            HdHomeRunDiscoverInfo(friendlyName = "HDHomeRun ($host)", baseUrl = "http://$host")
+            delay(250L)
+            try {
+                fetchDiscoverInfoAsync(host, userAgent)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Exception) {
+                discoverVerified = false
+                HdHomeRunDiscoverInfo(friendlyName = "HDHomeRun ($host)", baseUrl = "http://$host")
+            }
         }
         val lineupUrl = resolveSafeLineupUrl(host, info.lineupUrl)
         val rawLineup = getJsonTextAsync(lineupUrl, userAgent)
         val entries = parseLineupJson(rawLineup)
-        return mapLineupEntries(host, info, entries)
+        return mapLineupEntries(host, info, entries, discoverVerified = discoverVerified)
     }
 
     fun parseLineupJson(rawJson: String): List<HdHomeRunLineupEntry> =
@@ -112,11 +124,30 @@ class HdHomeRunClient internal constructor(
         host: String,
         info: HdHomeRunDiscoverInfo,
         entries: List<HdHomeRunLineupEntry>,
+        discoverVerified: Boolean = true,
+        resolvedHostIps: List<ByteArray>? = null,
     ): HdHomeRunLineupResult {
         val normalizedBase = normalizeBase(host)
         val expectedHost = parseAuthority(normalizedBase.ifEmpty { host })?.let { (h, _) ->
             "http://${formatAuthority(h, null)}".toParsedHttpUrlOrNull()?.host?.lowercase()
         }.orEmpty()
+        val expectedIsIpLiteral = expectedHost.isNotEmpty() &&
+            (DialbirdIpUtils.parseFlexibleIpv4Literal(expectedHost) != null ||
+                DialbirdIpUtils.parseIpv6Literal(expectedHost) != null)
+        val allowedResolvedIps: List<ByteArray> = if (
+            expectedHost.isNotEmpty() &&
+            !expectedIsIpLiteral &&
+            LanHostAddressPolicy.isSafeHostString(expectedHost)
+        ) {
+            val rawResolved = resolvedHostIps ?: platformResolveSmbHostBytes(expectedHost)
+            if (!rawResolved.isNullOrEmpty() && rawResolved.all(DialbirdIpUtils::isAllowedLanAddressBytes)) {
+                rawResolved
+            } else {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
         val candidates = ArrayList<MappedChannelCandidate>(entries.size)
         var skippedDrm = 0
         if (expectedHost.isNotEmpty() && LanHostAddressPolicy.isSafeHostString(expectedHost)) {
@@ -136,8 +167,15 @@ class HdHomeRunClient internal constructor(
                     continue
                 }
                 val streamHost = parsedUrl.host.lowercase()
+                val streamHostMatchesExpected = streamHost == expectedHost || (
+                    allowedResolvedIps.isNotEmpty() &&
+                        (DialbirdIpUtils.parseFlexibleIpv4Literal(streamHost)
+                            ?: DialbirdIpUtils.parseIpv6Literal(streamHost))?.let { ipBytes ->
+                            allowedResolvedIps.any { it.contentEquals(ipBytes) }
+                        } == true
+                    )
                 if (!LanHostAddressPolicy.isSafeHostString(streamHost) ||
-                    streamHost != expectedHost ||
+                    !streamHostMatchesExpected ||
                     !SmbRecordingStorage.isAllowedLanSmbHost(streamHost)
                 ) {
                     continue
@@ -179,6 +217,7 @@ class HdHomeRunClient internal constructor(
             info = info.copy(tunerCount = clampedTuners),
             candidates = candidates,
             skippedDrmCount = skippedDrm,
+            discoverVerified = discoverVerified,
         )
     }
 

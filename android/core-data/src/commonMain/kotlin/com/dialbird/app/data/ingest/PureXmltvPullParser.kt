@@ -395,6 +395,8 @@ internal class StreamingXmlCharReader(
 }
 
 internal interface XmltvPullCallbacks {
+    fun wantsText(): Boolean = true
+
     fun onStartElement(
         tagLower: String,
         attrId: String?,
@@ -456,7 +458,19 @@ internal class PureXmltvPullParser(
     }
 
     private fun parseText(callbacks: XmltvPullCallbacks) {
+        if (!callbacks.wantsText()) {
+            while (true) {
+                val c = reader.nextChar()
+                if (c < 0) return
+                if (c == '<'.code) {
+                    reader.pushBack(c)
+                    return
+                }
+            }
+        }
         textSb.setLength(0)
+        var anyNonWhitespace = false
+        var emittedChunk = false
         while (true) {
             val c = reader.nextChar()
             if (c < 0) break
@@ -465,16 +479,27 @@ internal class PureXmltvPullParser(
                 break
             }
             if (c == '&'.code) {
+                val beforeLen = textSb.length
                 appendResolvedEntityOrLiteralAmp(textSb)
+                if (!anyNonWhitespace) {
+                    for (i in beforeLen until textSb.length) {
+                        if (!isXmlWhitespace(textSb[i].code)) {
+                            anyNonWhitespace = true
+                            break
+                        }
+                    }
+                }
             } else {
+                if (!anyNonWhitespace && !isXmlWhitespace(c)) anyNonWhitespace = true
                 textSb.append(c.toChar())
             }
             if (textSb.length >= 4096) {
                 callbacks.onCharacters(textSb.toString())
                 textSb.setLength(0)
+                emittedChunk = true
             }
         }
-        if (textSb.isNotEmpty()) {
+        if (textSb.isNotEmpty() && (emittedChunk || anyNonWhitespace)) {
             callbacks.onCharacters(textSb.toString())
         }
     }
@@ -756,6 +781,24 @@ internal class PureXmltvPullParser(
     }
 
     private fun readCdata(callbacks: XmltvPullCallbacks) {
+        if (!callbacks.wantsText()) {
+            while (true) {
+                val c = reader.nextChar()
+                if (c < 0) throw okio.IOException("Truncated XMLTV: unterminated <![CDATA[")
+                if (c == ']'.code) {
+                    val n1 = reader.nextChar()
+                    if (n1 < 0) throw okio.IOException("Truncated XMLTV: unterminated <![CDATA[")
+                    if (n1 == ']'.code) {
+                        var n2 = reader.nextChar()
+                        while (n2 == ']'.code) n2 = reader.nextChar()
+                        if (n2 < 0) throw okio.IOException("Truncated XMLTV: unterminated <![CDATA[")
+                        if (n2 == '>'.code) return
+                        continue
+                    }
+                    reader.pushBack(n1)
+                }
+            }
+        }
         textSb.setLength(0)
         while (true) {
             val c = reader.nextChar()

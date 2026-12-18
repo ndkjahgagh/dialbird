@@ -47,6 +47,43 @@ internal object UnicodeTextUtils {
     }
 
     /**
+     * Collapses whitespace between a Unicode letter and a standalone digit run
+     * (equivalent to `Regex("""([\p{L}])\s+(\d+\b)""").replace(text, "$1$2")`),
+     * without using `\p{L}` which fails at init on Kotlin/Native.
+     */
+    fun collapseLetterDigitGap(text: String): String {
+        if (text.length < 3) return text
+        val n = text.length
+        var i = 0
+        var sb: StringBuilder? = null
+        while (i < n) {
+            val c = text[i]
+            if (c.isLetter() && i + 2 < n && text[i + 1].isWhitespace()) {
+                var wsEnd = i + 1
+                while (wsEnd < n && text[wsEnd].isWhitespace()) wsEnd++
+                if (wsEnd < n && text[wsEnd].isDigit()) {
+                    var digEnd = wsEnd
+                    while (digEnd < n && text[digEnd].isDigit()) digEnd++
+                    val atWordBoundary = digEnd == n || !text[digEnd].isLetterOrDigit()
+                    if (atWordBoundary) {
+                        val out = sb ?: StringBuilder(n).also {
+                            it.append(text, 0, i)
+                            sb = it
+                        }
+                        out.append(c)
+                        out.append(text, wsEnd, digEnd)
+                        i = digEnd
+                        continue
+                    }
+                }
+            }
+            sb?.append(c)
+            i++
+        }
+        return sb?.toString() ?: text
+    }
+
+    /**
      * Equivalent to `Regex("""[\p{L}'’.-]+(?:\s+[\p{L}'’.-]+){1,3}""").matches(text)`:
      * 2 to 4 whitespace-separated tokens whose characters are Unicode letters or `'`, `’`, `.`, `-`.
      */

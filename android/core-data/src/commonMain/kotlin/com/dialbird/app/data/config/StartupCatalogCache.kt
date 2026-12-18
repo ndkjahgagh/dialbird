@@ -10,10 +10,6 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.decodeFromJsonElement
-import kotlinx.serialization.json.intOrNull
 import com.dialbird.app.data.platformFileSystem
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
@@ -389,13 +385,15 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
         return out
     }
 
+    @Serializable
+    private data class SnapshotVersionHeader(val version: Int = -1)
+
     fun encode(snapshot: StartupCatalogSnapshot): String = json.encodeToString(snapshot)
 
     fun decode(raw: String): StartupCatalogSnapshot? = runCatching {
-        val root = json.parseToJsonElement(raw) as? JsonObject ?: return@runCatching null
-        val ver = (root["version"] as? JsonPrimitive)?.intOrNull ?: return@runCatching null
-        if (ver != CURRENT_VERSION) return@runCatching null
-        val decoded = json.decodeFromJsonElement<StartupCatalogSnapshot>(root)
+        val header = json.decodeFromString<SnapshotVersionHeader>(raw)
+        if (header.version != CURRENT_VERSION) return@runCatching null
+        val decoded = json.decodeFromString<StartupCatalogSnapshot>(raw)
         if (decoded.version == CURRENT_VERSION) decoded else null
     }.getOrNull()
 

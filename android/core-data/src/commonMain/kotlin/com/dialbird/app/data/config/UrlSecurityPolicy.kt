@@ -419,8 +419,44 @@ object UrlSecurityPolicy {
         return false
     }
 
+    data class CompiledSecretMatcher(
+        val raw: String,
+        val isMac: Boolean,
+        val allowSubstring: Boolean,
+        val variants: List<String>,
+    )
+
+    fun compileSecrets(secrets: Collection<String>): List<CompiledSecretMatcher> {
+        if (secrets.isEmpty()) return emptyList()
+        val out = ArrayList<CompiledSecretMatcher>(secrets.size)
+        for (rawSecret in secrets) {
+            val secret = rawSecret.trim()
+            if (secret.length < 3) continue
+            val isMac = MAC_ADDR_RE.matches(secret)
+            out.add(
+                CompiledSecretMatcher(
+                    raw = secret,
+                    isMac = isMac,
+                    allowSubstring = secret.length >= 5 || isMac,
+                    variants = CredentialRedactor.encodingVariants(secret),
+                ),
+            )
+        }
+        return out
+    }
+
     fun containsKnownSecret(url: ParsedHttpUrl, knownSecrets: Collection<String>): Boolean {
         if (knownSecrets.isEmpty()) return false
+        val compiled = if (knownSecrets === StreamUrlResolver.activeConfiguredSecrets()) {
+            StreamUrlResolver.activeCompiledSecrets()
+        } else {
+            compileSecrets(knownSecrets)
+        }
+        return containsKnownSecretCompiled(url, compiled)
+    }
+
+    fun containsKnownSecretCompiled(url: ParsedHttpUrl, compiledSecrets: List<CompiledSecretMatcher>): Boolean {
+        if (compiledSecrets.isEmpty()) return false
         val rawPath = url.encodedPath
         val rawQuery = url.encodedQuery
         val rawAfterAuthority = if (rawQuery != null) "$rawPath?$rawQuery" else rawPath
@@ -439,11 +475,9 @@ object UrlSecurityPolicy {
             if (eq > 0 && eq + 1 < pair.length) pair.substring(eq + 1) else null
         }
 
-        for (rawSecret in knownSecrets) {
-            val secret = rawSecret.trim()
-            if (secret.length < 3) continue
-            val isMac = MAC_ADDR_RE.matches(secret)
-            val variants = CredentialRedactor.encodingVariants(secret)
+        for (entry in compiledSecrets) {
+            val isMac = entry.isMac
+            val variants = entry.variants
 
             fun matchesExact(candidate: String): Boolean {
                 if (candidate.isEmpty()) return false
@@ -460,7 +494,7 @@ object UrlSecurityPolicy {
                 return true
             }
 
-            if (secret.length >= 5 || isMac) {
+            if (entry.allowSubstring) {
                 if (variants.any { v ->
                         rawAfterAuthority.contains(v, ignoreCase = isMac) ||
                             decodedAfterAuthority.contains(v, ignoreCase = isMac) ||
@@ -474,9 +508,7 @@ object UrlSecurityPolicy {
         return false
     }
 
-    fun looksLikePlaintextXtreamPath(raw: String): Boolean {
-        val url = raw.toParsedHttpUrlOrNull() ?: return false
-        if (url.isHttps) return false
+    fun looksLikeXtreamPath(url: ParsedHttpUrl): Boolean {
         val parts = url.pathSegments.filter { it.isNotEmpty() }
         if (parts.size == 3 &&
             parts[0].lowercase() !in GENERIC_NON_XTREAM_FIRST_SEGMENTS &&
@@ -497,15 +529,22 @@ object UrlSecurityPolicy {
         }
     }
 
+    fun looksLikePlaintextXtreamPath(raw: String): Boolean {
+        val url = raw.toParsedHttpUrlOrNull() ?: return false
+        if (url.isHttps) return false
+        return looksLikeXtreamPath(url)
+    }
+
     fun isCredentialSafeTransportParsed(
         url: ParsedHttpUrl,
         raw: String,
         credentialed: Boolean = false,
         knownSecrets: Collection<String> = emptyList(),
         isExemptDispatcharrProxy: (ParsedHttpUrl) -> Boolean = StreamUrlResolver::isConfiguredDispatcharrProxyUrl,
+        ignoreScheme: Boolean = false,
     ): Boolean {
         if (StreamUrlResolver.containsCredentialPlaceholder(raw)) return false
-        if (url.isHttps) return true
+        if (!ignoreScheme && url.isHttps) return true
         if (credentialed || url.encodedUsername.isNotEmpty() || url.encodedPassword.isNotEmpty()) return false
         if ((0 until url.querySize).any { isShortCredentialQueryParam(url, it) }) {
             return false
@@ -581,9 +620,8 @@ object UrlSecurityPolicy {
         }
         val parsed = trimmed.toParsedHttpUrlOrNull() ?: return ""
         if (!isSafeHostString(parsed.host) || isPrivateLanHostString(parsed.host)) return ""
-        val httpEquivalent = if (parsed.isHttps) parsed.newBuilder().scheme("http").build().toString() else trimmed
-        if (looksLikePlaintextXtreamPath(httpEquivalent)) return ""
-        if (ConfigBackupCodec.urlMayContainCredentialsParsed(parsed, trimmed, activeSecrets)) return ""
+        if (looksLikeXtreamPath(parsed)) return ""
+        if (ConfigBackupCodec.urlMayContainCredentialsParsed(parsed, trimmed, activeSecrets, checkXtreamPath = false)) return ""
         return trimmed
     }
 

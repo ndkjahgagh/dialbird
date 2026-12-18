@@ -481,6 +481,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         parsed: ParsedHttpUrl,
         rawTrimmed: String = parsed.toString(),
         knownSecrets: Collection<String> = emptySet(),
+        checkXtreamPath: Boolean = true,
     ): Boolean {
         if (parsed.encodedUsername.isNotEmpty() || parsed.encodedPassword.isNotEmpty()) return true
         if (knownSecrets.isNotEmpty() && StreamUrlResolver.containsKnownSecret(parsed, knownSecrets)) return true
@@ -496,10 +497,14 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         ) {
             return true
         }
-        val httpParsed = if (parsed.isHttps) parsed.newBuilder().scheme("http").build() else parsed
-        val httpEquivalent = if (parsed.isHttps) httpParsed.toString() else rawTrimmed
-        if (StreamUrlResolver.looksLikePlaintextXtreamPath(httpEquivalent)) return true
-        return !StreamUrlResolver.isCredentialSafeTransportParsed(httpParsed, httpEquivalent, credentialed = false, knownSecrets = knownSecrets)
+        if (checkXtreamPath && UrlSecurityPolicy.looksLikeXtreamPath(parsed)) return true
+        return !UrlSecurityPolicy.isCredentialSafeTransportParsed(
+            url = parsed,
+            raw = rawTrimmed,
+            credentialed = false,
+            knownSecrets = emptyList(),
+            ignoreScheme = true,
+        )
     }
 
     private fun isSupportedEncryptedEnvelopeVersion(ver: Int?): Boolean =

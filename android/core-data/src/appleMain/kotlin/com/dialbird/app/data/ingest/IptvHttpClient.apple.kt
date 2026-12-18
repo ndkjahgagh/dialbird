@@ -781,7 +781,7 @@ actual class IptvHttpClient actual constructor() {
             formBody = null,
             rawBody = null,
             contentType = null,
-            zonePolicy = OriginZonePolicy(allowPrivateLan = allowPrivateLan),
+            zonePolicy = defaultZonePolicyForUrl(url = url, allowPrivateLan = allowPrivateLan),
             connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
             readTimeoutMs = DEFAULT_READ_TIMEOUT_MS,
             callTimeoutMs = callTimeout,
@@ -820,7 +820,7 @@ actual class IptvHttpClient actual constructor() {
             formBody = null,
             rawBody = null,
             contentType = null,
-            zonePolicy = zonePolicy ?: OriginZonePolicy(allowPrivateLan = allowPrivateLan),
+            zonePolicy = zonePolicy ?: defaultZonePolicyForUrl(url = url, allowPrivateLan = allowPrivateLan),
             connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
             readTimeoutMs = DEFAULT_READ_TIMEOUT_MS,
             callTimeoutMs = callTimeout,
@@ -867,7 +867,7 @@ actual class IptvHttpClient actual constructor() {
             formBody = null,
             rawBody = null,
             contentType = null,
-            zonePolicy = OriginZonePolicy(allowPrivateLan = allowPrivateLan),
+            zonePolicy = defaultZonePolicyForUrl(url = url, allowPrivateLan = allowPrivateLan),
             connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
             readTimeoutMs = DEFAULT_READ_TIMEOUT_MS,
             callTimeoutMs = DEFAULT_CALL_TIMEOUT_MS,
@@ -888,7 +888,8 @@ actual class IptvHttpClient actual constructor() {
     actual suspend fun executeRawAsync(spec: HttpRequestSpec): HttpRawResponse = withContext(Dispatchers.IO) {
         val syncReqs = if (spec.registerWithSyncRequests) SyncRequests.currentSuspendOrNull() else null
         syncReqs?.checkActive()
-        val policy = spec.zonePolicy ?: OriginZonePolicy(
+        val policy = spec.zonePolicy ?: defaultZonePolicyForUrl(
+            url = spec.url,
             allowPrivateLan = spec.allowPrivateLan,
             lanOnly = spec.lanOnly,
             rootOriginHost = spec.rootOriginHost,
@@ -930,7 +931,8 @@ actual class IptvHttpClient actual constructor() {
     actual suspend fun openRawStreamAsync(spec: HttpRequestSpec): HttpBufferedResponse = withContext(Dispatchers.IO) {
         val syncReqs = if (spec.registerWithSyncRequests) SyncRequests.currentSuspendOrNull() else null
         syncReqs?.checkActive()
-        val policy = spec.zonePolicy ?: OriginZonePolicy(
+        val policy = spec.zonePolicy ?: defaultZonePolicyForUrl(
+            url = spec.url,
             allowPrivateLan = spec.allowPrivateLan,
             lanOnly = spec.lanOnly,
             rootOriginHost = spec.rootOriginHost,
@@ -965,7 +967,8 @@ actual class IptvHttpClient actual constructor() {
     internal suspend fun probeStatusAsync(spec: HttpRequestSpec): Int = withContext(Dispatchers.IO) {
         val syncReqs = if (spec.registerWithSyncRequests) SyncRequests.currentSuspendOrNull() else null
         syncReqs?.checkActive()
-        val policy = spec.zonePolicy ?: OriginZonePolicy(
+        val policy = spec.zonePolicy ?: defaultZonePolicyForUrl(
+            url = spec.url,
             allowPrivateLan = spec.allowPrivateLan,
             lanOnly = spec.lanOnly,
             rootOriginHost = spec.rootOriginHost,
@@ -1130,7 +1133,7 @@ actual class IptvHttpClient actual constructor() {
         if (initialResolved.isEmpty()) {
             throw IOException("Blocked request to unresolved/unsafe host: ${currentUrl.host}")
         }
-        if (lanOnly && !initialResolved.all { DialbirdIpUtils.isAllowedLanAddressBytes(it) }) {
+        if (lanOnly && initialResolved.none { DialbirdIpUtils.isAllowedLanAddressBytes(it) }) {
             throw IOException("Blocked LAN-only request resolving outside private LAN")
         }
         if (!allowPrivateLan && initialResolved.any { DialbirdIpUtils.isPrivateLanAddressBytes(it) }) {
@@ -1222,7 +1225,7 @@ actual class IptvHttpClient actual constructor() {
                 if (targetResolved.isNullOrEmpty()) {
                     throw IOException("Blocked HTTP redirect to unresolved/unsafe host")
                 }
-                if (lanOnly && !targetResolved.all { DialbirdIpUtils.isAllowedLanAddressBytes(it) }) {
+                if (lanOnly && targetResolved.none { DialbirdIpUtils.isAllowedLanAddressBytes(it) }) {
                     throw IOException("Blocked LAN-only redirect outside private LAN")
                 }
                 val targetHasLan = targetResolved.any { DialbirdIpUtils.isPrivateLanAddressBytes(it) }
@@ -1306,6 +1309,24 @@ actual class IptvHttpClient actual constructor() {
         actual val lanOnly: Boolean,
         actual val rootOriginHost: String?,
     )
+
+    private fun defaultZonePolicyForUrl(
+        url: String,
+        allowPrivateLan: Boolean,
+        lanOnly: Boolean = false,
+        rootOriginHost: String? = null,
+    ): OriginZonePolicy {
+        val effectiveRoot = rootOriginHost?.trim()?.takeIf { it.isNotEmpty() } ?: if (allowPrivateLan) {
+            url.toParsedHttpUrlOrNull()?.host?.takeIf { StreamUrlResolver.isPrivateLanHostString(it) }
+        } else {
+            null
+        }
+        return OriginZonePolicy(
+            allowPrivateLan = allowPrivateLan,
+            lanOnly = lanOnly,
+            rootOriginHost = effectiveRoot,
+        )
+    }
 
     actual companion object {
         actual val COIL_ACCEPT_HEADER: String = IptvHttpSecurity.COIL_ACCEPT_HEADER

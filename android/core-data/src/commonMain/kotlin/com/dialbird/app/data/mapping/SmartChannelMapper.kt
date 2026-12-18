@@ -80,7 +80,6 @@ object SmartChannelMapper {
     )
 
     private val MULTI_SPACE_RE = Regex("""\s+""")
-    private val NON_ALNUM_RE = Regex("""[^A-Z0-9]+""")
     private val GROUP_SUFFIX_RE = Regex(
         """(?:\s+(?:RAW|60FPS|30FPS|HD|FHD|UHD|4K|HEVC|VIP))+$""",
         RegexOption.IGNORE_CASE,
@@ -384,6 +383,12 @@ object SmartChannelMapper {
         "VIP", "BACKUP", "BACK", "UP", "CHANNEL", "NETWORK", "A1", "A2", "A3", "B1", "B2",
         "US", "USA", "S", "THE", "NATIONAL", "NATL",
     )
+    private val QUALITY_ONLY_WORDS = setOf(
+        "RAW", "60FPS", "30FPS", "25FPS", "50FPS", "PAL", "FPS", "60", "30", "FHD", "UHD", "4K",
+        "3840P", "2160P", "1080P", "720P", "480P", "HD", "SD", "HDTV", "HEVC", "H265", "H264",
+        "VIP", "BACKUP", "BACK", "UP", "A1", "A2", "A3", "B1", "B2",
+    )
+    private val TIMESHIFT_PLUS_RE = Regex("""(?<=\s)\+\s*(\d{1,2})\b""")
     private val UNAMBIGUOUS_NATIONAL_NETS = setOf(
         "ESPN", "ESPN2", "ESPNU", "ESPNEWS", "SEC NETWORK", "ACC NETWORK", "BTN",
         "FS1", "FS2", "NFL REDZONE", "NFL NETWORK", "NBA TV", "MLB NETWORK", "NHL NETWORK",
@@ -414,12 +419,20 @@ object SmartChannelMapper {
         "jan" to 1, "feb" to 2, "mar" to 3, "apr" to 4, "may" to 5, "jun" to 6,
         "jul" to 7, "aug" to 8, "sep" to 9, "oct" to 10, "nov" to 11, "dec" to 12,
     )
+    private val DAY_MONTH_RE = Regex(
+        """(?:^|[\s(@|:\-–])(\d{1,2})(?:st|nd|rd|th)?\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\b""",
+        RegexOption.IGNORE_CASE,
+    )
     private val AT_MONTH_DAY_RE = Regex(
-        """(?:@\s*|\(\s*|[-–:|]\s*|\b)(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(\d{1,2})\b""",
+        """(?:@\s*|\(\s*|[-–:|]\s*|\b)(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(\d{1,2})\b(?!\s*:\d)""",
         RegexOption.IGNORE_CASE,
     )
     private val SLASH_MONTH_DAY_RE = Regex(
-        """(?:^|[\s(@|:-])(0?[1-9]|1[0-2])/(0?[1-9]|[12]\d|3[01])(?:/(\d{2,4}))?(?=$|[\s)|:,])""",
+        """(?:^|[\s(@|:-])(0?[1-9]|[12]\d|3[01])/(0?[1-9]|[12]\d|3[01])(?:/(\d{2,4}))?(?=$|[\s)|:,])""",
+    )
+    private val DAY_FIRST_GROUP_RE = Regex(
+        """(?:^|[\s|_/\-(])(?:UK|GB|IE|EU|AU|NZ|DE|FR|ES|IT|NL|BE|PT|PL|ZA|BR|EPL|UEFA|SKY|BT|EFL|SPFL|UCL|UEL|FA\s*CUP|PREMIER\s*LEAGUE|CHAMPIONS\s*LEAGUE|EUROPA\s*LEAGUE|BUNDESLIGA|LA\s*LIGA|SERIE\s*A|LIGUE\s*1)(?:$|[\s|_/\-)])""",
+        RegexOption.IGNORE_CASE,
     )
     private val SLASH_SCORE_AMBIGUOUS = setOf(
         1 to 2, 1 to 3, 1 to 4, 2 to 3, 3 to 4, 5 to 5, 7 to 12, 9 to 10, 10 to 10,
@@ -464,22 +477,8 @@ object SmartChannelMapper {
         else -> null
     }
 
-    private val CANON_ALIAS_RULES: List<Pair<Regex, String>> = listOf(
-        Regex("""\bFOX\s+SPORTS\s+1\b""") to "FS1",
-        Regex("""\bFOX\s+SPORTS\s+2\b""") to "FS2",
-        Regex("""\bFS\s+1\b""") to "FS1",
-        Regex("""\bFS\s+2\b""") to "FS2",
-        Regex("""\bESPN\s+1\b""") to "ESPN",
-        Regex("""\bESPN\s+2\b""") to "ESPN2",
-        Regex("""\bESPN\s+U\b""") to "ESPNU",
-        Regex("""\bESPN\s+NEWS\b""") to "ESPNEWS",
-        Regex("""\bBIG\s+(?:TEN|10)(?:\s+NETWORK)?\b""") to "BTN",
-        Regex("""\bCBS\s+SPORTS(?:\s+NETWORK)?\b""") to "CBSSN",
-        Regex("""\bTURNER\s+CLASSIC\s+MOVIES\b""") to "TCM",
-        Regex("""\bNATIONAL\s+GEOGRAPHIC\b""") to "NAT GEO",
-        Regex("""\bINVESTIGATION\s+DISCOVERY\b""") to "ID",
-        Regex("""\bLIFETIME\s+MOVIES?(?:\s+NETWORK)?\b""") to "LMN",
-        Regex("""\bA\s*(?:&|AND)\s*E\b""") to "AE",
+    private val CANON_ALIAS_COMBINED_RE = Regex(
+        """\b(?:FOX\s+SPORTS\s+1|FOX\s+SPORTS\s+2|FS\s+1|FS\s+2|ESPN\s+1|ESPN\s+2|ESPN\s+U|ESPN\s+NEWS|BIG\s+(?:TEN|10)(?:\s+NETWORK)?|CBS\s+SPORTS(?:\s+NETWORK)?|TURNER\s+CLASSIC\s+MOVIES|NATIONAL\s+GEOGRAPHIC|INVESTIGATION\s+DISCOVERY|LIFETIME\s+MOVIES?(?:\s+NETWORK)?|A\s*(?:&|AND)\s*E)\b""",
     )
     private val LOW_FPS_RE = Regex("""\b(?:30\s*FPS|25\s*FPS|50\s*FPS|PAL|SD)\b""")
     private val HD_WORD_RE = Regex("""\bHD\b""")
@@ -504,6 +503,7 @@ object SmartChannelMapper {
     data class PrecompiledMetro(
         val cityRegex: Regex?,
         val networkMatchers: List<Triple<Regex, List<Pair<String, Regex>>, String>>,
+        val orderIndex: Int = 0,
     )
 
     class CompiledMarketMatcher(
@@ -518,9 +518,11 @@ object SmartChannelMapper {
         val primaryFlatCallSigns: Map<String, Set<String>> = emptyMap(),
         val regionalFlatCallSigns: Map<String, Set<String>> = emptyMap(),
         val precompiledMetros: List<PrecompiledMetro> = emptyList(),
+        val combinedCityRegex: Regex? = null,
+        val metrosByCity: Map<String, List<PrecompiledMetro>> = emptyMap(),
     )
 
-    private fun precompileMetro(metro: MetroRegionConfig): PrecompiledMetro {
+    private fun precompileMetro(metro: MetroRegionConfig, orderIndex: Int = 0): Pair<PrecompiledMetro, List<String>> {
         val cities = metro.cities
             .map { it.trim().uppercase() }
             .filter { it.length >= 3 }
@@ -537,7 +539,7 @@ object SmartChannelMapper {
             val signRegexes = cleanSigns.map { cs -> cs to Regex("""\b${Regex.escape(cs)}\b""") }
             Triple(netRegex, signRegexes, firstSign)
         }
-        return PrecompiledMetro(cityRegex, netMatchers)
+        return PrecompiledMetro(cityRegex, netMatchers, orderIndex) to cities
     }
 
     fun compileMarketMatcher(prefs: UserMarketPrefs): CompiledMarketMatcher {
@@ -556,7 +558,21 @@ object SmartChannelMapper {
             m.callSigns.values.forEach { list -> list.forEach { regCs.add(it.uppercase()) } }
         }
         val orderedMetros = (primMetros + regMetros + all).distinctBy { it.key }
-        val precompiled = orderedMetros.map(::precompileMetro)
+        val precompiled = ArrayList<PrecompiledMetro>(orderedMetros.size)
+        val metrosByCityMut = LinkedHashMap<String, MutableList<PrecompiledMetro>>()
+        orderedMetros.forEachIndexed { idx, metro ->
+            val (compiled, cities) = precompileMetro(metro, idx)
+            precompiled.add(compiled)
+            for (city in cities) {
+                metrosByCityMut.getOrPut(city) { ArrayList(2) }.add(compiled)
+            }
+        }
+        val allCities = metrosByCityMut.keys.sortedByDescending { it.length }
+        val combinedCityRegex = if (allCities.isEmpty()) {
+            null
+        } else {
+            Regex("""\b(?:${allCities.joinToString("|") { Regex.escape(it) }})\b""")
+        }
         // Only selections that resolve to a known metro count as "configured". Stale or unknown keys (a backup
         // from another device, or a platform whose sports bundle failed to load and so has no metros) must fall
         // back to the unconfigured classification instead of hiding every US affiliate.
@@ -569,6 +585,8 @@ object SmartChannelMapper {
             regionalMetros = regMetros,
             allMetros = all,
             precompiledMetros = precompiled,
+            combinedCityRegex = combinedCityRegex,
+            metrosByCity = metrosByCityMut,
         )
     }
 
@@ -638,7 +656,7 @@ object SmartChannelMapper {
 
     fun normalizeSearchBlob(text: String?): String {
         val cleaned = normalizeProviderText(text)
-        return NON_ALNUM_RE.replace(cleaned.uppercase(), " ").trim()
+        return UnicodeTextUtils.replaceNonAlnumWithSpace(cleaned.uppercase()).trim()
     }
 
     fun canonicalizeBroadcastNetwork(raw: String?): String {
@@ -648,11 +666,26 @@ object SmartChannelMapper {
     }
 
     private fun normalizeCanonicalNetworkAliases(text: String): String {
-        var s = text.uppercase()
-        for ((re, rep) in CANON_ALIAS_RULES) {
-            s = re.replace(s, rep)
+        val s = text.uppercase()
+        return CANON_ALIAS_COMBINED_RE.replace(s) { m ->
+            val v = m.value
+            when {
+                v.startsWith("FOX") || v.startsWith("FS") -> if (v.endsWith('1')) "FS1" else "FS2"
+                v.startsWith("ESPN") -> when {
+                    v.endsWith('1') -> "ESPN"
+                    v.endsWith('2') -> "ESPN2"
+                    v.endsWith('U') -> "ESPNU"
+                    else -> "ESPNEWS"
+                }
+                v.startsWith("BIG") -> "BTN"
+                v.startsWith("CBS") -> "CBSSN"
+                v.startsWith("TURNER") -> "TCM"
+                v.startsWith("NATIONAL") -> "NAT GEO"
+                v.startsWith("INVESTIGATION") -> "ID"
+                v.startsWith("LIFETIME") -> "LMN"
+                else -> "AE"
+            }
         }
-        return s
     }
 
     fun hasRegionalQualifier(text: String?): Boolean {
@@ -671,6 +704,31 @@ object SmartChannelMapper {
         // Never misclassify cable RSNs / news channels (e.g. "NBC Sports Boston", "Fox News Chicago")
         // as local over-the-air broadcast affiliates (SP-M1).
         if (NON_AFFILIATE_BRAND_RE.containsMatchIn(combo)) return ""
+        val combinedCityRe = marketMatcher.combinedCityRegex
+        val byCity = marketMatcher.metrosByCity
+        if (combinedCityRe != null && byCity.isNotEmpty()) {
+            var matched: MutableList<PrecompiledMetro>? = null
+            for (m in combinedCityRe.findAll(combo)) {
+                val metros = byCity[m.value] ?: continue
+                val list = matched ?: ArrayList<PrecompiledMetro>(metros.size).also { matched = it }
+                for (metro in metros) {
+                    if (metro !in list) list.add(metro)
+                }
+            }
+            val candidates = matched ?: return ""
+            if (candidates.size > 1) candidates.sortBy { it.orderIndex }
+            for (metro in candidates) {
+                for ((netRe, signMatchers, firstSign) in metro.networkMatchers) {
+                    for ((cs, csRe) in signMatchers) {
+                        if (csRe.containsMatchIn(combo)) return cs
+                    }
+                    if (netRe.containsMatchIn(combo)) {
+                        return firstSign
+                    }
+                }
+            }
+            return ""
+        }
         for (metro in precompiled) {
             val cityRe = metro.cityRegex ?: continue
             if (!cityRe.containsMatchIn(combo)) continue
@@ -805,11 +863,15 @@ object SmartChannelMapper {
     fun isNamedProviderEvent(title: String): Boolean =
         (namedEventKeyword.containsMatchIn(title) || hasUnicodeMatchup(title)) && !nonEvent.containsMatchIn(title)
 
+    private fun isDayFirstGroup(grpNorm: String): Boolean =
+        DAY_FIRST_GROUP_RE.containsMatchIn(grpNorm)
+
     fun isActiveDynamicEvent(
         titleClean: String,
         addedTs: Long = 0L,
         nowTs: Long = Clock.System.now().toEpochMilliseconds() / 1000L,
         refDate: LocalDate? = null,
+        dayFirst: Boolean = false,
     ): Boolean {
         val t = titleClean.trim()
         if (t.isEmpty()) return false
@@ -843,10 +905,13 @@ object SmartChannelMapper {
             if (d < -2 || d > 14) return false
             hasFreshDate = true
         } else {
-            val monM = AT_MONTH_DAY_RE.find(t)
-            if (monM != null) {
-                val monNum = MONTH_MAP[monM.groupValues[1].lowercase().take(3)] ?: 0
-                val dayNum = monM.groupValues[2].toIntOrNull() ?: 0
+            val dayMonM = DAY_MONTH_RE.find(t)
+            val monM = if (dayMonM == null) AT_MONTH_DAY_RE.find(t) else null
+            if (dayMonM != null || monM != null) {
+                val monNum = MONTH_MAP[
+                    (if (dayMonM != null) dayMonM.groupValues[2] else monM!!.groupValues[1]).lowercase().take(3),
+                ] ?: 0
+                val dayNum = (if (dayMonM != null) dayMonM.groupValues[1] else monM!!.groupValues[2]).toIntOrNull() ?: 0
                 var bestDelta: Int? = null
                 for (yr in (refYear - 1)..(refYear + 1)) {
                     val d = dayDelta(yr, monNum, dayNum) ?: continue
@@ -859,10 +924,16 @@ object SmartChannelMapper {
             } else {
                 val slashM = SLASH_MONTH_DAY_RE.find(t)
                 if (slashM != null) {
-                    val monNum = slashM.groupValues[1].toIntOrNull() ?: 0
-                    val dayNum = slashM.groupValues[2].toIntOrNull() ?: 0
+                    val firstNum = slashM.groupValues[1].toIntOrNull() ?: 0
+                    val secondNum = slashM.groupValues[2].toIntOrNull() ?: 0
+                    val (monNum, dayNum) = when {
+                        firstNum > 12 && secondNum in 1..12 -> secondNum to firstNum
+                        secondNum > 12 && firstNum in 1..12 -> firstNum to secondNum
+                        dayFirst -> secondNum to firstNum
+                        else -> firstNum to secondNum
+                    }
                     val yrRaw = slashM.groupValues[3]
-                    if (yrRaw.isNotEmpty() || (monNum to dayNum) !in SLASH_SCORE_AMBIGUOUS) {
+                    if (yrRaw.isNotEmpty() || (firstNum to secondNum) !in SLASH_SCORE_AMBIGUOUS) {
                         val yrList = if (yrRaw.isNotEmpty()) {
                             val yi = yrRaw.toIntOrNull() ?: 0
                             listOf(if (yi < 100) yi + 2000 else yi)
@@ -937,7 +1008,7 @@ object SmartChannelMapper {
         }
 
         if (isNamedProviderEvent(titleClean) && isEventContext(grpClean) &&
-            isActiveDynamicEvent(titleClean, addedTs, nowTs, refDate)) {
+            isActiveDynamicEvent(titleClean, addedTs, nowTs, refDate, dayFirst = isDayFirstGroup(grpNorm))) {
             return ClassificationOutcome("visible", "Live Events")
         }
         simpleGroups[grpNorm]?.let { return ClassificationOutcome("visible", it) }
@@ -958,7 +1029,7 @@ object SmartChannelMapper {
             if (SKY_SPORTS_NFL_RE.containsMatchIn(combined)) {
                 return ClassificationOutcome("hidden_pool", "Hidden UK/CA Sports")
             }
-            return if (isActiveDynamicEvent(titleClean, addedTs = addedTs, nowTs = nowTs, refDate = refDate)) {
+            return if (isActiveDynamicEvent(titleClean, addedTs = addedTs, nowTs = nowTs, refDate = refDate, dayFirst = isDayFirstGroup(grpNorm))) {
                 ClassificationOutcome("visible", "Live Events")
             } else {
                 ClassificationOutcome("dropped", "Dropped")
@@ -1066,7 +1137,7 @@ object SmartChannelMapper {
 
         if (grpNorm in HIDDEN_UK_CA_SPORTS_GROUPS_NORM || grpBase in HIDDEN_UK_CA_SPORTS_GROUPS_NORM) {
             if (SPORTSNET_PLUS_RE.containsMatchIn(combined)) {
-                return if (isActiveDynamicEvent(titleClean, addedTs = addedTs, nowTs = nowTs, refDate = refDate)) {
+                return if (isActiveDynamicEvent(titleClean, addedTs = addedTs, nowTs = nowTs, refDate = refDate, dayFirst = isDayFirstGroup(grpNorm))) {
                     ClassificationOutcome("visible", "Live Events")
                 } else {
                     ClassificationOutcome("dropped", "Dropped")
@@ -1112,11 +1183,17 @@ object SmartChannelMapper {
         var cleaned = LINEAR_PREFIX_RE.replace(normalizeProviderText(title).uppercase(), "")
         cleaned = TRAILING_VARIANT_TAG_RE.replace(cleaned, " ")
         cleaned = normalizeCanonicalNetworkAliases(cleaned)
+        cleaned = TIMESHIFT_PLUS_RE.replace(cleaned, " PLUS$1 ").replace("+", " PLUS ")
         val rawWords = UnicodeTextUtils.splitAlnum(cleaned)
         val filteredWords = rawWords.filter { it !in QUALITY_NOISE_WORDS }
-        // Fallback to raw title tokens when quality-noise stripping empties a legitimate network name
-        // like "USA Network" (SP-L5).
-        val linTok = (if (filteredWords.isNotEmpty()) filteredWords else rawWords).joinToString(" ")
+        // Fallback to quality-stripped raw tokens when noise stripping leaves no letters
+        // (e.g. "USA Network HD" or "Channel 4 HD") so distinct networks never collapse (M70).
+        val effectiveWords = if (filteredWords.any { w -> w.any(Char::isLetter) }) {
+            filteredWords
+        } else {
+            rawWords.filter { it !in QUALITY_ONLY_WORDS }.ifEmpty { rawWords }
+        }
+        val linTok = effectiveWords.joinToString(" ")
         val primaryKey = when {
             linTok.isEmpty() -> "id:$channelId"
             bucket == "Live Events" -> "ev:$linTok"
@@ -1589,7 +1666,6 @@ object SmartChannelMapper {
         """\b(?:4K|UHD|FHD|HD|SD|HEVC|H265|H\.265|H264|H\.264|60FPS|50FPS|30FPS|RAW|VIP|BACKUP|BU|ALT|MIRROR)\b|\b(?:FEED|COPY|BACKUP|CH)\s*\d+\b""",
         RegexOption.IGNORE_CASE,
     )
-    private val COPY_NON_ALNUM_RE = Regex("""[^a-z0-9]+""")
 
     private val EPG_LEADING_TIER_TAG_SET = setOf(
         "4K", "UHD", "FHD", "HD", "SD", "HQ", "RAW", "VIP", "HEVC",
@@ -1609,7 +1685,6 @@ object SmartChannelMapper {
         """\b(?:4K|UHD|FHD|HD|SD|HQ|HDTV|HEVC|H\.?265|H\.?264|X265|X264|(?:60|50|30|25)\s*FPS|FPS|RAW|VIP|BACKUP(?:\s*\d+)?|MIRROR|1080P|720P|480P|2160P|3840P|HDR10?|10BIT|8BIT)\b""",
         RegexOption.IGNORE_CASE,
     )
-    private val EPG_LETTER_DIGIT_GAP_RE = Regex("""([a-z])\s+(\d+\b)""")
     private val EPG_GENERIC_STOPLIST = setOf(
         "untitled", "offline", "placeholder", "unknown", "channel", "live", "stream", "tv", "backup", "feed", "test",
     )
@@ -1648,8 +1723,8 @@ object SmartChannelMapper {
             if (detectedCountry == null) detectedCountry = code
         }
 
-        var baseKey = COPY_NON_ALNUM_RE.replace(working.lowercase(), " ").trim()
-        baseKey = EPG_LETTER_DIGIT_GAP_RE.replace(baseKey, "$1$2")
+        var baseKey = UnicodeTextUtils.replaceNonAlnumWithSpace(working.lowercase()).trim()
+        baseKey = UnicodeTextUtils.collapseLetterDigitGap(baseKey)
         val alnumCount = baseKey.count { it.isLetterOrDigit() }
         val hasLetter = baseKey.any { it.isLetter() }
         if (alnumCount < 2 || !hasLetter || baseKey in EPG_GENERIC_STOPLIST) return null
@@ -1782,9 +1857,9 @@ object SmartChannelMapper {
         clean = COPY_PREFIX_RE.replace(clean, "")
         clean = COPY_BRACKET_RE.replace(clean, " ")
         clean = COPY_NOISE_WORD_RE.replace(clean, " ")
-        clean = COPY_NON_ALNUM_RE.replace(clean.lowercase(), " ").trim()
+        clean = UnicodeTextUtils.replaceNonAlnumWithSpace(clean.lowercase()).trim()
         val alnumCount = clean.count { it.isLetterOrDigit() }
-        return if (alnumCount >= 2) clean else ""
+        return if (clean.any(Char::isLetter) && alnumCount >= 2) clean else ""
     }
 
     fun selectFailoverPeers(

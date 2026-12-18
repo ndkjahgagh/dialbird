@@ -68,11 +68,12 @@ internal object CatchupDownload {
             program.feedKey == 0L || program.tvgIdLower.isBlank() || program.tvgIdLower == "__manual_archive__" ||
             !StreamUrlResolver.isCatchupAvailable(channel, program, now)
         ) return null
-        val adjustment = (offsetMinutes + StreamUrlResolver.effectiveCatchupCorrectionMinutes(channel, null))
+        val userOffsetSec = offsetMinutes.coerceIn(-1440, 1440) * 60L
+        val adjustment = (offsetMinutes - StreamUrlResolver.effectiveCatchupCorrectionMinutes(channel, null))
             .coerceIn(-1440, 1440) * 60L
         val end = program.providerEndEpochSec()
-        if (end > now || end + adjustment > now || program.providerStartEpochSec() + adjustment <= 0L ||
-            (channel.catchupDays > 0 && now - end - adjustment > channel.catchupDays * 86_400L)
+        if (end > now || end + userOffsetSec > now || program.providerStartEpochSec() + adjustment <= 0L ||
+            (channel.catchupDays > 0 && now - end - userOffsetSec > channel.catchupDays * 86_400L)
         ) return null
         val template = StreamFieldCipher.open(channel.catchupSource, secrets).lowercase()
         val needsId = "{catchup-id" in template

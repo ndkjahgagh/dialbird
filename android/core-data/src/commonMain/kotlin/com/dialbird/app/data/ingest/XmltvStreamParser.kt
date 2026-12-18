@@ -39,7 +39,8 @@ data class XmltvFallbackTarget(
  * - Validates Gregorian calendar dates and timezone bounds via Howard Hinnant civil-day math
  */
 object XmltvStreamParser : XmltvStreamParserBase() {
-    private const val MAX_DECOMPRESSED_BYTES = 512L * 1024L * 1024L
+    internal const val MAX_DECOMPRESSED_BYTES = 2L * 1024L * 1024L * 1024L
+    internal const val MAX_KEPT_PROGRAMMES_PER_FEED = 3_000_000
     private val DATE_RE = Regex("""^(\d{12,14})(?:\s*([+-]\d{2}:?\d{2}|Z))?$""", RegexOption.IGNORE_CASE)
     private val ONSCREEN_SE_RE = Regex("""\bS\s*(\d{1,3})\s*E\s*(\d{1,4})\b""", RegexOption.IGNORE_CASE)
     private val ONSCREEN_X_RE = Regex("""\b(\d{1,3})\s*[xX]\s*(\d{1,4})\b""")
@@ -219,12 +220,17 @@ object XmltvStreamParser : XmltvStreamParserBase() {
             val isXz = bufferedSize >= 6 &&
                 byteAt(0) == 0xFD && byteAt(1) == 0x37 && byteAt(2) == 0x7A &&
                 byteAt(3) == 0x58 && byteAt(4) == 0x5A && byteAt(5) == 0x00
+            val countingCompressed = if (isGzip || isXz) CountingSource(source) else null
             val rawEffective: BufferedSource = when {
-                isGzip -> wrapGzipBufferedSource(source)
-                isXz -> wrapXzBufferedSource(source)
+                isGzip -> wrapGzipBufferedSource(countingCompressed!!.buffer())
+                isXz -> wrapXzBufferedSource(countingCompressed!!.buffer())
                 else -> source
             }
-            val effective = BoundedBufferedSource(rawEffective, MAX_DECOMPRESSED_BYTES).buffer()
+            val effective = BoundedBufferedSource(
+                delegate = rawEffective,
+                maxBytes = MAX_DECOMPRESSED_BYTES,
+                compressedBytesRead = countingCompressed?.let { counter -> { counter.bytesRead } },
+            ).buffer()
             val encoding = XmlCharsetSniffer.sniffAndSkipBom(effective, fallbackCharsetName)
             return effective to StreamingXmlCharReader(effective, encoding)
         }
@@ -243,6 +249,9 @@ object XmltvStreamParser : XmltvStreamParserBase() {
         ) {
             val cleanCatchupId = UrlSecurityPolicy.sanitizeHeaderValue(catchupId.ifEmpty { template.catchupId }).take(256)
             for (targetTvg in targets) {
+                if (kept >= MAX_KEPT_PROGRAMMES_PER_FEED) {
+                    throw XmltvLimitExceededException("XMLTV feed exceeded $MAX_KEPT_PROGRAMMES_PER_FEED kept programmes limit")
+                }
                 batch.add(template.copy(tvgIdLower = targetTvg, catchupId = cleanCatchupId))
                 if (cleanCatchupId.isNotEmpty()) {
                     if (catchupIdsByProgramKey.size < 50_000) {
@@ -264,6 +273,8 @@ object XmltvStreamParser : XmltvStreamParserBase() {
         }
 
         private fun buildCallbacks(): XmltvPullCallbacks = object : XmltvPullCallbacks {
+            override fun wantsText(): Boolean = readingDisplayName || (inWantedProgram && activeField != null)
+
             override fun onStartElement(
                 tagLower: String,
                 attrId: String?,
@@ -526,6 +537,8 @@ object XmltvStreamParser : XmltvStreamParserBase() {
             val (effective, charReader) = prepareDecompressedCharReader()
             val innerCallbacks = buildCallbacks()
             val streamingCallbacks = object : XmltvPullCallbacks {
+                override fun wantsText(): Boolean = innerCallbacks.wantsText()
+
                 override fun onStartElement(
                     tagLower: String,
                     attrId: String?,

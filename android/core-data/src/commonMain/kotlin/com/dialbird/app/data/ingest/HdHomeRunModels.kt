@@ -41,4 +41,5 @@ data class HdHomeRunLineupResult(
     val info: HdHomeRunDiscoverInfo,
     val candidates: List<MappedChannelCandidate>,
     val skippedDrmCount: Int,
+    val discoverVerified: Boolean = true,
 )

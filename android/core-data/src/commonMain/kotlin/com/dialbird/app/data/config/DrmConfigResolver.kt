@@ -55,9 +55,16 @@ object DrmConfigResolver {
             }
             val drmHeaders = LinkedHashMap<String, String>()
             if (pipeIdx > 0) {
-                val suffix = rawLicense.substring(pipeIdx + 1).trim()
-                if (suffix.isNotEmpty()) {
-                    for (part in suffix.split(DRM_PIPE_HEADER_SPLIT_RE)) {
+                val pipeParts = rawLicense.substring(pipeIdx + 1).split('|')
+                if (pipeParts.size >= 2) {
+                    val postData = pipeParts[1].trim()
+                    if (postData.isNotEmpty() && postData != "R{SSM}") {
+                        return null
+                    }
+                }
+                val headerSection = pipeParts[0].trim()
+                if (headerSection.isNotEmpty()) {
+                    for (part in headerSection.split(DRM_PIPE_HEADER_SPLIT_RE)) {
                         val eq = part.indexOf('=')
                         if (eq <= 0) continue
                         val k = part.substring(0, eq).trim()

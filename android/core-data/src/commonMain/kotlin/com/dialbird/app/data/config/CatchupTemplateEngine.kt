@@ -191,17 +191,18 @@ object CatchupTemplateEngine {
             program.startEpochSec < nowSec && program.providerStartEpochSec() < nowSec &&
             (channel.catchupDays <= 0 || nowSec - program.providerEndEpochSec() <= channel.catchupDays * 86_400L)
 
-    fun resolveCatchupServerTimeZone(rawTz: String?): TimeZone {
+    fun resolveCatchupServerTimeZone(rawTz: String?, fallbackToSystemDefault: Boolean = false): TimeZone {
+        val fallback = if (fallbackToSystemDefault) TimeZone.currentSystemDefault() else TimeZone.UTC
         val clean = rawTz?.trim().orEmpty()
-        if (clean.isEmpty()) return TimeZone.UTC
+        if (clean.isEmpty()) return fallback
         NUMERIC_TZ_RE.matchEntire(clean)?.let { m ->
             val sign = m.groupValues[1]
             val h = m.groupValues[2].toIntOrNull()?.coerceIn(0, 14) ?: 0
             val min = m.groupValues[3].toIntOrNull()?.coerceIn(0, 59) ?: 0
             val offsetStr = "$sign${h.toString().padStart(2, '0')}:${min.toString().padStart(2, '0')}"
-            return runCatching { FixedOffsetTimeZone(UtcOffset.parse(offsetStr)) }.getOrElse { TimeZone.UTC }
+            return runCatching { FixedOffsetTimeZone(UtcOffset.parse(offsetStr)) }.getOrElse { fallback }
         }
-        return runCatching { TimeZone.of(clean) }.getOrElse { TimeZone.UTC }
+        return runCatching { TimeZone.of(clean) }.getOrElse { fallback }
     }
 
     fun applyCatchupTemplate(
@@ -239,9 +240,9 @@ object CatchupTemplateEngine {
             val key = mr.groupValues[1].lowercase()
             val arg = mr.groupValues[2]
             when (key) {
-                "utc", "start", "timestamp" -> if (arg.isEmpty()) startSec.toString() else formatCatchupTimestamp(startSec, arg, tz)
+                "utc", "start" -> if (arg.isEmpty()) startSec.toString() else formatCatchupTimestamp(startSec, arg, tz)
                 "utcend", "end" -> if (arg.isEmpty()) endSec.toString() else formatCatchupTimestamp(endSec, arg, tz)
-                "lutc", "now" -> if (arg.isEmpty()) nowSec.toString() else formatCatchupTimestamp(nowSec, arg, tz)
+                "lutc", "now", "timestamp" -> if (arg.isEmpty()) nowSec.toString() else formatCatchupTimestamp(nowSec, arg, tz)
                 "offset" -> {
                     val divisor = arg.trim().toLongOrNull()?.takeIf { it > 0L }
                     if (divisor != null) (offsetSec / divisor).toString() else offsetSec.toString()

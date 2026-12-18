@@ -33,6 +33,7 @@ import okio.buffer
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.Proxy
 import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -172,7 +173,8 @@ actual class IptvHttpClient(
         spec.cookieHeader?.let(StreamUrlResolver::sanitizeHeaderValue)?.takeIf { it.isNotEmpty() }?.let { safeCookie ->
             reqBuilder.header("Cookie", safeCookie)
         }
-        val policy = spec.zonePolicy ?: OriginZonePolicy(
+        val policy = spec.zonePolicy ?: defaultZonePolicyForUrl(
+            url = spec.url,
             allowPrivateLan = spec.allowPrivateLan,
             lanOnly = spec.lanOnly,
             rootOriginHost = spec.rootOriginHost,
@@ -533,8 +535,39 @@ actual class IptvHttpClient(
         }
         // Always tag explicitly: the shared client's untagged default is fail-closed (no private LAN),
         // so only callers whose source is itself a configured private-LAN source opt in.
-        reqBuilder.tag(OriginZonePolicy::class.java, zonePolicy ?: OriginZonePolicy(allowPrivateLan = allowPrivateLan))
+        reqBuilder.tag(
+            OriginZonePolicy::class.java,
+            zonePolicy ?: defaultZonePolicyForUrl(url = url, allowPrivateLan = allowPrivateLan),
+        )
         return reqBuilder.build()
+    }
+
+    private class LanOnlyFilteringDns(
+        private val delegate: Dns,
+    ) : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val all = delegate.lookup(hostname)
+            if (!isLanOnly()) return all
+            val lanOnlyAddrs = all.filter { DialbirdIpUtils.isAllowedLanAddressBytes(it.address) }
+            if (lanOnlyAddrs.isEmpty()) {
+                throw UnknownHostException("Blocked LAN-only dial to non-LAN host: $hostname")
+            }
+            return lanOnlyAddrs
+        }
+
+        companion object {
+            private val lanOnlyFlag = ThreadLocal<Boolean>()
+
+            fun isLanOnly(): Boolean = lanOnlyFlag.get() == true
+
+            fun setLanOnly(enabled: Boolean) {
+                if (enabled) lanOnlyFlag.set(true) else lanOnlyFlag.remove()
+            }
+
+            fun clear() {
+                lanOnlyFlag.remove()
+            }
+        }
     }
 
     actual data class OriginZonePolicy actual constructor(
@@ -755,7 +788,7 @@ actual class IptvHttpClient(
                 throw UnknownHostException("Blocked request to unresolved/unsafe host: ${initialUrl.host}")
             }
             if (lanOnly) {
-                if (initialResolved.isEmpty() || !initialResolved.all { DialbirdIpUtils.isAllowedLanAddressBytes(it.address) }) {
+                if (initialResolved.none { DialbirdIpUtils.isAllowedLanAddressBytes(it.address) }) {
                     throw IOException("Blocked LAN-only request resolving outside private LAN")
                 }
             }
@@ -781,7 +814,12 @@ actual class IptvHttpClient(
             )
 
             var currentRequest = initialRequest.newBuilder().tag(OriginZonePolicy::class.java, effectivePolicy).build()
-            var response = chain.proceed(currentRequest)
+            var response = try {
+                LanOnlyFilteringDns.setLanOnly(lanOnly)
+                chain.proceed(currentRequest)
+            } finally {
+                LanOnlyFilteringDns.clear()
+            }
             var hops = 0
             while (response.code in IptvHttpSecurity.REDIRECT_CODES && hops < IptvHttpSecurity.MAX_REDIRECTS) {
                 val location = response.header("Location")?.trim().orEmpty()
@@ -796,7 +834,7 @@ actual class IptvHttpClient(
                     response.close()
                     throw IOException("Blocked HTTP redirect to unresolved/unsafe host")
                 }
-                if (lanOnly && !targetResolved.all { DialbirdIpUtils.isAllowedLanAddressBytes(it.address) }) {
+                if (lanOnly && targetResolved.none { DialbirdIpUtils.isAllowedLanAddressBytes(it.address) }) {
                     response.close()
                     throw IOException("Blocked LAN-only redirect outside private LAN")
                 }
@@ -877,7 +915,12 @@ actual class IptvHttpClient(
                     }
                 }
                 checkTransport(currentRequest, activeSecrets, httpsOnlySecrets, downgradeToHttp, blockHttpsToHttpDowngrade)
-                response = chain.proceed(currentRequest)
+                response = try {
+                    LanOnlyFilteringDns.setLanOnly(lanOnly)
+                    chain.proceed(currentRequest)
+                } finally {
+                    LanOnlyFilteringDns.clear()
+                }
                 hops++
             }
             if (response.code in IptvHttpSecurity.REDIRECT_CODES && hops >= IptvHttpSecurity.MAX_REDIRECTS) {
@@ -997,9 +1040,28 @@ actual class IptvHttpClient(
                 unregisterOnce()
             }
         }
+        private fun defaultZonePolicyForUrl(
+            url: String,
+            allowPrivateLan: Boolean,
+            lanOnly: Boolean = false,
+            rootOriginHost: String? = null,
+        ): OriginZonePolicy {
+            val effectiveRoot = rootOriginHost?.trim()?.takeIf { it.isNotEmpty() } ?: if (allowPrivateLan) {
+                url.toParsedHttpUrlOrNull()?.host?.takeIf { StreamUrlResolver.isPrivateLanHostString(it) }
+            } else {
+                null
+            }
+            return OriginZonePolicy(
+                allowPrivateLan = allowPrivateLan,
+                lanOnly = lanOnly,
+                rootOriginHost = effectiveRoot,
+            )
+        }
+
         private val METHODS_REQUIRING_BODY = setOf("POST", "PUT", "PATCH")
         private val dohBootstrapClient: OkHttpClient by lazy {
             PlatformTrust.applyTo(OkHttpClient.Builder())
+                .proxy(Proxy.NO_PROXY)
                 .dns(Dns.SYSTEM)
                 .followRedirects(false)
                 .followSslRedirects(false)
@@ -1020,8 +1082,9 @@ actual class IptvHttpClient(
         val sharedBaseClient: OkHttpClient by lazy {
             // Desktop: JDK roots + OS trust store (PlatformTrust); Android keeps its platform default.
             PlatformTrust.applyTo(OkHttpClient.Builder())
+                .proxy(Proxy.NO_PROXY)
                 .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
-                .dns(sharedDns)
+                .dns(LanOnlyFilteringDns(sharedDns))
                 .addInterceptor(SafeRedirectAndSsrfInterceptor(sharedDns, defaultAllowPrivateLan = false))
                 .addNetworkInterceptor(SocketZoneGuardInterceptor(defaultAllowPrivateLan = false))
                 .followRedirects(false)
@@ -1039,8 +1102,9 @@ actual class IptvHttpClient(
         ): OkHttpClient {
             val guardedDns = CachedIpv4FirstDns(upstreamDns)
             return PlatformTrust.applyTo(OkHttpClient.Builder())
+                .proxy(Proxy.NO_PROXY)
                 .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
-                .dns(guardedDns)
+                .dns(LanOnlyFilteringDns(guardedDns))
                 .addInterceptor(
                     SafeRedirectAndSsrfInterceptor(
                         dns = guardedDns,
@@ -1201,6 +1265,7 @@ actual class IptvHttpClient(
             val allowLan = StreamUrlResolver.isPrivateLanHostString(allowedOrigin.host)
             val effectiveDns = if (upstreamDns != null) CachedIpv4FirstDns(upstreamDns) else sharedDns
             return sharedBaseClient.newBuilder()
+                .proxy(Proxy.NO_PROXY)
                 .apply {
                     interceptors().clear()
                     networkInterceptors().clear()
@@ -1328,6 +1393,7 @@ actual class IptvHttpClient(
 
         fun createArtworkHttpClient(): OkHttpClient =
             PlatformTrust.applyTo(OkHttpClient.Builder())
+                .proxy(Proxy.NO_PROXY)
                 .connectionPool(ConnectionPool(6, 1, TimeUnit.MINUTES))
                 .dns(imageNegativeDns)
                 .addInterceptor { chain ->
