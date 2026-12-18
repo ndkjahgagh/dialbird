@@ -90,6 +90,8 @@ class ReimaginedThemeTest {
             assertTrue("onError/error contrast < 4.5", contrast(scheme.onError, scheme.error) >= 4.5f)
             assertTrue("accentText/canvas contrast < 4.5", contrast(palette.accentText, palette.canvas) >= 4.5f)
             assertTrue("accentText/card contrast < 4.5", contrast(palette.accentText, palette.card) >= 4.5f)
+            assertTrue("fieldOutline/canvas contrast < 3.0", contrast(palette.fieldOutline, palette.canvas) >= 3.0f)
+            assertTrue("fieldOutline/card contrast < 3.0", contrast(palette.fieldOutline, palette.card) >= 3.0f)
             for (tint in listOf(palette.accent, palette.liveGreen, palette.error)) {
                 val ink = if (tint.luminance() > 0.177f) Color(0xFF0A110E) else Color.White
                 assertTrue("selected pill ink/tint contrast < 4.5", contrast(ink, tint) >= 4.5f)

@@ -46,6 +46,8 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.ImageLoader
+import com.dialbird.app.PlexOwnership
+import com.dialbird.app.PlexUiState
 import com.dialbird.app.ContinueWatchingSource
 import com.dialbird.app.MainUiState
 import com.dialbird.app.UnifiedContinueWatchingItem
@@ -352,11 +354,40 @@ internal fun VodDownloadsBody(
     }
 }
 
+// M107: Resolve server-relative Plex thumb paths to absolute transcode URLs with ownership-scoped cache keys.
+@Composable
+internal fun rememberUnifiedContinueArtwork(
+    item: UnifiedContinueWatchingItem,
+    plex: PlexUiState,
+): Pair<String, String?> {
+    val px = item.plexItem
+    if (item.source != ContinueWatchingSource.PLEX || px == null) {
+        return item.posterUrl to null
+    }
+    val path = px.shelfArtworkPath(false)
+    val url = remember(plex.activeBaseUrl, px.ratingKey, path) {
+        plexItemArtworkUrl(plex, px)
+    }
+    val key = remember(
+        plex.artworkScope,
+        plex.artworkProfileId,
+        plex.activeHomeUserUuid,
+        plex.serverMachineId,
+        plex.sessionRevision,
+        px.ratingKey,
+        path,
+    ) {
+        PlexOwnership.artwork(plex, px, path, "poster:400x600:280x420")
+    }
+    return url to key
+}
+
 @Composable
 internal fun UnifiedContinueWatchingShelf(
     items: List<UnifiedContinueWatchingItem>,
     imageLoader: ImageLoader,
     jfImageLoader: ImageLoader? = null,
+    plex: PlexUiState = PlexUiState(),
     retryGeneration: Int,
     isTvDevice: Boolean,
     isPhoneCompact: Boolean,
@@ -383,12 +414,14 @@ internal fun UnifiedContinueWatchingShelf(
         ) {
             items(uniqueItems, key = { "ucw_${it.key}" }) { item ->
                 val frac = (item.completionPercent / 100f).coerceIn(0f, 1f)
+                val (resolvedPosterUrl, resolvedCacheKey) = rememberUnifiedContinueArtwork(item, plex)
                 VodPosterCardBase(
                     title = item.title,
                     subtitle = item.subtitle,
                     rating = "",
-                    posterUrl = item.posterUrl,
+                    posterUrl = resolvedPosterUrl,
                     imageLoader = if (item.source == ContinueWatchingSource.JELLYFIN) jfImageLoader ?: imageLoader else imageLoader,
+                    cacheKey = resolvedCacheKey,
                     retryGeneration = retryGeneration,
                     progressFraction = frac,
                     isJellyfinArtwork = false,

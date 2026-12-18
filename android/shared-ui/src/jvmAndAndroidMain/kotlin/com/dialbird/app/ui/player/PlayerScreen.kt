@@ -1110,9 +1110,9 @@ fun PlayerScreen(
                             }
                         }
 
-                        // P0-02: Exclude isSkipSegmentFocused (mirroring !showUpNextCard) so OK/Center
-                        // passes directly to the focused "Skip Intro / Skip Credits" pill when OSD is hidden.
-                        if (!hasModalOpen && !showEdgeSubtitleSyncBar && !recoveryVisible && !showUpNextCard && !isSkipSegmentFocused && (!showOsd || osdOpenedByZap)) {
+                        // P0-02 + M258: Keep D-pad Up/Down/Left/Right working while the auto-focused Skip Intro/Credits
+                        // pill is shown with OSD hidden; only exclude confirmKey so OK/Center reaches the skip pill.
+                        if (!hasModalOpen && !showEdgeSubtitleSyncBar && !recoveryVisible && !showUpNextCard && (!showOsd || osdOpenedByZap)) {
                             when {
                                 ev.isDpadUpKey() -> {
                                     if (sp.isLiveStream) {
@@ -1170,7 +1170,7 @@ fun PlayerScreen(
                                     }
                                     return@onPreviewKeyEvent true
                                 }
-                                confirmKey -> {
+                                confirmKey && !isSkipSegmentFocused -> {
                                     if (osdOpenedByZap) {
                                         osdOpenedByZap = false
                                         return@onPreviewKeyEvent true

@@ -136,6 +136,8 @@ fun DialbirdRootApp(
     val sectionRequesters = remember { NavSection.entries.associateWith { FocusRequester() } }
     val onDemandEntryRequester = remember { FocusRequester() }
     val homeEntryRequester = remember { FocusRequester() }
+    // M259: Track whether homeEntryRequester has an attached node so header/rail fall back to geometric search when scrolled out.
+    val homeEntryAttached = remember { mutableStateOf(false) }
     val activeTabRequester = sectionRequesters.getValue(effectiveSection)
     val voiceSearchPrompt = stringResource(Res.string.browse_search_voice_prompt)
     val isSeedBlocked = state.customSeedImportPending || state.customSeedImportError != null
@@ -359,6 +361,7 @@ fun DialbirdRootApp(
                                             NavSection.VOD_LIBRARY -> onDemandEntryRequester
                                             else -> null
                                         },
+                                        entryAttached = { effectiveSection != NavSection.HOME || homeEntryAttached.value },
                                         activeTimeZone = activeTimeZone,
                                         hasSyncError = hasSyncError,
                                         hasSources = hasEnabledIptvSource,
@@ -394,6 +397,7 @@ fun DialbirdRootApp(
                                                 activeTimeZone = activeTimeZone,
                                                 isPhoneCompact = isPhoneCompact,
                                                 homeEntryRequester = homeEntryRequester,
+                                                onHomeEntryAttachedChanged = { homeEntryAttached.value = it },
                                                 onDemandEntryRequester = onDemandEntryRequester,
                                                 onDemandNavigationRequester = if (showTvRail) activeTabRequester else null,
                                             )
@@ -432,6 +436,7 @@ fun DialbirdRootApp(
                                 NavSection.VOD_LIBRARY -> onDemandEntryRequester
                                 else -> null
                             },
+                            contentEntryAttached = { effectiveSection != NavSection.HOME || homeEntryAttached.value },
                             requestInitialFocus = !state.pendingContentFocusRestore && !state.pendingDirectoryFocusRestore,
                             activeTimeZone = activeTimeZone,
                             enabledModules = state.enabledModules,
@@ -568,6 +573,7 @@ private fun SectionContentHost(
     activeTimeZone: TimeZone,
     isPhoneCompact: Boolean,
     homeEntryRequester: FocusRequester,
+    onHomeEntryAttachedChanged: (Boolean) -> Unit = {},
     onDemandEntryRequester: FocusRequester? = null,
     onDemandNavigationRequester: FocusRequester? = null,
 ) {
@@ -577,7 +583,7 @@ private fun SectionContentHost(
                 HomeScrollSpec
             } else LocalBringIntoViewSpec.current
             CompositionLocalProvider(LocalBringIntoViewSpec provides scroll) {
-                WatchNowHomeScreen(state, viewModel, homeEntryRequester)
+                WatchNowHomeScreen(state, viewModel, homeEntryRequester, onHomeEntryAttachedChanged)
             }
         }
         NavSection.TV_GUIDE -> TvGuideScreen(

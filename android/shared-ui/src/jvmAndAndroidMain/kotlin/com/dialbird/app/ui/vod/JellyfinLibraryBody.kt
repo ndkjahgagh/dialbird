@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -33,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -55,6 +57,8 @@ import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.ui.TvFocusRestoreScope
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.requestFocusSafely
+import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdInfoCard
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
@@ -335,7 +339,7 @@ internal fun JellyfinLibraryBody(
         if (!showGrid) {
             if (homeShowingSpinner) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = DialbirdGold)
+                    CircularProgressIndicator(color = DialbirdAccentText)
                 }
             } else {
                 // Keep the Home shelves mounted in a verticalScroll Column (each shelf
@@ -353,6 +357,7 @@ internal fun JellyfinLibraryBody(
                             items = state.unifiedContinueWatching,
                             imageLoader = defaultImageLoader,
                             jfImageLoader = imageLoader,
+                            plex = state.plex,
                             retryGeneration = retryGeneration,
                             isTvDevice = state.isTvDevice,
                             isPhoneCompact = isPhoneCompact,
@@ -480,7 +485,7 @@ internal fun JellyfinLibraryBody(
         } else {
             if (jf.isLoadingItems && jf.browseItems.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = DialbirdGold)
+                    CircularProgressIndicator(color = DialbirdAccentText)
                 }
             } else if (visibleBrowseItems.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -505,10 +510,27 @@ internal fun JellyfinLibraryBody(
                 }
             } else {
                 val minCell = if (state.isTvDevice) 118.dp else if (isPhoneCompact) 104.dp else 132.dp
+                // M260: Keep focused "Load more" pill mounted while loading and continue focus onto the first appended item.
+                val browseGridState = rememberLazyGridState()
+                var loadMoreFocused by remember { mutableStateOf(false) }
+                var loadMoreRequestedFrom by remember { mutableStateOf<Int?>(null) }
+                LaunchedEffect(jf.isLoadingItems, visibleBrowseItems.size) {
+                    if (jf.isLoadingItems) return@LaunchedEffect
+                    val previousSize = loadMoreRequestedFrom ?: return@LaunchedEffect
+                    loadMoreRequestedFrom = null
+                    if (visibleBrowseItems.isEmpty() || (visibleBrowseItems.size <= previousSize && jf.browseHasMore)) {
+                        return@LaunchedEffect
+                    }
+                    val target = previousSize.coerceAtMost(visibleBrowseItems.lastIndex)
+                    browseGridState.scrollToItem(target)
+                    withFrameNanos { }
+                    focusRestore.rememberRequester("jf_browse_${visibleBrowseItems[target].id}").requestFocusSafely()
+                }
                 BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     val gridSpacing = 10.dp
                     val columns = (((maxWidth - 8.dp + gridSpacing) / (minCell + gridSpacing)).toInt()).coerceAtLeast(1)
                     LazyVerticalGrid(
+                        state = browseGridState,
                         columns = GridCells.Fixed(columns),
                         horizontalArrangement = Arrangement.spacedBy(gridSpacing),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -561,13 +583,21 @@ internal fun JellyfinLibraryBody(
                                 Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
                                     DialbirdActionPill(
                                         label = stringResource(if (jf.isLoadingItems) Res.string.common_loading else Res.string.vod_load_more),
-                                        enabled = !jf.isLoadingItems,
                                         accentTint = DialbirdGold,
+                                        onPillFocusChanged = { focused ->
+                                            loadMoreFocused = focused
+                                            if (!focused && jf.isLoadingItems) loadMoreRequestedFrom = null
+                                        },
                                         modifier = Modifier.focusProperties {
                                             start = FocusRequester.Cancel
                                             end = FocusRequester.Cancel
                                         },
-                                        onClick = { viewModel.loadMoreJellyfinBrowseItems() },
+                                        onClick = {
+                                            if (!jf.isLoadingItems) {
+                                                if (loadMoreFocused) loadMoreRequestedFrom = visibleBrowseItems.size
+                                                viewModel.loadMoreJellyfinBrowseItems()
+                                            }
+                                        },
                                     )
                                 }
                             }

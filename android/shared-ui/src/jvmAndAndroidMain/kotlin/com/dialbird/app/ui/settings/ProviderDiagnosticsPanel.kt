@@ -190,7 +190,7 @@ private fun PlaybackStatistics(health: ProviderHealth) {
             stringResource(Res.string.provider_health_other) + " $other",
         ).joinToString("  ·  "),
     )
-    Text(stringResource(Res.string.provider_health_latest), color = DialbirdGold, fontSize = 14.sp)
+    Text(stringResource(Res.string.provider_health_latest), color = DialbirdAccentText, fontSize = 14.sp)
     health.samples.takeLast(5).asReversed().forEach { sample ->
         val outcome = when (sample.outcome) {
             StreamOutcome.PICTURE -> Res.string.provider_health_rendered

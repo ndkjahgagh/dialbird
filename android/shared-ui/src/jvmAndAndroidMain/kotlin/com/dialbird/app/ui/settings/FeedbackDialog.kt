@@ -42,6 +42,7 @@ import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdCardDivider
 import com.dialbird.app.ui.theme.DialbirdCardSurfaceFocused
 import com.dialbird.app.ui.theme.DialbirdDrawerBlack
+import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdInk
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
@@ -470,7 +471,7 @@ internal fun FeedbackDialogContent(
                         onCheckedChange = null,
                         enabled = !sending,
                         colors = CheckboxDefaults.colors(
-                            checkedColor = DialbirdGold,
+                            checkedColor = DialbirdAccentText,
                             checkmarkColor = DialbirdInk,
                             uncheckedColor = DialbirdTextMuted,
                         ),

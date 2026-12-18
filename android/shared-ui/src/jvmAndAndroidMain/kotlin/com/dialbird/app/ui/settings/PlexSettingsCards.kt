@@ -62,6 +62,7 @@ import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdBorderSubtle
 import com.dialbird.app.ui.theme.DialbirdDrawerBlack
+import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdMetadataTag
@@ -747,8 +748,8 @@ internal fun PlexAvSettingsCard(
                     valueRange = 30f..100f,
                     steps = 13,
                     colors = SliderDefaults.colors(
-                        thumbColor = DialbirdGold,
-                        activeTrackColor = DialbirdGold,
+                        thumbColor = DialbirdAccentText,
+                        activeTrackColor = DialbirdAccentText,
                     ),
                 )
             }

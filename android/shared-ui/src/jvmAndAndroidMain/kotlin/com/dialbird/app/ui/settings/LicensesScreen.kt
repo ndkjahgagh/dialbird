@@ -59,6 +59,7 @@ import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.ui.rememberViewportHeightDp
 import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
@@ -331,7 +332,7 @@ fun OpenSourceLicensesDialog(onDismiss: () -> Unit) {
                 item(key = "lic_hdr_${license.name}") {
                     Text(
                         license.displayName,
-                        color = DialbirdGold,
+                        color = DialbirdAccentText,
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.sp,
                         modifier = Modifier.padding(top = 6.dp).semantics { heading() },

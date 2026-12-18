@@ -576,7 +576,7 @@ fun ProfilePinPromptDialog(
             ) {
                 DialbirdActionPill(stringResource(Res.string.common_cancel), enabled = !busy, onClick = onDismiss)
                 if (autoSubmitOnComplete) {
-                    if (busy) CircularProgressIndicator(Modifier.size(24.dp), color = DialbirdGold)
+                    if (busy) CircularProgressIndicator(Modifier.size(24.dp), color = DialbirdAccentText)
                 } else {
                     DialbirdActionPill(
                         label = stringResource(Res.string.parental_unlock),

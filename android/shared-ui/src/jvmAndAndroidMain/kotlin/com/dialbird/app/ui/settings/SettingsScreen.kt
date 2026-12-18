@@ -310,7 +310,12 @@ fun SettingsScreen(
                         label = stringResource(Res.string.parental_set_pin),
                         accentTint = DialbirdGold,
                     ) {
-                        pinOpen = true
+                        // M13: Unlock Kids Settings first (succeeds with null PIN when !pinRequired) so submitParentPin(create=true) is allowed.
+                        jumpScope.launch {
+                            if (viewModel.unlockKidsSettings(null)) {
+                                pinOpen = true
+                            }
+                        }
                     }
                 }
                 if (state.profiles.size > 1) {

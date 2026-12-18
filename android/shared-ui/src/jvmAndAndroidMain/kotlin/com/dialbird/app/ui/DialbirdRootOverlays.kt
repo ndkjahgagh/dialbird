@@ -101,7 +101,7 @@ internal fun CustomSeedBootstrapOverlay(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             if (pending) {
-                CircularProgressIndicator(color = DialbirdGold)
+                CircularProgressIndicator(color = DialbirdAccentText)
                 Text(
                     text = stringResource(Res.string.common_loading),
                     color = DialbirdWhite,

@@ -80,6 +80,7 @@ import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdBorderSubtle
 import com.dialbird.app.ui.theme.DialbirdCardSurface
+import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdInfoCard
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
@@ -178,7 +179,7 @@ fun PlexQuickSignInCard(
                 ) {
                     Text(
                         text = plex.pinCode,
-                        color = DialbirdGold,
+                        color = DialbirdAccentText,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 34.sp,
                         fontWeight = FontWeight.ExtraBold,
@@ -418,7 +419,7 @@ internal fun PlexLibraryProfileAction(
                     onClick = onRefresh,
                 )
             }
-            if (busy) CircularProgressIndicator(color = DialbirdGold, modifier = Modifier.size(24.dp))
+            if (busy) CircularProgressIndicator(color = DialbirdAccentText, modifier = Modifier.size(24.dp))
         }
     }
     if (profiles.requiresChoice) {
@@ -819,7 +820,7 @@ internal fun PlexLibraryBody(
             (plex.isLoadingHome && plex.hubs.isEmpty() && route == null) ||
                 (plex.isLoadingItems && plex.searchQuery.isNotBlank()) -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = DialbirdGold)
+                    CircularProgressIndicator(color = DialbirdAccentText)
                 }
             }
             plex.searchQuery.isNotBlank() -> {
@@ -991,7 +992,7 @@ private fun PlexItemsGrid(
     if (visible.isEmpty() && !hasMore) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             when {
-                loading -> CircularProgressIndicator(color = DialbirdGold)
+                loading -> CircularProgressIndicator(color = DialbirdAccentText)
                 failed && route != null -> DialbirdActionPill(
                     label = stringResource(Res.string.common_retry),
                     onClick = onLoadMore,

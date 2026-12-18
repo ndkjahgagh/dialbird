@@ -19,6 +19,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEvent
@@ -71,9 +72,10 @@ internal fun handleDialbirdPinKeyEvent(
     return true
 }
 
+// M148: Return the real Boolean result from requestFocus(FocusDirection.Enter) so unattached
+// FocusRequesters under Compose UI 1.10 (which warn and return false instead of throwing) still trigger fallbacks.
 internal fun FocusRequester.requestFocusSafely(): Boolean = try {
-    requestFocus()
-    true
+    requestFocus(FocusDirection.Enter)
 } catch (_: IllegalStateException) {
     false
 }

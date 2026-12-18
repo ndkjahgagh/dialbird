@@ -245,7 +245,7 @@ internal fun PlexDetailDialog(
             if (plex.isLoadingDetail) {
                 item(key = "plex_detail_loading") {
                     Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = DialbirdGold)
+                        CircularProgressIndicator(color = DialbirdAccentText)
                     }
                 }
             }

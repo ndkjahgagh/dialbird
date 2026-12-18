@@ -33,7 +33,8 @@ actual object PlatformI18n {
         } else {
             Locale.forLanguageTag(rawTag)
         }
-        val locale = DialbirdLocales.resolveLocaleForTag(languageTag)
+        val cleanRequested = requestedLocale.stripExtensions()
+        val locale = DialbirdLocales.resolveLocaleForTag(cleanRequested.toLanguageTag())
         val lang = locale.language.lowercase(Locale.ROOT)
         // Extract region before resolveLocaleForTag normalizes en-GB/en-AU/etc. to regionless "en".
         val region = requestedLocale.country.ifBlank { Locale.getDefault().country }.uppercase(Locale.ROOT)

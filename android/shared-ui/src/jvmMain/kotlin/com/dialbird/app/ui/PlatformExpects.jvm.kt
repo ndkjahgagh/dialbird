@@ -239,11 +239,25 @@ actual fun PlatformLifecycleObserver(
             override fun windowClosing(event: java.awt.event.WindowEvent) = latestOnStop()
             override fun windowDeiconified(event: java.awt.event.WindowEvent) = latestOnResume()
         }
+        // M162: Track AWT componentShown/componentHidden so close-to-tray + restore resumes/stops cleanly.
+        val componentListener = object : java.awt.event.ComponentAdapter() {
+            override fun componentShown(event: java.awt.event.ComponentEvent) {
+                if (window !is java.awt.Frame || (window.extendedState and java.awt.Frame.ICONIFIED) == 0) {
+                    latestOnResume()
+                }
+            }
+
+            override fun componentHidden(event: java.awt.event.ComponentEvent) {
+                latestOnStop()
+            }
+        }
         window?.addWindowFocusListener(focusResetListener)
         window?.addWindowListener(listener)
+        window?.addComponentListener(componentListener)
         onDispose {
             window?.removeWindowFocusListener(focusResetListener)
             window?.removeWindowListener(listener)
+            window?.removeComponentListener(componentListener)
         }
     }
 }
@@ -259,7 +273,8 @@ actual fun PlatformRepeatWhileStarted(
     val window = LocalDesktopPrimaryWindow.current
     val startedFlow = remember(window) {
         val initiallyActive = when (window) {
-            is java.awt.Frame -> (window.extendedState and java.awt.Frame.ICONIFIED) == 0
+            is java.awt.Frame -> window.isVisible && (window.extendedState and java.awt.Frame.ICONIFIED) == 0
+            is java.awt.Window -> window.isVisible
             else -> true
         }
         MutableStateFlow(initiallyActive)
@@ -271,18 +286,15 @@ actual fun PlatformRepeatWhileStarted(
         }
         val listener = object : java.awt.event.WindowAdapter() {
             override fun windowOpened(event: java.awt.event.WindowEvent) {
-                startedFlow.value = true
+                startedFlow.value = window.isVisible &&
+                    (window !is java.awt.Frame || (window.extendedState and java.awt.Frame.ICONIFIED) == 0)
             }
 
             override fun windowDeiconified(event: java.awt.event.WindowEvent) {
-                startedFlow.value = true
+                startedFlow.value = window.isVisible
             }
 
             override fun windowIconified(event: java.awt.event.WindowEvent) {
-                startedFlow.value = false
-            }
-
-            override fun windowClosing(event: java.awt.event.WindowEvent) {
                 startedFlow.value = false
             }
 
@@ -290,9 +302,22 @@ actual fun PlatformRepeatWhileStarted(
                 startedFlow.value = false
             }
         }
+        // M162: Track componentShown/componentHidden so PlatformRepeatWhileStarted resumes after tray restore.
+        val componentListener = object : java.awt.event.ComponentAdapter() {
+            override fun componentShown(event: java.awt.event.ComponentEvent) {
+                startedFlow.value = window !is java.awt.Frame ||
+                    (window.extendedState and java.awt.Frame.ICONIFIED) == 0
+            }
+
+            override fun componentHidden(event: java.awt.event.ComponentEvent) {
+                startedFlow.value = false
+            }
+        }
         window.addWindowListener(listener)
+        window.addComponentListener(componentListener)
         onDispose {
             window.removeWindowListener(listener)
+            window.removeComponentListener(componentListener)
         }
     }
     LaunchedEffect(startedFlow, key1, key2, key3) {

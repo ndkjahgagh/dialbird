@@ -107,6 +107,7 @@ internal data class MiniGuideFilteredState(
     val groupChannels: List<ChannelEntity> = emptyList(),
     val activeIdx: Int = 0,
     val isReady: Boolean = false,
+    val filterKey: Pair<Boolean, String?>? = null,
 )
 
 private data class RecentStripState(
@@ -160,6 +161,7 @@ internal fun computeMiniGuideGroupChannels(
         groupChannels = groupChannels,
         activeIdx = activeIdx,
         isReady = base.isReady,
+        filterKey = favoritesOnly to selectedGroup,
     )
 }
 
@@ -327,9 +329,11 @@ internal fun PlayerMiniGuide(
         }
     }
 
-    LaunchedEffect(favoritesOnly, effectiveSelectedGroup, filteredState.isReady) {
-        if (filteredState.isReady && groupChannels.isNotEmpty()) {
-            listState.scrollToItem(activeIdx)
+    // M245: Key scroll-to-active on the computed snapshot's filterKey so filter switches wait for the new list.
+    LaunchedEffect(filteredState.filterKey, filteredState.isReady) {
+        val s = filteredState
+        if (s.isReady && s.filterKey == (favoritesOnly to effectiveSelectedGroup) && s.groupChannels.isNotEmpty()) {
+            listState.scrollToItem(s.activeIdx)
         }
     }
     // A single initial focus handoff once background channel filtering finishes keeps filter changes from stealing the D-pad.

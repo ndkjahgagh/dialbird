@@ -126,10 +126,17 @@ private class SearchBackKeyGuard {
 }
 
 @Composable
-private fun <T> rememberGuideHits(query: String, scope: Any, search: suspend (String) -> List<T>): List<T>? {
+private fun <T> rememberGuideHits(
+    query: String,
+    scope: Any,
+    refreshKey: Any? = null,
+    search: suspend (String) -> List<T>,
+): List<T>? {
+    // M243: Key hit state on (query, scope) only so live EPG/games refreshes update in place
+    // without collapsing the Live Now band or dropping TV focus.
     var hits by remember(query, scope) { mutableStateOf<List<T>?>(null) }
     val currentSearch by rememberUpdatedState(search)
-    LaunchedEffect(query, scope) {
+    LaunchedEffect(query, scope, refreshKey) {
         if (query.isBlank()) return@LaunchedEffect
         delay(200L)
         hits = guideSearchHits { currentSearch(query) }
@@ -179,8 +186,8 @@ internal fun GuideProgramSearchDialog(
         catalog.dispatcharrRecordings.takeIf { saved?.excludeRecorded == true },
     ) { Any() }
     val channelHits = rememberGuideHits(term, scope) { onSearchChannels(it).distinctBy { ch -> ch.channelId } }
-    val liveScope = remember(scope, catalog.games, catalog.epgSummaryEpochSec) { Any() }
-    val combinedSearchHits = rememberGuideHits(term, liveScope) { q ->
+    val liveRefresh = if (saved == null) remember(catalog.games, catalog.epgSummaryEpochSec) { Any() } else Unit
+    val combinedSearchHits = rememberGuideHits(term, scope, refreshKey = liveRefresh) { q ->
         val preset = saved
         if (preset != null) {
             listOf(

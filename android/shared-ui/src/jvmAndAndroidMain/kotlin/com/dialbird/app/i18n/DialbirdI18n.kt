@@ -46,7 +46,9 @@ object DialbirdLocales {
     fun normalizeTag(raw: String): String {
         val cleaned = raw.trim().replace('_', '-')
         if (cleaned.isEmpty()) return SYSTEM_TAG
-        val low = cleaned.lowercase(Locale.ROOT)
+        // M264: Strip Unicode extensions (e.g. "-u-nu-latn") before matching so zh-CN-u-nu-latn resolves to zh-CN.
+        val base = runCatching { Locale.forLanguageTag(cleaned).stripExtensions().toLanguageTag() }.getOrDefault(cleaned)
+        val low = base.lowercase(Locale.ROOT)
         return when {
             low == "system" || low == "default" -> SYSTEM_TAG
             low == "en" || low.startsWith("en-") -> "en"
@@ -54,7 +56,8 @@ object DialbirdLocales {
             low == "fr" || low.startsWith("fr-") -> "fr"
             low == "pt" || low == "pt-br" || low.startsWith("pt-") -> "pt-BR"
             low == "zh" || low == "zh-cn" || low == "zh-hans" || low == "zh-hans-cn" ||
-                low == "zh-sg" || low == "zh-hans-sg" || low.startsWith("zh-hans-") -> "zh-CN"
+                low == "zh-sg" || low == "zh-hans-sg" || low.startsWith("zh-hans-") ||
+                low.startsWith("zh-cn-") || low.startsWith("zh-sg-") -> "zh-CN"
             low == "hi" || low.startsWith("hi-") -> "hi"
             low == "ar" || low.startsWith("ar-") -> "ar"
             else -> SYSTEM_TAG

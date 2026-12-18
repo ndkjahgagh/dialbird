@@ -251,6 +251,18 @@ internal fun resolveGuideRowPrograms(
     return mergeGuideProgramLists(lazySlice.programs, outsideSlice)
 }
 
+// M244: Overlap check so returning from a currently airing programme that started before the
+// current half-hour slot keeps the Now window instead of paging backward into the past.
+internal fun guideProgramOverlapsWindow(
+    programStartSec: Long,
+    programEndSec: Long?,
+    windowStartSec: Long,
+    windowEndSec: Long,
+): Boolean {
+    val effectiveEnd = programEndSec?.takeIf { it > programStartSec } ?: (programStartSec + 1L)
+    return effectiveEnd > windowStartSec && programStartSec < windowEndSec
+}
+
 /**
  * Computes the next row index for a rapid vertical D-pad step relative to any in-flight
  * [pendingRowFocusIdx], falling back to [currentRowIdx] when no jump is pending.
@@ -404,13 +416,27 @@ internal fun VirtualizedTimelineEpgView(
             windowStepOffset = (-2).coerceIn(MIN_GUIDE_STEP_OFFSET, MAX_GUIDE_STEP_OFFSET)
         }
     }
+    val guideSources = remember(state.sources) {
+        state.sources.filter { it.enabled }.map { Triple(it.id, it.priority, it.epgOffsetMinutes) }
+    }
+    val sliceCache = remember(state.epgRevision, guideSources, state.channelPrefs) {
+        GuideWindowSliceCache(maxEntries = 180)
+    }
+    fun resolveReturnedProgramEndSec(channelId: String?, startSec: Long): Long? {
+        if (channelId == null) return null
+        return sliceCache.slot(channelId).value?.programs?.firstOrNull { it.startEpochSec == startSec }?.endEpochSec
+            ?: state.epgByChannelId[channelId]?.firstOrNull { it.startEpochSec == startSec }?.endEpochSec
+            ?: state.replayWindowProgramsByChannelId[channelId]?.firstOrNull { it.startEpochSec == startSec }?.endEpochSec
+    }
     LaunchedEffect(state.pendingDirectoryFocusRestore, state.returnToDirectoryFocusSeq, state.lastReturnedProgramStartSec) {
         val retStart = state.lastReturnedProgramStartSec
         if (state.pendingDirectoryFocusRestore && retStart != null) {
             activeProgramRestoreStart = retStart
             val wStart = slotFloorSec + (windowStepOffset * 1800L)
             val wEnd = wStart + (slotCount * 1800L)
-            if (retStart < wStart || retStart >= wEnd) {
+            val retEnd = resolveReturnedProgramEndSec(state.lastReturnedChannelId, retStart)
+            val overlapsCurrentWindow = guideProgramOverlapsWindow(retStart, retEnd, wStart, wEnd)
+            if (!overlapsCurrentWindow) {
                 windowStepOffset = ReplayGuideFilterPolicy.computeRestoreStepOffset(
                     programStartSec = retStart,
                     slotFloorSec = slotFloorSec,
@@ -422,14 +448,12 @@ internal fun VirtualizedTimelineEpgView(
                 spotlightState.focusedChannelId = state.lastReturnedChannelId
             }
             spotlightState.focusedProgramStart = retStart
-            spotlightState.anchorTimeEpoch = retStart
+            spotlightState.anchorTimeEpoch = if (overlapsCurrentWindow) {
+                retStart.coerceIn(wStart, (wEnd - 1L).coerceAtLeast(wStart))
+            } else {
+                retStart
+            }
         }
-    }
-    val guideSources = remember(state.sources) {
-        state.sources.filter { it.enabled }.map { Triple(it.id, it.priority, it.epgOffsetMinutes) }
-    }
-    val sliceCache = remember(state.epgRevision, guideSources, state.channelPrefs) {
-        GuideWindowSliceCache(maxEntries = 180)
     }
     val lazySliceSlot: (String) -> MutableState<LoadedGuideSlice?> = remember(sliceCache) {
         { channelId -> sliceCache.slot(channelId) }
@@ -749,7 +773,8 @@ internal fun VirtualizedTimelineEpgView(
         val headerItemOffset = if (showScrollableSpotlight) 1 else 0
         LaunchedEffect(activeProgramRestoreStart, windowStartSec, windowEndSec, targetChannelId, channels.size, sliceCache) {
             val retStart = activeProgramRestoreStart ?: return@LaunchedEffect
-            if (retStart !in windowStartSec until windowEndSec) return@LaunchedEffect
+            val retEnd = resolveReturnedProgramEndSec(targetChannelId, retStart)
+            if (!guideProgramOverlapsWindow(retStart, retEnd, windowStartSec, windowEndSec)) return@LaunchedEffect
             val rowIdx = targetChannelId?.let { channelEntriesById[it]?.first } ?: -1
             if (rowIdx >= 0 && listState.layoutInfo.visibleItemsInfo.none { it.key == targetChannelId }) {
                 listState.scrollToItem(rowIdx + headerItemOffset)

@@ -177,6 +177,7 @@ internal fun LazyListScope.reimaginedHomeItems(
     entryFocus: FocusRequester,
     focusFor: (String) -> Modifier,
     canShowVod: Boolean,
+    onEntryAttachedChanged: (Boolean) -> Unit = {},
 ) {
     val recordings = if (state.enabledModules.effectiveDvr) {
         state.recordings.filterNot { it.id in state.trashedRecordingIds }.take(8).map {
@@ -187,6 +188,10 @@ internal fun LazyListScope.reimaginedHomeItems(
     feed.hero?.let { hero ->
         first = false
         item("home_featured") {
+            DisposableEffect(Unit) {
+                onEntryAttachedChanged(true)
+                onDispose { onEntryAttachedChanged(false) }
+            }
             val nav = LocalTopNavigation.current
             HomeFeature(
                 hero, state, now, imageLoader, jellyfinLoader,
@@ -242,6 +247,12 @@ internal fun LazyListScope.reimaginedHomeItems(
                     ) {
                         itemsIndexed(cards, key = { _, card -> card.key }) { index, card ->
                             val firstItem = index == 0 && firstRow
+                            if (firstItem) {
+                                DisposableEffect(Unit) {
+                                    onEntryAttachedChanged(true)
+                                    onDispose { onEntryAttachedChanged(false) }
+                                }
+                            }
                             HomeMediaCard(
                                 card, state, now, imageLoader, jellyfinLoader, width,
                                 focusFor("$key:${card.key}")
@@ -302,13 +313,17 @@ private fun HomeTile.artwork(
     loader: ImageLoader,
     jfLoader: ImageLoader?,
     hero: Boolean,
+    targetWidthDp: Dp,
     modifier: Modifier,
 ) {
-    val w = if (hero) 1280 else 480
-    val h = w * 9 / 16
+    // P29: Bucket decode/transcode size to measured card/hero width (64-px steps) to cut bitmap memory on TV boxes.
+    val w = with(LocalDensity.current) {
+        ((targetWidthDp.roundToPx().coerceIn(if (hero) 320 else 192, if (hero) 1280 else 640) + 63) / 64) * 64
+    }
+    val h = (w * 9 / 16).coerceAtLeast(1)
     val (url, cache) = remember(plex, jellyfin, program?.iconUrl, state.plex.activeBaseUrl, state.plex.artworkScope,
         state.plex.artworkProfileId, state.plex.activeHomeUserUuid, state.plex.sessionRevision, state.plex.serverMachineId,
-        state.jellyfin.serverUrl, state.jellyfin.sessionRevision, state.jellyfin.username, hero,
+        state.jellyfin.serverUrl, state.jellyfin.sessionRevision, state.jellyfin.username, hero, w, h,
     ) {
         when {
             plex != null -> {
@@ -394,9 +409,12 @@ private fun HomeFeature(
         val scrim = listOf(c.canvas, c.canvas.copy(alpha = .95f), c.canvas.copy(alpha = .76f), Color.Transparent, Color.Transparent)
         val media = if (compact) Modifier.fillMaxWidth().height(artHeight).align(Alignment.TopCenter)
             else Modifier.matchParentSize()
+        val heroArtWidthDp = (if (compact) maxWidth else maxWidth * .66f).coerceAtLeast(128.dp)
         Box(media) {
             tile.artwork(
-                state, program, loader, jfLoader, true, Modifier.align(Alignment.CenterEnd)
+                state, program, loader, jfLoader, true,
+                targetWidthDp = heroArtWidthDp,
+                modifier = Modifier.align(Alignment.CenterEnd)
                     .fillMaxHeight().fillMaxWidth(if (compact) 1f else .66f).background(c.card),
             )
             if (!compact) Box(Modifier.matchParentSize().background(Brush.horizontalGradient(if (rtl) scrim.reversed() else scrim)))
@@ -537,7 +555,11 @@ private fun HomeMediaCard(
                 .background(c.card)
                 .then(if (!isDark) Modifier.border(1.dp, Color(0xFFC8CED6), cardShape) else Modifier),
         ) {
-            tile.artwork(state, program, loader, jfLoader, false, Modifier.matchParentSize())
+            tile.artwork(
+                state, program, loader, jfLoader, false,
+                targetWidthDp = (width - 8.dp).coerceAtLeast(64.dp),
+                modifier = Modifier.matchParentSize(),
+            )
             if (progress > 0f && progress < 1f) {
                 val unit = if (program != null) 60L else 60_000L
                 val minutes = (1L + (duration - offset - 1L) / unit).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()

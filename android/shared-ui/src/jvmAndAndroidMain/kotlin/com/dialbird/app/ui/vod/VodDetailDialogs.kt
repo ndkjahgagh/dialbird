@@ -250,7 +250,7 @@ internal fun JellyfinDetailDialog(
                 if (isLoading) {
                     item(key = "loading") {
                         Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = DialbirdGold)
+                            CircularProgressIndicator(color = DialbirdAccentText)
                         }
                     }
                 } else {
@@ -419,7 +419,7 @@ internal fun IptvVodDetailDialog(
                 if (isLoading && sortedSeasons.isEmpty()) {
                     item(key = "loading") {
                         Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = DialbirdGold)
+                            CircularProgressIndicator(color = DialbirdAccentText)
                         }
                     }
                 } else if (sortedSeasons.isNotEmpty()) {

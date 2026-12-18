@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -78,6 +79,7 @@ import com.dialbird.app.ui.vod.JellyfinPosterCard
 import com.dialbird.app.ui.vod.PlexPosterCard
 import com.dialbird.app.ui.vod.PlexShelfKind
 import com.dialbird.app.ui.vod.VodPosterCardBase
+import com.dialbird.app.ui.vod.rememberUnifiedContinueArtwork
 import com.dialbird.app.ui.vod.episodeCaption
 import com.dialbird.app.ui.vod.hasResumePosition
 import com.dialbird.app.ui.vod.plexHomeShelves
@@ -212,6 +214,7 @@ fun WatchNowHomeScreen(
     state: MainUiState,
     viewModel: DialbirdStore,
     entryFocus: FocusRequester,
+    onEntryAttachedChanged: (Boolean) -> Unit = {},
 ) {
     val palette = LocalDialbirdColors.current
     val mods = state.enabledModules
@@ -563,12 +566,14 @@ fun WatchNowHomeScreen(
                         ) {
                             items(smartContinuePreview12, key = { "simple_ucw:${it.key}" }) { item ->
                                 val episode = item.plexItem?.episodeCaption()
+                                val (resolvedPosterUrl, resolvedCacheKey) = rememberUnifiedContinueArtwork(item, state.plex)
                                 VodPosterCardBase(
                                     title = episode?.title ?: item.title,
                                     subtitle = episode?.subtitle ?: item.subtitle,
                                     rating = "",
-                                    posterUrl = item.posterUrl,
+                                    posterUrl = resolvedPosterUrl,
                                     imageLoader = if (item.source == ContinueWatchingSource.JELLYFIN) jfImageLoader ?: defaultImageLoader else defaultImageLoader,
+                                    cacheKey = resolvedCacheKey,
                                     retryGeneration = 0,
                                     progressFraction = (item.completionPercent / 100f).coerceIn(0f, 1f),
                                     modifier = Modifier.width(148.dp).assignEntryFocusIfFirst("simple_ucw:${item.key}"),
@@ -663,9 +668,14 @@ fun WatchNowHomeScreen(
                 entryFocus = entryFocus,
                 focusFor = { Modifier.homeFocus(it) },
                 canShowVod = canShowVod,
+                onEntryAttachedChanged = onEntryAttachedChanged,
             )
             if (!newHomeHasEntry && firstFocusableKey == null) {
                 item("home_empty") {
+                    DisposableEffect(Unit) {
+                        onEntryAttachedChanged(true)
+                        onDispose { onEntryAttachedChanged(false) }
+                    }
                     DialbirdActionPill(
                         label = stringResource(
                             if (canShowVod) DialbirdNavPolicy.navLabelRes(NavSection.VOD_LIBRARY, mods)
@@ -1124,12 +1134,14 @@ fun WatchNowHomeScreen(
                     ) {
                         items(smartContinuePreview15, key = { "ucw:${it.key}" }) { item ->
                             val episode = item.plexItem?.episodeCaption()
+                            val (resolvedPosterUrl, resolvedCacheKey) = rememberUnifiedContinueArtwork(item, state.plex)
                             VodPosterCardBase(
                                 title = episode?.title ?: item.title,
                                 subtitle = episode?.subtitle ?: item.subtitle,
                                 rating = "",
-                                posterUrl = item.posterUrl,
+                                posterUrl = resolvedPosterUrl,
                                 imageLoader = if (item.source == ContinueWatchingSource.JELLYFIN) jfImageLoader ?: defaultImageLoader else defaultImageLoader,
+                                cacheKey = resolvedCacheKey,
                                 retryGeneration = 0,
                                 progressFraction = (item.completionPercent / 100f).coerceIn(0f, 1f),
                                 modifier = Modifier.width(124.dp).assignEntryFocusIfFirst("ucw:${item.key}"),

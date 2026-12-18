@@ -17,10 +17,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -50,6 +52,7 @@ internal fun ReimaginedHeader(
     selected: NavSection,
     requesters: Map<NavSection, FocusRequester>,
     entry: FocusRequester?,
+    entryAttached: () -> Boolean = { true },
     activeTimeZone: TimeZone,
     hasSyncError: Boolean,
     hasSources: Boolean,
@@ -86,6 +89,7 @@ internal fun ReimaginedHeader(
             modifier = Modifier.padding(end = if (compact) 6.dp else 16.dp),
         )
         // All tabs remain composed so focus requesters also work off-screen at large font scales.
+        val focusManager = LocalFocusManager.current
         Row(
             Modifier.weight(1f).horizontalScroll(rememberScrollState()).selectableGroup(),
             horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -101,8 +105,21 @@ internal fun ReimaginedHeader(
                     else -> DialbirdNavPolicy.navLabelRes(section, state.enabledModules, compact = compact)
                 }
                 key(section) {
-                    HeaderTab(stringResource(label), active, requesters.getValue(section), if (active) entry else null, compact) {
-                        if (active) entry?.requestFocusSafely() else store.selectSection(section)
+                    HeaderTab(
+                        label = stringResource(label),
+                        selected = active,
+                        requester = requesters.getValue(section),
+                        entry = if (active) entry else null,
+                        entryAttached = entryAttached,
+                        compact = compact,
+                    ) {
+                        if (active) {
+                            if (entry?.requestFocusSafely() != true) {
+                                focusManager.moveFocus(FocusDirection.Down)
+                            }
+                        } else {
+                            store.selectSection(section)
+                        }
                     }
                 }
             }
@@ -205,6 +222,7 @@ private fun HeaderTab(
     selected: Boolean,
     requester: FocusRequester,
     entry: FocusRequester?,
+    entryAttached: () -> Boolean = { true },
     compact: Boolean,
     activate: () -> Unit,
 ) {
@@ -214,7 +232,7 @@ private fun HeaderTab(
     Box(
         modifier = Modifier.heightIn(min = if (compact) 42.dp else 48.dp)
             .focusRequester(requester)
-            .focusProperties { if (entry != null) down = entry }
+            .focusProperties { if (entry != null && entryAttached()) down = entry }
             .onFocusChanged { focused = it.isFocused }
             .clip(shape)
             .then(if (focused) Modifier.border(2.dp, colors.focus, shape) else Modifier)

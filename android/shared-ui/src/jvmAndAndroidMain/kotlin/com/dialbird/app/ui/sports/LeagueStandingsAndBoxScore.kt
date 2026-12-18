@@ -147,7 +147,7 @@ internal fun LeagueStandingsTab(
         when {
             state.sports.isLoadingStandings && standings == null -> {
                 Box(Modifier.fillMaxWidth().padding(vertical = 32.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = DialbirdGold)
+                    CircularProgressIndicator(color = DialbirdAccentText)
                 }
             }
             standings == null || standings.groups.isEmpty() -> {
@@ -323,7 +323,7 @@ internal fun BoxScoreDialog(
         when {
             sportsState.isLoadingBoxScore && boxScore == null -> {
                 Box(Modifier.fillMaxWidth().padding(vertical = 28.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = DialbirdGold)
+                    CircularProgressIndicator(color = DialbirdAccentText)
                 }
             }
             boxScore == null -> {

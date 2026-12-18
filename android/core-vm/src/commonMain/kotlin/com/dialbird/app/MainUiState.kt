@@ -870,6 +870,17 @@ data class MainUiState(
         get() = parent.restricted || isKidsModeRestricted
 
     /**
+     * M106: True while a fullscreen blocking overlay (seed import, onboarding wizard, or profile picker)
+     * hides the reminder banner; suppresses in-app banner creation and pauses/defers auto-tune countdowns.
+     */
+    val isReminderPresentationBlocked: Boolean
+        get() = customSeedImportPending ||
+            customSeedImportError != null ||
+            showOnboardingOverlay ||
+            isProfileSelectionRequired ||
+            isProfilePickerVisible
+
+    /**
      * D-17: cold start restored a PIN-protected profile, so a locked placeholder is active and the profile
      * picker must stay open (non-dismissible) until a profile is picked and its PIN entered.
      */

@@ -1504,10 +1504,6 @@ internal class BackupRestoreService(
                 store.multiView.refreshProfileBudget()
                 store.settings.reprojectForDisplaySettings()
                 store.sync.reschedulePeriodicSyncAsync(forceUpdate = true)
-                if (payload.schemaVersion >= 4) {
-                    val normalizedLang = store.localeHost.normalizeLanguageTag(rc.st.appLanguageTag)
-                    if (normalizedLang != rc.prevAppLanguageTag) store.settings.setAppLanguage(normalizedLang)
-                }
                 val finalMods = store.uiStateHolder.value.enabledModules
                 if (finalMods.iptvLive && payload.includesCredentials && payload.sources.any { it.enabled }) {
                     store.jobs.launchTracked(store.parentScope) {
@@ -1554,7 +1550,7 @@ internal class BackupRestoreService(
         }
         val restoredFavoriteCount = rc?.restoredFavoriteCount
             ?: payload.resolvedFavoriteEntities(defaultAddedEpochSec = store.storePlatform.currentTimeMs() / 1000L).size
-        if (payload.includesCredentials) {
+        val resultMessage = if (payload.includesCredentials) {
             store.str(
                 VmStringKey.SETTINGS_BACKUP_RESTORED_WITH_CREDS,
                 store.quantity(VmPluralKey.SOURCES, payload.sources.size),
@@ -1563,6 +1559,20 @@ internal class BackupRestoreService(
         } else {
             store.quantity(VmPluralKey.SETTINGS_BACKUP_RESTORED_SANITIZED, payload.sources.size)
         }
+        // M175: Apply restored app language AFTER reloadProfiles/userSync.initialize complete so Activity
+        // recreation or Desktop key(locale) re-key cannot cancel post-commit hydration, and surface outcome via toast.
+        val pendingRestoredLang = if (rc != null && payload.schemaVersion >= 4) {
+            store.localeHost.normalizeLanguageTag(rc.st.appLanguageTag).takeIf { it != rc.prevAppLanguageTag }
+        } else {
+            null
+        }
+        if (pendingRestoredLang != null) {
+            withContext(store.mainImmediate) {
+                store.settings.setAppLanguage(pendingRestoredLang)
+                store.toasts.showToast(resultMessage)
+            }
+        }
+        resultMessage
         }.await()
     }
 

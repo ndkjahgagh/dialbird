@@ -90,6 +90,7 @@ internal class LanEditorCoordinator(
                     val gk = ch.customGroup.ifBlank { ch.bucket.ifBlank { ch.rawGroup } }
                     if (gk.isNotBlank()) groupCounts[gk] = (groupCounts[gk] ?: 0) + 1
                 }
+                val bucketIndexByKey = store.uiStateHolder.value.buckets.withIndex().associate { it.value to it.index }
                 val allGroupKeys = (groupCounts.keys + groupPrefsByKey.keys).sorted()
                 val editorGroups = allGroupKeys.map { gk ->
                     val gp = groupPrefsByKey[gk]
@@ -97,9 +98,16 @@ internal class LanEditorCoordinator(
                         groupKey = gk,
                         channelCount = groupCounts[gk] ?: 0,
                         hidden = gp?.hidden == true,
-                        sortOrder = gp?.sortOrder ?: 0,
+                        // M100: Match CatalogSortPolicy.defaultOrder so unordered groups stay after explicitly ordered ones.
+                        sortOrder = gp?.sortOrder ?: (Int.MAX_VALUE / 2),
                     )
-                }.sortedWith(compareBy({ it.sortOrder }, { it.groupKey }))
+                }.sortedWith(
+                    compareBy<EditorGroupItem>(
+                        { it.sortOrder },
+                        { bucketIndexByKey[it.groupKey] ?: Int.MAX_VALUE },
+                        { it.groupKey },
+                    ),
+                )
                 EditorCatalogPayload(channels = editorChannels, groups = editorGroups, extraEpgs = extraEpgs)
             }
         },

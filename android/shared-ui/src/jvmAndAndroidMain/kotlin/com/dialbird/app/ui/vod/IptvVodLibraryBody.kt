@@ -27,11 +27,13 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -52,6 +54,8 @@ import com.dialbird.app.data.db.VodMetadataCacheEntity
 import com.dialbird.app.ui.TvFocusRestoreScope
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.requestFocusSafely
+import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdInfoCard
 import com.dialbird.app.ui.theme.DialbirdRose
@@ -287,7 +291,7 @@ internal fun IptvVodLibraryBody(
         // Lazy Category Chips
         if (vod.isLoadingCategories && uniqueCategories.isEmpty()) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                CircularProgressIndicator(color = DialbirdGold, modifier = Modifier.height(18.dp).width(18.dp), strokeWidth = 2.dp)
+                CircularProgressIndicator(color = DialbirdAccentText, modifier = Modifier.height(18.dp).width(18.dp), strokeWidth = 2.dp)
                 Text(stringResource(Res.string.vod_loading_categories), color = DialbirdTextMuted, fontSize = 13.sp)
             }
         } else if (hasCategories) {
@@ -346,7 +350,7 @@ internal fun IptvVodLibraryBody(
 
         if (vod.isLoadingItems && vod.items.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = DialbirdGold)
+                CircularProgressIndicator(color = DialbirdAccentText)
             }
         } else if (visibleVodItems.isEmpty() && !vod.isLoadingCategories) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -364,6 +368,23 @@ internal fun IptvVodLibraryBody(
                 val columns = (((maxWidth - 8.dp + gridSpacing) / (minCell + gridSpacing)).toInt()).coerceAtLeast(1)
                 val activeWatchlist = remember(state.vodWatchlist) { state.vodWatchlist.filter { !it.deleted } }
                 val gridState = rememberLazyGridState()
+                // M260: Keep focused "Load more" pill mounted while loading and continue focus onto the first appended item.
+                var loadMoreFocused by remember { mutableStateOf(false) }
+                var loadMoreRequestedFrom by remember { mutableStateOf<Int?>(null) }
+                val leadingShelfItems = (if (vod.searchQuery.isBlank() && state.unifiedContinueWatching.isNotEmpty()) 1 else 0) +
+                    (if (vod.searchQuery.isBlank() && activeWatchlist.isNotEmpty()) 1 else 0)
+                LaunchedEffect(vod.isLoadingItems, visibleVodItems.size) {
+                    if (vod.isLoadingItems) return@LaunchedEffect
+                    val previousSize = loadMoreRequestedFrom ?: return@LaunchedEffect
+                    loadMoreRequestedFrom = null
+                    if (visibleVodItems.isEmpty() || (visibleVodItems.size <= previousSize && vod.hasMorePages)) {
+                        return@LaunchedEffect
+                    }
+                    val target = previousSize.coerceAtMost(visibleVodItems.lastIndex)
+                    gridState.scrollToItem(target + leadingShelfItems)
+                    withFrameNanos { }
+                    focusRestore.rememberRequester("vod_${visibleVodItems[target].id}").requestFocusSafely()
+                }
                 val gridScope = rememberCoroutineScope()
                 val tvBottomClearancePx = with(LocalDensity.current) { 24.dp.toPx() }
                 val leadingFullSpanItems =
@@ -386,6 +407,7 @@ internal fun IptvVodLibraryBody(
                                 items = state.unifiedContinueWatching,
                                 imageLoader = defaultImageLoader,
                                 jfImageLoader = jfImageLoader,
+                                plex = state.plex,
                                 retryGeneration = retryGeneration,
                                 isTvDevice = state.isTvDevice,
                                 isPhoneCompact = isPhoneCompact,
@@ -477,13 +499,21 @@ internal fun IptvVodLibraryBody(
                             Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
                                 DialbirdActionPill(
                                     label = stringResource(if (vod.isLoadingItems) Res.string.common_loading else Res.string.vod_load_more),
-                                    enabled = !vod.isLoadingItems,
                                     accentTint = DialbirdGold,
+                                    onPillFocusChanged = { focused ->
+                                        loadMoreFocused = focused
+                                        if (!focused && vod.isLoadingItems) loadMoreRequestedFrom = null
+                                    },
                                     modifier = Modifier.focusProperties {
                                         start = FocusRequester.Cancel
                                         end = FocusRequester.Cancel
                                     },
-                                    onClick = { viewModel.loadMoreIptvVodItems() },
+                                    onClick = {
+                                        if (!vod.isLoadingItems) {
+                                            if (loadMoreFocused) loadMoreRequestedFrom = visibleVodItems.size
+                                            viewModel.loadMoreIptvVodItems()
+                                        }
+                                    },
                                 )
                             }
                         }

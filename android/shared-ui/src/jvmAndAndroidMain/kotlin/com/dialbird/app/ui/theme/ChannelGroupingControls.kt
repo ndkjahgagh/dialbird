@@ -61,7 +61,7 @@ internal fun ChannelGroupingControls(
         if (managed) {
             Text(
                 stringResource(if (grouping.isSplit(id)) Res.string.feed_group_split_status else Res.string.feed_group_merged_status),
-                color = DialbirdGold,
+                color = DialbirdAccentText,
                 fontSize = 13.sp,
             )
         }

@@ -423,7 +423,7 @@ fun TvGuideScreen(
     val nowSecState = rememberEpgNowBucketSecState(state.epgSummaryEpochSec)
     val allChannels = state.visibleChannels
     // UI-PB-P2-1: Offload O(20k) playlist/channel filtering & replay-window EPG merging off the main thread.
-    val replayNowSec = if (showReplaysOnly) nowSecState.value else 0L
+    val replayNowSec = if (showReplaysOnly) (nowSecState.value / 300L) * 300L else 0L
     val replayEpgInput = if (showReplaysOnly) state.epgByChannelId else null
     val replayWindowInput = if (showReplaysOnly) state.replayWindowProgramsByChannelId else null
     // Opt #7: Split base channel projection (time/EPG-independent) from replay-only filtering.
@@ -1363,13 +1363,13 @@ private fun GuideHealthBanner(
     val borderColor = when (health.status) {
         GuideHealthStatus.GUIDE_STALE -> DialbirdRose.copy(alpha = 0.7f)
         GuideHealthStatus.NO_CHANNELS_MATCHED,
-        GuideHealthStatus.NO_GUIDE_CONFIGURED -> DialbirdGold.copy(alpha = 0.7f)
+        GuideHealthStatus.NO_GUIDE_CONFIGURED -> DialbirdAccentText.copy(alpha = 0.7f)
         else -> DialbirdBorderSubtle
     }
     val titleColor = when (health.status) {
         GuideHealthStatus.GUIDE_STALE -> DialbirdRose
         GuideHealthStatus.NO_CHANNELS_MATCHED,
-        GuideHealthStatus.NO_GUIDE_CONFIGURED -> DialbirdGold
+        GuideHealthStatus.NO_GUIDE_CONFIGURED -> DialbirdAccentText
         else -> DialbirdAccentText
     }
     val sourcesText = health.affectedSourceNames.joinToString(", ").ifBlank { "-" }

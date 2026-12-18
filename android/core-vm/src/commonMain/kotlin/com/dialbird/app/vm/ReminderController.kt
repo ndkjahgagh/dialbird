@@ -98,7 +98,9 @@ class ReminderController(
                 val hidden = hostWindowHidden
                 val activeBanner = state.activeReminderBanner
                 // M104: An ignored 'missed' banner must not block a newly due on-time reminder on desktop/Apple.
-                val canEvaluateWatcher = (activeBanner == null || activeBanner.missed) && (hidden || !savedRecordingOpen)
+                // M106: Suppress in-app banner creation while a blocking overlay hides it (hidden-window OS notifications still fire).
+                val canEvaluateWatcher = (activeBanner == null || activeBanner.missed) &&
+                    (hidden || (!savedRecordingOpen && !state.isReminderPresentationBlocked))
                 if (canEvaluateWatcher) {
                     val effRules = com.dialbird.app.data.config.ParentalGate.effectiveRules(
                         state.parent,
@@ -161,6 +163,7 @@ class ReminderController(
     internal fun handleForegroundAlarmReminderSync(reminder: ReminderEntity): Boolean {
         if (!canPresentInApp) return false
         val st = ui.value
+        if (st.isReminderPresentationBlocked) return false
         if (st.activeReminderBanner?.reminder?.reminderId == reminder.reminderId) return true
         if (reminder.fired || !host.allowsChannelId(reminder.channelId)) return false
         val restricted = st.effectiveParentRules.restricted || !st.activeProfile.allowedGroupsJson.isNullOrBlank() ||
@@ -256,10 +259,18 @@ class ReminderController(
             return
         }
         reminderCountdownJob = scope.launch {
-            for (sec in 14 downTo 0) {
+            var sec = 15
+            while (sec > 0) {
                 delay(1_000L)
                 val cur = ui.value.activeReminderBanner ?: return@launch
                 if (cur.reminder.reminderId != reminder.reminderId) return@launch
+                // M106: Hold countdown at 15 s while a blocking overlay hides the banner.
+                if (ui.value.isReminderPresentationBlocked) {
+                    sec = 15
+                    _countdown.value = 15
+                    continue
+                }
+                sec--
                 _countdown.value = sec
             }
             tuneActiveReminderBanner()
@@ -292,6 +303,11 @@ class ReminderController(
         }
         if (!canPresentInApp) return
         val banner = ui.value.activeReminderBanner ?: return
+        // M106: Never consume or auto-tune a reminder behind a blocking overlay (onboarding / profile picker).
+        if (ui.value.isReminderPresentationBlocked) {
+            dismissReminderBanner(acknowledge = false)
+            return
+        }
         dismissReminderBanner()
         if (!host.allowsChannelId(banner.reminder.channelId)) return
         val ch = host.enabledChannel(banner.reminder.channelId)

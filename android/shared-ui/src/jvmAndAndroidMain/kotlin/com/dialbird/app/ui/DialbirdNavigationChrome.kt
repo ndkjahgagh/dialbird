@@ -89,6 +89,7 @@ internal fun TvNavigationRail(
     selected: NavSection,
     requesters: Map<NavSection, FocusRequester>,
     contentEntry: FocusRequester?,
+    contentEntryAttached: () -> Boolean = { true },
     requestInitialFocus: Boolean,
     activeTimeZone: TimeZone,
     enabledModules: EnabledAppModules,
@@ -160,7 +161,7 @@ internal fun TvNavigationRail(
                         .fillMaxWidth()
                         .focusRequester(requesters.getValue(section))
                         .focusProperties {
-                            if (selected == section && contentEntry != null) end = contentEntry
+                            if (selected == section && contentEntry != null && contentEntryAttached()) end = contentEntry
                         },
                     onClick = { onSelect(section) },
                 )
