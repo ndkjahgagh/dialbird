@@ -32,6 +32,9 @@ final class AppleMpvLifecycleCoordinator: @unchecked Sendable {
 
     private var state: State = .idle
     private var generation: UInt64 = 0
+    private var activeOpenGeneration: UInt64 = 0
+    private var lastRepliedLoadGeneration: UInt64 = 0
+    private var acceptedOpenGeneration: UInt64 = 0
     private var currentResources: AttachedResources?
     private var inFlightAccessCount: Int = 0
     private var eventLoopActive: Bool = false
@@ -54,7 +57,7 @@ final class AppleMpvLifecycleCoordinator: @unchecked Sendable {
     }
 
     @discardableResult
-    func attach(resources: AttachedResources) -> UInt64 {
+    func attach(resources: AttachedResources, openGeneration: UInt64 = 0) -> UInt64 {
         // Prevent handle leak if caller attaches while a previous handle is still active.
         var displaced: AttachedResources? = nil
         condition.lock()
@@ -99,11 +102,57 @@ final class AppleMpvLifecycleCoordinator: @unchecked Sendable {
             condition.wait()
         }
         generation &+= 1
+        activeOpenGeneration = openGeneration
+        lastRepliedLoadGeneration = openGeneration
+        acceptedOpenGeneration = openGeneration
         currentResources = resources
         state = .active
         let gen = generation
         condition.unlock()
         return gen
+    }
+
+    func prepareForReuse(expectedOpenGeneration: UInt64) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        guard state == .active, expectedOpenGeneration != 0 else { return false }
+        activeOpenGeneration = expectedOpenGeneration
+        lastRepliedLoadGeneration = 0
+        acceptedOpenGeneration = 0
+        return true
+    }
+
+    func handleLoadCommandReply(replyGeneration: UInt64) -> (matched: Bool, activeGen: UInt64) {
+        condition.lock()
+        defer { condition.unlock() }
+        guard state == .active, replyGeneration != 0, replyGeneration == activeOpenGeneration else {
+            return (false, activeOpenGeneration)
+        }
+        lastRepliedLoadGeneration = replyGeneration
+        return (true, replyGeneration)
+    }
+
+    func handleStartFile() -> UInt64? {
+        condition.lock()
+        defer { condition.unlock() }
+        guard state == .active, activeOpenGeneration != 0, lastRepliedLoadGeneration == activeOpenGeneration else {
+            return nil
+        }
+        acceptedOpenGeneration = activeOpenGeneration
+        return acceptedOpenGeneration
+    }
+
+    func acceptedOpenGenerationValue() -> UInt64? {
+        condition.lock()
+        defer { condition.unlock() }
+        guard state == .active, acceptedOpenGeneration != 0 else { return nil }
+        return acceptedOpenGeneration
+    }
+
+    func acceptedGenerationMatches(_ expected: UInt64) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return state == .active && expected != 0 && acceptedOpenGeneration == expected
     }
 
     func withActiveHandle<T>(_ body: (OpaquePointer) -> T) -> T? {
@@ -192,6 +241,9 @@ final class AppleMpvLifecycleCoordinator: @unchecked Sendable {
             return
         case .active:
             state = .tearingDown
+            activeOpenGeneration = 0
+            lastRepliedLoadGeneration = 0
+            acceptedOpenGeneration = 0
             let resources = currentResources
             currentResources = nil
             condition.broadcast()
@@ -233,6 +285,31 @@ final class AppleMpvLifecycleCoordinator: @unchecked Sendable {
                 teardownQueue.async(execute: orderedTeardown)
             }
         }
+    }
+}
+
+struct AppleMpvStructuralKey: Equatable {
+    static let runtimeResetOptionKeys: Set<String> = [
+        "start",
+        "pause",
+        "sub-ass",
+        "sub-use-margins",
+        "sub-color",
+    ]
+
+    let metalWid: Int64?
+    let options: [String: String]
+
+    init(metalWid: Int64?, profileOptions: [String: String], omitStreamLavfO: Bool) {
+        self.metalWid = metalWid
+        var filtered = profileOptions
+        for key in Self.runtimeResetOptionKeys {
+            filtered.removeValue(forKey: key)
+        }
+        if omitStreamLavfO {
+            filtered.removeValue(forKey: "stream-lavf-o")
+        }
+        self.options = filtered
     }
 }
 
@@ -287,7 +364,7 @@ extension ApplePlayerSlotHandle {
             )
             return
         }
-        teardownBackends(syncMain: false)
+        teardownBackends(syncMain: false, preserveMpvForReuse: true)
         guard isCurrentGeneration(expectedGeneration) else { return }
         stateLock.lock()
         boundRenderView = renderView
@@ -371,6 +448,7 @@ extension ApplePlayerSlotHandle {
                 headers: headers,
                 allowPrivateLan: allowLan
             ) else {
+                teardownPreservedMpvIfCurrent(expectedGeneration: expectedGeneration)
                 engine?.emitSlotError(
                     slotId: slotId,
                     errorCode: .unavailable,
@@ -409,6 +487,111 @@ extension ApplePlayerSlotHandle {
             playWhenReady: config.playWhenReady,
             subUseMargins: subUseMargins
         )
+        let structuralKey = AppleMpvStructuralKey(
+            metalWid: metalWid,
+            profileOptions: profile.options,
+            omitStreamLavfO: needsAuthProxy
+        )
+        let headerFields = effectiveMpvHeaders
+            .filter { $0.key.lowercased() != "user-agent" }
+            .map { "\(Self.stripCrlf($0.key)): \(Self.stripCrlf($0.value))" }
+        let userAgentValue = effectiveMpvHeaders["User-Agent"].map { Self.stripCrlf($0) } ?? ""
+        let startPositionMs = overrideStartPositionMs ?? config.startPositionMs?.int64Value
+
+        stateLock.lock()
+        guard openGeneration == expectedGeneration else {
+            stateLock.unlock()
+            AppleOriginBoundAuthProxy.shared.revokeRoute(createdRouteId)
+            return
+        }
+        let existingLifecycle = mpvLifecycle
+        let existingKey = mpvStructuralKey
+        let aspectSnapshot = currentAspectMode
+        let loudnessSnapshot = currentLoudnessMode
+        let speedSnapshot = currentSpeed
+        let audioDelaySnapshot: Int64 = (currentAudioDelayMs != 0)
+            ? currentAudioDelayMs
+            : Int64(config.engineConfig.audioSyncOffsetMs)
+        let bgAudioOnlySnapshot = (engine?.backgroundAudioOnly == true)
+        stateLock.unlock()
+
+        if let existingLifecycle, existingKey == structuralKey, existingLifecycle.isActive {
+            let prepared = existingLifecycle.prepareForReuse(expectedOpenGeneration: expectedGeneration)
+            let runtimeApplied: Bool = prepared ? (existingLifecycle.withActiveHandle { handle -> Bool in
+                let startStr = (startPositionMs ?? 0) > 0
+                    ? String(format: "%.3f", Double(startPositionMs ?? 0) / 1000.0)
+                    : "none"
+                var ok = true
+                if mpv_set_property_string(handle, "start", startStr) < 0 { ok = false }
+                var pauseFlag: Int32 = config.playWhenReady ? 0 : 1
+                if mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag) < 0 { ok = false }
+                if mpv_set_property_string(handle, "sub-ass", config.engineConfig.useLibassForAss ? "yes" : "no") < 0 { ok = false }
+                if mpv_set_property_string(handle, "sub-use-margins", subUseMargins ? "yes" : "no") < 0 { ok = false }
+                if mpv_set_property_string(handle, "sid", config.mpvSubtitleSelection ?? "auto") < 0 { ok = false }
+                if mpv_set_property_string(handle, "aid", "auto") < 0 { ok = false }
+                if mpv_set_property_string(handle, "vid", bgAudioOnlySnapshot ? "no" : "auto") < 0 { ok = false }
+                if mpv_set_property_string(handle, "user-agent", userAgentValue) < 0 { ok = false }
+                if !setMpvStringArrayProperty(handle, name: "http-header-fields", values: headerFields) {
+                    ok = false
+                }
+                guard ok else { return false }
+                applyMpvAspect(handle, aspectMode: aspectSnapshot)
+                applyMpvPgsHdrBrightness(handle, percent: Int(config.engineConfig.clampedPgsHdrBrightnessPercent))
+                var speedVal = Double(speedSnapshot)
+                _ = mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &speedVal)
+                var audioDelaySec = Double(audioDelaySnapshot) / 1000.0
+                _ = mpv_set_property(handle, "audio-delay", MPV_FORMAT_DOUBLE, &audioDelaySec)
+                var subDelaySec = Double(initialSubOffsetMs) / 1000.0
+                _ = mpv_set_property(handle, "sub-delay", MPV_FORMAT_DOUBLE, &subDelaySec)
+                return true
+            } ?? false) : false
+
+            if runtimeApplied {
+                stateLock.lock()
+                guard openGeneration == expectedGeneration, mpvLifecycle === existingLifecycle else {
+                    stateLock.unlock()
+                    AppleOriginBoundAuthProxy.shared.revokeRoute(createdRouteId)
+                    return
+                }
+                backend = .mpv
+                activeProxyRouteId = createdRouteId
+                lastAppliedMpvAspectMode = aspectSnapshot
+                stateLock.unlock()
+
+                mpvStateLock.lock()
+                lastObservedHttpStatus = nil
+                lastObservedRetryAfter = nil
+                mpvPaused = !config.playWhenReady
+                mpvBuffering = false
+                mpvStateLock.unlock()
+
+                engine?.updateSlotEngineBackend(slotId: slotId, backendName: "libmpv")
+                applyEffectiveVolume()
+                setLoudnessMode(mode: loudnessSnapshot)
+                existingLifecycle.withActiveHandle { handle in
+                    mpvCommand(handle, args: ["loadfile", loadUrl.absoluteString, "replace"], replyUserdata: expectedGeneration)
+                }
+                updateNowPlayingInfo(isPlaying: config.playWhenReady)
+                return
+            }
+        }
+
+        // Cold path: drain any displaced handle before creating a new libmpv instance so CAMetalLayer is free.
+        var lifecycleToDrain: AppleMpvLifecycleCoordinator? = nil
+        stateLock.lock()
+        if let current = mpvLifecycle {
+            lifecycleToDrain = current
+            mpvLifecycle = nil
+            mpvStructuralKey = nil
+            lastAppliedMpvAspectMode = nil
+        }
+        stateLock.unlock()
+        lifecycleToDrain?.teardown(waitForCompletion: true)
+
+        guard isCurrentGeneration(expectedGeneration) else {
+            AppleOriginBoundAuthProxy.shared.revokeRoute(createdRouteId)
+            return
+        }
 
         mpvStateLock.lock()
         lastObservedHttpStatus = nil
@@ -453,18 +636,15 @@ extension ApplePlayerSlotHandle {
         if let sidSelection = config.mpvSubtitleSelection {
             setMpvOption(mpv, "sid", sidSelection)
         }
-        if let ua = effectiveMpvHeaders["User-Agent"], !ua.isEmpty {
-            setMpvOption(mpv, "user-agent", Self.stripCrlf(ua))
+        if !userAgentValue.isEmpty {
+            setMpvOption(mpv, "user-agent", userAgentValue)
         }
-        let headerFields = effectiveMpvHeaders
-            .filter { $0.key.lowercased() != "user-agent" }
-            .map { "\(Self.stripCrlf($0.key)): \(Self.stripCrlf($0.value))" }
         if !headerFields.isEmpty {
             setMpvStringArrayOption(mpv, name: "http-header-fields", values: headerFields)
         }
 
-        // Info level captures HTTP errors and Retry-After headers without verbose per-frame log storms.
-        mpv_request_log_messages(mpv, "info")
+        // Warn level captures HTTP errors and failures without verbose info/per-frame log storms (matches Desktop/Android).
+        mpv_request_log_messages(mpv, "warn")
 
         guard mpv_initialize(mpv) >= 0 else {
             mpv_terminate_destroy(mpv)
@@ -500,7 +680,8 @@ extension ApplePlayerSlotHandle {
                         }
                     }
                 }
-            )
+            ),
+            openGeneration: expectedGeneration
         )
 
         stateLock.lock()
@@ -512,14 +693,9 @@ extension ApplePlayerSlotHandle {
         }
         let displaced = mpvLifecycle
         mpvLifecycle = coordinator
+        mpvStructuralKey = structuralKey
         backend = .mpv
         activeProxyRouteId = createdRouteId
-        let aspectSnapshot = currentAspectMode
-        let loudnessSnapshot = currentLoudnessMode
-        let audioDelaySnapshot: Int64 = (currentAudioDelayMs != 0)
-            ? currentAudioDelayMs
-            : Int64(config.engineConfig.audioSyncOffsetMs)
-        let bgAudioOnlySnapshot = (engine?.backgroundAudioOnly == true)
         // H31: Keep currentVolume set by openResolvedStream (focused audio slot = 1.0, others = 0.0).
         stateLock.unlock()
 
@@ -533,6 +709,10 @@ extension ApplePlayerSlotHandle {
             applyMpvPgsHdrBrightness(handle, percent: Int(config.engineConfig.clampedPgsHdrBrightnessPercent))
             if bgAudioOnlySnapshot {
                 _ = mpv_set_property_string(handle, "vid", "no")
+            }
+            if speedSnapshot != 1.0 {
+                var speedVal = Double(speedSnapshot)
+                _ = mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &speedVal)
             }
             return true
         } ?? false
@@ -554,13 +734,25 @@ extension ApplePlayerSlotHandle {
         }
         startMpvEventLoop(
             coordinator: coordinator,
-            lifecycleGeneration: lifecycleGeneration,
-            expectedOpenGeneration: expectedGeneration
+            lifecycleGeneration: lifecycleGeneration
         )
         coordinator.withActiveHandle { handle in
-            mpvCommand(handle, args: ["loadfile", loadUrl.absoluteString, "replace"])
+            mpvCommand(handle, args: ["loadfile", loadUrl.absoluteString, "replace"], replyUserdata: expectedGeneration)
         }
         updateNowPlayingInfo(isPlaying: config.playWhenReady)
+    }
+
+    private func teardownPreservedMpvIfCurrent(expectedGeneration: UInt64) {
+        stateLock.lock()
+        guard openGeneration == expectedGeneration, let lifecycle = mpvLifecycle else {
+            stateLock.unlock()
+            return
+        }
+        mpvLifecycle = nil
+        mpvStructuralKey = nil
+        lastAppliedMpvAspectMode = nil
+        stateLock.unlock()
+        lifecycle.teardown(waitForCompletion: true)
     }
 
     func applyMpvPgsHdrBrightness(_ mpv: OpaquePointer, percent: Int) {
@@ -643,7 +835,55 @@ extension ApplePlayerSlotHandle {
         }
     }
 
-    func mpvCommand(_ mpv: OpaquePointer, args: [String]) {
+    @discardableResult
+    private func setMpvStringArrayProperty(_ mpv: OpaquePointer, name: String, values: [String]) -> Bool {
+        if values.isEmpty {
+            var nodeList = mpv_node_list(num: 0, values: nil, keys: nil)
+            return withUnsafeMutablePointer(to: &nodeList) { listPtr in
+                var rootNode = mpv_node()
+                rootNode.format = MPV_FORMAT_NODE_ARRAY
+                rootNode.u.list = listPtr
+                let rc = mpv_set_property(mpv, name, MPV_FORMAT_NODE, &rootNode)
+                if rc < 0 {
+                    let errMsg = String(cString: mpv_error_string(rc))
+                    Self.mpvLogger.error("mpv_set_property(\(name, privacy: .public)) failed (\(rc)): \(errMsg, privacy: .public)")
+                }
+                return rc >= 0
+            }
+        }
+        let cStrings: [UnsafeMutablePointer<CChar>?] = values.map { strdup($0) }
+        defer {
+            for ptr in cStrings where ptr != nil {
+                free(ptr)
+            }
+        }
+        var nodes = cStrings.map { ptr -> mpv_node in
+            var n = mpv_node()
+            n.format = MPV_FORMAT_STRING
+            n.u.string = ptr
+            return n
+        }
+        return nodes.withUnsafeMutableBufferPointer { buf in
+            var nodeList = mpv_node_list(
+                num: Int32(buf.count),
+                values: buf.baseAddress,
+                keys: nil
+            )
+            return withUnsafeMutablePointer(to: &nodeList) { listPtr in
+                var rootNode = mpv_node()
+                rootNode.format = MPV_FORMAT_NODE_ARRAY
+                rootNode.u.list = listPtr
+                let rc = mpv_set_property(mpv, name, MPV_FORMAT_NODE, &rootNode)
+                if rc < 0 {
+                    let errMsg = String(cString: mpv_error_string(rc))
+                    Self.mpvLogger.error("mpv_set_property(\(name, privacy: .public)) failed (\(rc)): \(errMsg, privacy: .public)")
+                }
+                return rc >= 0
+            }
+        }
+    }
+
+    func mpvCommand(_ mpv: OpaquePointer, args: [String], replyUserdata: UInt64 = 0) {
         var cStrings = args.map { strdup($0) }
         cStrings.append(nil)
         defer {
@@ -652,13 +892,12 @@ extension ApplePlayerSlotHandle {
             }
         }
         var constPtrs = cStrings.map { UnsafePointer($0) }
-        mpv_command_async(mpv, 0, &constPtrs)
+        mpv_command_async(mpv, replyUserdata, &constPtrs)
     }
 
     private func startMpvEventLoop(
         coordinator: AppleMpvLifecycleCoordinator,
-        lifecycleGeneration: UInt64,
-        expectedOpenGeneration: UInt64
+        lifecycleGeneration: UInt64
     ) {
         coordinator.withActiveHandle { mpv in
             mpv_observe_property(mpv, 1, "pause", MPV_FORMAT_FLAG)
@@ -676,16 +915,44 @@ extension ApplePlayerSlotHandle {
             mpv_observe_property(mpv, 12, "aid", MPV_FORMAT_INT64)
         }
 
-        coordinator.runEventLoop(generation: lifecycleGeneration) { [weak self] mpv, shouldContinue in
+        coordinator.runEventLoop(generation: lifecycleGeneration) { [weak self, weak coordinator] mpv, shouldContinue in
             while shouldContinue() {
                 guard let event = mpv_wait_event(mpv, 0.25) else { continue }
                 if !shouldContinue() { break }
-                guard let self else { break }
+                guard let self, let coordinator else { break }
                 let id = event.pointee.event_id
                 switch id {
                 case MPV_EVENT_NONE:
                     continue
+                case MPV_EVENT_COMMAND_REPLY:
+                    guard event.pointee.reply_userdata != 0 else { break }
+                    let reply = coordinator.handleLoadCommandReply(replyGeneration: event.pointee.reply_userdata)
+                    if reply.matched && event.pointee.error < 0 {
+                        let errCode = event.pointee.error
+                        let msg = String(cString: mpv_error_string(errCode))
+                        let activeGen = reply.activeGen
+                        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                            guard let self, self.isCurrentGeneration(activeGen) else { return }
+                            self.engine?.emitSlotError(
+                                slotId: self.slotId,
+                                errorCode: .unavailable,
+                                localizedMessage: msg,
+                                httpStatusCode: nil,
+                                transportErrorMessage: nil,
+                                isBehindLiveWindow: false,
+                                isUnrecognizedFormat: false,
+                                isAudioDecoderError: false,
+                                isDecoderFailure: false,
+                                isCodecResourceExhausted: false,
+                                retryAfterHeader: nil
+                            )
+                        }
+                    }
+                case MPV_EVENT_START_FILE:
+                    _ = coordinator.handleStartFile()
                 case MPV_EVENT_LOG_MESSAGE:
+                    guard let eventOpenGen = coordinator.acceptedOpenGenerationValue(),
+                          self.isCurrentGeneration(eventOpenGen) else { break }
                     if let msgPtr = event.pointee.data?.assumingMemoryBound(to: mpv_event_log_message.self),
                        let textPtr = msgPtr.pointee.text {
                         let prefix = msgPtr.pointee.prefix.map { String(cString: $0).lowercased() } ?? ""
@@ -710,10 +977,14 @@ extension ApplePlayerSlotHandle {
                         }
                     }
                 case MPV_EVENT_FILE_LOADED:
-                    self.attachExternalSubtitlesToMpv(mpv, expectedOpenGeneration: expectedOpenGeneration)
+                    guard let eventOpenGen = coordinator.acceptedOpenGenerationValue(),
+                          self.isCurrentGeneration(eventOpenGen) else { break }
+                    self.attachExternalSubtitlesToMpv(mpv, expectedOpenGeneration: eventOpenGen)
                     fallthrough
                 case MPV_EVENT_PLAYBACK_RESTART:
-                    guard shouldContinue(), self.isCurrentGeneration(expectedOpenGeneration) else { break }
+                    guard shouldContinue(),
+                          let eventOpenGen = coordinator.acceptedOpenGenerationValue(),
+                          self.isCurrentGeneration(eventOpenGen) else { break }
                     let paused = self.mpvGetFlag(mpv, "pause")
                     self.mpvStateLock.lock()
                     self.mpvPaused = paused
@@ -734,6 +1005,8 @@ extension ApplePlayerSlotHandle {
                     self.refreshMpvFormatTelemetry(mpv, bumpRevision: true)
                     self.updateNowPlayingInfo(isPlaying: !paused)
                 case MPV_EVENT_END_FILE:
+                    guard let eventOpenGen = coordinator.acceptedOpenGenerationValue(),
+                          self.isCurrentGeneration(eventOpenGen) else { break }
                     if let endPtr = event.pointee.data?.assumingMemoryBound(to: mpv_event_end_file.self) {
                         let endInfo = endPtr.pointee
                         if endInfo.reason == MPV_END_FILE_REASON_ERROR {
@@ -753,10 +1026,10 @@ extension ApplePlayerSlotHandle {
                             // Dispatch off eventLoopQueue so KMP listeners calling stop()/openResolvedStream()
                             // never re-enter or deadlock on eventLoopQueue teardown.
                             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                                guard let self, self.isCurrentGeneration(expectedOpenGeneration) else { return }
+                                guard let self, self.isCurrentGeneration(eventOpenGen) else { return }
                                 if self.attemptSmbHttpFallbackIfEligible(
                                     resumePositionMs: mpvResumeMs,
-                                    expectedGeneration: expectedOpenGeneration
+                                    expectedGeneration: eventOpenGen
                                 ) {
                                     return
                                 }
@@ -777,13 +1050,15 @@ extension ApplePlayerSlotHandle {
                             }
                         } else if endInfo.reason == MPV_END_FILE_REASON_EOF {
                             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                                guard let self, self.isCurrentGeneration(expectedOpenGeneration) else { return }
+                                guard let self, self.isCurrentGeneration(eventOpenGen) else { return }
                                 self.engine?.notifyStreamEnded(slotId: self.slotId)
                             }
                         }
                     }
                 case MPV_EVENT_PROPERTY_CHANGE:
-                    guard shouldContinue(), self.isCurrentGeneration(expectedOpenGeneration) else { break }
+                    guard shouldContinue(),
+                          let eventOpenGen = coordinator.acceptedOpenGenerationValue(),
+                          self.isCurrentGeneration(eventOpenGen) else { break }
                     self.handleMpvPropertyEvent(mpv, event: event)
                 case MPV_EVENT_SHUTDOWN:
                     return

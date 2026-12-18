@@ -8,11 +8,35 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 
-private class DesktopSqliteDriver(private val delegate: SQLiteDriver = BundledSQLiteDriver()) : SQLiteDriver by delegate {
+internal const val DESKTOP_DEFAULT_CACHE_SIZE_KB = -64_000
+internal const val DESKTOP_MMAP_SIZE_BYTES_64BIT = 268_435_456L // 256 MiB
+private const val DESKTOP_BUSY_TIMEOUT_MS = 10_000
+
+internal fun is64BitJvmArch(osArch: String = System.getProperty("os.arch").orEmpty()): Boolean {
+    val norm = osArch.trim().lowercase()
+    return norm.contains("64") || norm == "amd64" || norm == "aarch64" || norm == "arm64"
+}
+
+internal fun desktopSqliteMmapSizeBytes(osArch: String = System.getProperty("os.arch").orEmpty()): Long =
+    if (is64BitJvmArch(osArch)) DESKTOP_MMAP_SIZE_BYTES_64BIT else 0L
+
+private class DesktopSqliteDriver(
+    private val cacheSizeKb: Int,
+    private val mmapSizeBytes: Long,
+    private val delegate: SQLiteDriver = BundledSQLiteDriver(),
+) : SQLiteDriver by delegate {
     override fun open(fileName: String): SQLiteConnection {
         val connection = delegate.open(fileName)
         try {
-            connection.prepare("PRAGMA busy_timeout = 10000").use { it.step() }
+            connection.prepare("PRAGMA busy_timeout = $DESKTOP_BUSY_TIMEOUT_MS").use { it.step() }
+            val effectiveMmap = if (fileName == ":memory:" || fileName.isBlank()) 0L else mmapSizeBytes
+            for (sql in DialbirdDatabase.buildSqliteConnectionPragmas(
+                cacheSizeKb = cacheSizeKb,
+                mmapSizeBytes = effectiveMmap,
+                busyTimeoutMs = 0,
+            )) {
+                runCatching { connection.prepare(sql).use { it.step() } }
+            }
             return connection
         } catch (error: Throwable) {
             connection.close()
@@ -25,11 +49,16 @@ private class DesktopSqliteDriver(private val delegate: SQLiteDriver = BundledSQ
 actual open class DialbirdDatabaseCompanionBase {
     fun buildJvmDatabase(
         dbFile: File,
-        cacheSizeKb: Int = -8_000,
+        cacheSizeKb: Int = DESKTOP_DEFAULT_CACHE_SIZE_KB,
     ): DialbirdDatabase {
         dbFile.parentFile?.mkdirs()
         return Room.databaseBuilder<DialbirdDatabase>(name = dbFile.absolutePath)
-            .setDriver(DesktopSqliteDriver())
+            .setDriver(
+                DesktopSqliteDriver(
+                    cacheSizeKb = cacheSizeKb,
+                    mmapSizeBytes = desktopSqliteMmapSizeBytes(),
+                ),
+            )
             .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
             .setQueryCoroutineContext(Dispatchers.IO)
             .addMigrations(*DialbirdDatabase.ALL_MIGRATIONS)
@@ -41,15 +70,20 @@ actual open class DialbirdDatabaseCompanionBase {
                         cacheSizeKb = cacheSizeKb,
                     )
                     // The shared initialization above applies the mobile timeout to this connection.
-                    connection.prepare("PRAGMA busy_timeout = 10000").use { it.step() }
+                    connection.prepare("PRAGMA busy_timeout = $DESKTOP_BUSY_TIMEOUT_MS").use { it.step() }
                 }
             })
             .build()
     }
 
-    fun buildJvmInMemoryDatabase(cacheSizeKb: Int = -8_000): DialbirdDatabase =
+    fun buildJvmInMemoryDatabase(cacheSizeKb: Int = DESKTOP_DEFAULT_CACHE_SIZE_KB): DialbirdDatabase =
         Room.inMemoryDatabaseBuilder<DialbirdDatabase>()
-            .setDriver(DesktopSqliteDriver())
+            .setDriver(
+                DesktopSqliteDriver(
+                    cacheSizeKb = cacheSizeKb,
+                    mmapSizeBytes = 0L,
+                ),
+            )
             .setQueryCoroutineContext(Dispatchers.IO)
             .addCallback(object : RoomDatabase.Callback() {
                 override fun onOpen(connection: SQLiteConnection) {
@@ -59,7 +93,7 @@ actual open class DialbirdDatabaseCompanionBase {
                         cacheSizeKb = cacheSizeKb,
                     )
                     // The shared initialization above applies the mobile timeout to this connection.
-                    connection.prepare("PRAGMA busy_timeout = 10000").use { it.step() }
+                    connection.prepare("PRAGMA busy_timeout = $DESKTOP_BUSY_TIMEOUT_MS").use { it.step() }
                 }
             })
             .build()

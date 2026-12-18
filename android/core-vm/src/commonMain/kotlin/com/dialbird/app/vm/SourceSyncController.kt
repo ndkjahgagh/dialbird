@@ -60,6 +60,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -140,6 +141,7 @@ class SourceSyncController(
     val syncStatusText: StateFlow<String> = _syncStatusText.asStateFlow()
 
     @Volatile private var syncJob: Job? = null
+    @Volatile private var launchSyncGraceJob: Job? = null
 
     /** M89: Tracks the active sync's scope so source edits/toggles/deletes can resume interrupted other-source syncs. */
     private sealed interface ActiveSyncScope {
@@ -217,6 +219,14 @@ class SourceSyncController(
     /** True while a full, single-source, EPG-only or extra-EPG sync launched here is running. */
     val isSyncRunning: Boolean get() = syncJob?.isActive == true
 
+    /** Cancels any pending launch-sync grace delay (e.g. playback started or manual sync triggered). */
+    fun cancelPendingLaunchSync() {
+        launchSyncGraceJob?.cancel()
+        launchSyncGraceJob = null
+    }
+
+    internal val isLaunchSyncGracePending: Boolean get() = launchSyncGraceJob?.isActive == true
+
     fun readGuideHealthSnapshot() = syncRepository.readGuideHealthSnapshot()
 
     /** The VM's own idle-status writes (catalogue projection, startup cache hydrate, language change). */
@@ -226,12 +236,14 @@ class SourceSyncController(
 
     /** Backup restore: `syncJob?.cancel()` before it rewrites the source tables. */
     fun cancelSyncJob() {
+        cancelPendingLaunchSync()
         activeSyncScope = null
         syncJob?.cancel()
     }
 
     /** Module gating: cancel active IPTV sync/watcher jobs without killing [scope]. */
     fun shutdownForModuleDisabled() {
+        cancelPendingLaunchSync()
         activeSyncScope = null
         syncJob?.cancel()
         syncJob = null
@@ -244,6 +256,7 @@ class SourceSyncController(
 
     override fun onCleared() {
         super.onCleared()
+        cancelPendingLaunchSync()
         syncJob?.cancel()
         syncJob = null
         dispatcharrWatchJob?.cancel()
@@ -348,43 +361,68 @@ class SourceSyncController(
 
     internal fun isNetworkOnline(): Boolean = platform.hasInternetCapability()
 
-    fun maybeSyncOnLaunch() {
+    private fun isPlaybackOrSyncBlockingLaunchSync(): Boolean =
+        syncJob?.isActive == true ||
+            platform.isPlaybackActiveOrRecent() ||
+            ui.value.singlePlayer.isSinglePlayerOpen ||
+            ui.value.multiView.tileChannels.isNotEmpty()
+
+    fun maybeSyncOnLaunch() = maybeSyncOnLaunch(graceDelayMs = LAUNCH_SYNC_GRACE_MS)
+
+    internal fun maybeSyncOnLaunch(graceDelayMs: Long) {
         val st = ui.value
         if (!st.enabledModules.iptvLive) return
         if (!st.syncOnLaunch) return
-        if (platform.isPlaybackActiveOrRecent()) return
-        scope.launch(ioDispatcher) {
-            if (!platform.hasInternetCapability()) return@launch
-            if (!ui.value.syncOnMetered && platform.isActiveNetworkMetered()) return@launch
-            val enabled = db.playlistSourceDao().getEnabled()
-            val extraEnabled = db.extraEpgSourceDao().getEnabled()
-            if (enabled.isEmpty() && extraEnabled.isEmpty()) return@launch
-            val nowSec = nowMs() / 1000L
-            val prelimPlan = LaunchSyncPolicy.planDueSources(
-                enabled = enabled,
-                extraEnabled = extraEnabled,
-                nowSec = nowSec,
-                intervalHours = ui.value.epgRefreshIntervalHours,
-                scope = ui.value.bgSyncScope,
-            )
-            if (prelimPlan.action == LaunchSyncAction.NONE) return@launch
-            val needsBackoffCheck = enabled.any { it.lastSyncError.isNotBlank() || it.lastSyncEpochSec == 0L } ||
-                extraEnabled.any { !it.lastError.isNullOrBlank() || it.lastSyncEpochSec == 0L }
-            val plan = if (needsBackoffCheck) {
-                LaunchSyncPolicy.planDueSources(
+        if (isPlaybackOrSyncBlockingLaunchSync()) return
+        launchSyncGraceJob?.cancel()
+        launchSyncGraceJob = scope.launch(ioDispatcher) {
+            try {
+                if (graceDelayMs > 0L) {
+                    delay(graceDelayMs)
+                }
+                val current = ui.value
+                if (!current.enabledModules.iptvLive || !current.syncOnLaunch) return@launch
+                if (isPlaybackOrSyncBlockingLaunchSync()) return@launch
+                if (!platform.hasInternetCapability()) return@launch
+                if (!ui.value.syncOnMetered && platform.isActiveNetworkMetered()) return@launch
+                val enabled = db.playlistSourceDao().getEnabled()
+                val extraEnabled = db.extraEpgSourceDao().getEnabled()
+                if (enabled.isEmpty() && extraEnabled.isEmpty()) return@launch
+                val nowSec = nowMs() / 1000L
+                val prelimPlan = LaunchSyncPolicy.planDueSources(
                     enabled = enabled,
                     extraEnabled = extraEnabled,
                     nowSec = nowSec,
                     intervalHours = ui.value.epgRefreshIntervalHours,
                     scope = ui.value.bgSyncScope,
-                    healthBySourceId = runSuspendCatching { syncRepository.guideHealthSnapshot() }.getOrDefault(emptyMap()),
                 )
-            } else {
-                prelimPlan
-            }
-            if (plan.action == LaunchSyncAction.NONE) return@launch
-            withContext(mainImmediate) {
-                syncDueSources(plan)
+                if (prelimPlan.action == LaunchSyncAction.NONE) return@launch
+                val needsBackoffCheck = enabled.any { it.lastSyncError.isNotBlank() || it.lastSyncEpochSec == 0L } ||
+                    extraEnabled.any { !it.lastError.isNullOrBlank() || it.lastSyncEpochSec == 0L }
+                val plan = if (needsBackoffCheck) {
+                    LaunchSyncPolicy.planDueSources(
+                        enabled = enabled,
+                        extraEnabled = extraEnabled,
+                        nowSec = nowSec,
+                        intervalHours = ui.value.epgRefreshIntervalHours,
+                        scope = ui.value.bgSyncScope,
+                        healthBySourceId = runSuspendCatching { syncRepository.guideHealthSnapshot() }.getOrDefault(emptyMap()),
+                    )
+                } else {
+                    prelimPlan
+                }
+                if (plan.action == LaunchSyncAction.NONE) return@launch
+                if (isPlaybackOrSyncBlockingLaunchSync()) return@launch
+                withContext(mainImmediate) {
+                    if (!isPlaybackOrSyncBlockingLaunchSync()) {
+                        syncDueSources(plan, cancelLaunchGrace = false)
+                    }
+                }
+            } finally {
+                val thisJob = currentCoroutineContext()[Job]
+                if (launchSyncGraceJob === thisJob) {
+                    launchSyncGraceJob = null
+                }
             }
         }
     }
@@ -731,6 +769,7 @@ class SourceSyncController(
     }
 
     fun syncExtraEpgSourcesNow() {
+        cancelPendingLaunchSync()
         if (syncJob?.isActive == true) return
         syncJob = scope.launch {
             val enabled = withContext(ioDispatcher) { db.extraEpgSourceDao().getEnabled() }
@@ -765,6 +804,7 @@ class SourceSyncController(
     }
 
     fun syncEpgOnlyNow() {
+        cancelPendingLaunchSync()
         if (syncJob?.isActive == true) return
         activeSyncScope = ActiveSyncScope.EpgOnly
         syncJob = scope.launch {
@@ -914,6 +954,7 @@ class SourceSyncController(
     }
 
     fun syncAllSources() {
+        cancelPendingLaunchSync()
         if (syncJob?.isActive == true) return
         activeSyncScope = ActiveSyncScope.All
         syncJob = scope.launch {
@@ -964,7 +1005,8 @@ class SourceSyncController(
     }
 
     /** P45 / M89: Syncs only the due playlist / extra-EPG source IDs instead of all enabled sources. */
-    internal fun syncDueSources(plan: LaunchSyncPlan) {
+    internal fun syncDueSources(plan: LaunchSyncPlan, cancelLaunchGrace: Boolean = true) {
+        if (cancelLaunchGrace) cancelPendingLaunchSync()
         if (plan.action == LaunchSyncAction.NONE) return
         if (syncJob?.isActive == true) return
         val playlistFilter = plan.duePlaylistIds
@@ -1052,6 +1094,7 @@ class SourceSyncController(
     }
 
     fun syncSingleSource(sourceId: String) {
+        cancelPendingLaunchSync()
         if (syncJob?.isActive == true) return
         val scopeTag = ActiveSyncScope.Sources(setOf(sourceId))
         activeSyncScope = scopeTag
@@ -1648,6 +1691,10 @@ class SourceSyncController(
             host.refreshSportsData(force = false)
         }
         host.onGuideHealthUpdated()
+    }
+
+    companion object {
+        internal const val LAUNCH_SYNC_GRACE_MS = 5_000L
     }
 }
 

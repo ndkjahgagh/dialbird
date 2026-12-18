@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import Network
 
 /// Thread-safe box for transferring values across async/callback boundaries without data races.
 final class LockedBox<T>: @unchecked Sendable {
@@ -35,6 +36,198 @@ final class LockedBox<T>: @unchecked Sendable {
 /// Swift concurrency boundaries under `SWIFT_STRICT_CONCURRENCY = targeted`.
 struct UncheckedSendable<Value>: @unchecked Sendable {
     let value: Value
+}
+
+/// Shared `NWPathMonitor` broadcaster invalidating DNS caches, pinned SOCKS5 routes, and
+/// pooled `URLSession`s whenever active network interfaces, gateways, or path status change.
+final class AppleNetworkPathObserver: @unchecked Sendable {
+    static let shared = AppleNetworkPathObserver()
+
+    private struct PathSignature: Equatable {
+        let status: NWPath.Status
+        let interfaces: [String]
+        let gateways: [String]
+        let isExpensive: Bool
+        let isConstrained: Bool
+        let supportsIPv4: Bool
+        let supportsIPv6: Bool
+
+        init(path: NWPath) {
+            self.status = path.status
+            self.interfaces = path.availableInterfaces
+                .map { "\($0.name):\(String(describing: $0.type))" }
+                .sorted()
+            self.gateways = path.gateways
+                .map { String(describing: $0) }
+                .sorted()
+            self.isExpensive = path.isExpensive
+            self.isConstrained = path.isConstrained
+            self.supportsIPv4 = path.supportsIPv4
+            self.supportsIPv6 = path.supportsIPv6
+        }
+    }
+
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "com.dialbird.network.path-monitor", qos: .utility)
+    private var monitor: NWPathMonitor?
+    private var hasInitialSignature = false
+    private var lastSignature: PathSignature?
+    private var observers: [UUID: () -> Void] = [:]
+
+    func addObserver(_ handler: @escaping () -> Void) -> UUID {
+        let id = UUID()
+        lock.lock()
+        observers[id] = handler
+        let shouldStart = (monitor == nil)
+        if shouldStart {
+            let newMonitor = NWPathMonitor()
+            newMonitor.pathUpdateHandler = { [weak self] path in
+                self?.handlePathUpdate(path)
+            }
+            monitor = newMonitor
+            lock.unlock()
+            newMonitor.start(queue: queue)
+            return id
+        }
+        lock.unlock()
+        return id
+    }
+
+    func removeObserver(_ id: UUID) {
+        lock.lock()
+        observers.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    private func handlePathUpdate(_ path: NWPath) {
+        let signature = PathSignature(path: path)
+        var callbacks: [() -> Void] = []
+        lock.lock()
+        if !hasInitialSignature {
+            hasInitialSignature = true
+            lastSignature = signature
+            lock.unlock()
+            return
+        }
+        guard signature != lastSignature else {
+            lock.unlock()
+            return
+        }
+        lastSignature = signature
+        callbacks = Array(observers.values)
+        lock.unlock()
+        callbacks.forEach { $0() }
+    }
+}
+
+/// Bounded LRU positive DNS cache with monotonic TTL (default 240 s) and `NWPathMonitor` invalidation.
+/// Keyed by `(normalizedHost, allowPrivateLan)` so a LAN-allowed result never leaks to a public-only lookup.
+final class AppleDnsCache: @unchecked Sendable {
+    static let shared = AppleDnsCache()
+    static let defaultTtlSeconds: TimeInterval = 240.0
+    static let defaultMaxEntries: Int = 256
+
+    private struct CacheKey: Hashable {
+        let normalizedHost: String
+        let allowPrivateLan: Bool
+    }
+
+    private struct CacheEntry {
+        let ips: [String]
+        let expiresAtUptime: TimeInterval
+        var lastUsedSeq: UInt64
+    }
+
+    private let ttlSeconds: TimeInterval
+    private let maxEntries: Int
+    private let now: () -> TimeInterval
+    private let lock = NSLock()
+    private var entries: [CacheKey: CacheEntry] = [:]
+    private var generation: UInt64 = 0
+    private var nextSeq: UInt64 = 0
+    private var pathObserverToken: UUID?
+
+    init(
+        ttlSeconds: TimeInterval = AppleDnsCache.defaultTtlSeconds,
+        maxEntries: Int = AppleDnsCache.defaultMaxEntries,
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        observeNetworkPath: Bool = true
+    ) {
+        self.ttlSeconds = max(0, ttlSeconds)
+        self.maxEntries = max(1, maxEntries)
+        self.now = now
+        if observeNetworkPath {
+            self.pathObserverToken = AppleNetworkPathObserver.shared.addObserver { [weak self] in
+                self?.invalidateAll()
+            }
+        }
+    }
+
+    deinit {
+        if let pathObserverToken {
+            AppleNetworkPathObserver.shared.removeObserver(pathObserverToken)
+        }
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.count
+    }
+
+    func currentGeneration() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
+    }
+
+    func get(host: String, allowPrivateLan: Bool) -> [String]? {
+        guard ttlSeconds > 0 else { return nil }
+        let key = CacheKey(normalizedHost: host, allowPrivateLan: allowPrivateLan)
+        let current = now()
+        lock.lock()
+        defer { lock.unlock() }
+        guard var entry = entries[key] else { return nil }
+        if current >= entry.expiresAtUptime {
+            entries.removeValue(forKey: key)
+            return nil
+        }
+        nextSeq &+= 1
+        entry.lastUsedSeq = nextSeq
+        entries[key] = entry
+        return entry.ips
+    }
+
+    func set(host: String, allowPrivateLan: Bool, ips: [String], expectedGeneration: UInt64) {
+        guard ttlSeconds > 0, !ips.isEmpty else { return }
+        let key = CacheKey(normalizedHost: host, allowPrivateLan: allowPrivateLan)
+        let current = now()
+        lock.lock()
+        defer { lock.unlock() }
+        guard generation == expectedGeneration else { return }
+        if entries[key] == nil && entries.count >= maxEntries {
+            entries = entries.filter { current < $0.value.expiresAtUptime }
+            while entries.count >= maxEntries {
+                guard let eldestKey = entries.min(by: { $0.value.lastUsedSeq < $1.value.lastUsedSeq })?.key else {
+                    break
+                }
+                entries.removeValue(forKey: eldestKey)
+            }
+        }
+        nextSeq &+= 1
+        entries[key] = CacheEntry(
+            ips: ips,
+            expiresAtUptime: current + ttlSeconds,
+            lastUsedSeq: nextSeq
+        )
+    }
+
+    func invalidateAll() {
+        lock.lock()
+        generation &+= 1
+        entries.removeAll()
+        lock.unlock()
+    }
 }
 
 /// Unified host/IP validation, embedded-IPv4 extraction (`::ffff:`, NAT64, 6to4, Teredo, ISATAP),
@@ -421,6 +614,13 @@ enum AppleNetworkAddressPolicy {
             return [bare]
         }
 
+        let lowerBare = bare.lowercased()
+        let cacheHost = lowerBare.hasSuffix(".") ? String(lowerBare.dropLast()) : lowerBare
+        if let cached = AppleDnsCache.shared.get(host: cacheHost, allowPrivateLan: allowPrivateLan) {
+            return cached
+        }
+        let cacheGeneration = AppleDnsCache.shared.currentGeneration()
+
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
@@ -459,7 +659,14 @@ enum AppleNetworkAddressPolicy {
             }
         }
         let ordered = ipv4List + ipv6List
-        return ordered.isEmpty ? nil : ordered
+        guard !ordered.isEmpty else { return nil }
+        AppleDnsCache.shared.set(
+            host: cacheHost,
+            allowPrivateLan: allowPrivateLan,
+            ips: ordered,
+            expectedGeneration: cacheGeneration
+        )
+        return ordered
     }
 }
 

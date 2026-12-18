@@ -33,6 +33,60 @@ internal object MpvOptionsBuilder {
 
     internal const val DEFAULT_SUB_MARGIN_Y = 58
     internal const val DEFAULT_HWDEC_CODECS = "h264,hevc,vp9,av1,mpeg2video"
+    // Match Desktop (LibMpvPlaybackEngine) & Apple (AppleMpvOptionBuilder) to avoid FFmpeg's 5 MB / 5.0 s defaults.
+    internal const val DEFAULT_DEMUXER_PROBESIZE = "1048576"
+    internal const val DEFAULT_DEMUXER_ANALYZE_DURATION = "1.2"
+
+    /**
+     * Structural options that require rebuilding a slot's native `MPVLib` handle when changed.
+     * Matching zaps reuse the warm handle via `loadfile <url> replace`.
+     */
+    internal data class MpvStructuralReuseKey(
+        val vo: String,
+        val hwdec: String,
+        val hwdecCodecs: String,
+        val ao: String,
+        val audioSpdif: String,
+        val audioChannels: String,
+        val audioSamplerate: String,
+        val audioFormat: String,
+        val doviProfile7Mode: DoviProfile7Mode,
+        val cacheOnDisk: Boolean,
+        val demuxerMaxBytes: String,
+        val cacheSecs: String,
+        val demuxerMaxBackBytes: String,
+        val isLive: Boolean,
+        val isMultiView: Boolean,
+        val enableMediaSession: Boolean,
+        val memoryTier: DeviceMemoryTier,
+    )
+
+    internal fun buildStructuralReuseKey(
+        preInitOptions: Map<String, String>,
+        doviProfile7Mode: DoviProfile7Mode,
+        isLive: Boolean,
+        isMultiView: Boolean,
+        enableMediaSession: Boolean,
+        memoryTier: DeviceMemoryTier,
+    ): MpvStructuralReuseKey = MpvStructuralReuseKey(
+        vo = preInitOptions["vo"].orEmpty(),
+        hwdec = preInitOptions["hwdec"].orEmpty(),
+        hwdecCodecs = preInitOptions["hwdec-codecs"].orEmpty(),
+        ao = preInitOptions["ao"].orEmpty(),
+        audioSpdif = preInitOptions["audio-spdif"].orEmpty(),
+        audioChannels = preInitOptions["audio-channels"].orEmpty(),
+        audioSamplerate = preInitOptions["audio-samplerate"].orEmpty(),
+        audioFormat = preInitOptions["audio-format"].orEmpty(),
+        doviProfile7Mode = doviProfile7Mode,
+        cacheOnDisk = preInitOptions["cache-on-disk"] == "yes",
+        demuxerMaxBytes = preInitOptions["demuxer-max-bytes"].orEmpty(),
+        cacheSecs = preInitOptions["cache-secs"].orEmpty(),
+        demuxerMaxBackBytes = preInitOptions["demuxer-max-back-bytes"].orEmpty(),
+        isLive = isLive,
+        isMultiView = isMultiView,
+        enableMediaSession = enableMediaSession,
+        memoryTier = memoryTier,
+    )
 
     internal val RUNTIME_NETWORK_OPTION_KEYS = listOf(
         "user-agent",
@@ -841,10 +895,12 @@ internal object MpvOptionsBuilder {
         opts["sub-margin-y"] = DEFAULT_SUB_MARGIN_Y.toString()
         opts["osd-level"] = "0"
 
-        // Stability guards
+        // Stability & fast-zap probe guards (match Desktop/Apple; avoid FFmpeg 5 MB / 5.0 s defaults)
         opts["audio-fallback-to-null"] = "yes"
         opts["ad-lavc-downmix"] = "no"
         opts["demuxer-mkv-probe-start-time"] = "no"
+        opts["demuxer-lavf-probesize"] = DEFAULT_DEMUXER_PROBESIZE
+        opts["demuxer-lavf-analyzeduration"] = DEFAULT_DEMUXER_ANALYZE_DURATION
         opts["af-defaults"] = "lavrresample:o=[surround_mix_level=1]"
         opts["audio-swresample-o"] = "surround_mix_level=1"
 

@@ -37,6 +37,8 @@ import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -135,13 +137,18 @@ class ProfileController(
     }
 
     suspend fun initialize() {
+        initializeReturningReachable()
+    }
+
+    internal suspend fun initializeReturningReachable(): Boolean {
         mutex.withLock {
             val loadedResult = try {
                 withContext(ioDispatcher) {
                     ensureDefaultAndLoadProfiles()
                 }
             } catch (c: kotlinx.coroutines.CancellationException) {
-                throw c
+                if (!currentCoroutineContext().isActive) throw c
+                null
             } catch (_: Exception) {
                 null
             }
@@ -163,7 +170,7 @@ class ProfileController(
                         )
                     }
                 }
-                return
+                return false
             }
             val loaded = loadedResult
             val savedId = runCatching { prefs.getString(PREF_ACTIVE_PROFILE_ID, UserProfileEntity.DEFAULT_ID) }
@@ -195,9 +202,9 @@ class ProfileController(
                         )
                     }
                 }
-                return
+                return true
             }
-            runCatching { prefs.edit(commit = true) { putActiveProfileCacheMeta(resolvedActive) } }
+            runCatching { persistActiveProfileCacheMetaIfChanged(resolvedActive) }
             val shouldShowPicker = if (firstEvaluation) {
                 loaded.size > 1
             } else {
@@ -215,6 +222,7 @@ class ProfileController(
                     )
                 }
             }
+            return true
         }
     }
 
@@ -333,7 +341,7 @@ class ProfileController(
                 kidsLockGen.incrementAndGet()
                 host.onBeforeProfileSwitchCommitted(prevActive, resolved)
             }
-            prefs.edit(commit = true) { putActiveProfileCacheMeta(resolved) }
+            persistActiveProfileCacheMetaIfChanged(resolved)
             withContext(mainImmediate) {
                 ui.update { cur ->
                     cur.forProfile(resolved).copy(
@@ -499,7 +507,7 @@ class ProfileController(
             }
             kidsLockGen.incrementAndGet()
             host.onBeforeProfileSwitchCommitted(reloadedCurrent, reloadedTarget)
-            prefs.edit(commit = true) { putActiveProfileCacheMeta(reloadedTarget) }
+            persistActiveProfileCacheMetaIfChanged(reloadedTarget)
             withContext(mainImmediate) {
                 ui.update { cur ->
                     cur.forProfile(reloadedTarget).copy(
@@ -668,7 +676,7 @@ class ProfileController(
                 host.onBeforeProfileSwitchCommitted(prevActive, next)
             }
             if (wasActive) {
-                runCatching { prefs.edit(commit = true) { putActiveProfileCacheMeta(next) } }
+                runCatching { persistActiveProfileCacheMetaIfChanged(next) }
             }
             withContext(mainImmediate) {
                 ui.update { cur ->
@@ -884,13 +892,35 @@ class ProfileController(
         ui.update { it.copy(kidsSettingsUnlocked = false) }
     }
 
-    private fun PreferencesEditor.putActiveProfileCacheMeta(profile: UserProfileEntity) {
-        putString(PREF_ACTIVE_PROFILE_ID, profile.id)
-        val restricted = profile.isKidsProfile ||
+    private fun isProfileRestrictedForStartupCache(profile: UserProfileEntity): Boolean =
+        profile.isKidsProfile ||
             !profile.allowedGroupsJson.isNullOrBlank() ||
             !profile.countryFilterJson.isNullOrBlank()
-        putBoolean(StartupCatalogCache.PREF_ACTIVE_PROFILE_RESTRICTED, restricted)
+
+    private fun activeProfileCacheMetaMatches(profile: UserProfileEntity): Boolean {
+        val restricted = isProfileRestrictedForStartupCache(profile)
+        val requiresPin = profile.pinHash.isNotBlank() && !profile.isKidsProfile
+        return prefs.contains(PREF_ACTIVE_PROFILE_ID) &&
+            prefs.getString(PREF_ACTIVE_PROFILE_ID, null) == profile.id &&
+            prefs.contains(StartupCatalogCache.PREF_ACTIVE_PROFILE_RESTRICTED) &&
+            prefs.getBoolean(StartupCatalogCache.PREF_ACTIVE_PROFILE_RESTRICTED, !restricted) == restricted &&
+            prefs.contains(StartupCatalogCache.PREF_ACTIVE_PROFILE_RESTRICTION_ID) &&
+            prefs.getString(StartupCatalogCache.PREF_ACTIVE_PROFILE_RESTRICTION_ID, null) == profile.id &&
+            prefs.contains(PREF_ACTIVE_PROFILE_REQUIRES_PIN) &&
+            prefs.getBoolean(PREF_ACTIVE_PROFILE_REQUIRES_PIN, !requiresPin) == requiresPin
+    }
+
+    private fun persistActiveProfileCacheMetaIfChanged(profile: UserProfileEntity) {
+        if (!activeProfileCacheMetaMatches(profile)) {
+            prefs.edit(commit = true) { putActiveProfileCacheMeta(profile) }
+        }
+    }
+
+    private fun PreferencesEditor.putActiveProfileCacheMeta(profile: UserProfileEntity) {
+        putString(PREF_ACTIVE_PROFILE_ID, profile.id)
+        putBoolean(StartupCatalogCache.PREF_ACTIVE_PROFILE_RESTRICTED, isProfileRestrictedForStartupCache(profile))
         putString(StartupCatalogCache.PREF_ACTIVE_PROFILE_RESTRICTION_ID, profile.id)
+        putBoolean(PREF_ACTIVE_PROFILE_REQUIRES_PIN, profile.pinHash.isNotBlank() && !profile.isKidsProfile)
     }
 
     private suspend fun ensureDefaultAndLoadProfiles(): List<UserProfileEntity> {
@@ -1183,6 +1213,7 @@ class ProfileController(
 
     companion object {
         const val PREF_ACTIVE_PROFILE_ID = "active_profile_id"
+        const val PREF_ACTIVE_PROFILE_REQUIRES_PIN = "startup_cache_profile_requires_pin"
 
         /** D-17: id of the synthetic placeholder active while a PIN-protected restored profile awaits its PIN. */
         const val LOCKED_PROFILE_ID = "__profile_locked__"

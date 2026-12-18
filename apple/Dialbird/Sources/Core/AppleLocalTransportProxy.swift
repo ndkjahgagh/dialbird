@@ -304,8 +304,7 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         let rewritePlaylistUrl: ((URL) -> URL?)?
         let rewriteDashTemplateUrl: ((URL, String) -> String?)?
         weak var task: URLSessionDataTask?
-        var pinnedRoute: ApplePinnedHttpRoute?
-        var ownedSession: URLSession?
+        var pooledSessionLease: AppleOriginBoundAuthProxy.PooledPinnedSessionLease?
         var hopProgress = HopProgress()
         fileprivate var rangeProbe: RangeProbe?
         var expectsPlaylist = false
@@ -430,7 +429,6 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
             return false
         }
         state.task = task
-        policyContexts[task.taskIdentifier] = state.policy
         streamStates[key] = state
         activeStreamsByRoute[state.routeId, default: [:]][ObjectIdentifier(state)] = state
         lock.unlock()
@@ -449,13 +447,12 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         return state.policy.initialTargetIsLan && !state.hopProgress.leftLanZone
     }
 
-    /// Atomically binds a newly created DNS-pinned route, session, and data task to `state` under `lock`.
-    /// Returns `false` if the stream was cancelled concurrently (caller must immediately close/cancel resources).
+    /// Atomically binds a pooled DNS-pinned route/session lease and data task to `state` under `lock`.
+    /// Returns `false` if the stream was cancelled concurrently (caller must immediately cancel task & release lease).
     fileprivate func attachPinnedHop(
         state: StreamTaskState,
         task: URLSessionDataTask,
-        pinnedRoute: ApplePinnedHttpRoute,
-        ownedSession: URLSession
+        pooledSessionLease: AppleOriginBoundAuthProxy.PooledPinnedSessionLease
     ) -> Bool {
         let key = ObjectIdentifier(task)
         lock.lock()
@@ -463,16 +460,12 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
             lock.unlock()
             return false
         }
-        let priorRoute = state.pinnedRoute
-        let priorSession = state.ownedSession
-        state.pinnedRoute = pinnedRoute
-        state.ownedSession = ownedSession
+        let priorLease = state.pooledSessionLease
+        state.pooledSessionLease = pooledSessionLease
         state.task = task
-        policyContexts[task.taskIdentifier] = state.policy
         streamStates[key] = state
         lock.unlock()
-        priorRoute?.close()
-        priorSession?.finishTasksAndInvalidate()
+        priorLease?.release()
         return true
     }
 
@@ -509,7 +502,7 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         } else {
             priorHop = policyHopStates[task.taskIdentifier] ?? HopProgress()
         }
-        let isPinnedSingleHop = (streamState?.pinnedRoute != nil)
+        let isPinnedSingleHop = (streamState?.pooledSessionLease != nil)
         lock.unlock()
 
         if isProbe && registered == nil {
@@ -618,7 +611,7 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         }
 
         // Manual redirect hop following for DNS-pinned production sessions.
-        if state.pinnedRoute != nil,
+        if state.pooledSessionLease != nil,
            [301, 302, 303, 307, 308].contains(httpResp.statusCode),
            let locationRaw = httpResp.value(forHTTPHeaderField: "Location")?.trimmingCharacters(in: .whitespacesAndNewlines),
            !locationRaw.isEmpty {
@@ -654,16 +647,12 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
             state.hopProgress.leftLanZone = eval.nextLeftLanZone
             state.hopProgress.redirectCount += 1
             streamStates.removeValue(forKey: taskKey)
-            policyContexts.removeValue(forKey: dataTask.taskIdentifier)
-            let oldRoute = state.pinnedRoute
-            let oldSession = state.ownedSession
-            state.pinnedRoute = nil
-            state.ownedSession = nil
+            let oldLease = state.pooledSessionLease
+            state.pooledSessionLease = nil
             lock.unlock()
 
             completionHandler(.cancel)
-            oldRoute?.close()
-            oldSession?.finishTasksAndInvalidate()
+            oldLease?.release()
             proxy.launchPinnedHop(state: state, request: sanitizedNext)
             return
         }
@@ -866,14 +855,12 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
             return .cancelled
         }
         streamStates.removeValue(forKey: ObjectIdentifier(dataTask))
-        policyContexts.removeValue(forKey: dataTask.taskIdentifier)
         state.expectsPlaylist = true
         state.prefix = nil
         state.bufferedHttpResponse = nil
         state.playlistBuffer.removeAll(keepingCapacity: false)
         state.task = replacement
         streamStates[ObjectIdentifier(replacement)] = state
-        policyContexts[replacement.taskIdentifier] = state.policy
         lock.unlock()
         replacement.resume()
         return .reloaded
@@ -1025,12 +1012,10 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
                 return
             }
             streamStates.removeValue(forKey: ObjectIdentifier(originalTask))
-            policyContexts.removeValue(forKey: originalTask.taskIdentifier)
             state.expectsPlaylist = true
             state.manifestKind = .hls
             state.task = replacement
             streamStates[ObjectIdentifier(replacement)] = state
-            policyContexts[replacement.taskIdentifier] = state.policy
             lock.unlock()
             probe.disposition(.cancel)
             replacement.resume()
@@ -1069,20 +1054,16 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         let task = state.task
         if let task {
             streamStates.removeValue(forKey: ObjectIdentifier(task))
-            policyContexts.removeValue(forKey: task.taskIdentifier)
         }
-        let route = state.pinnedRoute
-        state.pinnedRoute = nil
-        let owned = state.ownedSession
-        state.ownedSession = nil
+        let lease = state.pooledSessionLease
+        state.pooledSessionLease = nil
         lock.unlock()
 
         state.sendBudget.stop()
         probe?.task?.cancel()
         probe?.disposition(.cancel)
         task?.cancel()
-        route?.close()
-        owned?.invalidateAndCancel()
+        lease?.release()
     }
 
     private func send(_ data: Data, state: StreamTaskState, task: URLSessionDataTask) {
@@ -1112,21 +1093,19 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         let state = streamStates.removeValue(forKey: taskKey)
         if let state {
             untrackStreamStateLocked(state)
+        } else {
+            policyContexts.removeValue(forKey: task.taskIdentifier)
+            policyHopStates.removeValue(forKey: task.taskIdentifier)
         }
-        policyContexts.removeValue(forKey: task.taskIdentifier)
-        policyHopStates.removeValue(forKey: task.taskIdentifier)
         let cancelled = state?.cancelled ?? true
         let probe = state.flatMap { removeRangeProbe(from: $0) }
-        let route = state?.pinnedRoute
-        state?.pinnedRoute = nil
-        let owned = state?.ownedSession
-        state?.ownedSession = nil
+        let lease = state?.pooledSessionLease
+        state?.pooledSessionLease = nil
         lock.unlock()
 
         probe?.task?.cancel()
         probe?.disposition(.cancel)
-        route?.close()
-        owned?.finishTasksAndInvalidate()
+        lease?.release()
 
         guard let state, !cancelled else { return }
         state.sendBudget.stop()
@@ -1211,6 +1190,11 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         Self.sendFinal(nil, to: state.connection)
     }
 
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+        _ = error
+        ownerProxy?.handlePinnedSessionInvalidated(session)
+    }
+
     fileprivate static func sendBadGateway(to connection: NWConnection) {
         sendFinal(Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), to: connection)
     }
@@ -1265,9 +1249,78 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         let customAuthHeaderNames: Set<String>
     }
 
+    private struct PinnedSessionPoolKey: Hashable {
+        let scheme: String
+        let routeKey: ApplePinnedRouteCacheKey
+    }
+
+    fileprivate final class PooledPinnedSessionEntry: @unchecked Sendable {
+        let key: PinnedSessionPoolKey
+        let pinnedRoute: ApplePinnedHttpRoute
+        let session: URLSession
+        var activeLeases: Int = 0
+        var lastUsedUptime: TimeInterval
+        var lastUsedSeq: UInt64
+        var retired: Bool
+
+        init(
+            key: PinnedSessionPoolKey,
+            pinnedRoute: ApplePinnedHttpRoute,
+            session: URLSession,
+            lastUsedUptime: TimeInterval,
+            lastUsedSeq: UInt64,
+            retired: Bool
+        ) {
+            self.key = key
+            self.pinnedRoute = pinnedRoute
+            self.session = session
+            self.lastUsedUptime = lastUsedUptime
+            self.lastUsedSeq = lastUsedSeq
+            self.retired = retired
+        }
+    }
+
+    fileprivate final class PooledPinnedSessionLease: @unchecked Sendable {
+        private weak var owner: AppleOriginBoundAuthProxy?
+        private let entry: PooledPinnedSessionEntry
+        private let lock = NSLock()
+        private var released = false
+
+        var session: URLSession { entry.session }
+
+        init(owner: AppleOriginBoundAuthProxy, entry: PooledPinnedSessionEntry) {
+            self.owner = owner
+            self.entry = entry
+        }
+
+        deinit {
+            release()
+        }
+
+        func release() {
+            lock.lock()
+            guard !released else {
+                lock.unlock()
+                return
+            }
+            released = true
+            let ownerRef = owner
+            lock.unlock()
+            if let ownerRef {
+                ownerRef.releasePooledPinnedSession(entry)
+            } else {
+                entry.session.invalidateAndCancel()
+                entry.pinnedRoute.close()
+            }
+        }
+    }
+
     static let shared = AppleOriginBoundAuthProxy()
     private static let logger = Logger(subsystem: "com.dialbird.app", category: "AppleOriginBoundAuthProxy")
     private static let headerReadTimeoutSec: TimeInterval = 5.0
+    private static let maxPooledPinnedSessions = 16
+    private static let pinnedSessionIdleTtlSeconds: TimeInterval = 60.0
+    private static let maxConcurrentLeasesPerPinnedSession = 8
     /// Matches both quoted (`URI="..."`) and unquoted (`URI=http://...`) attributes case-insensitively.
     private static let hlsUriAttrRegex = try? NSRegularExpression(
         pattern: #"(?i)\bURI\s*=\s*(?:"([^"]*)"|([^,\s]+))"#,
@@ -1298,6 +1351,13 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
     private var port: UInt16 = 0
     private let proxySecret = UUID().uuidString.replacingOccurrences(of: "-", with: "")
     private var routes: [String: RouteEntry] = [:]
+    private let poolLock = NSLock()
+    private let poolPruneQueue = DispatchQueue(label: "com.dialbird.auth.proxy.pool-prune", qos: .utility)
+    private var pinnedSessionPool: [PinnedSessionPoolKey: PooledPinnedSessionEntry] = [:]
+    private var poolGeneration: UInt64 = 0
+    private var poolNextSeq: UInt64 = 0
+    private var poolPruneScheduled = false
+    private var pathObserverToken: UUID?
 
     init(configuration config: URLSessionConfiguration = .ephemeral) {
         let opQueue = OperationQueue()
@@ -1308,6 +1368,8 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
         config.urlCache = nil
+        config.urlCredentialStorage = nil
+        config.httpAdditionalHeaders = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = 30
         self.baseConfig = config
@@ -1316,10 +1378,17 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         self.usesCustomUrlProtocol = !configuredProtocolIds.subtracting(defaultProtocolIds).isEmpty
         self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: opQueue)
         delegate.ownerProxy = self
+        self.pathObserverToken = AppleNetworkPathObserver.shared.addObserver { [weak self] in
+            self?.invalidatePinnedSessionPool()
+        }
     }
 
     deinit {
+        if let pathObserverToken {
+            AppleNetworkPathObserver.shared.removeObserver(pathObserverToken)
+        }
         listener?.cancel()
+        invalidatePinnedSessionPool()
         session.invalidateAndCancel()
     }
 
@@ -2119,39 +2188,248 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
                 approvedIps = resolvedIps
             }
 
-            if let pinnedRoute = ApplePinnedHttpProvider.shared.createRoute(
-                host: origin.host,
-                port: Int32(origin.port),
-                approvedAddressLiterals: Array(approvedIps.prefix(4))
+            if let lease = self.acquirePooledPinnedSession(
+                origin: origin,
+                approvedIps: Array(approvedIps.prefix(4))
             ) {
-                let hopCfg = (self.baseConfig.copy() as? URLSessionConfiguration) ?? .ephemeral
-                hopCfg.httpCookieStorage = nil
-                hopCfg.httpShouldSetCookies = false
-                hopCfg.urlCache = nil
-                hopCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-                if pinnedRoute.configure(configuration: hopCfg) {
-                    let hopSession = URLSession(configuration: hopCfg, delegate: self.delegate, delegateQueue: self.delegateQueue)
-                    let task = hopSession.dataTask(with: request)
-                    guard self.delegate.attachPinnedHop(
-                        state: state,
-                        task: task,
-                        pinnedRoute: pinnedRoute,
-                        ownedSession: hopSession
-                    ) else {
-                        task.cancel()
-                        pinnedRoute.close()
-                        hopSession.invalidateAndCancel()
-                        return
-                    }
-                    task.resume()
+                let task = lease.session.dataTask(with: request)
+                guard self.delegate.attachPinnedHop(
+                    state: state,
+                    task: task,
+                    pooledSessionLease: lease
+                ) else {
+                    task.cancel()
+                    lease.release()
                     return
                 }
-                pinnedRoute.close()
+                task.resume()
+                return
             }
 
             // Fail closed if pinned route cannot be established.
             self.delegate.cancelStream(state)
             AppleOriginBoundRedirectDelegate.sendBadGateway(to: state.connection)
+        }
+    }
+
+    private func acquirePooledPinnedSession(
+        origin: AppleStreamSecurity.NormalizedOrigin,
+        approvedIps: [String]
+    ) -> PooledPinnedSessionLease? {
+        guard let policy = ApplePinnedHttpPolicy(
+            host: origin.host,
+            port: origin.port,
+            approvedAddressLiterals: approvedIps
+        ) else {
+            return nil
+        }
+        let key = PinnedSessionPoolKey(scheme: origin.scheme, routeKey: policy.cacheKey)
+        let current = ProcessInfo.processInfo.systemUptime
+        var toRetire: [PooledPinnedSessionEntry] = []
+        var useOverflow = false
+        let expectedGen: UInt64
+
+        poolLock.lock()
+        pruneIdlePinnedSessionsLocked(nowUptime: current, into: &toRetire)
+        if let existing = pinnedSessionPool[key], !existing.retired {
+            if existing.activeLeases < Self.maxConcurrentLeasesPerPinnedSession {
+                existing.activeLeases += 1
+                poolNextSeq &+= 1
+                existing.lastUsedSeq = poolNextSeq
+                existing.lastUsedUptime = current
+                poolLock.unlock()
+                retireEntries(toRetire, cancelImmediately: false)
+                return PooledPinnedSessionLease(owner: self, entry: existing)
+            }
+            useOverflow = true
+        }
+        expectedGen = poolGeneration
+        poolLock.unlock()
+        retireEntries(toRetire, cancelImmediately: false)
+
+        guard let pinnedRoute = ApplePinnedHttpProvider.shared.createRoute(
+            host: origin.host,
+            port: Int32(origin.port),
+            approvedAddressLiterals: approvedIps
+        ) else {
+            return nil
+        }
+        let hopCfg = (baseConfig.copy() as? URLSessionConfiguration) ?? .ephemeral
+        hopCfg.httpCookieStorage = nil
+        hopCfg.httpShouldSetCookies = false
+        hopCfg.urlCache = nil
+        hopCfg.urlCredentialStorage = nil
+        hopCfg.httpAdditionalHeaders = nil
+        hopCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        guard pinnedRoute.configure(configuration: hopCfg) else {
+            pinnedRoute.close()
+            return nil
+        }
+        let hopSession = URLSession(configuration: hopCfg, delegate: delegate, delegateQueue: delegateQueue)
+        let createdNow = ProcessInfo.processInfo.systemUptime
+        let newEntry = PooledPinnedSessionEntry(
+            key: key,
+            pinnedRoute: pinnedRoute,
+            session: hopSession,
+            lastUsedUptime: createdNow,
+            lastUsedSeq: 0,
+            retired: useOverflow
+        )
+
+        var postCreateRetire: [PooledPinnedSessionEntry] = []
+        poolLock.lock()
+        if useOverflow || poolGeneration != expectedGen {
+            newEntry.retired = true
+            newEntry.activeLeases = 1
+            poolLock.unlock()
+            return PooledPinnedSessionLease(owner: self, entry: newEntry)
+        }
+        if let raced = pinnedSessionPool[key], !raced.retired,
+           raced.activeLeases < Self.maxConcurrentLeasesPerPinnedSession {
+            raced.activeLeases += 1
+            poolNextSeq &+= 1
+            raced.lastUsedSeq = poolNextSeq
+            raced.lastUsedUptime = createdNow
+            poolLock.unlock()
+            hopSession.invalidateAndCancel()
+            pinnedRoute.close()
+            return PooledPinnedSessionLease(owner: self, entry: raced)
+        }
+        if let displaced = pinnedSessionPool.removeValue(forKey: key) {
+            displaced.retired = true
+            if displaced.activeLeases == 0 {
+                postCreateRetire.append(displaced)
+            }
+        }
+        pruneIdlePinnedSessionsLocked(nowUptime: createdNow, into: &postCreateRetire)
+        while pinnedSessionPool.count >= Self.maxPooledPinnedSessions {
+            guard let victimKey = pinnedSessionPool.min(by: { lhs, rhs in
+                let lhsIdle = (lhs.value.activeLeases == 0)
+                let rhsIdle = (rhs.value.activeLeases == 0)
+                if lhsIdle != rhsIdle { return lhsIdle }
+                return lhs.value.lastUsedSeq < rhs.value.lastUsedSeq
+            })?.key, let victim = pinnedSessionPool.removeValue(forKey: victimKey) else {
+                break
+            }
+            victim.retired = true
+            if victim.activeLeases == 0 {
+                postCreateRetire.append(victim)
+            }
+        }
+        poolNextSeq &+= 1
+        newEntry.activeLeases = 1
+        newEntry.lastUsedSeq = poolNextSeq
+        newEntry.lastUsedUptime = createdNow
+        pinnedSessionPool[key] = newEntry
+        schedulePinnedPoolPruneLocked(delay: Self.pinnedSessionIdleTtlSeconds)
+        poolLock.unlock()
+        retireEntries(postCreateRetire, cancelImmediately: false)
+        return PooledPinnedSessionLease(owner: self, entry: newEntry)
+    }
+
+    fileprivate func releasePooledPinnedSession(_ entry: PooledPinnedSessionEntry) {
+        let current = ProcessInfo.processInfo.systemUptime
+        var toRetire: [PooledPinnedSessionEntry] = []
+        poolLock.lock()
+        entry.activeLeases = max(0, entry.activeLeases - 1)
+        poolNextSeq &+= 1
+        entry.lastUsedSeq = poolNextSeq
+        entry.lastUsedUptime = current
+        if entry.activeLeases == 0 && entry.retired {
+            if pinnedSessionPool[entry.key] === entry {
+                pinnedSessionPool.removeValue(forKey: entry.key)
+            }
+            toRetire.append(entry)
+        }
+        pruneIdlePinnedSessionsLocked(nowUptime: current, into: &toRetire)
+        if !pinnedSessionPool.isEmpty {
+            schedulePinnedPoolPruneLocked(delay: Self.pinnedSessionIdleTtlSeconds)
+        }
+        poolLock.unlock()
+        retireEntries(toRetire, cancelImmediately: false)
+    }
+
+    fileprivate func handlePinnedSessionInvalidated(_ invalidatedSession: URLSession) {
+        var toCloseRoute: ApplePinnedHttpRoute? = nil
+        poolLock.lock()
+        if let entry = pinnedSessionPool.values.first(where: { $0.session === invalidatedSession }) {
+            entry.retired = true
+            pinnedSessionPool.removeValue(forKey: entry.key)
+            if entry.activeLeases == 0 {
+                toCloseRoute = entry.pinnedRoute
+            }
+        }
+        poolLock.unlock()
+        toCloseRoute?.close()
+    }
+
+    func invalidatePinnedSessionPool() {
+        var toRetire: [PooledPinnedSessionEntry] = []
+        poolLock.lock()
+        poolGeneration &+= 1
+        for entry in pinnedSessionPool.values {
+            entry.retired = true
+            if entry.activeLeases == 0 {
+                toRetire.append(entry)
+            }
+        }
+        pinnedSessionPool.removeAll()
+        poolLock.unlock()
+        retireEntries(toRetire, cancelImmediately: true)
+    }
+
+    /// Caller must hold `poolLock`.
+    private func pruneIdlePinnedSessionsLocked(nowUptime: TimeInterval, into toRetire: inout [PooledPinnedSessionEntry]) {
+        guard !pinnedSessionPool.isEmpty else { return }
+        var expiredKeys: [PinnedSessionPoolKey] = []
+        for (key, entry) in pinnedSessionPool where entry.activeLeases == 0 {
+            if entry.retired || (nowUptime - entry.lastUsedUptime) >= Self.pinnedSessionIdleTtlSeconds {
+                expiredKeys.append(key)
+            }
+        }
+        for key in expiredKeys {
+            if let removed = pinnedSessionPool.removeValue(forKey: key) {
+                removed.retired = true
+                toRetire.append(removed)
+            }
+        }
+    }
+
+    /// Caller must hold `poolLock`.
+    private func schedulePinnedPoolPruneLocked(delay: TimeInterval) {
+        guard !poolPruneScheduled else { return }
+        poolPruneScheduled = true
+        let clampedDelay = max(1.0, delay)
+        poolPruneQueue.asyncAfter(deadline: .now() + clampedDelay) { [weak self] in
+            self?.runScheduledPinnedPoolPrune()
+        }
+    }
+
+    private func runScheduledPinnedPoolPrune() {
+        let current = ProcessInfo.processInfo.systemUptime
+        var toRetire: [PooledPinnedSessionEntry] = []
+        poolLock.lock()
+        poolPruneScheduled = false
+        pruneIdlePinnedSessionsLocked(nowUptime: current, into: &toRetire)
+        if !pinnedSessionPool.isEmpty {
+            let nextRemaining = pinnedSessionPool.values
+                .filter { $0.activeLeases == 0 }
+                .map { Self.pinnedSessionIdleTtlSeconds - (current - $0.lastUsedUptime) }
+                .min() ?? Self.pinnedSessionIdleTtlSeconds
+            schedulePinnedPoolPruneLocked(delay: nextRemaining)
+        }
+        poolLock.unlock()
+        retireEntries(toRetire, cancelImmediately: false)
+    }
+
+    private func retireEntries(_ entries: [PooledPinnedSessionEntry], cancelImmediately: Bool) {
+        for entry in entries {
+            if cancelImmediately {
+                entry.session.invalidateAndCancel()
+            } else {
+                entry.session.finishTasksAndInvalidate()
+            }
+            entry.pinnedRoute.close()
         }
     }
 

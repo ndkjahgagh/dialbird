@@ -26,6 +26,7 @@ import com.dialbird.app.ui.settings.FeedbackEvents
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -61,7 +62,10 @@ class DialbirdApplication : Application(), Configuration.Provider, SingletonImag
                 store.getSmbDvrConfig()
                 store.getJellyfinConfig()
             }
-            // Keep cache maintenance behind first-tune warmup and isolate failures in either task.
+        }
+        // Defer stale backup export sweep off the cold-start critical path.
+        appInitScope.launch {
+            delay(BACKUP_EXPORT_SWEEP_DELAY_MS)
             runCatching { com.dialbird.app.ui.sweepStaleBackupExports(cacheDir) }
         }
         // Registration involves Binder calls and need not wait for the Keystore.
@@ -149,6 +153,7 @@ class DialbirdApplication : Application(), Configuration.Provider, SingletonImag
     )
 
     companion object {
+        internal const val BACKUP_EXPORT_SWEEP_DELAY_MS = 10_000L
         internal const val TRANSPORT_MASK_UNKNOWN = -1
 
         internal fun extractTransportMask(caps: NetworkCapabilities): Int {

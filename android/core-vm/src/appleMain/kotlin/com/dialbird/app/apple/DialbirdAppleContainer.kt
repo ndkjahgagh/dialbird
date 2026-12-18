@@ -114,6 +114,9 @@ import kotlinx.serialization.json.Json
 import okio.Path.Companion.toPath
 import platform.Foundation.NSApplicationSupportDirectory
 import platform.Foundation.NSFileManager
+import platform.Foundation.NSFileSize
+import platform.Foundation.NSFileType
+import platform.Foundation.NSFileTypeRegular
 import platform.Foundation.NSLocale
 import platform.Foundation.NSNumber
 import platform.Foundation.NSProcessInfo
@@ -1016,11 +1019,14 @@ class AppleStorePlatformHost(
 
     init {
         val defaults = NSUserDefaults.standardUserDefaults
-        for (rawKey in defaults.dictionaryRepresentation().keys) {
-            val k = rawKey as? String ?: continue
-            if (k.startsWith("saved_state_") || k.startsWith("saved_state_list_")) {
-                defaults.removeObjectForKey(k)
+        if (!defaults.boolForKey(LEGACY_SAVED_STATE_PURGED_KEY)) {
+            for (rawKey in defaults.dictionaryRepresentation().keys) {
+                val k = rawKey as? String ?: continue
+                if (k.startsWith("saved_state_") || k.startsWith("saved_state_list_")) {
+                    defaults.removeObjectForKey(k)
+                }
             }
+            defaults.setBool(true, forKey = LEGACY_SAVED_STATE_PURGED_KEY)
         }
     }
 
@@ -1059,9 +1065,12 @@ class AppleStorePlatformHost(
                 deleteFile(startupCatalogFile)
                 return@synchronized null to StartupCacheStats()
             }
-            val raw = readUtf8File(startupCatalogFile) ?: return@synchronized null to StartupCacheStats()
-            val len = raw.encodeToByteArray().size.toLong()
+            val len = fileSizeBytes(startupCatalogFile) ?: return@synchronized null to StartupCacheStats()
             if (len !in 2L..MAX_STARTUP_CACHE_BYTES) {
+                deleteFile(startupCatalogFile)
+                return@synchronized null to StartupCacheStats()
+            }
+            val raw = readUtf8File(startupCatalogFile) ?: run {
                 deleteFile(startupCatalogFile)
                 return@synchronized null to StartupCacheStats()
             }
@@ -1455,6 +1464,14 @@ class AppleStorePlatformHost(
     }
 
     @OptIn(ExperimentalForeignApi::class)
+    private fun fileSizeBytes(path: String): Long? = runCatching {
+        val attrs = NSFileManager.defaultManager.attributesOfItemAtPath(path, error = null)
+            ?: return@runCatching null
+        if (attrs[NSFileType] != NSFileTypeRegular) return@runCatching null
+        (attrs[NSFileSize] as? NSNumber)?.longLongValue
+    }.getOrNull()
+
+    @OptIn(ExperimentalForeignApi::class)
     private fun readUtf8File(path: String): String? = runCatching {
         val fm = NSFileManager.defaultManager
         if (!fm.fileExistsAtPath(path)) return@runCatching null
@@ -1492,6 +1509,7 @@ class AppleStorePlatformHost(
     }
 
     private companion object {
+        const val LEGACY_SAVED_STATE_PURGED_KEY = "dialbird_migration.legacy_saved_state_purged_v1"
         const val MAX_STARTUP_CACHE_BYTES = 4L * 1024L * 1024L
         const val MAX_LRU_ENTRIES = 500
         const val MAX_VERIFIED_DISK_BYTES = 128L * 1024L

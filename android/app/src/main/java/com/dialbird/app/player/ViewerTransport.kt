@@ -1,5 +1,7 @@
 package com.dialbird.app.player
 
+import com.dialbird.app.recording.ProviderQuota
+import com.dialbird.app.recording.StreamCapacity
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
@@ -117,19 +119,99 @@ internal class ViewerTransport(private val account: String) : EventListener() {
             }
         }
 
-        suspend fun awaitHandoff(account: String): Boolean = withTimeoutOrNull(10_000L) {
+        internal fun shouldWaitForSameAccountSettle(
+            accountLimit: Int,
+            accountUsage: Int?,
+        ): Boolean = accountLimit <= 1 || accountUsage == null || accountUsage >= accountLimit
+
+        internal fun shouldWaitForSameAccountDrain(
+            accountLimit: Int,
+            accountUsage: Int?,
+            sameAccountDrainCount: Int,
+        ): Boolean = sameAccountDrainCount > 0 && (
+            accountLimit <= 1 ||
+                accountUsage == null ||
+                (accountUsage + sameAccountDrainCount) > accountLimit
+            )
+
+        internal fun shouldWaitForCrossAccountDrain(
+            totalUsage: Int?,
+            crossAccountDrainCount: Int,
+        ): Boolean = crossAccountDrainCount > 0 && (
+            totalUsage == null ||
+                totalUsage < 0 ||
+                totalUsage >= ProviderQuota.DEVICE_LIMIT ||
+                (totalUsage + crossAccountDrainCount) > ProviderQuota.DEVICE_LIMIT
+            )
+
+        /**
+         * Waits for retiring sockets and settle windows before opening a new stream.
+         *
+         * Defaults to `accountLimit = 1` and `totalUsage = null` so callers without an acquired
+         * lease snapshot stay strictly fail-closed. Callers that already hold a lease in
+         * [StreamCapacity.device] can pass `quota.limit` (and usage snapshots via
+         * [awaitHandoffForQuota]) to skip unnecessary per-account settle sleeps and unrelated
+         * cross-account drain waits when capacity headroom remains, while always honoring
+         * explicit [globalSettleUntilNs].
+         */
+        suspend fun awaitHandoff(
+            account: String,
+            accountLimit: Int = 1,
+            accountUsage: Int? = null,
+            totalUsage: Int? = null,
+        ): Boolean = awaitHandoffInternal(
+            account = account,
+            accountLimit = accountLimit,
+            accountUsageProvider = { accountUsage },
+            totalUsageProvider = { totalUsage },
+        )
+
+        internal suspend fun awaitHandoffForQuota(
+            account: String,
+            accountLimit: Int,
+            accountUsageProvider: () -> Int = { StreamCapacity.device.accountUsage(account) },
+            totalUsageProvider: () -> Int? = { StreamCapacity.device.totalUsage() },
+        ): Boolean = awaitHandoffInternal(
+            account = account,
+            accountLimit = accountLimit,
+            accountUsageProvider = accountUsageProvider,
+            totalUsageProvider = totalUsageProvider,
+        )
+
+        private suspend fun awaitHandoffInternal(
+            account: String,
+            accountLimit: Int,
+            accountUsageProvider: () -> Int?,
+            totalUsageProvider: () -> Int?,
+        ): Boolean = withTimeoutOrNull(10_000L) {
             while (true) {
+                // Read StreamCapacity outside ViewerTransport.lock to avoid lock-order coupling.
+                // Retire/beginExternalDrain precedes lease release, so reads are conservatively >= true usage.
+                val acctUsage = if (accountLimit > 1) accountUsageProvider()?.coerceAtLeast(0) else null
+                val totUsage = totalUsageProvider()
                 val (waiting, settle) = synchronized(lock) {
                     val nowNs = System.nanoTime()
-                    // Fence device-level stream admission across accounts until retired sockets finish draining
-                    // (matching StreamCapacity.DEVICE_LIMIT), while keeping settle windows scoped per account.
-                    val pending = (draining.firstOrNull { it.account == account } ?: draining.firstOrNull())?.closed
-                        ?: (externalDraining.firstOrNull { it.account == account } ?: externalDraining.firstOrNull())?.closed
+                    val sameDraining = draining.firstOrNull { it.account == account }
+                    val sameExternal = externalDraining.firstOrNull { it.account == account }
+                    val sameDrainCount = draining.count { it.account == account } +
+                        externalDraining.count { it.account == account }
+                    val crossDraining = draining.firstOrNull { it.account != account }
+                    val crossExternal = externalDraining.firstOrNull { it.account != account }
+                    val crossDrainCount = draining.count { it.account != account } +
+                        externalDraining.count { it.account != account }
+                    val pending = when {
+                        shouldWaitForSameAccountDrain(accountLimit, acctUsage, sameDrainCount) ->
+                            sameDraining?.closed ?: sameExternal?.closed
+                        shouldWaitForCrossAccountDrain(totUsage, crossDrainCount) ->
+                            crossDraining?.closed ?: crossExternal?.closed
+                        else -> null
+                    }
                     val globalRemNs = globalSettleUntilNs?.let { it - nowNs } ?: 0L
                     if (globalRemNs <= 0L) globalSettleUntilNs = null
                     val acctRemNs = settleUntilByAccountNs[account]?.let { it - nowNs } ?: 0L
                     if (acctRemNs <= 0L) settleUntilByAccountNs.remove(account)
-                    val maxNs = maxOf(globalRemNs, acctRemNs, 0L)
+                    val waitAcctSettle = shouldWaitForSameAccountSettle(accountLimit, acctUsage)
+                    val maxNs = maxOf(globalRemNs, if (waitAcctSettle) acctRemNs else 0L, 0L)
                     val remaining = if (maxNs > 0L) TimeUnit.NANOSECONDS.toMillis(maxNs) + 1L else 0L
                     pending to remaining
                 }

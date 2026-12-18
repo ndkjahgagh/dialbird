@@ -12,6 +12,7 @@ import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.StartupCacheStats
+import com.dialbird.app.data.config.StartupCatalogCache
 import com.dialbird.app.data.config.StartupCatalogSnapshot
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
@@ -449,6 +450,7 @@ class WaveP32A1CoreVmTest {
         }
         val engine = RecordingStubEngine()
         val snap = StartupCatalogSnapshot(
+            version = StartupCatalogCache.CURRENT_VERSION,
             savedAtEpochSec = 1_700_000_000L,
             profileId = "default",
             totalVisibleCount = 1,

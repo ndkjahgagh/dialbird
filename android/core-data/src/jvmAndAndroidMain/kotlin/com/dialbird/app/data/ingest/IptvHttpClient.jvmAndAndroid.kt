@@ -37,10 +37,96 @@ import java.net.Proxy
 import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+internal const val POSITIVE_DNS_TTL_MS = 240_000L
+internal const val SHARED_BASE_POOL_KEEP_ALIVE_MINUTES = 5L
+internal const val MAX_REDIRECT_DRAIN_BYTES = 4_096L
+internal const val REDIRECT_DRAIN_TIMEOUT_MS = 100L
+private const val DOH_PARALLEL_WAIT_TIMEOUT_MS = 3_500L
+
+private val dohQueryExecutor: ExecutorService by lazy {
+    val seq = AtomicInteger(1)
+    ThreadPoolExecutor(
+        4,
+        8,
+        60L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue<Runnable>(64),
+        { runnable ->
+            Thread(runnable, "dialbird-doh-${seq.getAndIncrement()}").apply {
+                isDaemon = true
+            }
+        },
+        ThreadPoolExecutor.CallerRunsPolicy(),
+    ).apply { allowCoreThreadTimeOut(true) }
+}
+
+/**
+ * Drains a small unread redirect body (<= [maxBytes] within [timeoutMs]) before closing [response]
+ * so OkHttp can return HTTP/1.1 keep-alive sockets to the connection pool instead of discarding them.
+ */
+internal fun drainSmallRedirectBodyAndClose(
+    response: Response,
+    maxBytes: Long = MAX_REDIRECT_DRAIN_BYTES,
+    timeoutMs: Long = REDIRECT_DRAIN_TIMEOUT_MS,
+) {
+    val body = response.body
+    if (body == null ||
+        maxBytes <= 0L ||
+        timeoutMs <= 0L ||
+        response.header("Connection").equals("close", ignoreCase = true)
+    ) {
+        runCatching { response.close() }
+        return
+    }
+    val contentLength = body.contentLength()
+    if (contentLength == 0L || contentLength > maxBytes) {
+        runCatching { response.close() }
+        return
+    }
+    val source = body.source()
+    val timeout = source.timeout()
+    val prevTimeoutNanos = timeout.timeoutNanos()
+    val prevHasDeadline = timeout.hasDeadline()
+    val prevDeadlineNanos = if (prevHasDeadline) timeout.deadlineNanoTime() else 0L
+    val drainTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    val drainDeadlineNanos = System.nanoTime() + drainTimeoutNanos
+    try {
+        val effectiveTimeoutNanos = if (prevTimeoutNanos > 0L) minOf(prevTimeoutNanos, drainTimeoutNanos) else drainTimeoutNanos
+        val effectiveDeadlineNanos = if (prevHasDeadline) minOf(prevDeadlineNanos, drainDeadlineNanos) else drainDeadlineNanos
+        timeout.timeout(effectiveTimeoutNanos, TimeUnit.NANOSECONDS)
+        timeout.deadlineNanoTime(effectiveDeadlineNanos)
+        val sink = okio.Buffer()
+        var total = 0L
+        while (total <= maxBytes) {
+            if (System.nanoTime() >= drainDeadlineNanos) break
+            val toRead = (maxBytes + 1L) - total
+            val n = source.read(sink, minOf(toRead, 2_048L))
+            sink.clear()
+            if (n < 0L) break
+            total += n
+        }
+    } catch (_: Throwable) {
+        // Timed out or errored; closing below discards the socket safely.
+    } finally {
+        timeout.timeout(prevTimeoutNanos, TimeUnit.NANOSECONDS)
+        if (prevHasDeadline) {
+            timeout.deadlineNanoTime(prevDeadlineNanos)
+        } else {
+            timeout.clearDeadline()
+        }
+        runCatching { response.close() }
+    }
+}
 
 sealed class ConditionalHttpResult {
     data object NotModified : ConditionalHttpResult()
@@ -582,6 +668,7 @@ actual class IptvHttpClient(
         private val maxNegativeEntries: Int = 256,
         private val dohExecutor: ((Request) -> ByteArray?)? = null,
         private val allowDoh: Boolean = (upstreamDns === Dns.SYSTEM),
+        private val positiveTtlMs: Long = POSITIVE_DNS_TTL_MS,
     ) : Dns {
         private data class Entry(val addresses: List<InetAddress>, val expiresAtMs: Long)
         private val startNanos = System.nanoTime()
@@ -644,7 +731,7 @@ actual class IptvHttpClient(
                     if (oldestKey != null) cache.remove(oldestKey)
                 }
             }
-            cache[cacheKey] = Entry(ordered, now + 90_000L)
+            cache[cacheKey] = Entry(ordered, now + positiveTtlMs)
             return ordered
         }
 
@@ -656,46 +743,79 @@ actual class IptvHttpClient(
 
         private class DohNameNotFound(host: String) : UnknownHostException(host)
 
+        private data class DohRecordResult(
+            val addresses: List<InetAddress>,
+            val isNegative: Boolean,
+        )
+
+        private fun queryDohRecord(
+            provider: DohProvider,
+            accept: String,
+            cleanHost: String,
+            recordType: String,
+        ): DohRecordResult {
+            if (Thread.currentThread().isInterrupted) {
+                return DohRecordResult(emptyList(), false)
+            }
+            val url = PublicDohPolicy.buildDohQueryUrl(provider, cleanHost, recordType)
+            val req = Request.Builder()
+                .url(url)
+                .header("Accept", accept)
+                .header("User-Agent", StreamUrlResolver.DEFAULT_USER_AGENT)
+                .get()
+                .build()
+            return runCatching {
+                val custom = dohExecutor
+                if (custom != null) {
+                    val rawBody = custom(req) ?: return@runCatching DohRecordResult(emptyList(), false)
+                    if (rawBody.size > 65_536) return@runCatching DohRecordResult(emptyList(), false)
+                    val negative = PublicDohPolicy.isNegativeReply(provider, rawBody)
+                    val addrs = PublicDohPolicy.parseDohResponse(provider, rawBody)
+                        .mapNotNull { runCatching { InetAddress.getByAddress(cleanHost, it) }.getOrNull() }
+                    DohRecordResult(addrs, negative)
+                } else {
+                    dohBootstrapClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use DohRecordResult(emptyList(), false)
+                        val bodySource = resp.body?.source() ?: return@use DohRecordResult(emptyList(), false)
+                        if (bodySource.request(65_537L)) return@use DohRecordResult(emptyList(), false)
+                        val body = bodySource.readByteArray()
+                        val negative = PublicDohPolicy.isNegativeReply(provider, body)
+                        val addrs = PublicDohPolicy.parseDohResponse(provider, body)
+                            .mapNotNull { runCatching { InetAddress.getByAddress(cleanHost, it) }.getOrNull() }
+                        DohRecordResult(addrs, negative)
+                    }
+                }
+            }.getOrDefault(DohRecordResult(emptyList(), false))
+        }
+
         private fun resolveViaDohRequired(cleanHost: String): List<InetAddress> {
+            if (Thread.currentThread().isInterrupted) {
+                throw UnknownHostException("DoH lookup interrupted for host: $cleanHost")
+            }
             val provider = PublicDohResolver.currentProvider()
             val accept = PublicDohPolicy.acceptHeaderFor(provider)
-            val resolved = ArrayList<InetAddress>(4)
-            var negativeReplies = 0
-            for (recordType in listOf("A", "AAAA")) {
-                if (Thread.currentThread().isInterrupted) {
-                    throw UnknownHostException("DoH lookup interrupted for host: $cleanHost")
-                }
-                val url = PublicDohPolicy.buildDohQueryUrl(provider, cleanHost, recordType)
-                val req = Request.Builder()
-                    .url(url)
-                    .header("Accept", accept)
-                    .header("User-Agent", StreamUrlResolver.DEFAULT_USER_AGENT)
-                    .get()
-                    .build()
-                val bytes = runCatching {
-                    val custom = dohExecutor
-                    if (custom != null) {
-                        val rawBody = custom(req) ?: return@runCatching null
-                        if (rawBody.size > 65_536) return@runCatching null
-                        if (PublicDohPolicy.isNegativeReply(provider, rawBody)) negativeReplies++
-                        PublicDohPolicy.parseDohResponse(provider, rawBody)
-                    } else {
-                        dohBootstrapClient.newCall(req).execute().use { resp ->
-                            if (!resp.isSuccessful) return@use null
-                            val bodySource = resp.body?.source() ?: return@use null
-                            if (bodySource.request(65_537L)) return@use null
-                            val body = bodySource.readByteArray()
-                            if (PublicDohPolicy.isNegativeReply(provider, body)) negativeReplies++
-                            PublicDohPolicy.parseDohResponse(provider, body)
-                        }
-                    }
-                }.getOrNull() ?: continue
-                for (ipBytes in bytes) {
-                    runCatching { InetAddress.getByAddress(cleanHost, ipBytes) }.getOrNull()?.let(resolved::add)
-                }
+            // Dispatch AAAA concurrently while running A inline so CallerRunsPolicy degrades safely without deadlock.
+            val aaaaFuture = dohQueryExecutor.submit<DohRecordResult> {
+                queryDohRecord(provider, accept, cleanHost, "AAAA")
             }
+            val aResult = queryDohRecord(provider, accept, cleanHost, "A")
+            val aaaaResult = try {
+                aaaaFuture.get(DOH_PARALLEL_WAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                aaaaFuture.cancel(true)
+                Thread.currentThread().interrupt()
+                throw UnknownHostException("DoH lookup interrupted for host: $cleanHost")
+            } catch (_: TimeoutException) {
+                aaaaFuture.cancel(true)
+                DohRecordResult(emptyList(), false)
+            } catch (_: Throwable) {
+                DohRecordResult(emptyList(), false)
+            }
+            val resolved = ArrayList<InetAddress>(aResult.addresses.size + aaaaResult.addresses.size)
+            resolved.addAll(aResult.addresses)
+            resolved.addAll(aaaaResult.addresses)
             if (resolved.isEmpty()) {
-                if (negativeReplies == 2) throw DohNameNotFound(cleanHost)
+                if (aResult.isNegative && aaaaResult.isNegative) throw DohNameNotFound(cleanHost)
                 throw UnknownHostException("DoH lookup failed for host: $cleanHost")
             }
             return resolved
@@ -856,7 +976,7 @@ actual class IptvHttpClient(
                     leftLanZone = true
                 }
 
-                response.close()
+                drainSmallRedirectBodyAndClose(response)
                 val sameOrigin = sameOrigin(currentRequest.url, nextUrl)
                 val downgradeToHttp = (currentRequest.url.isHttps || httpsOrigins.isNotEmpty()) && !nextUrl.isHttps
                 val parsedNext = nextUrl.toString().toParsedHttpUrlOrNull()
@@ -1083,7 +1203,7 @@ actual class IptvHttpClient(
             // Desktop: JDK roots + OS trust store (PlatformTrust); Android keeps its platform default.
             PlatformTrust.applyTo(OkHttpClient.Builder())
                 .proxy(Proxy.NO_PROXY)
-                .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
+                .connectionPool(ConnectionPool(12, SHARED_BASE_POOL_KEEP_ALIVE_MINUTES, TimeUnit.MINUTES))
                 .dns(LanOnlyFilteringDns(sharedDns))
                 .addInterceptor(SafeRedirectAndSsrfInterceptor(sharedDns, defaultAllowPrivateLan = false))
                 .addNetworkInterceptor(SocketZoneGuardInterceptor(defaultAllowPrivateLan = false))

@@ -570,6 +570,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     // Libmpv backend state — per-session coordinator prevents reuse races & main-thread watchdog stalls.
     let mpvSessionQueue = DispatchQueue(label: "com.dialbird.mpv.session")
     var mpvLifecycle: AppleMpvLifecycleCoordinator?
+    var mpvStructuralKey: AppleMpvStructuralKey? = nil
     #if canImport(Libmpv) || canImport(MPVKit)
     let mpvStateLock = NSLock()
     var mpvPaused = false
@@ -671,6 +672,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
 
         stateLock.lock()
         openGeneration &+= 1
+        if openGeneration == 0 { openGeneration = 1 }
         let gen = openGeneration
         let oldLoopback = activeSmbLoopbackUrl
         activeSmbLoopbackUrl = nil
@@ -1460,6 +1462,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     override func currentPositionMs() -> KotlinLong? {
         stateLock.lock()
         let activeBackend = backend
+        let gen = openGeneration
         let playerRef = avPlayer
         let lifecycle = mpvLifecycle
         stateLock.unlock()
@@ -1471,7 +1474,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             return KotlinLong(value: Int64(sec * 1000.0))
         case .mpv:
             #if canImport(Libmpv) || canImport(MPVKit)
-            return lifecycle?.withActiveHandle { mpv -> KotlinLong? in
+            guard let lifecycle, lifecycle.acceptedGenerationMatches(gen) else { return nil }
+            return lifecycle.withActiveHandle { mpv -> KotlinLong? in
                 var sec: Double = 0
                 if mpv_get_property(mpv, "time-pos", MPV_FORMAT_DOUBLE, &sec) >= 0, sec.isFinite {
                     return KotlinLong(value: Int64(sec * 1000.0))
@@ -1489,6 +1493,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     override func durationMs() -> KotlinLong? {
         stateLock.lock()
         let activeBackend = backend
+        let gen = openGeneration
         let playerRef = avPlayer
         let lifecycle = mpvLifecycle
         stateLock.unlock()
@@ -1500,7 +1505,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             return KotlinLong(value: Int64(sec * 1000.0))
         case .mpv:
             #if canImport(Libmpv) || canImport(MPVKit)
-            return lifecycle?.withActiveHandle { mpv -> KotlinLong? in
+            guard let lifecycle, lifecycle.acceptedGenerationMatches(gen) else { return nil }
+            return lifecycle.withActiveHandle { mpv -> KotlinLong? in
                 var sec: Double = 0
                 if mpv_get_property(mpv, "duration", MPV_FORMAT_DOUBLE, &sec) >= 0, sec.isFinite && sec > 0 {
                     return KotlinLong(value: Int64(sec * 1000.0))
@@ -1519,6 +1525,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     override func bufferedPositionMs() -> Int64 {
         stateLock.lock()
         let activeBackend = backend
+        let gen = openGeneration
         let playerRef = avPlayer
         let lifecycle = mpvLifecycle
         stateLock.unlock()
@@ -1529,7 +1536,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             return endSec.isFinite ? Int64(endSec * 1000.0) : 0
         case .mpv:
             #if canImport(Libmpv) || canImport(MPVKit)
-            return lifecycle?.withActiveHandle { mpv -> Int64 in
+            guard let lifecycle, lifecycle.acceptedGenerationMatches(gen) else { return 0 }
+            return lifecycle.withActiveHandle { mpv -> Int64 in
                 // Absolute buffered timestamp in ms matching AVPlayer semantics.
                 var cacheEndSec: Double = 0
                 if mpv_get_property(mpv, "demuxer-cache-time", MPV_FORMAT_DOUBLE, &cacheEndSec) >= 0,
@@ -1556,6 +1564,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     override func currentLiveOffsetMs() -> KotlinLong? {
         stateLock.lock()
         let activeBackend = backend
+        let gen = openGeneration
         let playerRef = avPlayer
         let lifecycle = mpvLifecycle
         stateLock.unlock()
@@ -1569,7 +1578,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             return KotlinLong(value: max(0, Int64((liveEdgeSec - curSec) * 1000.0)))
         case .mpv:
             #if canImport(Libmpv) || canImport(MPVKit)
-            return lifecycle?.withActiveHandle { mpv -> KotlinLong? in
+            guard let lifecycle, lifecycle.acceptedGenerationMatches(gen) else { return nil }
+            return lifecycle.withActiveHandle { mpv -> KotlinLong? in
                 // Compute behind-live-edge offset from `demuxer-cache-state` `seekable-ranges` end minus `time-pos`
                 // rather than forward demuxer buffer size.
                 guard let cacheJson = mpvGetString(mpv, "demuxer-cache-state"),
@@ -1749,7 +1759,11 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     }
 
 
-    func teardownBackends(syncMain: Bool) {
+    func teardownBackends(
+        syncMain: Bool,
+        preserveMpvForReuse: Bool = false,
+        preserveAvPlayerForReuse: Bool = false
+    ) {
         _ = syncMain
         stateLock.lock()
         backend = .none
@@ -1758,11 +1772,22 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let subRoutesToRevoke = activeSubtitleProxyRouteIds
         activeSubtitleProxyRouteIds.removeAll()
         let shouldClearMediaSession = (currentConfig?.enableMediaSession == true && currentConfig?.isMultiView != true)
-        let oldLifecycle = mpvLifecycle
-        mpvLifecycle = nil
-        lastAppliedMpvAspectMode = nil
-        let playerToRelease = avPlayer
-        avPlayer = nil
+        let oldLifecycle: AppleMpvLifecycleCoordinator?
+        if preserveMpvForReuse {
+            oldLifecycle = nil
+        } else {
+            oldLifecycle = mpvLifecycle
+            mpvLifecycle = nil
+            mpvStructuralKey = nil
+            lastAppliedMpvAspectMode = nil
+        }
+        let playerToRelease: AVPlayer?
+        if preserveAvPlayerForReuse {
+            playerToRelease = nil
+        } else {
+            playerToRelease = avPlayer
+            avPlayer = nil
+        }
         let statusObsToInvalidate = statusObserver
         statusObserver = nil
         let presentationSizeObsToInvalidate = presentationSizeObserver
@@ -1779,11 +1804,18 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let renderViewToClear = boundRenderView
         boundRenderView = nil
         #if !os(tvOS)
-        let pipControllerToClear = pipController
-        pipController = nil
-        let pipDelegateToClear = pipDelegate
-        pipDelegate = nil
-        pipActiveFlag = false
+        let pipControllerToClear: AVPictureInPictureController?
+        let pipDelegateToClear: PipStateDelegate?
+        if preserveAvPlayerForReuse {
+            pipControllerToClear = nil
+            pipDelegateToClear = nil
+        } else {
+            pipControllerToClear = pipController
+            pipController = nil
+            pipDelegateToClear = pipDelegate
+            pipDelegate = nil
+            pipActiveFlag = false
+        }
         #endif
         stateLock.unlock()
 
@@ -1792,8 +1824,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         engine?.clearFormatTelemetry(slotId: slotId)
 
         // All AVPlayer, KVO, NotificationCenter, PiP, and UIView/CALayer teardown is confined
-        // asynchronously to the Main Thread using detached local references (never depending on
-        // `[weak self]`, so observers and layers are always cleaned up even during `deinit`).
+        // to the Main Thread using detached local references (never depending on `[weak self]`,
+        // so observers and layers are always cleaned up even during `deinit`).
         Self.runOnMainAsync {
             playerToRelease?.pause()
             playerToRelease?.replaceCurrentItem(with: nil)
@@ -1807,7 +1839,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             if let errorObsToRemove {
                 NotificationCenter.default.removeObserver(errorObsToRemove)
             }
-            if let renderViewToClear,
+            if !preserveAvPlayerForReuse,
+               let renderViewToClear,
                renderViewToClear.avPlayerLayer.player == nil || renderViewToClear.avPlayerLayer.player === playerToRelease {
                 renderViewToClear.avPlayerLayer.player = nil
                 renderViewToClear.avPlayerLayer.isHidden = true
@@ -1829,7 +1862,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
 
         // M149: Keep tvOS preferredDisplayCriteria across zaps; stop(clearItems:)/releaseSlot clear it on exit.
         #if canImport(MediaPlayer)
-        if shouldClearMediaSession {
+        if shouldClearMediaSession && !preserveMpvForReuse && !preserveAvPlayerForReuse {
             Self.runOnMainAsync {
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             }

@@ -111,6 +111,80 @@ internal fun loadInitialWindowBounds(prefs: WindowsPreferencesStore): SavedWindo
 }
 
 /**
+ * Fail-closed holder for DVR companion pairing secret and native agent availability resolved off
+ * the pre-window startup path on [Dispatchers.IO]. Starts unavailable (`null` / `false`) until
+ * off-EDT resolution completes so keyring/vault I/O and agent discovery never stall first frame.
+ */
+internal class DeferredCompanionPairingState(
+    private val isPackaged: Boolean,
+    private val secretLoader: () -> String?,
+    private val commandLoader: () -> Pair<String, List<String>>?,
+    private val onResolved: () -> Unit = {},
+) {
+    internal data class Snapshot(
+        val pairingSecret: String? = null,
+        val dvrAgentAvailable: Boolean = false,
+        val secretResolved: Boolean = false,
+    ) {
+        val isCopyReady: Boolean get() = pairingSecret != null && dvrAgentAvailable
+    }
+
+    private val snapshotRef = AtomicReference(Snapshot())
+    private val commandLock = Any()
+    @Volatile private var commandResolved = false
+    @Volatile private var cachedCommand: Pair<String, List<String>>? = null
+    private val loadInFlight = AtomicBoolean(false)
+
+    val snapshot: Snapshot get() = snapshotRef.get()
+    val companionPairingSecret: String? get() = snapshotRef.get().pairingSecret
+    val dvrAgentAvailable: Boolean get() = snapshotRef.get().dvrAgentAvailable
+    val isCopyReady: Boolean get() = snapshotRef.get().isCopyReady
+
+    /** Resolves and caches the native DVR agent launcher command at most once (safe to call off-EDT). */
+    fun resolveDvrAgentCommand(): Pair<String, List<String>>? {
+        if (commandResolved) return cachedCommand
+        val resolved = commandLoader()
+        synchronized(commandLock) {
+            if (!commandResolved) {
+                cachedCommand = resolved
+                commandResolved = true
+            }
+            return cachedCommand
+        }
+    }
+
+    /**
+     * Resolves pairing secret and native agent availability off-EDT.
+     * Single-flight guarded; if a prior attempt returned a `null` secret (e.g. keyring temporarily
+     * unavailable), a later explicit call (such as enabling DVR) may retry.
+     */
+    fun ensureLoaded(): Snapshot {
+        val current = snapshotRef.get()
+        if (current.secretResolved && current.pairingSecret != null) {
+            return current
+        }
+        if (!loadInFlight.compareAndSet(false, true)) {
+            return snapshotRef.get()
+        }
+        return try {
+            val agentCmd = resolveDvrAgentCommand()
+            val available = isPackaged || agentCmd != null
+            val secret = snapshotRef.get().pairingSecret ?: secretLoader()
+            val next = Snapshot(
+                pairingSecret = secret,
+                dvrAgentAvailable = available,
+                secretResolved = true,
+            )
+            snapshotRef.set(next)
+            onResolved()
+            next
+        } finally {
+            loadInFlight.set(false)
+        }
+    }
+}
+
+/**
  * Composition root for Dialbird Desktop (VP3-DSK-01).
  * Owns single-instance coordination, cross-process sync lease, database/invalidator,
  * stores, engines, OS bridges, and ordered off-EDT shutdown.
@@ -123,8 +197,7 @@ internal class DesktopAppServices(
     val raiseExistingWindowCallback: AtomicReference<(() -> Unit)?>,
     val guiSyncLease: DesktopGuiSyncLease,
     val guiSyncLeaseScope: CoroutineScope,
-    val companionPairingSecret: String?,
-    val dvrAgentAvailable: Boolean,
+    private val companionPairingState: DeferredCompanionPairingState,
     val prefs: WindowsPreferencesStore,
     val appScope: CoroutineScope,
     val rawPlaybackEngine: LibMpvPlaybackEngine,
@@ -144,6 +217,9 @@ internal class DesktopAppServices(
     val startMinimized: Boolean,
     private val closeDatabase: () -> Unit,
 ) {
+    val companionPairingSecret: String? get() = companionPairingState.companionPairingSecret
+    val dvrAgentAvailable: Boolean get() = companionPairingState.dvrAgentAvailable
+    fun isPairingSecretCopyReady(): Boolean = companionPairingState.isCopyReady
     /**
      * Ordered desktop shutdown (VP1-DSK-15):
      * 1. Flush stop reports while store/network are still active.
@@ -280,13 +356,9 @@ internal class DesktopAppServices(
                 },
             )
 
+            // Keep TLS store registration synchronous (pure in-memory, no I/O) and parental store open
+            // synchronous so the fail-closed parental gate is enforced before any window or content renders.
             val tlsStore = WindowsTlsKeyStore(desktopPaths).registerGlobally()
-            val companionPairingSecret: String? = tlsStore.companionPairingSecretOrNull { e ->
-                System.err.println(
-                    "DialbirdDesktop: LAN DVR companion pairing disabled; pairing vault could not be keyed or decrypted " +
-                        "(${e.javaClass.simpleName}). If this persists after the OS keyring is available, remove the paired-clients vault to reset pairing.",
-                )
-            }
             val prefs = WindowsPreferencesStore(paths)
             val parentalPrefs = runCatching { prefs.openParentalStore(paths) }.getOrElse { e ->
                 System.err.println(
@@ -297,12 +369,30 @@ internal class DesktopAppServices(
             val creds = DesktopCredentialStore(desktopPaths)
             val plexSecretStore = WindowsPlexSecretStore(creds)
             val taskScheduler = DesktopDvrSchedulers.forCurrentOs(paths)
-            val dvrAgentCommand = DesktopDvrAgentLauncher.resolveNativeAgentCommand(paths, taskScheduler)
-            val dvrAgentAvailable = paths.isPackaged || dvrAgentCommand != null
+            val trayManagerRef = AtomicReference<DesktopTrayManager?>(null)
+            // Defer pairing vault decrypt/keyring CLI and native DVR agent binary lookup off the pre-window path.
+            val companionPairingState = DeferredCompanionPairingState(
+                isPackaged = paths.isPackaged,
+                secretLoader = {
+                    tlsStore.companionPairingSecretOrNull { e ->
+                        System.err.println(
+                            "DialbirdDesktop: LAN DVR companion pairing disabled; pairing vault could not be keyed or decrypted " +
+                                "(${e.javaClass.simpleName}). If this persists after the OS keyring is available, remove the paired-clients vault to reset pairing.",
+                        )
+                    }
+                },
+                commandLoader = { DesktopDvrAgentLauncher.resolveNativeAgentCommand(paths, taskScheduler) },
+                onResolved = { trayManagerRef.get()?.refreshCopyPairingSecretVisibility() },
+            )
+            val dvrOptedInAtLaunch = ModuleGatingPolicy.isDvrExplicitlyEnabledInPrefs(prefs)
 
             fun startDvrDaemonIfNeeded(dvrEnabled: Boolean) {
                 val result = runCatching {
-                    DesktopDvrAgentLauncher.startDaemonIfNeeded(paths, dvrEnabled, commandResolver = { dvrAgentCommand })
+                    DesktopDvrAgentLauncher.startDaemonIfNeeded(
+                        paths,
+                        dvrEnabled,
+                        commandResolver = { companionPairingState.resolveDvrAgentCommand() },
+                    )
                 }.getOrDefault(DesktopDvrAgentLauncher.DaemonStartResult.FAILED)
                 when (result) {
                     DesktopDvrAgentLauncher.DaemonStartResult.UNAVAILABLE -> System.err.println(
@@ -317,7 +407,7 @@ internal class DesktopAppServices(
 
             // WP-01 / M174 / M182: Register logon recovery / auto-start DVR daemon only after explicit DVR opt-in.
             // Packaged MSIX installs rely on AppxManifest windows.startupTask (removed automatically on uninstall).
-            if (ModuleGatingPolicy.isDvrExplicitlyEnabledInPrefs(prefs)) {
+            if (dvrOptedInAtLaunch) {
                 Thread {
                     if (paths.isPackaged) {
                         if (taskScheduler is WindowsTaskScheduler) {
@@ -390,7 +480,7 @@ internal class DesktopAppServices(
             }
 
             var storePlatformRef: WindowsStorePlatformHost? = null
-            val lastDvrModuleEnabled = AtomicBoolean(ModuleGatingPolicy.isDvrExplicitlyEnabledInPrefs(prefs))
+            val lastDvrModuleEnabled = AtomicBoolean(dvrOptedInAtLaunch)
             val storePlatform = WindowsStorePlatformHost(
                 paths = paths,
                 prefs = prefs,
@@ -403,6 +493,7 @@ internal class DesktopAppServices(
                         }
                     } else if (!wasDvrEnabled) {
                         appScope.launch(Dispatchers.IO) {
+                            companionPairingState.ensureLoaded()
                             if (paths.isPackaged) {
                                 if (taskScheduler is WindowsTaskScheduler) {
                                     taskScheduler.cleanupLegacyLogonRecoveryTasks()
@@ -454,6 +545,12 @@ internal class DesktopAppServices(
                 isSportsModuleEnabled = { storeRef?.uiState?.value?.enabledModules?.effectiveSports != false },
             )
             val trayManager = DesktopTrayManager(prefs = prefs)
+            trayManagerRef.set(trayManager)
+            if (dvrOptedInAtLaunch) {
+                appScope.launch(Dispatchers.IO) {
+                    companionPairingState.ensureLoaded()
+                }
+            }
             val parentalControls = ParentalControls(
                 prefs = parentalPrefs,
                 elapsed = storePlatform::elapsedRealtimeMs,
@@ -600,8 +697,7 @@ internal class DesktopAppServices(
                 raiseExistingWindowCallback = raiseExistingWindowCallback,
                 guiSyncLease = guiSyncLease,
                 guiSyncLeaseScope = guiSyncLeaseScope,
-                companionPairingSecret = companionPairingSecret,
-                dvrAgentAvailable = dvrAgentAvailable,
+                companionPairingState = companionPairingState,
                 prefs = prefs,
                 appScope = appScope,
                 rawPlaybackEngine = rawPlaybackEngine,

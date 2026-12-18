@@ -2,6 +2,7 @@ package com.dialbird.app.player
 
 import android.app.ActivityManager
 import android.content.Context
+import android.os.Process
 import java.io.File
 
 object DeviceProfile {
@@ -39,12 +40,30 @@ object DeviceProfile {
 
     /** SQLite `PRAGMA cache_size` value (negative = KiB, 0 = keep SQLite default). */
     fun sqliteCacheSizeKb(tier: DeviceMemoryTier): Int = when (tier) {
-        DeviceMemoryTier.LOW -> 0
-        DeviceMemoryTier.STANDARD -> -8_000
-        DeviceMemoryTier.HIGH -> -16_000
+        DeviceMemoryTier.LOW -> -4_000
+        DeviceMemoryTier.STANDARD -> -16_000
+        DeviceMemoryTier.HIGH -> -32_000
     }
 
     fun sqliteCacheSizeKb(context: Context): Int = sqliteCacheSizeKb(tier(context))
+
+    /**
+     * SQLite `PRAGMA mmap_size` value in bytes.
+     * Skips mmap (`0L`) on 32-bit processes (e.g. `armeabi-v7a`) where virtual address space is tight.
+     */
+    fun sqliteMmapSizeBytes(
+        tier: DeviceMemoryTier,
+        is64BitProcess: Boolean = Process.is64Bit(),
+    ): Long {
+        if (!is64BitProcess) return 0L
+        return when (tier) {
+            DeviceMemoryTier.LOW -> 0L
+            DeviceMemoryTier.STANDARD -> 67_108_864L // 64 MiB
+            DeviceMemoryTier.HIGH -> 134_217_728L // 128 MiB
+        }
+    }
+
+    fun sqliteMmapSizeBytes(context: Context): Long = sqliteMmapSizeBytes(tier(context))
 
     /** Coil RAM cache cap: 10% of `Runtime.maxMemory()`, clamped to tier cap and >= 8 MiB. */
     fun coilMemoryCacheBytes(

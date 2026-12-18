@@ -21,6 +21,7 @@ import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StartupCacheStats
+import com.dialbird.app.data.config.StartupCatalogCache
 import com.dialbird.app.data.config.StartupCatalogSnapshot
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.SyncedUxSettings
@@ -484,6 +485,7 @@ class V340RemediationCoreVmTest {
             }
 
             val mismatchedSnapshot = StartupCatalogSnapshot(
+                version = StartupCatalogCache.CURRENT_VERSION,
                 savedAtEpochSec = 1_700_000_000L,
                 totalVisibleCount = 1,
                 sources = listOf(
@@ -583,6 +585,7 @@ class V340RemediationCoreVmTest {
                 ),
             )
             val kidsSnap = StartupCatalogSnapshot(
+                version = StartupCatalogCache.CURRENT_VERSION,
                 savedAtEpochSec = 1_700_000_000L,
                 totalVisibleCount = 1,
                 sources = listOf(
@@ -649,6 +652,7 @@ class V340RemediationCoreVmTest {
                 putBoolean("onboarding_completed", true)
             }
             val matchingSnap = StartupCatalogSnapshot(
+                version = StartupCatalogCache.CURRENT_VERSION,
                 savedAtEpochSec = 1_700_000_000L,
                 totalVisibleCount = 1,
                 sources = listOf(

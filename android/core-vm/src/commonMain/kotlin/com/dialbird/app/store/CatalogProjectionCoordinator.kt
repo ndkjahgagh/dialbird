@@ -246,7 +246,7 @@ internal class CatalogProjectionCoordinator(
         }
     }
 
-    suspend fun loadStartupCatalogCacheNow() {
+    suspend fun loadStartupCatalogCacheNow(allowAutoResume: Boolean = true) {
         val stSnap = store.uiStateHolder.value
         if (!stSnap.enabledModules.iptvLive) return
         // PAR-01: behind the locked placeholder the cache is neither shown nor deleted (it belongs to the
@@ -329,7 +329,7 @@ internal class CatalogProjectionCoordinator(
                         )
                         // P38: Auto-resume the last tuned channel directly from startup cache without
                         // waiting for the full 5k-40k Room catalog projection.
-                        if (cachedChannels.isNotEmpty()) {
+                        if (allowAutoResume && cachedChannels.isNotEmpty()) {
                             store.deepLinks.maybeAutoResumeLastChannel(cachedChannels)
                         }
                     }

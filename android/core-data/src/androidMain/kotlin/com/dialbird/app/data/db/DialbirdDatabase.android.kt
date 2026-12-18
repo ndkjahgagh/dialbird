@@ -11,6 +11,7 @@ actual open class DialbirdDatabaseCompanionBase {
     fun applyPerformancePragmasAndScopedFtsTriggers(
         db: SupportSQLiteDatabase,
         cacheSizeKb: Int,
+        mmapSizeBytes: Long = 0L,
     ) {
         DialbirdDatabase.applyPerformancePragmasAndScopedFtsTriggersImpl(
             cacheSizeKb = cacheSizeKb,
@@ -37,6 +38,9 @@ actual open class DialbirdDatabaseCompanionBase {
                 }
             },
         )
+        if (mmapSizeBytes > 0L) {
+            runCatching { db.query("PRAGMA mmap_size = $mmapSizeBytes").use { it.moveToFirst() } }
+        }
     }
 
     @Volatile
@@ -58,6 +62,7 @@ actual open class DialbirdDatabaseCompanionBase {
                         applyPerformancePragmasAndScopedFtsTriggers(
                             db = db,
                             cacheSizeKb = DeviceProfile.sqliteCacheSizeKb(appCtx),
+                            mmapSizeBytes = DeviceProfile.sqliteMmapSizeBytes(appCtx),
                         )
                     }
                 })

@@ -18,6 +18,8 @@ HSPLcom/dialbird/app/ui/vod/PlexLibraryViewsKt;->PlexLibraryBody(**)**
 HSPLcom/dialbird/app/ui/vod/PlexLibraryViewsKt;->PlexLibraryProfileAction(**)**
 HSPLcom/dialbird/app/vm/**;->**(**)**
 Lcom/dialbird/app/vm/**;
+HSPLcom/dialbird/app/store/**;->**(**)**
+Lcom/dialbird/app/store/**;
 
 # Startup catalog, configuration, credentials, and URL safety
 HSPLcom/dialbird/app/data/config/StartupCatalogCache;->**(**)**
@@ -42,6 +44,8 @@ Lcom/dialbird/app/data/mapping/SmartChannelMapper;
 # Room database, entities, and sync gate
 HSPLcom/dialbird/app/data/db/DialbirdDatabase;->**(**)**
 Lcom/dialbird/app/data/db/DialbirdDatabase;
+HSPLcom/dialbird/app/data/db/*_Impl;->**(**)**
+Lcom/dialbird/app/data/db/*_Impl;
 Lcom/dialbird/app/data/db/ChannelEntity;
 Lcom/dialbird/app/data/db/EpgProgramEntity;
 Lcom/dialbird/app/data/db/PlaylistSourceEntity;
@@ -49,6 +53,12 @@ HSPLcom/dialbird/app/data/ingest/IptvHttpClient;->**(**)**
 Lcom/dialbird/app/data/ingest/IptvHttpClient;
 HSPLcom/dialbird/app/data/sync/PlaybackActivityGate;->**(**)**
 Lcom/dialbird/app/data/sync/PlaybackActivityGate;
+
+# Networking & serialization hot paths
+HSPLokhttp3/**;->**(**)**
+Lokhttp3/**;
+HSPLkotlinx/serialization/**;->**(**)**
+Lkotlinx/serialization/**;
 
 # Guide summary and EPG selection hot paths
 HSPLcom/dialbird/app/sports/GuideSummaryCache;->**(**)**
@@ -67,6 +77,14 @@ HSPLcom/dialbird/app/player/DynamicAdaptiveLoadControl;->**(**)**
 Lcom/dialbird/app/player/DynamicAdaptiveLoadControl;
 HSPLcom/dialbird/app/player/IptvPlayerPool;->**(**)**
 Lcom/dialbird/app/player/IptvPlayerPool;
+HSPLcom/dialbird/app/player/DialbirdMediaSourceFactory;->**(**)**
+Lcom/dialbird/app/player/DialbirdMediaSourceFactory;
+HSPLcom/dialbird/app/player/AndroidDualPlaybackEngine;->**(**)**
+Lcom/dialbird/app/player/AndroidDualPlaybackEngine;
+HSPLcom/dialbird/app/player/AndroidMedia3PlaybackEngine;->**(**)**
+Lcom/dialbird/app/player/AndroidMedia3PlaybackEngine;
+HSPLcom/dialbird/app/player/ViewerTransport;->**(**)**
+Lcom/dialbird/app/player/ViewerTransport;
 HSPLcom/dialbird/app/player/VodReplayCache;->**(**)**
 Lcom/dialbird/app/player/VodReplayCache;
 

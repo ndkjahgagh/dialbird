@@ -5,8 +5,6 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
-import kotlinx.serialization.EncodeDefault
-import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -84,11 +82,9 @@ data class CachedProgramSummary(
     val catchupId: String = "",
 )
 
-@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class StartupCatalogSnapshot(
-    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
-    val version: Int = StartupCatalogCache.CURRENT_VERSION,
+    val version: Int,
     val savedAtEpochSec: Long,
     val totalVisibleCount: Int,
     val sources: List<CachedSourceSummary>,
@@ -119,6 +115,12 @@ data class StartupCacheStats(
  */
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 expect open class StartupCatalogCacheBase()
+
+internal expect fun decodeStartupCatalogSnapshot(
+    json: Json,
+    file: Path,
+    fs: FileSystem,
+): StartupCatalogSnapshot?
 
 object StartupCatalogCache : StartupCatalogCacheBase() {
     const val CURRENT_VERSION = 1
@@ -385,17 +387,15 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
         return out
     }
 
-    @Serializable
-    private data class SnapshotVersionHeader(val version: Int = -1)
-
     fun encode(snapshot: StartupCatalogSnapshot): String = json.encodeToString(snapshot)
 
     fun decode(raw: String): StartupCatalogSnapshot? = runCatching {
-        val header = json.decodeFromString<SnapshotVersionHeader>(raw)
-        if (header.version != CURRENT_VERSION) return@runCatching null
-        val decoded = json.decodeFromString<StartupCatalogSnapshot>(raw)
+        val decoded = json.decodeFromString(StartupCatalogSnapshot.serializer(), raw)
         if (decoded.version == CURRENT_VERSION) decoded else null
     }.getOrNull()
+
+    private fun decodeFromFile(file: Path, fs: FileSystem): StartupCatalogSnapshot? =
+        decodeStartupCatalogSnapshot(json, file, fs)?.takeIf { it.version == CURRENT_VERSION }
 
         fun savePath(
         enabled: Boolean,
@@ -482,7 +482,7 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
             deleteFilesLocked(file, fs)
             return null to StartupCacheStats()
         }
-        val snap = runCatching { fs.read(file) { readUtf8() } }.getOrNull()?.let(::decode)
+        val snap = decodeFromFile(file, fs)
         if (snap == null) {
             deleteFilesLocked(file, fs)
             return null to StartupCacheStats()
@@ -509,7 +509,7 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
         if (len !in 2L..MAX_CACHE_BYTES) {
             return StartupCacheStats(exists = true, sizeBytes = len)
         }
-        val snap = runCatching { fs.read(file) { readUtf8() } }.getOrNull()?.let(::decode)
+        val snap = decodeFromFile(file, fs)
         StartupCacheStats(
             exists = true,
             sizeBytes = len,

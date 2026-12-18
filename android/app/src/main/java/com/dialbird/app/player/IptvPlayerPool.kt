@@ -1932,7 +1932,7 @@ class IptvPlayerPool(
         }
         slot.player.playWhenReady = playWhenReady
         slot.portalJob = poolScope.launch {
-            if (quota != null && !ViewerTransport.awaitHandoff(quota.account)) {
+            if (quota != null && !ViewerTransport.awaitHandoffForQuota(quota.account, quota.limit)) {
                 StreamCapacity.device.release(slot)
                 slot.player.playWhenReady = false
                 slot.portalJob = null
@@ -2900,7 +2900,7 @@ class IptvPlayerPool(
                 name.startsWith("c2.ffmpeg.", ignoreCase = true)
 
         fun hasSoftwareVideoDecoder(): Boolean = runCatching {
-            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            val list = DeviceMediaCapabilities.getCodecInfos()
             list.any { info ->
                 !info.isEncoder &&
                     info.supportedTypes.any { it.startsWith("video/", ignoreCase = true) } &&

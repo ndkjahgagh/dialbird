@@ -1,7 +1,23 @@
 package com.dialbird.app.data.config
 
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
+import okio.FileSystem
+import okio.Path
 import okio.Path.Companion.toOkioPath
 import java.io.File
+
+@OptIn(ExperimentalSerializationApi::class)
+internal actual fun decodeStartupCatalogSnapshot(
+    json: Json,
+    file: Path,
+    fs: FileSystem,
+): StartupCatalogSnapshot? = runCatching {
+    fs.read(file) {
+        json.decodeFromStream(StartupCatalogSnapshot.serializer(), inputStream())
+    }
+}.getOrNull()
 
 fun StartupCatalogCache.save(
     enabled: Boolean,

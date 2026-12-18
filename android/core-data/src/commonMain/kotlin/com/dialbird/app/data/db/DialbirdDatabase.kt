@@ -455,6 +455,24 @@ abstract class DialbirdDatabase : RoomDatabase() {
                 "VALUES (NEW.`rowid`, NEW.`title`, NEW.`subtitle`, NEW.`description`, NEW.`category`); END",
         )
 
+        internal fun buildSqliteConnectionPragmas(
+            cacheSizeKb: Int,
+            mmapSizeBytes: Long = 0L,
+            busyTimeoutMs: Int = 10_000,
+        ): List<String> = buildList {
+            if (busyTimeoutMs > 0) add("PRAGMA busy_timeout = $busyTimeoutMs")
+            add("PRAGMA synchronous = NORMAL")
+            add("PRAGMA temp_store = MEMORY")
+            if (cacheSizeKb != 0) {
+                // SQLite treats negative cache_size as KiB and positive as 4 KiB pages; always enforce KiB semantics (P1-47).
+                val kibValue = -kotlin.math.abs(cacheSizeKb.toLong()).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                add("PRAGMA cache_size = $kibValue")
+            }
+            if (mmapSizeBytes > 0L) {
+                add("PRAGMA mmap_size = $mmapSizeBytes")
+            }
+        }
+
         fun applyPerformancePragmasAndScopedFtsTriggers(
             connection: SQLiteConnection,
             cacheSizeKb: Int,

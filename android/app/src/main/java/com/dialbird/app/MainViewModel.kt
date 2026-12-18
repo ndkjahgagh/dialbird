@@ -35,6 +35,7 @@ import com.dialbird.app.i18n.AndroidStrings
 import com.dialbird.app.player.AndroidDualPlaybackEngine
 import com.dialbird.app.player.AndroidMedia3PlaybackEngine
 import com.dialbird.app.player.AndroidMpvPlaybackEngine
+import com.dialbird.app.player.LazyMpvPlaybackEngineProxy
 import com.dialbird.app.player.AssOverlayController
 import com.dialbird.app.player.ExternalPlayerLauncher
 import com.dialbird.app.player.IptvPlayerPool
@@ -107,9 +108,13 @@ class MainViewModel(
         androidPrefs.getBoolean(CustomSeedImporter.PREF_SEED_RECOVERY_PENDING, false)
     val playerPool = IptvPlayerPool(app)
     val media3PlaybackEngine = AndroidMedia3PlaybackEngine(playerPool)
-    val mpvPlaybackEngine = AndroidMpvPlaybackEngine(app)
+    // Construct libmpv engine lazily so cold startup pays zero cost unless a stream routes/falls back to libmpv.
+    val mpvPlaybackEngine: AndroidMpvPlaybackEngine by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AndroidMpvPlaybackEngine(app)
+    }
+    private val lazyMpvProxy = LazyMpvPlaybackEngineProxy(factory = { mpvPlaybackEngine })
     val assOverlayController = AssOverlayController()
-    val playbackEngine = AndroidDualPlaybackEngine(media3PlaybackEngine, mpvPlaybackEngine)
+    val playbackEngine = AndroidDualPlaybackEngine(media3PlaybackEngine, lazyMpvProxy)
     private val androidStrings = AndroidStrings(app)
     private lateinit var androidCastBridge: AndroidCastBridge
 

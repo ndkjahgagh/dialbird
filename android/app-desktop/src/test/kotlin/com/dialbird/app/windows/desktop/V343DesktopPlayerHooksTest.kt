@@ -85,6 +85,7 @@ class V343DesktopPlayerHooksTest {
     }
 
     private fun snapshot() = StartupCatalogSnapshot(
+        version = StartupCatalogCache.CURRENT_VERSION,
         savedAtEpochSec = 1_700_000_000L,
         totalVisibleCount = 1,
         sources = listOf(CachedSourceSummary(id = "s1", name = "Home", sourceType = "M3U_PLAYLIST", classificationMode = "AUTO")),

@@ -2,10 +2,114 @@ import DialbirdCore
 import Foundation
 import Network
 
+struct ApplePinnedRouteCacheKey: Hashable {
+    let host: String
+    let port: UInt16
+    let approvedIPv4: Set<Data>
+    let approvedIPv6: Set<Data>
+}
+
 /// The URL loading system retains the origin URL and performs system TLS validation.
 /// This proxy is limited to a single validated origin and connects only to numeric endpoints.
+/// Routes are pooled by `(origin, approvedIpSet)` with bounded LRU, idle TTL, and `NWPathMonitor` invalidation.
 final class ApplePinnedHttpProvider: NSObject, ApplePinnedHttpRouteProvider, @unchecked Sendable {
     static let shared = ApplePinnedHttpProvider()
+    static let defaultMaxPooledRoutes = 16
+    static let defaultIdleTtlSeconds: TimeInterval = 60.0
+    static let defaultMaxConcurrentLeasesPerRoute = 8
+
+    fileprivate final class PooledRouteEntry: @unchecked Sendable {
+        let key: ApplePinnedRouteCacheKey
+        let socketRoute: ApplePinnedHttpSocketRoute
+        var activeLeases: Int = 0
+        var lastUsedUptime: TimeInterval
+        var lastUsedSeq: UInt64
+        var retired: Bool
+
+        init(
+            key: ApplePinnedRouteCacheKey,
+            socketRoute: ApplePinnedHttpSocketRoute,
+            lastUsedUptime: TimeInterval,
+            lastUsedSeq: UInt64,
+            retired: Bool
+        ) {
+            self.key = key
+            self.socketRoute = socketRoute
+            self.lastUsedUptime = lastUsedUptime
+            self.lastUsedSeq = lastUsedSeq
+            self.retired = retired
+        }
+    }
+
+    private final class WeakRouteEntryBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private weak var value: PooledRouteEntry?
+
+        func set(_ entry: PooledRouteEntry) {
+            lock.lock()
+            value = entry
+            lock.unlock()
+        }
+
+        func get() -> PooledRouteEntry? {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+    }
+
+    private let maxPooledRoutes: Int
+    private let idleTtlSeconds: TimeInterval
+    private let maxConcurrentLeasesPerRoute: Int
+    private let now: () -> TimeInterval
+    private let lock = NSLock()
+    private let pruneQueue = DispatchQueue(label: "com.dialbird.http.pinned-pool.prune", qos: .utility)
+    private var pool: [ApplePinnedRouteCacheKey: PooledRouteEntry] = [:]
+    private var generation: UInt64 = 0
+    private var nextSeq: UInt64 = 0
+    private var pruneScheduled = false
+    private var pathObserverToken: UUID?
+
+    override convenience init() {
+        self.init(
+            maxPooledRoutes: Self.defaultMaxPooledRoutes,
+            idleTtlSeconds: Self.defaultIdleTtlSeconds,
+            maxConcurrentLeasesPerRoute: Self.defaultMaxConcurrentLeasesPerRoute,
+            observeNetworkPath: true
+        )
+    }
+
+    init(
+        maxPooledRoutes: Int,
+        idleTtlSeconds: TimeInterval,
+        maxConcurrentLeasesPerRoute: Int = ApplePinnedHttpProvider.defaultMaxConcurrentLeasesPerRoute,
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        observeNetworkPath: Bool = true
+    ) {
+        self.maxPooledRoutes = max(1, maxPooledRoutes)
+        self.idleTtlSeconds = max(0, idleTtlSeconds)
+        self.maxConcurrentLeasesPerRoute = max(1, maxConcurrentLeasesPerRoute)
+        self.now = now
+        super.init()
+        if observeNetworkPath {
+            self.pathObserverToken = AppleNetworkPathObserver.shared.addObserver { [weak self] in
+                self?.invalidateAll()
+            }
+        }
+    }
+
+    deinit {
+        if let pathObserverToken {
+            AppleNetworkPathObserver.shared.removeObserver(pathObserverToken)
+        }
+        invalidateAll()
+    }
+
+    var pooledRouteCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return pool.count
+    }
 
     func createRoute(host: String, port: Int32, approvedAddressLiterals: [String]) -> ApplePinnedHttpRoute? {
         guard let policy = ApplePinnedHttpPolicy(
@@ -13,7 +117,228 @@ final class ApplePinnedHttpProvider: NSObject, ApplePinnedHttpRouteProvider, @un
             port: Int(port),
             approvedAddressLiterals: approvedAddressLiterals
         ) else { return nil }
-        return ApplePinnedHttpSocketRoute(policy: policy)
+        let key = policy.cacheKey
+        let current = now()
+        var toClose: [ApplePinnedHttpSocketRoute] = []
+        var useOverflow = false
+        let expectedGen: UInt64
+
+        lock.lock()
+        pruneIdleLocked(nowUptime: current, into: &toClose)
+        if let existing = pool[key], !existing.retired, existing.socketRoute.isUsable {
+            if existing.activeLeases < maxConcurrentLeasesPerRoute {
+                existing.activeLeases += 1
+                nextSeq &+= 1
+                existing.lastUsedSeq = nextSeq
+                existing.lastUsedUptime = current
+                lock.unlock()
+                toClose.forEach { $0.close() }
+                return ApplePinnedHttpRouteLease(provider: self, entry: existing)
+            }
+            useOverflow = true
+        }
+        expectedGen = generation
+        lock.unlock()
+        toClose.forEach { $0.close() }
+
+        let entryBox = WeakRouteEntryBox()
+        guard let socketRoute = ApplePinnedHttpSocketRoute(policy: policy, onInvalidated: { [weak self, entryBox] in
+            guard let self, let entry = entryBox.get() else { return }
+            self.retireEntry(entry)
+        }) else {
+            return nil
+        }
+        let createdNow = now()
+        let newEntry = PooledRouteEntry(
+            key: key,
+            socketRoute: socketRoute,
+            lastUsedUptime: createdNow,
+            lastUsedSeq: 0,
+            retired: useOverflow
+        )
+        entryBox.set(newEntry)
+
+        var postCreateClose: [ApplePinnedHttpSocketRoute] = []
+        lock.lock()
+        if useOverflow || generation != expectedGen || !socketRoute.isUsable || idleTtlSeconds <= 0 {
+            newEntry.retired = true
+            newEntry.activeLeases = 1
+            lock.unlock()
+            return ApplePinnedHttpRouteLease(provider: self, entry: newEntry)
+        }
+        if let raced = pool[key], !raced.retired, raced.socketRoute.isUsable,
+           raced.activeLeases < maxConcurrentLeasesPerRoute {
+            raced.activeLeases += 1
+            nextSeq &+= 1
+            raced.lastUsedSeq = nextSeq
+            raced.lastUsedUptime = createdNow
+            lock.unlock()
+            socketRoute.close()
+            return ApplePinnedHttpRouteLease(provider: self, entry: raced)
+        }
+        if let displaced = pool.removeValue(forKey: key) {
+            displaced.retired = true
+            if displaced.activeLeases == 0 {
+                postCreateClose.append(displaced.socketRoute)
+            }
+        }
+        pruneIdleLocked(nowUptime: createdNow, into: &postCreateClose)
+        while pool.count >= maxPooledRoutes {
+            guard let victimKey = pool.min(by: { lhs, rhs in
+                let lhsIdle = (lhs.value.activeLeases == 0)
+                let rhsIdle = (rhs.value.activeLeases == 0)
+                if lhsIdle != rhsIdle { return lhsIdle }
+                return lhs.value.lastUsedSeq < rhs.value.lastUsedSeq
+            })?.key, let victim = pool.removeValue(forKey: victimKey) else {
+                break
+            }
+            victim.retired = true
+            if victim.activeLeases == 0 {
+                postCreateClose.append(victim.socketRoute)
+            }
+        }
+        nextSeq &+= 1
+        newEntry.activeLeases = 1
+        newEntry.lastUsedSeq = nextSeq
+        newEntry.lastUsedUptime = createdNow
+        pool[key] = newEntry
+        schedulePruneLocked(delay: idleTtlSeconds)
+        lock.unlock()
+        postCreateClose.forEach { $0.close() }
+        return ApplePinnedHttpRouteLease(provider: self, entry: newEntry)
+    }
+
+    func invalidateAll() {
+        var toClose: [ApplePinnedHttpSocketRoute] = []
+        lock.lock()
+        generation &+= 1
+        for entry in pool.values {
+            entry.retired = true
+            if entry.activeLeases == 0 {
+                toClose.append(entry.socketRoute)
+            }
+        }
+        pool.removeAll()
+        lock.unlock()
+        toClose.forEach { $0.close() }
+    }
+
+    fileprivate func releaseLease(_ entry: PooledRouteEntry) {
+        let current = now()
+        var toClose: [ApplePinnedHttpSocketRoute] = []
+        lock.lock()
+        entry.activeLeases = max(0, entry.activeLeases - 1)
+        nextSeq &+= 1
+        entry.lastUsedSeq = nextSeq
+        entry.lastUsedUptime = current
+        if entry.activeLeases == 0 && (entry.retired || !entry.socketRoute.isUsable) {
+            if pool[entry.key] === entry {
+                pool.removeValue(forKey: entry.key)
+            }
+            toClose.append(entry.socketRoute)
+        }
+        pruneIdleLocked(nowUptime: current, into: &toClose)
+        if !pool.isEmpty && idleTtlSeconds > 0 {
+            schedulePruneLocked(delay: idleTtlSeconds)
+        }
+        lock.unlock()
+        toClose.forEach { $0.close() }
+    }
+
+    private func retireEntry(_ entry: PooledRouteEntry) {
+        var shouldClose = false
+        lock.lock()
+        entry.retired = true
+        if pool[entry.key] === entry {
+            pool.removeValue(forKey: entry.key)
+        }
+        if entry.activeLeases == 0 {
+            shouldClose = true
+        }
+        lock.unlock()
+        if shouldClose {
+            entry.socketRoute.close()
+        }
+    }
+
+    /// Caller must hold `lock`.
+    private func pruneIdleLocked(nowUptime: TimeInterval, into toClose: inout [ApplePinnedHttpSocketRoute]) {
+        guard !pool.isEmpty else { return }
+        var expiredKeys: [ApplePinnedRouteCacheKey] = []
+        for (key, entry) in pool where entry.activeLeases == 0 {
+            if entry.retired || !entry.socketRoute.isUsable || (nowUptime - entry.lastUsedUptime) >= idleTtlSeconds {
+                expiredKeys.append(key)
+            }
+        }
+        for key in expiredKeys {
+            if let removed = pool.removeValue(forKey: key) {
+                removed.retired = true
+                toClose.append(removed.socketRoute)
+            }
+        }
+    }
+
+    /// Caller must hold `lock`.
+    private func schedulePruneLocked(delay: TimeInterval) {
+        guard !pruneScheduled, idleTtlSeconds > 0 else { return }
+        pruneScheduled = true
+        let clampedDelay = max(1.0, delay)
+        pruneQueue.asyncAfter(deadline: .now() + clampedDelay) { [weak self] in
+            self?.runScheduledPrune()
+        }
+    }
+
+    private func runScheduledPrune() {
+        let current = now()
+        var toClose: [ApplePinnedHttpSocketRoute] = []
+        lock.lock()
+        pruneScheduled = false
+        pruneIdleLocked(nowUptime: current, into: &toClose)
+        if !pool.isEmpty && idleTtlSeconds > 0 {
+            let nextIdleRemaining = pool.values
+                .filter { $0.activeLeases == 0 }
+                .map { idleTtlSeconds - (current - $0.lastUsedUptime) }
+                .min() ?? idleTtlSeconds
+            schedulePruneLocked(delay: nextIdleRemaining)
+        }
+        lock.unlock()
+        toClose.forEach { $0.close() }
+    }
+}
+
+private final class ApplePinnedHttpRouteLease: NSObject, ApplePinnedHttpRoute, @unchecked Sendable {
+    private let provider: ApplePinnedHttpProvider
+    private let entry: ApplePinnedHttpProvider.PooledRouteEntry
+    private let lock = NSLock()
+    private var closed = false
+
+    init(provider: ApplePinnedHttpProvider, entry: ApplePinnedHttpProvider.PooledRouteEntry) {
+        self.provider = provider
+        self.entry = entry
+        super.init()
+    }
+
+    deinit {
+        close()
+    }
+
+    func configure(configuration: URLSessionConfiguration) -> Bool {
+        lock.lock()
+        let isClosed = closed
+        lock.unlock()
+        guard !isClosed, entry.socketRoute.isUsable else { return false }
+        return entry.socketRoute.configure(configuration: configuration)
+    }
+
+    func close() {
+        lock.lock()
+        guard !closed else {
+            lock.unlock()
+            return
+        }
+        closed = true
+        lock.unlock()
+        provider.releaseLease(entry)
     }
 }
 
@@ -54,6 +379,15 @@ struct ApplePinnedHttpPolicy {
         approvedIPv6 = ipv6
     }
 
+    var cacheKey: ApplePinnedRouteCacheKey {
+        ApplePinnedRouteCacheKey(
+            host: host,
+            port: port.rawValue,
+            approvedIPv4: approvedIPv4,
+            approvedIPv6: approvedIPv6
+        )
+    }
+
     /// SOCKS can encode the origin as a DNS name or a numeric address. It cannot
     /// select a different port, name, or address outside the approved route.
     func permits(addressType: UInt8, address: Data, portNumber: UInt16) -> Bool {
@@ -77,10 +411,16 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute, 
     private let queue: DispatchQueue
     private let username: String
     private let password: String
+    private let usableBox = LockedBox<Bool>(false)
+    private let onInvalidated: (() -> Void)?
     private var flows: [UUID: ApplePinnedHttpSocketFlow] = [:]
     private var closed = false
 
-    init?(policy: ApplePinnedHttpPolicy) {
+    var isUsable: Bool {
+        usableBox.get() == true
+    }
+
+    init?(policy: ApplePinnedHttpPolicy, onInvalidated: (() -> Void)? = nil) {
         let queue = DispatchQueue(label: "com.dialbird.http.pinned-route")
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
@@ -119,15 +459,24 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute, 
         self.queue = queue
         self.listener = listener
         self.listenerPort = listenerPort
+        self.onInvalidated = onInvalidated
         username = UUID().uuidString
         password = UUID().uuidString
         super.init()
+        usableBox.set(true)
         // Install the authenticated handler synchronously on the listener's own serial queue
         // so there is no cross-thread data race with NWListener dispatch.
         queue.sync {
-            listener.stateUpdateHandler = nil
+            listener.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .failed, .cancelled:
+                    self?.handleListenerInvalidated()
+                default:
+                    break
+                }
+            }
             listener.newConnectionHandler = { [weak self] connection in
-                guard let self, !self.closed, self.flows.count < 4 else {
+                guard let self, !self.closed, self.flows.count < 16 else {
                     connection.cancel()
                     return
                 }
@@ -148,7 +497,22 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute, 
         }
     }
 
+    private func handleListenerInvalidated() {
+        usableBox.set(false)
+        let shouldNotify = !closed
+        if !closed {
+            closed = true
+            let active = Array(flows.values)
+            flows.removeAll()
+            active.forEach { $0.stop() }
+        }
+        if shouldNotify {
+            onInvalidated?()
+        }
+    }
+
     func configure(configuration: URLSessionConfiguration) -> Bool {
+        guard isUsable else { return false }
         var proxy = ProxyConfiguration(socksv5Proxy: .hostPort(host: .ipv4(.loopback), port: listenerPort))
         proxy.applyCredential(username: username, password: password)
         proxy.allowFailover = false
@@ -157,9 +521,11 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute, 
     }
 
     func close() {
+        usableBox.set(false)
         queue.async { [self] in
             guard !closed else { return }
             closed = true
+            listener.stateUpdateHandler = nil
             listener.cancel()
             let active = Array(flows.values)
             flows.removeAll()

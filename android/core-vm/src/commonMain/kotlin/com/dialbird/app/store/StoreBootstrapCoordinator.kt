@@ -34,6 +34,7 @@ import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.SpeedTestHistoryEntry
+import com.dialbird.app.data.config.StartupCacheStats
 import com.dialbird.app.data.config.StartupCatalogCache
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.TmdbConfig
@@ -250,7 +251,9 @@ internal class StoreBootstrapCoordinator(
     companion object {
         const val PREF_DB_QUICK_CHECK_AT_MS = "db_quick_check_at_ms"
         const val PREF_DB_CLEAN_SHUTDOWN = "db_clean_shutdown"
+        const val PREF_PROGRESS_PRUNED_AT_MS = "playback_progress_pruned_at_ms"
         const val QUICK_CHECK_INTERVAL_MS = 14L * 24L * 60L * 60L * 1_000L
+        const val PROGRESS_PRUNE_INTERVAL_MS = 24L * 60L * 60L * 1_000L
         const val JOB_DB_INTEGRITY_CHECK = "db_integrity_quick_check"
 
         internal fun shouldRunIntegrityQuickCheck(
@@ -258,6 +261,41 @@ internal class StoreBootstrapCoordinator(
             lastCheckAtMs: Long,
             nowMs: Long,
         ): Boolean = !hadCleanShutdown || lastCheckAtMs <= 0L || (nowMs - lastCheckAtMs) >= QUICK_CHECK_INTERVAL_MS
+
+        internal fun shouldPrunePlaybackProgress(
+            lastPrunedAtMs: Long,
+            nowMs: Long,
+        ): Boolean = lastPrunedAtMs <= 0L || nowMs < lastPrunedAtMs || (nowMs - lastPrunedAtMs) >= PROGRESS_PRUNE_INTERVAL_MS
+
+        /**
+         * Strictly fail-closed gate for launching [CatalogProjectionCoordinator.loadStartupCatalogCacheNow]
+         * in parallel with [ProfileController.initializeReturningReachable] during cold start.
+         * Returns false unless persisted profile metadata explicitly confirms the exact active profile
+         * has no PIN requirement (D-17), is unrestricted, matches `PREF_ACTIVE_PROFILE_RESTRICTION_ID`,
+         * and has an empty [ChannelGrouping].
+         */
+        internal fun canLoadStartupCatalogCacheEarly(
+            prefs: PreferencesStore,
+            enabledIptvLive: Boolean,
+            cacheEnabled: Boolean,
+            parentalEnabled: Boolean,
+            isProfileSelectionRequired: Boolean,
+            activeProfileId: String,
+        ): Boolean {
+            if (!enabledIptvLive || !cacheEnabled || parentalEnabled || isProfileSelectionRequired) return false
+            val savedProfileId = prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID, UserProfileEntity.DEFAULT_ID)
+                ?.takeIf { it.isNotBlank() }
+                ?: return false
+            if (savedProfileId == ProfileController.LOCKED_PROFILE_ID) return false
+            if (savedProfileId != activeProfileId) return false
+            if (!prefs.contains(ProfileController.PREF_ACTIVE_PROFILE_REQUIRES_PIN)) return false
+            if (prefs.getBoolean(ProfileController.PREF_ACTIVE_PROFILE_REQUIRES_PIN, true)) return false
+            if (!prefs.contains(StartupCatalogCache.PREF_ACTIVE_PROFILE_RESTRICTED)) return false
+            if (prefs.getBoolean(StartupCatalogCache.PREF_ACTIVE_PROFILE_RESTRICTED, true)) return false
+            if (prefs.getString(StartupCatalogCache.PREF_ACTIVE_PROFILE_RESTRICTION_ID, null) != savedProfileId) return false
+            if (!ChannelGrouping.read(prefs, savedProfileId).isEmpty) return false
+            return true
+        }
     }
 }
 
@@ -352,6 +390,22 @@ internal fun DialbirdStore.bootstrap_startBackgroundInitialization(skipCustomSee
         }
     }
     jobs.launchKeyed(parentScope, HostLifecycleCoordinator.JOB_BACKGROUND_INIT, ioDispatcher) {
+        val earlyCacheEligible = (runCustomSeedBootstrap == null || skipCustomSeed) &&
+            StoreBootstrapCoordinator.canLoadStartupCatalogCacheEarly(
+                prefs = prefs,
+                enabledIptvLive = uiStateHolder.value.enabledModules.iptvLive,
+                cacheEnabled = uiStateHolder.value.startupCatalogCacheEnabled,
+                parentalEnabled = runCatching { parental.rules().enabled }.getOrDefault(true),
+                isProfileSelectionRequired = uiStateHolder.value.isProfileSelectionRequired,
+                activeProfileId = uiStateHolder.value.activeProfile.id,
+            )
+        var earlyCacheJob = if (earlyCacheEligible) {
+            async(ioDispatcher) {
+                runSuspendCatching { catalogProjection.loadStartupCatalogCacheNow(allowAutoResume = false) }
+            }
+        } else {
+            null
+        }
         try {
         if (!skipCustomSeed && runCustomSeedBootstrap != null) {
             val seedOutcome = runCustomSeedBootstrap.invoke()
@@ -409,14 +463,50 @@ internal fun DialbirdStore.bootstrap_startBackgroundInitialization(skipCustomSee
             }
         }
         val prevColdProfile = uiStateHolder.value.activeProfile
-        runSuspendCatching { profileController.initialize() }
+        // H35: ProfileController.initializeReturningReachable() performs the single cold-start Room
+        // profile read and returns false when Room is unreachable, avoiding a redundant second getAll().
+        val dbReachable = runSuspendCatching { profileController.initializeReturningReachable() }.getOrDefault(false)
         val resolvedColdProfile = uiStateHolder.value.activeProfile
-        // H35: Probe Room once after profile initialization so a broken/disk-full DB never crashes
-        // the background init coroutine or Room Flow collectors on every launch.
-        val dbReachable = runSuspendCatching {
-            db.userProfileDao().getAll()
-            true
-        }.getOrDefault(false)
+        val profileDisallowsEarlyCache = resolvedColdProfile.id != prevColdProfile.id ||
+            uiStateHolder.value.isProfileSelectionRequired ||
+            resolvedColdProfile.isKidsProfile ||
+            !resolvedColdProfile.allowedGroupsJson.isNullOrBlank() ||
+            !resolvedColdProfile.countryFilterJson.isNullOrBlank() ||
+            !ChannelGrouping.read(prefs, resolvedColdProfile.id).isEmpty
+        val pendingEarlyCache = earlyCacheJob
+        if (pendingEarlyCache != null && (!dbReachable || profileDisallowsEarlyCache)) {
+            pendingEarlyCache.cancel()
+            runSuspendCatching { pendingEarlyCache.join() }
+            earlyCacheJob = null
+            if (catalogProjection.catalogProjectionGen.get() == 0L) {
+                withContext(mainImmediate) {
+                    if (catalogProjection.catalogProjectionGen.get() == 0L) {
+                        catalogProjection.enabledChannelsById = emptyMap()
+                        uiStateHolder.update { cur ->
+                            if (!cur.catalogFromDatabase && cur.hasLoadedCatalog) {
+                                cur.copy(
+                                    hasLoadedCatalog = false,
+                                    sources = emptyList(),
+                                    visibleChannels = emptyList(),
+                                    allEnabledChannels = emptyList(),
+                                    catalogRevision = cur.catalogRevision + 1L,
+                                    buckets = emptyList(),
+                                    selectedBucket = null,
+                                    favoriteOrderIds = if (catalogProjection.hasLoadedFavoritesFromRoom) cur.favoriteOrderIds else emptyList(),
+                                    favoriteChannelIds = if (catalogProjection.hasLoadedFavoritesFromRoom) cur.favoriteChannelIds else emptySet(),
+                                    recentChannelIds = if (catalogProjection.hasLoadedRecentsFromRoom) cur.recentChannelIds else emptyList(),
+                                    epgByChannelId = emptyMap(),
+                                    epgSummaryEpochSec = 0L,
+                                    startupCacheStats = StartupCacheStats(),
+                                )
+                            } else {
+                                cur
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (!dbReachable) {
             runSuspendCatching { reloadUxAndProfilePrefs(resolvedColdProfile.id) }
             withContext(mainImmediate) {
@@ -434,7 +524,27 @@ internal fun DialbirdStore.bootstrap_startBackgroundInitialization(skipCustomSee
             runSuspendCatching { reloadUxAndProfilePrefs(resolvedColdProfile.id) }
         }
         uxPersonalization.warmCaptionOffsetsOnIo()
-        if (uiStateHolder.value.enabledModules.iptvLive) {
+        val pendingEarlyCacheAfterWarm = earlyCacheJob
+        if (pendingEarlyCacheAfterWarm != null) {
+            pendingEarlyCacheAfterWarm.await()
+            val afterEarly = uiStateHolder.value
+            if (catalogProjection.catalogProjectionGen.get() == 0L &&
+                !afterEarly.hasLoadedCatalog &&
+                resolvedColdProfile != prevColdProfile &&
+                afterEarly.enabledModules.iptvLive
+            ) {
+                catalogProjection.loadStartupCatalogCacheNow()
+            } else if (catalogProjection.catalogProjectionGen.get() == 0L &&
+                afterEarly.hasLoadedCatalog &&
+                !afterEarly.catalogFromDatabase &&
+                !afterEarly.isSyncing &&
+                afterEarly.visibleChannels.isNotEmpty()
+            ) {
+                withContext(mainImmediate) {
+                    deepLinks.maybeAutoResumeLastChannel(uiStateHolder.value.visibleChannels)
+                }
+            }
+        } else if (uiStateHolder.value.enabledModules.iptvLive) {
             catalogProjection.loadStartupCatalogCacheNow()
         }
         withContext(mainImmediate) {
@@ -539,8 +649,20 @@ internal fun DialbirdStore.bootstrap_startBackgroundInitialization(skipCustomSee
             }
             jellyfin.syncJellyfinArtworkAuth(jfCfg)
         }
-        val cutoffMs = storePlatform.currentTimeMs() - 30L * 86_400_000L
-        runSuspendCatching { db.playbackProgressDao().pruneOlderThan(cutoffMs) }
+        val nowPruneMs = storePlatform.currentTimeMs()
+        val lastPrunedAtMs = prefs.getLong(StoreBootstrapCoordinator.PREF_PROGRESS_PRUNED_AT_MS, 0L)
+        if (StoreBootstrapCoordinator.shouldPrunePlaybackProgress(lastPrunedAtMs, nowPruneMs)) {
+            val cutoffMs = nowPruneMs - 30L * 86_400_000L
+            val pruned = runSuspendCatching {
+                db.playbackProgressDao().pruneOlderThan(cutoffMs)
+                true
+            }.getOrDefault(false)
+            if (pruned) {
+                prefs.edit(commit = false) {
+                    putLong(StoreBootstrapCoordinator.PREF_PROGRESS_PRUNED_AT_MS, nowPruneMs)
+                }
+            }
+        }
         withContext(mainImmediate) {
             uiStateHolder.update { cur ->
                 cur.copy(

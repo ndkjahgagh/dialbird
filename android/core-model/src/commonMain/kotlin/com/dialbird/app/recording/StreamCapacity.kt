@@ -33,6 +33,11 @@ class StreamCapacity {
         leases.values.count { it.account == account }
     }
 
+    /** Returns the total number of active viewer + recorder leases currently held across all accounts. */
+    fun totalUsage(): Int = synchronized(lock) {
+        leases.size
+    }
+
     fun watch(owner: Any, quota: ProviderQuota, isAudible: () -> Boolean = { true }, pause: () -> Unit): Boolean =
         synchronized(lock) {
             if (quota.limit <= 0) return@synchronized false

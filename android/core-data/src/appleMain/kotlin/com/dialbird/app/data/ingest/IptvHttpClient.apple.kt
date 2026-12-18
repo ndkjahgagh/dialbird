@@ -36,6 +36,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -180,7 +181,7 @@ private class AppleDnsCache(
                     positive.entries.minByOrNull { it.value.expiresAtMs }?.key?.let { positive.remove(it) }
                 }
             }
-            positive[cacheKey] = Entry(ordered, posNow + 90_000L)
+            positive[cacheKey] = Entry(ordered, posNow + POSITIVE_DNS_TTL_MS)
         }
         return ordered
     }
@@ -252,44 +253,62 @@ private class AppleDnsCache(
         return buf.readByteArray()
     }
 
+    private data class DohRecordResult(
+        val addresses: List<ByteArray>,
+        val isNegative: Boolean,
+    )
+
+    private suspend fun queryDohRecord(
+        provider: DohProvider,
+        accept: String,
+        cleanHost: String,
+        recordType: String,
+    ): DohRecordResult {
+        val dohUrl = PublicDohPolicy.buildDohQueryUrl(provider, cleanHost, recordType)
+        return runCatching {
+            val stmt = appleDohClient.prepareRequest {
+                this.method = HttpMethod.Get
+                url(dohUrl)
+                headers {
+                    append("Accept", accept)
+                    append("User-Agent", StreamUrlResolver.DEFAULT_USER_AGENT)
+                }
+                timeout {
+                    connectTimeoutMillis = 2_000L
+                    socketTimeoutMillis = 2_500L
+                    requestTimeoutMillis = 3_000L
+                }
+            }
+            stmt.execute { resp ->
+                if (resp.status.value in 200..299) {
+                    val bytes = readDohResponseBounded(resp)
+                    if (bytes != null) {
+                        val negative = PublicDohPolicy.isNegativeReply(provider, bytes)
+                        val addrs = PublicDohPolicy.parseDohResponse(provider, bytes)
+                        return@execute DohRecordResult(addrs, negative)
+                    }
+                }
+                DohRecordResult(emptyList(), false)
+            }
+        }.getOrElse { t ->
+            if (t is CancellationException) throw t
+            DohRecordResult(emptyList(), false)
+        }
+    }
+
     private fun resolveViaDohRequired(cleanHost: String): List<ByteArray> {
         val provider = PublicDohResolver.currentProvider()
         val accept = PublicDohPolicy.acceptHeaderFor(provider)
-        val out = ArrayList<ByteArray>(4)
-        var negativeReplies = 0
-        runBlocking(Dispatchers.IO) {
-            for (recordType in listOf("A", "AAAA")) {
-                val dohUrl = PublicDohPolicy.buildDohQueryUrl(provider, cleanHost, recordType)
-                runCatching {
-                    val stmt = appleDohClient.prepareRequest {
-                        this.method = HttpMethod.Get
-                        url(dohUrl)
-                        headers {
-                            append("Accept", accept)
-                            append("User-Agent", StreamUrlResolver.DEFAULT_USER_AGENT)
-                        }
-                        timeout {
-                            connectTimeoutMillis = 2_000L
-                            socketTimeoutMillis = 2_500L
-                            requestTimeoutMillis = 3_000L
-                        }
-                    }
-                    stmt.execute { resp ->
-                        if (resp.status.value in 200..299) {
-                            val bytes = readDohResponseBounded(resp)
-                            if (bytes != null) {
-                                if (PublicDohPolicy.isNegativeReply(provider, bytes)) {
-                                    negativeReplies++
-                                }
-                                out.addAll(PublicDohPolicy.parseDohResponse(provider, bytes))
-                            }
-                        }
-                    }
-                }
-            }
+        val (aResult, aaaaResult) = runBlocking(Dispatchers.IO) {
+            val aDeferred = async { queryDohRecord(provider, accept, cleanHost, "A") }
+            val aaaaDeferred = async { queryDohRecord(provider, accept, cleanHost, "AAAA") }
+            aDeferred.await() to aaaaDeferred.await()
         }
+        val out = ArrayList<ByteArray>(aResult.addresses.size + aaaaResult.addresses.size)
+        out.addAll(aResult.addresses)
+        out.addAll(aaaaResult.addresses)
         if (out.isEmpty()) {
-            if (negativeReplies == 2) throw DohNameNotFound(cleanHost)
+            if (aResult.isNegative && aaaaResult.isNegative) throw DohNameNotFound(cleanHost)
             throw IOException("DoH lookup failed for host: $cleanHost")
         }
         return out
@@ -305,6 +324,7 @@ private class AppleDnsCache(
 
     private companion object {
         const val MAX_DOH_RESPONSE_BYTES = 65_536
+        const val POSITIVE_DNS_TTL_MS = 240_000L
     }
 }
 

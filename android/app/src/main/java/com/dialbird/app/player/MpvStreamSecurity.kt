@@ -28,6 +28,8 @@ import java.util.concurrent.TimeUnit
  */
 internal object MpvStreamSecurity {
     const val MAX_REDIRECTS = 5
+    internal const val MAX_REDIRECT_DRAIN_BYTES = 4 * 1024L
+    internal const val REDIRECT_DRAIN_TIMEOUT_MS = 100L
 
     // Mirrors MPVLib.MpvLogLevel.MPV_LOG_LEVEL_WARN without triggering MPVLib native library load.
     private const val MPV_LOG_LEVEL_WARN = 30
@@ -529,7 +531,12 @@ internal object MpvStreamSecurity {
                     zonePolicy = zonePolicy,
                     allowGetFallback = hasAuth || allowGetFallbackWithoutAuth,
                 ).use { response ->
-                    response.code to response.header("Location")?.trim().orEmpty()
+                    val status = response.code
+                    val loc = response.header("Location")?.trim().orEmpty()
+                    if (status in REDIRECT_CODES) {
+                        drainBoundedRedirectBody(response)
+                    }
+                    status to loc
                 }
             } catch (e: IOException) {
                 return if (isPolicyBlockException(e)) {
@@ -645,6 +652,65 @@ internal object MpvStreamSecurity {
         )
     }
 
+    /**
+     * Drains small unread redirect/error bodies (bounded by [maxBytes] and [timeoutMs]) before
+     * closing so HTTP/1.1 keep-alive connections can be reused without risking tarpit stalls.
+     * Returns `true` when EOF was reached within budget (or no body exists).
+     */
+    internal fun drainBoundedRedirectBody(
+        response: Response,
+        maxBytes: Long = MAX_REDIRECT_DRAIN_BYTES,
+        timeoutMs: Long = REDIRECT_DRAIN_TIMEOUT_MS,
+    ): Boolean {
+        if (maxBytes <= 0L || timeoutMs <= 0L) return false
+        val body = response.body ?: return true
+        val isHeadResponse = response.request.method.equals("HEAD", ignoreCase = true)
+        val contentLength = body.contentLength()
+        if (contentLength == 0L) return true
+        if (!isHeadResponse && contentLength > maxBytes) return false
+        return runCatching {
+            val source = body.source()
+            val timeout = source.timeout()
+            val prevTimeoutNanos = timeout.timeoutNanos()
+            val prevHasDeadline = timeout.hasDeadline()
+            val prevDeadlineNanos = if (prevHasDeadline) timeout.deadlineNanoTime() else 0L
+            val drainDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+            val effectiveDeadlineNs = if (prevHasDeadline && prevDeadlineNanos - drainDeadlineNs < 0L) {
+                prevDeadlineNanos
+            } else {
+                drainDeadlineNs
+            }
+            val sink = okio.Buffer()
+            try {
+                timeout.timeout(timeoutMs, TimeUnit.MILLISECONDS)
+                timeout.deadlineNanoTime(effectiveDeadlineNs)
+                var totalRead = 0L
+                var drained = false
+                while (true) {
+                    if (System.nanoTime() - effectiveDeadlineNs >= 0L) break
+                    val maxStep = (maxBytes - totalRead) + 1L
+                    val n = source.read(sink, maxStep)
+                    sink.clear()
+                    if (n == -1L) {
+                        drained = true
+                        break
+                    }
+                    totalRead += n
+                    if (totalRead > maxBytes) break
+                }
+                drained
+            } finally {
+                sink.clear()
+                if (prevHasDeadline) {
+                    timeout.deadlineNanoTime(prevDeadlineNanos)
+                } else {
+                    timeout.clearDeadline()
+                }
+                timeout.timeout(prevTimeoutNanos, TimeUnit.NANOSECONDS)
+            }
+        }.getOrDefault(false)
+    }
+
     private fun probeHop(
         client: OkHttpClient,
         url: HttpUrl,
@@ -660,8 +726,10 @@ internal object MpvStreamSecurity {
             if ((resp.code != 405 && resp.code != 501) || !allowGetFallback) {
                 return resp
             }
+            drainBoundedRedirectBody(resp)
             resp.close()
-        } else if (!allowGetFallback) {
+        } else {
+            // Never silently turn a HEAD timeout or network/SSRF error into a second GET probe.
             throw headResp.exceptionOrNull() as? IOException
                 ?: IOException("HEAD probe failed", headResp.exceptionOrNull())
         }

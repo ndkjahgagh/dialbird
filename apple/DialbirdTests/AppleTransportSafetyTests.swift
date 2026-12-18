@@ -626,6 +626,77 @@ final class AppleTransportSafetyTests: XCTestCase {
         XCTAssertFalse(AppleStreamSecurity.isAllowedLocalMediaFileURL(URL(fileURLWithPath: "/etc/passwd")))
     }
 
+    func testDnsCacheTtlLruAndGenerationInvalidation() {
+        var now: TimeInterval = 100.0
+        let cache = AppleDnsCache(
+            ttlSeconds: 240.0,
+            maxEntries: 2,
+            now: { now },
+            observeNetworkPath: false
+        )
+        let gen0 = cache.currentGeneration()
+        cache.set(host: "a.example.invalid", allowPrivateLan: false, ips: ["192.0.2.1"], expectedGeneration: gen0)
+        cache.set(host: "b.example.invalid", allowPrivateLan: false, ips: ["192.0.2.2"], expectedGeneration: gen0)
+
+        // Private LAN flag isolates cache entries.
+        XCTAssertEqual(cache.get(host: "a.example.invalid", allowPrivateLan: false), ["192.0.2.1"])
+        XCTAssertNil(cache.get(host: "a.example.invalid", allowPrivateLan: true))
+
+        // Touching a.example.invalid keeps it ahead of b.example.invalid when evicting LRU.
+        cache.set(host: "c.example.invalid", allowPrivateLan: false, ips: ["192.0.2.3"], expectedGeneration: gen0)
+        XCTAssertEqual(cache.count, 2)
+        XCTAssertEqual(cache.get(host: "a.example.invalid", allowPrivateLan: false), ["192.0.2.1"])
+        XCTAssertNil(cache.get(host: "b.example.invalid", allowPrivateLan: false))
+
+        // Entry expires cleanly at TTL boundary.
+        now += 240.0
+        XCTAssertNil(cache.get(host: "a.example.invalid", allowPrivateLan: false))
+
+        // Stale in-flight lookups with an older generation must not repopulate after invalidation.
+        cache.set(host: "d.example.invalid", allowPrivateLan: false, ips: ["192.0.2.4"], expectedGeneration: gen0)
+        cache.invalidateAll()
+        XCTAssertEqual(cache.count, 0)
+        cache.set(host: "stale.example.invalid", allowPrivateLan: false, ips: ["192.0.2.5"], expectedGeneration: gen0)
+        XCTAssertNil(cache.get(host: "stale.example.invalid", allowPrivateLan: false))
+    }
+
+    func testPinnedRoutePoolReusesMatchingOriginAndRespectsLruAndInvalidation() throws {
+        var now: TimeInterval = 50.0
+        let pool = ApplePinnedHttpProvider(
+            maxPooledRoutes: 2,
+            idleTtlSeconds: 60.0,
+            maxConcurrentLeasesPerRoute: 4,
+            now: { now },
+            observeNetworkPath: false
+        )
+        defer { pool.invalidateAll() }
+
+        let r1 = try XCTUnwrap(pool.createRoute(
+            host: "one.example.invalid",
+            port: 443,
+            approvedAddressLiterals: ["192.0.2.10", "192.0.2.11"]
+        ))
+        let r1Reordered = try XCTUnwrap(pool.createRoute(
+            host: "ONE.EXAMPLE.INVALID",
+            port: 443,
+            approvedAddressLiterals: ["192.0.2.11", "192.0.2.10"]
+        ))
+        XCTAssertEqual(pool.pooledRouteCount, 1)
+        r1.close()
+        r1Reordered.close()
+        XCTAssertEqual(pool.pooledRouteCount, 1)
+
+        let r2 = try XCTUnwrap(pool.createRoute(host: "two.example.invalid", port: 443, approvedAddressLiterals: ["192.0.2.20"]))
+        let r3 = try XCTUnwrap(pool.createRoute(host: "three.example.invalid", port: 443, approvedAddressLiterals: ["192.0.2.30"]))
+        XCTAssertEqual(pool.pooledRouteCount, 2)
+        r2.close()
+        r3.close()
+
+        now += 61.0
+        pool.invalidateAll()
+        XCTAssertEqual(pool.pooledRouteCount, 0)
+    }
+
 }
 
 private final class AppleRangeOriginFixture: URLProtocol, @unchecked Sendable {

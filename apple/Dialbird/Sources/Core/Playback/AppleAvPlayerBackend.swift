@@ -46,6 +46,13 @@ extension ApplePlayerSlotHandle {
         return min(1.0, max(0.0, clampedVol * clampedGain))
     }
 
+    static func avPlayerBufferingPolicy(isLive: Bool) -> (automaticallyWaitsToMinimizeStalling: Bool, preferredForwardBufferDuration: TimeInterval) {
+        if isLive {
+            return (automaticallyWaitsToMinimizeStalling: false, preferredForwardBufferDuration: 1.5)
+        }
+        return (automaticallyWaitsToMinimizeStalling: true, preferredForwardBufferDuration: 0)
+    }
+
     #if !os(tvOS)
     func canStartPictureInPicture() -> Bool {
         guard currentBackend() == .avPlayer,
@@ -134,7 +141,7 @@ extension ApplePlayerSlotHandle {
             )
             return
         }
-        teardownBackends(syncMain: false)
+        teardownBackends(syncMain: false, preserveAvPlayerForReuse: true)
         guard isCurrentGeneration(expectedGeneration) else { return }
         stateLock.lock()
         boundRenderView = renderView
@@ -145,10 +152,11 @@ extension ApplePlayerSlotHandle {
         // (which rightly blocks untrusted loopback SSRF upstreams with HTTP 403).
         let isAppOwnedLoopback = LanDvrCompanionClient.shared.isRegisteredLoopbackUrl(url)
             || AppleSmbClient.shared.isRegisteredLoopbackUrl(url)
-        // Route all header-bearing remote HTTP(S) AVPlayer streams through our loopback origin-bound proxy
-        // instead of relying on undocumented private AVURLAsset HTTP header options.
+        // Route remote HTTP(S) AVPlayer streams through our loopback origin-bound proxy only when
+        // sensitive/custom auth headers require origin-bound stripping (non-sensitive headers like
+        // User-Agent alone bypass the loopback SOCKS5 proxy).
         let isNetworkUrl = AppleStreamSecurity.isAllowedNetworkMediaURL(url)
-        let needsProxy = !isAppOwnedLoopback && isNetworkUrl && (AppleOriginBoundAuthProxy.shouldProxy(url: url, headers: headers) || !headers.isEmpty)
+        let needsProxy = !isAppOwnedLoopback && isNetworkUrl && AppleOriginBoundAuthProxy.shouldProxy(url: url, headers: headers)
         let loadUrl: URL
         var createdRouteId: String? = nil
 
@@ -159,6 +167,7 @@ extension ApplePlayerSlotHandle {
                 headers: headers,
                 allowPrivateLan: allowLan
             ) else {
+                teardownBackends(syncMain: false)
                 engine?.emitSlotError(
                     slotId: slotId,
                     errorCode: .unavailable,
@@ -186,6 +195,7 @@ extension ApplePlayerSlotHandle {
             AppleOriginBoundAuthProxy.shared.revokeRoute(createdRouteId)
             return
         }
+        let reusedPlayer = avPlayer
         backend = .avPlayer
         activeProxyRouteId = createdRouteId
         let volSnapshot = currentVolume
@@ -195,8 +205,10 @@ extension ApplePlayerSlotHandle {
         stateLock.unlock()
         engine?.updateSlotEngineBackend(slotId: slotId, backendName: "AVPlayer")
 
+        let bufferPolicy = Self.avPlayerBufferingPolicy(isLive: config.isLive)
         let asset = AVURLAsset(url: loadUrl)
         let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = bufferPolicy.preferredForwardBufferDuration
         // M236: Honor ABR policy on AVPlayer (Force Max lifts peak bitrate caps).
         if config.engineConfig.abrPolicy == .forceMax {
             item.preferredPeakBitRate = 0
@@ -204,19 +216,12 @@ extension ApplePlayerSlotHandle {
                 item.preferredPeakBitRateForExpensiveNetworks = 0
             }
         }
-        let player = AVPlayer(playerItem: item)
+        let player = reusedPlayer ?? AVPlayer(playerItem: item)
         // H31: Respect focused audio slot volume in Multi-View instead of unconditionally muting at open.
         let effectiveVolume = Self.computeAvPlayerVolume(baseVolume: volSnapshot, audioGainPercent: gainSnapshot)
         player.volume = effectiveVolume
         player.allowsExternalPlayback = !config.isMultiView
-
-        if let renderView {
-            let bgOnly = (engine?.backgroundAudioOnly == true)
-            renderView.avPlayerLayer.isHidden = bgOnly
-            renderView.avPlayerLayer.player = bgOnly ? nil : player
-            renderView.avPlayerLayer.videoGravity = Self.videoGravity(for: aspectSnapshot)
-            setupPipIfSupported(layer: renderView.avPlayerLayer)
-        }
+        player.automaticallyWaitsToMinimizeStalling = bufferPolicy.automaticallyWaitsToMinimizeStalling
 
         let newStatusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Self.runOnMainAsync {
@@ -283,14 +288,17 @@ extension ApplePlayerSlotHandle {
         stateLock.lock()
         guard openGeneration == expectedGeneration else {
             stateLock.unlock()
+            AppleOriginBoundAuthProxy.shared.revokeRoute(createdRouteId)
             newStatusObserver.invalidate()
             newPresentationSizeObserver.invalidate()
             newTracksObserver.invalidate()
             newRateObserver.invalidate()
             NotificationCenter.default.removeObserver(newEndObserver)
             NotificationCenter.default.removeObserver(newErrorObserver)
-            player.pause()
-            player.replaceCurrentItem(with: nil)
+            if reusedPlayer == nil {
+                player.pause()
+                player.replaceCurrentItem(with: nil)
+            }
             return
         }
         statusObserver = newStatusObserver
@@ -302,6 +310,24 @@ extension ApplePlayerSlotHandle {
         errorObserver = newErrorObserver
         avPlayer = player
         stateLock.unlock()
+
+        if reusedPlayer != nil {
+            if !config.playWhenReady {
+                player.pause()
+            }
+            player.replaceCurrentItem(with: item)
+        }
+
+        if let renderView {
+            let bgOnly = (engine?.backgroundAudioOnly == true)
+            renderView.avPlayerLayer.isHidden = bgOnly
+            let desiredPlayer = bgOnly ? nil : player
+            if renderView.avPlayerLayer.player !== desiredPlayer {
+                renderView.avPlayerLayer.player = desiredPlayer
+            }
+            renderView.avPlayerLayer.videoGravity = Self.videoGravity(for: aspectSnapshot)
+            setupPipIfSupported(layer: renderView.avPlayerLayer)
+        }
 
         if let startMs = config.startPositionMs?.int64Value, startMs > 0 {
             let t = CMTime(seconds: Double(startMs) / 1000.0, preferredTimescale: 1000)

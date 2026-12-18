@@ -1,5 +1,6 @@
 package com.dialbird.app.player
 
+import android.os.Build
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -7,6 +8,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFilePermissions
@@ -61,6 +63,7 @@ internal class AndroidCaBundleExporter(
     )
 
     private val mutex = Mutex()
+    private val fingerprintFile = File(outputFile.parentFile ?: File("."), "${outputFile.name}.fp")
     private val cacheKey: ProcessCacheKey = ProcessCacheKey(
         outputPath = canonicalOrAbsolutePath(outputFile),
         apexPath = canonicalOrAbsolutePath(apexConscryptDir),
@@ -95,11 +98,100 @@ internal class AndroidCaBundleExporter(
         return null
     }
 
+    private fun lookupValidDiskCachedSuccess(): CaBundleResult.Success? {
+        // Skip disk fingerprint reuse when user CAs are opted in, since user CAs reside in AndroidCAStore.
+        if (includeUserCAs) return null
+        if (!outputFile.isFile || outputFile.length() <= 0L || !fingerprintFile.isFile) return null
+        val currentFp = computeDirectoryFingerprint() ?: return null
+        val parsed = readFingerprintSidecar(fingerprintFile) ?: return null
+        if (parsed.fingerprint != currentFp || parsed.certificateCount <= 0) return null
+        if (!parsed.usedApexConscrypt && !parsed.usedSystemFallback) return null
+        if (!hasValidPemBoundaries(outputFile)) return null
+        return CaBundleResult.Success(
+            pemFile = outputFile,
+            certificateCount = parsed.certificateCount,
+            usedApexConscrypt = parsed.usedApexConscrypt,
+            usedSystemFallback = parsed.usedSystemFallback,
+            usedAndroidCaStore = parsed.usedAndroidCaStore,
+        )
+    }
+
+    private fun computeDirectoryFingerprint(): String? {
+        val apexMeta = listCertDirectoryMetadata(apexConscryptDir)
+        val sysMeta = if (apexMeta.isNotEmpty()) emptyList() else listCertDirectoryMetadata(systemCacertsDir)
+        if (apexMeta.isEmpty() && sysMeta.isEmpty()) return null
+        val osFingerprint = runCatching { Build.FINGERPRINT.orEmpty() }.getOrDefault("")
+        val sdkInt = runCatching { Build.VERSION.SDK_INT }.getOrDefault(0)
+        val digest = MessageDigest.getInstance("SHA-256")
+        val sb = StringBuilder(256)
+        sb.append("v1|sdk=").append(sdkInt).append("|os=").append(osFingerprint)
+            .append("|user=").append(includeUserCAs)
+            .append("|apex=").append(canonicalOrAbsolutePath(apexConscryptDir))
+            .append("|sys=").append(canonicalOrAbsolutePath(systemCacertsDir))
+        val entries = if (apexMeta.isNotEmpty()) {
+            sb.append("|src=apex")
+            apexMeta
+        } else {
+            sb.append("|src=sys")
+            sysMeta
+        }
+        sb.append("|n=").append(entries.size)
+        for (entry in entries) {
+            sb.append('\n').append(entry)
+        }
+        return digest.digest(sb.toString().toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(Locale.US, it) }
+    }
+
+    private fun listCertDirectoryMetadata(dir: File): List<String> {
+        if (!dir.isDirectory || !dir.canRead()) return emptyList()
+        val files = runCatching { dir.listFiles() }.getOrNull() ?: return emptyList()
+        if (files.isEmpty()) return emptyList()
+        val entries = ArrayList<String>(files.size)
+        for (file in files) {
+            if (!file.isFile) continue
+            entries.add("${file.name}:${file.length()}:${file.lastModified()}")
+        }
+        entries.sort()
+        return entries
+    }
+
+    private fun writeFingerprintSidecar(
+        fingerprint: String,
+        result: CaBundleResult.Success,
+    ) {
+        val targetParent = fingerprintFile.parentFile ?: File(".")
+        val tmpFp = runCatching {
+            Files.createTempFile(targetParent.toPath(), "${fingerprintFile.name}.", ".tmp").toFile()
+        }.getOrNull() ?: return
+        try {
+            hardenOwnerOnlyPermissions(tmpFp)
+            val content = buildString {
+                append("v1\n")
+                append("fp=").append(fingerprint).append('\n')
+                append("count=").append(result.certificateCount).append('\n')
+                append("apex=").append(result.usedApexConscrypt).append('\n')
+                append("sys=").append(result.usedSystemFallback).append('\n')
+                append("ks=").append(result.usedAndroidCaStore).append('\n')
+            }
+            tmpFp.writeText(content, Charsets.US_ASCII)
+            hardenOwnerOnlyPermissions(tmpFp)
+            moveReplacing(tmpFp, fingerprintFile)
+        } catch (_: Throwable) {
+            runCatching { tmpFp.delete() }
+        }
+    }
+
     suspend fun ensureCaBundlePem(): CaBundleResult {
         lookupValidCachedSuccess()?.let { return it }
         return mutex.withLock {
             lookupValidCachedSuccess()?.let { return@withLock it }
             withContext(ioDispatcher) {
+                lookupValidDiskCachedSuccess()?.let { diskHit ->
+                    cachedSuccess = diskHit
+                    processCache[cacheKey] = diskHit
+                    return@withContext diskHit
+                }
                 exportAttemptsCount++
                 val result = runCatching { exportBlocking() }.getOrElse { err ->
                     CaBundleResult.Failure("CA bundle export failed: ${err.message ?: err::class.simpleName}", err)
@@ -110,6 +202,7 @@ internal class AndroidCaBundleExporter(
                 } else {
                     cachedSuccess = null
                     processCache.remove(cacheKey)
+                    runCatching { fingerprintFile.delete() }
                 }
                 result
             }
@@ -146,13 +239,16 @@ internal class AndroidCaBundleExporter(
             }
         }
 
-        // 3. Also consult AndroidCAStore as fallback for system CAs (excluding user-installed
-        //    "user:*" CAs by default to match network_security_config.xml <certificates src="system" />)
-        val ks = runCatching { androidKeyStoreProvider() }.getOrNull()
-        if (ks != null) {
-            val ksLoaded = loadCertificatesFromKeyStore(ks, ::addCert)
-            if (ksLoaded > 0) {
-                usedKeyStore = true
+        // 3. Only consult AndroidCAStore when APEX Conscrypt did not populate certificates (or when
+        //    user-installed "user:*" CAs were explicitly requested). Matches network_security_config.xml
+        //    <certificates src="system" /> while avoiding an expensive KeyStore load on Android 14+.
+        if (apexLoaded == 0 || includeUserCAs) {
+            val ks = runCatching { androidKeyStoreProvider() }.getOrNull()
+            if (ks != null) {
+                val ksLoaded = loadCertificatesFromKeyStore(ks, ::addCert)
+                if (ksLoaded > 0) {
+                    usedKeyStore = true
+                }
             }
         }
 
@@ -203,13 +299,19 @@ internal class AndroidCaBundleExporter(
             return CaBundleResult.Failure("CA bundle file missing or empty after write")
         }
 
-        return CaBundleResult.Success(
+        val success = CaBundleResult.Success(
             pemFile = outputFile,
             certificateCount = uniqueCerts.size,
             usedApexConscrypt = usedApex,
             usedSystemFallback = usedSystem,
             usedAndroidCaStore = usedKeyStore,
         )
+        if (!includeUserCAs && (usedApex || usedSystem)) {
+            computeDirectoryFingerprint()?.let { fp -> writeFingerprintSidecar(fp, success) }
+        } else {
+            runCatching { fingerprintFile.delete() }
+        }
+        return success
     }
 
     private fun moveReplacing(source: File, target: File) {
@@ -276,6 +378,51 @@ internal class AndroidCaBundleExporter(
         )
         private val OWNER_ONLY_POSIX_PERMS = PosixFilePermissions.fromString("rw-------")
         private val processCache = ConcurrentHashMap<ProcessCacheKey, CaBundleResult.Success>()
+
+        private data class FingerprintRecord(
+            val fingerprint: String,
+            val certificateCount: Int,
+            val usedApexConscrypt: Boolean,
+            val usedSystemFallback: Boolean,
+            val usedAndroidCaStore: Boolean,
+        )
+
+        private fun readFingerprintSidecar(file: File): FingerprintRecord? = runCatching {
+            val lines = file.readLines(Charsets.US_ASCII)
+            if (lines.firstOrNull()?.trim() != "v1") return@runCatching null
+            val map = HashMap<String, String>(lines.size)
+            for (line in lines.drop(1)) {
+                val eq = line.indexOf('=')
+                if (eq > 0) map[line.substring(0, eq).trim()] = line.substring(eq + 1).trim()
+            }
+            val fp = map["fp"]?.takeIf { it.isNotEmpty() } ?: return@runCatching null
+            val count = map["count"]?.toIntOrNull() ?: return@runCatching null
+            FingerprintRecord(
+                fingerprint = fp,
+                certificateCount = count,
+                usedApexConscrypt = map["apex"] == "true",
+                usedSystemFallback = map["sys"] == "true",
+                usedAndroidCaStore = map["ks"] == "true",
+            )
+        }.getOrNull()
+
+        private fun hasValidPemBoundaries(file: File): Boolean = runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val len = raf.length()
+                if (len < (PEM_BEGIN.length + PEM_END.length).toLong()) return@use false
+                val headLen = minOf(64L, len).toInt()
+                val headBytes = ByteArray(headLen)
+                raf.seek(0L)
+                raf.readFully(headBytes)
+                val head = String(headBytes, Charsets.US_ASCII)
+                val tailLen = minOf(64L, len).toInt()
+                val tailBytes = ByteArray(tailLen)
+                raf.seek(len - tailLen)
+                raf.readFully(tailBytes)
+                val tail = String(tailBytes, Charsets.US_ASCII)
+                head.startsWith(PEM_BEGIN) && tail.contains(PEM_END)
+            }
+        }.getOrDefault(false)
 
         private fun canonicalOrAbsolutePath(file: File): String =
             runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)

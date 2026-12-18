@@ -480,6 +480,7 @@ class UserSyncAndEpgRemediationTest {
         // 3) StartupCatalogCache handles parent == null relative target path cleanly.
         val fs = FakeFileSystem()
         val snap = StartupCatalogSnapshot(
+            version = StartupCatalogCache.CURRENT_VERSION,
             savedAtEpochSec = 1_700_000_000L,
             totalVisibleCount = 0,
             sources = emptyList(),

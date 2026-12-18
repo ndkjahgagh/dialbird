@@ -424,6 +424,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         scope.launch(Dispatchers.IO) {
             sweepOrphanTimeshiftDirs(appContext.cacheDir)
         }
+        scope.launch(Dispatchers.IO) {
+            runCatching { caBundleExporter.ensureCaBundlePem() }
+        }
     }
 
     private class MpvSlotHolder(
@@ -535,6 +538,15 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         @Volatile var cachedMediaTitle: String = "",
         val aoFallbackLock: Any = Any(),
         val aoReloadAttempts: AtomicInteger = AtomicInteger(0),
+        var structuralReuseKey: MpvOptionsBuilder.MpvStructuralReuseKey? = null,
+        val reusedHandle: Boolean = false,
+        @Volatile var awaitingStartFile: Boolean = false,
+        @Volatile var loadfileSubmitted: Boolean = false,
+        val openStartElapsedMs: Long = 0L,
+        @Volatile var handoffElapsedMs: Long = -1L,
+        @Volatile var redirectElapsedMs: Long = -1L,
+        @Volatile var loadfileElapsedMs: Long = -1L,
+        @Volatile var zapPhaseLogged: Boolean = false,
     ) : MpvSurfaceTarget {
         override val afrMode: AfrMode
             get() = engineConfig.afrMode
@@ -727,6 +739,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             val prevConfig = holder.engineConfig
             val normalized = config.normalized()
             val delta = computeLiveMpvConfigDelta(prevConfig, normalized)
+            if (delta.videoDecoderChanged || delta.doviModeChanged || delta.audioRoutingChanged) {
+                holder.structuralReuseKey = null
+            }
             holder.engineConfig = normalized
             holder.aspectMode = aspectMode
             holder.audioGainPercent = normalized.clampedAudioGainPercent
@@ -981,6 +996,59 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         syncPlaybackSystemResources()
     }
 
+    /**
+     * Retires [holder] so a matching subsequent open can reuse its warm native `MPVLib` handle,
+     * dedicated [MpvSerialExecutor], and attached `SurfaceView` without `awaitQuiesce` + `init()`.
+     * All old observers are removed, per-stream network options/properties are cleared, and the
+     * `StreamCapacity` lease / `ViewerTransport` drain handoff stay intact.
+     */
+    private fun retireHolderForReuse(holder: MpvSlotHolder) {
+        if (holder.released) return
+        holder.released = true
+        holder.stoppingIntentionally = true
+        holder.openJob?.cancel()
+        holder.openJob = null
+        holder.swFallbackJob?.cancel()
+        holder.swFallbackJob = null
+        holder.telemetryJob?.cancel()
+        holder.telemetryJob = null
+        val drainHandle = holder.capacityAccount?.let { ViewerTransport.beginExternalDrain(it) }
+        holder.capacityAccount = null
+        StreamCapacity.device.release(holder)
+        holder.activeSmbProxyUrl?.let { proxyUrl ->
+            holder.activeSmbProxyUrl = null
+            revokeSmbLoopbackRoute(proxyUrl)
+        }
+        releaseHolderMediaSession(holder)
+        val eventObs = holder.eventObserver
+        holder.eventObserver = null
+        val logObs = holder.logObserver
+        holder.logObserver = null
+        val mpv = holder.mpv
+        val queued = holder.nativeExecutor.submit {
+            try {
+                eventObs?.let { obs -> runCatching { mpv.removeObserver(obs) } }
+                logObs?.let { obs -> runCatching { mpv.removeLogObserver(obs) } }
+                runCatching { mpv.command(arrayOf("stop")) }
+                for (key in RUNTIME_NETWORK_OPTION_KEYS) {
+                    runCatching { mpv.setOptionString(key, "") }
+                }
+                runCatching { mpv.setPropertyString("af", "") }
+                runCatching { mpv.setPropertyDouble("audio-delay", 0.0) }
+                runCatching { mpv.setPropertyDouble("sub-delay", 0.0) }
+                runCatching { mpv.setPropertyDouble("speed", 1.0) }
+                runCatching { mpv.setPropertyString("aid", "auto") }
+                runCatching { mpv.setPropertyString("sid", "auto") }
+            } finally {
+                drainHandle?.complete()
+            }
+        }
+        if (!queued) {
+            drainHandle?.complete()
+        }
+        audioFocusTracker.clearTransientPause(holder.slotId)
+    }
+
     private fun isPcmAudioFilterEligible(
         holder: MpvSlotHolder,
         audioStage: AudioPassthroughStage = synchronized(holder.aoFallbackLock) { holder.audioStage },
@@ -1068,6 +1136,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             }
             holder.aoReloadAttempts.incrementAndGet()
             holder.audioStage = next
+            holder.structuralReuseKey = null
             next
         }
         val engineConfig = holder.engineConfig
@@ -1460,10 +1529,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         isImaxEnhanced = isImaxEnhanced,
     )
 
-    private fun attachMpvObservers(holder: MpvSlotHolder) {
+    private fun attachMpvObservers(holder: MpvSlotHolder, observeProperties: Boolean = true) {
         val logObserver = object : MPVLib.LogObserver {
             override fun logMessage(prefix: String, level: Int, text: String) {
-                if (holder.isDisposedOrDestroying()) return
+                if (holder.isDisposedOrDestroying() || (holder.reusedHandle && !holder.loadfileSubmitted)) return
                 parseHttpStatusFromMpvLog(text)?.let { code ->
                     holder.lastObservedHttpStatus = code
                 }
@@ -1481,7 +1550,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             override fun eventProperty(property: String) = Unit
 
             override fun eventProperty(property: String, value: Long) {
-                if (holder.isDisposedOrDestroying()) return
+                if (holder.isDisposedOrDestroying() || holder.awaitingStartFile) return
                 when (property) {
                     "video-params/w", "video-params/h" -> runOnMain {
                         if (!holder.isDisposedOrDestroying()) refreshVideoMetricsAsync(holder)
@@ -1509,7 +1578,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             }
 
             override fun eventProperty(property: String, value: Double) {
-                if (holder.isDisposedOrDestroying()) return
+                if (holder.isDisposedOrDestroying() || holder.awaitingStartFile) return
                 when (property) {
                     "time-pos" -> if (value.isFinite() && value >= 0.0) {
                         holder.lastKnownTimePosSec = value
@@ -1539,7 +1608,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             }
 
             override fun eventProperty(property: String, value: Boolean) {
-                if (holder.isDisposedOrDestroying()) return
+                if (holder.isDisposedOrDestroying() || holder.awaitingStartFile) return
                 when (property) {
                     "pause" -> runOnMain {
                         if (holder.isDisposedOrDestroying()) return@runOnMain
@@ -1612,7 +1681,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             }
 
             override fun eventProperty(property: String, value: String) {
-                if (holder.isDisposedOrDestroying()) return
+                if (holder.isDisposedOrDestroying() || holder.awaitingStartFile) return
                 when (property) {
                     "video-codec" -> {
                         val codec = value.substringBefore(' ').trim()
@@ -1633,6 +1702,12 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             override fun event(eventId: Int) {
                 runOnMain {
                     if (holder.isDisposedOrDestroying()) return@runOnMain
+                    if (eventId == MPVLib.MpvEvent.MPV_EVENT_START_FILE) {
+                        if (holder.reusedHandle && !holder.loadfileSubmitted) return@runOnMain
+                        holder.awaitingStartFile = false
+                    } else if (holder.awaitingStartFile && eventId != MPVLib.MpvEvent.MPV_EVENT_SHUTDOWN) {
+                        return@runOnMain
+                    }
                     when (eventId) {
                         MPVLib.MpvEvent.MPV_EVENT_START_FILE -> {
                             holder.interruptOutputObservation()
@@ -1902,30 +1977,32 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         holder.nativeExecutor.submit {
             holder.mpv.addLogObserver(logObserver)
             holder.mpv.addObserver(eventObserver)
-            holder.mpv.observeProperty("pause", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
-            holder.mpv.observeProperty("paused-for-cache", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
-            holder.mpv.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
-            holder.mpv.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
-            holder.mpv.observeProperty("demuxer-cache-duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
-            holder.mpv.observeProperty("demuxer-cache-time", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
-            holder.mpv.observeProperty("seekable", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
-            holder.mpv.observeProperty("video-params/w", MPVLib.MpvFormat.MPV_FORMAT_INT64)
-            holder.mpv.observeProperty("video-params/h", MPVLib.MpvFormat.MPV_FORMAT_INT64)
-            holder.mpv.observeProperty("estimated-vf-fps", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
-            holder.mpv.observeProperty("video-frame-info/interlaced", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
-            holder.mpv.observeProperty("track-list/count", MPVLib.MpvFormat.MPV_FORMAT_INT64)
-            holder.mpv.observeProperty("eof-reached", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
-            holder.mpv.observeProperty("video-codec", MPVLib.MpvFormat.MPV_FORMAT_STRING)
-            holder.mpv.observeProperty("video-format", MPVLib.MpvFormat.MPV_FORMAT_STRING)
-            holder.mpv.observeProperty("video-bitrate", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
-            holder.mpv.observeProperty("audio-codec-name", MPVLib.MpvFormat.MPV_FORMAT_STRING)
-            holder.mpv.observeProperty("audio-codec", MPVLib.MpvFormat.MPV_FORMAT_STRING)
-            holder.mpv.observeProperty("audio-params/channel-count", MPVLib.MpvFormat.MPV_FORMAT_INT64)
-            holder.mpv.observeProperty("audio-params/samplerate", MPVLib.MpvFormat.MPV_FORMAT_INT64)
-            holder.mpv.observeProperty("frame-drop-count", MPVLib.MpvFormat.MPV_FORMAT_INT64)
-            holder.mpv.observeProperty("decoder-frame-drop-count", MPVLib.MpvFormat.MPV_FORMAT_INT64)
-            holder.mpv.observeProperty("hwdec-current", MPVLib.MpvFormat.MPV_FORMAT_STRING)
-            holder.mpv.observeProperty("media-title", MPVLib.MpvFormat.MPV_FORMAT_STRING)
+            if (observeProperties) {
+                holder.mpv.observeProperty("pause", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
+                holder.mpv.observeProperty("paused-for-cache", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
+                holder.mpv.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
+                holder.mpv.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
+                holder.mpv.observeProperty("demuxer-cache-duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
+                holder.mpv.observeProperty("demuxer-cache-time", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
+                holder.mpv.observeProperty("seekable", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
+                holder.mpv.observeProperty("video-params/w", MPVLib.MpvFormat.MPV_FORMAT_INT64)
+                holder.mpv.observeProperty("video-params/h", MPVLib.MpvFormat.MPV_FORMAT_INT64)
+                holder.mpv.observeProperty("estimated-vf-fps", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
+                holder.mpv.observeProperty("video-frame-info/interlaced", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
+                holder.mpv.observeProperty("track-list/count", MPVLib.MpvFormat.MPV_FORMAT_INT64)
+                holder.mpv.observeProperty("eof-reached", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
+                holder.mpv.observeProperty("video-codec", MPVLib.MpvFormat.MPV_FORMAT_STRING)
+                holder.mpv.observeProperty("video-format", MPVLib.MpvFormat.MPV_FORMAT_STRING)
+                holder.mpv.observeProperty("video-bitrate", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
+                holder.mpv.observeProperty("audio-codec-name", MPVLib.MpvFormat.MPV_FORMAT_STRING)
+                holder.mpv.observeProperty("audio-codec", MPVLib.MpvFormat.MPV_FORMAT_STRING)
+                holder.mpv.observeProperty("audio-params/channel-count", MPVLib.MpvFormat.MPV_FORMAT_INT64)
+                holder.mpv.observeProperty("audio-params/samplerate", MPVLib.MpvFormat.MPV_FORMAT_INT64)
+                holder.mpv.observeProperty("frame-drop-count", MPVLib.MpvFormat.MPV_FORMAT_INT64)
+                holder.mpv.observeProperty("decoder-frame-drop-count", MPVLib.MpvFormat.MPV_FORMAT_INT64)
+                holder.mpv.observeProperty("hwdec-current", MPVLib.MpvFormat.MPV_FORMAT_STRING)
+                holder.mpv.observeProperty("media-title", MPVLib.MpvFormat.MPV_FORMAT_STRING)
+            }
         }
     }
 
@@ -2087,6 +2164,18 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         holder.lastFallbackFrameToken = if (sample.token == null) effectiveToken else null
         if (frameConfirmed && !holder.firstFrameRendered && holder.streamUrl.isNotBlank()) {
             holder.firstFrameRendered = true
+            if (holder.slotId == 0 && holder.isLive && !holder.zapPhaseLogged && holder.openStartElapsedMs > 0L) {
+                holder.zapPhaseLogged = true
+                val totalMs = SystemClock.elapsedRealtime() - holder.openStartElapsedMs
+                runCatching {
+                    android.util.Log.d(
+                        "DialbirdZap",
+                        "engine=libmpv slot=0 live reused=${holder.reusedHandle} " +
+                            "handoffMs=${holder.handoffElapsedMs} redirectMs=${holder.redirectElapsedMs} " +
+                            "loadMs=${holder.loadfileElapsedMs} firstFrameMs=$totalMs",
+                    )
+                }
+            }
             publishSlotState(holder)
             listeners.forEach { it.onFirstVideoFrame(holder.slotId, holder.streamUrl) }
         }
@@ -2326,6 +2415,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         val holders = synchronized(stateLock) { slotHolders.values.toList() }
         for (holder in holders) {
             if (holder.isDisposedOrDestroying()) continue
+            holder.structuralReuseKey = null
             holder.nativeExecutor.submit {
                 runCatching { holder.mpv.setPropertyString("demuxer-max-bytes", shedBytes) }
                 runCatching { holder.mpv.setPropertyString("demuxer-max-back-bytes", shedBackBytes) }
@@ -2416,6 +2506,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     ) : PlayerSlotHandle {
 
         override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
+            val openStartMs = SystemClock.elapsedRealtime()
             val openToken = synchronized(stateLock) {
                 lifecycleCoordinator.beginOpen(slotId)
             }
@@ -2455,67 +2546,27 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 return
             }
 
-            val previousHolder = withContext(Dispatchers.Main.immediate) {
-                val stillCurrent = synchronized(stateLock) {
-                    lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
-                }
-                if (!stillCurrent) return@withContext null
-                val prev = synchronized(stateLock) {
-                    slotHolders.remove(slotId)
-                }
-                prev?.also { disposeHolder(it) }
-            }
-            if (previousHolder != null) {
-                withContext(Dispatchers.IO) {
-                    previousHolder.nativeExecutor.awaitQuiesce(timeoutMs = 500L)
-                }
-            }
-
-            // Probe Bluetooth output sink, direct audio profiles, DeviceProfile tier, and timeshift
-            // cache directory off the Main thread before creating libmpv.
+            // Probe Bluetooth output sink, direct audio profiles, and DeviceProfile tier off the Main
+            // thread before deciding whether the existing warm libmpv handle can be reused.
             val envSnapshot = withContext(Dispatchers.IO) {
                 val audioProbe = probeDirectAudioCapabilities(appContext, config.engineConfig)
                 val tier = DeviceProfile.tier(appContext)
                 val hwCodecs = probeDeviceHwdecCodecs(appContext)
-                val timeshiftDir = if (config.isLive &&
-                    config.engineConfig.liveTimeshiftSec > 0 &&
-                    !config.bypassVodDiskCache &&
-                    !DeviceProfile.isFdPressureHigh()
-                ) {
-                    val budget = DeviceProfile.budgetedDiskCacheBytes(
-                        cacheDir = appContext.cacheDir,
-                        maxCapBytes = 256L * 1024L * 1024L,
-                    )
-                    if (budget >= 32L * 1024L * 1024L) {
-                        File(appContext.cacheDir, "$TIMESHIFT_DIR_NAME/slot_${slotId}_${System.nanoTime()}").apply {
-                            runCatching { mkdirs() }
-                        }.takeIf { it.isDirectory }?.also { registerActiveTimeshiftDir(it) }
-                    } else {
-                        null
-                    }
-                } else {
-                    null
-                }
                 OpenEnvSnapshot(
                     audioProbe = audioProbe,
                     memoryTier = tier,
                     hwdecCodecs = hwCodecs,
-                    timeshiftDir = timeshiftDir,
+                    timeshiftDir = null,
                 )
             }
 
+            var pendingTimeshiftDir: File? = null
             try {
                 withContext(Dispatchers.Main.immediate) {
                     val stillCurrent = synchronized(stateLock) {
                         lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
                     }
-                    if (!stillCurrent) {
-                        envSnapshot.timeshiftDir?.let { dir ->
-                            unregisterActiveTimeshiftDir(dir)
-                            cleanupScope.launch { runCatching { dir.deleteRecursively() } }
-                        }
-                        return@withContext
-                    }
+                    if (!stillCurrent) return@withContext
 
                     val normalizedEngineCfg = config.engineConfig.normalized()
                     val initialStage = selectInitialAudioPassthroughStage(
@@ -2539,10 +2590,11 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     } else {
                         globalLoudnessMode
                     }
-
-                    val gen = nextPrepGen.getAndIncrement()
-                    val nativeExecutor = MpvSerialExecutor(slotId, gen)
-                    val preInitOptions = buildRuntimeMpvOptions(
+                    val requestedDecoder = config.videoDecoderOverride ?: normalizedEngineCfg.videoDecoderMode
+                    val wantsTimeshift = config.isLive &&
+                        normalizedEngineCfg.liveTimeshiftSec > 0 &&
+                        !config.bypassVodDiskCache
+                    val basePreInitOptions = buildRuntimeMpvOptions(
                         request = request,
                         config = config,
                         audioAttemptStage = initialStage,
@@ -2553,110 +2605,245 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         hwdecCodecs = envSnapshot.hwdecCodecs,
                         pictureControls = initialPicture,
                         loudnessMode = initialLoudness,
-                        timeshiftCacheDir = envSnapshot.timeshiftDir?.absolutePath,
+                        timeshiftCacheDir = null,
                     ).apply {
                         // Never install per-request network headers/referrer/user-agent/stream-lavf-o before redirect resolution.
                         keys.removeAll(RUNTIME_NETWORK_OPTION_KEYS_SET)
                     }
+                    val candidateReuseKey = MpvOptionsBuilder.buildStructuralReuseKey(
+                        preInitOptions = basePreInitOptions,
+                        doviProfile7Mode = normalizedEngineCfg.doviProfile7Mode,
+                        isLive = config.isLive,
+                        isMultiView = config.isMultiView,
+                        enableMediaSession = config.enableMediaSession,
+                        memoryTier = envSnapshot.memoryTier,
+                    )
+                    val existingHolder = synchronized(stateLock) { slotHolders[slotId] }
+                    val canReuse = existingHolder != null &&
+                        !wantsTimeshift &&
+                        canReuseWarmMpvHolder(
+                            holderReleased = existingHolder.released,
+                            executorDisposed = existingHolder.nativeExecutor.isDisposedOrDestroying,
+                            existingKey = existingHolder.structuralReuseKey,
+                            candidateKey = candidateReuseKey,
+                            existingActiveVo = existingHolder.activeVo,
+                            candidateVo = initialVo,
+                            existingDecoderMode = existingHolder.decoderMode,
+                            candidateDecoderMode = requestedDecoder,
+                            voFallbackAttempted = existingHolder.voFallbackAttempted,
+                            swFallbackAttempted = existingHolder.swFallbackAttempted,
+                            hasTimeshiftDir = existingHolder.timeshiftDir != null,
+                            loadfileSubmitted = existingHolder.loadfileSubmitted,
+                            hasMediaItem = existingHolder.hasMediaItem,
+                            firstFrameRendered = existingHolder.firstFrameRendered,
+                            status = existingHolder.status,
+                            stoppingIntentionally = existingHolder.stoppingIntentionally,
+                        )
                     val audioOnly = backgroundAudioOnly
-                    val destroyedMpv = java.util.concurrent.atomic.AtomicBoolean(false)
-                    fun cleanupTimeshiftDir() {
-                        envSnapshot.timeshiftDir?.let { dir ->
-                            unregisterActiveTimeshiftDir(dir)
-                            runCatching { dir.deleteRecursively() }
+
+                    val gen: Long
+                    val nativeExecutor: MpvSerialExecutor
+                    val activeMpv: MPVLib
+                    val reusedHandle: Boolean
+                    val allocatedTimeshiftDir: File?
+                    val inheritedSurfaceView: SurfaceView?
+                    val inheritedSurfaceAttached: Boolean
+                    val inheritedNativeSurfaceAttached: Boolean
+                    val inheritedSurfaceFrameRate: Float
+                    val inheritedVoPassesSubPropUnsupported: Boolean
+                    val inheritedVoPassesUnsupported: Boolean
+                    val inheritedVideoPtsUnsupported: Boolean
+                    val inheritedDhdr10PlusUnsupported: Boolean
+
+                    if (canReuse && existingHolder != null) {
+                        val removed = synchronized(stateLock) {
+                            if (slotHolders[slotId] === existingHolder) slotHolders.remove(slotId) else null
                         }
-                    }
-
-                    // M164: Call nativeExecutor.executeSuspend directly (no extra withContext(IO) hop)
-                    // and track the initialized instance in an AtomicReference so cancellation before Main
-                    // resumption can never leak an initialized native MPVLib instance.
-                    val createdInstanceRef = java.util.concurrent.atomic.AtomicReference<MPVLib?>(null)
-                    val createdMpv = try {
-                        nativeExecutor.executeSuspend(
-                            onDropped = { droppedMpv ->
-                                val toDestroy = createdInstanceRef.getAndSet(null) ?: droppedMpv
-                                val disposedHere = nativeExecutor.dispose(
-                                    quiesce = {},
-                                    destroy = {
-                                        if (toDestroy != null && destroyedMpv.compareAndSet(false, true)) {
-                                            runCatching { toDestroy.destroy() }
-                                        }
-                                        cleanupTimeshiftDir()
-                                    },
-                                )
-                                if (!disposedHere && toDestroy != null && destroyedMpv.compareAndSet(false, true)) {
-                                    runCatching { toDestroy.destroy() }
-                                }
-                            },
-                        ) {
-                            val instance = MPVLib.create(appContext) ?: return@executeSuspend null
-                            for ((k, v) in preInitOptions) {
-                                instance.setOptionString(k, v)
-                            }
-                            if (audioOnly) {
-                                instance.setOptionString("vid", "no")
-                            }
-                            val ok = runCatching {
-                                instance.init()
-                                true
-                            }.getOrDefault(false)
-                            if (!ok) {
-                                runCatching { instance.destroy() }
-                                null
-                            } else {
-                                createdInstanceRef.set(instance)
-                                instance
-                            }
-                        }?.also { createdInstanceRef.set(null) }
-                    } catch (c: CancellationException) {
-                        val leaked = createdInstanceRef.getAndSet(null)
-                        val disposedHere = nativeExecutor.dispose(
-                            quiesce = {},
-                            destroy = {
-                                if (leaked != null && destroyedMpv.compareAndSet(false, true)) {
-                                    runCatching { leaked.destroy() }
-                                }
-                                cleanupTimeshiftDir()
-                            },
-                        )
-                        if (!disposedHere && leaked != null && destroyedMpv.compareAndSet(false, true)) {
-                            runCatching { leaked.destroy() }
+                        if (removed === existingHolder) {
+                            inheritedSurfaceView = existingHolder.attachedSurfaceView
+                            inheritedSurfaceAttached = existingHolder.surfaceAttachedToMpv
+                            inheritedNativeSurfaceAttached = existingHolder.nativeSurfaceAttached
+                            inheritedSurfaceFrameRate = existingHolder.lastAppliedSurfaceFrameRate
+                            inheritedVoPassesSubPropUnsupported = existingHolder.voPassesSubPropUnsupported
+                            inheritedVoPassesUnsupported = existingHolder.voPassesUnsupported
+                            inheritedVideoPtsUnsupported = existingHolder.videoPtsUnsupported
+                            inheritedDhdr10PlusUnsupported = existingHolder.dhdr10PlusUnsupported
+                            retireHolderForReuse(existingHolder)
+                            gen = nextPrepGen.getAndIncrement()
+                            nativeExecutor = existingHolder.nativeExecutor
+                            activeMpv = existingHolder.mpv
+                            reusedHandle = true
+                            allocatedTimeshiftDir = null
+                        } else {
+                            return@withContext
                         }
-                        throw c
-                    }
-
-                    val stillCurrentAfterInit = synchronized(stateLock) {
-                        lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
-                    }
-                    if (!stillCurrentAfterInit) {
-                        nativeExecutor.dispose(
-                            quiesce = {},
-                            destroy = {
-                                if (createdMpv != null && destroyedMpv.compareAndSet(false, true)) {
-                                    runCatching { createdMpv.destroy() }
+                    } else {
+                        val previousHolder = synchronized(stateLock) { slotHolders.remove(slotId) }
+                        previousHolder?.let { disposeHolder(it) }
+                        if (previousHolder != null) {
+                            withContext(Dispatchers.IO) {
+                                previousHolder.nativeExecutor.awaitQuiesce(timeoutMs = 500L)
+                            }
+                        }
+                        val createdTimeshiftDir = if (wantsTimeshift) {
+                            withContext(Dispatchers.IO) {
+                                if (DeviceProfile.isFdPressureHigh()) {
+                                    null
+                                } else {
+                                    val budget = DeviceProfile.budgetedDiskCacheBytes(
+                                        cacheDir = appContext.cacheDir,
+                                        maxCapBytes = 256L * 1024L * 1024L,
+                                    )
+                                    if (budget >= 32L * 1024L * 1024L) {
+                                        File(appContext.cacheDir, "$TIMESHIFT_DIR_NAME/slot_${slotId}_${System.nanoTime()}").apply {
+                                            runCatching { mkdirs() }
+                                        }.takeIf { it.isDirectory }?.also { registerActiveTimeshiftDir(it) }
+                                    } else {
+                                        null
+                                    }
                                 }
-                                cleanupTimeshiftDir()
-                            },
-                        )
-                        return@withContext
-                    }
+                            }
+                        } else {
+                            null
+                        }
+                        pendingTimeshiftDir = createdTimeshiftDir
+                        val stillCurrentBeforeInit = synchronized(stateLock) {
+                            lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
+                        }
+                        if (!stillCurrentBeforeInit) {
+                            createdTimeshiftDir?.let { dir ->
+                                unregisterActiveTimeshiftDir(dir)
+                                cleanupScope.launch { runCatching { dir.deleteRecursively() } }
+                            }
+                            return@withContext
+                        }
+                        val preInitOptions = if (createdTimeshiftDir != null) {
+                            buildRuntimeMpvOptions(
+                                request = request,
+                                config = config,
+                                audioAttemptStage = initialStage,
+                                caBundlePath = caBundlePath,
+                                bluetoothAudioActive = envSnapshot.audioProbe.bluetoothAudioActive,
+                                memoryTier = envSnapshot.memoryTier,
+                                useGpuNext = initialVo == "gpu-next",
+                                hwdecCodecs = envSnapshot.hwdecCodecs,
+                                pictureControls = initialPicture,
+                                loudnessMode = initialLoudness,
+                                timeshiftCacheDir = createdTimeshiftDir.absolutePath,
+                            ).apply {
+                                keys.removeAll(RUNTIME_NETWORK_OPTION_KEYS_SET)
+                            }
+                        } else {
+                            basePreInitOptions
+                        }
+                        gen = nextPrepGen.getAndIncrement()
+                        nativeExecutor = MpvSerialExecutor(slotId, gen)
+                        val destroyedMpv = java.util.concurrent.atomic.AtomicBoolean(false)
+                        fun cleanupTimeshiftDir() {
+                            createdTimeshiftDir?.let { dir ->
+                                unregisterActiveTimeshiftDir(dir)
+                                runCatching { dir.deleteRecursively() }
+                            }
+                        }
 
-                    if (createdMpv == null) {
-                        nativeExecutor.dispose(
-                            quiesce = {},
-                            destroy = {
-                                envSnapshot.timeshiftDir?.let { dir ->
-                                    unregisterActiveTimeshiftDir(dir)
-                                    runCatching { dir.deleteRecursively() }
+                        // M164: Call nativeExecutor.executeSuspend directly (no extra withContext(IO) hop)
+                        // and track the initialized instance in an AtomicReference so cancellation before Main
+                        // resumption can never leak an initialized native MPVLib instance.
+                        val createdInstanceRef = java.util.concurrent.atomic.AtomicReference<MPVLib?>(null)
+                        val createdMpv = try {
+                            nativeExecutor.executeSuspend(
+                                onDropped = { droppedMpv ->
+                                    val toDestroy = createdInstanceRef.getAndSet(null) ?: droppedMpv
+                                    val disposedHere = nativeExecutor.dispose(
+                                        quiesce = {},
+                                        destroy = {
+                                            if (toDestroy != null && destroyedMpv.compareAndSet(false, true)) {
+                                                runCatching { toDestroy.destroy() }
+                                            }
+                                            cleanupTimeshiftDir()
+                                        },
+                                    )
+                                    if (!disposedHere && toDestroy != null && destroyedMpv.compareAndSet(false, true)) {
+                                        runCatching { toDestroy.destroy() }
+                                    }
+                                },
+                            ) {
+                                val instance = MPVLib.create(appContext) ?: return@executeSuspend null
+                                for ((k, v) in preInitOptions) {
+                                    instance.setOptionString(k, v)
                                 }
-                            },
-                        )
-                        val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
-                        emitOpenFailure(slotId, config, PlaybackErrorCode.UNAVAILABLE, msg)
-                        return@withContext
+                                if (audioOnly) {
+                                    instance.setOptionString("vid", "no")
+                                }
+                                val ok = runCatching {
+                                    instance.init()
+                                    true
+                                }.getOrDefault(false)
+                                if (!ok) {
+                                    runCatching { instance.destroy() }
+                                    null
+                                } else {
+                                    createdInstanceRef.set(instance)
+                                    instance
+                                }
+                            }?.also { createdInstanceRef.set(null) }
+                        } catch (c: CancellationException) {
+                            val leaked = createdInstanceRef.getAndSet(null)
+                            val disposedHere = nativeExecutor.dispose(
+                                quiesce = {},
+                                destroy = {
+                                    if (leaked != null && destroyedMpv.compareAndSet(false, true)) {
+                                        runCatching { leaked.destroy() }
+                                    }
+                                    cleanupTimeshiftDir()
+                                },
+                            )
+                            if (!disposedHere && leaked != null && destroyedMpv.compareAndSet(false, true)) {
+                                runCatching { leaked.destroy() }
+                            }
+                            throw c
+                        }
+
+                        val stillCurrentAfterInit = synchronized(stateLock) {
+                            lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
+                        }
+                        if (!stillCurrentAfterInit) {
+                            nativeExecutor.dispose(
+                                quiesce = {},
+                                destroy = {
+                                    if (createdMpv != null && destroyedMpv.compareAndSet(false, true)) {
+                                        runCatching { createdMpv.destroy() }
+                                    }
+                                    cleanupTimeshiftDir()
+                                },
+                            )
+                            return@withContext
+                        }
+
+                        if (createdMpv == null) {
+                            nativeExecutor.dispose(
+                                quiesce = {},
+                                destroy = {
+                                    cleanupTimeshiftDir()
+                                },
+                            )
+                            val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
+                            emitOpenFailure(slotId, config, PlaybackErrorCode.UNAVAILABLE, msg)
+                            return@withContext
+                        }
+                        activeMpv = createdMpv
+                        reusedHandle = false
+                        allocatedTimeshiftDir = createdTimeshiftDir
+                        inheritedSurfaceView = null
+                        inheritedSurfaceAttached = false
+                        inheritedNativeSurfaceAttached = false
+                        inheritedSurfaceFrameRate = 0f
+                        inheritedVoPassesSubPropUnsupported = false
+                        inheritedVoPassesUnsupported = false
+                        inheritedVideoPtsUnsupported = false
+                        inheritedDhdr10PlusUnsupported = false
                     }
 
-                    val requestedDecoder = config.videoDecoderOverride ?: normalizedEngineCfg.videoDecoderMode
                     val startPos = config.startPositionMs?.takeIf {
                         it > 0L && it != C.TIME_UNSET && it != PlaybackConstants.TIME_UNSET
                     } ?: PlaybackConstants.TIME_UNSET
@@ -2666,7 +2853,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         prepGen = gen,
                         openToken = openToken,
                         requiresLease = request.quota != null,
-                        mpv = createdMpv,
+                        mpv = activeMpv,
                         nativeExecutor = nativeExecutor,
                         channelId = config.channelId.ifBlank { "slot-$slotId" },
                         streamUrl = request.url,
@@ -2688,8 +2875,21 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         audioStage = initialStage,
                         bluetoothAudioActive = envSnapshot.audioProbe.bluetoothAudioActive,
                         memoryTier = envSnapshot.memoryTier,
-                        timeshiftDir = envSnapshot.timeshiftDir,
+                        timeshiftDir = allocatedTimeshiftDir,
                         enableMediaSession = config.enableMediaSession,
+                        voPassesSubPropUnsupported = inheritedVoPassesSubPropUnsupported,
+                        voPassesUnsupported = inheritedVoPassesUnsupported,
+                        videoPtsUnsupported = inheritedVideoPtsUnsupported,
+                        dhdr10PlusUnsupported = inheritedDhdr10PlusUnsupported,
+                        attachedSurfaceView = inheritedSurfaceView,
+                        surfaceAttachedToMpv = inheritedSurfaceAttached,
+                        nativeSurfaceAttached = inheritedNativeSurfaceAttached,
+                        lastAppliedSurfaceFrameRate = inheritedSurfaceFrameRate,
+                        structuralReuseKey = if (!wantsTimeshift && allocatedTimeshiftDir == null) candidateReuseKey else null,
+                        reusedHandle = reusedHandle,
+                        awaitingStartFile = reusedHandle,
+                        loadfileSubmitted = false,
+                        openStartElapsedMs = openStartMs,
                     )
                     var registered = false
                     var boundSurface: SurfaceView? = null
@@ -2705,7 +2905,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         return@withContext
                     }
                     val bgNow = backgroundAudioOnly
-                    if (bgNow != audioOnly) {
+                    if (reusedHandle || bgNow != audioOnly) {
                         holder.nativeExecutor.submit {
                             resolveForegroundRestoreVo(bgNow, holder.nativeSurfaceAttached, holder.activeVo)?.let { vo ->
                                 holder.mpv.setPropertyString("vo", vo)
@@ -2714,14 +2914,22 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         }
                     }
                     createAndPublishMediaSessionIfEligible(holder)
-                    attachMpvObservers(holder)
+                    attachMpvObservers(holder, observeProperties = !reusedHandle)
                     applyAspectMode(holder)
                     applyAudioFiltersAndVolume(holder)
                     applyPictureControlsNativeAsync(holder)
                     applyVideoFiltersNativeAsync(holder)
                     updateAudioFocusForActiveHolders()
 
-                    boundSurface?.let { attachSurfaceToHolder(holder, it) }
+                    boundSurface?.let { sv ->
+                        val alreadyAttached = reusedHandle &&
+                            holder.surfaceAttachedToMpv &&
+                            holder.attachedSurfaceView === sv &&
+                            holder.nativeSurfaceAttached
+                        if (!alreadyAttached) {
+                            attachSurfaceToHolder(holder, sv)
+                        }
+                    }
                     publishSlotState(holder)
                     listeners.forEach { it.onPoolChanged() }
 
@@ -2766,11 +2974,12 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
 
                     holder.openJob = scope.launch {
                         // M191: Wait for any retiring Media3/mpv socket on this account before opening a new stream.
-                        if (quota != null && !ViewerTransport.awaitHandoff(quota.account)) {
+                        if (quota != null && !ViewerTransport.awaitHandoffForQuota(quota.account, quota.limit)) {
                             val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_prev_stream_closing)
                             failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg, retryable = true)
                             return@launch
                         }
+                        holder.handoffElapsedMs = SystemClock.elapsedRealtime() - openStartMs
                         val resolvedResult = if (!hasPortalResolver) {
                             Result.success(request)
                         } else {
@@ -2872,6 +3081,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                                     isVerifiedLocalFile = resolvedIsVerifiedLocal,
                                 )
                             }
+                            holder.redirectElapsedMs = SystemClock.elapsedRealtime() - openStartMs
                             val stillValidAfterRedirect = isActive && !holder.isDisposedOrDestroying() && synchronized(stateLock) {
                                 slotHolders[slotId] === holder && lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
                             }
@@ -2967,8 +3177,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                             config.mpvSubtitleSelection?.let { sid ->
                                 runCatching { holder.mpv.setPropertyString("sid", sid) }
                             }
+                            holder.loadfileSubmitted = true
                             runCatching { holder.mpv.command(arrayOf("loadfile", rewrittenUrl, "replace")) }
                         }
+                        holder.loadfileElapsedMs = SystemClock.elapsedRealtime() - openStartMs
                         publishSlotState(holder)
 
                         val hwEnabled = holder.decoderMode != VideoDecoderMode.SOFTWARE
@@ -3009,8 +3221,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     }
                 }
             } catch (c: CancellationException) {
-                if (synchronized(stateLock) { slotHolders[slotId]?.timeshiftDir !== envSnapshot.timeshiftDir }) {
-                    envSnapshot.timeshiftDir?.let { dir ->
+                pendingTimeshiftDir?.let { dir ->
+                    if (synchronized(stateLock) { slotHolders[slotId]?.timeshiftDir !== dir }) {
                         unregisterActiveTimeshiftDir(dir)
                         cleanupScope.launch { runCatching { dir.deleteRecursively() } }
                     }
@@ -3242,6 +3454,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return@runOnMain
                 if (holder.isDisposedOrDestroying()) return@runOnMain
                 val resolvedMode = mode ?: VideoDecoderMode.HARDWARE
+                if (holder.decoderMode != resolvedMode) {
+                    holder.structuralReuseKey = null
+                }
                 holder.decoderMode = resolvedMode
                 holder.nativeExecutor.submit {
                     holder.mpv.setPropertyString(
@@ -3470,6 +3685,40 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     )
 
     companion object {
+        internal fun canReuseWarmMpvHolder(
+            holderReleased: Boolean,
+            executorDisposed: Boolean,
+            existingKey: MpvOptionsBuilder.MpvStructuralReuseKey?,
+            candidateKey: MpvOptionsBuilder.MpvStructuralReuseKey,
+            existingActiveVo: String,
+            candidateVo: String,
+            existingDecoderMode: VideoDecoderMode,
+            candidateDecoderMode: VideoDecoderMode,
+            voFallbackAttempted: Boolean,
+            swFallbackAttempted: Boolean,
+            hasTimeshiftDir: Boolean,
+            loadfileSubmitted: Boolean,
+            hasMediaItem: Boolean,
+            firstFrameRendered: Boolean,
+            status: SlotPlaybackStatus,
+            stoppingIntentionally: Boolean,
+        ): Boolean {
+            if (holderReleased || executorDisposed) return false
+            if (existingKey == null || existingKey != candidateKey) return false
+            if (existingKey.cacheOnDisk || candidateKey.cacheOnDisk || hasTimeshiftDir) return false
+            if (existingActiveVo != candidateVo) return false
+            if (existingDecoderMode != candidateDecoderMode) return false
+            if (voFallbackAttempted || swFallbackAttempted) return false
+            val inFlightUnloaded = loadfileSubmitted &&
+                !hasMediaItem &&
+                !firstFrameRendered &&
+                status != SlotPlaybackStatus.ERROR &&
+                status != SlotPlaybackStatus.ENDED &&
+                status != SlotPlaybackStatus.IDLE &&
+                !stoppingIntentionally
+            return !inFlightUnloaded
+        }
+
         const val BACKEND_NAME = "libmpv"
 
         private const val TIMESHIFT_DIR_NAME = "mpv_timeshift"

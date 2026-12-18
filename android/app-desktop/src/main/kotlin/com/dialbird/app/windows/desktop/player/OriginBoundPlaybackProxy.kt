@@ -25,6 +25,7 @@ import java.security.SecureRandom
 import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -808,7 +809,13 @@ class OriginBoundPlaybackProxy(
 
                 if (resp.code in REDIRECT_CODES) {
                     val location = resp.header("Location")?.trim()
-                    resp.close()
+                    try {
+                        if (!drainBoundedRedirectBody(resp)) {
+                            call.cancel()
+                        }
+                    } finally {
+                        resp.close()
+                    }
                     if (location.isNullOrBlank() || hops >= MAX_REDIRECTS) {
                         return writeProxyFailure(
                             output,
@@ -1261,12 +1268,86 @@ class OriginBoundPlaybackProxy(
     }
 
     companion object {
+        internal const val MAX_REDIRECT_DRAIN_BYTES = 4 * 1024
+        internal const val REDIRECT_DRAIN_TIMEOUT_MS = 100L
         private const val MAX_PLAYLIST_BYTES = 4 * 1024 * 1024
         private const val MAX_REDIRECTS = 5
         private const val MAX_WORKER_THREADS = ProxyHttpServer.MAX_WORKER_THREADS
         private const val MAX_MANIFEST_TARGETS_PER_SESSION = 256
         private const val MAX_DASH_BASE_LINEAGES_PER_SESSION = 256
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
+
+        /**
+         * Drains a small unread redirect body (`<= [maxBytes]`) within `[timeoutMs]` before closing
+         * [resp] so OkHttp can reuse HTTP/1.1 keep-alive sockets (including HTTPS primary connections)
+         * without letting oversized or slow/tarpit redirect bodies stall channel zaps.
+         *
+         * Returns `true` when the response carries no body (e.g. `HEAD`, null/empty body) or was
+         * drained cleanly to EOF within both bounds; `false` when callers should cancel the exchange
+         * rather than letting `resp.close()` spend extra time discarding bytes.
+         */
+        internal fun drainBoundedRedirectBody(
+            resp: Response,
+            maxBytes: Int = MAX_REDIRECT_DRAIN_BYTES,
+            timeoutMs: Long = REDIRECT_DRAIN_TIMEOUT_MS,
+            nanoTime: () -> Long = System::nanoTime,
+        ): Boolean {
+            if (resp.request.method.equals("HEAD", ignoreCase = true)) return true
+            val body = resp.body ?: return true
+            if (maxBytes < 0 || timeoutMs <= 0L) return false
+            val declaredLength = body.contentLength()
+            if (declaredLength == 0L) return true
+            val limit = maxBytes.toLong()
+            if (declaredLength > limit) return false
+
+            val source = try {
+                body.source()
+            } catch (_: IllegalStateException) {
+                return false
+            }
+            val timeout = source.timeout()
+            val hadDeadline = timeout.hasDeadline()
+            val prevDeadlineNs = if (hadDeadline) timeout.deadlineNanoTime() else 0L
+            val prevTimeoutNs = timeout.timeoutNanos()
+            val timeoutNs = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+            val realDrainDeadlineNs = System.nanoTime() + timeoutNs
+            val drainDeadlineNs = nanoTime() + timeoutNs
+            if (!hadDeadline || realDrainDeadlineNs - prevDeadlineNs < 0L) {
+                timeout.deadlineNanoTime(realDrainDeadlineNs)
+            }
+            if (prevTimeoutNs == 0L || prevTimeoutNs > timeoutNs) {
+                timeout.timeout(timeoutMs, TimeUnit.MILLISECONDS)
+            }
+            return try {
+                val buf = ByteArray(minOf(1024L, limit + 1L).toInt())
+                var total = 0L
+                var drained = false
+                while (true) {
+                    if (nanoTime() - drainDeadlineNs >= 0L) break
+                    val toRead = minOf(buf.size.toLong(), limit - total + 1L).toInt()
+                    val n = source.read(buf, 0, toRead)
+                    if (n < 0) {
+                        drained = true
+                        break
+                    }
+                    if (n == 0) continue
+                    total += n.toLong()
+                    if (total > limit) break
+                }
+                drained
+            } catch (_: IOException) {
+                false
+            } catch (_: IllegalStateException) {
+                false
+            } finally {
+                if (hadDeadline) {
+                    timeout.deadlineNanoTime(prevDeadlineNs)
+                } else {
+                    timeout.clearDeadline()
+                }
+                timeout.timeout(prevTimeoutNs, TimeUnit.NANOSECONDS)
+            }
+        }
 
         internal val guardedDns: IptvHttpClient.CachedIpv4FirstDns
             get() = ProxyTrustStore.guardedDns

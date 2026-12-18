@@ -176,8 +176,31 @@ internal class SinglePlaybackCoordinator(
     var singlePlayerBackupDnsIndex: Int = 0
     var pendingZapChannelId: String? = null
     var previousPlayedChannelId: String? = null
+    @Volatile internal var lastZapOrOpenElapsedMs: Long = -1L
+    @Volatile private var lastZapPressElapsedMs: Long = -1L
     private var appliedVodAudioPrepGen: Long = -1L
     private var appliedVodSubPrepGen: Long = -1L
+
+    internal fun isZappingRecently(windowMs: Long = ZAP_QUIET_WINDOW_MS): Boolean {
+        if (store.jobs.isActive(SettingsCoordinator.JOB_ZAP_DEBOUNCE) ||
+            store.jobs.isActive(HostLifecycleCoordinator.JOB_OPEN_SLOT0)
+        ) return true
+        val last = lastZapOrOpenElapsedMs
+        if (last < 0L) return false
+        val now = store.storePlatform.elapsedRealtimeMs()
+        return now >= last && (now - last) < windowMs
+    }
+
+    internal fun lookupEnabledChannelById(channelId: String): ChannelEntity? =
+        store.catalogProjection.enabledChannelsById[channelId]
+            ?: store.catalogProjection.rawEnabledChannelsById[channelId]
+            ?: if (store.catalogProjection.enabledChannelsById.isEmpty() &&
+                store.catalogProjection.rawEnabledChannelsById.isEmpty()
+            ) {
+                store.uiStateHolder.value.allEnabledChannels.firstOrNull { it.channelId == channelId }
+            } else {
+                null
+            }
 
     private val shortEpgLock = SynchronizedObject()
     private val shortEpgLastFetchMs = LinkedHashMap<String, Long>()
@@ -189,11 +212,13 @@ internal class SinglePlaybackCoordinator(
         val castState = store.uiStateHolder.value.cast
         val startPos = if (resumePosMs == PlaybackConstants.TIME_UNSET) 0L else resumePosMs
         if (castState.isConnected) {
+            store.sync.cancelPendingLaunchSync()
             store.jobs.cancel(SettingsCoordinator.JOB_ZAP_DEBOUNCE)
             store.castBridge.requestCastForTarget(target, startPos)
             return true
         }
         if (castState.connectionState == CastConnectionState.CONNECTING) {
+            store.sync.cancelPendingLaunchSync()
             store.jobs.cancel(SettingsCoordinator.JOB_ZAP_DEBOUNCE)
             store.castBridge.pendingCastTarget = target
             store.castBridge.pendingCastStartPosMs = startPos
@@ -212,6 +237,8 @@ internal class SinglePlaybackCoordinator(
         stateUpdate: (MainUiState) -> MainUiState,
     ) {
         prepareLocalPlaybackTargetChange(preservePromotedMultiView = preservePromotedMultiView)
+        store.sync.cancelPendingLaunchSync()
+        lastZapOrOpenElapsedMs = store.storePlatform.elapsedRealtimeMs()
         // M146: Clear any stale pending cast target once a local playback transition starts.
         store.castBridge.pendingCastTarget = null
         store.castBridge.pendingCastStartPosMs = 0L
@@ -251,6 +278,8 @@ internal class SinglePlaybackCoordinator(
         videoDecoderOverride: VideoDecoderMode? = null,
     ) {
         val sp = store.uiStateHolder.value.singlePlayer
+        store.sync.cancelPendingLaunchSync()
+        lastZapOrOpenElapsedMs = store.storePlatform.elapsedRealtimeMs()
         val cfg = engineConfigOverride ?: store.currentEngineConfig(channelId)
         val effDecoder = videoDecoderOverride ?: sp.videoDecoderOverride
         val effSpeed = desiredSpeed ?: if (isLive) 1.0f else sp.playbackSpeed
@@ -1184,7 +1213,7 @@ internal class SinglePlaybackCoordinator(
             val sourceTypeById = stSnapshot.sources.associate { it.id to it.sourceType }
             val explicitBackupId = stSnapshot.channelPrefs[rawChannel.channelId]?.backupChannelId?.trim().orEmpty()
             val explicitBackup = explicitBackupId.takeIf { it.isNotEmpty() }?.let { bId ->
-                store.catalogProjection.enabledChannelsById[bId] ?: stSnapshot.allEnabledChannels.firstOrNull { it.channelId == bId }
+                lookupEnabledChannelById(bId)
             }
             val canonKey = rawChannel.canonicalKey.trim()
             val sameKeyPeers = store.catalogProjection.manualFeedGroups[canonKey]
@@ -2202,6 +2231,8 @@ internal class SinglePlaybackCoordinator(
         store.jobs.cancel(SettingsCoordinator.JOB_ZAP_DEBOUNCE)
         if (target.channelId == sp.activeChannelId) {
             if (pendingZapChannelId != null) {
+                lastZapPressElapsedMs = store.storePlatform.elapsedRealtimeMs()
+                lastZapOrOpenElapsedMs = lastZapPressElapsedMs
                 pendingZapChannelId = null
                 val nowSec = store.storePlatform.currentTimeMs() / 1000L
                 val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(st.epgByChannelId[target.channelId].orEmpty(), nowSec)
@@ -2228,6 +2259,17 @@ internal class SinglePlaybackCoordinator(
             }
             return
         }
+        val nowElapsed = store.storePlatform.elapsedRealtimeMs()
+        val prevPress = lastZapPressElapsedMs
+        val isRapidRepeat = pendingZapChannelId != null ||
+            (prevPress >= 0L && nowElapsed >= prevPress && (nowElapsed - prevPress) < ZAP_IDLE_WINDOW_MS)
+        lastZapPressElapsedMs = nowElapsed
+        lastZapOrOpenElapsedMs = nowElapsed
+        if (!isRapidRepeat) {
+            pendingZapChannelId = null
+            openChannelInSinglePlayer(target)
+            return
+        }
         pendingZapChannelId = target.channelId
         val nowSec = store.storePlatform.currentTimeMs() / 1000L
         val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(st.epgByChannelId[target.channelId].orEmpty(), nowSec)
@@ -2249,7 +2291,7 @@ internal class SinglePlaybackCoordinator(
             )
         }
         store.jobs.launchKeyed(store.parentScope, SettingsCoordinator.JOB_ZAP_DEBOUNCE) {
-            delay(130L)
+            delay(ZAP_RAPID_DEBOUNCE_MS)
             if (store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen) {
                 pendingZapChannelId = null
                 openChannelInSinglePlayer(target)
@@ -2262,7 +2304,7 @@ internal class SinglePlaybackCoordinator(
         val prevId = previousPlayedChannelId?.takeIf { it != curId }
             ?: store.uiStateHolder.value.recentChannelIds.firstOrNull { it != curId }
             ?: return
-        val target = store.uiStateHolder.value.allEnabledChannels.firstOrNull { it.channelId == prevId } ?: return
+        val target = lookupEnabledChannelById(prevId) ?: return
         openChannelInSinglePlayer(target)
     }
 
@@ -2306,7 +2348,7 @@ internal class SinglePlaybackCoordinator(
     fun switchFeedInPlayer(feedIndex: Int) {
         val sp = store.uiStateHolder.value.singlePlayer
         val chosen = sp.feedOptions.getOrNull(feedIndex) ?: return
-        val ch = store.uiStateHolder.value.allEnabledChannels.firstOrNull { it.channelId == chosen.channelId } ?: return
+        val ch = lookupEnabledChannelById(chosen.channelId) ?: return
         openChannelInSinglePlayer(
             channel = ch,
             feedOptions = sp.feedOptions,
@@ -2320,6 +2362,7 @@ internal class SinglePlaybackCoordinator(
         // P1-20: Advance target sequence and clear pending zap state so in-flight hydrations/callbacks fence cleanly.
         singlePlayerTargetSeq++
         pendingZapChannelId = null
+        lastZapPressElapsedMs = -1L
         val snapBeforeClose = store.uiStateHolder.value
         val isCasting = snapBeforeClose.cast.isConnected
         val closingTarget = store.activeTarget
@@ -3138,7 +3181,7 @@ internal class SinglePlaybackCoordinator(
             it.variantId == key || it.channelId == key || (it.streamUrl.isNotEmpty() && it.streamUrl == key)
         }
         if (matched != null && matched.channelId.isNotEmpty() && matched.channelId != currentChannel.channelId) {
-            val targetCh = store.uiStateHolder.value.allEnabledChannels.firstOrNull { it.channelId == matched.channelId }
+            val targetCh = lookupEnabledChannelById(matched.channelId)
                 ?: return false
             if (!store.parentalSession.allowsChannelWithPrefs(targetCh)) return false
             openChannelInSinglePlayer(targetCh, feedOptions = sp.feedOptions, activeFeedIdx = sp.activeFeedIndex, gameId = sp.gameId)
@@ -3278,4 +3321,10 @@ internal class SinglePlaybackCoordinator(
         target: ActivePlaybackTarget? = store.activeTarget,
         posMs: Long? = null,
     ) = mediaPipelines.stopActivePlexSessionIfNeeded(target, posMs)
+
+    companion object {
+        internal const val ZAP_IDLE_WINDOW_MS = 350L
+        internal const val ZAP_RAPID_DEBOUNCE_MS = 130L
+        internal const val ZAP_QUIET_WINDOW_MS = 1_500L
+    }
 }

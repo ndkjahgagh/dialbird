@@ -257,7 +257,10 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
 
     init {
         if (smbLoopbackResolver != null || smbLoopbackRevoker != null) {
-            (mpv as? AndroidMpvPlaybackEngine)?.configureSmbLoopback(smbLoopbackResolver, smbLoopbackRevoker)
+            when (mpv) {
+                is AndroidMpvPlaybackEngine -> mpv.configureSmbLoopback(smbLoopbackResolver, smbLoopbackRevoker)
+                is LazyMpvPlaybackEngineProxy -> mpv.configureSmbLoopback(smbLoopbackResolver, smbLoopbackRevoker)
+            }
         }
         media3.addListener(media3Listener)
         mpv.addListener(mpvListener)
@@ -293,7 +296,10 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
         media3.removeListener(media3Listener)
         mpv.removeListener(mpvListener)
         (media3 as? AndroidMedia3PlaybackEngine)?.detach()
-        (mpv as? AndroidMpvPlaybackEngine)?.detach()
+        when (mpv) {
+            is AndroidMpvPlaybackEngine -> mpv.detach()
+            is LazyMpvPlaybackEngineProxy -> mpv.detachIfInitialized()
+        }
         listeners.clear()
         _slots.value = emptyMap()
         scope.cancel()
@@ -852,5 +858,188 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
         override fun markCodecRetryAttempted() = child().markCodecRetryAttempted()
         override fun markJellyfinTranscodeFallbackAttempted() = child().markJellyfinTranscodeFallbackAttempted()
         override fun ownsCapacityLease(): Boolean = child().ownsCapacityLease()
+    }
+}
+
+/**
+ * Defers constructing [AndroidMpvPlaybackEngine] (and its CA-bundle / timeshift warmup coroutines)
+ * until a slot actually routes or falls back to libmpv. Safe for lifecycle teardown:
+ * [detachIfInitialized] never instantiates the underlying engine if it was never used.
+ */
+internal class LazyMpvPlaybackEngineProxy(
+    private val factory: () -> AndroidMpvPlaybackEngine,
+    private val mainImmediate: CoroutineDispatcher? = null,
+) : PlaybackEngine {
+    private val initLock = Any()
+    private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
+    private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
+    override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
+
+    @Volatile
+    private var initialized: AndroidMpvPlaybackEngine? = null
+
+    @Volatile
+    private var detached: Boolean = false
+
+    private var proxyScope: CoroutineScope? = null
+    private var slotsJob: Job? = null
+    private var smbLoopbackResolver: (suspend (ResolvedPlaybackRequest) -> String?)? = null
+    private var smbLoopbackRevoker: ((String?) -> Unit)? = null
+    private var pendingBackgroundAudioOnly: Boolean? = null
+    private var pendingFocusedAudioSlot: Int? = null
+    private var pendingCaptionOffsetMs: Long? = null
+    private var pendingAudioSyncOffsetMs: Int? = null
+    private var pendingLoudnessMode: BroadcastLoudnessMode? = null
+
+    internal val isInitialized: Boolean
+        get() = initialized != null
+
+    fun configureSmbLoopback(
+        resolver: (suspend (ResolvedPlaybackRequest) -> String?)?,
+        revoker: ((String?) -> Unit)?,
+    ) {
+        val current = synchronized(initLock) {
+            if (resolver != null) smbLoopbackResolver = resolver
+            if (revoker != null) smbLoopbackRevoker = revoker
+            initialized
+        }
+        current?.configureSmbLoopback(resolver, revoker)
+    }
+
+    private fun getOrCreate(): AndroidMpvPlaybackEngine {
+        initialized?.let { return it }
+        return synchronized(initLock) {
+            initialized?.let { return@synchronized it }
+            val created = factory()
+            if (smbLoopbackResolver != null || smbLoopbackRevoker != null) {
+                created.configureSmbLoopback(smbLoopbackResolver, smbLoopbackRevoker)
+            }
+            pendingBackgroundAudioOnly?.let(created::setBackgroundAudioOnly)
+            pendingFocusedAudioSlot?.let(created::setFocusedAudioSlot)
+            pendingCaptionOffsetMs?.let(created::updateCaptionOffsetMs)
+            pendingAudioSyncOffsetMs?.let(created::updateAudioSyncOffsetMs)
+            pendingLoudnessMode?.let(created::updateBroadcastLoudnessMode)
+            if (!detached) {
+                listeners.forEach(created::addListener)
+                val collectorScope = CoroutineScope(SupervisorJob() + (mainImmediate ?: Dispatchers.Main.immediate))
+                proxyScope = collectorScope
+                slotsJob = collectorScope.launch {
+                    created.slots.collectLatest { _slots.value = it }
+                }
+            }
+            initialized = created
+            created
+        }
+    }
+
+    fun detachIfInitialized() {
+        val toDetach: AndroidMpvPlaybackEngine?
+        val jobToCancel: Job?
+        val scopeToCancel: CoroutineScope?
+        val listenersSnapshot: List<PlaybackEngineListener>
+        synchronized(initLock) {
+            detached = true
+            toDetach = initialized
+            jobToCancel = slotsJob
+            slotsJob = null
+            scopeToCancel = proxyScope
+            proxyScope = null
+            listenersSnapshot = listeners.toList()
+            listeners.clear()
+        }
+        jobToCancel?.cancel()
+        scopeToCancel?.cancel()
+        if (toDetach != null) {
+            listenersSnapshot.forEach(toDetach::removeListener)
+            toDetach.detach()
+        }
+        _slots.value = emptyMap()
+    }
+
+    override fun addListener(listener: PlaybackEngineListener) {
+        val current = synchronized(initLock) {
+            if (detached) return
+            listeners.addIfAbsent(listener)
+            initialized
+        }
+        current?.addListener(listener)
+    }
+
+    override fun removeListener(listener: PlaybackEngineListener) {
+        val current = synchronized(initLock) {
+            listeners.remove(listener)
+            initialized
+        }
+        current?.removeListener(listener)
+    }
+
+    override fun acquireSlot(slotId: Int): PlayerSlotHandle = getOrCreate().acquireSlot(slotId)
+
+    override fun hasSlot(slotId: Int): Boolean = initialized?.hasSlot(slotId) ?: false
+
+    override fun mediaBytesRead(slotId: Int, prepGen: Long): Long? =
+        initialized?.mediaBytesRead(slotId, prepGen)
+
+    override fun hasActivePlayback(): Boolean = initialized?.hasActivePlayback() ?: false
+
+    // Matches AndroidMpvPlaybackEngine capabilities without constructing libmpv eagerly.
+    override fun supportsSoftwareVideoDecoder(): Boolean = true
+
+    override fun supportsSoftwareVideoOrAudioDecoding(): Boolean = true
+
+    override fun supportsJellyfinFfmpegAudio(): Boolean = true
+
+    override fun recommendedMaxMultiViewSlots(): Int = 1
+
+    override fun setBackgroundAudioOnly(enabled: Boolean) {
+        val current = synchronized(initLock) {
+            pendingBackgroundAudioOnly = enabled
+            initialized
+        }
+        current?.setBackgroundAudioOnly(enabled)
+    }
+
+    override fun setFocusedAudioSlot(slotId: Int) {
+        val current = synchronized(initLock) {
+            pendingFocusedAudioSlot = slotId
+            initialized
+        }
+        current?.setFocusedAudioSlot(slotId)
+    }
+
+    override fun updateCaptionOffsetMs(offsetMs: Long) {
+        val current = synchronized(initLock) {
+            pendingCaptionOffsetMs = offsetMs
+            initialized
+        }
+        current?.updateCaptionOffsetMs(offsetMs)
+    }
+
+    override fun updateAudioSyncOffsetMs(offsetMs: Int) {
+        val current = synchronized(initLock) {
+            pendingAudioSyncOffsetMs = offsetMs
+            initialized
+        }
+        current?.updateAudioSyncOffsetMs(offsetMs)
+    }
+
+    override fun updateBroadcastLoudnessMode(mode: BroadcastLoudnessMode) {
+        val current = synchronized(initLock) {
+            pendingLoudnessMode = mode
+            initialized
+        }
+        current?.updateBroadcastLoudnessMode(mode)
+    }
+
+    override fun applyLiveSettings(slotId: Int, config: PlayerEngineConfig, aspectMode: VideoAspectMode) {
+        initialized?.applyLiveSettings(slotId, config, aspectMode)
+    }
+
+    override fun releaseSlot(slotId: Int) {
+        initialized?.releaseSlot(slotId)
+    }
+
+    override fun releaseAll() {
+        initialized?.releaseAll()
     }
 }

@@ -1110,4 +1110,92 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertEqual(profile.options["ad-lavc-downmix"], "yes")
         XCTAssertEqual(profile.options["hls-bitrate"], "max")
     }
+
+    func testWarmMpvReuseStructuralKeyAndGenerationFencing() throws {
+        let baseOpts: [String: String] = [
+            "vo": "gpu-next",
+            "hwdec": "videotoolbox",
+            "audio-channels": "auto-safe",
+            "start": "12.500",
+            "pause": "no",
+            "sub-ass": "yes",
+            "sub-use-margins": "no",
+            "sub-color": "0.70/0.70/0.70/1.00",
+        ]
+        let alteredRuntimeOpts: [String: String] = [
+            "vo": "gpu-next",
+            "hwdec": "videotoolbox",
+            "audio-channels": "auto-safe",
+            "start": "0.000",
+            "pause": "yes",
+            "sub-ass": "no",
+            "sub-use-margins": "yes",
+        ]
+        let keyA = AppleMpvStructuralKey(metalWid: 100, profileOptions: baseOpts, omitStreamLavfO: false)
+        let keyB = AppleMpvStructuralKey(metalWid: 100, profileOptions: alteredRuntimeOpts, omitStreamLavfO: false)
+        XCTAssertEqual(keyA, keyB)
+
+        let keyDifferentWid = AppleMpvStructuralKey(metalWid: 200, profileOptions: baseOpts, omitStreamLavfO: false)
+        XCTAssertNotEqual(keyA, keyDifferentWid)
+
+        var swOpts = baseOpts
+        swOpts["hwdec"] = "no"
+        XCTAssertNotEqual(keyA, AppleMpvStructuralKey(metalWid: 100, profileOptions: swOpts, omitStreamLavfO: false))
+
+        var plexDirectOpts = baseOpts
+        plexDirectOpts["stream-lavf-o"] = "verifyhost=192-168-1-20.xyz.plex.direct"
+        let keyDirect = AppleMpvStructuralKey(metalWid: 100, profileOptions: plexDirectOpts, omitStreamLavfO: false)
+        let keyProxied = AppleMpvStructuralKey(metalWid: 100, profileOptions: plexDirectOpts, omitStreamLavfO: true)
+        XCTAssertNotEqual(keyA, keyDirect)
+        XCTAssertEqual(keyA, keyProxied)
+
+        let coordinator = AppleMpvLifecycleCoordinator(labelSuffix: "reuse.\(UUID().uuidString)")
+        let fakeHandle = try XCTUnwrap(OpaquePointer(bitPattern: 0x3003))
+        _ = coordinator.attach(
+            resources: AppleMpvLifecycleCoordinator.AttachedResources(
+                handle: fakeHandle,
+                renderContext: nil,
+                wakeupHandle: { _ in },
+                freeRenderContext: nil,
+                destroyHandle: { _ in }
+            ),
+            openGeneration: 1
+        )
+        defer { coordinator.teardown(waitForCompletion: true) }
+
+        XCTAssertTrue(coordinator.acceptedGenerationMatches(1))
+        XCTAssertEqual(coordinator.acceptedOpenGenerationValue(), 1)
+
+        // Rapid zap 1 -> 2 -> 3: stale reply and START_FILE for gen 2 must not unlock events for gen 3.
+        XCTAssertTrue(coordinator.prepareForReuse(expectedOpenGeneration: 2))
+        XCTAssertNil(coordinator.acceptedOpenGenerationValue())
+        XCTAssertTrue(coordinator.prepareForReuse(expectedOpenGeneration: 3))
+        XCTAssertFalse(coordinator.handleLoadCommandReply(replyGeneration: 2).matched)
+        XCTAssertNil(coordinator.handleStartFile())
+        XCTAssertFalse(coordinator.acceptedGenerationMatches(2))
+        XCTAssertFalse(coordinator.acceptedGenerationMatches(3))
+
+        let reply3 = coordinator.handleLoadCommandReply(replyGeneration: 3)
+        XCTAssertTrue(reply3.matched)
+        XCTAssertEqual(reply3.activeGen, 3)
+        XCTAssertEqual(coordinator.handleStartFile(), 3)
+        XCTAssertTrue(coordinator.acceptedGenerationMatches(3))
+        XCTAssertFalse(coordinator.acceptedGenerationMatches(1))
+    }
+
+    func testAvPlayerBufferingPolicyAndNonSensitiveHeaderBypass() throws {
+        let livePolicy = ApplePlayerSlotHandle.avPlayerBufferingPolicy(isLive: true)
+        XCTAssertFalse(livePolicy.automaticallyWaitsToMinimizeStalling)
+        XCTAssertEqual(livePolicy.preferredForwardBufferDuration, 1.5, accuracy: 0.001)
+
+        let vodPolicy = ApplePlayerSlotHandle.avPlayerBufferingPolicy(isLive: false)
+        XCTAssertTrue(vodPolicy.automaticallyWaitsToMinimizeStalling)
+        XCTAssertEqual(vodPolicy.preferredForwardBufferDuration, 0.0, accuracy: 0.001)
+
+        let streamUrl = try XCTUnwrap(URL(string: "https://cdn.example.invalid/live/channel.m3u8"))
+        XCTAssertFalse(AppleOriginBoundAuthProxy.shouldProxy(url: streamUrl, headers: ["User-Agent": "Dialbird/3.5.9"]))
+        XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxy(url: streamUrl, headers: ["Authorization": "Bearer fixture"]))
+        XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxy(url: streamUrl, headers: ["Referer": "https://portal.example.invalid/"]))
+        XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxy(url: streamUrl, headers: ["X-Plex-Token": "secret-tok"]))
+    }
 }

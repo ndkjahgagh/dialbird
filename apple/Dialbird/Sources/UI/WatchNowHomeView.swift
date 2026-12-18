@@ -78,6 +78,10 @@ struct WatchNowHomeView: View {
             ? st.vodWatchlist.filter { !$0.deleted }
             : []
         let unifiedCw = st.unifiedContinueWatching
+        // P03: Bridge st.epgByChannelId once per body evaluation instead of per card or per tap closure.
+        let epgByChannel: [String: [EpgProgramEntity]] = (!favoriteChannels.isEmpty || !recentChannels.isEmpty)
+            ? st.epgByChannelId
+            : [:]
 
         ScrollView {
             if st.simpleTvMode {
@@ -85,6 +89,7 @@ struct WatchNowHomeView: View {
                     st,
                     favoriteChannels: favoriteChannels,
                     recentChannels: recentChannels,
+                    epgByChannel: epgByChannel,
                     unifiedCw: unifiedCw,
                     mods: mods,
                     vodParentalLocked: vodParentalLocked
@@ -205,8 +210,6 @@ struct WatchNowHomeView: View {
                     }
 
                     if !favoriteChannels.isEmpty || !recentChannels.isEmpty {
-                        // P03: Bridge st.epgByChannelId once per body evaluation instead of once per shortcut card.
-                        let epgByChannel = st.epgByChannelId
                         let shortcutNowSec = Int64(Date().timeIntervalSince1970)
                         if !favoriteChannels.isEmpty {
                             sectionHeader(model.loc("home_on_now_favorites"), icon: "star.fill")
@@ -502,6 +505,7 @@ struct WatchNowHomeView: View {
         _ st: MainUiState,
         favoriteChannels: [ChannelEntity],
         recentChannels: [ChannelEntity],
+        epgByChannel: [String: [EpgProgramEntity]],
         unifiedCw: [UnifiedContinueWatchingItem],
         mods: EnabledAppModules,
         vodParentalLocked: Bool
@@ -537,7 +541,7 @@ struct WatchNowHomeView: View {
                     ForEach(primaryChannels.prefix(12), id: \.channelId) { ch in
                         Button {
                             let nowSec = Int64(Date().timeIntervalSince1970)
-                            let curProg = st.epgByChannelId[ch.channelId]?.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+                            let curProg = epgByChannel[ch.channelId]?.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
                             model.store.openChannelInSinglePlayer(
                                 channel: ch,
                                 feedOptions: [],

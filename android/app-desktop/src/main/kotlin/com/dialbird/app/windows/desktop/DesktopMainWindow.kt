@@ -705,7 +705,6 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
 
     // VP0-02: Gate tray pairing secret visibility AND action on !isMutationRestricted and use sensitive Win32 clipboard.
     DisposableEffect(Unit) {
-        val pairingSecret = services.companionPairingSecret
         val installed = trayManager.install(
             onOpen = { raiseMainWindowOnEdt() },
             onTogglePause = { appScope.launch { store.togglePauseSinglePlayer() } },
@@ -714,18 +713,21 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
             onToggleNativeHdrSurface = { enabled ->
                 preferNativeHdrSurface = Platform.isWindows() && enabled
             },
-            onCopyPairingSecret = if (pairingSecret != null && services.dvrAgentAvailable) {
-                {
-                    if (DesktopMainWindowPolicies.shouldAllowTrayPairingSecret(store.uiState.value)) {
-                        DesktopTrayManager.copySensitiveTextToClipboard(pairingSecret)
-                    }
+            onCopyPairingSecret = {
+                val secret = services.companionPairingSecret
+                if (secret != null &&
+                    services.isPairingSecretCopyReady() &&
+                    DesktopMainWindowPolicies.shouldAllowTrayPairingSecret(store.uiState.value)
+                ) {
+                    DesktopTrayManager.copySensitiveTextToClipboard(secret)
                 }
-            } else {
-                null
             },
             initialLanguageTag = activeLocale.toLanguageTag(),
             copyPairingSecretVisible = canCopyPairingSecret,
-            canCopyPairingSecret = { DesktopMainWindowPolicies.shouldAllowTrayPairingSecret(store.uiState.value) },
+            canCopyPairingSecret = {
+                services.isPairingSecretCopyReady() &&
+                    DesktopMainWindowPolicies.shouldAllowTrayPairingSecret(store.uiState.value)
+            },
         )
         if (!installed && !isVisible) {
             isVisible = true
