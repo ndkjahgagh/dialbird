@@ -5,17 +5,20 @@ $testRoot = Join-Path ([IO.Path]::GetTempPath()) ("dialbird-release-test-" + [Gu
 New-Item -ItemType Directory -Path $testRoot | Out-Null
 
 function New-StagedArtifact {
-    param([string]$Name, [switch]$RejectedComment)
+    param([string]$Name, [switch]$RejectedComment, [switch]$OmitAndroidOffer)
     $stage = Join-Path $testRoot "staged-$Name.apk"
     $pythonSource = @'
 import sys, zipfile
 
-filename, rejected, marker = sys.argv[1:]
+filename, rejected, omit_offer, marker = sys.argv[1:]
+lics = [
+    "Apache-2.0.txt", "LGPL-2.1.txt", "LGPL-3.0.txt", "LGPL-3.0-GPL-reference.txt",
+    "OFL-IBM-Plex-Sans.txt", "THIRD-PARTY-NOTICES.txt", "ANDROID-NATIVE-INVENTORY.json",
+]
+if omit_offer != "True":
+    lics.append("ANDROID-NATIVE-SOURCE-OFFER.txt")
 with zipfile.ZipFile(filename, "w") as archive:
-    for name in (
-        "Apache-2.0.txt", "LGPL-2.1.txt", "LGPL-3.0.txt", "LGPL-3.0-GPL-reference.txt",
-        "OFL-IBM-Plex-Sans.txt", "THIRD-PARTY-NOTICES.txt",
-    ):
+    for name in lics:
         archive.writestr("assets/licenses/" + name, "fixture")
     for locale in ("values", "values-ar", "values-es", "values-fr", "values-hi", "values-pt-rBR", "values-zh-rCN"):
         root = "assets/com.dialbird.shared.ui.generated.resources/"
@@ -25,7 +28,7 @@ with zipfile.ZipFile(filename, "w") as archive:
     if rejected == "True":
         archive.comment = b"lib" + b"vlc"
 '@
-    $pythonSource | & $python - $stage ([string]$RejectedComment.IsPresent) $Name
+    $pythonSource | & $python - $stage ([string]$RejectedComment.IsPresent) ([string]$OmitAndroidOffer.IsPresent) $Name
     if ($LASTEXITCODE -ne 0) { throw "Failed to generate the ZIP fixture" }
     return @{
         StagePath = $stage
@@ -52,6 +55,17 @@ try {
         if ($_ -notmatch 'verify-release-media\.py rejected') { throw }
     }
     Assert-Text -Path $rejected.DestPath -Expected "previous"
+
+    # H49: APK missing ANDROID-NATIVE-SOURCE-OFFER.txt must be rejected before publishing.
+    $missingOffer = New-StagedArtifact -Name "missing-offer" -OmitAndroidOffer
+    [IO.File]::WriteAllText($missingOffer.DestPath, "previous missing offer")
+    try {
+        Publish-VerifiedRelease -Artifacts @($missingOffer) -PythonExe $python
+        throw "Expected an APK missing ANDROID-NATIVE-SOURCE-OFFER.txt to be rejected"
+    } catch {
+        if ($_ -notmatch 'ANDROID-NATIVE-SOURCE-OFFER\.txt') { throw }
+    }
+    Assert-Text -Path $missingOffer.DestPath -Expected "previous missing offer"
 
     # Regression for Windows PowerShell 5.1: stderr emitted by probes or verifiers under
     # $ErrorActionPreference = "Stop" with 2>&1 capture must not raise RemoteException.

@@ -260,6 +260,18 @@ $gplMarkers = @(
     "x264_encoder_open",
     "libx265",
     "x265_encoder_open",
+    "librubberband",
+    "rubberband_new",
+    "libfdk_aac",
+    "aacEncoder_Open",
+    "fdk-aac",
+    "libdvdcss",
+    "dvdcss_open",
+    "libvidstab",
+    "libxvid",
+    "libdavs2",
+    "libxavs2",
+    "libfrei0r",
     "This build of mpv is licensed under the GPL",
     "--enable-gpl",
     "--enable-nonfree",
@@ -270,6 +282,17 @@ foreach ($dllFile in $dllsToScan) {
     $hits = Find-ForbiddenMarkersInFile -filePath $dllFile.FullName -markers $gplMarkers
     if ($hits.Count -gt 0) {
         throw "REFUSING TO PACKAGE: Found forbidden GPL/nonfree marker(s) '$($hits -join ', ')' in $($dllFile.FullName)"
+    }
+    if ($dllFile.Name.ToLowerInvariant().StartsWith("libmpv")) {
+        $dllText = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($dllFile.FullName))
+        $featM = [regex]::Match($dllText, 'List of enabled features:\s*([^\x00\r\n]+)')
+        if ($featM.Success -and (($featM.Groups[1].Value -split '\s+') -contains 'gpl')) {
+            throw "REFUSING TO PACKAGE: Found forbidden mpv 'gpl' feature token in $($dllFile.FullName)"
+        }
+        $cfgM = [regex]::Match($dllText, 'Configuration:\s*([^\x00\r\n]+)')
+        if (-not $cfgM.Success -or $cfgM.Groups[1].Value.IndexOf('-Dgpl=false', [System.StringComparison]::Ordinal) -lt 0) {
+            throw "REFUSING TO PACKAGE: Missing positive LGPL evidence ('Configuration: ... -Dgpl=false') in $($dllFile.FullName)"
+        }
     }
 }
 Write-Host "LGPL assertion passed across $($dllsToScan.Count) DLL(s) (no prohibited encoder or build markers detected)."

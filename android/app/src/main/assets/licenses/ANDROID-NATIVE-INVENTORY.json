@@ -1,0 +1,75 @@
+{
+  "release_channel_url": "https://github.com/ndkjahgagh/dialbird/releases",
+  "companion_source_archive_pattern": "Dialbird-{version}-android-lgpl-sources.zip",
+  "aar_artifact": {
+    "filename": "libmpv-lgpl-0.41.0-3.aar",
+    "sha256": "f5e44d6e4f6fb3db3785d088f4c2728e59d26b5642b8271a4717c19ebaa8a7ab",
+    "recipe_repo": "https://github.com/kunai974/libmpv-android-lgpl",
+    "recipe_tag": "aar-0.41.0-3",
+    "recipe_commit": "a6bce1d7038a3f0cb58c64f784234c70a632d582",
+    "configure_mode": "-Dgpl=false"
+  },
+  "notices": [
+    "Apache-2.0.txt",
+    "LGPL-2.1.txt",
+    "LGPL-3.0.txt",
+    "LGPL-3.0-GPL-reference.txt",
+    "OFL-IBM-Plex-Sans.txt",
+    "THIRD-PARTY-NOTICES.txt",
+    "ANDROID-NATIVE-INVENTORY.json",
+    "ANDROID-NATIVE-SOURCE-OFFER.txt"
+  ],
+  "lgpl_components": {
+    "libmpv": {
+      "version": "0.41.0",
+      "revision": "41f6a645068483470267271e1d09966ca3b9f413",
+      "license": "LGPL-2.1+",
+      "upstream": "https://github.com/mpv-player/mpv"
+    },
+    "ffmpeg": {
+      "version": "n9.0.1",
+      "revision": "bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa",
+      "license": "LGPL-3.0+",
+      "upstream": "https://github.com/FFmpeg/FFmpeg"
+    },
+    "libplacebo": {
+      "version": "v7.360.1",
+      "revision": "v7.360.1",
+      "license": "LGPL-2.1+",
+      "upstream": "https://code.videolan.org/videolan/libplacebo"
+    },
+    "fribidi": {
+      "version": "1.0.16",
+      "revision": "68162babff4f39c4e2dc164a5e825af93bda9983",
+      "license": "LGPL-2.1+",
+      "upstream": "https://github.com/fribidi/fribidi"
+    }
+  },
+  "bundled_permissive_components": {
+    "dav1d": {
+      "license": "BSD-2-Clause",
+      "upstream": "https://code.videolan.org/videolan/dav1d"
+    },
+    "mbedtls": {
+      "version": "3.6.7",
+      "license": "Apache-2.0",
+      "upstream": "https://github.com/Mbed-TLS/mbedtls"
+    },
+    "libxml2": {
+      "license": "MIT",
+      "upstream": "https://gitlab.gnome.org/GNOME/libxml2"
+    },
+    "libass-android": {
+      "version": "0.5.1",
+      "revision": "504f64a325059ab5188c4c9d0eddc99c9356a23a",
+      "license": "MIT",
+      "upstream": "https://github.com/peerless2012/libass-android"
+    },
+    "exoplayerhdrutils": {
+      "version": "0.3.0",
+      "revision": "fa119aa4a9ad915c4489339ce946828a0601ec68",
+      "license": "MIT",
+      "upstream": "https://github.com/suyash192/ExoplayerHdrUtils"
+    }
+  }
+}

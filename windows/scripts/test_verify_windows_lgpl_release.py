@@ -1,7 +1,9 @@
 import copy
 import hashlib
+import io
 import json
 from pathlib import Path
+import tarfile
 import tempfile
 import unittest
 import warnings
@@ -83,9 +85,42 @@ class WindowsLgplReleaseTest(unittest.TestCase):
                 "upstream": "https://github.com/fribidi/fribidi",
                 "binary_marker": "1.0.18",
             },
+            "lame": {
+                "version": "3.100",
+                "revision": "shinchiro/lame (2026-12-03)",
+                "license": "LGPL-2.0+",
+                "upstream": "https://gitlab.com/shinchiro/lame",
+                "binary_marker": "libmp3lame MP3 (MPEG audio layer 3)",
+            },
+            "libssh": {
+                "version": "0.12.0-dev",
+                "revision": "libssh/libssh-mirror (2026-12-03)",
+                "license": "LGPL-2.1+",
+                "upstream": "https://gitlab.com/libssh/libssh-mirror",
+                "binary_marker": "libssh contributors. Distributed under the LGPL",
+            },
+            "libsoxr": {
+                "version": "0.1.3",
+                "revision": "shinchiro/soxr (2026-12-03)",
+                "license": "LGPL-2.1+",
+                "upstream": "https://gitlab.com/shinchiro/soxr",
+                "binary_marker": "soxr_create: %s",
+            },
+            "libiconv": {
+                "version": "1.19.1",
+                "revision": "1.19.1",
+                "license": "LGPL-2.1+",
+                "upstream": "https://ftp.gnu.org/pub/gnu/libiconv/",
+                "binary_marker": "libiconv_t)-1",
+            },
         }
 
-        dll_chunks = [b"MZ\x90\x00PE-LGPL-DLL\x00"]
+        mpv_cfg = "Configuration: -Ddefault_library=shared -Dgpl=false -Dcplayer=false -Dlibmpv=true"
+        dll_chunks = [
+            b"MZ\x90\x00PE-LGPL-DLL\x00",
+            mpv_cfg.encode("utf-8") + b"\n\x00",
+            b"List of enabled features: ffmpeg libass libbluray libplacebo zlib iconv\n\x00",
+        ]
         for comp_name, comp in components.items():
             if comp_name == omit_marker:
                 continue
@@ -107,18 +142,26 @@ class WindowsLgplReleaseTest(unittest.TestCase):
                 "build_tag": "2026-12-03-6a98198312",
                 "upstream_archive": "mpv-dev-lgpl-x86_64-20261203-git-6a98198312.7z",
                 "configure_mode": "-Dgpl=false",
+                "mpv_configuration": mpv_cfg,
             },
             "notices": list(REQUIRED_BASE_NOTICES),
             "lgpl_components": components,
             "source_components": [
                 "mpv-winbuild-recipe",
+                "zhongfly-mpv-winbuild-lgpl",
                 "libmpv",
                 "ffmpeg",
                 "libplacebo",
-                "libplacebo-patches",
+                "libplacebo-build-scripts",
+                "glad",
+                "fast_float",
                 "libbluray",
                 "libudfread",
                 "fribidi",
+                "lame",
+                "libssh",
+                "libsoxr",
+                "libiconv",
             ],
         }
 
@@ -133,6 +176,7 @@ class WindowsLgplReleaseTest(unittest.TestCase):
             f"Build tag: {inventory['binary_artifact']['build_tag']} (-Dgpl=false)",
             f"Inventory: {INVENTORY_NAME}",
             f"Releases: {EXPECTED_RELEASE_CHANNEL_URL}",
+            "Bundled permissive: libass, zlib-ng",
         ]
         for comp_name, comp in components.items():
             notices_lines.append(f"- {comp_name} {comp['version']} ({comp['revision']})")
@@ -147,6 +191,16 @@ class WindowsLgplReleaseTest(unittest.TestCase):
         dll_path.write_bytes(dll_bytes)
         return inventory, inventory_path, notices_path, dll_path
 
+    @staticmethod
+    def _make_tar_gz(files: dict[str, bytes]) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, content in files.items():
+                info = tarfile.TarInfo(name=name)
+                info.size = len(content)
+                tf.addfile(info, io.BytesIO(content))
+        return buf.getvalue()
+
     def make_materials_zip(
         self,
         inventory,
@@ -155,17 +209,38 @@ class WindowsLgplReleaseTest(unittest.TestCase):
         override_path=None,
         manifest_overrides=None,
         dict_component_entries=False,
+        instructions_text=None,
+        overlay_files=None,
     ):
+        overlay_tar = self._make_tar_gz(
+            overlay_files
+            if overlay_files is not None
+            else {
+                "compile-lgpl-libmpv.patch": b"--- a/packages/ffmpeg.cmake\n-        --enable-gpl\n+        -Dgpl=false\n",
+                "build.sh": b"#!/bin/bash\nninja -C build64 mpv\n",
+            }
+        )
         payloads = {
-            "BUILD-INSTRUCTIONS.txt": b"zhongfly/mpv-winbuild -Dgpl=false build instructions\n",
+            "BUILD-INSTRUCTIONS.txt": (
+                instructions_text.encode("utf-8")
+                if instructions_text is not None
+                else b"zhongfly/mpv-winbuild compile-lgpl-libmpv.patch (-Dgpl=false) + ninja -C build64 mpv\n"
+            ),
             "sources/mpv-winbuild-recipe.tar.gz": b"mpv-winbuild recipe snapshot",
+            "sources/zhongfly-mpv-winbuild-lgpl.tar.gz": overlay_tar,
             "sources/libmpv.tar.gz": b"mpv source archive",
             "sources/ffmpeg.tar.xz": b"ffmpeg source archive",
             "sources/libplacebo.tar.gz": b"libplacebo source archive",
-            "sources/libplacebo-patches.tar.gz": b"libplacebo local patches for 40a885d",
+            "sources/libplacebo-build-scripts.tar.gz": b"libplacebo build scripts for 40a885d",
+            "sources/glad.tar.gz": b"glad source archive",
+            "sources/fast_float.tar.gz": b"fast_float source archive",
             "sources/libbluray.tar.bz2": b"libbluray 1.5.2 source archive",
             "sources/libudfread.tar.bz2": b"libudfread 1.2.0 source archive",
             "sources/fribidi.tar.xz": b"fribidi 1.0.18 source archive",
+            "sources/lame.tar.gz": b"lame 3.100 source archive",
+            "sources/libssh.tar.gz": b"libssh source archive",
+            "sources/libsoxr.tar.gz": b"libsoxr source archive",
+            "sources/libiconv.tar.gz": b"libiconv 1.19.1 source archive",
         }
         source_map = {}
         for comp_key in inventory["source_components"]:
@@ -192,6 +267,7 @@ class WindowsLgplReleaseTest(unittest.TestCase):
             "app_version": "3.4.0",
             "binary_sha256": inventory["binary_artifact"]["sha256"],
             "build_tag": inventory["binary_artifact"]["build_tag"],
+            "mpv_configuration": inventory["binary_artifact"].get("mpv_configuration"),
             "lgpl_components": lgpl_manifest,
             "instructions": {
                 "path": "BUILD-INSTRUCTIONS.txt",
@@ -232,8 +308,10 @@ class WindowsLgplReleaseTest(unittest.TestCase):
             allow_missing_dll=True,
         )
         self.assertEqual(inventory["release_channel_url"], EXPECTED_RELEASE_CHANNEL_URL)
-        self.assertIn("libplacebo-patches", inventory["source_components"])
-        self.assertIn("mpv-winbuild-recipe", inventory["source_components"])
+        for expected_comp in ("lame", "libssh", "libsoxr", "libiconv"):
+            self.assertIn(expected_comp, inventory["lgpl_components"])
+        for expected_src in ("libplacebo-build-scripts", "zhongfly-mpv-winbuild-lgpl", "mpv-winbuild-recipe", "glad", "fast_float", "lame", "libssh", "libsoxr", "libiconv"):
+            self.assertIn(expected_src, inventory["source_components"])
 
     def test_valid_preflight_fixture_and_missing_dll_gate(self):
         inventory, inventory_path, notices_path, dll_path = self.make_fixture()
@@ -409,11 +487,11 @@ class WindowsLgplReleaseTest(unittest.TestCase):
         inventory, _, _, _ = self.make_fixture()
 
         bad_inv = copy.deepcopy(inventory)
-        bad_inv["source_components"].remove("libplacebo-patches")
-        with self.assertRaisesRegex(ValueError, "libplacebo-patches"):
+        bad_inv["source_components"].remove("libplacebo-build-scripts")
+        with self.assertRaisesRegex(ValueError, "libplacebo-build-scripts"):
             verify_inventory(bad_inv)
 
-        zip_no_patches, sha_no_patches = self.make_materials_zip(inventory, omit_source="libplacebo-patches")
+        zip_no_patches, sha_no_patches = self.make_materials_zip(inventory, omit_source="libplacebo-build-scripts")
         with self.assertRaisesRegex(ValueError, "sources differ from inventory source_components"):
             verify_materials(zip_no_patches, inventory, sha_no_patches, SOURCE_URL)
 
@@ -625,6 +703,86 @@ class WindowsLgplReleaseTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "Expected semantic version"):
             restamp_archive(src_zip, dst_zip, notices_path, "v3.5.7;bad")
+
+    def test_dll_with_unlisted_lame_libssh_libsoxr_or_libiconv_rejected(self):
+        # C02: verifier MUST reject an inventory missing LAME, libssh, libsoxr, or libiconv when present in the DLL.
+        for missing_comp in ("lame", "libssh", "libsoxr", "libiconv"):
+            inventory, _, _, dll_path = self.make_fixture()
+            incomplete = copy.deepcopy(inventory)
+            del incomplete["lgpl_components"][missing_comp]
+            incomplete["source_components"].remove(missing_comp)
+            with self.assertRaisesRegex(ValueError, f"detected LGPL library '{missing_comp}'"):
+                verify_dll_bytes(dll_path.read_bytes(), incomplete)
+
+    def test_dll_missing_permissive_notice_and_gpl_feature_token_rejected(self):
+        # C02: external permissive library present in DLL must appear in THIRD-PARTY-NOTICES.txt.
+        inventory, _, notices_path, dll_path = self.make_fixture(extra_dll_bytes=b"\x00libdav1d\x00OpenSSL 4.2.0-dev\x00")
+        with self.assertRaisesRegex(ValueError, "requires 'dav1d'"):
+            verify_dll_bytes(dll_path.read_bytes(), inventory, notices_text=notices_path.read_text(encoding="utf-8"))
+
+        # L223: standalone 'gpl' token in 'List of enabled features:' is rejected.
+        gpl_feat_inv, _, _, gpl_feat_dll = self.make_fixture()
+        tainted = gpl_feat_dll.read_bytes().replace(
+            b"List of enabled features: ffmpeg libass",
+            b"List of enabled features: ffmpeg gpl   ",
+        )
+        gpl_feat_inv["binary_artifact"]["size_bytes"] = len(tainted)
+        gpl_feat_inv["binary_artifact"]["sha256"] = hashlib.sha256(tainted).hexdigest()
+        with self.assertRaisesRegex(ValueError, "forbidden mpv 'gpl' feature token"):
+            verify_dll_bytes(tainted, gpl_feat_inv)
+
+        # L223: missing positive '-Dgpl=false' configuration string is rejected.
+        no_cfg_inv, _, _, no_cfg_dll = self.make_fixture()
+        stripped = no_cfg_dll.read_bytes().replace(b"-Dgpl=false", b"-Dfoo=false")
+        no_cfg_inv["binary_artifact"]["size_bytes"] = len(stripped)
+        no_cfg_inv["binary_artifact"]["sha256"] = hashlib.sha256(stripped).hexdigest()
+        no_cfg_inv["binary_artifact"].pop("mpv_configuration", None)
+        with self.assertRaisesRegex(ValueError, "missing positive LGPL evidence"):
+            verify_dll_bytes(stripped, no_cfg_inv)
+
+    def test_materials_rejects_gpl_only_recipe_and_nonexistent_ninja_mpv_lgpl(self):
+        # H48: reject stock GPL recipe without -Dgpl=false.
+        inventory, _, _, _ = self.make_fixture()
+        gpl_only_zip, gpl_only_sha = self.make_materials_zip(
+            inventory,
+            overlay_files={"packages/ffmpeg.cmake": b"ExternalProject_Add(ffmpeg\n    --enable-gpl\n)\n"},
+        )
+        with self.assertRaisesRegex(ValueError, "does not configure '-Dgpl=false'"):
+            verify_materials(
+                materials_path=gpl_only_zip,
+                inventory=inventory,
+                expected_sha=gpl_only_sha,
+                source_url=SOURCE_URL,
+                app_version="3.4.0",
+            )
+
+        # H48: reject instructions telling users to run nonexistent 'ninja mpv-lgpl'.
+        bad_inst_zip, bad_inst_sha = self.make_materials_zip(
+            inventory,
+            instructions_text="Run ninja mpv-lgpl to rebuild.\n",
+        )
+        with self.assertRaisesRegex(ValueError, "ninja mpv-lgpl"):
+            verify_materials(
+                materials_path=bad_inst_zip,
+                inventory=inventory,
+                expected_sha=bad_inst_sha,
+                source_url=SOURCE_URL,
+                app_version="3.4.0",
+            )
+
+        # H48: reject mismatched mpv_configuration in MANIFEST.json.
+        bad_cfg_zip, bad_cfg_sha = self.make_materials_zip(
+            inventory,
+            manifest_overrides={"mpv_configuration": "Configuration: -Dgpl=false -Dwrong=true"},
+        )
+        with self.assertRaisesRegex(ValueError, "mpv_configuration"):
+            verify_materials(
+                materials_path=bad_cfg_zip,
+                inventory=inventory,
+                expected_sha=bad_cfg_sha,
+                source_url=SOURCE_URL,
+                app_version="3.4.0",
+            )
 
 
 if __name__ == "__main__":

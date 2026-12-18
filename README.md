@@ -100,10 +100,10 @@ Pre-built signed Android APKs and verified Windows & Linux Desktop packages are 
 | **Linux x64 (Debian / Ubuntu)** | [`dialbird-desktop_3.5.6-1_amd64.deb`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.5.6/dialbird-desktop_3.5.6-1_amd64.deb) | Ubuntu 22.04+ / Debian 12+ (`GLIBC <= 2.35`): `sudo apt install ./dialbird-desktop_3.5.6-1_amd64.deb` |
 | **Linux x64 (Fedora / RHEL / openSUSE)** | [`dialbird-desktop-3.5.6-1.x86_64.rpm`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.5.6/dialbird-desktop-3.5.6-1.x86_64.rpm) | `sudo dnf install ./dialbird-desktop-3.5.6-1.x86_64.rpm` |
 | **Linux x64 (Portable)** | [`DialbirdDesktop-3.5.6-linux-x86_64-portable.tar.gz`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.5.6/DialbirdDesktop-3.5.6-linux-x86_64-portable.tar.gz) | Extract & run `./DialbirdDesktop/bin/DialbirdDesktop` |
-| **macOS Desktop** | Source build (`:app-desktop`) | Run `./gradlew :app-desktop:packageDmg` on macOS (JDK 17 + Homebrew `mpv`) |
+| **macOS Desktop** | Source-only build (`:app-desktop`) | No pre-built macOS binary is currently distributed. Build on macOS with JDK 17 + an **LGPL-only** `libmpv`/`FFmpeg` prefix (`-Dgpl=false`, staged in `macos/.tools/mpv-lgpl` or passed via `-Pdialbird.mpv.dir=<dir>` / `DIALBIRD_MPV_DIR`), then run `./gradlew :app-desktop:packageDmg`. *(Stock Homebrew `mpv` links GPL FFmpeg/x264/x265 and is refused by Dialbird's LGPL preflight.)* |
 | **Apple (`iOS`, `iPadOS`, `tvOS`)** | Native SwiftUI (`apple/`) | Build via `xcodegen generate` in `apple/` or GitHub Actions TestFlight workflow (see [docs/APPLE_CLOUD_CI_SETUP.md](docs/APPLE_CLOUD_CI_SETUP.md)) |
 
-> **LGPL Corresponding Sources:** Companion LGPL source & relink archives (`DialbirdDesktop-3.5.6-windows-x86_64-lgpl-sources.zip` and `DialbirdDesktop-3.5.6-linux-x86_64-lgpl-sources.zip`) are published alongside every Windows and Linux binary release, with SHA-256 checksums listed in the [v3.5.6 release notes](https://github.com/ndkjahgagh/dialbird/releases/tag/v3.5.6).
+> **LGPL Corresponding Sources:** Companion LGPL source & relink archives (`DialbirdDesktop-3.5.6-windows-x86_64-lgpl-sources.zip` and `DialbirdDesktop-3.5.6-linux-x86_64-lgpl-sources.zip`) are published alongside every Windows and Linux binary release, with SHA-256 checksums listed in the [v3.5.6 release notes](https://github.com/ndkjahgagh/dialbird/releases/tag/v3.5.6). Android packages embed `ANDROID-NATIVE-INVENTORY.json` and `ANDROID-NATIVE-SOURCE-OFFER.txt` pinning `kunai974/libmpv-android-lgpl` (`aar-0.41.0-3`).
 
 ---
 

@@ -2,9 +2,11 @@
 
 import argparse
 import hashlib
+import io
 import json
 from pathlib import Path, PurePosixPath
 import re
+import tarfile
 from urllib.parse import urlsplit
 from zipfile import BadZipFile, ZipFile
 
@@ -37,7 +39,115 @@ FORBIDDEN_GPL_MARKERS = (
     b"x264_encoder_open",
     b"libx265",
     b"x265_encoder_open",
+    b"librubberband",
+    b"rubberband_new",
+    b"libfdk_aac",
+    b"aacEncoder_Open",
+    b"fdk-aac",
+    b"libdvdcss",
+    b"dvdcss_open",
+    b"libvidstab",
+    b"libxvid",
+    b"libdavs2",
+    b"libxavs2",
+    b"libfrei0r",
     b"This build of mpv is licensed under the GPL",
+)
+
+ENABLED_FEATURES_RE = re.compile(rb"List of enabled features:\s*([^\x00\r\n]+)")
+MPV_CONFIGURATION_RE = re.compile(rb"Configuration:\s*([^\x00\r\n]+)")
+
+# C02: statically linked LGPL library markers that MUST be accounted for in lgpl_components.
+REQUIRED_LGPL_DLL_MARKERS = (
+    (b"libmp3lame", "lame"),
+    (b"libssh", "libssh"),
+    (b"soxr_create:", "libsoxr"),
+    (b"libiconv", "libiconv"),
+    (b"libplacebo", "libplacebo"),
+    (b"libbluray", "libbluray"),
+    (b"fribidi", "fribidi"),
+)
+
+# C02: mpv feature tokens -> notice term (None = OS/platform/internal feature requiring no separate third-party notice).
+FEATURE_TOKEN_NOTICE_MAP = {
+    "amf": None,
+    "build-date": None,
+    "cplugins": None,
+    "cuda-hwaccel": None,
+    "cuda-interop": None,
+    "d3d-hwaccel": None,
+    "d3d11": None,
+    "d3d9-hwaccel": None,
+    "debug": None,
+    "dos-paths": None,
+    "dxgi-debug-d3d11": None,
+    "egl-angle": None,
+    "egl-angle-win32": None,
+    "ffmpeg": "ffmpeg",
+    "ffnvcodec": None,
+    "gl": None,
+    "gl-dxinterop": None,
+    "gl-dxinterop-d3d9": None,
+    "gl-win32": None,
+    "glob": None,
+    "glob-win32": None,
+    "iconv": "libiconv",
+    "javascript": "mujs",
+    "jpeg": "libjpeg-turbo",
+    "lcms2": "lcms2",
+    "libarchive": "libarchive",
+    "libass": "libass",
+    "libavdevice": "ffmpeg",
+    "libbluray": "libbluray",
+    "libcurl": "libcurl",
+    "libplacebo": "libplacebo",
+    "luajit": "luajit",
+    "sdl2-gamepad": "sdl2",
+    "shaderc": "shaderc",
+    "sixel": "libsixel",
+    "spirv-cross": "spirv-cross",
+    "subrandr": "subrandr",
+    "uchardet": "uchardet",
+    "vaapi": "libva",
+    "vaapi-win32": "libva",
+    "vapoursynth": "vapoursynth",
+    "vector": None,
+    "vk-khr-display": None,
+    "vulkan": None,
+    "wasapi": None,
+    "win32": None,
+    "win32-desktop": None,
+    "win32-smtc": None,
+    "win32-threads": None,
+    "zimg": "zimg",
+    "zimg-st428": "zimg",
+    "zlib": "zlib-ng",
+}
+
+# C02: external FFmpeg/static library markers that MUST be named in THIRD-PARTY-NOTICES.txt when present in the DLL.
+EXTERNAL_LIB_NOTICE_MARKERS = (
+    (b"libdav1d", "dav1d"),
+    (b"libvpx", "libvpx"),
+    (b"libaom", "libaom"),
+    (b"libsvtav1", "svt-av1"),
+    (b"SVT-AV1", "svt-av1"),
+    (b"libmp3lame", "lame"),
+    (b"libopus", "libopus"),
+    (b"libvorbis", "libvorbis"),
+    (b"libspeex", "libspeex"),
+    (b"libwebp", "libwebp"),
+    (b"libjxl", "libjxl"),
+    (b"libopenmpt", "libopenmpt"),
+    (b"libaribcaption", "libaribcaption"),
+    (b"libuavs3d", "libuavs3d"),
+    (b"OpenSSL ", "openssl"),
+    (b"libxml2", "libxml2"),
+    (b"zlib-ng", "zlib-ng"),
+    (b"libjpeg-turbo", "libjpeg-turbo"),
+    (b"libpng", "libpng"),
+    (b"glslang", "glslang"),
+    (b"oneVPL", "onevpl"),
+    (b"libmysofa", "libmysofa"),
 )
 
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -114,6 +224,15 @@ def verify_inventory(inventory):
         value = artifact.get(key)
         require(isinstance(value, str) and value and value.strip() == value, f"Invalid binary_artifact.{key}")
     require(artifact.get("configure_mode") == "-Dgpl=false", "Expected binary_artifact.configure_mode == '-Dgpl=false'")
+    mpv_cfg = artifact.get("mpv_configuration")
+    if mpv_cfg is not None:
+        require(
+            isinstance(mpv_cfg, str)
+            and mpv_cfg.startswith("Configuration: ")
+            and "-Dgpl=false" in mpv_cfg
+            and "-Dgpl=true" not in mpv_cfg,
+            "Invalid binary_artifact.mpv_configuration (must start with 'Configuration: ', include '-Dgpl=false', and omit '-Dgpl=true')",
+        )
 
     notices = inventory.get("notices")
     require(
@@ -156,13 +275,20 @@ def verify_inventory(inventory):
     missing_comp_sources = set(components) - source_set
     require(not missing_comp_sources, f"source_components missing LGPL components: {sorted(missing_comp_sources)}")
     require("mpv-winbuild-recipe" in source_set, "source_components must include 'mpv-winbuild-recipe'")
+    require("zhongfly-mpv-winbuild-lgpl" in source_set, "source_components must include 'zhongfly-mpv-winbuild-lgpl'")
     for comp_name, comp in components.items():
         if "-dirty" in comp["revision"]:
-            patch_key = f"{comp_name}-patches"
+            allowed_dirty_keys = {f"{comp_name}-build-scripts", f"{comp_name}-patches"}
             require(
-                patch_key in source_set,
-                f"Dirty revision {comp['revision']!r} for {comp_name} requires {patch_key!r} in source_components",
+                bool(allowed_dirty_keys & source_set),
+                f"Dirty revision {comp['revision']!r} for {comp_name} requires one of {sorted(allowed_dirty_keys)} in source_components",
             )
+            if comp_name == "libplacebo":
+                for sub_key in ("glad", "fast_float"):
+                    require(
+                        sub_key in source_set,
+                        f"Dirty libplacebo revision requires {sub_key!r} in source_components",
+                    )
 
 
 def verify_notices_text(notices_text, inventory, label=NOTICES_NAME):
@@ -220,27 +346,83 @@ def verify_no_forbidden_gpl_markers(data, label="libmpv-2.dll"):
             marker.lower() not in lower,
             f"{label}: forbidden GPL/nonfree marker found: {marker.decode('ascii')}",
         )
+    feat_match = ENABLED_FEATURES_RE.search(data)
+    if feat_match:
+        tokens = feat_match.group(1).decode("latin1", "ignore").split()
+        require(
+            "gpl" not in tokens,
+            f"{label}: forbidden mpv 'gpl' feature token found in 'List of enabled features:'",
+        )
 
 
-def verify_dll_bytes(data, inventory, label="libmpv-2.dll"):
+def verify_dll_bytes(data, inventory, label="libmpv-2.dll", notices_text=None):
     verify_no_forbidden_gpl_markers(data, label=label)
     expected_size = inventory["binary_artifact"]["size_bytes"]
     require(len(data) == expected_size, f"{label}: DLL size mismatch ({len(data)} != {expected_size})")
     actual_sha = hashlib.sha256(data).hexdigest()
     expected_sha = inventory["binary_artifact"]["sha256"].lower()
     require(actual_sha == expected_sha, f"{label}: DLL SHA-256 mismatch ({actual_sha} != {expected_sha})")
+
+    # L223: require positive LGPL build evidence (-Dgpl=false) in mpv Configuration string.
+    cfg_match = MPV_CONFIGURATION_RE.search(data)
+    require(
+        cfg_match is not None and b"-Dgpl=false" in cfg_match.group(1),
+        f"{label}: missing positive LGPL evidence ('Configuration: ... -Dgpl=false')",
+    )
+    # H48: if inventory pins the exact mpv Configuration string, require byte-for-byte match in DLL.
+    expected_cfg = inventory["binary_artifact"].get("mpv_configuration")
+    if expected_cfg:
+        require(
+            expected_cfg.encode("utf-8") in data,
+            f"{label}: pinned binary_artifact.mpv_configuration not found byte-for-byte in DLL",
+        )
+
     for comp_name, comp in inventory["lgpl_components"].items():
         marker_bytes = comp["binary_marker"].encode("utf-8")
         require(
             marker_bytes in data,
             f"{label}: missing expected binary_marker {comp['binary_marker']!r} for {comp_name}",
         )
+
+    # C02: fail if the DLL contains statically linked LGPL libraries missing from lgpl_components.
+    lower_data = data.lower()
+    for needle, comp_key in REQUIRED_LGPL_DLL_MARKERS:
+        if needle.lower() in lower_data:
+            require(
+                comp_key in inventory["lgpl_components"],
+                f"{label}: detected LGPL library {comp_key!r} (marker {needle.decode('ascii')!r}) missing from inventory lgpl_components",
+            )
+
+    # C02: when notices_text is supplied, verify all enabled mpv features and external codec libraries are covered.
+    if notices_text is not None:
+        lower_notices = notices_text.lower()
+        feat_match = ENABLED_FEATURES_RE.search(data)
+        if feat_match:
+            for token in feat_match.group(1).decode("latin1", "ignore").split():
+                if token in FEATURE_TOKEN_NOTICE_MAP:
+                    notice_term = FEATURE_TOKEN_NOTICE_MAP[token]
+                    if notice_term is not None:
+                        require(
+                            notice_term in lower_notices,
+                            f"{label}: enabled feature {token!r} requires {notice_term!r} in {NOTICES_NAME}",
+                        )
+                else:
+                    require(
+                        token.lower() in lower_notices,
+                        f"{label}: unmapped enabled feature {token!r} is missing from {NOTICES_NAME}",
+                    )
+        for needle, notice_term in EXTERNAL_LIB_NOTICE_MARKERS:
+            if needle.lower() in lower_data:
+                require(
+                    notice_term in lower_notices,
+                    f"{label}: bundled library marker {needle.decode('ascii')!r} requires {notice_term!r} in {NOTICES_NAME}",
+                )
     return actual_sha
 
 
-def verify_dll_file(dll_path, inventory):
+def verify_dll_file(dll_path, inventory, notices_text=None):
     require(dll_path.is_file(), f"Missing Windows LGPL DLL: {dll_path}")
-    return verify_dll_bytes(dll_path.read_bytes(), inventory, label=str(dll_path))
+    return verify_dll_bytes(dll_path.read_bytes(), inventory, label=str(dll_path), notices_text=notices_text)
 
 
 def verify_msix(msix_path, inventory, require_offer=False, expected_offer=None):
@@ -266,14 +448,20 @@ def verify_msix(msix_path, inventory, require_offer=False, expected_offer=None):
                 f"{msix_path.name}: missing or empty {lic_member}",
             )
         notices_member = f"licenses/{NOTICES_NAME}"
+        notices_text = archive.read(notices_member).decode("utf-8")
         verify_notices_text(
-            archive.read(notices_member).decode("utf-8"),
+            notices_text,
             inventory,
             label=f"{msix_path.name}!/{notices_member}",
         )
         dll_member = inventory["binary_artifact"]["filename"]
         require(dll_member in members, f"{msix_path.name}: missing {dll_member}")
-        verify_dll_bytes(archive.read(dll_member), inventory, label=f"{msix_path.name}!/{dll_member}")
+        verify_dll_bytes(
+            archive.read(dll_member),
+            inventory,
+            label=f"{msix_path.name}!/{dll_member}",
+            notices_text=notices_text,
+        )
         for member in sorted(members):
             normalized = member.replace("\\", "/").lstrip("/")
             lower_member = normalized.casefold()
@@ -309,11 +497,12 @@ def verify_local(
     inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
     verify_inventory(inventory)
     verify_notices_directory(notices_path, inventory)
+    notices_text = notices_path.read_text(encoding="utf-8")
 
     if dll_path is not None:
-        verify_dll_file(dll_path, inventory)
+        verify_dll_file(dll_path, inventory, notices_text=notices_text)
     elif default_dll_path is not None and default_dll_path.is_file():
-        verify_dll_file(default_dll_path, inventory)
+        verify_dll_file(default_dll_path, inventory, notices_text=notices_text)
     elif not allow_missing_dll:
         raise ValueError(f"Missing Windows LGPL DLL: {default_dll_path}")
 
@@ -462,6 +651,54 @@ def verify_materials(
                     sha256(stream) == entry["sha256"].lower(),
                     f"Materials file SHA-256 mismatch: {member}",
                 )
+
+        # H48: verify instructions do not reference the nonexistent 'ninja mpv-lgpl' target.
+        inst_text = archive.read(instructions["path"]).decode("utf-8", "replace")
+        require(
+            "ninja mpv-lgpl" not in inst_text.lower(),
+            f"{instructions['path']}: invalid build instruction 'ninja mpv-lgpl' (target does not exist; use compile-lgpl-libmpv.patch + ninja mpv)",
+        )
+
+        # H48: verify MANIFEST mpv_configuration matches pinned inventory configuration when present.
+        inv_mpv_cfg = inventory["binary_artifact"].get("mpv_configuration")
+        if inv_mpv_cfg:
+            require(
+                manifest.get("mpv_configuration") == inv_mpv_cfg,
+                "MANIFEST.json mpv_configuration missing or does not match inventory binary_artifact.mpv_configuration",
+            )
+
+        # H48: verify the LGPL build overlay/recipe inside the companion archive actually configures -Dgpl=false
+        # and removes --enable-gpl (rather than shipping an unpatched stock GPL recipe).
+        lgpl_overlay_entry = manifest_sources.get("zhongfly-mpv-winbuild-lgpl") or manifest_sources.get("mpv-winbuild-recipe")
+        if lgpl_overlay_entry:
+            overlay_bytes = archive.read(lgpl_overlay_entry["path"])
+            has_dgpl_false = False
+            removes_enable_gpl = False
+            has_active_enable_gpl = False
+            with tarfile.open(fileobj=io.BytesIO(overlay_bytes), mode="r:*") as tf:
+                for tmember in tf.getmembers():
+                    if not tmember.isfile():
+                        continue
+                    extracted = tf.extractfile(tmember)
+                    if extracted is None:
+                        continue
+                    text = extracted.read().decode("utf-8", "ignore")
+                    if "-Dgpl=false" in text:
+                        has_dgpl_false = True
+                    if tmember.name.endswith(".patch"):
+                        if re.search(r"^-\s*--enable-gpl\b", text, re.M):
+                            removes_enable_gpl = True
+                    elif tmember.name.endswith("ffmpeg.cmake"):
+                        if re.search(r"^\s*--enable-gpl\b", text, re.M):
+                            has_active_enable_gpl = True
+            require(
+                has_dgpl_false,
+                f"{lgpl_overlay_entry['path']}: LGPL build recipe/overlay does not configure '-Dgpl=false'",
+            )
+            require(
+                removes_enable_gpl or not has_active_enable_gpl,
+                f"{lgpl_overlay_entry['path']}: LGPL build recipe/overlay still has active '--enable-gpl' without removing it",
+            )
 
     offer = f"Windows LGPL corresponding source materials\n\n{source_url}\nSHA-256 {expected_sha_lower}\n"
     if write_offer_path is not None:

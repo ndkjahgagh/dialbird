@@ -1,0 +1,21 @@
+macOS LGPL Corresponding Source Offer (LGPL-2.1 Section 6 / LGPL-3.0 Section 4(d))
+===================================================================================
+
+Dialbird Desktop for macOS is distributed as a source build and dynamically loads an
+LGPL-only libmpv.2.dylib (configured with -Dgpl=false) and its relocated @loader_path
+native dependency closure at runtime. Exact bundled filenames, install names, sizes,
+and SHA-256 digests for this build are recorded in licenses/MACOS-NATIVE-INVENTORY.json.
+
+Written Offer:
+Dialbird is open source (Apache-2.0). Source code, build instructions, and release
+artifacts are published at:
+  https://github.com/ndkjahgagh/dialbird/releases
+
+For at least three (3) years from the date of any binary distribution built from this
+project, anyone may obtain the complete corresponding machine-readable source code
+and build scripts for any bundled LGPL libraries at no charge via the releases page
+above or by requesting it at:
+  https://github.com/ndkjahgagh/dialbird/issues
+
+Because libmpv.2.dylib is loaded dynamically via JNA at runtime, users may inspect or
+replace libmpv.2.dylib with a modified ABI-compatible LGPL build at any time.

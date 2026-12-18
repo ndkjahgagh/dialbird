@@ -35,8 +35,9 @@ GNU Lesser General Public License v2.1 or later (see LGPL-2.1.txt)
   and libplacebo (HDR/Dolby Vision GPU tone-mapping & colorspace handling) -
   mpv & VideoLAN/libplacebo developers.
   https://mpv.io / https://libplacebo.org
-- libbluray (including libudfread) and FriBidi (bundled inside the Windows LGPL
-  libmpv-2.dll) - VideoLAN libbluray/libudfread developers and FriBidi developers.
+- libbluray (including libudfread), FriBidi, LAME, libssh, libsoxr, and GNU libiconv
+  (bundled inside the Windows LGPL libmpv-2.dll) - VideoLAN libbluray/libudfread,
+  FriBidi, LAME, libssh, libsoxr, and GNU libiconv developers.
   Exact versions and source locations: see "Windows libmpv-2.dll - exact versions
   and corresponding source" below.
 
@@ -72,12 +73,20 @@ with the following versions and upstream revisions:
   Source code: https://code.videolan.org/videolan/libudfread
 - FriBidi 1.0.18, LGPL-2.1+.
   Source code: https://github.com/fribidi/fribidi
+- LAME 3.100 (libmp3lame), LGPL-2.0+.
+  Source code: https://gitlab.com/shinchiro/lame
+- libssh 0.12.0-dev (statically linked via libcurl), LGPL-2.1+.
+  Source code: https://gitlab.com/libssh/libssh-mirror
+- libsoxr 0.1.3 (SoX Resampler), LGPL-2.1+.
+  Source code: https://gitlab.com/shinchiro/soxr
+- GNU libiconv 1.19.1, LGPL-2.1+.
+  Source code: https://ftp.gnu.org/pub/gnu/libiconv/
 
 Corresponding source and dynamic library replacement (LGPLv2.1 Section 6(a) and
 LGPLv3 Section 4(d)(1)):
 - WINDOWS-NATIVE-INVENTORY.json (packaged alongside this file in licenses/)
-  records the exact libmpv-2.dll SHA-256 digest, upstream revisions, and
-  component inventory for this build.
+  records the exact libmpv-2.dll SHA-256 digest, embedded mpv Configuration
+  string, upstream revisions, and complete LGPL component inventory for this build.
 - Each Windows release of Dialbird Desktop publishes a companion LGPL
   corresponding-source archive
   (DialbirdDesktop-<version>-windows-x86_64-lgpl-sources.zip) alongside
@@ -86,15 +95,87 @@ LGPLv3 Section 4(d)(1)):
   obtained. Public release builds also include the exact download URL and
   SHA-256 digest in licenses/WINDOWS-NATIVE-SOURCE-OFFER.txt.
 - The companion archive provides the complete corresponding source archives for
-  every LGPL component above (libmpv, FFmpeg, libplacebo including the local
-  modifications applied on top of revision 40a885d, libbluray, libudfread, and
-  FriBidi), together with the zhongfly/mpv-winbuild LGPL build recipe
-  (-Dgpl=false) and patch set used to build libmpv-2.dll.
+  every LGPL component above (libmpv, FFmpeg, libplacebo together with the glad
+  and fast_float sources symlinked by libplacebo.cmake, libbluray, libudfread,
+  FriBidi, LAME, libssh, libsoxr, and GNU libiconv), together with the
+  shinchiro/mpv-winbuild-cmake build system and the exact zhongfly/mpv-winbuild
+  LGPL overlay (commit d42a89e52ddd4034cc6a9be57d72d3053c007f55:
+  compile-lgpl-libmpv.patch, build.sh, and .github/workflows/mpv.yml) that
+  removes --enable-gpl/GPL codecs and builds the LGPL libmpv-2.dll via
+  `git am --3way ../compile-lgpl-libmpv.patch` and `ninja -C build64 mpv`.
 - Because libmpv-2.dll is loaded dynamically via JNA from the application root
   directory at runtime (not statically linked into the application), users may
   inspect or replace libmpv-2.dll with a modified ABI-compatible x86_64 LGPL
   build (in unpackaged distributions directly, or by unpacking, substituting
   libmpv-2.dll, and re-signing the MSIX with makeappx.exe and signtool.exe).
+
+
+Windows libmpv-2.dll bundled permissive and weak-copyleft components
+--------------------------------------------------------------------
+The monolithic Windows LGPL libmpv-2.dll (zhongfly/mpv-winbuild 2026-12-03-6a98198312)
+statically links the following permissive and weak-copyleft libraries from the
+mpv-winbuild-cmake package set. Full Apache-2.0, LGPL-2.1, LGPL-3.0, and MIT/BSD
+license terms appear in licenses/ and in the sections above and below:
+
+- OpenSSL 4.2.0-dev (Apache-2.0) - Copyright (c) The OpenSSL Project Authors. https://www.openssl.org
+- shaderc & SPIRV-Cross (Apache-2.0) - Copyright (c) Google LLC / Khronos Group. https://github.com/google/shaderc, https://github.com/KhronosGroup/SPIRV-Cross
+- glslang (BSD-3-Clause / Apache-2.0) - Copyright (c) The Khronos Group Inc. https://github.com/KhronosGroup/glslang
+- libaom 3.15.3 (BSD-2-Clause + Alliance for Open Media Patent License 1.0) - Copyright (c) Alliance for Open Media. https://aomedia.googlesource.com/aom
+- SVT-AV1 (BSD-3-Clause Clear Patent) - Copyright (c) Alliance for Open Media / Intel Corp. https://github.com/AOMediaCodec/SVT-AV1
+- dav1d / libdav1d (BSD-2-Clause) - Copyright (c) 2018-2025 VideoLAN and dav1d Authors. https://code.videolan.org/videolan/dav1d
+- libvpx v1.17.0-125 (BSD-3-Clause) - Copyright (c) WebM Project Authors. https://chromium.googlesource.com/webm/libvpx
+- libopus 1.6.1 (BSD-3-Clause) - Copyright (c) Xiph.Org Foundation and contributors. https://opus-codec.org
+- libvorbis & libspeex (BSD-3-Clause) - Copyright (c) Xiph.Org Foundation. https://xiph.org
+- libwebp (BSD-3-Clause) - Copyright (c) Google Inc. https://chromium.googlesource.com/webm/libwebp
+- libjxl (BSD-3-Clause) - Copyright (c) the JPEG XL Project Authors. https://github.com/libjxl/libjxl
+- libopenmpt 0.8.10 (BSD-3-Clause) - Copyright (c) OpenMPT Project Developers and Contributors. https://lib.openmpt.org
+- libmysofa (BSD-3-Clause) - Copyright (c) Christian Hoene, Symonics GmbH. https://github.com/hoene/libmysofa
+- libuavs3d (BSD-3-Clause) - Copyright (c) uavs3d contributors. https://github.com/uavs3/uavs3d
+- libarchive (BSD-2-Clause) - Copyright (c) Tim Kientzle and libarchive contributors. https://libarchive.org
+- zstd (BSD-3-Clause) - Copyright (c) Meta Platforms, Inc. and affiliates. https://github.com/meta/zstd
+- bzip2 (BSD-style) - Copyright (c) Julian R Seward. https://gitlab.com/bzip2/bzip2
+- libjpeg-turbo 3.2.2 (IJG / BSD-3-Clause / zlib) - Copyright (c) The libjpeg-turbo Project. https://libjpeg-turbo.org
+- libpng (libpng License) - Copyright (c) The PNG Reference Library Authors. https://www.libpng.org
+- zlib-ng (zlib License) - Copyright (c) Jean-loup Gailly, Mark Adler, and zlib-ng contributors. https://github.com/zlib-ng/zlib-ng
+- SDL2 (zlib License) - Copyright (c) Sam Lantinga and SDL contributors. https://libsdl.org
+- brotli (MIT) - Copyright (c) Google Inc. https://github.com/google/brotli
+- libaribcaption (MIT) - Copyright (c) xqq. https://github.com/xqq/libaribcaption
+- LuaJIT 2.1 (MIT) - Copyright (c) Mike Pall / OpenResty LuaJIT2 contributors. https://luajit.org
+- lcms2 / Little-CMS (MIT) - Copyright (c) Marti Maria Saguer. https://www.littlecms.com
+- libxml2 (MIT) - Copyright (c) 1998-2012 Daniel Veillard. https://gitlab.gnome.org/GNOME/libxml2
+- libva & oneVPL / libvpl (MIT) - Copyright (c) Intel Corporation. https://github.com/intel/libva, https://github.com/intel/libvpl
+- libcurl (curl/MIT) - Copyright (c) Daniel Stenberg and contributors. https://curl.se
+- c-ares, libpsl, nghttp2, nghttp3, ngtcp2 (MIT) - Respective upstream authors (used by libcurl).
+- libsixel (MIT) - Copyright (c) Hayaki Saito. https://github.com/saitoha/libsixel
+- libbs2b (MIT) - Copyright (c) Boris Mikhaylov. https://github.com/alexmarsev/libbs2b
+- glad (MIT / BSD-2-Clause) & fast_float (Apache-2.0 / MIT) - Used by libplacebo.
+- MuJS (ISC) - Copyright (c) Artifex Software, Inc. https://mujs.com
+- xz / liblzma (0BSD) - Lasse Collin and contributors. https://tukaani.org/xz/
+- zimg (WTFPL) - Copyright (c) sekrit-twc. https://github.com/sekrit-twc/zimg
+- libmodplug (Public Domain) - Olivier Lapicque and contributors. https://github.com/Konstanty/libmodplug
+- uchardet (MPL-1.1 / GPL-2.0 / LGPL-2.1; used under MPL-1.1 / LGPL-2.1) - Source: https://gitlab.freedesktop.org/uchardet/uchardet
+- subrandr 1.5.0 (MPL-2.0) - Source: https://github.com/afishhh/subrandr
+- VapourSynth headers (LGPL-2.1; optional delay-loaded host VapourSynth.dll, not bundled) - Source: https://github.com/vapoursynth/vapoursynth
+
+BSD 2-Clause License (dav1d, libaom, libarchive, glad):
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice, this
+   list of conditions and the following disclaimer in the documentation and/or
+   other materials provided with the distribution.
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+
+zlib License (zlib-ng, SDL2, libjpeg-turbo):
+This software is provided 'as-is', without any express or implied warranty. In no
+event will the authors be held liable for any damages arising from the use of this
+software. Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it freely,
+subject to the restrictions that the origin must not be misrepresented, altered
+source versions must be plainly marked, and this notice may not be removed.
 
 
 ISC License
@@ -251,8 +332,8 @@ FriBidi (https://github.com/fribidi/fribidi) is licensed under LGPL-2.1-or-later
 The following upstream copyright notices and license texts accompany the subtitle libraries bundled in LGPL libmpv (upstream revision indicated per component).
 
 
-Expat — f9a3eeb3e09fbea04b1c451ffc422ab2f1e45744
-------------------------------------------------
+Expat (bundled in LGPL libmpv)
+------------------------------
 Copyright (c) 1998-2000 Thai Open Source Software Center Ltd and Clark Cooper
 Copyright (c) 2001-2025 Expat maintainers
 
@@ -276,8 +357,8 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
-Fontconfig — daa175d234b8a362eedd4c18c33537cc2d19cd98
------------------------------------------------------
+Fontconfig (bundled in LGPL libmpv)
+-----------------------------------
 fontconfig/COPYING
 
 Copyright © 2000,2001,2002,2003,2004,2006,2007 Keith Packard
@@ -480,8 +561,8 @@ fontconfig/src/ftglue.[ch]
  */
 
 
-FreeType — 42608f77f20749dd6ddc9e0536788eaad70ea4b5
----------------------------------------------------
+FreeType (bundled in LGPL libmpv)
+---------------------------------
 The FreeType Project LICENSE
                     ----------------------------
 
@@ -653,8 +734,8 @@ Legal Terms
 --- end of FTL.TXT ---
 
 
-FreeType BDF driver — 42608f77f20749dd6ddc9e0536788eaad70ea4b5
---------------------------------------------------------------
+FreeType BDF driver (bundled in LGPL libmpv)
+--------------------------------------------
 Copyright (C) 2001-2002 by Francesco Zappa Nardelli
 
 Permission is hereby granted, free of charge, to any person obtaining
@@ -700,8 +781,8 @@ OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR
 THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
-FreeType PCF driver — 42608f77f20749dd6ddc9e0536788eaad70ea4b5
---------------------------------------------------------------
+FreeType PCF driver (bundled in LGPL libmpv)
+--------------------------------------------
 Copyright (C) 2000 by Francesco Zappa Nardelli
 
 Permission is hereby granted, free of charge, to any person obtaining
@@ -724,8 +805,8 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
-FriBidi — 68162babff4f39c4e2dc164a5e825af93bda9983
---------------------------------------------------
+FriBidi 1.0.18 (bundled in Windows LGPL libmpv-2.dll)
+-----------------------------------------------------
 GNU Lesser General Public License v2.1 or later (see LGPL-2.1.txt)
 Source code: https://github.com/fribidi/fribidi
 Copyright (C) 2004 Sharif FarsiWeb, Inc
@@ -733,8 +814,8 @@ Copyright (C) 2001,2002 Behdad Esfahbod
 Copyright (C) 1999,2000 Dov Grobgeld
 
 
-HarfBuzz — c3fcbffa651cea70400552f2a8bd695ad11023c1
----------------------------------------------------
+HarfBuzz (bundled in LGPL libmpv)
+---------------------------------
 HarfBuzz is licensed under the so-called "Old MIT" license.  Details follow.
 For parts of HarfBuzz that are licensed under different licenses see individual
 files names COPYING in subdirectories where applicable.
@@ -779,8 +860,8 @@ ON AN "AS IS" BASIS, AND THE COPYRIGHT HOLDER HAS NO OBLIGATION TO
 PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
 
 
-libunibreak — 304585d8e2d63187507368d612c3d5fff1486368
-------------------------------------------------------
+libunibreak (bundled in LGPL libmpv)
+------------------------------------
 Copyright (C) Wu Yongwei <wuyongwei at gmail dot com>
 Copyright (C) Tom Hacohen <tom at stosb dot com>
 Copyright (C) Petr Filipsky <philodej at gmail dot com>

@@ -66,13 +66,11 @@ fun candidateMpvDirs(os: org.gradle.internal.os.OperatingSystem = org.gradle.int
             dirs.add(File(repoRootDir, "windows/.tools/mpv-lgpl"))
         }
         os.isMacOsX -> {
+            // M217 / L230: Homebrew mpv links GPL FFmpeg/x264/x265 and is refused by LGPL preflight;
+            // only accept an explicit LGPL prefix via -Pdialbird.mpv.dir, DIALBIRD_MPV_DIR, or macos/.tools/mpv-lgpl.
             if (repoRootDir != null) {
                 dirs.add(File(repoRootDir, "macos/.tools/mpv-lgpl"))
             }
-            dirs.add(File("/opt/homebrew/opt/mpv/lib"))
-            dirs.add(File("/opt/homebrew/lib"))
-            dirs.add(File("/usr/local/opt/mpv/lib"))
-            dirs.add(File("/usr/local/lib"))
         }
         else -> {
             if (repoRootDir != null) {
@@ -111,26 +109,43 @@ val forbiddenGplMarkers = listOf(
     "x264_encoder_open",
     "libx265",
     "x265_encoder_open",
+    "librubberband",
+    "rubberband_new",
+    "libfdk_aac",
+    "aacEncoder_Open",
+    "fdk-aac",
+    "libdvdcss",
+    "dvdcss_open",
+    "libvidstab",
+    "libxvid",
+    "libdavs2",
+    "libxavs2",
+    "libfrei0r",
     "This build of mpv is licensed under the GPL",
     "--enable-gpl",
     "--enable-nonfree",
     "-Dgpl=true",
 )
 
+val positiveLgplMarker = "-Dgpl=false"
+val enabledFeaturesHeader = "List of enabled features:"
+val enabledFeaturesRegex = Regex("List of enabled features:\\s*([^\\u0000\\r\\n]+)")
+
 class SinglePassGplMarkerScanner(private val patterns: List<String>) {
     private val lowerByte = IntArray(256) { b -> if (b in 'A'.code..'Z'.code) b + 32 else b }
     private val transitions: IntArray
-    private val outputMasks: IntArray
+    private val outputMasks: LongArray
 
     init {
+        require(patterns.size <= 62) { "At most 62 patterns supported in Long bitmask" }
         val nextList = ArrayList<IntArray>()
         val failList = ArrayList<Int>()
-        val outList = ArrayList<Int>()
+        val outList = ArrayList<Long>()
         fun newNode(): Int {
             val id = nextList.size
             nextList.add(IntArray(256) { -1 })
             failList.add(0)
-            outList.add(0)
+            outList.add(0L)
             return id
         }
         newNode()
@@ -145,7 +160,7 @@ class SinglePassGplMarkerScanner(private val patterns: List<String>) {
                 }
                 node = nxt
             }
-            outList[node] = outList[node] or (1 shl idx)
+            outList[node] = outList[node] or (1L shl idx)
         }
         val queue = ArrayDeque<Int>()
         for (c in 0 until 256) {
@@ -177,14 +192,14 @@ class SinglePassGplMarkerScanner(private val patterns: List<String>) {
             System.arraycopy(nextList[i], 0, flat, i * 256, 256)
         }
         transitions = flat
-        outputMasks = outList.toIntArray()
+        outputMasks = outList.toLongArray()
     }
 
     fun scan(file: File): List<String> {
         val buf = ByteArray(256 * 1024)
         var state = 0
-        var foundMask = 0
-        val fullMask = (1 shl patterns.size) - 1
+        var foundMask = 0L
+        val fullMask = (1L shl patterns.size) - 1L
         file.inputStream().use { inp ->
             while (true) {
                 val read = inp.read(buf)
@@ -195,20 +210,56 @@ class SinglePassGplMarkerScanner(private val patterns: List<String>) {
                     val b = lowerByte[buf[i].toInt() and 0xFF]
                     s = transitions[(s shl 8) or b]
                     val out = outputMasks[s]
-                    if (out != 0) mask = mask or out
+                    if (out != 0L) mask = mask or out
                 }
                 state = s
                 foundMask = mask
                 if (foundMask == fullMask) break
             }
         }
-        return patterns.indices.filter { (foundMask and (1 shl it)) != 0 }.map { patterns[it] }
+        return patterns.indices.filter { (foundMask and (1L shl it)) != 0L }.map { patterns[it] }
     }
 }
 
-val gplMarkerScanner by lazy { SinglePassGplMarkerScanner(forbiddenGplMarkers) }
+val gplMarkerScanner by lazy {
+    SinglePassGplMarkerScanner(forbiddenGplMarkers + listOf(positiveLgplMarker, enabledFeaturesHeader))
+}
 
-fun findGplMarkersInBinary(file: File): List<String> = gplMarkerScanner.scan(file)
+fun hasGplEnabledFeatureTokenInBinary(file: File): Boolean {
+    val tailLen = enabledFeaturesHeader.length + 2048
+    val buf = ByteArray(256 * 1024 + tailLen)
+    var carry = 0
+    file.inputStream().use { inp ->
+        while (true) {
+            val read = inp.read(buf, carry, 256 * 1024)
+            if (read <= 0) break
+            val total = carry + read
+            val text = String(buf, 0, total, Charsets.ISO_8859_1)
+            val m = enabledFeaturesRegex.find(text)
+            if (m != null) {
+                val tokens = m.groupValues[1].trim().split(Regex("\\s+"))
+                if ("gpl" in tokens) return true
+            }
+            carry = minOf(tailLen, total)
+            System.arraycopy(buf, total - carry, buf, 0, carry)
+        }
+    }
+    return false
+}
+
+fun findGplMarkersInBinary(file: File): List<String> {
+    val matched = gplMarkerScanner.scan(file)
+    val hasPositive = positiveLgplMarker in matched
+    val hasFeatures = enabledFeaturesHeader in matched
+    val hits = matched.filterTo(ArrayList()) { it != positiveLgplMarker && it != enabledFeaturesHeader }
+    if (hasFeatures && hasGplEnabledFeatureTokenInBinary(file)) {
+        hits.add("mpv-feature:gpl")
+    }
+    if (file.name.lowercase().startsWith("libmpv") && !hasPositive) {
+        hits.add("missing:-Dgpl=false")
+    }
+    return hits
+}
 
 fun resolveCachedTestMediaDir(): File? = repoRootDir?.let { root ->
     listOf(
@@ -338,7 +389,24 @@ val commonDesktopLicenseFiles = listOf(
 )
 val windowsNativeInventoryFileName = "WINDOWS-NATIVE-INVENTORY.json"
 val linuxNativeInventoryFileName = "LINUX-NATIVE-INVENTORY.json"
-val requiredDesktopLicenseFiles = commonDesktopLicenseFiles + windowsNativeInventoryFileName
+val macosNativeInventoryFileName = "MACOS-NATIVE-INVENTORY.json"
+val linuxNativeOfferFileName = "LINUX-NATIVE-SOURCE-OFFER.txt"
+val macosNativeOfferFileName = "MACOS-NATIVE-SOURCE-OFFER.txt"
+val requiredDesktopLicenseFiles = commonDesktopLicenseFiles + listOf(
+    windowsNativeInventoryFileName,
+    linuxNativeOfferFileName,
+    macosNativeOfferFileName,
+)
+
+fun normalizeNativeArch(rawArch: String? = System.getProperty("os.arch")): String {
+    val norm = rawArch?.trim()?.lowercase().orEmpty()
+    return when (norm) {
+        "amd64", "x86_64", "x64" -> "x86_64"
+        "aarch64", "arm64" -> "aarch64"
+        "" -> "x86_64"
+        else -> norm
+    }
+}
 
 fun computeFileSha256Hex(file: File): String {
     val md = MessageDigest.getInstance("SHA-256")
@@ -372,21 +440,30 @@ fun generateLinuxNativeInventoryJson(
     stagedDir: File,
     outputFile: File,
     packageVersion: String,
-    releaseChannelUrl: String = "https://gitlab.com/dialbird-app/dialbird/-/releases",
+    releaseChannelUrl: String = "https://github.com/ndkjahgagh/dialbird/releases",
     sourceArchivePattern: String? = null,
-) {
+    pinnedHashes: Set<String>? = null,
+): List<Triple<String, String, String>> {
     val sonameRegex = Regex("""\(SONAME\).*?\[([^\]]+)]""")
     val stagedSoFiles = stagedDir.listFiles { f ->
         f.isFile && f.name.contains(".so") && !Files.isSymbolicLink(f.toPath())
     }?.sortedBy { it.name }.orEmpty()
-    val arch = System.getProperty("os.arch")?.trim()?.ifEmpty { "x86_64" } ?: "x86_64"
+    val arch = normalizeNativeArch()
     val archivePattern = sourceArchivePattern?.takeIf { it.isNotBlank() }
-        ?: "DialbirdDesktop-{version}-linux-$arch-lgpl-sources.tar.gz"
-    val noticesJson = commonDesktopLicenseFiles.sorted().joinToString(",\n") { "    ${jsonStringLiteral(it)}" }
+        ?: "DialbirdDesktop-{version}-linux-$arch-lgpl-sources.zip"
+    val noticesJson = (commonDesktopLicenseFiles + linuxNativeOfferFileName).sorted()
+        .joinToString(",\n") { "    ${jsonStringLiteral(it)}" }
+    val summary = ArrayList<Triple<String, String, String>>()
     val libsJson = stagedSoFiles.joinToString(",\n") { libFile ->
         val readelfLines = runBoundedToolOutput(listOf("readelf", "-d", libFile.absolutePath))
         val soname = readelfLines?.firstNotNullOfOrNull { sonameRegex.find(it)?.groupValues?.get(1) } ?: libFile.name
         val sha256 = computeFileSha256Hex(libFile)
+        if (pinnedHashes != null && sha256.lowercase() !in pinnedHashes) {
+            throw GradleException(
+                "REFUSING TO PACKAGE: Staged Linux library ${libFile.name} (SHA-256 $sha256) is not listed in the pinned Linux native inventory.",
+            )
+        }
+        summary.add(Triple(libFile.name, soname, sha256))
         buildString {
             append("    {\n")
             append("      \"filename\": ").append(jsonStringLiteral(libFile.name)).append(",\n")
@@ -409,11 +486,60 @@ fun generateLinuxNativeInventoryJson(
     }
     outputFile.parentFile?.mkdirs()
     outputFile.writeText(json, Charsets.UTF_8)
+    return summary
 }
 
-fun rewriteStagedNoticesForLinux(
+fun generateMacNativeInventoryJson(
+    stagedDir: File,
+    outputFile: File,
+    packageVersion: String,
+    releaseChannelUrl: String = "https://github.com/ndkjahgagh/dialbird/releases",
+): List<Triple<String, String, String>> {
+    val stagedDylibs = stagedDir.listFiles { f ->
+        f.isFile && f.name.endsWith(".dylib") && !Files.isSymbolicLink(f.toPath())
+    }?.sortedBy { it.name }.orEmpty()
+    val arch = normalizeNativeArch()
+    val noticesJson = (commonDesktopLicenseFiles + macosNativeOfferFileName).sorted()
+        .joinToString(",\n") { "    ${jsonStringLiteral(it)}" }
+    val summary = ArrayList<Triple<String, String, String>>()
+    val libsJson = stagedDylibs.joinToString(",\n") { libFile ->
+        val otoolIdLines = runBoundedToolOutput(listOf("otool", "-D", libFile.absolutePath))
+        val installName = otoolIdLines?.drop(1)?.firstOrNull { it.isNotBlank() }?.trim() ?: "@loader_path/${libFile.name}"
+        val sha256 = computeFileSha256Hex(libFile)
+        summary.add(Triple(libFile.name, installName, sha256))
+        buildString {
+            append("    {\n")
+            append("      \"filename\": ").append(jsonStringLiteral(libFile.name)).append(",\n")
+            append("      \"install_name\": ").append(jsonStringLiteral(installName)).append(",\n")
+            append("      \"size_bytes\": ").append(libFile.length()).append(",\n")
+            append("      \"sha256\": ").append(jsonStringLiteral(sha256)).append("\n")
+            append("    }")
+        }
+    }
+    val json = buildString {
+        append("{\n")
+        append("  \"release_channel_url\": ").append(jsonStringLiteral(releaseChannelUrl)).append(",\n")
+        append("  \"package_version\": ").append(jsonStringLiteral(packageVersion)).append(",\n")
+        append("  \"platform\": \"macos\",\n")
+        append("  \"arch\": ").append(jsonStringLiteral(arch)).append(",\n")
+        append("  \"notices\": [\n").append(noticesJson).append("\n  ],\n")
+        append("  \"native_libraries\": [\n").append(libsJson).append("\n  ]\n")
+        append("}\n")
+    }
+    outputFile.parentFile?.mkdirs()
+    outputFile.writeText(json, Charsets.UTF_8)
+    return summary
+}
+
+fun rewriteStagedNoticesForUnixDesktop(
     noticesFile: File,
-    releaseChannelUrl: String = "https://gitlab.com/dialbird-app/dialbird/-/releases",
+    osLabel: String,
+    mainLibName: String,
+    inventoryFileName: String,
+    offerFileName: String,
+    runtimeDirDesc: String,
+    releaseChannelUrl: String,
+    bundledLibs: List<Triple<String, String, String>> = emptyList(),
 ) {
     if (!noticesFile.isFile) return
     val text = noticesFile.readText(Charsets.UTF_8)
@@ -421,46 +547,89 @@ fun rewriteStagedNoticesForLinux(
     val endMarker = "ISC License\n-----------"
     val startIdx = text.indexOf(startMarker)
     val endIdx = if (startIdx >= 0) text.indexOf(endMarker, startIdx) else -1
-    val linuxSection = """
-        Linux libmpv.so.2 - exact versions and corresponding source
+    val libListing = if (bundledLibs.isNotEmpty()) {
+        "\nBundled $osLabel native libraries (filename | id/SONAME | SHA-256):\n" +
+            bundledLibs.joinToString("\n") { (fname, id, sha) -> "- $fname ($id) sha256=$sha" } + "\n"
+    } else {
+        ""
+    }
+    val unixSection = """
+        $osLabel $mainLibName - exact versions and corresponding source
         -----------------------------------------------------------
-        The Linux package bundles LGPL builds of libmpv (libmpv.so.2), FFmpeg,
+        The $osLabel package bundles LGPL builds of libmpv ($mainLibName), FFmpeg,
         libplacebo, libass, and their non-base shared library closure alongside
-        the application in lib/app/resources/.
-
+        the application in $runtimeDirDesc.
+        $libListing
         Corresponding source and dynamic library replacement (LGPLv2.1 Section 6(a) and
         LGPLv3 Section 4(d)(1)):
-        - LINUX-NATIVE-INVENTORY.json (packaged alongside this file in licenses/)
-          records the exact SHA-256 digests and filenames for every bundled Linux
+        - $inventoryFileName (packaged alongside this file in licenses/)
+          records the exact SHA-256 digests and filenames for every bundled $osLabel
           native shared library in this build.
-        - Corresponding source information and release artifacts are published on
-          $releaseChannelUrl.
-        - Because libmpv.so.2 is loaded dynamically via JNA from lib/app/resources/ at runtime
+        - $offerFileName (packaged alongside this file in licenses/) contains the
+          corresponding-source offer, download URL, and SHA-256 checksum for this
+          release on $releaseChannelUrl.
+        - Because $mainLibName is loaded dynamically via JNA from $runtimeDirDesc at runtime
           (not statically linked into the application), users may inspect or replace
-          libmpv.so.2 with a modified ABI-compatible x86_64 LGPL build.
+          $mainLibName with a modified ABI-compatible LGPL build.
 
 
     """.trimIndent()
     var updated = if (startIdx >= 0 && endIdx > startIdx) {
-        text.substring(0, startIdx) + linuxSection + text.substring(endIdx)
+        text.substring(0, startIdx) + unixSection + text.substring(endIdx)
     } else {
         text
     }
     updated = updated
         .replace(
-            """  Exact versions and source locations: see "Windows libmpv-2.dll - exact versions
+            """- libbluray (including libudfread), FriBidi, LAME, libssh, libsoxr, and GNU libiconv
+  (bundled inside the Windows LGPL libmpv-2.dll) - VideoLAN libbluray/libudfread,
+  FriBidi, LAME, libssh, libsoxr, and GNU libiconv developers.
+  Exact versions and source locations: see "Windows libmpv-2.dll - exact versions
   and corresponding source" below.""",
-            """  Exact Linux native library digests: see licenses/LINUX-NATIVE-INVENTORY.json
-  and "Linux libmpv.so.2 - exact versions and corresponding source" below.""",
+            """- Bundled $osLabel LGPL native closure libraries (libmpv, FFmpeg, libplacebo,
+  FriBidi, and any non-base LGPL dependencies listed in licenses/$inventoryFileName).
+  Exact $osLabel native library digests and source offer: see licenses/$inventoryFileName,
+  licenses/$offerFileName, and "$osLabel $mainLibName - exact versions and corresponding source" below.""",
         )
         .replace(
             """  Exact Windows revision: see "Windows libmpv-2.dll - exact versions and
   corresponding source" below.""",
-            """  Exact Linux native library digests: see licenses/LINUX-NATIVE-INVENTORY.json
-  and "Linux libmpv.so.2 - exact versions and corresponding source" below.""",
+            """  Exact $osLabel native library digests and source offer: see licenses/$inventoryFileName,
+  licenses/$offerFileName, and "$osLabel $mainLibName - exact versions and corresponding source" below.""",
         )
+        .replace("FriBidi 1.0.18 (bundled in Windows LGPL libmpv-2.dll)", "FriBidi (bundled in $osLabel LGPL $mainLibName)")
     noticesFile.writeText(updated, Charsets.UTF_8)
 }
+
+fun rewriteStagedNoticesForLinux(
+    noticesFile: File,
+    releaseChannelUrl: String = "https://github.com/ndkjahgagh/dialbird/releases",
+    bundledLibs: List<Triple<String, String, String>> = emptyList(),
+) = rewriteStagedNoticesForUnixDesktop(
+    noticesFile = noticesFile,
+    osLabel = "Linux",
+    mainLibName = "libmpv.so.2",
+    inventoryFileName = linuxNativeInventoryFileName,
+    offerFileName = linuxNativeOfferFileName,
+    runtimeDirDesc = "lib/app/resources/",
+    releaseChannelUrl = releaseChannelUrl,
+    bundledLibs = bundledLibs,
+)
+
+fun rewriteStagedNoticesForMac(
+    noticesFile: File,
+    releaseChannelUrl: String = "https://github.com/ndkjahgagh/dialbird/releases",
+    bundledLibs: List<Triple<String, String, String>> = emptyList(),
+) = rewriteStagedNoticesForUnixDesktop(
+    noticesFile = noticesFile,
+    osLabel = "macOS",
+    mainLibName = "libmpv.2.dylib",
+    inventoryFileName = macosNativeInventoryFileName,
+    offerFileName = macosNativeOfferFileName,
+    runtimeDirDesc = "Contents/app/resources/",
+    releaseChannelUrl = releaseChannelUrl,
+    bundledLibs = bundledLibs,
+)
 
 fun verifyStagedOsLicenses(
     stagedLicDir: File,
@@ -477,19 +646,39 @@ fun verifyStagedOsLicenses(
         }
     }
     val winInv = File(stagedLicDir, windowsNativeInventoryFileName)
+    val linuxOffer = File(stagedLicDir, linuxNativeOfferFileName)
+    val macOffer = File(stagedLicDir, macosNativeOfferFileName)
     when {
         os.isWindows -> {
             if (!winInv.isFile || winInv.length() <= 0L) {
                 throw GradleException("Missing or empty $windowsNativeInventoryFileName in $stageLabel: ${winInv.absolutePath}")
             }
+            if (linuxOffer.exists() || macOffer.exists()) {
+                throw GradleException("REFUSING TO PACKAGE: Non-Windows offer file staged in Windows $stageLabel")
+            }
         }
         os.isLinux -> {
-            if (winInv.exists()) {
-                throw GradleException("REFUSING TO PACKAGE: $windowsNativeInventoryFileName must not be staged for Linux in $stageLabel")
+            if (winInv.exists() || macOffer.exists()) {
+                throw GradleException("REFUSING TO PACKAGE: Non-Linux license inventory/offer staged for Linux in $stageLabel")
             }
             val linuxInv = File(stagedLicDir, linuxNativeInventoryFileName)
             if (!linuxInv.isFile || linuxInv.length() <= 0L) {
                 throw GradleException("Missing or empty $linuxNativeInventoryFileName in $stageLabel: ${linuxInv.absolutePath}")
+            }
+            if (!linuxOffer.isFile || linuxOffer.length() <= 0L) {
+                throw GradleException("Missing or empty $linuxNativeOfferFileName in $stageLabel: ${linuxOffer.absolutePath}")
+            }
+        }
+        os.isMacOsX -> {
+            if (winInv.exists() || linuxOffer.exists()) {
+                throw GradleException("REFUSING TO PACKAGE: Non-macOS license inventory/offer staged for macOS in $stageLabel")
+            }
+            val macInv = File(stagedLicDir, macosNativeInventoryFileName)
+            if (!macInv.isFile || macInv.length() <= 0L) {
+                throw GradleException("Missing or empty $macosNativeInventoryFileName in $stageLabel: ${macInv.absolutePath}")
+            }
+            if (!macOffer.isFile || macOffer.length() <= 0L) {
+                throw GradleException("Missing or empty $macosNativeOfferFileName in $stageLabel: ${macOffer.absolutePath}")
             }
         }
         else -> {
@@ -826,17 +1015,149 @@ fun finalizeStagedLinuxMpvDir(dir: File) {
     runLinuxNativeClosure("--verify", dir.absolutePath)
 }
 
+fun finalizeStagedMacMpvDir(dir: File) {
+    val initialDylibs = dir.listFiles { f -> f.isFile && f.name.endsWith(".dylib") && !Files.isSymbolicLink(f.toPath()) }
+        ?.sortedBy { it.name }
+        .orEmpty()
+    if (initialDylibs.isEmpty()) return
+
+    // L236: ensure each staged dylib exists under its LC_ID_DYLIB leaf name and rewrite install names to @loader_path.
+    val depRegex = Regex("""^\s+(\S+)\s+\(compatibility version""")
+    val canonicalDylibs = ArrayList<File>()
+    for (dylib in initialDylibs) {
+        val idLines = runBoundedToolOutput(listOf("otool", "-D", dylib.absolutePath))
+            ?: throw GradleException("otool -D failed for ${dylib.absolutePath}")
+        val idPath = idLines.drop(1).firstOrNull { it.isNotBlank() }?.trim()
+        val leafName = idPath?.substringAfterLast('/')?.takeIf { it.endsWith(".dylib") } ?: dylib.name
+        val targetFile = if (leafName != dylib.name) {
+            val renamed = File(dir, leafName)
+            if (!renamed.exists()) {
+                Files.move(dylib.toPath(), renamed.toPath())
+            } else {
+                dylib.delete()
+            }
+            renamed
+        } else {
+            dylib
+        }
+        targetFile.setWritable(true, true)
+        canonicalDylibs.add(targetFile)
+    }
+
+    val stagedLeafNames = canonicalDylibs.map { it.name }.toSet()
+    for (dylib in canonicalDylibs) {
+        runBoundedToolOutput(listOf("install_name_tool", "-id", "@loader_path/${dylib.name}", dylib.absolutePath))
+            ?: throw GradleException("install_name_tool -id failed for ${dylib.absolutePath}")
+        val depsLines = runBoundedToolOutput(listOf("otool", "-L", dylib.absolutePath))
+            ?: throw GradleException("otool -L failed for ${dylib.absolutePath}")
+        for (line in depsLines.drop(1)) {
+            val dep = depRegex.find(line)?.groupValues?.get(1) ?: continue
+            if (dep.startsWith("/System/") || dep.startsWith("/usr/lib/") || dep.startsWith("@loader_path/")) continue
+            val depLeaf = dep.substringAfterLast('/')
+            if (depLeaf !in stagedLeafNames) {
+                throw GradleException("REFUSING TO PACKAGE: macOS dylib ${dylib.name} references unstaged non-system dependency $dep")
+            }
+            runBoundedToolOutput(listOf("install_name_tool", "-change", dep, "@loader_path/$depLeaf", dylib.absolutePath))
+                ?: throw GradleException("install_name_tool -change failed for ${dylib.absolutePath} ($dep)")
+        }
+        runBoundedToolOutput(listOf("codesign", "-f", "-s", "-", dylib.absolutePath))
+            ?: throw GradleException("Ad-hoc codesign failed for relocated macOS dylib ${dylib.absolutePath}")
+    }
+
+    // Verify no non-system, non-@loader_path dependency remains.
+    for (dylib in canonicalDylibs) {
+        val verifyLines = runBoundedToolOutput(listOf("otool", "-L", dylib.absolutePath))
+            ?: throw GradleException("Post-relocation otool -L failed for ${dylib.absolutePath}")
+        for (line in verifyLines.drop(1)) {
+            val dep = depRegex.find(line)?.groupValues?.get(1) ?: continue
+            if (!dep.startsWith("/System/") && !dep.startsWith("/usr/lib/") && !dep.startsWith("@loader_path/")) {
+                throw GradleException("REFUSING TO PACKAGE: Non-relocatable dependency '$dep' remains in ${dylib.name}")
+            }
+        }
+    }
+}
+
 val linuxReleaseChannelUrl = providers.gradleProperty("dialbird.linux.releaseChannelUrl")
     .orNull?.trim()?.ifEmpty { null }
-    ?: "https://gitlab.com/dialbird-app/dialbird/-/releases"
+    ?: "https://github.com/ndkjahgagh/dialbird/releases"
 val linuxSourceArchivePattern = providers.gradleProperty("dialbird.linux.sourceArchivePattern")
     .orNull?.trim()?.ifEmpty { null }
+val linuxSourceMaterialsZip = providers.gradleProperty("dialbird.linux.sourceMaterialsZip")
+    .orNull?.trim()?.ifEmpty { null }
+val linuxSourceMaterialsSha256 = providers.gradleProperty("dialbird.linux.sourceMaterialsSha256")
+    .orNull?.trim()?.ifEmpty { null }
+val linuxSourceUrl = providers.gradleProperty("dialbird.linux.sourceUrl")
+    .orNull?.trim()?.ifEmpty { null }
+val linuxNativeInventoryPinPath = providers.gradleProperty("dialbird.linux.nativeInventoryPin")
+    .orNull?.trim()?.ifEmpty { null }
+val linuxRequirePinnedInventory = providers.gradleProperty("dialbird.linux.requirePinnedInventory")
+    .orNull?.equals("true", ignoreCase = true) == true
+
+fun loadLinuxPinnedSha256Set(): Set<String>? {
+    val pinFile = linuxNativeInventoryPinPath?.let(::File)
+        ?: repoRootDir?.let { File(it, "linux/.tools/mpv-lgpl/LINUX-NATIVE-INVENTORY.pin.json") }
+            ?.takeIf { it.isFile }
+    if (pinFile == null) {
+        if (linuxRequirePinnedInventory) {
+            throw GradleException("REFUSING TO PACKAGE: dialbird.linux.requirePinnedInventory=true but no LINUX-NATIVE-INVENTORY.pin.json found")
+        }
+        return null
+    }
+    if (!pinFile.isFile) {
+        throw GradleException("REFUSING TO PACKAGE: Missing Linux native inventory pin file: ${pinFile.absolutePath}")
+    }
+    val hexRe = Regex("\"sha256\"\\s*:\\s*\"([0-9a-fA-F]{64})\"")
+    val hashes = hexRe.findAll(pinFile.readText(Charsets.UTF_8)).map { it.groupValues[1].lowercase() }.toSet()
+    if (hashes.isEmpty()) {
+        throw GradleException("REFUSING TO PACKAGE: No sha256 entries found in ${pinFile.absolutePath}")
+    }
+    return hashes
+}
+
+fun verifyAndWriteLinuxSourceOfferIfProvided(offerOutFile: File) {
+    val params = listOf(linuxSourceMaterialsZip, linuxSourceMaterialsSha256, linuxSourceUrl)
+    val presentCount = params.count { !it.isNullOrBlank() }
+    if (presentCount == 0) return
+    if (presentCount != 3) {
+        throw GradleException(
+            "REFUSING TO PACKAGE: dialbird.linux.sourceMaterialsZip, sourceMaterialsSha256, and sourceUrl must all be provided together.",
+        )
+    }
+    val zipFile = File(linuxSourceMaterialsZip!!)
+    if (!zipFile.isFile || zipFile.length() <= 0L) {
+        throw GradleException("REFUSING TO PACKAGE: Linux LGPL source archive not found: ${zipFile.absolutePath}")
+    }
+    val expectedSha = linuxSourceMaterialsSha256!!.lowercase()
+    if (!Regex("[0-9a-f]{64}").matches(expectedSha)) {
+        throw GradleException("REFUSING TO PACKAGE: Invalid dialbird.linux.sourceMaterialsSha256: $expectedSha")
+    }
+    val actualSha = computeFileSha256Hex(zipFile).lowercase()
+    if (actualSha != expectedSha) {
+        throw GradleException("REFUSING TO PACKAGE: Linux LGPL source archive SHA-256 mismatch ($actualSha != $expectedSha)")
+    }
+    val url = linuxSourceUrl!!
+    if (!url.startsWith("https://") || url.any { it.isWhitespace() } || "?" in url || "#" in url || "@" in url) {
+        throw GradleException("REFUSING TO PACKAGE: Linux LGPL sourceUrl must be a public HTTPS URL without credentials/query/fragment: $url")
+    }
+    ZipFile(zipFile).use { zf ->
+        if (zf.getEntry("MANIFEST.json") == null) {
+            throw GradleException("REFUSING TO PACKAGE: Linux LGPL source archive missing MANIFEST.json: ${zipFile.name}")
+        }
+    }
+    offerOutFile.parentFile?.mkdirs()
+    offerOutFile.writeText(
+        "Linux LGPL corresponding source materials\n\n$url\nSHA-256 $expectedSha\n",
+        Charsets.UTF_8,
+    )
+}
 
 val stagePackagedMpvResources by tasks.registering(Sync::class) {
     dependsOn(verifyLgplMpvPreflight, verifyDesktopLicenses)
     inputs.property("packageVersion", desktopPackageVersion)
     inputs.property("linuxReleaseChannelUrl", linuxReleaseChannelUrl)
     inputs.property("linuxSourceArchivePattern", linuxSourceArchivePattern ?: "")
+    inputs.property("linuxSourceUrl", linuxSourceUrl ?: "")
+    inputs.property("linuxSourceSha", linuxSourceMaterialsSha256 ?: "")
     val os = org.gradle.internal.os.OperatingSystem.current()
     val osSubdir = when {
         os.isWindows -> "windows"
@@ -850,8 +1171,11 @@ val stagePackagedMpvResources by tasks.registering(Sync::class) {
             into("licenses")
         }
     } else if (os.isLinux) {
-        from(file("src/main/resources/licenses")) {
-            include("LINUX-NATIVE-SOURCE-OFFER.txt")
+        from(file("src/main/resources/licenses/$linuxNativeOfferFileName")) {
+            into("licenses")
+        }
+    } else if (os.isMacOsX) {
+        from(file("src/main/resources/licenses/$macosNativeOfferFileName")) {
             into("licenses")
         }
     }
@@ -859,12 +1183,22 @@ val stagePackagedMpvResources by tasks.registering(Sync::class) {
         val osLicDir = File(destinationDir, "licenses")
         if (os.isLinux) {
             finalizeStagedLinuxMpvDir(destinationDir)
+            verifyAndWriteLinuxSourceOfferIfProvided(File(osLicDir, linuxNativeOfferFileName))
             generateLinuxNativeInventoryJson(
                 stagedDir = destinationDir,
                 outputFile = File(osLicDir, linuxNativeInventoryFileName),
                 packageVersion = desktopPackageVersion,
                 releaseChannelUrl = linuxReleaseChannelUrl,
                 sourceArchivePattern = linuxSourceArchivePattern,
+                pinnedHashes = loadLinuxPinnedSha256Set(),
+            )
+        } else if (os.isMacOsX) {
+            finalizeStagedMacMpvDir(destinationDir)
+            generateMacNativeInventoryJson(
+                stagedDir = destinationDir,
+                outputFile = File(osLicDir, macosNativeInventoryFileName),
+                packageVersion = desktopPackageVersion,
+                releaseChannelUrl = linuxReleaseChannelUrl,
             )
         }
         verifyStagedOsLicenses(
@@ -882,11 +1216,14 @@ val stagePackagedLicenseResources by tasks.registering(Sync::class) {
     into(layout.buildDirectory.dir("desktop-app-resources/common/licenses"))
     from(file("src/main/resources/licenses")) {
         include(commonDesktopLicenseFiles)
-        exclude(windowsNativeInventoryFileName)
+        exclude(windowsNativeInventoryFileName, linuxNativeOfferFileName, macosNativeOfferFileName)
     }
     doLast {
-        if (org.gradle.internal.os.OperatingSystem.current().isLinux) {
+        val hostOs = org.gradle.internal.os.OperatingSystem.current()
+        if (hostOs.isLinux) {
             rewriteStagedNoticesForLinux(File(destinationDir, "THIRD-PARTY-NOTICES.txt"), linuxReleaseChannelUrl)
+        } else if (hostOs.isMacOsX) {
+            rewriteStagedNoticesForMac(File(destinationDir, "THIRD-PARTY-NOTICES.txt"), linuxReleaseChannelUrl)
         }
         for (req in commonDesktopLicenseFiles) {
             val staged = File(destinationDir, req)
@@ -894,11 +1231,13 @@ val stagePackagedLicenseResources by tasks.registering(Sync::class) {
                 throw GradleException("Missing or empty staged license file in desktop-app-resources/common/licenses: ${staged.absolutePath}")
             }
         }
-        val forbiddenWinInv = File(destinationDir, windowsNativeInventoryFileName)
-        if (forbiddenWinInv.exists()) {
-            throw GradleException(
-                "REFUSING TO PACKAGE: $windowsNativeInventoryFileName must not be staged in common/licenses: ${forbiddenWinInv.absolutePath}",
-            )
+        for (osSpecific in listOf(windowsNativeInventoryFileName, linuxNativeOfferFileName, macosNativeOfferFileName)) {
+            val forbidden = File(destinationDir, osSpecific)
+            if (forbidden.exists()) {
+                throw GradleException(
+                    "REFUSING TO PACKAGE: $osSpecific must not be staged in common/licenses: ${forbidden.absolutePath}",
+                )
+            }
         }
     }
 }
@@ -908,12 +1247,14 @@ val stageDesktopJpackageInput by tasks.registering(Sync::class) {
     inputs.property("packageVersion", desktopPackageVersion)
     inputs.property("linuxReleaseChannelUrl", linuxReleaseChannelUrl)
     inputs.property("linuxSourceArchivePattern", linuxSourceArchivePattern ?: "")
+    inputs.property("linuxSourceUrl", linuxSourceUrl ?: "")
+    inputs.property("linuxSourceSha", linuxSourceMaterialsSha256 ?: "")
     into(layout.buildDirectory.dir("jpackage-input"))
     from(tasks.named("jar"))
     from(configurations.runtimeClasspath)
     from(file("src/main/resources/licenses")) {
         include(commonDesktopLicenseFiles)
-        exclude(windowsNativeInventoryFileName)
+        exclude(windowsNativeInventoryFileName, linuxNativeOfferFileName, macosNativeOfferFileName)
         into("licenses")
     }
     val os = org.gradle.internal.os.OperatingSystem.current()
@@ -921,6 +1262,16 @@ val stageDesktopJpackageInput by tasks.registering(Sync::class) {
         from(file("src/main/resources/licenses/$windowsNativeInventoryFileName")) {
             into("licenses")
         }
+    } else if (os.isLinux) {
+        from(file("src/main/resources/licenses/$linuxNativeOfferFileName")) {
+            into("licenses")
+        }
+        from(provider { packagedMpvLibraries(os) })
+    } else if (os.isMacOsX) {
+        from(file("src/main/resources/licenses/$macosNativeOfferFileName")) {
+            into("licenses")
+        }
+        from(provider { packagedMpvLibraries(os) })
     } else {
         from(provider { packagedMpvLibraries(os) })
     }
@@ -928,14 +1279,25 @@ val stageDesktopJpackageInput by tasks.registering(Sync::class) {
         val stagedLicDir = File(destinationDir, "licenses")
         if (os.isLinux) {
             finalizeStagedLinuxMpvDir(destinationDir)
-            rewriteStagedNoticesForLinux(File(stagedLicDir, "THIRD-PARTY-NOTICES.txt"), linuxReleaseChannelUrl)
-            generateLinuxNativeInventoryJson(
+            verifyAndWriteLinuxSourceOfferIfProvided(File(stagedLicDir, linuxNativeOfferFileName))
+            val bundled = generateLinuxNativeInventoryJson(
                 stagedDir = destinationDir,
                 outputFile = File(stagedLicDir, linuxNativeInventoryFileName),
                 packageVersion = desktopPackageVersion,
                 releaseChannelUrl = linuxReleaseChannelUrl,
                 sourceArchivePattern = linuxSourceArchivePattern,
+                pinnedHashes = loadLinuxPinnedSha256Set(),
             )
+            rewriteStagedNoticesForLinux(File(stagedLicDir, "THIRD-PARTY-NOTICES.txt"), linuxReleaseChannelUrl, bundled)
+        } else if (os.isMacOsX) {
+            finalizeStagedMacMpvDir(destinationDir)
+            val bundled = generateMacNativeInventoryJson(
+                stagedDir = destinationDir,
+                outputFile = File(stagedLicDir, macosNativeInventoryFileName),
+                packageVersion = desktopPackageVersion,
+                releaseChannelUrl = linuxReleaseChannelUrl,
+            )
+            rewriteStagedNoticesForMac(File(stagedLicDir, "THIRD-PARTY-NOTICES.txt"), linuxReleaseChannelUrl, bundled)
         }
         verifyStagedOsLicenses(
             stagedLicDir = stagedLicDir,

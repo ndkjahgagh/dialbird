@@ -26,27 +26,35 @@ Apache License 2.0 (see Apache-2.0.txt)
 - Gson - Google LLC
 - SMBJ and ASN-One - Jeroen van Erp (Hierynomus)
 - Tink - Google LLC (used by AndroidX Security Crypto)
+- Mbed TLS 3.6.7 (bundled in Android LGPL FFmpeg libavformat.so) - Trusted Firmware / Mbed TLS contributors (https://github.com/Mbed-TLS/mbedtls)
 
 
 GNU Lesser General Public License v2.1 or later (see LGPL-2.1.txt)
 -------------------------------------------------------------------
-- libmpv (0.41.0, LGPL-2.1+) - mpv contributors (built in LGPL-only mode via
-  libmpv-android-lgpl, without GPL components).
+- libmpv (0.41.0, commit 41f6a645068483470267271e1d09966ca3b9f413, LGPL-2.1+) -
+  mpv contributors (built in LGPL-only mode via kunai974/libmpv-android-lgpl
+  tag aar-0.41.0-3, commit a6bce1d7038a3f0cb58c64f784234c70a632d582, -Dgpl=false).
   https://mpv.io - source code: https://github.com/mpv-player/mpv
-  Android LGPL build recipe: https://github.com/kunai974/libmpv-android-lgpl
-- libplacebo (LGPL-2.1+) - libplacebo contributors (bundled inside LGPL libmpv).
+  Android LGPL build recipe: https://github.com/kunai974/libmpv-android-lgpl/releases/tag/aar-0.41.0-3
+- libplacebo (v7.360.1, LGPL-2.1+) - libplacebo contributors (bundled inside LGPL libmpv).
   https://code.videolan.org/videolan/libplacebo
+- Exact Android native inventory & corresponding source offer: see
+  assets/licenses/ANDROID-NATIVE-INVENTORY.json and
+  assets/licenses/ANDROID-NATIVE-SOURCE-OFFER.txt.
 
 
 GNU Lesser General Public License v3.0 or later (see LGPL-3.0.txt and LGPL-3.0-GPL-reference.txt)
 -----------------------------------------------------------------------------------------------------
-- FFmpeg (9.0.1, LGPL-3.0+; libavcodec, libavdevice, libavfilter, libavformat,
-  libavutil, libswresample, libswscale) built in LGPL-only mode (--enable-version3,
-  no --enable-gpl) and dynamically linked by both LGPL libmpv and Media3 FFmpeg
-  audio decoder JNI - the FFmpeg developers.
+- FFmpeg (n9.0.1, commit bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa, LGPL-3.0+;
+  libavcodec, libavdevice, libavfilter, libavformat, libavutil, libswresample,
+  libswscale) built in LGPL-only mode (--enable-version3, no --enable-gpl) and
+  dynamically linked by both LGPL libmpv and Media3 FFmpeg audio decoder JNI -
+  the FFmpeg developers.
   Per LGPL v3.0 Section 4(b), the combined work includes both LGPL-3.0.txt and
   the referenced GNU GPL v3.0 text in LGPL-3.0-GPL-reference.txt.
-  https://ffmpeg.org - source code: https://ffmpeg.org/download.html
+  https://ffmpeg.org - source code: https://github.com/FFmpeg/FFmpeg
+  Exact inventory & source offer: see assets/licenses/ANDROID-NATIVE-INVENTORY.json
+  and assets/licenses/ANDROID-NATIVE-SOURCE-OFFER.txt.
 
 
 SIL Open Font License 1.1 (see OFL-IBM-Plex-Sans.txt)
@@ -65,6 +73,8 @@ MIT License
   https://github.com/peerless2012/libass-android
 - SLF4J (slf4j-nop) - Copyright (c) 2004-2024 QOS.ch Sarl (Switzerland)
 - MBassador - Copyright (c) 2012 Benjamin Diedrichsen (used by SMBJ)
+- libxml2 (bundled in Android LGPL libmpv / FFmpeg) - Copyright (C) 1998-2012 Daniel Veillard. All Rights Reserved.
+  https://gitlab.gnome.org/GNOME/libxml2
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of
 this software and associated documentation files (the "Software"), to deal in
@@ -106,6 +116,33 @@ FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
 COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+BSD 2-Clause License
+--------------------
+- dav1d / libdav1d (bundled in Android LGPL FFmpeg libavcodec.so) -
+  Copyright (c) 2018-2025 VideoLAN and dav1d Authors. All rights reserved.
+  https://code.videolan.org/videolan/dav1d
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice, this
+   list of conditions and the following disclaimer in the documentation and/or
+   other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 BSD 3-Clause License
@@ -678,7 +715,8 @@ FriBidi — 68162babff4f39c4e2dc164a5e825af93bda9983
 --------------------------------------------------
 GNU Lesser General Public License v2.1 or later (see LGPL-2.1.txt)
 Source code: https://github.com/fribidi/fribidi
-Corresponding source for this LGPL-2.1+ library is available upon written request.
+Corresponding source & written offer: see assets/licenses/ANDROID-NATIVE-SOURCE-OFFER.txt
+and assets/licenses/ANDROID-NATIVE-INVENTORY.json.
 
 Copyright (C) 2004 Sharif FarsiWeb, Inc
 Copyright (C) 2001,2002 Behdad Esfahbod

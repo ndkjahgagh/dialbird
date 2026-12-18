@@ -1,0 +1,22 @@
+Linux LGPL Corresponding Source Offer (LGPL-2.1 Section 6 / LGPL-3.0 Section 4(d))
+===================================================================================
+
+Dialbird Desktop for Linux dynamically loads LGPL-2.1+ and LGPL-3.0+ native shared
+libraries (libmpv.so.2, FFmpeg, libplacebo, and their bundled closure) from
+lib/app/resources/ at runtime. Exact bundled filenames, SONAMEs, sizes, and SHA-256
+digests for this package are recorded in licenses/LINUX-NATIVE-INVENTORY.json.
+
+Written Offer:
+Dialbird is open source (Apache-2.0) and publishes Linux release packages together
+with their corresponding LGPL source archive
+(DialbirdDesktop-<version>-linux-x86_64-lgpl-sources.zip) on:
+  https://github.com/ndkjahgagh/dialbird/releases
+
+For at least three (3) years from the date of distribution of this package, anyone
+may obtain the complete corresponding machine-readable source code and build scripts
+for the bundled LGPL libraries at no charge via the releases page above or by
+requesting it at:
+  https://github.com/ndkjahgagh/dialbird/issues
+
+Because libmpv.so.2 is loaded dynamically via JNA from lib/app/resources/, users may
+inspect or replace libmpv.so.2 with a modified ABI-compatible LGPL build at any time.

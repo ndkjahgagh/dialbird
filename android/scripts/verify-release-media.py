@@ -12,8 +12,14 @@ from pathlib import Path, PurePosixPath
 FORBIDDEN = (
     b"--enable-gpl", b"--enable-nonfree", b"-Dgpl=true",
     b"libx264", b"x264_encoder_open", b"libx265", b"x265_encoder_open",
+    b"librubberband", b"rubberband_new",
+    b"libfdk_aac", b"aacEncoder_Open", b"fdk-aac",
+    b"libdvdcss", b"dvdcss_open",
+    b"libvidstab", b"libxvid", b"libdavs2", b"libxavs2", b"libfrei0r",
     b"This build of mpv is licensed under the GPL",
 )
+ENABLED_FEATURES_RE = re.compile(rb"List of enabled features:\s*([^\x00\r\n]+)")
+MPV_CONFIGURATION_RE = re.compile(rb"Configuration:\s*([^\x00\r\n]+)")
 CODEC_NAME = re.compile(rb"x26[45]", re.I)
 OBSOLETE_ENGINE = "LibVLC"
 RESOURCE_NEEDLES = tuple(OBSOLETE_ENGINE.lower().encode(enc) for enc in ("ascii", "utf-16-le", "utf-16-be"))
@@ -32,6 +38,7 @@ NATIVE_MAGICS = (b"MZ", b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
                  b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe")
 LICENSE_FILES = {"Apache-2.0.txt", "LGPL-2.1.txt", "LGPL-3.0.txt", "LGPL-3.0-GPL-reference.txt",
                  "OFL-IBM-Plex-Sans.txt", "THIRD-PARTY-NOTICES.txt"}
+ANDROID_EXTRA_LICENSE_FILES = {"ANDROID-NATIVE-INVENTORY.json", "ANDROID-NATIVE-SOURCE-OFFER.txt"}
 LICENSE_DIRS = {".apk": "assets/licenses", ".aab": "base/assets/licenses", ".msix": "licenses"}
 RELEASE_LOCALES = {"values", "values-es", "values-fr", "values-hi", "values-ar", "values-pt-rBR", "values-zh-rCN"}
 
@@ -78,6 +85,15 @@ def check_native(data, filename, location, metadata):
     for marker in FORBIDDEN:
         if marker.lower() in lower:
             raise ValueError(f"{location}: prohibited media build marker {marker.decode()}")
+    feat_match = ENABLED_FEATURES_RE.search(data)
+    if feat_match:
+        tokens = feat_match.group(1).decode("latin1", "ignore").split()
+        if "gpl" in tokens:
+            raise ValueError(f"{location}: prohibited mpv 'gpl' feature token in 'List of enabled features:'")
+    if filename.lower().startswith("libmpv"):
+        cfg_match = MPV_CONFIGURATION_RE.search(data)
+        if cfg_match is None or b"-Dgpl=false" not in cfg_match.group(1):
+            raise ValueError(f"{location}: missing positive LGPL evidence ('Configuration: ... -Dgpl=false')")
     check_text(data, location)
     allowed = REVIEWED.get(filename, set())
     for hit in CODEC_NAME.finditer(data):
@@ -105,7 +121,7 @@ def scan_archive(archive, label, counts, locales, metadata, allow_custom_seed=Fa
             raise ValueError(f"{location}: forbidden license filename")
         if not allow_custom_seed and path.name.casefold() == "dialbird_custom_seed.json":
             raise ValueError(f"{location}: forbidden custom seed payload in standard release artifact")
-        if any(match in path.name.lower() for match in ("libvlc", "x264", "x265")):
+        if any(match in path.name.lower() for match in ("libvlc", "x264", "x265", "rubberband", "fdk-aac", "fdk_aac", "dvdcss")):
             raise ValueError(f"{location}: forbidden library name")
         with archive.open(entry) as stream:
             prefix = stream.read(8)
@@ -143,7 +159,10 @@ def main():
             license_dir = LICENSE_DIRS.get(package.suffix.lower())
             if license_dir:
                 entries = {entry.filename for entry in archive.infolist() if entry.file_size}
-                missing = {name for name in LICENSE_FILES if f"{license_dir}/{name}" not in entries}
+                required = set(LICENSE_FILES)
+                if package.suffix.lower() in (".apk", ".aab"):
+                    required |= ANDROID_EXTRA_LICENSE_FILES
+                missing = {name for name in required if f"{license_dir}/{name}" not in entries}
                 if missing:
                     raise ValueError(f"{package}: missing license files {sorted(missing)}")
             scan_archive(archive, package.name, counts, locales, metadata, allow_custom_seed=args.allow_custom_seed)

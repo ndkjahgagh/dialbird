@@ -24,6 +24,8 @@ credential_guard:
 lgpl_and_locale_guard:
   stage: guard
   image: python:3.12-slim
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends git >/dev/null
   script:
     - python3 -B android/scripts/ci_guards.py static
     - python3 -B -m unittest discover -s android/scripts -p 'test_*.py'
@@ -268,7 +270,7 @@ desktop_linux_package:
       allow_failure: true
   before_script:
     - |
-      apt-get update -qq && apt-get install -y -qq binutils fakeroot dpkg rpm rpm2cpio cpio patchelf python3 libfontconfig1 libfreetype6 >/dev/null
+      apt-get update -qq && apt-get install -y -qq binutils curl fakeroot dpkg rpm rpm2cpio cpio patchelf python3 libfontconfig1 libfreetype6 >/dev/null
     - chmod +x android/gradlew
   script:
     - |
@@ -276,11 +278,23 @@ desktop_linux_package:
         echo "ERROR: Linux desktop release packaging requires DIALBIRD_MPV_DIR or staged linux/.tools/mpv-lgpl/libmpv.so(.2)."
         exit 1
       fi
+    - |
+      LINUX_SOURCE_GRADLE_ARGS=""
+      if [[ "${CI_COMMIT_TAG:-}" == v* ]]; then
+        if [ -z "${LINUX_LGPL_SOURCES_URL:-}" ] || [ -z "${LINUX_LGPL_SOURCES_SHA256:-}" ]; then
+          echo "ERROR: Tag release ${CI_COMMIT_TAG} requires LINUX_LGPL_SOURCES_URL and LINUX_LGPL_SOURCES_SHA256 CI variables."
+          exit 1
+        fi
+        curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+          -o /tmp/linux-lgpl-sources.zip "${LINUX_LGPL_SOURCES_URL}"
+        printf '%s  %s\n' "${LINUX_LGPL_SOURCES_SHA256}" /tmp/linux-lgpl-sources.zip | sha256sum -c -
+        LINUX_SOURCE_GRADLE_ARGS="-Pdialbird.linux.sourceMaterialsZip=/tmp/linux-lgpl-sources.zip -Pdialbird.linux.sourceMaterialsSha256=${LINUX_LGPL_SOURCES_SHA256} -Pdialbird.linux.sourceUrl=${LINUX_LGPL_SOURCES_URL}"
+      fi
     - cd android
     - |
       # Fail-closed LGPL libmpv preflight: require staged LGPL libmpv.so.2 (via DIALBIRD_MPV_DIR or linux/.tools/mpv-lgpl).
       # packageRpm also runs the --normalize-rpm rebuild (rpm2cpio | cpio, then rpmbuild) on the built package.
-      ./gradlew --no-daemon --max-workers=2 :app-desktop:packageDeb :app-desktop:packageRpm :app-desktop:createDistributable
+      ./gradlew --no-daemon --max-workers=2 ${LINUX_SOURCE_GRADLE_ARGS} :app-desktop:packageDeb :app-desktop:packageRpm :app-desktop:createDistributable
     - |
       deb_file="$(find app-desktop/build/compose/binaries/main/deb -maxdepth 2 -name '*.deb' 2>/dev/null | head -n 1)"
       if [ -z "$deb_file" ]; then
@@ -476,6 +490,10 @@ gitlab_release:
       mkdir -p release-artifacts
       deb_file="$(find android/app-desktop/build/compose/binaries/main/deb -maxdepth 2 -name '*.deb' 2>/dev/null | head -n 1 || true)"
       rpm_file="$(find android/app-desktop/build/compose/binaries/main/rpm -maxdepth 2 -name '*.rpm' 2>/dev/null | head -n 1 || true)"
+      if [ -z "${LINUX_LGPL_SOURCES_URL:-}" ] || [ -z "${LINUX_LGPL_SOURCES_SHA256:-}" ]; then
+        echo "ERROR: Tag release ${CI_COMMIT_TAG} requires LINUX_LGPL_SOURCES_URL and LINUX_LGPL_SOURCES_SHA256."
+        exit 1
+      fi
       if [ -z "$deb_file" ] || [ -z "$rpm_file" ]; then
         echo "ERROR: Verified Linux .deb and .rpm packages are required for tag release ${CI_COMMIT_TAG}"
         exit 1
@@ -506,5 +524,7 @@ gitlab_release:
           url: "${CI_PROJECT_URL}/-/jobs/artifacts/${CI_COMMIT_TAG}/raw/release-artifacts/SHA256SUMS.txt?job=gitlab_release"
         - name: "Gradle Verification Reports (Test, Lint & Debug APK)"
           url: "${CI_PROJECT_URL}/-/jobs/artifacts/${CI_COMMIT_TAG}/browse?job=gradle_verify"
+        - name: "Linux LGPL Corresponding Source Archive"
+          url: "${LINUX_LGPL_SOURCES_URL}"
         - name: "LGPL Native Notices & Inventories"
           url: "${CI_PROJECT_URL}/-/tree/${CI_COMMIT_TAG}/android/app-desktop/src/main/resources/licenses"

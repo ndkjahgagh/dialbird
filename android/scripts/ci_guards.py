@@ -68,9 +68,23 @@ FORBIDDEN_NATIVE_MARKERS = (
     b"x264_encoder_open",
     b"libx265",
     b"x265_encoder_open",
+    b"librubberband",
+    b"rubberband_new",
+    b"libfdk_aac",
+    b"aacEncoder_Open",
+    b"fdk-aac",
+    b"libdvdcss",
+    b"dvdcss_open",
+    b"libvidstab",
+    b"libxvid",
+    b"libdavs2",
+    b"libxavs2",
+    b"libfrei0r",
     b"This build of mpv is licensed under the GPL",
 )
 FORBIDDEN_NATIVE_MARKERS_LOWER = tuple(m.lower() for m in FORBIDDEN_NATIVE_MARKERS)
+ENABLED_FEATURES_RE = re.compile(rb"List of enabled features:\s*([^\x00\r\n]+)")
+MPV_CONFIGURATION_RE = re.compile(rb"Configuration:\s*([^\x00\r\n]+)")
 
 REQUIRED_LICENSE_FILES = (
     "Apache-2.0.txt",
@@ -79,6 +93,10 @@ REQUIRED_LICENSE_FILES = (
     "LGPL-3.0-GPL-reference.txt",
     "OFL-IBM-Plex-Sans.txt",
     "THIRD-PARTY-NOTICES.txt",
+)
+ANDROID_EXTRA_LICENSE_FILES = (
+    "ANDROID-NATIVE-INVENTORY.json",
+    "ANDROID-NATIVE-SOURCE-OFFER.txt",
 )
 
 EXPECTED_LOCALE_DIRS = {
@@ -205,13 +223,23 @@ def cmd_credentials(include_untracked: bool = False, root: pathlib.Path | None =
     return 0
 
 
-def find_forbidden_markers(data: bytes) -> list[str]:
+def find_forbidden_markers(data: bytes, filename: str = "") -> list[str]:
     lower = data.lower()
-    return [
+    hits = [
         marker.decode("ascii")
         for marker, needle in zip(FORBIDDEN_NATIVE_MARKERS, FORBIDDEN_NATIVE_MARKERS_LOWER)
         if needle in lower
     ]
+    feat_match = ENABLED_FEATURES_RE.search(data)
+    if feat_match:
+        tokens = feat_match.group(1).decode("latin1", "ignore").split()
+        if "gpl" in tokens:
+            hits.append("mpv-feature:gpl")
+    if filename.lower().startswith("libmpv"):
+        cfg_match = MPV_CONFIGURATION_RE.search(data)
+        if cfg_match is None or b"-Dgpl=false" not in cfg_match.group(1):
+            hits.append("missing:-Dgpl=false")
+    return hits
 
 
 def element_text(el: ET.Element) -> str:
@@ -370,7 +398,10 @@ def cmd_static(root: pathlib.Path | None = None) -> int:
         return 1
 
     for base in (root / "android/app/src/main/assets/licenses", root / "android/app-desktop/src/main/resources/licenses"):
-        for fname in REQUIRED_LICENSE_FILES:
+        req_files = list(REQUIRED_LICENSE_FILES)
+        if base.name == "licenses" and "assets" in base.parts:
+            req_files.extend(ANDROID_EXTRA_LICENSE_FILES)
+        for fname in req_files:
             fpath = base / fname
             if not fpath.is_file() or fpath.stat().st_size <= 0:
                 print(f"Missing or empty required license file: {fpath}")
@@ -449,7 +480,7 @@ def cmd_post_build(apk_dir_str: str, required_abis: tuple[str, ...], forbid_x86_
             if name.startswith("jni/") and name.endswith(".so"):
                 aar_so_count += 1
                 scanned_so_count += 1
-                hits = find_forbidden_markers(zf.read(name))
+                hits = find_forbidden_markers(zf.read(name), filename=pathlib.Path(name).name)
                 if hits:
                     print(f"::error::Forbidden GPL/nonfree marker(s) {hits} in {aar}:{name}")
                     return 1
@@ -462,7 +493,7 @@ def cmd_post_build(apk_dir_str: str, required_abis: tuple[str, ...], forbid_x86_
         print(f"::error::Expected built APK(s) under {apk_dir_str}, found 0")
         return 1
 
-    required_lic_set = set(REQUIRED_LICENSE_FILES)
+    required_lic_set = set(REQUIRED_LICENSE_FILES) | set(ANDROID_EXTRA_LICENSE_FILES)
     apk_so_count = 0
     for apk in apks:
         with zipfile.ZipFile(apk) as zf:
@@ -491,7 +522,7 @@ def cmd_post_build(apk_dir_str: str, required_abis: tuple[str, ...], forbid_x86_
                     parts = name.split("/")
                     if len(parts) == 3:
                         packaged_abis.setdefault(parts[1], set()).add(parts[2])
-                    hits = find_forbidden_markers(zf.read(name))
+                    hits = find_forbidden_markers(zf.read(name), filename=pathlib.Path(name).name)
                     if hits:
                         print(f"::error::Forbidden GPL/nonfree marker(s) {hits} in {apk}:{name}")
                         return 1

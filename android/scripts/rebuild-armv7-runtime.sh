@@ -89,7 +89,7 @@ cp "$build/libass.so" result/
     -o result/libasskt.so
 
 expected_libs=(libass.so libasskt.so libc++_shared.so libdovi_android.so libplayer.so)
-forbidden_re='(--enable-gpl|--enable-nonfree|-Dgpl=true|libx264|x264_encoder_open|libx265|x265_encoder_open|This build of mpv is licensed under the GPL)'
+forbidden_re='(--enable-gpl|--enable-nonfree|-Dgpl=true|libx264|x264_encoder_open|libx265|x265_encoder_open|librubberband|rubberband_new|libfdk_aac|aacEncoder_Open|fdk-aac|libdvdcss|dvdcss_open|libvidstab|libxvid|libdavs2|libxavs2|libfrei0r|This build of mpv is licensed under the GPL)'
 
 for name in "${expected_libs[@]}"; do
     file="result/$name"

@@ -1,0 +1,34 @@
+Android LGPL Corresponding Source Offer (LGPL-2.1 Section 6 / LGPL-3.0 Section 4(d))
+=====================================================================================
+
+Dialbird for Android / Android TV dynamically links LGPL-2.1+ and LGPL-3.0+ native
+libraries packaged in libmpv-lgpl-0.41.0-3.aar (SHA-256:
+f5e44d6e4f6fb3db3785d088f4c2728e59d26b5642b8271a4717c19ebaa8a7ab) and in-tree
+Media3 FFmpeg JNI bindings (libffmpegJNI.so). Exact component versions and git
+revisions are recorded in assets/licenses/ANDROID-NATIVE-INVENTORY.json:
+
+- Build recipe: https://github.com/kunai974/libmpv-android-lgpl
+  Tag: aar-0.41.0-3 (commit a6bce1d7038a3f0cb58c64f784234c70a632d582)
+- libmpv 0.41.0 (LGPL-2.1+, -Dgpl=false):
+  https://github.com/mpv-player/mpv (commit 41f6a645068483470267271e1d09966ca3b9f413)
+- FFmpeg n9.0.1 (LGPL-3.0+, --enable-version3, zero --enable-gpl):
+  https://github.com/FFmpeg/FFmpeg (commit bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa)
+- libplacebo v7.360.1 (LGPL-2.1+):
+  https://code.videolan.org/videolan/libplacebo (tag v7.360.1)
+- FriBidi 1.0.16 (LGPL-2.1+):
+  https://github.com/fribidi/fribidi (commit 68162babff4f39c4e2dc164a5e825af93bda9983)
+- Dialbird in-tree build & relink scripts:
+  https://github.com/ndkjahgagh/dialbird
+  (android/scripts/rebuild-armv7-runtime.sh, android/scripts/build-media3-ffmpeg-lgpl.ps1)
+
+Written Offer:
+Dialbird is open source (Apache-2.0) and publishes release assets, build scripts,
+and corresponding-source pointers on:
+  https://github.com/ndkjahgagh/dialbird/releases
+
+For at least three (3) years from the date of distribution of this package, anyone
+may obtain the complete corresponding machine-readable source code and build scripts
+for the LGPL libraries listed above (archive pattern:
+Dialbird-<version>-android-lgpl-sources.zip) at no charge via the releases page above
+or by requesting it at:
+  https://github.com/ndkjahgagh/dialbird/issues

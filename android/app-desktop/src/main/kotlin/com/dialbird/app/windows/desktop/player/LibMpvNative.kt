@@ -223,11 +223,27 @@ internal object LibMpvNative {
         "x264_encoder_open",
         "libx265",
         "x265_encoder_open",
+        "librubberband",
+        "rubberband_new",
+        "libfdk_aac",
+        "aacEncoder_Open",
+        "fdk-aac",
+        "libdvdcss",
+        "dvdcss_open",
+        "libvidstab",
+        "libxvid",
+        "libdavs2",
+        "libxavs2",
+        "libfrei0r",
         "This build of mpv is licensed under the GPL",
         "--enable-gpl",
         "--enable-nonfree",
         "-Dgpl=true",
     )
+
+    private const val POSITIVE_DGPL_FALSE_MARKER = "-Dgpl=false"
+    private const val ENABLED_FEATURES_HEADER = "List of enabled features:"
+    private val ENABLED_FEATURES_RE = Regex("List of enabled features:\\s*([^\\u0000\\r\\n]+)")
 
     private const val SCAN_BUFFER_BYTES = 256 * 1024
     private const val MAX_AUDIT_CACHE_ENTRIES = 64
@@ -260,18 +276,18 @@ internal object LibMpvNative {
             if (b in 'A'.code..'Z'.code) b + 32 else b
         }
         private val transitions: IntArray
-        private val outputMasks: IntArray
+        private val outputMasks: LongArray
 
         init {
-            require(patterns.size <= 31) { "At most 31 patterns supported in Int bitmask" }
+            require(patterns.size <= 62) { "At most 62 patterns supported in Long bitmask" }
             val nextList = ArrayList<IntArray>()
             val failList = ArrayList<Int>()
-            val outList = ArrayList<Int>()
+            val outList = ArrayList<Long>()
             fun newNode(): Int {
                 val id = nextList.size
                 nextList.add(IntArray(256) { -1 })
                 failList.add(0)
-                outList.add(0)
+                outList.add(0L)
                 return id
             }
             newNode() // root = 0
@@ -286,7 +302,7 @@ internal object LibMpvNative {
                     }
                     node = next
                 }
-                outList[node] = outList[node] or (1 shl patternIdx)
+                outList[node] = outList[node] or (1L shl patternIdx)
             }
             val queue = ArrayDeque<Int>()
             for (c in 0 until 256) {
@@ -318,15 +334,15 @@ internal object LibMpvNative {
                 System.arraycopy(nextList[i], 0, flat, i * 256, 256)
             }
             transitions = flat
-            outputMasks = outList.toIntArray()
+            outputMasks = outList.toLongArray()
         }
 
         fun scanAndHash(file: File): Pair<List<String>, String> {
             val md = MessageDigest.getInstance("SHA-256")
             val buf = ByteArray(SCAN_BUFFER_BYTES)
             var state = 0
-            var foundMask = 0
-            val fullMask = (1 shl patterns.size) - 1
+            var foundMask = 0L
+            val fullMask = (1L shl patterns.size) - 1L
             file.inputStream().use { inp ->
                 while (true) {
                     val read = inp.read(buf)
@@ -339,7 +355,7 @@ internal object LibMpvNative {
                             val b = lowerByte[buf[i].toInt() and 0xFF]
                             s = transitions[(s shl 8) or b]
                             val out = outputMasks[s]
-                            if (out != 0) {
+                            if (out != 0L) {
                                 mask = mask or out
                             }
                         }
@@ -350,7 +366,7 @@ internal object LibMpvNative {
             }
             val found = ArrayList<String>()
             for (idx in patterns.indices) {
-                if ((foundMask and (1 shl idx)) != 0) {
+                if ((foundMask and (1L shl idx)) != 0L) {
                     found.add(patterns[idx])
                 }
             }
@@ -360,7 +376,31 @@ internal object LibMpvNative {
     }
 
     private val gplScanner: AhoCorasickByteScanner by lazy {
-        AhoCorasickByteScanner(FORBIDDEN_GPL_MARKERS)
+        AhoCorasickByteScanner(FORBIDDEN_GPL_MARKERS + listOf(POSITIVE_DGPL_FALSE_MARKER, ENABLED_FEATURES_HEADER))
+    }
+
+    private fun hasGplEnabledFeatureToken(file: File): Boolean {
+        // Bounded streaming scan for 'List of enabled features: ...' line to detect standalone 'gpl' token (L223).
+        val header = ENABLED_FEATURES_HEADER.toByteArray(Charsets.US_ASCII)
+        val tailLen = header.size + 2048
+        val buf = ByteArray(SCAN_BUFFER_BYTES + tailLen)
+        var carry = 0
+        file.inputStream().use { inp ->
+            while (true) {
+                val read = inp.read(buf, carry, SCAN_BUFFER_BYTES)
+                if (read <= 0) break
+                val total = carry + read
+                val text = String(buf, 0, total, Charsets.ISO_8859_1)
+                val match = ENABLED_FEATURES_RE.find(text)
+                if (match != null) {
+                    val tokens = match.groupValues[1].trim().split(Regex("\\s+"))
+                    if ("gpl" in tokens) return true
+                }
+                carry = minOf(tailLen, total)
+                System.arraycopy(buf, total - carry, buf, 0, carry)
+            }
+        }
+        return false
     }
 
     @Volatile
@@ -558,7 +598,7 @@ internal object LibMpvNative {
         }
 
         lgplScanCountForTest.incrementAndGet()
-        val (markersList, sha256) = runCatching {
+        val (rawMatched, sha256) = runCatching {
             gplScanner.scanAndHash(file)
         }.getOrElse { err ->
             return LgplVerificationResult(
@@ -567,6 +607,17 @@ internal object LibMpvNative {
                 gplMarkersFound = emptyList(),
                 detail = "Failed reading library for LGPL verification (${file.absolutePath}): ${err.message}",
             )
+        }
+        val hasPositiveLgpl = POSITIVE_DGPL_FALSE_MARKER in rawMatched
+        val hasEnabledFeaturesHeader = ENABLED_FEATURES_HEADER in rawMatched
+        val markersList = rawMatched.filterTo(ArrayList()) {
+            it != POSITIVE_DGPL_FALSE_MARKER && it != ENABLED_FEATURES_HEADER
+        }
+        if (hasEnabledFeaturesHeader && runCatching { hasGplEnabledFeatureToken(file) }.getOrDefault(true)) {
+            markersList.add("mpv-feature:gpl")
+        }
+        if (file.name.lowercase().startsWith("libmpv") && !hasPositiveLgpl) {
+            markersList.add("missing:-Dgpl=false")
         }
         val result = buildVerificationResult(file, markersList)
         val cacheKey = LgplAuditCacheKey(

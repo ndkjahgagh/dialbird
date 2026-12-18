@@ -34,8 +34,22 @@ function Test-ReleaseArchiveMedia {
         "x264_encoder_open",
         "libx265",
         "x265_encoder_open",
+        "librubberband",
+        "rubberband_new",
+        "libfdk_aac",
+        "aacEncoder_Open",
+        "fdk-aac",
+        "libdvdcss",
+        "dvdcss_open",
+        "libvidstab",
+        "libxvid",
+        "libdavs2",
+        "libxavs2",
+        "libfrei0r",
         "This build of mpv is licensed under the GPL"
     )
+    $enabledFeaturesRegex = [regex]::new('List of enabled features:\s*([^\x00\r\n]+)')
+    $mpvConfigRegex = [regex]::new('Configuration:\s*([^\x00\r\n]+)')
 
     $avcodecAllowed = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     foreach ($s in @(
@@ -70,6 +84,10 @@ function Test-ReleaseArchiveMedia {
         "LGPL-3.0-GPL-reference.txt",
         "OFL-IBM-Plex-Sans.txt",
         "THIRD-PARTY-NOTICES.txt"
+    )
+    $androidExtraLicenses = @(
+        "ANDROID-NATIVE-INVENTORY.json",
+        "ANDROID-NATIVE-SOURCE-OFFER.txt"
     )
     $licenseDirs = @{
         ".apk"  = "assets/licenses"
@@ -196,6 +214,19 @@ function Test-ReleaseArchiveMedia {
                 throw "${Location}: prohibited media build marker $marker"
             }
         }
+        $featMatch = $enabledFeaturesRegex.Match($text)
+        if ($featMatch.Success) {
+            $tokens = $featMatch.Groups[1].Value -split '\s+'
+            if ($tokens -contains "gpl") {
+                throw "${Location}: prohibited mpv 'gpl' feature token in 'List of enabled features:'"
+            }
+        }
+        if ($FileName.ToLowerInvariant().StartsWith("libmpv")) {
+            $cfgMatch = $mpvConfigRegex.Match($text)
+            if (-not $cfgMatch.Success -or $cfgMatch.Groups[1].Value.IndexOf("-Dgpl=false", [System.StringComparison]::Ordinal) -lt 0) {
+                throw "${Location}: missing positive LGPL evidence ('Configuration: ... -Dgpl=false')"
+            }
+        }
         Assert-NoObsoleteText -Text $text -Location $Location
 
         $allowed = if ($reviewed.ContainsKey($FileName)) { $reviewed[$FileName] } else { $null }
@@ -262,7 +293,7 @@ function Test-ReleaseArchiveMedia {
                 throw "${location}: forbidden custom seed payload in standard release artifact"
             }
             $lowerName = $fileName.ToLowerInvariant()
-            if ($lowerName.Contains("libvlc") -or $lowerName.Contains("x264") -or $lowerName.Contains("x265")) {
+            if ($lowerName.Contains("libvlc") -or $lowerName.Contains("x264") -or $lowerName.Contains("x265") -or $lowerName.Contains("rubberband") -or $lowerName.Contains("fdk-aac") -or $lowerName.Contains("fdk_aac") -or $lowerName.Contains("dvdcss")) {
                 throw "${location}: forbidden library name"
             }
 
@@ -340,7 +371,8 @@ function Test-ReleaseArchiveMedia {
                     }
                 }
                 $missingLics = @()
-                foreach ($lic in $requiredLicenses) {
+                $effectiveLicenses = if ($pkgExt -in @(".apk", ".aab")) { $requiredLicenses + $androidExtraLicenses } else { $requiredLicenses }
+                foreach ($lic in $effectiveLicenses) {
                     if (-not $nonEmptyEntries.Contains("${licDir}/${lic}")) {
                         $missingLics += $lic
                     }

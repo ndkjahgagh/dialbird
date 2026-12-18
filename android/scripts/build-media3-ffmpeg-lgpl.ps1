@@ -172,6 +172,18 @@ try {
         "x264_encoder_open",
         "libx265",
         "x265_encoder_open",
+        "librubberband",
+        "rubberband_new",
+        "libfdk_aac",
+        "aacEncoder_Open",
+        "fdk-aac",
+        "libdvdcss",
+        "dvdcss_open",
+        "libvidstab",
+        "libxvid",
+        "libdavs2",
+        "libxavs2",
+        "libfrei0r",
         "This build of mpv is licensed under the GPL"
     )
 

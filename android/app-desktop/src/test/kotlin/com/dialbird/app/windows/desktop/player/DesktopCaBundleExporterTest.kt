@@ -353,7 +353,7 @@ class DesktopCaBundleExporterTest {
             // 2. Clean binary verdict cached in memory and persisted via optional stamp file keyed by (path, size, mtime, sha256).
             LibMpvNative.clearLgplAuditCacheForTest()
             val cleanFile = File(tempDir, "libmpv-clean.dll").apply {
-                writeBytes("PE..clean-lgpl-ffmpeg-build..".toByteArray(StandardCharsets.US_ASCII))
+                writeBytes("PE..Configuration: -Dgpl=false\nList of enabled features: ffmpeg libplacebo\n".toByteArray(StandardCharsets.US_ASCII))
             }
             val stampFile = File(tempDir, "lgpl-audit.stamp")
 
@@ -380,12 +380,34 @@ class DesktopCaBundleExporterTest {
             assertEquals(0, LibMpvNative.lgplScanCountForTest.get())
 
             // Replacing file contents with GPL marker invalidates cache and triggers a fresh scan.
-            cleanFile.writeBytes("PE..contaminated-with-libx264-marker..".toByteArray(StandardCharsets.US_ASCII))
+            cleanFile.writeBytes("PE..Configuration: -Dgpl=false\ncontaminated-with-libx264-marker..".toByteArray(StandardCharsets.US_ASCII))
             cleanFile.setLastModified(cleanFile.lastModified() + 5_000L)
             val r4 = LibMpvNative.verifyLgplBinaryWithCache(cleanFile, stampFile)
             assertFalse(r4.isLgplVerified)
             assertTrue("libx264" in r4.gplMarkersFound)
             assertEquals(1, LibMpvNative.lgplScanCountForTest.get())
+
+            // L223: reject mpv 'gpl' feature token, missing -Dgpl=false, and librubberband.
+            val gplFeatFile = File(tempDir, "libmpv-gpl-feat.dll").apply {
+                writeBytes("Configuration: -Dgpl=false\nList of enabled features: ffmpeg gpl libplacebo\n".toByteArray(StandardCharsets.US_ASCII))
+            }
+            val rFeat = LibMpvNative.verifyLgplBinary(gplFeatFile)
+            assertFalse(rFeat.isLgplVerified)
+            assertTrue("mpv-feature:gpl" in rFeat.gplMarkersFound)
+
+            val missingOptFile = File(tempDir, "libmpv-no-dgpl.dll").apply {
+                writeBytes("PE..stripped-default-gpl-mpv..".toByteArray(StandardCharsets.US_ASCII))
+            }
+            val rMissing = LibMpvNative.verifyLgplBinary(missingOptFile)
+            assertFalse(rMissing.isLgplVerified)
+            assertTrue("missing:-Dgpl=false" in rMissing.gplMarkersFound)
+
+            val rubberbandFile = File(tempDir, "libmpv-rubberband.dll").apply {
+                writeBytes("Configuration: -Dgpl=false\nlibrubberband\n".toByteArray(StandardCharsets.US_ASCII))
+            }
+            val rRb = LibMpvNative.verifyLgplBinary(rubberbandFile)
+            assertFalse(rRb.isLgplVerified)
+            assertTrue("librubberband" in rRb.gplMarkersFound)
         } finally {
             tempDir.deleteRecursively()
         }
