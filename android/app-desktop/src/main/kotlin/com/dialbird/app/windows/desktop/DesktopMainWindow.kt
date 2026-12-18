@@ -362,6 +362,8 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
         popOutMultiViewWorkspace ||
         poppedOutTileIndices.isNotEmpty()
     val popOutActive = popOutMultiViewWorkspace || poppedOutTileIndices.isNotEmpty()
+    val savedKeepAwakeCount by com.dialbird.app.ui.DesktopKeepAwakeRegistry.activeCount.collectAsState()
+    val savedRecordingKeepAwake = savedKeepAwakeCount > 0
     val displaySleepInhibit by remember {
         derivedStateOf {
             DesktopPowerInhibitor.shouldInhibitDesktopSleep(
@@ -369,6 +371,7 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
                 slots = playbackSlots,
                 popOutMultiViewActive = popOutActive,
                 windowVisible = anyWindowVisible,
+                savedRecordingKeepAwake = savedRecordingKeepAwake,
             )
         }
     }
@@ -378,6 +381,7 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
                 state = uiState,
                 slots = playbackSlots,
                 popOutMultiViewActive = popOutActive,
+                savedRecordingKeepAwake = savedRecordingKeepAwake,
             )
         }
     }

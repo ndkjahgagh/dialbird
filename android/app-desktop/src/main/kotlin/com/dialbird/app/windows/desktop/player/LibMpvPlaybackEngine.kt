@@ -711,6 +711,8 @@ class LibMpvPlaybackEngine(
                     teardownMpvInstanceLocked(shutdownRenderExecutorAfter = false)
                 }
                 nativeInitHookForTest?.invoke()
+                // H21: Ensure LC_NUMERIC=C immediately before mpv_create() (GTK/AWT may restore process locale).
+                LibMpvNative.ensureCLocaleNumeric()
                 val api = LibMpvNative.api
                 val handle = api.mpv_create() ?: throw IllegalStateException("mpv_create returned null")
 
@@ -1278,8 +1280,10 @@ class LibMpvPlaybackEngine(
                 in VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES -> syncVideoDimensions(mpv)
                 "video-frame-info/interlaced" -> if (prop.format == LibMpvNative.MPV_FORMAT_FLAG) {
                     val interlaced = data.getInt(0) != 0
-                    if (interlaced != streamInterlaced) {
-                        streamInterlaced = interlaced
+                    // H18: Latch false-to-true only; video-frame-info/interlaced reflects post-filter frames, so
+                    // reacting to true->false tears down bwdif and creates a continuous add/remove feedback loop.
+                    if (interlaced && !streamInterlaced) {
+                        streamInterlaced = true
                         val gen = openGeneration.get()
                         withLiveMpv(expectedGen = gen) { liveMpv ->
                             applyVideoFilterAndHdrLocked(liveMpv, currentConfig.engineConfig)
@@ -1764,6 +1768,8 @@ class LibMpvPlaybackEngine(
                         loadTargetUrl.startsWith("https://", ignoreCase = true)
                     )
                 val scheme = loadTargetUrl.trim().substringBefore("://", "").lowercase(Locale.ROOT)
+                // H43: Clear stale negative DNS cache before resolving/opening a stream so recovery after a brief drop is immediate.
+                ProxyTrustStore.guardedDns.clearNegativeCache()
                 if (pendingSmbProxyTarget == null && scheme in MpvSlotSecurity.NATIVE_NETWORK_SCHEMES) {
                     val resolution = withContext(Dispatchers.IO) {
                         MpvSlotSecurity.resolveAndPinNativeNetworkTarget(loadTargetUrl, resolvedReq.allowPrivateLan)

@@ -166,7 +166,8 @@ internal object MpvHdrMetadataExtractor {
     ): String {
         val filters = ArrayList<String>(2)
         if (deinterlaceActive) {
-            filters.add("bwdif=mode=send_field")
+            // H18: Only deinterlace interlaced frames so progressive frames pass through untouched once latched.
+            filters.add("bwdif=mode=send_field:deint=interlaced")
         }
         if (d3d11VsrEnabled && useD3d11Api) {
             filters.add("d3d11vpp")

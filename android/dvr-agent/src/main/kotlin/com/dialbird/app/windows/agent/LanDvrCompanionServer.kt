@@ -186,7 +186,14 @@ class LanDvrCompanionServer(
 
     private val desktopPaths = DesktopPlatformPaths.detect(paths.rootDir, osOverride = detectDesktopOs())
     private val prefs = WindowsPreferencesStore(paths)
-    private val parental = ParentalControls(prefs.openParentalStore(paths))
+    private val parental = ParentalControls(
+        runCatching { prefs.openParentalStore(paths) }.getOrElse { e ->
+            System.err.println(
+                "DialbirdDvrAgent: failed to open parental store (${e.javaClass.simpleName}); falling back to fail-closed store.",
+            )
+            WindowsPreferencesStore.failClosedParentalStore()
+        },
+    )
     private val creds = DesktopCredentialStore(desktopPaths)
     private val tlsKeyStore = WindowsTlsKeyStore(
         tlsKeysFile = desktopPaths.tlsKeysFile,

@@ -172,6 +172,51 @@ class Wave6BDesktopOsIntegrationTest {
         assertTrue("stdin EOF must close Python helper cleanly before SIGTERM", pythonProc.stdinClosed)
         assertFalse("Clean stdin-EOF exit must not require SIGTERM destroy()", pythonProc.destroyed)
         linuxInhibitor.close()
+
+        // H39: When systemd-inhibit succeeds for DISPLAY_AND_SYSTEM, the Python session-bus inhibitor MUST ALSO start
+        // (GNOME ignores logind idle inhibitors) and BOTH must be stopped cleanly on release().
+        val dualCommands = ArrayList<List<String>>()
+        lateinit var dualSystemdProc: FakeProcess
+        lateinit var dualPythonProc: FakeProcess
+        val dualLinuxInhibitor = DesktopPowerInhibitor(
+            os = DesktopOs.LINUX,
+            backend = DesktopPowerInhibitor.LinuxPowerInhibitorBackend(
+                processStarter = { cmd ->
+                    dualCommands.add(cmd)
+                    when (cmd.first()) {
+                        "systemd-inhibit" -> FakeProcess(
+                            stayAlive = true,
+                            exitCode = 0,
+                            stdout = "READY\n",
+                            exitOnStdinClose = true,
+                        ).also { dualSystemdProc = it }
+                        "python3" -> FakeProcess(
+                            stayAlive = true,
+                            exitCode = 0,
+                            stdout = "READY\n",
+                            exitOnStdinClose = true,
+                        ).also { dualPythonProc = it }
+                        else -> FakeProcess(stayAlive = false, exitCode = 1)
+                    }
+                },
+            ),
+        )
+        dualLinuxInhibitor.acquire()
+        assertTrue(dualLinuxInhibitor.isInhibited)
+        assertTrue(dualCommands.any { it.first() == "systemd-inhibit" })
+        assertTrue(dualCommands.any { it.first() == "python3" })
+        dualLinuxInhibitor.release()
+        assertFalse(dualLinuxInhibitor.isInhibited)
+        assertTrue(dualSystemdProc.stdinClosed)
+        assertTrue(dualPythonProc.stdinClosed)
+        dualLinuxInhibitor.close()
+
+        // H38: Saved recording keep-awake inhibits display (when visible) and system sleep.
+        val idleState = MainUiState()
+        assertFalse(DesktopPowerInhibitor.shouldInhibitDesktopSleep(idleState, emptyMap(), savedRecordingKeepAwake = false))
+        assertTrue(DesktopPowerInhibitor.shouldInhibitDesktopSleep(idleState, emptyMap(), windowVisible = true, savedRecordingKeepAwake = true))
+        assertFalse(DesktopPowerInhibitor.shouldInhibitDesktopSleep(idleState, emptyMap(), windowVisible = false, savedRecordingKeepAwake = true))
+        assertTrue(DesktopPowerInhibitor.shouldInhibitDesktopSystemSleep(idleState, emptyMap(), savedRecordingKeepAwake = true))
     }
 
     @Test

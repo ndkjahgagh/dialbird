@@ -529,7 +529,7 @@ class Wave3BDesktopSecurityAndEglTest {
             val macAppDir = File(tempRoot, "DialbirdDesktop.app/Contents/MacOS").apply { mkdirs() }
             val macFrameworks = File(tempRoot, "DialbirdDesktop.app/Contents/Frameworks").apply { mkdirs() }
             val cleanMacLib = File(macFrameworks, "libmpv.2.dylib").apply {
-                writeBytes("macho-stub-lgpl-ffmpeg".toByteArray(Charsets.US_ASCII))
+                writeBytes("macho-stub-lgpl-ffmpeg -Dgpl=false".toByteArray(Charsets.US_ASCII))
             }
             val macVerify = LibMpvNative.verifyLgplBinary(cleanMacLib)
             assertTrue(macVerify.isLgplVerified)

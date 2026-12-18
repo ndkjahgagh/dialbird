@@ -414,9 +414,42 @@ internal object LibMpvNative {
     var lastLoadDiagnostic: String? = null
         private set
 
+    private interface CLibrary : Library {
+        fun setlocale(category: Int, locale: String?): String?
+    }
+
+    private val cLibrary: CLibrary? by lazy {
+        if (detectDesktopOs() == DesktopOs.WINDOWS) null
+        else runCatching { Native.load("c", CLibrary::class.java) }.getOrNull()
+    }
+
+    /**
+     * H21: Forces C `LC_NUMERIC` to `"C"` on Linux (category 1) and macOS (category 4) so `mpv_create()`
+     * succeeds under regional UTF-8 desktop locales. Safe for JVM formatting, which does not use C `setlocale`.
+     */
+    fun ensureCLocaleNumeric() {
+        val category = when (detectDesktopOs()) {
+            DesktopOs.LINUX -> 1
+            DesktopOs.MACOS -> 4
+            DesktopOs.WINDOWS -> return
+        }
+        runCatching { cLibrary?.setlocale(category, "C") }
+    }
+
     val api: LibMpvApi by lazy { loadApi() }
 
     fun isAvailable(): Boolean = runCatching { api }.isSuccess
+
+    /** H21: Verifies both library loading and `mpv_create()` succeed (used by `--probe`). */
+    fun probeCreateAndDestroy(): Boolean = runCatching {
+        ensureCLocaleNumeric()
+        val handle = api.mpv_create() ?: return@runCatching false
+        try {
+            true
+        } finally {
+            runCatching { api.mpv_terminate_destroy(handle) }
+        }
+    }.getOrDefault(false)
 
     internal fun candidateLibraryNames(os: DesktopOs = detectDesktopOs()): List<String> = when (os) {
         DesktopOs.WINDOWS -> listOf(DLL_NAME)

@@ -239,7 +239,7 @@ class V343DesktopPackagingRuntimeTest {
     @Test
     fun gradleBuildStagesPlatformSpecificNativeInventoriesSeparatelyFromCommonLicenses() {
         val buildText = repoFile("android/app-desktop/build.gradle.kts").readText()
-        assertTrue("commonDesktopLicenseFiles must exclude WINDOWS-NATIVE-INVENTORY.json", "exclude(windowsNativeInventoryFileName)" in buildText)
+        assertTrue("commonDesktopLicenseFiles must exclude WINDOWS-NATIVE-INVENTORY.json", "exclude(windowsNativeInventoryFileName" in buildText)
         assertTrue("Linux builds must generate LINUX-NATIVE-INVENTORY.json", "LINUX-NATIVE-INVENTORY.json" in buildText)
         assertTrue("Windows inventory must be gated on os.isWindows", "if (os.isWindows)" in buildText)
         assertTrue(

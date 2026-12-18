@@ -172,6 +172,53 @@ class V343ParentalStoreSealingTest {
     }
 
     @Test
+    fun legacy354PlaintextParentalStoreMigratesToAesGcmWithoutFalseTamper() = withPaths { paths ->
+        // H03: Simulate v3.5.4 macOS/Linux state: plaintext parental-prefs.json + parental_store_sealed=true
+        // with NO parental_store_sealed_protection tag in prefs.json.
+        ParentalControls(open(paths, protector = null)).setPin("1357")
+        val mainPrefs = WindowsPreferencesStore(paths)
+        mainPrefs.edit(commit = true) { remove(WindowsPreferencesStore.KEY_PARENTAL_STORE_SEALED_PROTECTION) }
+        assertTrue(sealedMarker(paths))
+        assertEquals(null, mainPrefs.getString(WindowsPreferencesStore.KEY_PARENTAL_STORE_SEALED_PROTECTION, null))
+
+        val key = PlatformCrypto.randomBytes(32)
+        val provider = object : DesktopCredentialStore.AesVaultKeyProvider {
+            override fun getOrCreateKey(): ByteArray = key.copyOf()
+        }
+        val aesProtector = AesGcmParentalPayloadProtector(paths.parentalPrefsFile, provider)
+        val migrated = ParentalControls(open(paths, aesProtector))
+        assertFalse(migrated.integrityFailed())
+        assertTrue(migrated.verify("1357"))
+
+        // On-disk parental store must now be sealed with aes-gcm-v1 and prefs.json must record the protection tag.
+        val upgradedRaw = paths.parentalPrefsFile.readText()
+        assertTrue(WindowsPreferencesStore.PROTECTION_AES_GCM in upgradedRaw)
+        assertEquals(
+            WindowsPreferencesStore.PROTECTION_AES_GCM,
+            WindowsPreferencesStore(paths).getString(WindowsPreferencesStore.KEY_PARENTAL_STORE_SEALED_PROTECTION, null),
+        )
+
+        // Once the protection tag is recorded, replacing the file with plaintext MUST fail closed (Tampered).
+        paths.parentalPrefsFile.writeText("""{"version":1,"entries":{"verifier":{"type":"str","strVal":"fake"}}}""")
+        val swapped = ParentalControls(open(paths, aesProtector))
+        assertTrue(swapped.integrityFailed())
+        assertFalse(swapped.verify("1357"))
+    }
+
+    @Test
+    fun opportunisticResealFailureDoesNotCrashConstructor() = withPaths { paths ->
+        // M160: Plaintext parental store without sealed marker + failing OS keyring must not throw out of constructor.
+        paths.parentalPrefsFile.writeText("""{"version":1,"entries":{}}""")
+        val failingProtector = object : PrefsPayloadProtector {
+            override val protectionTag: String = WindowsPreferencesStore.PROTECTION_AES_GCM
+            override fun protect(clear: ByteArray): ByteArray = throw IllegalStateException("keyring locked")
+            override fun unprotect(protectedBytes: ByteArray): ByteArray = throw IllegalStateException("keyring locked")
+        }
+        val store = open(paths, failingProtector)
+        assertFalse(ParentalControls(store).rules().enabled)
+    }
+
+    @Test
     fun tamperedSealedStoreRefusesEditOverwriteAndKeepsSealedMarker() = withPaths { paths ->
         ParentalControls(open(paths)).setPin("2468")
         // Corrupt the sealed file so it enters Tampered state.

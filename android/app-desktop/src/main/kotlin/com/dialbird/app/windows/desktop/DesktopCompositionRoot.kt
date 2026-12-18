@@ -287,7 +287,12 @@ internal class DesktopAppServices(
                 )
             }
             val prefs = WindowsPreferencesStore(paths)
-            val parentalPrefs = prefs.openParentalStore(paths)
+            val parentalPrefs = runCatching { prefs.openParentalStore(paths) }.getOrElse { e ->
+                System.err.println(
+                    "DialbirdDesktop: failed to open parental store (${e.javaClass.simpleName}); falling back to fail-closed store.",
+                )
+                WindowsPreferencesStore.failClosedParentalStore()
+            }
             val creds = DesktopCredentialStore(desktopPaths)
             val plexSecretStore = WindowsPlexSecretStore(creds)
             val taskScheduler = DesktopDvrSchedulers.forCurrentOs(paths)

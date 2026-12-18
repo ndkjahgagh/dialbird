@@ -243,8 +243,8 @@ class Wave6ADesktopEngineAndWasapiTest {
         // VSR only activates when d3d11VsrEnabled && useD3d11Api (gpu-next d3d11)
         assertEquals("", LibMpvPlaybackEngine.buildDesktopVideoFilterChain(d3d11VsrEnabled = true, useD3d11Api = false, deinterlaceActive = false))
         assertEquals("d3d11vpp", LibMpvPlaybackEngine.buildDesktopVideoFilterChain(d3d11VsrEnabled = true, useD3d11Api = true, deinterlaceActive = false))
-        assertEquals("bwdif=mode=send_field", LibMpvPlaybackEngine.buildDesktopVideoFilterChain(d3d11VsrEnabled = false, useD3d11Api = true, deinterlaceActive = true))
-        assertEquals("bwdif=mode=send_field,d3d11vpp", LibMpvPlaybackEngine.buildDesktopVideoFilterChain(d3d11VsrEnabled = true, useD3d11Api = true, deinterlaceActive = true))
+        assertEquals("bwdif=mode=send_field:deint=interlaced", LibMpvPlaybackEngine.buildDesktopVideoFilterChain(d3d11VsrEnabled = false, useD3d11Api = true, deinterlaceActive = true))
+        assertEquals("bwdif=mode=send_field:deint=interlaced,d3d11vpp", LibMpvPlaybackEngine.buildDesktopVideoFilterChain(d3d11VsrEnabled = true, useD3d11Api = true, deinterlaceActive = true))
 
         assertTrue(LibMpvPlaybackEngine.shouldDeinterlace(DesktopDeinterlaceMode.AUTO, streamInterlaced = true))
         assertFalse(LibMpvPlaybackEngine.shouldDeinterlace(DesktopDeinterlaceMode.AUTO, streamInterlaced = false))
@@ -258,7 +258,7 @@ class Wave6ADesktopEngineAndWasapiTest {
             streamInterlaced = true,
         )
         assertEquals("yes", hdrOpts["target-colorspace-hint"])
-        assertEquals("bwdif=mode=send_field,d3d11vpp", hdrOpts["vf"])
+        assertEquals("bwdif=mode=send_field:deint=interlaced,d3d11vpp", hdrOpts["vf"])
 
         // Disk cache options
         val tempRoot = Files.createTempDirectory("dialbird-cache-opts-").toFile()

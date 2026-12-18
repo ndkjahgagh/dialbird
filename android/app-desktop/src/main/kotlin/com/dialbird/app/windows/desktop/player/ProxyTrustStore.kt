@@ -132,8 +132,9 @@ internal object ProxyTrustStore {
         }
     }
 
+    // H43: Match sharedDns 15s negative TTL so a brief offline/wake drop never blocks playback for 10 minutes.
     internal val guardedDns: IptvHttpClient.CachedIpv4FirstDns =
-        IptvHttpClient.CachedIpv4FirstDns(plexDirectAwareDns)
+        IptvHttpClient.CachedIpv4FirstDns(plexDirectAwareDns, negativeTtlMs = 15_000L)
 
     internal val loopbackOnlyDns: Dns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {

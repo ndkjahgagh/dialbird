@@ -154,12 +154,37 @@ actual fun Modifier.dialbirdPlatformBackDispatch(): Modifier = composed {
     }
 }
 
+/** H38: Reference-counted keep-awake registry so saved-recording dialogs inhibit desktop display/system sleep. */
+object DesktopKeepAwakeRegistry {
+    private val _activeCount = kotlinx.coroutines.flow.MutableStateFlow(0)
+    val activeCount: kotlinx.coroutines.flow.StateFlow<Int> = _activeCount
+
+    fun acquire() {
+        _activeCount.value = _activeCount.value + 1
+    }
+
+    fun release() {
+        _activeCount.value = (_activeCount.value - 1).coerceAtLeast(0)
+    }
+}
+
 @Composable
 actual fun PlatformDialogWindowEffect(
     secure: Boolean,
     keepScreenOn: Boolean,
     immersiveBars: Boolean,
-) = Unit
+) {
+    androidx.compose.runtime.DisposableEffect(keepScreenOn) {
+        if (keepScreenOn) {
+            DesktopKeepAwakeRegistry.acquire()
+        }
+        onDispose {
+            if (keepScreenOn) {
+                DesktopKeepAwakeRegistry.release()
+            }
+        }
+    }
+}
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable

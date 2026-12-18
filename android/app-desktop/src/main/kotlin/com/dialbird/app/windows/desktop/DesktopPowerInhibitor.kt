@@ -346,7 +346,7 @@ class DesktopPowerInhibitor(
         private val shutdownTimeoutMs: Long = 500L,
     ) : PowerInhibitorBackend {
         private val lock = Any()
-        private var activeProcess: Process? = null
+        private var activeProcesses: MutableList<Process> = mutableListOf()
         private var activeLevel: InhibitionLevel = InhibitionLevel.NONE
         private var shutdownHook: Thread? = null
 
@@ -357,20 +357,21 @@ class DesktopPowerInhibitor(
                 release()
                 return false
             }
-            var oldProc: Process? = null
+            val oldProcs: List<Process>
             synchronized(lock) {
-                if (activeProcess?.isAlive == true && activeLevel == level) {
+                if (activeProcesses.isNotEmpty() && activeProcesses.all { it.isAlive } && activeLevel == level) {
                     return true
                 }
-                oldProc = activeProcess
-                activeProcess = null
+                oldProcs = activeProcesses.toList()
+                activeProcesses.clear()
                 activeLevel = InhibitionLevel.NONE
             }
-            if (oldProc != null) {
+            for (oldProc in oldProcs) {
                 stopInhibitorProcess(oldProc)
             }
 
             synchronized(lock) {
+                val started = mutableListOf<Process>()
                 // Primary: long-lived systemd-inhibit with explicit stdout READY handshake and stdin-EOF exit.
                 val what = if (level == InhibitionLevel.DISPLAY_AND_SYSTEM) "idle:sleep" else "sleep"
                 val systemdCmd = listOf(
@@ -384,22 +385,23 @@ class DesktopPowerInhibitor(
                     "printf 'READY\\n'; exec cat",
                 )
                 startAndAwaitReady(systemdCmd)?.let { proc ->
-                    activeProcess = proc
-                    activeLevel = level
-                    registerShutdownHookLocked()
-                    return true
+                    started.add(proc)
                 }
 
-                // Secondary (display+system only): persistent Python session-bus ScreenSaver.Inhibit keeping
-                // the D-Bus connection open until stdin EOF, then calling UnInhibit cleanly.
+                // H39: For DISPLAY_AND_SYSTEM, ALSO start the session-bus ScreenSaver/GNOME SessionManager
+                // inhibitor even when systemd-inhibit succeeds, because GNOME Shell / gsd-power ignore
+                // logind idle inhibitors and require a session-bus inhibitor to keep the display awake.
                 if (level == InhibitionLevel.DISPLAY_AND_SYSTEM) {
                     val pythonCmd = listOf("python3", "-u", "-c", PYTHON_SCREENSAVER_INHIBIT_SCRIPT)
                     startAndAwaitReady(pythonCmd)?.let { proc ->
-                        activeProcess = proc
-                        activeLevel = level
-                        registerShutdownHookLocked()
-                        return true
+                        started.add(proc)
                     }
+                }
+                if (started.isNotEmpty()) {
+                    activeProcesses.addAll(started)
+                    activeLevel = level
+                    registerShutdownHookLocked()
+                    return true
                 }
                 return false
             }
@@ -444,11 +446,11 @@ class DesktopPowerInhibitor(
         }
 
         override fun release() {
-            val procToStop: Process?
+            val procsToStop: List<Process>
             val hookToRemove: Thread?
             synchronized(lock) {
-                procToStop = activeProcess
-                activeProcess = null
+                procsToStop = activeProcesses.toList()
+                activeProcesses.clear()
                 activeLevel = InhibitionLevel.NONE
                 hookToRemove = shutdownHook
                 shutdownHook = null
@@ -456,8 +458,8 @@ class DesktopPowerInhibitor(
             if (hookToRemove != null) {
                 runCatching { Runtime.getRuntime().removeShutdownHook(hookToRemove) }
             }
-            if (procToStop != null) {
-                stopInhibitorProcess(procToStop)
+            for (proc in procsToStop) {
+                stopInhibitorProcess(proc)
             }
         }
 
@@ -484,14 +486,14 @@ class DesktopPowerInhibitor(
         private fun registerShutdownHookLocked() {
             if (shutdownHook != null) return
             val hook = Thread({
-                val proc = synchronized(lock) {
-                    val p = activeProcess
-                    activeProcess = null
+                val procs = synchronized(lock) {
+                    val list = activeProcesses.toList()
+                    activeProcesses.clear()
                     activeLevel = InhibitionLevel.NONE
                     shutdownHook = null
-                    p
+                    list
                 }
-                if (proc != null) {
+                for (proc in procs) {
                     stopInhibitorProcess(proc)
                 }
             }, "dialbird-linux-inhibit-cleanup").apply { isDaemon = true }
@@ -510,18 +512,40 @@ class DesktopPowerInhibitor(
                     gi.require_version('Gio', '2.0')
                     from gi.repository import Gio, GLib
                     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-                    res = bus.call_sync(
-                        'org.freedesktop.ScreenSaver',
-                        '/org/freedesktop/ScreenSaver',
-                        'org.freedesktop.ScreenSaver',
-                        'Inhibit',
-                        GLib.Variant('(ss)', ('Dialbird', 'Media playback')),
-                        GLib.VariantType('(u)'),
-                        Gio.DBusCallFlags.NONE,
-                        1500,
-                        None,
-                    )
-                    cookie = res.unpack()[0]
+                    un_dest = 'org.freedesktop.ScreenSaver'
+                    un_path = '/org/freedesktop/ScreenSaver'
+                    un_iface = 'org.freedesktop.ScreenSaver'
+                    un_method = 'UnInhibit'
+                    try:
+                        res = bus.call_sync(
+                            'org.freedesktop.ScreenSaver',
+                            '/org/freedesktop/ScreenSaver',
+                            'org.freedesktop.ScreenSaver',
+                            'Inhibit',
+                            GLib.Variant('(ss)', ('Dialbird', 'Media playback')),
+                            GLib.VariantType('(u)'),
+                            Gio.DBusCallFlags.NONE,
+                            1500,
+                            None,
+                        )
+                        cookie = res.unpack()[0]
+                    except Exception:
+                        res = bus.call_sync(
+                            'org.gnome.SessionManager',
+                            '/org/gnome/SessionManager',
+                            'org.gnome.SessionManager',
+                            'Inhibit',
+                            GLib.Variant('(susu)', ('Dialbird', 0, 'Media playback', 8)),
+                            GLib.VariantType('(u)'),
+                            Gio.DBusCallFlags.NONE,
+                            1500,
+                            None,
+                        )
+                        cookie = res.unpack()[0]
+                        un_dest = 'org.gnome.SessionManager'
+                        un_path = '/org/gnome/SessionManager'
+                        un_iface = 'org.gnome.SessionManager'
+                        un_method = 'Uninhibit'
                     sys.stdout.write('READY\n')
                     sys.stdout.flush()
                     try:
@@ -529,10 +553,10 @@ class DesktopPowerInhibitor(
                     finally:
                         try:
                             bus.call_sync(
-                                'org.freedesktop.ScreenSaver',
-                                '/org/freedesktop/ScreenSaver',
-                                'org.freedesktop.ScreenSaver',
-                                'UnInhibit',
+                                un_dest,
+                                un_path,
+                                un_iface,
+                                un_method,
                                 GLib.Variant('(u)', (cookie,)),
                                 None,
                                 Gio.DBusCallFlags.NONE,
@@ -605,8 +629,10 @@ class DesktopPowerInhibitor(
             slots: Map<Int, PlayerSlotState>,
             popOutMultiViewActive: Boolean = false,
             windowVisible: Boolean = true,
+            savedRecordingKeepAwake: Boolean = false,
         ): Boolean {
             if (state.cast.isConnected) return false
+            if (savedRecordingKeepAwake && windowVisible) return true
             val sp = state.singlePlayer
             if (sp.isSinglePlayerOpen) {
                 if (!windowVisible || sp.isPaused || sp.errorMessage != null) return false
@@ -629,8 +655,10 @@ class DesktopPowerInhibitor(
             state: MainUiState,
             slots: Map<Int, PlayerSlotState>,
             popOutMultiViewActive: Boolean = false,
+            savedRecordingKeepAwake: Boolean = false,
         ): Boolean {
             if (state.cast.isConnected) return false
+            if (savedRecordingKeepAwake) return true
             val sp = state.singlePlayer
             if (sp.isSinglePlayerOpen) {
                 if (sp.isPaused || sp.errorMessage != null) return false

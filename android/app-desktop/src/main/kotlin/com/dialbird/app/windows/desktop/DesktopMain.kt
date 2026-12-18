@@ -45,6 +45,8 @@ private fun resolveCliDataDir(args: Array<String>): Pair<File?, String?> {
 }
 
 fun main(args: Array<String>) {
+    // H21: Force LC_NUMERIC=C before AWT/Compose initialization so libmpv mpv_create() succeeds on Linux/macOS.
+    LibMpvNative.ensureCLocaleNumeric()
     if (args.firstOrNull() == "--dvr-agent") {
         com.dialbird.app.windows.agent.main(args.drop(1).toTypedArray())
         return
@@ -78,10 +80,12 @@ fun main(args: Array<String>) {
 
     if (isProbe) {
         val libAvailable = LibMpvNative.isAvailable()
-        val ok = dirError == null && libAvailable
+        val handleCreatable = if (libAvailable) LibMpvNative.probeCreateAndDestroy() else false
+        val ok = dirError == null && libAvailable && handleCreatable
         val errMsg = when {
             dirError != null -> dirError.message ?: dirError.javaClass.simpleName
             !libAvailable -> "libmpv native library could not be loaded"
+            !handleCreatable -> "libmpv loaded but mpv_create() returned null (check LC_NUMERIC locale/runtime)"
             else -> null
         }
         val payload = DesktopProbeResult(

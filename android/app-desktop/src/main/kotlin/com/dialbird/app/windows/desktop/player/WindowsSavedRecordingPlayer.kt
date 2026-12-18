@@ -89,10 +89,22 @@ internal class LocalhostSmbRangeProxy(
     private val pool = WindowsSavedRecordingPlayer.newSmbProxyWorkerPool()
     private val closed = AtomicBoolean(false)
     private val targets = ConcurrentHashMap<String, RegisteredSmbTarget>()
+    private val failedPartKeys = ConcurrentHashMap.newKeySet<String>()
     private val activeClients = ConcurrentHashMap.newKeySet<Socket>()
 
     val boundPort: Int get() = socket.localPort
     internal val activeClientCount: Int get() = activeClients.size
+
+    /** M45: Returns true and clears the failure flag if any SMB read failed or truncated prematurely. */
+    fun consumeAnyReadFailure(): Boolean {
+        if (failedPartKeys.isEmpty()) return false
+        failedPartKeys.clear()
+        return true
+    }
+
+    fun clearReadFailures() {
+        failedPartKeys.clear()
+    }
 
     fun registerTarget(recordingId: String, relativePath: String): String {
         if (closed.get()) return ""
@@ -240,8 +252,19 @@ internal class LocalhostSmbRangeProxy(
                         return
                     }
                 }
-                val session = runCatching { readSessionOpener(cfg, registered.relativePath) }.getOrNull()
+                // M45: Retry transient SMB open failures briefly before returning 502 and recording a failure.
+                var session: SmbRecordingStorageBase.ReadHandle? = null
+                val openBackoffsMs = longArrayOf(0L, 200L, 500L)
+                for (delayMs in openBackoffsMs) {
+                    if (closed.get()) break
+                    if (delayMs > 0L) {
+                        runCatching { Thread.sleep(delayMs) }
+                    }
+                    session = runCatching { readSessionOpener(cfg, registered.relativePath) }.getOrNull()
+                    if (session != null) break
+                }
                 if (session == null) {
+                    failedPartKeys.add(partKey)
                     writeSimple(sock.getOutputStream(), 502, "SMB Open Failed")
                     return
                 }
@@ -278,8 +301,19 @@ internal class LocalhostSmbRangeProxy(
                         var pos = start
                         var remaining = len
                         while (remaining > 0L && !closed.get()) {
-                            val n = handle.read(pos, buf, 0, minOf(remaining, buf.size.toLong()).toInt())
-                            if (n <= 0) break
+                            val n = try {
+                                handle.read(pos, buf, 0, minOf(remaining, buf.size.toLong()).toInt())
+                            } catch (_: Exception) {
+                                // M45: Catch SMBRuntimeException / IOException from SMB read separately from client socket writes.
+                                failedPartKeys.add(partKey)
+                                return
+                            }
+                            if (n <= 0) {
+                                if (remaining > 0L && !closed.get()) {
+                                    failedPartKeys.add(partKey)
+                                }
+                                break
+                            }
                             out.write(buf, 0, n)
                             pos += n
                             remaining -= n
@@ -290,6 +324,8 @@ internal class LocalhostSmbRangeProxy(
             }
         } catch (_: IOException) {
             // Client aborted range request (e.g. Broken pipe / Connection reset during seek).
+        } catch (_: Exception) {
+            // Unexpected SMB/proxy error during request handling; ensure socket closes cleanly.
         }
     }
 
@@ -624,18 +660,40 @@ class WindowsSavedRecordingPlayer(
     internal fun handlePartEnded() {
         if (released.get()) return
         val resumePosSnapshot = slot.currentPositionMs() ?: _state.value.currentPositionMs
+        val durationSnapshot = slot.durationMs() ?: _state.value.durationMs
         synchronized(jobLock) {
             chasePlayJob?.cancel()
             chasePlayJob = null
             if (released.get()) return
+            val partIdxSnapshot = currentPartIdx
+            val currentUri = rawUris.getOrNull(partIdxSnapshot)
+            val isSmbPart = currentUri?.startsWith("smb://", ignoreCase = true) == true ||
+                smbRelativePath.isNotBlank()
+            val proxyReadFailed = synchronized(proxyLock) { smbProxy?.consumeAnyReadFailure() == true }
+            val prematureNonGrowingSmbEof = !isGrowingProvider() && (
+                proxyReadFailed ||
+                    (isSmbPart && durationSnapshot > 10_000L && resumePosSnapshot < durationSnapshot - 5_000L)
+                )
+            if (prematureNonGrowingSmbEof) {
+                // M45: Treat mid-playback SMB read failure / premature truncation as an error, keeping
+                // currentPositionMs intact instead of advancing parts or marking the recording watched.
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        isBuffering = false,
+                        isEnded = false,
+                        hasError = true,
+                        currentPositionMs = resumePosSnapshot.coerceAtLeast(0L),
+                    )
+                }
+                return
+            }
             val nextIdx = advancePartLocked()
             if (nextIdx != null) {
                 openPartLocked(nextIdx, 0L, autoPlay = wantPlay)
                 return
             }
             val expectedSeq = openSeq
-            val partIdxSnapshot = currentPartIdx
-            val currentUri = rawUris.getOrNull(partIdxSnapshot)
             chasePlayJob = scope.launch {
                 if (!isActive || released.get()) return@launch
                 if (!isGrowingProvider()) {
