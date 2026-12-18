@@ -471,6 +471,7 @@ data class UserSyncStatus(
     val lastSyncError: String? = null,
     val testOk: Boolean? = null,
     val testMessage: String? = null,
+    val pendingParentalRelaxations: List<com.dialbird.app.data.config.SyncParentalRelaxation> = emptyList(),
 )
 
 data class MultiViewUiState(
@@ -856,6 +857,8 @@ data class MainUiState(
      * persistent banner until playback succeeds again; never set on platforms without a loadable engine library.
      */
     val playerEngineUnavailable: Boolean = false,
+    /** M18: Recording IDs trashed for the active profile; excluded from Continue Watching, Watch Next, Home rails & deep links. */
+    val trashedRecordingIds: Set<String> = emptySet(),
 ) {
     val effectiveParentRules: ParentRules get() = ParentalGate.effectiveRules(parent, activeProfile)
 

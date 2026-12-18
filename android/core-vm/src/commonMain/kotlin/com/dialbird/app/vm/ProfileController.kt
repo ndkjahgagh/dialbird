@@ -1280,7 +1280,8 @@ class ProfileController(
         ): ProfileManageAuth {
             // A Kids-settings unlock only proves the parent when a parent/admin PIN actually exists.
             if (parentPinVerified && (adminPinSet || parentalEnabled)) return ProfileManageAuth.NONE
-            if ((turnsOffKids || widensKidsScope) && existing.isKidsProfile && (adminPinSet || parentalEnabled)) {
+            // M09: Deleting a Kids profile also requires ADMIN_ONLY when an admin or parent PIN exists.
+            if ((turnsOffKids || widensKidsScope || deleting) && existing.isKidsProfile && (adminPinSet || parentalEnabled)) {
                 return ProfileManageAuth.ADMIN_ONLY
             }
             if ((changesPin || deleting) && existing.pinHash.isNotBlank()) return ProfileManageAuth.TARGET_OR_ADMIN

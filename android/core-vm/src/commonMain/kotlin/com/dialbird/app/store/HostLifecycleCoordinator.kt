@@ -14,6 +14,9 @@ import com.dialbird.app.vm.core.VmStringKey
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.Volatile
 
@@ -49,6 +52,12 @@ internal class HostLifecycleCoordinator(
     var backgroundGuidePreviewChannelId: String? = null
     var autoResumedOnce: Boolean = false
     @Volatile var savedRecordingOpen: Boolean = false
+    private val _savedRecordingPlaying = MutableStateFlow(false)
+    val savedRecordingPlaying: StateFlow<Boolean> = _savedRecordingPlaying.asStateFlow()
+
+    fun setSavedRecordingPlaying(playing: Boolean) {
+        _savedRecordingPlaying.value = playing
+    }
 
     fun isGatedByCustomSeedBootstrap(): Boolean =
         !hasCompletedSeedBootstrapGate ||

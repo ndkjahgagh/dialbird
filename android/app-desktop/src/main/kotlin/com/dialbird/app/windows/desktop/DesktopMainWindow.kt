@@ -838,12 +838,14 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
             activeProfileIsKids = uiState.activeProfile.isKidsProfile,
         )
         val idleRelockVideoPlaying = ParentalIdleRelockPolicy.isVideoPlaying(uiState)
-        LaunchedEffect(uiState.parentalIdleRelockMinutes, idleRelockUnlocked, idleRelockVideoPlaying) {
+        val savedRecordingPlaying by store.savedRecordingPlaying.collectAsState()
+        val idleRelockPlaybackActive = idleRelockVideoPlaying || savedRecordingPlaying
+        LaunchedEffect(uiState.parentalIdleRelockMinutes, idleRelockUnlocked, idleRelockPlaybackActive) {
             lastUserActivityMs.set(monotonicNowMs())
             ParentalIdleRelockPolicy.runTimer(
                 minutes = uiState.parentalIdleRelockMinutes,
                 hasUnlockedState = idleRelockUnlocked,
-                playbackActive = idleRelockVideoPlaying,
+                playbackActive = idleRelockPlaybackActive,
                 nowMs = ::monotonicNowMs,
                 lastActivityMs = lastUserActivityMs::get,
                 relock = store::relockOnHostDeactivated,

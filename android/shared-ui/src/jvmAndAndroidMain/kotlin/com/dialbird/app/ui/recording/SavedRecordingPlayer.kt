@@ -607,6 +607,7 @@ internal fun SavedPlayer(
             isDisposed = true
             persistProgressNow()
             player.release()
+            viewModel.setSavedRecordingPlaying(false)
             viewModel.setSavedRecordingOpen(false)
         }
     }
@@ -667,6 +668,9 @@ internal fun SavedPlayer(
         keepScreenOn = isPlaying && !playbackError,
         immersiveBars = true,
     )
+    LaunchedEffect(isPlaying, playbackError) {
+        viewModel.setSavedRecordingPlaying(isPlaying && !playbackError)
+    }
     RestoreFocusOnOverlayDismiss(
         overlayOpen = showSpeedPicker,
         restoreTarget = speedToggleFocus,

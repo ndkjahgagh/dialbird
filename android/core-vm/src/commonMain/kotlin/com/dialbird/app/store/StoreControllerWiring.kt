@@ -327,6 +327,22 @@ internal fun DialbirdStore.createUserSync(): UserSyncController = UserSyncContro
         catalogProjection.reloadProfileScopedState(uiState.value.activeProfile.id)
         reloadUxAndProfilePrefs(uiState.value.activeProfile.id)
         applyUserSyncModuleInference()
+        bootstrap.applySyncedModules()
+    },
+    verifyAdminOrParentPin = { authPin ->
+        val st = uiStateHolder.value
+        val clean = authPin?.trim().orEmpty()
+        when {
+            clean.isNotEmpty() -> {
+                val parentOk = st.parent.enabled && runCatching { parental.verify(clean) }.getOrDefault(false)
+                val defaultAdminHash = st.profiles.firstOrNull {
+                    it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile
+                }?.pinHash.orEmpty()
+                val adminOk = defaultAdminHash.isNotBlank() && ProfileController.verifyPinHash(clean, defaultAdminHash)
+                parentOk || adminOk
+            }
+            else -> st.isParentPinVerified
+        }
     },
     ioDispatcher = ioDispatcher,
     mainImmediate = mainImmediate,
@@ -581,7 +597,7 @@ internal fun DialbirdStore.createProfileController(): ProfileController = Profil
                     )
                 } else if (curSt.hasLoadedCatalog && curSt.sources.isNotEmpty()) {
                     // The startup cache contains only the previous profile's projection.
-                    catalogProjection.reloadCatalogFromDb()
+                    catalogProjection.reloadCatalogFromDb(force = true)
                 }
             }
         }
@@ -724,6 +740,10 @@ internal fun DialbirdStore.createDvr(): DvrController = DvrController(
         override fun enabledChannelsById(): Map<String, ChannelEntity> = catalogProjection.enabledChannelsById
         override fun rawChannelsByFeedKey(): Map<String, List<ChannelEntity>> = catalogProjection.rawChannelsByFeedKey
         override fun rawChannelsByNormTitle(): Map<String, List<ChannelEntity>> = catalogProjection.rawChannelsByNormTitle
+        override fun onLocalTrashChanged() {
+            uxPersonalization.refreshUnifiedContinueWatching()
+            catalogProjection.scheduleTvHomeWatchNextSync(uiStateHolder.value.continueWatching)
+        }
     },
     platform = resolvedDvrPlatform,
     secretStore = smbSecretStore,

@@ -756,6 +756,7 @@ class DialbirdStore(
 
     fun setSavedRecordingOpen(open: Boolean) {
         hostLifecycle.savedRecordingOpen = open
+        if (!open) hostLifecycle.setSavedRecordingPlaying(false)
         if (open) stopGuidePreview()
         singlePlayback.syncLocalPlaybackActivityGate()
         reminders.syncForegroundReminderHandler()
@@ -763,6 +764,12 @@ class DialbirdStore(
             dismissReminderBanner(acknowledge = false)
         }
     }
+
+    val savedRecordingPlaying: StateFlow<Boolean> get() = hostLifecycle.savedRecordingPlaying
+
+    fun setSavedRecordingPlaying(playing: Boolean) = hostLifecycle.setSavedRecordingPlaying(playing)
+
+    fun isRecordingTrashed(recordingId: String): Boolean = recordingId in uiStateHolder.value.trashedRecordingIds
 
     fun tuneActiveReminderBanner() = reminders.tuneActiveReminderBanner()
 
@@ -2176,6 +2183,9 @@ class DialbirdStore(
     suspend fun testUserSyncConnectionNow(): Boolean = userSync.testUserSyncConnectionNow()
     fun syncNowWithUserRemote() = userSync.syncNowWithUserRemote()
     suspend fun syncNowWithUserRemoteAsync(): UserSyncResult = userSync.syncNowWithUserRemoteAsync()
+    suspend fun confirmPendingParentalRelaxationSync(authPin: String? = null): UserSyncResult =
+        userSync.confirmPendingParentalRelaxationSync(authPin)
+    fun dismissPendingParentalRelaxationSync() = userSync.dismissPendingParentalRelaxationSync()
 
     fun setShowFormatBadges(enabled: Boolean) = uxPersonalization.setShowFormatBadges(enabled)
     fun setSubUseMargins(enabled: Boolean) = uxPersonalization.setSubUseMargins(enabled)

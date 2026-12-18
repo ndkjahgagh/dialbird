@@ -178,8 +178,10 @@ internal fun LazyListScope.reimaginedHomeItems(
     focusFor: (String) -> Modifier,
     canShowVod: Boolean,
 ) {
-    val recordings = if (state.enabledModules.effectiveDvr) state.recordings.take(8).map {
-        HomeTile("rec:${it.id}", it.title, it.channelTitle) { store.selectSection(NavSection.RECORDINGS) }
+    val recordings = if (state.enabledModules.effectiveDvr) {
+        state.recordings.filterNot { it.id in state.trashedRecordingIds }.take(8).map {
+            HomeTile("rec:${it.id}", it.title, it.channelTitle) { store.selectSection(NavSection.RECORDINGS) }
+        }
     } else emptyList()
     var first = true
     feed.hero?.let { hero ->

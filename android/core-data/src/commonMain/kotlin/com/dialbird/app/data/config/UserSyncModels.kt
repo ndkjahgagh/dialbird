@@ -190,8 +190,30 @@ data class UserSyncTombstoneState(
     val lastSuccessfulUploadEpochMs: Long = 0L,
 )
 
+@Serializable
+enum class SyncParentalRelaxationKind {
+    DELETE_KIDS_PROFILE,
+    TURN_OFF_KIDS_MODE,
+    CHANGE_PROFILE_PIN,
+    WIDEN_KIDS_SCOPE,
+}
+
+@Serializable
+data class SyncParentalRelaxation(
+    val profileId: String,
+    val profileName: String,
+    val kind: SyncParentalRelaxationKind,
+)
+
 sealed class UserSyncResult {
     data class Success(
+        val mergedPayload: UserSyncPayload,
+        val hadRemoteSnapshot: Boolean,
+        val syncedAtEpochMs: Long,
+    ) : UserSyncResult()
+
+    data class ParentalConfirmationRequired(
+        val relaxations: List<SyncParentalRelaxation>,
         val mergedPayload: UserSyncPayload,
         val hadRemoteSnapshot: Boolean,
         val syncedAtEpochMs: Long,

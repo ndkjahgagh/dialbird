@@ -53,6 +53,8 @@ interface DvrHost {
     fun enabledChannelsById(): Map<String, ChannelEntity>
     fun rawChannelsByFeedKey(): Map<String, List<ChannelEntity>>
     fun rawChannelsByNormTitle(): Map<String, List<ChannelEntity>>
+    /** M18: Called after a recording is moved into or restored from per-profile local trash. */
+    fun onLocalTrashChanged() = Unit
 }
 
 /**
@@ -185,6 +187,9 @@ class DvrController(
 
     fun observeLocalTrash(prefs: PreferencesStore, profileId: String): Flow<Set<String>> =
         local.observeLocalTrash(prefs, profileId)
+
+    fun trashedIds(prefs: PreferencesStore, profileId: String): Set<String> =
+        local.trashedIds(prefs, profileId)
 
     suspend fun setLocalTrashed(
         prefs: PreferencesStore,

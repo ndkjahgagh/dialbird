@@ -411,7 +411,9 @@ fun WatchNowHomeScreen(
         state.sources.filter { it.enabled && it.lastSyncError.isNotBlank() }
     }
     val topGames = remember(state.games) { state.games.take(10) }
-    val topRecordings = remember(state.recordings) { state.recordings.take(8) }
+    val topRecordings = remember(state.recordings, state.trashedRecordingIds) {
+        state.recordings.filterNot { it.id in state.trashedRecordingIds }.take(8)
+    }
     val smartContinuePreview12 = remember(smartContinueItems) { smartContinueItems.take(12) }
     val smartContinuePreview15 = remember(smartContinueItems) { smartContinueItems.take(15) }
     val activeWatchlistPreview12 = remember(activeWatchlist) { activeWatchlist.take(12) }

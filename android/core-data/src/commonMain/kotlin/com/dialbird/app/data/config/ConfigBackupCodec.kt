@@ -323,6 +323,15 @@ data class BackupProfileEntry(
     }
 }
 
+@Serializable
+data class BackupSavedGuideSearch(
+    val name: String,
+    val query: String,
+    val category: String = "",
+    val time: String = "ANY",
+    val excludeRecorded: Boolean = false,
+)
+
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class DialbirdBackupPayload(
@@ -349,6 +358,10 @@ data class DialbirdBackupPayload(
     val vodWatchlist: List<VodWatchlistItem> = emptyList(),
     val followedProgrammes: List<FollowedProgrammeRule> = emptyList(),
     val parentalContentLimits: BackupParentalContentLimits? = null,
+    val channelGroupings: Map<String, Map<String, String>> = emptyMap(),
+    val guideSearches: Map<String, List<BackupSavedGuideSearch>> = emptyMap(),
+    val scoreAlertsEnabled: Boolean? = null,
+    val scoreAlertsSpoilerSafe: Boolean? = null,
 ) {
     /**
      * Resolves profile-scoped favorites when present, preserving non-default profile IDs
@@ -708,6 +721,10 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         vodWatchlist: List<VodWatchlistItem> = emptyList(),
         followedProgrammes: List<FollowedProgrammeRule> = emptyList(),
         parentalContentLimits: BackupParentalContentLimits? = null,
+        channelGroupings: Map<String, Map<String, String>> = emptyMap(),
+        guideSearches: Map<String, List<BackupSavedGuideSearch>> = emptyMap(),
+        scoreAlertsEnabled: Boolean? = null,
+        scoreAlertsSpoilerSafe: Boolean? = null,
     ): String {
         val plain = exportJson(
             sources = sources,
@@ -733,6 +750,10 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             vodWatchlist = vodWatchlist,
             followedProgrammes = followedProgrammes,
             parentalContentLimits = parentalContentLimits,
+            channelGroupings = channelGroupings,
+            guideSearches = guideSearches,
+            scoreAlertsEnabled = scoreAlertsEnabled,
+            scoreAlertsSpoilerSafe = scoreAlertsSpoilerSafe,
         )
         return encryptBackupJson(plain, passphrase)
     }
@@ -761,6 +782,10 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         vodWatchlist: List<VodWatchlistItem> = emptyList(),
         followedProgrammes: List<FollowedProgrammeRule> = emptyList(),
         parentalContentLimits: BackupParentalContentLimits? = null,
+        channelGroupings: Map<String, Map<String, String>> = emptyMap(),
+        guideSearches: Map<String, List<BackupSavedGuideSearch>> = emptyMap(),
+        scoreAlertsEnabled: Boolean? = null,
+        scoreAlertsSpoilerSafe: Boolean? = null,
     ): String {
         val withSmb = when {
             smbDvrConfig != null -> settings.copy(
@@ -990,6 +1015,10 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             parentalContentLimits = parentalContentLimits?.let {
                 it.copy(maxRating = ParentalGate.normalizeMaxRatingChoice(it.maxRating))
             },
+            channelGroupings = channelGroupings.filterValues { it.isNotEmpty() },
+            guideSearches = guideSearches.filterValues { it.isNotEmpty() },
+            scoreAlertsEnabled = scoreAlertsEnabled,
+            scoreAlertsSpoilerSafe = scoreAlertsSpoilerSafe,
         )
         val encoded = json.encodeToString(payload)
         if (encoded.encodeToByteArray().size > MAX_BACKUP_BYTES) {

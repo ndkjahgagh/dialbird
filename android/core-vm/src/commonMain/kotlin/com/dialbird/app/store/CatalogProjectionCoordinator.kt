@@ -108,6 +108,52 @@ internal class CatalogProjectionCoordinator(
     @Volatile
     var rawVodDownloads: List<VodDownloadEntity> = emptyList()
 
+    // P48: Shared fingerprint & mutex so observeDatabase() and reloadCatalogFromDb() do not
+    // run two full DB channel loads + 40k projections for the exact same source/catalog revision.
+    private data class CatalogSourceKey(
+        val id: String,
+        val enabled: Boolean,
+        val priority: Int,
+        val name: String,
+        val sourceType: String,
+        val classificationMode: String,
+        val maxConnections: Int,
+        val providerConnectionLimit: Int?,
+        val includeUnmatchedGroups: Boolean,
+        val includeSportsReplayVod: Boolean,
+        val includedGroupsJson: String,
+        val epgOffsetMinutes: Int,
+        val userAgent: String,
+        val serverTimezone: String,
+    )
+
+    private fun sourceKeysOf(sources: List<PlaylistSourceEntity>): List<CatalogSourceKey> = sources.map {
+        CatalogSourceKey(
+            id = it.id,
+            enabled = it.enabled,
+            priority = it.priority,
+            name = it.name,
+            sourceType = it.sourceType,
+            classificationMode = it.classificationMode,
+            maxConnections = it.maxConnections,
+            providerConnectionLimit = it.providerConnectionLimit,
+            includeUnmatchedGroups = it.includeUnmatchedGroups,
+            includeSportsReplayVod = it.includeSportsReplayVod,
+            includedGroupsJson = it.includedGroupsJson.orEmpty(),
+            epgOffsetMinutes = it.epgOffsetMinutes,
+            userAgent = it.userAgent.orEmpty(),
+            serverTimezone = it.serverTimezone,
+        )
+    }
+
+    private val catalogLoadMutex = Mutex()
+    @Volatile private var lastObservedSourceKeys: List<CatalogSourceKey>? = null
+    @Volatile private var lastObservedGroupPrefs: List<GroupPrefEntity>? = null
+    @Volatile private var lastObservedChannelPrefsById: Map<String, ChannelPrefEntity>? = null
+    @Volatile private var lastObservedCatalogRev: Long = -1L
+    @Volatile private var lastObservedParentRules: ParentRules? = null
+    @Volatile private var lastObservedProfileId: String? = null
+
     // H34: Latest DB-observed sources and prefs so competing projections never publish stale/empty defaults.
     @Volatile
     var latestDbSources: List<PlaylistSourceEntity>? = null
@@ -270,6 +316,11 @@ internal class CatalogProjectionCoordinator(
                         store.sync.publishSyncStatusText(
                             store.sync.computeIdleSyncStatusText(cachedSources, snap.totalVisibleCount),
                         )
+                        // P38: Auto-resume the last tuned channel directly from startup cache without
+                        // waiting for the full 5k-40k Room catalog projection.
+                        if (cachedChannels.isNotEmpty()) {
+                            store.deepLinks.maybeAutoResumeLastChannel(cachedChannels)
+                        }
                     }
                 }
                 return
@@ -367,9 +418,15 @@ internal class CatalogProjectionCoordinator(
             val rawChannels = latestRawEnabledChannels.get().ifEmpty { st.allEnabledChannels }
             if (!st.hasLoadedCatalog || !hasLoadedRecordings || !hasLoadedReplays) return@launchKeyed
             val useRawIndexes = latestRawEnabledChannels.get().isNotEmpty() && rawEnabledChannelsById.isNotEmpty()
+            val trashed = st.trashedRecordingIds
+            val visibleProgress = if (trashed.isEmpty()) progressItems else progressItems.filterNot {
+                (it.itemType.equals("recording", ignoreCase = true) || it.itemType.equals("dvr", ignoreCase = true)) &&
+                    it.itemId in trashed
+            }
+            val visibleRecordings = if (trashed.isEmpty()) st.recordings else st.recordings.filterNot { it.id in trashed }
             store.tvHomeHook.publishWatchNext(
-                progressItems = progressItems,
-                recordings = st.recordings,
+                progressItems = visibleProgress,
+                recordings = visibleRecordings,
                 allEnabledChannels = rawChannels,
                 liveReplayIds = st.sportsReplays.map { it.replayId }.toSet(),
                 channelPrefs = st.channelPrefs,
@@ -380,21 +437,59 @@ internal class CatalogProjectionCoordinator(
         }
     }
 
-    suspend fun reloadCatalogFromDb() {
-        val (sources, rawAllEnabled) = withContext(store.ioDispatcher) {
-            val srcs = store.db.playlistSourceDao().getAll()
-            val raw = store.db.channelDao().getAllEnabledChannels()
-            latestRawEnabledChannels.set(raw)
-            updateRawEnabledIndexes(raw)
-            srcs to raw
+    suspend fun reloadCatalogFromDb(force: Boolean = false) {
+        catalogLoadMutex.withLock {
+            val catalogRev = SyncRepository.catalogRevision.value
+            val (sources, groupPrefsList, channelPrefsList) = withContext(store.ioDispatcher) {
+                val srcs = store.db.playlistSourceDao().getAll()
+                val gps = store.db.groupPrefDao().getAll()
+                val cps = store.db.channelPrefDao().getAll()
+                Triple(srcs, gps, cps)
+            }
+            val curSourceKeys = sourceKeysOf(sources)
+            val channelMap = channelPrefsList.associateBy { it.channelId }
+            val uiSnap = store.uiStateHolder.value
+            val alreadyPublishedSame = !force &&
+                catalogProjectionGen.get() > 0L &&
+                latestRawEnabledChannels.get().isNotEmpty() &&
+                lastObservedCatalogRev == catalogRev &&
+                lastObservedSourceKeys == curSourceKeys &&
+                lastObservedGroupPrefs == groupPrefsList &&
+                lastObservedChannelPrefsById == channelMap &&
+                lastObservedParentRules == uiSnap.parent &&
+                lastObservedProfileId == uiSnap.activeProfile.id
+            if (alreadyPublishedSame) return@withLock
+            val rawAllEnabled = withContext(store.ioDispatcher) {
+                store.db.channelDao().getAllEnabledChannels().also {
+                    latestRawEnabledChannels.set(it)
+                    updateRawEnabledIndexes(it)
+                }
+            }
+            val groupMap = groupPrefsList.associateBy { it.groupKey }
+            val hiddenSet = groupPrefsList.filter { it.hidden }.map { it.groupKey }.toSet()
+            latestDbSources = sources
+            latestDbGroupPrefs = groupMap
+            latestDbHiddenGroups = hiddenSet
+            latestDbChannelPrefs = channelMap
+            val published = projectCatalogOffMain(
+                sources = sources,
+                rawAllEnabled = rawAllEnabled,
+                groupPrefsOverride = groupMap,
+                hiddenGroupsOverride = hiddenSet,
+                channelPrefsOverride = channelMap,
+                recomputeConnectionBudget = true,
+                rebuildEpgAndSports = true,
+                triggerPostLoadActions = false,
+            )
+            if (published) {
+                lastObservedSourceKeys = curSourceKeys
+                lastObservedGroupPrefs = groupPrefsList
+                lastObservedChannelPrefsById = channelMap
+                lastObservedCatalogRev = catalogRev
+                lastObservedParentRules = store.uiStateHolder.value.parent
+                lastObservedProfileId = store.uiStateHolder.value.activeProfile.id
+            }
         }
-        projectCatalogOffMain(
-            sources = sources,
-            rawAllEnabled = rawAllEnabled,
-            recomputeConnectionBudget = true,
-            rebuildEpgAndSports = true,
-            triggerPostLoadActions = false,
-        )
     }
 
     suspend fun projectCatalogOffMain(
@@ -809,38 +904,20 @@ internal class CatalogProjectionCoordinator(
             }
         }
         observed += store.jobs.launchTracked(store.parentScope) {
-            data class CatalogSourceKey(
-                val id: String,
-                val enabled: Boolean,
-                val priority: Int,
-                val name: String,
-                val sourceType: String,
-                val classificationMode: String,
-                val maxConnections: Int,
-                val providerConnectionLimit: Int?,
-                val includeUnmatchedGroups: Boolean,
-                val includeSportsReplayVod: Boolean,
-                val includedGroupsJson: String,
-                val epgOffsetMinutes: Int,
-                val userAgent: String,
-                val serverTimezone: String,
-            )
             data class CombineTuple(
                 val sources: List<PlaylistSourceEntity>,
                 val groupPrefs: List<GroupPrefEntity>,
                 val channelPrefs: List<ChannelPrefEntity>,
                 val catalogRev: Long,
             )
-            var lastSourceKeys: List<CatalogSourceKey>? = null
-            var lastChannelPrefsById: Map<String, ChannelPrefEntity>? = null
-            var lastGroupPrefs: List<GroupPrefEntity>? = null
-            var lastCatalogRev: Long = -1L
             iptvLiveEnabled.flatMapLatest { enabled ->
                 if (!enabled) {
-                    lastSourceKeys = null
-                    lastChannelPrefsById = null
-                    lastGroupPrefs = null
-                    lastCatalogRev = -1L
+                    lastObservedSourceKeys = null
+                    lastObservedChannelPrefsById = null
+                    lastObservedGroupPrefs = null
+                    lastObservedCatalogRev = -1L
+                    lastObservedParentRules = null
+                    lastObservedProfileId = null
                     emptyFlow()
                 } else {
                     combine(
@@ -853,28 +930,12 @@ internal class CatalogProjectionCoordinator(
                     }
                 }
             }.collectLatest { (sources, groupPrefsList, channelPrefsList, catalogRev) ->
-                val curSourceKeys = sources.map {
-                    CatalogSourceKey(
-                        id = it.id,
-                        enabled = it.enabled,
-                        priority = it.priority,
-                        name = it.name,
-                        sourceType = it.sourceType,
-                        classificationMode = it.classificationMode,
-                        maxConnections = it.maxConnections,
-                        providerConnectionLimit = it.providerConnectionLimit,
-                        includeUnmatchedGroups = it.includeUnmatchedGroups,
-                        includeSportsReplayVod = it.includeSportsReplayVod,
-                        includedGroupsJson = it.includedGroupsJson.orEmpty(),
-                        epgOffsetMinutes = it.epgOffsetMinutes,
-                        userAgent = it.userAgent.orEmpty(),
-                        serverTimezone = it.serverTimezone,
-                    )
-                }
-                val sourcesCatalogChanged = lastSourceKeys != curSourceKeys || lastCatalogRev != catalogRev
-                val groupPrefsChanged = lastGroupPrefs != groupPrefsList
+                catalogLoadMutex.withLock {
+                val curSourceKeys = sourceKeysOf(sources)
+                val sourcesCatalogChanged = lastObservedSourceKeys != curSourceKeys || lastObservedCatalogRev != catalogRev
+                val groupPrefsChanged = lastObservedGroupPrefs != groupPrefsList
                 val channelMap = channelPrefsList.associateBy { it.channelId }
-                val prevChMap = lastChannelPrefsById
+                val prevChMap = lastObservedChannelPrefsById
                 var visibilityPrefsChanged = prevChMap == null
                 var epgPrefsChanged = prevChMap == null
                 // P1-19: Count matched existing keys so equal-size delete+insert swaps never skip deletion checks.
@@ -925,19 +986,21 @@ internal class CatalogProjectionCoordinator(
                 latestDbGroupPrefs = groupMap
                 latestDbHiddenGroups = hiddenSet
                 latestDbChannelPrefs = channelMap
-                val needsProjection = sourcesCatalogChanged || groupPrefsChanged || visibilityPrefsChanged || lastSourceKeys == null
+                val needsProjection = sourcesCatalogChanged || groupPrefsChanged || visibilityPrefsChanged || lastObservedSourceKeys == null
                 if (!needsProjection || !store.uiStateHolder.value.enabledModules.iptvLive) {
                     store.uiStateHolder.update { it.copy(sources = sources, channelPrefs = channelMap) }
                     if (epgPrefsChanged && store.uiStateHolder.value.enabledModules.iptvLive) {
                         store.epgGuide.rebuildEpgAndSportsIndex()
                     }
                     if (store.uiStateHolder.value.enabledModules.iptvLive) {
-                        lastSourceKeys = curSourceKeys
-                        lastGroupPrefs = groupPrefsList
-                        lastChannelPrefsById = channelMap
-                        lastCatalogRev = catalogRev
+                        lastObservedSourceKeys = curSourceKeys
+                        lastObservedGroupPrefs = groupPrefsList
+                        lastObservedChannelPrefsById = channelMap
+                        lastObservedCatalogRev = catalogRev
+                        lastObservedParentRules = store.uiStateHolder.value.parent
+                        lastObservedProfileId = store.uiStateHolder.value.activeProfile.id
                     }
-                    return@collectLatest
+                    return@withLock
                 }
                 var published = false
                 var attempt = 0
@@ -959,10 +1022,13 @@ internal class CatalogProjectionCoordinator(
                     }
                 }
                 if (published) {
-                    lastSourceKeys = curSourceKeys
-                    lastGroupPrefs = groupPrefsList
-                    lastChannelPrefsById = channelMap
-                    lastCatalogRev = catalogRev
+                    lastObservedSourceKeys = curSourceKeys
+                    lastObservedGroupPrefs = groupPrefsList
+                    lastObservedChannelPrefsById = channelMap
+                    lastObservedCatalogRev = catalogRev
+                    lastObservedParentRules = store.uiStateHolder.value.parent
+                    lastObservedProfileId = store.uiStateHolder.value.activeProfile.id
+                }
                 }
             }
         }
@@ -1228,6 +1294,9 @@ internal class CatalogProjectionCoordinator(
         val followedForProfile = withContext(store.ioDispatcher) {
             UxPreferencesStore.readFollowedProgrammes(store.prefs, profileId = cleanPid)
         }
+        val trashedForProfile = withContext(store.ioDispatcher) {
+            store.dvr.trashedIds(store.prefs, cleanPid)
+        }
         val snap = store.uiStateHolder.value
         if (snap.activeProfile.id != cleanPid) return
         val (filteredDls, filteredWl, filteredCw, progressMap, unifiedCw) = withContext(store.defaultDispatcher) {
@@ -1254,6 +1323,7 @@ internal class CatalogProjectionCoordinator(
                 vodDownloads = dls,
                 vodWatchlist = wl,
                 followedProgrammes = followedForProfile,
+                trashedRecordingIds = trashedForProfile,
             )
             val ucw = computeUnifiedContinueWatching(preview)
             listOf(dls, wl, cw, map, ucw)
@@ -1285,6 +1355,7 @@ internal class CatalogProjectionCoordinator(
                         vodDownloads = typedDownloads.filter { store.parentalSession.canAccessOfflineDownload(it, cur) },
                         vodWatchlist = store.parentalSession.filterVodWatchlistForState(watchlistForProfile, cur),
                         followedProgrammes = followedForProfile,
+                        trashedRecordingIds = trashedForProfile,
                     )
                     return@update projectWatchProgress(latest, typedProgress)
                 }
@@ -1297,6 +1368,7 @@ internal class CatalogProjectionCoordinator(
                     vodDownloads = finalDls,
                     vodWatchlist = finalWl,
                     followedProgrammes = followedForProfile,
+                    trashedRecordingIds = trashedForProfile,
                     unifiedContinueWatching = finalUcw,
                 )
             }
@@ -1308,7 +1380,7 @@ internal class CatalogProjectionCoordinator(
         store.jobs.launchKeyed(store.parentScope, SettingsCoordinator.JOB_RECLASSIFY) {
             delay(300L)
             store.syncRepository.reclassifyLocalChannelsForMarkets(store.buildUserMarketPrefs())
-            reloadCatalogFromDb()
+            reloadCatalogFromDb(force = true)
             store.sports.refreshSportsData(force = false)
         }
     }
@@ -1371,7 +1443,7 @@ internal class CatalogProjectionCoordinator(
         val profileId = store.uiStateHolder.value.activeProfile.id
         val visibleIds = store.uiStateHolder.value.visibleChannels.mapTo(HashSet()) { it.channelId }
         store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
-            var changed = false
+            var changedIds: List<String> = emptyList()
             store.db.runInWriteTransaction {
                 val all = store.db.favoriteDao().getAll(profileId)
                 val visibleFavs = all.filter { it.channelId in visibleIds }.toMutableList()
@@ -1383,10 +1455,14 @@ internal class CatalogProjectionCoordinator(
                 visibleFavs.add(targetIdx, item)
                 val renumbered = (visibleFavs + hiddenFavs).mapIndexed { i, fav -> fav.copy(sortOrder = i) }
                 store.db.favoriteDao().upsertAll(renumbered)
-                changed = true
+                val beforeOrderById = all.associate { it.channelId to it.sortOrder }
+                changedIds = renumbered
+                    .filter { beforeOrderById[it.channelId] != it.sortOrder }
+                    .map { it.channelId }
             }
-            if (changed) {
-                store.userSync.recordFavoriteChange(profileId, channelId, deleted = false)
+            if (changedIds.isNotEmpty()) {
+                // M30: Record sync timestamps for every displaced row so moving a favorite up survives sync.
+                store.userSync.recordFavoritesChanged(profileId, changedIds, deleted = false)
             }
         }
     }
@@ -1401,7 +1477,9 @@ internal class CatalogProjectionCoordinator(
                     GroupPrefEntity(
                         groupKey = groupKey,
                         hidden = toggled,
-                        sortOrder = existing?.sortOrder ?: 0,
+                        // M102: Default sortOrder matches CatalogSortPolicy's Int.MAX_VALUE / 2 so toggling
+                        // a never-reordered group does not promote it to position 0 at the top of the guide.
+                        sortOrder = existing?.sortOrder ?: (Int.MAX_VALUE / 2),
                     ),
                 )
                 store.userSync.recordGroupPrefUpdated(groupKey)

@@ -46,6 +46,7 @@ internal class UnifiedContinueWatchingProjector(
                     if (!state.enabledModules.effectiveDvr || replaysLocked) continue
                     // Fail closed: never surface progress for deleted, trashed, or profile-filtered recordings.
                     val rec = recordingsById[p.itemId] ?: continue
+                    if (rec.id in state.trashedRecordingIds) continue
                     if (!ctx.host.canAccessRecording(rec)) continue
                     matchedRecording = rec
                     ContinueWatchingSource.DVR_RECORDING
@@ -101,6 +102,7 @@ internal class UnifiedContinueWatchingProjector(
                     item.title
                 }
                 val localProgMs = state.progressByKey[key]?.updatedAtEpochMs ?: 0L
+                val remoteLastViewedMs = if (item.lastViewedAt > 0L) item.lastViewedAt * 1000L else 0L
                 out.add(
                     UnifiedContinueWatchingItem(
                         key = key,
@@ -110,7 +112,7 @@ internal class UnifiedContinueWatchingProjector(
                         posterUrl = item.thumb,
                         positionMs = item.viewOffsetMs,
                         durationMs = item.durationMs,
-                        updatedAtEpochMs = localProgMs,
+                        updatedAtEpochMs = maxOf(localProgMs, remoteLastViewedMs),
                         completionPercent = completionPercentOf(item.viewOffsetMs, item.durationMs),
                         plexItem = item,
                     ),
@@ -133,6 +135,7 @@ internal class UnifiedContinueWatchingProjector(
                 } else {
                     item.name
                 }
+                val localProgMs = state.progressByKey[key]?.updatedAtEpochMs ?: 0L
                 out.add(
                     UnifiedContinueWatchingItem(
                         key = key,
@@ -141,7 +144,7 @@ internal class UnifiedContinueWatchingProjector(
                         subtitle = viewName,
                         positionMs = item.resumePositionMs,
                         durationMs = item.durationMs,
-                        updatedAtEpochMs = 0L,
+                        updatedAtEpochMs = maxOf(localProgMs, item.lastPlayedEpochMs),
                         completionPercent = completionPercentOf(item.resumePositionMs, item.durationMs),
                         jellyfinItem = item,
                     ),
@@ -152,6 +155,7 @@ internal class UnifiedContinueWatchingProjector(
         if (state.enabledModules.effectiveDvr && !replaysLocked) {
             for (rec in state.recordings) {
                 if (rec.status != Recording.COMPLETE && rec.status != Recording.PARTIAL) continue
+                if (rec.id in state.trashedRecordingIds) continue
                 if (!ctx.host.canAccessRecording(rec)) continue
                 val key = PlaybackProgressEntity.buildKey("recording", rec.id)
                 if (key in seenKeys) continue

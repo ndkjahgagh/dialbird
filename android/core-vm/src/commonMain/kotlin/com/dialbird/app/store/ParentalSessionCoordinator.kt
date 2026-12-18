@@ -605,7 +605,7 @@ internal class ParentalSessionCoordinator(
                         triggerPostLoadActions = false,
                     )
                 }
-                else -> store.catalogProjection.reloadCatalogFromDb()
+                else -> store.catalogProjection.reloadCatalogFromDb(force = true)
             }
         }
         store.tvHomeHook.invalidateCache()

@@ -271,6 +271,11 @@ internal class DeepLinkCoordinator(
                 return true
             }
             is PendingDeepLink.Recording -> {
+                if (pending.recordingId in st.trashedRecordingIds) {
+                    pendingDeepLink = null
+                    store.showToast(store.str(VmStringKey.ERR_CHANNEL_NO_LONGER_AVAILABLE))
+                    return false
+                }
                 val rec = st.recordings.firstOrNull { it.id == pending.recordingId }
                     ?: return false
                 pendingDeepLink = null

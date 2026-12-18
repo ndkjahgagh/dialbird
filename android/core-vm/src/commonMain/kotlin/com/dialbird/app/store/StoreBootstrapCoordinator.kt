@@ -244,6 +244,7 @@ internal class StoreBootstrapCoordinator(
     fun continueAfterCustomSeedFailure() = store.bootstrap_continueAfterCustomSeedFailure()
     fun startBackgroundInitialization(skipCustomSeed: Boolean = false) = store.bootstrap_startBackgroundInitialization(skipCustomSeed)
     suspend fun applyUserSyncModuleInference() = store.bootstrap_applyUserSyncModuleInference()
+    suspend fun applySyncedModules() = store.bootstrap_applySyncedModules()
     fun reloadUxAndProfilePrefs(profileId: String) = store.bootstrap_reloadUxAndProfilePrefs(profileId)
 
     companion object {
@@ -706,12 +707,44 @@ internal suspend fun DialbirdStore.bootstrap_applyUserSyncModuleInference() {
     }
 }
 
+/**
+ * M78: Applies modules persisted by an incoming User Sync to the live store state without
+ * going through [SettingsCoordinator.setEnabledAppModules] (which checks isMutationRestricted
+ * and re-stamps modules as locally edited).
+ */
+internal suspend fun DialbirdStore.bootstrap_applySyncedModules() {
+    val synced = ModuleGatingPolicy.readPersistedModulesOrNull(prefs)?.ensureValidSelection() ?: return
+    val cur = uiStateHolder.value
+    if (cur.modulesConfigured && cur.enabledModules == synced) return
+    val prev = cur.enabledModules
+    withContext(mainImmediate) {
+        uiStateHolder.update { state ->
+            val provisional = state.copy(
+                enabledModules = synced,
+                modulesConfigured = true,
+                iptvVodEnabled = synced.iptvVod,
+            )
+            provisional.copy(
+                activeSection = DialbirdStore.resolveEnabledSection(
+                    provisional.activeSection,
+                    synced,
+                    showOnDemandTab = provisional.showOnDemandTab,
+                ),
+            )
+        }
+        storePlatform.onEnabledAppModulesChanged(synced)
+        settings.applyModuleTransitionEffects(prev = prev, normalized = synced)
+    }
+}
+
 
 internal fun DialbirdStore.bootstrap_reloadUxAndProfilePrefs(profileId: String) {
     uxPersonalization.reloadUxAndProfilePrefs(profileId)
+    val trashedForProfile = dvr.trashedIds(prefs, profileId)
     uiStateHolder.update { cur ->
         val filteredWatchlist = parentalSession.filterVodWatchlistForState(cur.vodWatchlist, cur)
-        val next = if (filteredWatchlist === cur.vodWatchlist) cur else cur.copy(vodWatchlist = filteredWatchlist)
+        val withTrash = if (cur.trashedRecordingIds == trashedForProfile) cur else cur.copy(trashedRecordingIds = trashedForProfile)
+        val next = if (filteredWatchlist === withTrash.vodWatchlist) withTrash else withTrash.copy(vodWatchlist = filteredWatchlist)
         val unified = computeUnifiedContinueWatching(next)
         if (unified == next.unifiedContinueWatching && next === cur) cur else next.copy(unifiedContinueWatching = unified)
     }

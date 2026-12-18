@@ -17,6 +17,7 @@ data class ChannelGrouping private constructor(private val links: Map<String, St
     private val primaries = links.values.toSet()
 
     val isEmpty: Boolean get() = links.isEmpty()
+    fun toLinksMap(): Map<String, String> = links
     fun isSplit(id: String): Boolean = links[id] == id
     fun isManaged(id: String): Boolean = id in links || id in primaries
     fun canBePrimary(id: String): Boolean = id !in links
@@ -141,6 +142,11 @@ data class ChannelGrouping private constructor(private val links: Map<String, St
         val EMPTY = ChannelGrouping(emptyMap())
         private const val PREFIX = "manual:"
         private fun key(profileId: String) = "channel_grouping_v1_$profileId"
+
+        fun fromLinksOrNull(links: Map<String, String>): ChannelGrouping? {
+            if (links.any { (id, root) -> id.isBlank() || root.isBlank() || (root != id && root in links) }) return null
+            return ChannelGrouping(links)
+        }
 
         fun read(prefs: PreferencesStore, profileId: String): ChannelGrouping {
             val json = prefs.getString(key(profileId)) ?: return EMPTY

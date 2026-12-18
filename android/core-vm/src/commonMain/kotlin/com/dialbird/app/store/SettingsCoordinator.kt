@@ -298,7 +298,7 @@ internal class SettingsCoordinator(
             store.catalogProjection.launchStartupCatalogCacheLoad()
             store.sync.startDispatcharrWatcherIfNeeded()
             store.jobs.launchTracked(store.parentScope) {
-                store.catalogProjection.reloadCatalogFromDb()
+                store.catalogProjection.reloadCatalogFromDb(force = true)
                 store.sync.maybeSyncOnLaunch()
             }
         }

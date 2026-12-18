@@ -1,8 +1,11 @@
 package com.dialbird.app.store
 
 import com.dialbird.app.DialbirdStore
+import com.dialbird.app.GuideSearchTime
 import com.dialbird.app.JellyfinUiState
 import com.dialbird.app.PlexUiState
+import com.dialbird.app.SavedGuideSearch
+import com.dialbird.app.SavedGuideSearches
 import com.dialbird.app.player.AbrPolicy
 import com.dialbird.app.player.AfrMode
 import com.dialbird.app.player.AfrScope
@@ -11,6 +14,7 @@ import com.dialbird.app.data.config.BackgroundSyncPolicy
 import com.dialbird.app.data.config.BackgroundSyncScope
 import com.dialbird.app.data.config.BackupParentalContentLimits
 import com.dialbird.app.data.config.BackupPlaybackSettings
+import com.dialbird.app.data.config.BackupSavedGuideSearch
 import com.dialbird.app.data.config.BackupValidationError
 import com.dialbird.app.data.config.BackupValidationException
 import com.dialbird.app.data.config.CaptionStylePrefs
@@ -68,6 +72,7 @@ import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.ingest.DispatcharrUrls
 import com.dialbird.app.data.ingest.HdHomeRunClient
 import com.dialbird.app.jellyfin.JellyfinClient
+import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.data.mapping.TitleOptimizer
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.player.AudioOutputMode
@@ -90,8 +95,10 @@ import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.IptvVodUiState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -249,6 +256,38 @@ internal class BackupRestoreService(
         val parentalLimitsForBackup = st.parent.takeIf { it.enabled }?.let {
             BackupParentalContentLimits(blockAdult = it.blockAdult, maxRating = it.maxRating)
         }
+        // M28: Export per-profile manual channel groupings, saved guide searches, and score-alert settings.
+        val exportProfileIds = (allProfiles.map { it.id } + UserProfileEntity.DEFAULT_ID).distinct()
+        val channelGroupingsForBackup = LinkedHashMap<String, Map<String, String>>()
+        val guideSearchesForBackup = LinkedHashMap<String, List<BackupSavedGuideSearch>>()
+        val guideSearchJson = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+        for (pid in exportProfileIds) {
+            val links = ChannelGrouping.read(store.prefs, pid).toLinksMap()
+            if (links.isNotEmpty()) {
+                channelGroupingsForBackup[pid] = links
+            }
+            val rawSearches = store.prefs.getString("guide_searches_v1_$pid")
+            if (!rawSearches.isNullOrBlank()) {
+                val parsed = runCatching { guideSearchJson.decodeFromString<List<SavedGuideSearch>>(rawSearches) }
+                    .getOrDefault(emptyList())
+                    .filter { it.valid() }
+                    .distinctBy { it.name.trim().lowercase() }
+                    .take(SavedGuideSearches.MAX_COUNT)
+                if (parsed.isNotEmpty()) {
+                    guideSearchesForBackup[pid] = parsed.map { s ->
+                        BackupSavedGuideSearch(
+                            name = s.name.trim(),
+                            query = s.query.trim(),
+                            category = s.category.trim(),
+                            time = s.time.name,
+                            excludeRecorded = s.excludeRecorded,
+                        )
+                    }
+                }
+            }
+        }
+        val scoreAlertsEnabledForBackup = st.scoreAlertsEnabled
+        val scoreAlertsSpoilerSafeForBackup = st.scoreAlertsSpoilerSafe
         return if (includeCredentials && !passphrase.isNullOrBlank()) {
             ConfigBackupCodec.exportEncryptedJson(
                 sources = store.db.playlistSourceDao().getAll(),
@@ -274,6 +313,10 @@ internal class BackupRestoreService(
                 vodWatchlist = vodWatchlistForBackup,
                 followedProgrammes = followedForBackup,
                 parentalContentLimits = parentalLimitsForBackup,
+                channelGroupings = channelGroupingsForBackup,
+                guideSearches = guideSearchesForBackup,
+                scoreAlertsEnabled = scoreAlertsEnabledForBackup,
+                scoreAlertsSpoilerSafe = scoreAlertsSpoilerSafeForBackup,
             )
         } else {
             if (includeCredentials) {
@@ -305,6 +348,10 @@ internal class BackupRestoreService(
                 vodWatchlist = vodWatchlistForBackup,
                 followedProgrammes = followedForBackup,
                 parentalContentLimits = parentalLimitsForBackup,
+                channelGroupings = channelGroupingsForBackup,
+                guideSearches = guideSearchesForBackup,
+                scoreAlertsEnabled = scoreAlertsEnabledForBackup,
+                scoreAlertsSpoilerSafe = scoreAlertsSpoilerSafeForBackup,
             )
         }
     }
@@ -395,6 +442,8 @@ internal class BackupRestoreService(
         val updatedExtraHosts: Map<String, String>,
         val prevAppLanguageTag: String,
         val restoredFavoriteCount: Int,
+        val restoredScoreAlertsEnabled: Boolean? = null,
+        val restoredScoreAlertsSpoilerSafe: Boolean? = null,
     )
 
     suspend fun importBackupJson(
@@ -578,6 +627,10 @@ internal class BackupRestoreService(
             decoded
         }
 
+        // M155: Run the entire commit and post-commit reconciliation on store.parentScope so closing
+        // the calling onboarding/settings dialog (or desktop idle re-lock) cannot cancel profile reload
+        // or User Sync initialization after the DB transaction commits.
+        return store.parentScope.async {
         var postCommit: PostCommitReconcile? = null
         var preparedCommit: (suspend () -> Unit)? = null
         var shouldReloadProfilesAfterCommit = false
@@ -851,9 +904,6 @@ internal class BackupRestoreService(
                             restoredFavCount = store.db.runInWriteTransaction {
                                 restoreDatabaseRows(payload, existingExtraUrls, preserveMetaAndValidatorsIds)
                             }
-                            if (payload.resetChannelPrefIds.isNotEmpty()) {
-                                store.userSync.recordChannelPrefsDeleted(payload.resetChannelPrefIds.distinct())
-                            }
                             if (nextJellyfin != null) {
                                 restoredJfCredGen = store.jellyfin.jellyfinCredentialGen.incrementAndGet()
                                 store.jellyfin.jellyfinSessionGen.incrementAndGet()
@@ -1112,8 +1162,9 @@ internal class BackupRestoreService(
                                     dohProvider = st.dohProvider,
                                 ).normalized()
                             } else null
+                        val restoreNowMs = store.storePlatform.currentTimeMs()
                         uxToRestore?.let { ux ->
-                            UxPreferencesStore.writeUxSettings(store.prefs, ux, store.storePlatform.currentTimeMs())
+                            UxPreferencesStore.writeUxSettings(store.prefs, ux, restoreNowMs)
                         }
                         if (payload.vodWatchlist.isNotEmpty()) {
                             val existingWatchlist = UxPreferencesStore.readVodWatchlist(store.prefs, profileId = null, includeDeleted = true)
@@ -1124,7 +1175,10 @@ internal class BackupRestoreService(
                             for (item in payload.vodWatchlist) {
                                 if (!item.deleted && item.itemKey.isNotBlank()) {
                                     val pid = item.profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
-                                    mergedWatchlist[pid to item.itemKey] = item.copy(profileId = pid)
+                                    mergedWatchlist[pid to item.itemKey] = item.copy(
+                                        profileId = pid,
+                                        updatedAtEpochMs = maxOf(item.updatedAtEpochMs, restoreNowMs),
+                                    )
                                 }
                             }
                             UxPreferencesStore.replaceVodWatchlistAll(store.prefs, mergedWatchlist.values.toList())
@@ -1138,10 +1192,48 @@ internal class BackupRestoreService(
                             for (rule in payload.followedProgrammes) {
                                 if (!rule.deleted && rule.id.isNotBlank() && rule.titleQuery.isNotBlank()) {
                                     val pid = rule.profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
-                                    mergedFollowed[pid to rule.id] = rule.copy(profileId = pid)
+                                    mergedFollowed[pid to rule.id] = rule.copy(
+                                        profileId = pid,
+                                        updatedAtEpochMs = maxOf(rule.updatedAtEpochMs, restoreNowMs),
+                                    )
                                 }
                             }
                             UxPreferencesStore.replaceFollowedProgrammesAll(store.prefs, mergedFollowed.values.toList())
+                        }
+                        // M28: Restore manual channel groupings, saved guide searches, and score-alert settings.
+                        for ((rawPid, links) in payload.channelGroupings) {
+                            val pid = rawPid.trim()
+                            if (pid.isEmpty()) continue
+                            ChannelGrouping.fromLinksOrNull(links)?.save(store.prefs, pid)
+                        }
+                        val restoreGuideSearchJson = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+                        for ((rawPid, searches) in payload.guideSearches) {
+                            val pid = rawPid.trim()
+                            if (pid.isEmpty()) continue
+                            val cleaned = searches.map { s ->
+                                SavedGuideSearch(
+                                    name = s.name.trim(),
+                                    query = s.query.trim(),
+                                    category = s.category.trim(),
+                                    time = runCatching { GuideSearchTime.valueOf(s.time.trim()) }
+                                        .getOrDefault(GuideSearchTime.ANY),
+                                    excludeRecorded = s.excludeRecorded,
+                                )
+                            }.filter { it.valid() }
+                                .distinctBy { it.name.trim().lowercase() }
+                                .take(SavedGuideSearches.MAX_COUNT)
+                            store.prefs.edit(commit = true) {
+                                if (cleaned.isEmpty()) remove("guide_searches_v1_$pid")
+                                else putString("guide_searches_v1_$pid", restoreGuideSearchJson.encodeToString(cleaned))
+                            }
+                        }
+                        payload.scoreAlertsEnabled?.let { enabled ->
+                            store.resolvedSportsPrefs.putScoreAlertsEnabled(enabled)
+                            store.prefs.edit(commit = true) { putBoolean("score_alerts_enabled", enabled) }
+                        }
+                        payload.scoreAlertsSpoilerSafe?.let { spoilerSafe ->
+                            store.resolvedSportsPrefs.putScoreAlertsSpoilerSafe(spoilerSafe)
+                            store.prefs.edit(commit = true) { putBoolean("score_alerts_spoiler_safe", spoilerSafe) }
                         }
                         if (restoredModulesConfigured) {
                             store.settings.persistEnabledAppModules(effectiveRestoredModules, configured = true)
@@ -1220,6 +1312,8 @@ internal class BackupRestoreService(
                             updatedExtraHosts = updatedExtraHosts,
                             prevAppLanguageTag = curState.appLanguageTag,
                             restoredFavoriteCount = restoredFavCount,
+                            restoredScoreAlertsEnabled = payload.scoreAlertsEnabled,
+                            restoredScoreAlertsSpoilerSafe = payload.scoreAlertsSpoilerSafe,
                         )
                     }
                 },
@@ -1385,6 +1479,8 @@ internal class BackupRestoreService(
                         introDbEnabled = rc.safeIntroDbEnabled,
                         parentalIdleRelockMinutes = rc.safeParentalIdleRelockMin,
                         tvGuideGridMode = rc.safeTvGuideGridMode,
+                        scoreAlertsEnabled = rc.restoredScoreAlertsEnabled ?: it.scoreAlertsEnabled,
+                        scoreAlertsSpoilerSafe = rc.restoredScoreAlertsSpoilerSafe ?: it.scoreAlertsSpoilerSafe,
                     )
                 }
                 store.settings.applyLiveAvEngineSettingsIfOpen()
@@ -1429,9 +1525,36 @@ internal class BackupRestoreService(
         if (shouldReinitUserSyncAfterCommit) {
             store.userSync.initialize()
         }
+        // M29: Stamp monotonic sync timestamps & clear tombstones for restored rows in one batch so the
+        // next User Sync does not undo a backup restore on a synced device.
+        val hasSyncConfiguredOrHistory = withContext(store.ioDispatcher) {
+            runCatching { store.userSyncSecretStoreInternal.getUserSyncConfig().isConfigured }.getOrDefault(false) ||
+                store.userSync.hasSyncedBefore()
+        }
+        if (rc != null && hasSyncConfiguredOrHistory) {
+            val restoredFavPairs = payload.resolvedFavoriteEntities(
+                defaultAddedEpochSec = store.storePlatform.currentTimeMs() / 1000L,
+            ).map { it.profileId to it.channelId }
+            withContext(store.ioDispatcher) {
+                store.userSync.recordRestoreCommitBatch(
+                    profileIds = payload.profiles.map { it.id },
+                    favorites = restoredFavPairs,
+                    channelPrefIds = payload.channelPrefs.map { it.channelId },
+                    resetChannelPrefIds = payload.resetChannelPrefIds.distinct(),
+                    groupPrefKeys = payload.groupPrefs.map { it.groupKey },
+                )
+                if (rc.restoredModulesConfigured) {
+                    store.userSync.recordModulesChanged(rc.effectiveRestoredModules)
+                }
+            }
+        } else if (rc != null && payload.resetChannelPrefIds.isNotEmpty()) {
+            withContext(store.ioDispatcher) {
+                store.userSync.recordChannelPrefsDeleted(payload.resetChannelPrefIds.distinct())
+            }
+        }
         val restoredFavoriteCount = rc?.restoredFavoriteCount
             ?: payload.resolvedFavoriteEntities(defaultAddedEpochSec = store.storePlatform.currentTimeMs() / 1000L).size
-        return if (payload.includesCredentials) {
+        if (payload.includesCredentials) {
             store.str(
                 VmStringKey.SETTINGS_BACKUP_RESTORED_WITH_CREDS,
                 store.quantity(VmPluralKey.SOURCES, payload.sources.size),
@@ -1440,6 +1563,7 @@ internal class BackupRestoreService(
         } else {
             store.quantity(VmPluralKey.SETTINGS_BACKUP_RESTORED_SANITIZED, payload.sources.size)
         }
+        }.await()
     }
 
     private suspend fun restoreDatabaseRows(

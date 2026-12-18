@@ -371,6 +371,9 @@ internal class LocalDvrDelegate(
 
     fun trashKey(profileId: String): String = "dvr_local_trash_v1_$profileId"
 
+    fun trashedIds(prefs: PreferencesStore, profileId: String): Set<String> =
+        prefs.getStringSet(trashKey(profileId))
+
     fun isTrashEligible(item: Recording): Boolean =
         item.id.isNotBlank() && item.sourceId.isNotBlank() && item.sourceId != Recording.NAS_SHARED_SOURCE_ID &&
             (item.status == Recording.COMPLETE || item.status == Recording.PARTIAL) &&
@@ -422,7 +425,15 @@ internal class LocalDvrDelegate(
                 val saved = prefs.edit(commit = true) {
                     if (next.isEmpty()) remove(key) else putStringSet(key, next)
                 }
-                if (saved) trashRevision.value++
+                if (saved) {
+                    trashRevision.value++
+                    withContext(ctx.mainImmediate) {
+                        ctx.ui.update { cur ->
+                            if (cur.activeProfile.id == profileId) cur.copy(trashedRecordingIds = next) else cur
+                        }
+                        ctx.host.onLocalTrashChanged()
+                    }
+                }
                 saved
             }
         }.getOrDefault(false)

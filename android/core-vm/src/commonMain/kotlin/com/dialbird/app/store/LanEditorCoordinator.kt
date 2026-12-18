@@ -211,7 +211,7 @@ internal class LanEditorCoordinator(
                             accumulated[key] = GroupPrefEntity(
                                 groupKey = key,
                                 hidden = p.hidden ?: cur?.hidden ?: false,
-                                sortOrder = p.sortOrder ?: cur?.sortOrder ?: 0,
+                                sortOrder = p.sortOrder ?: cur?.sortOrder ?: (Int.MAX_VALUE / 2),
                             )
                         }
                         if (accumulated.isNotEmpty()) {

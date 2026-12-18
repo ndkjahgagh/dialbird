@@ -7,6 +7,8 @@ import com.dialbird.app.UserSyncStatus
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.SyncParentalRelaxation
+import com.dialbird.app.data.config.SyncParentalRelaxationKind
 import com.dialbird.app.data.config.UserSyncBackend
 import com.dialbird.app.data.config.UserSyncConfig
 import com.dialbird.app.data.config.UserSyncRepository
@@ -61,6 +63,7 @@ class UserSyncController(
     },
     private val strings: Strings = KeyTokenStrings,
     private val deleteDownloadFile: (String) -> Boolean = { false },
+    private val verifyAdminOrParentPin: suspend (String?) -> Boolean = { ui.value.isParentPinVerified },
 ) : DomainController(parent) {
     private val syncMutex = Mutex()
     private val configMutex = Mutex()
@@ -403,7 +406,36 @@ class UserSyncController(
 
     suspend fun syncNowWithUserRemoteAsync(): UserSyncResult = withContext(ioDispatcher) { performUserSync() }
 
-    private suspend fun performUserSync(): UserSyncResult = syncMutex.withLock {
+    /**
+     * M09 (D-18): Explicitly confirms and applies pending incoming sync parental/Kids relaxations
+     * after parent/admin authorization (verified session or supplied [authPin]).
+     */
+    suspend fun confirmPendingParentalRelaxationSync(authPin: String? = null): UserSyncResult =
+        withContext(ioDispatcher) {
+            if (ui.value.userSyncStatus.pendingParentalRelaxations.isEmpty()) {
+                return@withContext performUserSync(allowParentalRelaxations = false)
+            }
+            if (!verifyAdminOrParentPin(authPin)) {
+                withContext(mainImmediate) {
+                    toasts.showToast(strings.str(VmStringKey.PROFILE_ERR_INCORRECT_PIN))
+                }
+                return@withContext UserSyncResult.Failed(strings.str(VmStringKey.PROFILE_ERR_INCORRECT_PIN))
+            }
+            performUserSync(allowParentalRelaxations = true)
+        }
+
+    fun dismissPendingParentalRelaxationSync() {
+        ui.update { cur ->
+            if (cur.userSyncStatus.pendingParentalRelaxations.isEmpty()) cur
+            else cur.copy(
+                userSyncStatus = cur.userSyncStatus.copy(
+                    pendingParentalRelaxations = emptyList(),
+                ),
+            )
+        }
+    }
+
+    private suspend fun performUserSync(allowParentalRelaxations: Boolean = false): UserSyncResult = syncMutex.withLock {
         val (startConfigGen, cfg) = configMutex.withLock {
             configGen.get() to runCatching { userSyncSecretStore.getUserSyncConfig() }.getOrDefault(UserSyncConfig())
         }
@@ -429,11 +461,19 @@ class UserSyncController(
             }
         }
 
+        val localParentalProtected = ui.value.parent.enabled || ui.value.profiles.any {
+            it.id == com.dialbird.app.data.db.UserProfileEntity.DEFAULT_ID &&
+                !it.isKidsProfile &&
+                it.pinHash.isNotBlank()
+        }
+
         val result = try {
             repository.syncNow(
                 configOverride = cfg,
                 smbConfigOverride = smbCfg,
                 deviceId = deviceIdProvider(),
+                localParentalProtected = localParentalProtected,
+                allowParentalRelaxations = allowParentalRelaxations,
             )
         } catch (c: CancellationException) {
             withContext(NonCancellable + mainImmediate) {
@@ -517,6 +557,7 @@ class UserSyncController(
                                         lastSyncError = null,
                                         testOk = null,
                                         testMessage = null,
+                                        pendingParentalRelaxations = emptyList(),
                                     ),
                                 )
                                 updatedCfg != null -> cur.copy(
@@ -533,6 +574,7 @@ class UserSyncController(
                                         },
                                         lastSyncSummary = if (sameRemote) summary else cur.userSyncStatus.lastSyncSummary,
                                         lastSyncError = null,
+                                        pendingParentalRelaxations = emptyList(),
                                     ),
                                 )
                                 else -> cur.copy(
@@ -541,10 +583,26 @@ class UserSyncController(
                                         lastSyncEpochMs = result.syncedAtEpochMs,
                                         lastSyncSummary = summary,
                                         lastSyncError = null,
+                                        pendingParentalRelaxations = emptyList(),
                                     ),
                                 )
                             }
                         }
+                    }
+                }
+                is UserSyncResult.ParentalConfirmationRequired -> {
+                    val detail = formatParentalRelaxationSummary(result.relaxations)
+                    withContext(mainImmediate) {
+                        ui.update { cur ->
+                            cur.copy(
+                                userSyncStatus = cur.userSyncStatus.copy(
+                                    isSyncing = false,
+                                    lastSyncError = detail,
+                                    pendingParentalRelaxations = result.relaxations,
+                                ),
+                            )
+                        }
+                        toasts.showToast(detail)
                     }
                 }
                 is UserSyncResult.Failed -> {
@@ -583,6 +641,47 @@ class UserSyncController(
 
     fun recordFavoriteChange(profileId: String, channelId: String, deleted: Boolean) {
         runCatching { repository.recordFavoriteChange(profileId, channelId, deleted) }
+    }
+
+    fun recordFavoritesChanged(profileId: String, channelIds: Collection<String>, deleted: Boolean) {
+        if (channelIds.isEmpty()) return
+        runCatching { repository.recordFavoritesChanged(profileId, channelIds, deleted) }
+    }
+
+    fun recordRestoreCommitBatch(
+        profileIds: Collection<String> = emptyList(),
+        favorites: Collection<Pair<String, String>> = emptyList(),
+        channelPrefIds: Collection<String> = emptyList(),
+        resetChannelPrefIds: Collection<String> = emptyList(),
+        groupPrefKeys: Collection<String> = emptyList(),
+    ) {
+        runCatching {
+            repository.recordRestoreCommitBatch(
+                profileIds = profileIds,
+                favorites = favorites,
+                channelPrefIds = channelPrefIds,
+                resetChannelPrefIds = resetChannelPrefIds,
+                groupPrefKeys = groupPrefKeys,
+            )
+        }
+    }
+
+    fun hasSyncedBefore(): Boolean {
+        if (ui.value.userSyncStatus.lastSyncEpochMs > 0L) return true
+        return runCatching { repository.loadTombstones().lastSuccessfulUploadEpochMs > 0L }.getOrDefault(false)
+    }
+
+    private fun formatParentalRelaxationSummary(relaxations: List<SyncParentalRelaxation>): String {
+        val parts = relaxations.take(3).map { r ->
+            when (r.kind) {
+                SyncParentalRelaxationKind.DELETE_KIDS_PROFILE -> "delete Kids profile '${r.profileName}'"
+                SyncParentalRelaxationKind.TURN_OFF_KIDS_MODE -> "turn off Kids Mode on '${r.profileName}'"
+                SyncParentalRelaxationKind.CHANGE_PROFILE_PIN -> "change PIN on '${r.profileName}'"
+                SyncParentalRelaxationKind.WIDEN_KIDS_SCOPE -> "widen Kids scope on '${r.profileName}'"
+            }
+        }
+        val extra = if (relaxations.size > 3) " (+${relaxations.size - 3} more)" else ""
+        return "Sync paused: remote changes would ${parts.joinToString(", ")}$extra. Confirm with parent/admin PIN to apply."
     }
 
     fun recordProgressDeleted(profileId: String, itemKey: String) {

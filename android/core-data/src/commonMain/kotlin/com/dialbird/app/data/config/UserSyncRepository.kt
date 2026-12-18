@@ -8,6 +8,9 @@ import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.mapping.CountryChannelFilter
+import com.dialbird.app.data.mapping.CountryFilterConfig
+import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.data.platformIoDispatcher
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.recording.SmbTextReadResult
@@ -24,6 +27,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import okio.IOException
 import kotlin.concurrent.Volatile
@@ -125,21 +129,106 @@ class UserSyncRepository(
     }
 
     fun recordFavoriteChange(profileId: String, channelId: String, deleted: Boolean, timestampMs: Long = nowMs()) {
-        val key = scopedKey(profileId, channelId)
+        recordFavoritesChanged(profileId, listOf(channelId), deleted, timestampMs)
+    }
+
+    /** M30: Batched favorite sync timestamp update (one tombstone pref write for all displaced rows). */
+    fun recordFavoritesChanged(
+        profileId: String,
+        channelIds: Collection<String>,
+        deleted: Boolean,
+        timestampMs: Long = nowMs(),
+    ) {
+        if (channelIds.isEmpty()) return
+        val baseTs = timestampMs.coerceAtLeast(1L)
         updateTombstones { cur ->
-            val known = maxOf(cur.favoriteUpdatedAt[key] ?: 0L, cur.favoriteTombstones[key] ?: 0L)
-            val ts = maxOf(timestampMs.coerceAtLeast(1L), known + 1L)
-            if (deleted) {
-                cur.copy(
-                    favoriteTombstones = cur.favoriteTombstones + (key to ts),
-                    favoriteUpdatedAt = cur.favoriteUpdatedAt - key,
-                )
-            } else {
-                cur.copy(
-                    favoriteTombstones = cur.favoriteTombstones - key,
-                    favoriteUpdatedAt = cur.favoriteUpdatedAt + (key to ts),
-                )
+            val nextTomb = cur.favoriteTombstones.toMutableMap()
+            val nextUpd = cur.favoriteUpdatedAt.toMutableMap()
+            for (channelId in channelIds) {
+                val key = scopedKey(profileId, channelId)
+                val known = maxOf(nextUpd[key] ?: 0L, nextTomb[key] ?: 0L)
+                val ts = maxOf(baseTs, known + 1L)
+                if (deleted) {
+                    nextTomb[key] = ts
+                    nextUpd.remove(key)
+                } else {
+                    nextTomb.remove(key)
+                    nextUpd[key] = ts
+                }
             }
+            cur.copy(favoriteTombstones = nextTomb, favoriteUpdatedAt = nextUpd)
+        }
+    }
+
+    /**
+     * M29: Single batched tombstone/timestamp update after a backup restore commits, so restored
+     * profiles, favourites, channel prefs, group prefs, and resets survive the next User Sync.
+     */
+    fun recordRestoreCommitBatch(
+        profileIds: Collection<String> = emptyList(),
+        favorites: Collection<Pair<String, String>> = emptyList(),
+        channelPrefIds: Collection<String> = emptyList(),
+        resetChannelPrefIds: Collection<String> = emptyList(),
+        groupPrefKeys: Collection<String> = emptyList(),
+        timestampMs: Long = nowMs(),
+    ) {
+        if (profileIds.isEmpty() && favorites.isEmpty() && channelPrefIds.isEmpty() &&
+            resetChannelPrefIds.isEmpty() && groupPrefKeys.isEmpty()
+        ) {
+            return
+        }
+        val baseTs = timestampMs.coerceAtLeast(1L)
+        updateTombstones { cur ->
+            val nextProfTomb = cur.profileTombstones.toMutableMap()
+            val nextProfUpd = cur.profileUpdatedAt.toMutableMap()
+            for (rawPid in profileIds) {
+                val pid = rawPid.trim()
+                if (pid.isEmpty()) continue
+                val known = maxOf(nextProfUpd[pid] ?: 0L, nextProfTomb[pid] ?: 0L)
+                nextProfTomb.remove(pid)
+                nextProfUpd[pid] = maxOf(baseTs, known + 1L)
+            }
+            val nextFavTomb = cur.favoriteTombstones.toMutableMap()
+            val nextFavUpd = cur.favoriteUpdatedAt.toMutableMap()
+            for ((pid, cid) in favorites) {
+                if (cid.isBlank()) continue
+                val key = scopedKey(pid.ifBlank { UserProfileEntity.DEFAULT_ID }, cid)
+                val known = maxOf(nextFavUpd[key] ?: 0L, nextFavTomb[key] ?: 0L)
+                nextFavTomb.remove(key)
+                nextFavUpd[key] = maxOf(baseTs, known + 1L)
+            }
+            val nextCpTomb = cur.channelPrefTombstones.toMutableMap()
+            val nextCpUpd = cur.channelPrefUpdatedAt.toMutableMap()
+            for (cid in resetChannelPrefIds) {
+                if (cid.isBlank()) continue
+                val known = maxOf(nextCpUpd[cid] ?: 0L, nextCpTomb[cid] ?: 0L)
+                nextCpTomb[cid] = maxOf(baseTs, known + 1L)
+                nextCpUpd.remove(cid)
+            }
+            for (cid in channelPrefIds) {
+                if (cid.isBlank()) continue
+                val known = maxOf(nextCpUpd[cid] ?: 0L, nextCpTomb[cid] ?: 0L)
+                nextCpTomb.remove(cid)
+                nextCpUpd[cid] = maxOf(baseTs, known + 1L)
+            }
+            val nextGpTomb = cur.groupPrefTombstones.toMutableMap()
+            val nextGpUpd = cur.groupPrefUpdatedAt.toMutableMap()
+            for (gk in groupPrefKeys) {
+                if (gk.isBlank()) continue
+                val known = maxOf(nextGpUpd[gk] ?: 0L, nextGpTomb[gk] ?: 0L)
+                nextGpTomb.remove(gk)
+                nextGpUpd[gk] = maxOf(baseTs, known + 1L)
+            }
+            cur.copy(
+                profileTombstones = nextProfTomb,
+                profileUpdatedAt = nextProfUpd,
+                favoriteTombstones = nextFavTomb,
+                favoriteUpdatedAt = nextFavUpd,
+                channelPrefTombstones = nextCpTomb,
+                channelPrefUpdatedAt = nextCpUpd,
+                groupPrefTombstones = nextGpTomb,
+                groupPrefUpdatedAt = nextGpUpd,
+            )
         }
     }
 
@@ -506,6 +595,8 @@ class UserSyncRepository(
         merged: UserSyncPayload,
         preSyncLocal: UserSyncPayload? = null,
         snapshotTimestampMs: Long? = null,
+        localParentalProtected: Boolean = false,
+        allowParentalRelaxations: Boolean = false,
     ) = applyMutex.withLock {
         requireCompatiblePayload(merged)
         val nextFavTombstones = LinkedHashMap<String, Long>()
@@ -598,15 +689,33 @@ class UserSyncRepository(
             // Read tombstones INSIDE the write transaction so concurrent local mutations right before tx lock are captured (P1-41).
             latestTombstonesBeforeTx = loadTombstones()
             val existingProfilesById = db.userProfileDao().getAll().associateBy { it.id }
+            val protectedLocal = localParentalProtected || existingProfilesById.values.any {
+                it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile && it.pinHash.isNotBlank()
+            }
+            val blockedRelaxations = if (protectedLocal && !allowParentalRelaxations) {
+                detectIncomingParentalRelaxations(existingProfilesById.values.toList(), merged)
+            } else {
+                emptyList()
+            }
+            val blockedDeleteIds = blockedRelaxations
+                .filter { it.kind == SyncParentalRelaxationKind.DELETE_KIDS_PROFILE }
+                .mapTo(HashSet()) { it.profileId }
+            val blockedRelaxationIds = blockedRelaxations
+                .filter { it.kind != SyncParentalRelaxationKind.DELETE_KIDS_PROFILE }
+                .mapTo(HashSet()) { it.profileId }
             val preSyncProfileIds = preSyncLocal?.profiles
                 ?.filterNot { it.deleted }
                 ?.mapTo(HashSet()) { it.id }
                 .orEmpty()
 
             val effectiveDeletedProfileIds = deletedProfileIds.filter { pid ->
+                if (pid in blockedDeleteIds) return@filter false
                 val localModTs = latestTombstonesBeforeTx.profileUpdatedAt[pid] ?: 0L
                 val createdDuringSync = preSyncLocal != null && pid in existingProfilesById && pid !in preSyncProfileIds
                 !createdDuringSync && (snapshotTimestampMs == null || localModTs <= snapshotTimestampMs)
+            }
+            for (pid in blockedDeleteIds) {
+                nextProfileTombstones.remove(pid)
             }
             for (pid in effectiveDeletedProfileIds) {
                 db.userProfileDao().deleteById(pid)
@@ -658,18 +767,30 @@ class UserSyncRepository(
                     nextProfileUpdatedAt[p.id] = localModTs
                 } else {
                     val fallbackName = if (p.id == UserProfileEntity.DEFAULT_ID) "Default" else "Profile"
+                    val preserveRestrictedFields = existing != null && p.id in blockedRelaxationIds
                     finalProfilesById[p.id] = UserProfileEntity(
                         id = p.id,
                         name = p.name.trim().ifBlank { fallbackName }.take(60),
                         avatarColor = p.avatarColor.trim().ifBlank { "#38BDF8" },
-                        isKidsProfile = p.isKidsProfile,
-                        pinHash = p.pinHash,
-                        allowedGroupsJson = p.allowedGroupsJson,
-                        countryFilterJson = p.countryFilterJson,
+                        isKidsProfile = if (preserveRestrictedFields) existing!!.isKidsProfile else p.isKidsProfile,
+                        pinHash = if (preserveRestrictedFields) existing!!.pinHash else p.pinHash,
+                        allowedGroupsJson = if (preserveRestrictedFields) existing!!.allowedGroupsJson else p.allowedGroupsJson,
+                        countryFilterJson = if (preserveRestrictedFields) existing!!.countryFilterJson else p.countryFilterJson,
                         createdAtEpochMs = p.createdAtEpochMs,
                         plexHomeUserUuid = p.plexHomeUserUuid?.trim()?.takeIf { it.isNotEmpty() }
                             ?: existing?.plexHomeUserUuid,
                     )
+                    if (preserveRestrictedFields && localModTs > 0L) {
+                        nextProfileUpdatedAt[p.id] = localModTs
+                    }
+                }
+            }
+            for (pid in blockedDeleteIds) {
+                val existing = existingProfilesById[pid] ?: continue
+                if (pid !in finalProfilesById) {
+                    finalProfilesById[pid] = existing
+                    val localModTs = latestTombstonesBeforeTx.profileUpdatedAt[pid] ?: 0L
+                    if (localModTs > 0L) nextProfileUpdatedAt[pid] = localModTs
                 }
             }
             if (preSyncLocal != null) {
@@ -1110,6 +1231,8 @@ class UserSyncRepository(
         configOverride: UserSyncConfig? = null,
         smbConfigOverride: SmbDvrConfig? = null,
         deviceId: String = "dialbird",
+        localParentalProtected: Boolean = false,
+        allowParentalRelaxations: Boolean = false,
     ): UserSyncResult = withContext(ioDispatcher) {
         // Serialize concurrent sync callers on the same device to avoid lost-update races (P1-41).
         syncMutex.withLock {
@@ -1123,6 +1246,10 @@ class UserSyncRepository(
                 var attempt = 0
                 while (true) {
                     val timestamp = nowMs()
+                    val localProfilesSnapshot = db.userProfileDao().getAll()
+                    val protectedLocal = localParentalProtected || localProfilesSnapshot.any {
+                        it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile && it.pinHash.isNotBlank()
+                    }
                     val localPayload = exportLocalPayload(deviceId = deviceId, exportedAtMs = timestamp)
                     if (config.backend == UserSyncBackend.NONE) return@withLock UserSyncResult.NotConfigured
 
@@ -1143,6 +1270,7 @@ class UserSyncRepository(
                         val shareLockKey = "${smbCfg.host.trim().lowercase()}|${smbCfg.share.trim().lowercase()}|$lockPath"
                         var lockedFailure: Throwable? = null
                         var mergedResult: UserSyncPayload? = null
+                        var pendingConfirmation: UserSyncResult.ParentalConfirmationRequired? = null
                         var hadRemote = false
                         // M03: serialize cross-device SMB user sync read-merge-write under an exclusive NAS lock.
                         val lockedOk = SmbRecordingStorage.withProcessShareLock(
@@ -1172,6 +1300,18 @@ class UserSyncRepository(
                                     } else {
                                         localPayload
                                     }
+                                    if (protectedLocal && !allowParentalRelaxations) {
+                                        val relaxations = detectIncomingParentalRelaxations(localProfilesSnapshot, merged)
+                                        if (relaxations.isNotEmpty()) {
+                                            pendingConfirmation = UserSyncResult.ParentalConfirmationRequired(
+                                                relaxations = relaxations,
+                                                mergedPayload = merged,
+                                                hadRemoteSnapshot = hadRemote,
+                                                syncedAtEpochMs = timestamp,
+                                            )
+                                            return@withExclusiveIndexLockSession true
+                                        }
+                                    }
                                     lastAttemptedPayload = merged
                                     val encodedMerged = syncPayloadJson.encodeToString(merged)
                                     val encryptedEnvelope = ConfigBackupCodec.encryptCompressedBackupJson(encodedMerged, config.syncPassphrase)
@@ -1188,11 +1328,18 @@ class UserSyncRepository(
                             }
                         }
                         lockedFailure?.let { throw it }
+                        pendingConfirmation?.let { return@withLock it }
                         val finalMerged = if (lockedOk) mergedResult else null
                         if (finalMerged == null) {
                             throw IOException("Failed to acquire exclusive SMB sync lock on NAS")
                         }
-                        applyMergedPayload(finalMerged, preSyncLocal = localPayload, snapshotTimestampMs = timestamp)
+                        applyMergedPayload(
+                            merged = finalMerged,
+                            preSyncLocal = localPayload,
+                            snapshotTimestampMs = timestamp,
+                            localParentalProtected = localParentalProtected,
+                            allowParentalRelaxations = allowParentalRelaxations,
+                        )
                         updateTombstones { cur ->
                             cur.copy(lastSuccessfulUploadEpochMs = maxOf(cur.lastSuccessfulUploadEpochMs, timestamp))
                         }
@@ -1223,6 +1370,17 @@ class UserSyncRepository(
                     } else {
                         localPayload
                     }
+                    if (protectedLocal && !allowParentalRelaxations) {
+                        val relaxations = detectIncomingParentalRelaxations(localProfilesSnapshot, merged)
+                        if (relaxations.isNotEmpty()) {
+                            return@withLock UserSyncResult.ParentalConfirmationRequired(
+                                relaxations = relaxations,
+                                mergedPayload = merged,
+                                hadRemoteSnapshot = remotePayload != null,
+                                syncedAtEpochMs = timestamp,
+                            )
+                        }
+                    }
                     lastAttemptedPayload = merged
 
                     val encodedMerged = syncPayloadJson.encodeToString(merged)
@@ -1246,7 +1404,13 @@ class UserSyncRepository(
                         throw e
                     }
 
-                    applyMergedPayload(merged, preSyncLocal = localPayload, snapshotTimestampMs = timestamp)
+                    applyMergedPayload(
+                        merged = merged,
+                        preSyncLocal = localPayload,
+                        snapshotTimestampMs = timestamp,
+                        localParentalProtected = localParentalProtected,
+                        allowParentalRelaxations = allowParentalRelaxations,
+                    )
                     updateTombstones { cur ->
                         cur.copy(lastSuccessfulUploadEpochMs = maxOf(cur.lastSuccessfulUploadEpochMs, timestamp))
                     }
@@ -1378,6 +1542,95 @@ class UserSyncRepository(
             ignoreUnknownKeys = true
             encodeDefaults = true
             prettyPrint = false
+        }
+
+        private fun parseAllowedGroupsForSync(rawJson: String?): Set<String> {
+            val clean = rawJson?.trim().orEmpty()
+            if (clean.isEmpty()) return emptySet()
+            val arr = runCatching { json.parseToJsonElement(clean) as? JsonArray }.getOrNull()
+            return if (arr != null) {
+                arr.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }.toSet()
+            } else {
+                clean.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+            }
+        }
+
+        private fun parseCountryFilterForSync(rawJson: String?): CountryFilterConfig? {
+            val clean = rawJson?.trim().orEmpty()
+            if (clean.isEmpty()) return null
+            val elem = runCatching { json.parseToJsonElement(clean) }.getOrNull()
+            return when (elem) {
+                is JsonArray -> {
+                    val codes = CountryChannelFilter.normalizeAllowedSet(
+                        elem.mapNotNull { (it as? JsonPrimitive)?.contentOrNull },
+                    )
+                    if (codes.isEmpty()) null else CountryFilterConfig(allowedCountries = codes, includeUntagged = false)
+                }
+                is JsonObject -> {
+                    val rawCodes = ((elem["allowedCountries"] as? JsonArray) ?: (elem["countries"] as? JsonArray))
+                        ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                        .orEmpty()
+                    val codes = CountryChannelFilter.normalizeAllowedSet(rawCodes)
+                    if (codes.isEmpty()) null else {
+                        val mode = (elem["mode"] as? JsonPrimitive)?.contentOrNull
+                            ?.let { runCatching { CountryFilterMode.valueOf(it) }.getOrNull() }
+                            ?: CountryFilterMode.INCLUDE_ONLY
+                        val includeUntagged = (elem["includeUntagged"] as? JsonPrimitive)?.booleanOrNull ?: false
+                        CountryFilterConfig(allowedCountries = codes, includeUntagged = includeUntagged, mode = mode)
+                    }
+                }
+                else -> {
+                    val codes = CountryChannelFilter.normalizeAllowedSet(clean.split(','))
+                    if (codes.isEmpty()) null else CountryFilterConfig(allowedCountries = codes, includeUntagged = false)
+                }
+            }
+        }
+
+        private fun widensKidsScope(local: UserProfileEntity, incoming: SyncedProfile): Boolean {
+            if (!local.isKidsProfile || !incoming.isKidsProfile) return false
+            val curGroups = parseAllowedGroupsForSync(local.allowedGroupsJson)
+            val nextGroups = parseAllowedGroupsForSync(incoming.allowedGroupsJson)
+            val groupsWiden = curGroups.isNotEmpty() &&
+                (nextGroups.isEmpty() || !curGroups.containsAll(nextGroups))
+            val curCountry = parseCountryFilterForSync(local.countryFilterJson)
+            val nextCountry = parseCountryFilterForSync(incoming.countryFilterJson)
+            val countryWidens = curCountry != null && nextCountry != curCountry
+            return groupsWiden || countryWidens
+        }
+
+        /**
+         * M09 (D-18): Detects incoming sync changes that delete a Kids profile, turn Kids Mode off,
+         * change or clear a profile PIN, or widen a Kids profile's allowed groups / country filter.
+         */
+        fun detectIncomingParentalRelaxations(
+            localProfiles: List<UserProfileEntity>,
+            merged: UserSyncPayload,
+        ): List<SyncParentalRelaxation> {
+            if (localProfiles.isEmpty() || merged.profiles.isEmpty()) return emptyList()
+            val localById = localProfiles.associateBy { it.id.trim() }
+            val out = ArrayList<SyncParentalRelaxation>()
+            for (p in merged.profiles) {
+                val pid = p.id.trim()
+                if (pid.isEmpty()) continue
+                val local = localById[pid] ?: continue
+                val label = local.name.ifBlank { p.name.ifBlank { pid } }
+                if (p.deleted) {
+                    if (local.isKidsProfile && pid != UserProfileEntity.DEFAULT_ID) {
+                        out.add(SyncParentalRelaxation(pid, label, SyncParentalRelaxationKind.DELETE_KIDS_PROFILE))
+                    }
+                    continue
+                }
+                if (local.isKidsProfile && !p.isKidsProfile) {
+                    out.add(SyncParentalRelaxation(pid, label, SyncParentalRelaxationKind.TURN_OFF_KIDS_MODE))
+                }
+                if (local.pinHash.isNotBlank() && p.pinHash != local.pinHash) {
+                    out.add(SyncParentalRelaxation(pid, label, SyncParentalRelaxationKind.CHANGE_PROFILE_PIN))
+                }
+                if (widensKidsScope(local, p)) {
+                    out.add(SyncParentalRelaxation(pid, label, SyncParentalRelaxationKind.WIDEN_KIDS_SCOPE))
+                }
+            }
+            return out
         }
 
         /** Dedicated compact serializer for [UserSyncPayload] (`encodeDefaults = false`, `@EncodeDefault(ALWAYS)` on `app`/`schemaVersion`, M66). */
