@@ -90,3 +90,8 @@
 -dontwarn javax.security.auth.**
 -dontwarn org.ietf.jgss.**
 -dontwarn org.slf4j.**
+
+# C03 defense-in-depth: prevent R8 from mis-inlining StreamFieldCipher.Companion.newKey() into large suspend state machines.
+-keepclassmembers class com.dialbird.app.data.config.StreamFieldCipher$Companion {
+    java.lang.String newKey();
+}

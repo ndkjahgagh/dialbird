@@ -4,6 +4,7 @@ name: Apple Multiplatform CI & TestFlight
 on:
   push:
     branches: ["main"]
+    tags: ["v*"]
     paths:
       - "apple/**"
       - "android/core-model/**"
@@ -11,6 +12,8 @@ on:
       - "android/core-data/**"
       - "android/core-vm/**"
       - "android/gradle/**"
+      - "android/gradlew"
+      - "android/*/build.gradle.kts"
       - "android/build.gradle.kts"
       - "android/settings.gradle.kts"
       - "android/gradle.properties"
@@ -23,6 +26,8 @@ on:
       - "android/core-data/**"
       - "android/core-vm/**"
       - "android/gradle/**"
+      - "android/gradlew"
+      - "android/*/build.gradle.kts"
       - "android/build.gradle.kts"
       - "android/settings.gradle.kts"
       - "android/gradle.properties"
@@ -50,7 +55,7 @@ on:
           - macos-latest
 
 concurrency:
-  group: apple-ci-${{ github.workflow }}-${{ github.ref }}
+  group: apple-ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -81,6 +86,37 @@ jobs:
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      - name: Select Xcode toolchain
+        env:
+          RELEASE_TESTFLIGHT: ${{ inputs.release_testflight }}
+        run: |
+          python3 -B - <<'PY'
+          import os, re
+          from pathlib import Path
+          all_xcodes = []
+          xcode26_plus = []
+          for app in Path("/Applications").glob("Xcode_*.app"):
+              match = re.fullmatch(r"Xcode_(\d+(?:\.\d+)*)\.app", app.name)
+              if match:
+                  version = tuple(map(int, match[1].split(".")))
+                  all_xcodes.append((version, app))
+                  if version[0] >= 26:
+                      xcode26_plus.append((version, app))
+          if xcode26_plus:
+              chosen_ver, chosen_app = max(xcode26_plus)
+          elif os.environ.get("RELEASE_TESTFLIGHT") == "true":
+              raise SystemExit("Xcode 26 or later is required for TestFlight")
+          elif all_xcodes:
+              chosen_ver, chosen_app = max(all_xcodes)
+              print(f"::warning::Xcode 26+ not installed on this runner; using highest installed Xcode {chosen_app.name} for simulator tests.")
+          else:
+              raise SystemExit("No Xcode_*.app installation found under /Applications")
+          dev_dir = chosen_app / "Contents/Developer"
+          print(f"Selected Xcode: {chosen_app.name} ({dev_dir})")
+          with open(os.environ["GITHUB_ENV"], "a") as env_file:
+              print(f"DEVELOPER_DIR={dev_dir}", file=env_file)
+          PY
 
       - name: Install XcodeGen
         run: |
@@ -247,6 +283,37 @@ jobs:
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      - name: Select Xcode toolchain
+        env:
+          RELEASE_TESTFLIGHT: ${{ inputs.release_testflight }}
+        run: |
+          python3 -B - <<'PY'
+          import os, re
+          from pathlib import Path
+          all_xcodes = []
+          xcode26_plus = []
+          for app in Path("/Applications").glob("Xcode_*.app"):
+              match = re.fullmatch(r"Xcode_(\d+(?:\.\d+)*)\.app", app.name)
+              if match:
+                  version = tuple(map(int, match[1].split(".")))
+                  all_xcodes.append((version, app))
+                  if version[0] >= 26:
+                      xcode26_plus.append((version, app))
+          if xcode26_plus:
+              chosen_ver, chosen_app = max(xcode26_plus)
+          elif os.environ.get("RELEASE_TESTFLIGHT") == "true":
+              raise SystemExit("Xcode 26 or later is required for TestFlight")
+          elif all_xcodes:
+              chosen_ver, chosen_app = max(all_xcodes)
+              print(f"::warning::Xcode 26+ not installed on this runner; using highest installed Xcode {chosen_app.name} for simulator tests.")
+          else:
+              raise SystemExit("No Xcode_*.app installation found under /Applications")
+          dev_dir = chosen_app / "Contents/Developer"
+          print(f"Selected Xcode: {chosen_app.name} ({dev_dir})")
+          with open(os.environ["GITHUB_ENV"], "a") as env_file:
+              print(f"DEVELOPER_DIR={dev_dir}", file=env_file)
+          PY
 
       - name: Install XcodeGen
         run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen

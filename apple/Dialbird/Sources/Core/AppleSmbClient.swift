@@ -293,7 +293,15 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
     }
 
     func isRegisteredLoopbackUrl(_ url: URL) -> Bool {
-        loopbackProxy.isRegisteredLoopbackUrl(url)
+        #if canImport(AMSMB2)
+        proxyLock.lock()
+        let proxy = streamProxy
+        proxyLock.unlock()
+        return proxy?.isRegisteredLoopbackUrl(url) ?? false
+        #else
+        _ = url
+        return false
+        #endif
     }
 
     func revokeStreamingLoopbackUrl(_ urlString: String?) {

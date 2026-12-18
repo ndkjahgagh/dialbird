@@ -288,7 +288,11 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         return AppleResultFactories.shared.recordingRemoved()
     }
 
-    func resolvePlaybackUris(item: Recording, knownPartCount: Int? = nil) -> [String] {
+    func resolvePlaybackUris(item: Recording) -> [String] {
+        resolvePlaybackUris(item: item, knownPartCount: nil)
+    }
+
+    func resolvePlaybackUris(item: Recording, knownPartCount: Int?) -> [String] {
         var uris: [String] = []
         if !isCompanionReplayLocked(),
            let safeId = Self.sanitizedRecordingId(item.id),
@@ -322,15 +326,20 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         return uris
     }
 
+    static func fallbackAdditionalPartIndices(expectedExtraParts: Int) -> [Int] {
+        expectedExtraParts > 0 ? Array(1...expectedExtraParts) : []
+    }
+
     private func resolveAdditionalCompanionPartIndices(recordingId: String, expectedExtraParts: Int) -> [Int] {
         let maxProbeIndex = min(16, expectedExtraParts + 1)
         let box = LockedBox<[Int]>()
         let semaphore = DispatchSemaphore(value: 0)
         let companion = self.companion
-        Task.detached(priority: .userInitiated) {
+        let probeTask = Task.detached(priority: .userInitiated) {
             defer { semaphore.signal() }
             var found: [Int] = []
             for idx in 1...maxProbeIndex {
+                if Task.isCancelled { break }
                 if let exists = await companion.probeRecordingPartExists(id: recordingId, partIndex: idx) {
                     if exists {
                         found.append(idx)
@@ -347,9 +356,10 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
             box.set(found)
         }
         if semaphore.wait(timeout: .now() + 2.5) == .timedOut {
-            return Array(1...expectedExtraParts)
+            probeTask.cancel()
+            return Self.fallbackAdditionalPartIndices(expectedExtraParts: expectedExtraParts)
         }
-        return box.get() ?? Array(1...expectedExtraParts)
+        return box.get() ?? Self.fallbackAdditionalPartIndices(expectedExtraParts: expectedExtraParts)
     }
 
     func isChasePlayReady(item: Recording) -> Bool {

@@ -61,6 +61,9 @@ data class SlotPlaybackConfig(
             else -> "auto"
         }
 
+    /** Swift-friendly helper to toggle playWhenReady without exposing all 19 data-class copy parameters. */
+    fun withPlayWhenReady(playWhenReady: Boolean): SlotPlaybackConfig = copy(playWhenReady = playWhenReady)
+
     override fun toString(): String =
         "SlotPlaybackConfig(channelId=$channelId, isLive=$isLive, isMultiView=$isMultiView, forcedFormat=$forcedFormat, playWhenReady=$playWhenReady, externalSubtitlesCount=${externalSubtitles.size}, subtitlesDisabled=$subtitlesDisabled)"
 }

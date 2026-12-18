@@ -2,11 +2,18 @@
 <artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
   <!--
     SignPath Artifact Configuration for Dialbird Windows x64 MSIX installer.
-    Signs the packaged MSIX archive with SignPath Foundation's Authenticode certificate.
+    Signs DialbirdDesktop.exe and dialbird-dvr-agent.exe inside the package and then
+    signs the packaged MSIX archive with SignPath Foundation's Authenticode certificate.
     Upload or paste this configuration into SignPath under slug: windows-msix
   -->
   <zip-file>
     <appx-file path="DialbirdDesktop-*-windows-x86_64.msix">
+      <pe-file path="DialbirdDesktop.exe">
+        <authenticode-sign />
+      </pe-file>
+      <pe-file path="dialbird-dvr-agent.exe">
+        <authenticode-sign />
+      </pe-file>
       <authenticode-sign />
     </appx-file>
   </zip-file>

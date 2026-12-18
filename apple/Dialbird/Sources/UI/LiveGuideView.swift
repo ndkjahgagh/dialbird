@@ -216,7 +216,7 @@ struct LiveGuideView: View {
             if isInspectorSplit {
                 HStack(spacing: 0) {
                     if st.tvGuideGridMode && st.activeSection == .tvGuide {
-                        epgTimeGridPane(displayed, programMatches: eligiblePrograms, state: st, selectedId: selectedChannel?.channelId)
+                        epgTimeGridPane(displayed, liveNowMatches: eligibleLiveNow, programMatches: eligiblePrograms, state: st, selectedId: selectedChannel?.channelId)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         channelListPane(displayed, liveNowMatches: eligibleLiveNow, programMatches: eligiblePrograms, state: st, selectedId: selectedChannel?.channelId)
@@ -585,7 +585,7 @@ struct LiveGuideView: View {
     }
 
     @ViewBuilder
-    private func epgTimeGridPane(_ channels: [ChannelEntity], programMatches: [EpgSearchResult], state st: MainUiState, selectedId: String?) -> some View {
+    private func epgTimeGridPane(_ channels: [ChannelEntity], liveNowMatches: [LiveNowSearchHit], programMatches: [EpgSearchResult], state st: MainUiState, selectedId: String?) -> some View {
         let nowSec = Int64(Date().timeIntervalSince1970)
         let slotSeconds: Int64 = 1800
         let baseWindowStart = (nowSec / slotSeconds) * slotSeconds
@@ -597,7 +597,7 @@ struct LiveGuideView: View {
         let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
 
         if channels.isEmpty {
-            channelListPane(channels, programMatches: programMatches, state: st, selectedId: selectedId)
+            channelListPane(channels, liveNowMatches: liveNowMatches, programMatches: programMatches, state: st, selectedId: selectedId)
         } else {
             VStack(spacing: 0) {
                 // Time-window navigation controls beyond the 3-hour viewport

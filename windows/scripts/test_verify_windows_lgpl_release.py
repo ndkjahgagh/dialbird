@@ -584,6 +584,48 @@ class WindowsLgplReleaseTest(unittest.TestCase):
                 app_version="3.4.0",
             )
 
+    def test_restamp_windows_lgpl_sources_updates_version_notices_and_posix_paths(self):
+        from restamp_windows_lgpl_sources import restamp_archive
+
+        inventory, _, notices_path, _ = self.make_fixture()
+        base_zip, _ = self.make_materials_zip(inventory)
+        # Augment fixture with notices entry (matching real release archives) to verify restamping.
+        src_zip = self.root / "DialbirdDesktop-3.4.0-windows-x86_64-lgpl-sources-with-notices.zip"
+        with ZipFile(base_zip, "r") as zin, ZipFile(src_zip, "w") as zout:
+            for item in zin.infolist():
+                zout.writestr(item.filename, zin.read(item.filename))
+            zout.writestr("licenses/THIRD-PARTY-NOTICES.txt", notices_path.read_bytes())
+
+        updated_notices = notices_path.read_text(encoding="utf-8") + "\n# Restamped notice check\n"
+        notices_path.write_text(updated_notices, encoding="utf-8", newline="\n")
+
+        dst_zip = self.root / "DialbirdDesktop-3.5.7-windows-x86_64-lgpl-sources.zip"
+        restamp_archive(src_zip, dst_zip, notices_path, "3.5.7")
+        dst_sha = hashlib.sha256(dst_zip.read_bytes()).hexdigest()
+
+        with ZipFile(dst_zip, "r") as zf:
+            names = zf.namelist()
+            self.assertTrue(all("\\" not in n for n in names), f"Backslash found in ZIP entries: {names}")
+            manifest = json.loads(zf.read("MANIFEST.json").decode("utf-8"))
+            self.assertEqual(manifest["app_version"], "3.5.7")
+            self.assertEqual(zf.read("licenses/THIRD-PARTY-NOTICES.txt").decode("utf-8"), updated_notices)
+            inst_path = manifest["instructions"]["path"]
+            instructions = zf.read(inst_path).decode("utf-8")
+            self.assertEqual(manifest["instructions"]["sha256"], hashlib.sha256(instructions.encode("utf-8")).hexdigest())
+
+        new_url = "https://github.com/ndkjahgagh/dialbird/releases/download/v3.5.7/DialbirdDesktop-3.5.7-windows-x86_64-lgpl-sources.zip"
+        offer = verify_materials(
+            materials_path=dst_zip,
+            inventory=inventory,
+            expected_sha=dst_sha,
+            source_url=new_url,
+            app_version="3.5.7.0",
+        )
+        self.assertIn(new_url, offer)
+
+        with self.assertRaisesRegex(ValueError, "Expected semantic version"):
+            restamp_archive(src_zip, dst_zip, notices_path, "v3.5.7;bad")
+
 
 if __name__ == "__main__":
     unittest.main()

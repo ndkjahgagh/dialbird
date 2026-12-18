@@ -1,3 +1,15 @@
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        // C03: Pin R8 >= 8.13.25 to avoid AGP 8.10.1's bundled R8 8.10.24 register-allocation
+        // miscompile when inlining StreamFieldCipher.Companion.newKey() into SyncRepository.
+        classpath("com.android.tools:r8:8.13.25")
+    }
+}
+
 plugins {
     alias(libs.plugins.android.application) apply false
     alias(libs.plugins.android.library) apply false

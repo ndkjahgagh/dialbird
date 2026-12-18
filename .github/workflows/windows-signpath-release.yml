@@ -4,16 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag (e.g. v3.5.6; defaults to v<dialbirdVersionName>)"
+        description: "Release tag to check out and sign (e.g. v3.5.7; required when submit_to_signpath is true)"
         required: false
         default: ""
       submit_to_signpath:
-        description: "Submit unsigned Windows Portable ZIP & MSIX to SignPath Foundation"
+        description: "Submit unsigned Windows Portable ZIP & MSIX from the validated v* tag to SignPath Foundation"
         type: boolean
         required: false
         default: false
       publish_to_release:
-        description: "Attach signed Windows assets to the GitHub Release (--clobber)"
+        description: "Attach signed Windows assets, LGPL source archive, and SHA256SUMS-windows.txt to the GitHub Release"
         type: boolean
         required: false
         default: false
@@ -21,44 +21,123 @@ on:
     types: [published]
 
 permissions:
-  contents: write
-  actions: read
+  contents: read
 
 concurrency:
-  group: windows-signpath-release-${{ github.ref }}
+  group: windows-signpath-release-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build-and-sign:
-    name: Build & Sign Windows x64 Portable ZIP + MSIX
+  build:
+    name: Build Unsigned Windows x64 Portable ZIP + MSIX
     runs-on: windows-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
     defaults:
       run:
         shell: pwsh
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      is_signing_run: ${{ steps.validate-ref.outputs.is_signing_run }}
+      portable_zip_name: ${{ steps.meta.outputs.portable_zip_name }}
+      msix_name: ${{ steps.meta.outputs.msix_name }}
+      lgpl_zip_name: ${{ steps.meta.outputs.lgpl_zip_name }}
+      lgpl_sha256: ${{ steps.lgpl.outputs.lgpl_sha256 }}
+      portable_artifact_id: ${{ steps.upload-portable-zip.outputs.artifact-id }}
+      msix_artifact_id: ${{ steps.upload-msix.outputs.artifact-id }}
 
     steps:
+      - name: Validate release tag and signing mode
+        id: validate-ref
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG_EVENT: ${{ github.event.release.tag_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_SUBMIT: ${{ inputs.submit_to_signpath }}
+        run: |
+          $isSigning = ($env:EVENT_NAME -eq "release") -or ($env:INPUT_SUBMIT -eq "true")
+          $rawTag = if ($env:EVENT_NAME -eq "release") {
+            $env:RELEASE_TAG_EVENT
+          } else {
+            $env:INPUT_RELEASE_TAG
+          }
+          $tag = if ($null -ne $rawTag) { $rawTag.Trim() } else { "" }
+
+          if ($isSigning) {
+            if ([string]::IsNullOrWhiteSpace($tag) -or ($tag -notmatch '^v\d+\.\d+\.\d+$')) {
+              throw "Signing runs require a valid semantic release tag matching ^v\d+\.\d+\.\d+$ (got '$tag')."
+            }
+            $checkoutRef = "refs/tags/$tag"
+          } elseif (-not [string]::IsNullOrWhiteSpace($tag)) {
+            if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+              throw "Invalid release_tag '$tag' (must match ^v\d+\.\d+\.\d+$)."
+            }
+            $checkoutRef = "refs/tags/$tag"
+          } else {
+            $checkoutRef = ""
+          }
+
+          $isSigningStr = if ($isSigning) { "true" } else { "false" }
+          @(
+            "is_signing_run=$isSigningStr",
+            "validated_tag=$tag",
+            "checkout_ref=$checkoutRef"
+          ) | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Mode: is_signing_run=$isSigningStr | validated_tag=$tag | checkout_ref=$checkoutRef"
+
       - name: Check out
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ steps.validate-ref.outputs.checkout_ref }}
+          persist-credentials: false
 
-      - name: Resolve Dialbird version and artifact names
+      - name: Resolve Dialbird version and verify tag provenance
         id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          VALIDATED_TAG: ${{ steps.validate-ref.outputs.validated_tag }}
+          IS_SIGNING_RUN: ${{ steps.validate-ref.outputs.is_signing_run }}
         run: |
           $gradleProps = Get-Content -LiteralPath "android/gradle.properties" -Encoding UTF8
           $verLine = $gradleProps | Where-Object { $_ -match '^\s*dialbirdVersionName\s*=' } | Select-Object -First 1
           if (-not $verLine) { throw "Missing dialbirdVersionName in android/gradle.properties" }
           $version = (($verLine -split '=', 2)[1]).Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid dialbirdVersionName '$version' in android/gradle.properties"
+          }
 
-          $tag = if ("${{ github.event_name }}" -eq "release") {
-            "${{ github.event.release.tag_name }}"
-          } elseif (-not [string]::IsNullOrWhiteSpace("${{ inputs.release_tag }}")) {
-            "${{ inputs.release_tag }}".Trim()
+          $tag = if (-not [string]::IsNullOrWhiteSpace($env:VALIDATED_TAG)) {
+            $env:VALIDATED_TAG.Trim()
           } else {
             "v$version"
           }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "Resolved release tag '$tag' does not match ^v\d+\.\d+\.\d+$"
+          }
+
+          if ($env:IS_SIGNING_RUN -eq "true") {
+            if ($tag -ne "v$version") {
+              throw "REFUSING TO SIGN: release tag '$tag' does not match android/gradle.properties dialbirdVersionName 'v$version'."
+            }
+            $headSha = (git rev-parse HEAD).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($headSha)) {
+              throw "Failed to resolve checked-out HEAD commit SHA."
+            }
+            $cmpStatus = (gh api "repos/$env:GITHUB_REPOSITORY/compare/main...$headSha" --jq '.status').Trim()
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to verify tag commit ancestry against main via GitHub Compare API."
+            }
+            if ($cmpStatus -notin @("identical", "behind")) {
+              throw "REFUSING TO SIGN: tag '$tag' commit $headSha is not on main (compare status='$cmpStatus')."
+            }
+            Write-Host "Verified provenance: tag $tag ($headSha) matches v$version and is on main ($cmpStatus)."
+          }
 
           $lgplName = "DialbirdDesktop-$version-windows-x86_64-lgpl-sources.zip"
-          $lgplUrl = "https://github.com/${{ github.repository }}/releases/download/$tag/$lgplName"
+          $lgplUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/$lgplName"
           $portableName = "DialbirdDesktop-$version-windows-x86_64-portable.zip"
           $msixName = "DialbirdDesktop-$version-windows-x86_64.msix"
 
@@ -111,56 +190,53 @@ jobs:
         id: lgpl
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          LGPL_ZIP_NAME: ${{ steps.meta.outputs.lgpl_zip_name }}
+          LGPL_SOURCE_URL: ${{ steps.meta.outputs.lgpl_source_url }}
         run: |
-          $version = "${{ steps.meta.outputs.version }}"
-          $tag = "${{ steps.meta.outputs.release_tag }}"
-          $lgplName = "${{ steps.meta.outputs.lgpl_zip_name }}"
-          $lgplUrl = "${{ steps.meta.outputs.lgpl_source_url }}"
+          $version = $env:VERSION
+          $tag = $env:RELEASE_TAG
+          $lgplName = $env:LGPL_ZIP_NAME
+          $lgplUrl = $env:LGPL_SOURCE_URL
           New-Item -ItemType Directory -Path "windows\dist" -Force | Out-Null
-          $dstLgpl = (Resolve-Path "windows\dist").Path | Join-Path -ChildPath $lgplName
+          $dstLgpl = Join-Path (Resolve-Path "windows\dist").Path $lgplName
 
           Write-Host "Attempting to fetch exact LGPL companion archive from $lgplUrl"
           curl.exe -fsSL --retry 2 -o $dstLgpl $lgplUrl 2>$null
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $dstLgpl -PathType Leaf) -or (Get-Item -LiteralPath $dstLgpl).Length -eq 0) {
-            Write-Host "Exact tag archive not yet published; restamping from latest published Windows LGPL companion archive..."
+            Write-Host "Exact tag archive not yet published; locating latest earlier release carrying a Windows LGPL companion archive..."
             if (Test-Path -LiteralPath $dstLgpl) { Remove-Item -LiteralPath $dstLgpl -Force }
+            $releasesJson = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=30"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to query GitHub Releases for baseline Windows LGPL archive" }
+            $releases = $releasesJson | ConvertFrom-Json
+            $prevTag = $null
+            foreach ($rel in $releases) {
+              if ($rel.tag_name -eq $tag) { continue }
+              $hasLgpl = $rel.assets | Where-Object { $_.name -like "*-windows-x86_64-lgpl-sources.zip" } | Select-Object -First 1
+              if ($hasLgpl) {
+                $prevTag = $rel.tag_name
+                break
+              }
+            }
+            if ([string]::IsNullOrWhiteSpace($prevTag)) {
+              throw "No earlier GitHub Release found containing *-windows-x86_64-lgpl-sources.zip"
+            }
+            Write-Host "Downloading baseline Windows LGPL archive from explicit tag $prevTag..."
             $tmpPrev = Join-Path $env:RUNNER_TEMP "prev-lgpl"
+            if (Test-Path -LiteralPath $tmpPrev) { Remove-Item -LiteralPath $tmpPrev -Recurse -Force }
             New-Item -ItemType Directory -Path $tmpPrev -Force | Out-Null
-            gh release download --repo "${{ github.repository }}" --pattern "*-windows-x86_64-lgpl-sources.zip" --dir $tmpPrev
-            if ($LASTEXITCODE -ne 0) { throw "Could not download baseline Windows LGPL source archive from GitHub Releases" }
+            gh release download $prevTag --repo $env:GITHUB_REPOSITORY --pattern "*-windows-x86_64-lgpl-sources.zip" --dir $tmpPrev
+            if ($LASTEXITCODE -ne 0) { throw "Could not download baseline Windows LGPL source archive from tag $prevTag" }
             $prevZip = Get-ChildItem -LiteralPath $tmpPrev -Filter "*-windows-x86_64-lgpl-sources.zip" | Select-Object -First 1
-            if (-not $prevZip) { throw "Baseline Windows LGPL source archive missing after download" }
+            if (-not $prevZip) { throw "Baseline Windows LGPL source archive missing after download from $prevTag" }
 
-            python -B -c @"
-          import hashlib, json, pathlib, re, sys, zipfile
-          src_zip, dst_zip, notices_path, version = map(pathlib.Path, sys.argv[1:4]) + [sys.argv[4]]
-          def sha256_bytes(b: bytes) -> str:
-              return hashlib.sha256(b).hexdigest()
-          entries, by_name = [], {}
-          with zipfile.ZipFile(src_zip, 'r') as zin:
-              for info in zin.infolist():
-                  data = zin.read(info.filename)
-                  if info.filename == 'BUILD-AND-REPLACEMENT-INSTRUCTIONS.txt':
-                      txt = data.decode('utf-8')
-                      txt = re.sub(r'Dialbird Desktop \d+\.\d+\.\d+', f'Dialbird Desktop {version}', txt)
-                      txt = re.sub(r'DialbirdDesktop-\d+\.\d+\.\d+-windows-x86_64', f'DialbirdDesktop-{version}-windows-x86_64', txt)
-                      data = txt.encode('utf-8')
-                  elif info.filename == 'licenses/THIRD-PARTY-NOTICES.txt':
-                      data = notices_path.read_bytes()
-                  entries.append((info, data))
-                  by_name[info.filename] = data
-          with zipfile.ZipFile(dst_zip, 'w', compression=zipfile.ZIP_DEFLATED) as zout:
-              for info, data in entries:
-                  if info.filename == 'MANIFEST.json':
-                      obj = json.loads(data.decode('utf-8'))
-                      obj['app_version'] = version
-                      if isinstance(obj.get('instructions'), dict):
-                          ip = obj['instructions'].get('path', 'BUILD-AND-REPLACEMENT-INSTRUCTIONS.txt')
-                          if ip in by_name:
-                              obj['instructions']['sha256'] = sha256_bytes(by_name[ip])
-                      data = (json.dumps(obj, indent=2) + '\n').encode('utf-8')
-                  zout.writestr(info, data)
-          "@ $prevZip.FullName $dstLgpl "android/app-desktop/src/main/resources/licenses/THIRD-PARTY-NOTICES.txt" $version
+            python -B windows/scripts/restamp_windows_lgpl_sources.py `
+              $prevZip.FullName `
+              $dstLgpl `
+              "android/app-desktop/src/main/resources/licenses/THIRD-PARTY-NOTICES.txt" `
+              $version
             if ($LASTEXITCODE -ne 0) { throw "Failed to restamp Windows LGPL companion archive" }
           }
 
@@ -182,28 +258,36 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Gradle
+      - name: Set up Gradle (clean-room, cache disabled)
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
         with:
-          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          cache-disabled: true
 
       - name: Build verified unsigned Windows Portable ZIP and MSIX
         id: build
+        env:
+          SIGNPATH_PUBLISHER: ${{ vars.SIGNPATH_PUBLISHER }}
+          PORTABLE_ZIP_NAME: ${{ steps.meta.outputs.portable_zip_name }}
+          MSIX_NAME: ${{ steps.meta.outputs.msix_name }}
+          LGPL_ZIP_PATH: ${{ steps.lgpl.outputs.lgpl_zip_path }}
+          LGPL_SHA256: ${{ steps.lgpl.outputs.lgpl_sha256 }}
+          LGPL_SOURCE_URL: ${{ steps.meta.outputs.lgpl_source_url }}
         run: |
-          $publisher = "${{ vars.SIGNPATH_PUBLISHER }}"
+          $publisher = $env:SIGNPATH_PUBLISHER
           if ([string]::IsNullOrWhiteSpace($publisher)) {
             $publisher = "CN=SignPath Foundation, O=SignPath Foundation, L=Lewes, S=Delaware, C=US"
           }
-          $portableOut = Join-Path (Resolve-Path "windows\dist").Path "${{ steps.meta.outputs.portable_zip_name }}"
-          $msixOut = Join-Path (Resolve-Path "windows\dist").Path "${{ steps.meta.outputs.msix_name }}"
+          $distPath = (Resolve-Path "windows\dist").Path
+          $portableOut = Join-Path $distPath $env:PORTABLE_ZIP_NAME
+          $msixOut = Join-Path $distPath $env:MSIX_NAME
 
           powershell -NoProfile -ExecutionPolicy Bypass -File "windows\scripts\build-msix.ps1" `
             -Publisher $publisher `
             -OutputPortableZipPath $portableOut `
             -OutputMsixPath $msixOut `
-            -ReleaseSourceMaterialsZip "${{ steps.lgpl.outputs.lgpl_zip_path }}" `
-            -ReleaseSourceMaterialsSha256 "${{ steps.lgpl.outputs.lgpl_sha256 }}" `
-            -ReleaseSourceUrl "${{ steps.meta.outputs.lgpl_source_url }}"
+            -ReleaseSourceMaterialsZip $env:LGPL_ZIP_PATH `
+            -ReleaseSourceMaterialsSha256 $env:LGPL_SHA256 `
+            -ReleaseSourceUrl $env:LGPL_SOURCE_URL
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           "portable_path=$portableOut" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
@@ -229,9 +313,38 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+      - name: Upload verified Windows LGPL companion source archive artifact
+        id: upload-lgpl
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-lgpl-sources
+          path: ${{ steps.lgpl.outputs.lgpl_zip_path }}
+          retention-days: 30
+          if-no-files-found: error
+
+  sign-and-publish:
+    name: SignPath Sign, Verify & Publish Windows Release
+    needs: build
+    if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && needs.build.outputs.is_signing_run == 'true' }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    environment: signpath-release
+    permissions:
+      contents: write
+      actions: read
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Download verified Windows LGPL source archive artifact
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: windows-lgpl-sources
+          path: lgpl-out
+
       - name: Submit Portable ZIP to SignPath Foundation
         id: sign-portable
-        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && (github.event_name == 'release' || inputs.submit_to_signpath) }}
         uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -239,14 +352,13 @@ jobs:
           project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'dialbird' }}
           signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
           artifact-configuration-slug: ${{ vars.SIGNPATH_PORTABLE_ARTIFACT_CONFIG_SLUG || 'windows-portable-zip' }}
-          github-artifact-id: ${{ steps.upload-portable-zip.outputs.artifact-id }}
+          github-artifact-id: ${{ needs.build.outputs.portable_artifact_id }}
           wait-for-completion: true
           skip-decompress: false
           output-artifact-directory: signed-out/portable
 
       - name: Submit MSIX to SignPath Foundation
         id: sign-msix
-        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && (github.event_name == 'release' || inputs.submit_to_signpath) }}
         uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -254,19 +366,30 @@ jobs:
           project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'dialbird' }}
           signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
           artifact-configuration-slug: ${{ vars.SIGNPATH_MSIX_ARTIFACT_CONFIG_SLUG || 'windows-msix' }}
-          github-artifact-id: ${{ steps.upload-msix.outputs.artifact-id }}
+          github-artifact-id: ${{ needs.build.outputs.msix_artifact_id }}
           wait-for-completion: true
           skip-decompress: false
           output-artifact-directory: signed-out/msix
 
-      - name: Verify Authenticode signatures and compute SHA-256 checksums
+      - name: Verify Authenticode signatures and write SHA256SUMS-windows.txt
         id: verify-signed
-        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && (github.event_name == 'release' || inputs.submit_to_signpath) }}
+        env:
+          EXPECTED_LGPL_NAME: ${{ needs.build.outputs.lgpl_zip_name }}
+          EXPECTED_LGPL_SHA256: ${{ needs.build.outputs.lgpl_sha256 }}
         run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
           $signedPortable = Get-ChildItem -Path "signed-out/portable" -Recurse -Filter "DialbirdDesktop-*-windows-x86_64-portable.zip" | Select-Object -First 1
           $signedMsix = Get-ChildItem -Path "signed-out/msix" -Recurse -Filter "DialbirdDesktop-*-windows-x86_64.msix" | Select-Object -First 1
+          $lgplZip = Get-ChildItem -Path "lgpl-out" -Recurse -Filter $env:EXPECTED_LGPL_NAME | Select-Object -First 1
           if (-not $signedPortable) { throw "Signed Portable ZIP not found under signed-out/portable" }
           if (-not $signedMsix) { throw "Signed MSIX not found under signed-out/msix" }
+          if (-not $lgplZip) { throw "LGPL source archive $($env:EXPECTED_LGPL_NAME) not found under lgpl-out" }
+
+          $actualLgplSha = (Get-FileHash -LiteralPath $lgplZip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualLgplSha -ne $env:EXPECTED_LGPL_SHA256.Trim().ToLowerInvariant()) {
+            throw "Downloaded LGPL source archive SHA-256 mismatch! expected=$($env:EXPECTED_LGPL_SHA256) actual=$actualLgplSha"
+          }
 
           $msixSig = Get-AuthenticodeSignature -LiteralPath $signedMsix.FullName
           Write-Host "MSIX signature: Status=$($msixSig.Status) Subject=$($msixSig.SignerCertificate.Subject)"
@@ -274,48 +397,112 @@ jobs:
             throw "Signed MSIX Authenticode verification failed: $($msixSig.Status) ($($msixSig.StatusMessage))"
           }
 
-          $verifyDir = Join-Path $env:RUNNER_TEMP "verify-portable-sig"
-          if (Test-Path -LiteralPath $verifyDir) { Remove-Item -LiteralPath $verifyDir -Recurse -Force }
-          Expand-Archive -LiteralPath $signedPortable.FullName -DestinationPath $verifyDir -Force
+          $verifyMsixDir = Join-Path $env:RUNNER_TEMP "verify-msix-sig"
+          if (Test-Path -LiteralPath $verifyMsixDir) { Remove-Item -LiteralPath $verifyMsixDir -Recurse -Force }
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($signedMsix.FullName, $verifyMsixDir)
           foreach ($exeName in @("DialbirdDesktop.exe", "dialbird-dvr-agent.exe")) {
-            $exe = Get-ChildItem -Path $verifyDir -Recurse -Filter $exeName | Select-Object -First 1
+            $exe = Get-ChildItem -Path $verifyMsixDir -Recurse -Filter $exeName | Select-Object -First 1
+            if (-not $exe) { throw "Missing $exeName inside signed MSIX" }
+            $sig = Get-AuthenticodeSignature -LiteralPath $exe.FullName
+            Write-Host "MSIX/$exeName signature: Status=$($sig.Status) Subject=$($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne "Valid") {
+              throw "Signed MSIX/$exeName Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))"
+            }
+          }
+
+          $verifyPortableDir = Join-Path $env:RUNNER_TEMP "verify-portable-sig"
+          if (Test-Path -LiteralPath $verifyPortableDir) { Remove-Item -LiteralPath $verifyPortableDir -Recurse -Force }
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($signedPortable.FullName, $verifyPortableDir)
+          foreach ($exeName in @("DialbirdDesktop.exe", "dialbird-dvr-agent.exe")) {
+            $exe = Get-ChildItem -Path $verifyPortableDir -Recurse -Filter $exeName | Select-Object -First 1
             if (-not $exe) { throw "Missing $exeName inside signed Portable ZIP" }
             $sig = Get-AuthenticodeSignature -LiteralPath $exe.FullName
-            Write-Host "$exeName signature: Status=$($sig.Status) Subject=$($sig.SignerCertificate.Subject)"
+            Write-Host "Portable/$exeName signature: Status=$($sig.Status) Subject=$($sig.SignerCertificate.Subject)"
             if ($sig.Status -ne "Valid") {
-              throw "Signed $exeName Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))"
+              throw "Signed Portable/$exeName Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))"
             }
           }
 
           $portableSha = (Get-FileHash -LiteralPath $signedPortable.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           $msixSha = (Get-FileHash -LiteralPath $signedMsix.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          $checksumsPath = Join-Path (Resolve-Path "signed-out").Path "SHA256SUMS-windows.txt"
+          @(
+            "$portableSha  $($signedPortable.Name)",
+            "$msixSha  $($signedMsix.Name)",
+            "$actualLgplSha  $($lgplZip.Name)"
+          ) | Set-Content -LiteralPath $checksumsPath -Encoding utf8
+
           Write-Host "SIGNED_PORTABLE|$($signedPortable.Name)|$($signedPortable.Length)|$portableSha"
           Write-Host "SIGNED_MSIX|$($signedMsix.Name)|$($signedMsix.Length)|$msixSha"
+          Write-Host "LGPL_SOURCES|$($lgplZip.Name)|$($lgplZip.Length)|$actualLgplSha"
 
-          "signed_portable_path=$($signedPortable.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "signed_msix_path=$($signedMsix.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          @(
+            "signed_portable_path=$($signedPortable.FullName)",
+            "signed_msix_path=$($signedMsix.FullName)",
+            "lgpl_zip_path=$($lgplZip.FullName)",
+            "checksums_path=$checksumsPath"
+          ) | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      - name: Upload signed Windows artifacts to workflow run
-        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && (github.event_name == 'release' || inputs.submit_to_signpath) }}
+      - name: Upload signed Windows release assets and checksums to workflow run
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: windows-signed-release-assets
           path: |
             ${{ steps.verify-signed.outputs.signed_portable_path }}
             ${{ steps.verify-signed.outputs.signed_msix_path }}
+            ${{ steps.verify-signed.outputs.lgpl_zip_path }}
+            ${{ steps.verify-signed.outputs.checksums_path }}
           retention-days: 30
           if-no-files-found: error
 
-      - name: Attach signed Windows assets to GitHub Release
-        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && (github.event_name == 'release' || (inputs.submit_to_signpath && inputs.publish_to_release)) }}
+      - name: Publish signed Windows assets, LGPL archive, and checksums to GitHub Release
+        if: ${{ github.event_name == 'release' || inputs.publish_to_release }}
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          SIGNED_PORTABLE_PATH: ${{ steps.verify-signed.outputs.signed_portable_path }}
+          SIGNED_MSIX_PATH: ${{ steps.verify-signed.outputs.signed_msix_path }}
+          LGPL_ZIP_PATH: ${{ steps.verify-signed.outputs.lgpl_zip_path }}
+          LGPL_ZIP_NAME: ${{ needs.build.outputs.lgpl_zip_name }}
+          LGPL_SHA256: ${{ needs.build.outputs.lgpl_sha256 }}
+          CHECKSUMS_PATH: ${{ steps.verify-signed.outputs.checksums_path }}
         run: |
-          $tag = "${{ steps.meta.outputs.release_tag }}"
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "REFUSING TO PUBLISH: invalid release tag '$tag'."
+          }
+
+          $existingAssets = gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets --jq '.assets[].name'
+          if ($LASTEXITCODE -ne 0) {
+            throw "Release '$tag' does not exist or could not be queried in $env:GITHUB_REPOSITORY."
+          }
+
+          $hasExistingLgpl = @($existingAssets) -contains $env:LGPL_ZIP_NAME
+          if ($hasExistingLgpl) {
+            $checkDir = Join-Path $env:RUNNER_TEMP "check-existing-lgpl"
+            if (Test-Path -LiteralPath $checkDir) { Remove-Item -LiteralPath $checkDir -Recurse -Force }
+            New-Item -ItemType Directory -Path $checkDir -Force | Out-Null
+            gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern $env:LGPL_ZIP_NAME --dir $checkDir
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download existing $($env:LGPL_ZIP_NAME) from $tag for hash check." }
+            $existingPath = Join-Path $checkDir $env:LGPL_ZIP_NAME
+            $existingSha = (Get-FileHash -LiteralPath $existingPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($existingSha -ne $env:LGPL_SHA256.Trim().ToLowerInvariant()) {
+              throw "REFUSING TO PUBLISH: Release '$tag' already has $($env:LGPL_ZIP_NAME) with SHA-256 $existingSha, which differs from the signed packages' embedded offer SHA-256 $($env:LGPL_SHA256)."
+            }
+            Write-Host "Verified existing $($env:LGPL_ZIP_NAME) on release $tag matches embedded offer SHA-256 $existingSha."
+          } else {
+            Write-Host "Uploading verified LGPL companion archive $($env:LGPL_ZIP_NAME) to release $tag first..."
+            gh release upload $tag $env:LGPL_ZIP_PATH --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
           gh release upload $tag `
-            "${{ steps.verify-signed.outputs.signed_portable_path }}" `
-            "${{ steps.verify-signed.outputs.signed_msix_path }}" `
-            --repo "${{ github.repository }}" `
+            $env:SIGNED_PORTABLE_PATH `
+            $env:SIGNED_MSIX_PATH `
+            $env:CHECKSUMS_PATH `
+            --repo $env:GITHUB_REPOSITORY `
             --clobber
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Host "Uploaded signed Windows Portable ZIP and MSIX to release $tag"
+          Write-Host "Published signed Windows Portable ZIP, MSIX, LGPL archive, and SHA256SUMS-windows.txt to release $tag"

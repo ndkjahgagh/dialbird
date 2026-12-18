@@ -1030,20 +1030,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let lifecycle = mpvLifecycle
         // M09: keep currentConfig.playWhenReady synchronized with play() as well as pause().
         if let cfg = currentConfig {
-            currentConfig = cfg.doCopy(
-                channelId: cfg.channelId,
-                isLive: cfg.isLive,
-                isMultiView: cfg.isMultiView,
-                playWhenReady: true,
-                startPositionMs: cfg.startPositionMs,
-                forcedFormat: cfg.forcedFormat,
-                engineConfig: cfg.engineConfig,
-                loudnessMode: cfg.loudnessMode,
-                preferExtensionAudio: cfg.preferExtensionAudio,
-                activeSubtitles: cfg.activeSubtitles,
-                audioLanguagePref: cfg.audioLanguagePref,
-                subtitleLanguagePref: cfg.subtitleLanguagePref
-            )
+            currentConfig = cfg.withPlayWhenReady(playWhenReady: true)
         }
         stateLock.unlock()
         switch activeBackend {
@@ -1077,20 +1064,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         // M09: keep currentConfig.playWhenReady synchronized with pause() so AVPlayer -> libmpv
         // Audio Boost handoff never restarts paused playback.
         if let cfg = currentConfig {
-            currentConfig = cfg.doCopy(
-                channelId: cfg.channelId,
-                isLive: cfg.isLive,
-                isMultiView: cfg.isMultiView,
-                playWhenReady: false,
-                startPositionMs: cfg.startPositionMs,
-                forcedFormat: cfg.forcedFormat,
-                engineConfig: cfg.engineConfig,
-                loudnessMode: cfg.loudnessMode,
-                preferExtensionAudio: cfg.preferExtensionAudio,
-                activeSubtitles: cfg.activeSubtitles,
-                audioLanguagePref: cfg.audioLanguagePref,
-                subtitleLanguagePref: cfg.subtitleLanguagePref
-            )
+            currentConfig = cfg.withPlayWhenReady(playWhenReady: false)
         }
         stateLock.unlock()
         switch activeBackend {
@@ -1707,7 +1681,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     private func buildRequestHeaders(resolved: ResolvedPlaybackRequest) -> [String: String] {
         // H12: omit remote provider User-Agent / headers for verified app-owned Companion or SMB loopback URLs.
         if let parsedUrl = URL(string: resolved.url),
-           (CompanionLoopbackStreamProxy.shared.isRegisteredLoopbackUrl(parsedUrl)
+           (LanDvrCompanionClient.shared.isRegisteredLoopbackUrl(parsedUrl)
                || AppleSmbClient.shared.isRegisteredLoopbackUrl(parsedUrl)) {
             return [:]
         }

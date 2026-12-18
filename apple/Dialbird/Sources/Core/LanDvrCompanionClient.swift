@@ -545,6 +545,13 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         proxy?.stop()
     }
 
+    func isRegisteredLoopbackUrl(_ url: URL) -> Bool {
+        lock.lock()
+        let proxy = loopbackProxy
+        lock.unlock()
+        return proxy?.isRegisteredLoopbackUrl(url) ?? false
+    }
+
     /// Starts or returns a localhost loopback proxy URL that authenticates with the Windows PC
     /// using the pinned TLS certificate + Bearer token so AVPlayer/MPVKit can stream seamlessly.
     func playbackLoopbackUrl(recordingId: String, partIndex: Int = 0) -> String? {

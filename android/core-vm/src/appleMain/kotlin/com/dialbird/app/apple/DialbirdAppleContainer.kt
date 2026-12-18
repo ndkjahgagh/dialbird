@@ -14,6 +14,7 @@ import com.dialbird.app.UserSyncStatus
 import com.dialbird.app.data.config.DiscoveredCloneTv
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.JellyfinConfig
+import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexSecretStore
 import com.dialbird.app.data.config.PreferencesEditor
@@ -1478,6 +1479,12 @@ class DialbirdAppleContainer(
 ) {
     val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     val prefs: PreferencesStore = AppleUserDefaultsPreferencesStore(suiteName = preferencesSuiteName)
+    private val parentalPrefs: PreferencesStore = AppleUserDefaultsPreferencesStore(
+        suiteName = preferencesSuiteName,
+        keyPrefix = "dialbird_parental.",
+    ).also { isolated ->
+        ParentalControls.migrateLegacyKeys(from = prefs, to = isolated)
+    }
     private val appleSecretStore: AppleSecretStore = AppleSecretStore(
         keychainStore
             ?: throw IllegalStateException(
@@ -1519,6 +1526,11 @@ class DialbirdAppleContainer(
     val store: DialbirdStore = DialbirdStore(
         parentScope = scope,
         prefs = prefs,
+        parental = ParentalControls(
+            prefs = parentalPrefs,
+            elapsed = appleStorePlatform::elapsedRealtimeMs,
+            bootCount = appleStorePlatform::bootCount,
+        ),
         secretStore = secretStore,
         smbSecretStore = smbSecretStore,
         jellyfinSecretStore = jellyfinSecretStore,

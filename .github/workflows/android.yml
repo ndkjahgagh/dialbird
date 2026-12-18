@@ -313,6 +313,31 @@ jobs:
         working-directory: .
         run: python3 -B android/scripts/ci_guards.py android-test-results
 
+      - name: Build and launch minified candidate APK (R8 VerifyError gate)
+        run: |
+          ./gradlew --no-daemon --max-workers=2 --stacktrace -PdialbirdBuildCandidate=true :app:assembleCandidate
+          CANDIDATE_APK="app/build/outputs/apk/candidate/app-candidate.apk"
+          test -s "${CANDIDATE_APK}"
+          adb uninstall com.dialbird.app.candidate >/dev/null 2>&1 || true
+          adb install -r "${CANDIDATE_APK}"
+          adb logcat -c
+          adb shell am start -W -n com.dialbird.app.candidate/com.dialbird.app.MainActivity
+          sleep 5
+          PID="$(adb shell pidof com.dialbird.app.candidate | tr -d '\r' || true)"
+          LOGCAT="$(adb logcat -d -v time || true)"
+          if echo "${LOGCAT}" | grep -E "java\.lang\.VerifyError|FATAL EXCEPTION" >/dev/null; then
+            echo "::error::Minified candidate APK crashed or failed ART bytecode verification!"
+            echo "${LOGCAT}" | grep -E -C 15 "java\.lang\.VerifyError|FATAL EXCEPTION" || true
+            exit 1
+          fi
+          if [ -z "${PID}" ]; then
+            echo "::error::Minified candidate process com.dialbird.app.candidate is not running after launch!"
+            echo "${LOGCAT}" | tail -n 120 || true
+            exit 1
+          fi
+          echo "Minified candidate APK launched cleanly (pid=${PID}) with zero VerifyError or fatal crash."
+          adb uninstall com.dialbird.app.candidate >/dev/null 2>&1 || true
+
       - name: Stop Android emulator
         if: always()
         run: adb emu kill || true

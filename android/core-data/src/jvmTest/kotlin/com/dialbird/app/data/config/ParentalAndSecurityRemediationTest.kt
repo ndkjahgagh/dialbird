@@ -403,4 +403,76 @@ class ParentalAndSecurityRemediationTest {
             StreamUrlResolver.clearProgrammeCatchupIds()
         }
     }
+
+    @Test
+    fun parentalMigrateLegacyKeysPreservesPinRulesLockoutAndProtectsSharedPrefsOnDisable() {
+        val sharedPrefs = InMemoryPreferencesStore()
+        sharedPrefs.edit(commit = true) {
+            putBoolean("onboarding_completed", true)
+            putString("active_profile_id", "adult-main")
+            putString("theme_mode", "OLED")
+        }
+
+        var nowMs = 1_000_000L
+        var elapsedMs = 50_000L
+        val legacyParental = ParentalControls(
+            prefs = sharedPrefs,
+            elapsed = { elapsedMs },
+            wall = { nowMs },
+            bootCount = { 7 },
+        )
+        legacyParental.setPin("2468")
+        legacyParental.save(
+            ParentRules(
+                enabled = true,
+                channels = setOf("ch-1", "feed:abc"),
+                groups = setOf("News"),
+                lockReplays = true,
+                blockAdult = true,
+                maxRating = "TV-14",
+            ),
+        )
+        // Trigger 3 failed attempts to populate attempts/retryBoot before migration.
+        repeat(3) { assertFalse(legacyParental.verify("0000")) }
+
+        val isolatedPrefs = InMemoryPreferencesStore()
+        assertTrue(ParentalControls.migrateLegacyKeys(from = sharedPrefs, to = isolatedPrefs))
+
+        // Unrelated app prefs remain intact in sharedPrefs, while parental keys were removed from sharedPrefs.
+        assertTrue(sharedPrefs.getBoolean("onboarding_completed", false))
+        assertEquals("adult-main", sharedPrefs.getString("active_profile_id", null))
+        assertEquals("OLED", sharedPrefs.getString("theme_mode", null))
+        assertFalse(sharedPrefs.contains("verifier"))
+        assertFalse(sharedPrefs.contains("salt"))
+        assertFalse(sharedPrefs.contains("channels"))
+
+        // Migrated isolated store preserves rules, lockout attempt count, and PIN verification.
+        val migrated = ParentalControls(
+            prefs = isolatedPrefs,
+            elapsed = { elapsedMs },
+            wall = { nowMs },
+            bootCount = { 7 },
+        )
+        val rules = migrated.rules()
+        assertTrue(rules.enabled)
+        assertEquals(setOf("ch-1", "feed:abc"), rules.channels)
+        assertEquals(setOf("News"), rules.groups)
+        assertTrue(rules.lockReplays)
+        assertTrue(rules.blockAdult)
+        assertEquals("TV-14", rules.maxRating)
+        assertEquals(3, isolatedPrefs.getInt("attempts", 0))
+        assertTrue(migrated.verify("2468"))
+
+        // Re-running migration is an idempotent no-op and never overwrites an initialized isolated store.
+        sharedPrefs.edit(commit = true) { putString("maxRating", "G") }
+        assertFalse(ParentalControls.migrateLegacyKeys(from = sharedPrefs, to = isolatedPrefs))
+        assertEquals("TV-14", migrated.rules().maxRating)
+
+        // Disabling parental controls clears ONLY the isolated store; shared app settings survive intact (C01).
+        migrated.disable()
+        assertFalse(migrated.rules().enabled)
+        assertTrue(sharedPrefs.getBoolean("onboarding_completed", false))
+        assertEquals("adult-main", sharedPrefs.getString("active_profile_id", null))
+        assertEquals("OLED", sharedPrefs.getString("theme_mode", null))
+    }
 }

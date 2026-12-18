@@ -29,6 +29,43 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+function Compress-DirectoryPosixZip {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDirectory,
+        [Parameter(Mandatory = $true)][string]$DestinationZip
+    )
+    $sourceFull = [System.IO.Path]::GetFullPath($SourceDirectory).TrimEnd('\', '/')
+    $prefix = $sourceFull + [System.IO.Path]::DirectorySeparatorChar
+    if (Test-Path -LiteralPath $DestinationZip) {
+        Remove-Item -LiteralPath $DestinationZip -Force
+    }
+    $files = Get-ChildItem -LiteralPath $sourceFull -Recurse -File | Sort-Object FullName
+    if (-not $files -or $files.Count -eq 0) {
+        throw "Compress-DirectoryPosixZip found no files under $sourceFull"
+    }
+    $archive = [System.IO.Compression.ZipFile]::Open($DestinationZip, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($file in $files) {
+            $full = [System.IO.Path]::GetFullPath($file.FullName)
+            if (-not $full.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "File $full is outside source root $sourceFull"
+            }
+            $entryName = $full.Substring($prefix.Length).Replace('\', '/')
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $archive,
+                $full,
+                $entryName,
+                [System.IO.Compression.CompressionLevel]::Optimal
+            )
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $windowsDir = Split-Path -Parent $scriptDir
 $repoRoot = Split-Path -Parent $windowsDir
@@ -614,8 +651,8 @@ try {
         if (Test-Path -LiteralPath $stagedPortablePath) {
             Remove-Item -LiteralPath $stagedPortablePath -Force
         }
-        Write-Host "Packing Windows Portable ZIP -> $stagedPortablePath"
-        [System.IO.Compression.ZipFile]::CreateFromDirectory($portableLayoutDir, $stagedPortablePath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+        Write-Host "Packing Windows Portable ZIP (POSIX forward-slash entries) -> $stagedPortablePath"
+        Compress-DirectoryPosixZip -SourceDirectory $portableLayoutDir -DestinationZip $stagedPortablePath
         if (-not (Test-Path -LiteralPath $stagedPortablePath -PathType Leaf) -or (Get-Item -LiteralPath $stagedPortablePath).Length -le 0) {
             throw "Portable ZIP creation produced missing or empty archive at $stagedPortablePath"
         }

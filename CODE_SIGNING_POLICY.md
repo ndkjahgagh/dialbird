@@ -7,11 +7,12 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 Official Windows x64 releases of **Dialbird** distributed via [GitHub Releases](https://github.com/ndkjahgagh/dialbird/releases) are signed through SignPath Foundation:
 
 - `DialbirdDesktop-<version>-windows-x86_64-portable.zip` — Authenticode signatures applied to `DialbirdDesktop/DialbirdDesktop.exe` and `DialbirdDesktop/dialbird-dvr-agent.exe` (bundled LGPL `libmpv-2.dll` and trimmed JDK 17 runtime remain unmodified for LGPL relinking compliance).
-- `DialbirdDesktop-<version>-windows-x86_64.msix` — Authenticode-signed Windows MSIX installer package.
+- `DialbirdDesktop-<version>-windows-x86_64.msix` — Authenticode-signed Windows MSIX installer package, with inner `DialbirdDesktop.exe` and `dialbird-dvr-agent.exe` also Authenticode-signed.
+- `SHA256SUMS-windows.txt` — SHA-256 checksum manifest covering the signed Portable ZIP, signed MSIX, and matching `DialbirdDesktop-<version>-windows-x86_64-lgpl-sources.zip` companion source archive.
 
 ## Build and Signing Process
 
-- **Clean-Room Automation:** All signed Windows release artifacts are built exclusively on GitHub-hosted `windows-latest` runners via [`.github/workflows/windows-signpath-release.yml`](.github/workflows/windows-signpath-release.yml) directly from the public source repository (`https://github.com/ndkjahgagh/dialbird`).
+- **Clean-Room Automation & Job Separation:** All signed Windows release artifacts are built exclusively on GitHub-hosted `windows-latest` runners via [`.github/workflows/windows-signpath-release.yml`](.github/workflows/windows-signpath-release.yml) directly from a validated semantic release tag (`vX.Y.Z`) whose commit is on `main` and matches `dialbirdVersionName` in `android/gradle.properties`. The `build` job runs with read-only `contents: read`, `persist-credentials: false`, and Gradle caching disabled; signing and release publication run in a separate `sign-and-publish` job guarded by the `signpath-release` GitHub environment.
 - **Pinned Native Dependencies & Verification:** The dynamically loaded LGPL-only `libmpv-2.dll` is fetched from its pinned upstream release (`zhongfly/mpv-winbuild`) and verified against its exact SHA-256 recorded in [`android/app-desktop/src/main/resources/licenses/WINDOWS-NATIVE-INVENTORY.json`](android/app-desktop/src/main/resources/licenses/WINDOWS-NATIVE-INVENTORY.json). Every staged package passes `windows/scripts/verify_windows_lgpl_release.py` and `android/scripts/verify-release-media.py` before signing.
 - **Provenance & HSM Key Security:** SignPath verifies that unsigned artifacts originate directly from the trusted GitHub Actions workflow before signing inside SignPath Foundation's Hardware Security Module (HSM). Project maintainers never have direct access to the private signing key.
 
@@ -24,7 +25,15 @@ Multi-factor authentication (MFA) is enforced on both GitHub and SignPath accoun
 
 ## Privacy Policy
 
-Dialbird is a 100% standalone media player operated with **zero telemetry, zero analytics, zero advertising SDKs, and zero Dialbird-operated cloud servers**. All playlists, EPG data, credentials, household profiles, recordings, and playback state remain strictly local on the user's device or on user-configured self-hosted servers (such as Plex, Jellyfin, Dispatcharr, HDHomeRun, or LAN SMB NAS).
+Dialbird has **no Dialbird-operated user-data cloud servers, no advertising SDKs, and no built-in Dialbird analytics**. Your playlists, EPG data, credentials, household profiles, recordings, and playback state remain on your device or on servers you explicitly configure (such as Plex, Jellyfin, Dispatcharr, HDHomeRun, or a LAN SMB NAS).
+
+Certain optional or on-demand features connect directly from your device to third-party services (matching the in-app privacy disclosure in `android/shared-ui/src/commonMain/composeResources/values/strings.xml`):
+
+- **Sports scoreboards and standings:** Public ESPN scoreboard/standings endpoints when Sports Hub or live score overlays are enabled.
+- **Metadata and intro markers:** User-configured TMDB API keys and optional IntroDB intro-marker lookups when enabled.
+- **Optional DNS-over-HTTPS (DoH):** User-selected public DoH resolvers when enabled in Network settings.
+- **Google Cast (Android phones/tablets only):** Optional Google Cast SDK initialized only when you tap Cast on a handheld Android device (subject to Google's privacy policy). Not bundled on Windows, Linux, macOS, or Apple platforms.
+- **Opt-in feedback:** Sent only when you explicitly choose to submit feedback.
 
 ## Verifying Signatures and Checksums
 
@@ -36,7 +45,7 @@ On Windows, verify any official signed executable or MSIX before running it:
    Get-AuthenticodeSignature .\DialbirdDesktop.exe | Format-List Status, SignerCertificate, TimeStamperCertificate
    Get-FileHash -Algorithm SHA256 .\DialbirdDesktop-<version>-windows-x86_64-portable.zip
    ```
-3. Compare the SHA-256 hash against the checksum table published in the corresponding [GitHub Release](https://github.com/ndkjahgagh/dialbird/releases).
+3. Compare the SHA-256 hash against `SHA256SUMS-windows.txt` attached to the corresponding [GitHub Release](https://github.com/ndkjahgagh/dialbird/releases).
 
 ## Reporting Issues
 

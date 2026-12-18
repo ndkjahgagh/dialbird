@@ -346,5 +346,64 @@ class ParentalControls(
         private val PIN_RE = Regex("[0-9]{4,8}")
         private val LOCKOUT_DURATIONS_MS = longArrayOf(60_000L, 5 * 60_000L, 30 * 60_000L)
         private val MAX_LOCKOUT_MS = LOCKOUT_DURATIONS_MS.last()
+
+        private val LEGACY_STRING_KEYS = listOf("salt", "verifier", "maxRating")
+        private val LEGACY_STRING_SET_KEYS = listOf("channels", "groups")
+        private val LEGACY_BOOLEAN_KEYS = listOf("replays", "blockAdult")
+        private val LEGACY_INT_KEYS = listOf("attempts", "lockoutLevel", "retryBoot")
+        private val LEGACY_LONG_KEYS = listOf("lockoutDurationMs", "retry", "retryElapsed")
+        private val ALL_PARENTAL_KEYS =
+            LEGACY_STRING_KEYS + LEGACY_STRING_SET_KEYS + LEGACY_BOOLEAN_KEYS + LEGACY_INT_KEYS + LEGACY_LONG_KEYS
+
+        /**
+         * One-time migration moving all persisted parental-control keys out of a shared app [PreferencesStore]
+         * into a dedicated isolated [PreferencesStore] so [disable]'s `clear()` can never erase unrelated app
+         * settings (C01). Commits to [to] first before removing only the known parental keys from [from].
+         */
+        fun migrateLegacyKeys(from: PreferencesStore, to: PreferencesStore): Boolean {
+            if (from === to) return false
+            if (to.contains("verifier") || to.contains("salt")) return false
+            val hasAnyLegacyKey = ALL_PARENTAL_KEYS.any { from.contains(it) }
+            if (!hasAnyLegacyKey) return false
+
+            check(
+                to.edit(commit = true) {
+                    for (key in LEGACY_STRING_KEYS) {
+                        if (from.contains(key)) {
+                            val value = from.getString(key, null)
+                            if (value != null) putString(key, value)
+                        }
+                    }
+                    for (key in LEGACY_STRING_SET_KEYS) {
+                        if (from.contains(key)) {
+                            putStringSet(key, from.getStringSet(key, emptySet()))
+                        }
+                    }
+                    for (key in LEGACY_BOOLEAN_KEYS) {
+                        if (from.contains(key)) {
+                            putBoolean(key, from.getBoolean(key, false))
+                        }
+                    }
+                    for (key in LEGACY_INT_KEYS) {
+                        if (from.contains(key)) {
+                            putInt(key, from.getInt(key, 0))
+                        }
+                    }
+                    for (key in LEGACY_LONG_KEYS) {
+                        if (from.contains(key)) {
+                            putLong(key, from.getLong(key, 0L))
+                        }
+                    }
+                },
+            )
+            check(
+                from.edit(commit = true) {
+                    for (key in ALL_PARENTAL_KEYS) {
+                        if (from.contains(key)) remove(key)
+                    }
+                },
+            )
+            return true
+        }
     }
 }

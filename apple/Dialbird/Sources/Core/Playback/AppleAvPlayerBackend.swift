@@ -134,7 +134,7 @@ extension ApplePlayerSlotHandle {
         // H12: App-owned Companion / SMB loopback proxies already enforce token auth and TLS pinning;
         // pass them directly to AVPlayer without provider headers or double-proxying through AppleOriginBoundAuthProxy
         // (which rightly blocks untrusted loopback SSRF upstreams with HTTP 403).
-        let isAppOwnedLoopback = CompanionLoopbackStreamProxy.shared.isRegisteredLoopbackUrl(url)
+        let isAppOwnedLoopback = LanDvrCompanionClient.shared.isRegisteredLoopbackUrl(url)
             || AppleSmbClient.shared.isRegisteredLoopbackUrl(url)
         // Route all header-bearing remote HTTP(S) AVPlayer streams through our loopback origin-bound proxy
         // instead of relying on undocumented private AVURLAsset HTTP header options.

@@ -861,8 +861,13 @@ final class AppleSmbAndDvrTests: XCTestCase {
     func testLoopbackProxyVerificationAndCompanionMetadataDecoding() throws {
         // H12: arbitrary loopback URLs must NEVER be treated as registered app-owned proxy handles.
         let arbitrary = try XCTUnwrap(URL(string: "http://127.0.0.1:8080/stream/rec-1/0"))
-        XCTAssertFalse(CompanionLoopbackStreamProxy.shared.isRegisteredLoopbackUrl(arbitrary))
+        XCTAssertFalse(LanDvrCompanionClient.shared.isRegisteredLoopbackUrl(arbitrary))
         XCTAssertFalse(AppleSmbClient.shared.isRegisteredLoopbackUrl(arbitrary))
+
+        // M135: fallback extra part indices must never trap on 0 or negative expectedExtraParts.
+        XCTAssertEqual(AppleDvrBridge.fallbackAdditionalPartIndices(expectedExtraParts: 0), [])
+        XCTAssertEqual(AppleDvrBridge.fallbackAdditionalPartIndices(expectedExtraParts: -1), [])
+        XCTAssertEqual(AppleDvrBridge.fallbackAdditionalPartIndices(expectedExtraParts: 2), [1, 2])
 
         // H14: CompanionRecordingItem decodes optional failoverCount, partCount, and adMarkersJson cleanly.
         let json = """

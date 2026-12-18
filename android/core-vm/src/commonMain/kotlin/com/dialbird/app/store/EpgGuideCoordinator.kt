@@ -593,7 +593,7 @@ internal class EpgGuideCoordinator(
         val nowSec = store.storePlatform.currentTimeMs() / 1000L
         val visibleById = HashMap<String, ChannelEntity>(state.visibleChannels.size)
         for (ch in state.visibleChannels) {
-            visibleById.putIfAbsent(ch.channelId, ch)
+            if (ch.channelId !in visibleById) visibleById[ch.channelId] = ch
         }
         val byChannelId = LinkedHashMap<String, LiveNowSearchHit>()
 
@@ -602,14 +602,13 @@ internal class EpgGuideCoordinator(
         for (hit in epgHits) {
             if (nowSec !in hit.program.startEpochSec until hit.program.endEpochSec) continue
             val ch = visibleById[hit.channel.channelId] ?: continue
-            byChannelId.putIfAbsent(
-                ch.channelId,
-                LiveNowSearchHit(
+            if (ch.channelId !in byChannelId) {
+                byChannelId[ch.channelId] = LiveNowSearchHit(
                     channel = ch,
                     program = hit.program,
                     matchKind = LiveSearchMatchKind.EPG_LIVE,
-                ),
-            )
+                )
+            }
         }
 
         // 2. Local Sports Hub corroboration (zero network calls; strictly filtered by visibleById / parental rules).
