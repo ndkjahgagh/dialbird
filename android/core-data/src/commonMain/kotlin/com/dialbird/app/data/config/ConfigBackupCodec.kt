@@ -311,7 +311,7 @@ data class BackupProfileEntry(
             id = cleanId,
             name = name.trim().ifBlank { fallbackName }.take(60),
             avatarColor = avatarColor.trim().ifBlank { "#38BDF8" },
-            isKidsProfile = isKidsProfile,
+            isKidsProfile = if (cleanId == UserProfileEntity.DEFAULT_ID) false else isKidsProfile,
             pinHash = pinHash,
             allowedGroupsJson = allowedGroupsJson,
             countryFilterJson = countryFilterJson,

@@ -40,7 +40,22 @@ class DaemonAutoDvrEvaluator(
     /** Runs one evaluation; null when DVR is disabled or there is nothing to evaluate. */
     suspend fun evaluateOnce(): AutoDvrEvaluationResult? {
         if (!ModuleGatingPolicy.isDvrModuleEnabledInPrefs(prefs)) return null
-        val rules = db.autoDvrRuleDao().getEnabled()
+        val activeProfileId = prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID)
+        // H13: Include autoRecord Follow Program rules in headless daemon evaluation alongside Auto-DVR rules.
+        val followAutoRecordRules = com.dialbird.app.data.config.UxPreferencesStore
+            .readFollowedProgrammes(prefs = prefs, profileId = activeProfileId, includeDeleted = false)
+            .filter { it.autoRecord && it.titleQuery.isNotBlank() }
+            .map { r ->
+                com.dialbird.app.data.db.AutoDvrRuleEntity(
+                    id = "follow_${r.id}",
+                    label = r.titleQuery.trim().take(80),
+                    ruleType = com.dialbird.app.recording.AutoDvrRuleTypes.KEYWORD,
+                    matchQuery = r.titleQuery.trim().take(120),
+                    channelId = r.channelId?.trim()?.takeIf { it.isNotEmpty() },
+                    enabled = true,
+                )
+            }
+        val rules = db.autoDvrRuleDao().getEnabled() + followAutoRecordRules
         if (rules.isEmpty()) return null
         val channels = db.channelDao().getAllEnabledChannels()
         if (channels.isEmpty()) return null

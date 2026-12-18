@@ -7,8 +7,12 @@ import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.data.config.VodWatchlistItem
 import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.recording.AutoDvrRuleEvaluator
+import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.vm.ControllerAccessPolicy
 import com.dialbird.app.vm.core.VmStringKey
@@ -195,7 +199,7 @@ internal class FollowAndWatchlistDelegate(
     }
 
     private suspend fun evaluateFollowedProgrammesInternal(
-        programsByChannel: Map<String, List<EpgProgramEntity>> = ctx.ui.value.epgByChannelId,
+        programsByChannel: Map<String, List<EpgProgramEntity>>? = null,
         nowEpochSec: Long = ctx.nowMs() / 1000L,
     ): List<FollowedProgrammeMatch> {
         val st = ctx.ui.value
@@ -242,6 +246,78 @@ internal class FollowAndWatchlistDelegate(
             }
             return emptyList()
         }
+        // H13: Query Room over the full 7-day EPG horizon instead of only ui.epgByChannelId (which holds current+next).
+        val effectiveProgramsByChannel: Map<String, List<EpgProgramEntity>> = programsByChannel ?: run {
+            val merged = LinkedHashMap<String, MutableList<EpgProgramEntity>>(st.epgByChannelId.size + 16)
+            for ((chId, list) in st.epgByChannelId) {
+                if (list.isNotEmpty()) merged[chId] = list.toMutableList()
+            }
+            val syntheticRules = (globalRules + rulesByChannelLower.values.flatten()).map { rule ->
+                AutoDvrRuleEntity(
+                    id = "follow_${rule.id}",
+                    label = rule.titleQuery.take(80),
+                    ruleType = AutoDvrRuleTypes.KEYWORD,
+                    matchQuery = rule.titleQuery.trim().take(120),
+                    channelId = rule.channelId?.trim()?.takeIf { it.isNotEmpty() },
+                    enabled = true,
+                )
+            }
+            val roomLoaded = withContext(ctx.ioDispatcher) {
+                runSuspendCatching {
+                    val allSourcesById = st.sources.associateBy { it.id }
+                    val enabledSourcesById = st.sources.filter { it.enabled }.associateBy { it.id }
+                    val maxSrcOff = enabledSourcesById.values.maxOfOrNull {
+                        abs(it.epgOffsetMinutes.toLong()).coerceAtMost(24L * 60L)
+                    } ?: 0L
+                    val maxChOff = (st.channelPrefs.values.maxOfOrNull {
+                        abs(it.epgOffsetMinutes.toLong()).coerceAtMost(24L * 60L)
+                    } ?: 0L) + (st.allEnabledChannels.maxOfOrNull { abs(it.tvgShiftMinutes.toLong()) } ?: 0L)
+                    val padSec = (maxSrcOff + maxChOff).coerceAtMost(24L * 60L) * 60L
+                    AutoDvrRuleEvaluator.loadBoundedProgramsAndWinners(
+                        db = ctx.db,
+                        rules = syntheticRules,
+                        channels = st.allEnabledChannels,
+                        channelPrefs = st.channelPrefs,
+                        allSourcesById = allSourcesById,
+                        enabledSourcesById = enabledSourcesById,
+                        teamAliasesByQuery = emptyMap(),
+                        windowStartSec = nowEpochSec - padSec,
+                        windowEndSec = nowEpochSec + 7L * 86_400L + padSec,
+                    )
+                }.getOrNull()
+            }
+            if (roomLoaded != null) {
+                val (shiftedPrograms, winningSourceByChannelId) = roomLoaded
+                val bySourceAndTvg = HashMap<Pair<String, String>, MutableList<EpgProgramEntity>>()
+                val byTvgAnySource = HashMap<String, MutableList<EpgProgramEntity>>()
+                for (prog in shiftedPrograms) {
+                    bySourceAndTvg.getOrPut(prog.sourceId to prog.tvgIdLower) { ArrayList(4) }.add(prog)
+                    byTvgAnySource.getOrPut(prog.tvgIdLower) { ArrayList(4) }.add(prog)
+                }
+                for (ch in st.allEnabledChannels) {
+                    val tvgKey = st.channelPrefs[ch.channelId]?.customEpgTvgId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                        ?: ch.tvgIdLower
+                    if (tvgKey.isEmpty()) continue
+                    val winningSrc = winningSourceByChannelId[ch.channelId]
+                    val hits = if (winningSrc != null) {
+                        bySourceAndTvg[winningSrc to tvgKey]
+                    } else {
+                        bySourceAndTvg[ch.sourceId to tvgKey] ?: byTvgAnySource[tvgKey]
+                    }
+                    if (!hits.isNullOrEmpty()) {
+                        val dest = merged.getOrPut(ch.channelId) { ArrayList(hits.size) }
+                        val existingStarts = dest.mapTo(HashSet(dest.size + hits.size)) { it.providerStartEpochSec() }
+                        for (p in hits) {
+                            if (existingStarts.add(p.providerStartEpochSec())) {
+                                dest.add(p)
+                            }
+                        }
+                        dest.sortBy { it.startEpochSec }
+                    }
+                }
+            }
+            merged
+        }
         val channelsById = st.allEnabledChannels.associateBy { it.channelId }
         val allowsChannel = ctx.host.compileChannelPredicate(effectiveRules, st.channelPrefs)
         val matches = ArrayList<FollowedProgrammeMatch>()
@@ -279,7 +355,7 @@ internal class FollowAndWatchlistDelegate(
                 cur.effectiveParentRules == expectedParentRules &&
                 cur.enabledModules.iptvLive
         }
-        for ((chId, progs) in programsByChannel) {
+        for ((chId, progs) in effectiveProgramsByChannel) {
             if (!isSessionStillCurrent()) return emptyList()
             val chSpecificRules = rulesByChannelLower[chId.trim().lowercase()]
             if (globalRules.isEmpty() && chSpecificRules.isNullOrEmpty()) continue
@@ -304,6 +380,26 @@ internal class FollowAndWatchlistDelegate(
                     }
                     if (shouldNotify) {
                         ctx.showToast("Followed programme: ${prog.title} on $chTitle")
+                    }
+                    // H13: Persist a ReminderEntity for future followed airings so background reminder schedulers fire even if the app closes.
+                    if (rule.notifyEnabled && prog.startEpochSec > nowEpochSec && isSessionStillCurrent()) {
+                        val remId = "follow_${rule.id}_${chId}_${prog.providerStartEpochSec()}"
+                        val triggerSec = (prog.startEpochSec - leadSec).coerceAtLeast(nowEpochSec)
+                        withContext(ctx.ioDispatcher) {
+                            runSuspendCatching {
+                                if (ctx.db.reminderDao().getById(remId) == null) {
+                                    ctx.db.reminderDao().upsert(
+                                        ReminderEntity(
+                                            reminderId = remId,
+                                            title = prog.title,
+                                            subtitle = chTitle,
+                                            channelId = chId,
+                                            triggerEpochSec = triggerSec,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
                     }
                     var scheduledDvr = false
                     val canAttemptDvr = rule.autoRecord &&

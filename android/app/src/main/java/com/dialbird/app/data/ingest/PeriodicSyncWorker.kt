@@ -284,10 +284,27 @@ class PeriodicSyncWorker(
         var cachedChannels: List<ChannelEntity>? = null
         var cachedChannelPrefs: Map<String, com.dialbird.app.data.db.ChannelPrefEntity>? = null
 
-        // Evaluate enabled Auto-DVR rules against newly refreshed EPG programs in background only when DVR is enabled.
+        // Evaluate enabled Auto-DVR rules (and autoRecord Follow Program rules, H13) against newly refreshed EPG programs in background only when DVR is enabled.
         if (flags.dvrEnabled && autoDvrOwnerProfile != null) {
             val autoDvrPass = runSuspendCatching {
-                val autoDvrRules = db.autoDvrRuleDao().getEnabled()
+                val followAutoRecordRules = com.dialbird.app.data.config.UxPreferencesStore
+                    .readFollowedProgrammes(
+                        prefs = com.dialbird.app.data.config.AndroidSharedPreferencesStore(prefs),
+                        profileId = autoDvrOwnerProfile.id,
+                        includeDeleted = false,
+                    )
+                    .filter { it.autoRecord && it.titleQuery.isNotBlank() }
+                    .map { r ->
+                        com.dialbird.app.data.db.AutoDvrRuleEntity(
+                            id = "follow_${r.id}",
+                            label = r.titleQuery.trim().take(80),
+                            ruleType = com.dialbird.app.recording.AutoDvrRuleTypes.KEYWORD,
+                            matchQuery = r.titleQuery.trim().take(120),
+                            channelId = r.channelId?.trim()?.takeIf { it.isNotEmpty() },
+                            enabled = true,
+                        )
+                    }
+                val autoDvrRules = db.autoDvrRuleDao().getEnabled() + followAutoRecordRules
                 if (autoDvrRules.isNotEmpty()) {
                     val nowSec = System.currentTimeMillis() / 1000L
                     val allSources = db.playlistSourceDao().getAll().also { cachedAllSources = it }

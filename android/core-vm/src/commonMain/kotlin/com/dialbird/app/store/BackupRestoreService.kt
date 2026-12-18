@@ -49,7 +49,9 @@ import com.dialbird.app.vm.core.SyncPreferenceKeys
 import com.dialbird.app.data.config.SyncedUxSettings
 import com.dialbird.app.data.config.TmdbConfig
 import com.dialbird.app.data.config.UserAgentPresets
+import com.dialbird.app.data.config.UserSyncBackend
 import com.dialbird.app.data.config.UserSyncConfig
+import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.player.VodTrackMatcher
 import com.dialbird.app.data.config.VodWatchlistItem
@@ -230,9 +232,15 @@ internal class BackupRestoreService(
         )
         val allProfileFavorites = store.db.favoriteDao().getAllAcrossProfiles()
         val allProfiles = store.db.userProfileDao().getAll()
-        val plexConfigForBackup = runCatching { store.plexSecretStore.getPlexConfig() }.getOrNull()
-        val tmdbConfigForBackup = runCatching { store.tmdbSecretStoreInternal.getTmdbConfig() }.getOrNull()
-        val userSyncConfigForBackup = runCatching { store.userSyncSecretStoreInternal.getUserSyncConfig() }.getOrNull()
+        val plexConfigForBackup = runCatching { store.plexSecretStore.getPlexConfig() }.getOrNull()?.takeIf {
+            it.enabled || it.accountToken.isNotBlank() || it.serverAccessToken.isNotBlank() || it.serverMachineId.isNotBlank()
+        }
+        val tmdbConfigForBackup = runCatching { store.tmdbSecretStoreInternal.getTmdbConfig() }.getOrNull()?.takeIf {
+            it.enabled || it.apiReadAccessToken.isNotBlank()
+        }
+        val userSyncConfigForBackup = runCatching { store.userSyncSecretStoreInternal.getUserSyncConfig() }.getOrNull()?.takeIf {
+            it.enabled || it.backend != UserSyncBackend.NONE
+        }
         val uxSettingsForBackup = UxPreferencesStore.readUxSettings(store.prefs)
         val vodWatchlistForBackup = UxPreferencesStore.readVodWatchlist(store.prefs, profileId = null, includeDeleted = false)
         val followedForBackup = UxPreferencesStore.readFollowedProgrammes(store.prefs, profileId = null, includeDeleted = false)
@@ -695,7 +703,17 @@ internal class BackupRestoreService(
                     val previousPlex = runCatching { store.plexSecretStore.getPlexConfig() }.getOrDefault(PlexConfig())
                     val previousTmdb = runCatching { store.tmdbSecretStoreInternal.getTmdbConfig() }.getOrDefault(TmdbConfig())
                     val previousUserSync = runCatching { store.userSyncSecretStoreInternal.getUserSyncConfig() }.getOrDefault(UserSyncConfig())
-                    val nextPlex = payload.plexConfig?.let { pc ->
+                    // H08: Only overwrite existing Plex/TMDB/UserSync configs when the backup actually contains a configured section.
+                    val incomingPlex = payload.plexConfig?.takeIf {
+                        it.enabled || it.accountToken.isNotBlank() || it.serverAccessToken.isNotBlank() || it.serverMachineId.isNotBlank()
+                    }
+                    val incomingTmdb = payload.tmdbConfig?.takeIf {
+                        it.enabled || it.apiReadAccessToken.isNotBlank()
+                    }
+                    val incomingUserSync = payload.userSyncConfig?.takeIf {
+                        it.enabled || it.backend != UserSyncBackend.NONE
+                    }
+                    val nextPlex = incomingPlex?.let { pc ->
                         val safeLan = pc.lanBaseUrls.filter(StreamUrlResolver::isSafeHttpUrl)
                         val safeTs = pc.tailscaleBaseUrls.filter(StreamUrlResolver::isSafeHttpUrl)
                         val safeWan = pc.wanBaseUrls.filter(StreamUrlResolver::isSafeHttpUrl)
@@ -734,7 +752,7 @@ internal class BackupRestoreService(
                             )
                         }
                     }
-                    val nextTmdb = payload.tmdbConfig?.let { tc ->
+                    val nextTmdb = incomingTmdb?.let { tc ->
                         if (payload.includesCredentials) {
                             tc
                         } else {
@@ -744,7 +762,7 @@ internal class BackupRestoreService(
                             )
                         }
                     }
-                    val nextUserSync = payload.userSyncConfig?.let { uc ->
+                    val nextUserSync = incomingUserSync?.let { uc ->
                         if (payload.includesCredentials) {
                             uc
                         } else {
@@ -1598,13 +1616,53 @@ internal class BackupRestoreService(
         }
         if (payload.profiles.isNotEmpty()) {
             val existingProfilesById = store.db.userProfileDao().getAll().associateBy { it.id }
+            val uiState = store.uiStateHolder.value
+            val adminPinSet = existingProfilesById.values.any {
+                it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile && it.pinHash.isNotBlank()
+            }
             val restoredProfiles = payload.profiles.map { p ->
-                val entity = p.toEntity()
-                val existing = existingProfilesById[entity.id]
-                if (!payload.includesCredentials && existing != null && entity.pinHash.isBlank()) {
-                    entity.copy(pinHash = existing.pinHash)
+                val incoming = p.toEntity()
+                val existing = existingProfilesById[incoming.id]
+                if (existing == null) {
+                    incoming
                 } else {
-                    entity
+                    // M11: Preserve existing PIN whenever incoming pinHash is blank (both credentialed and sanitized modes),
+                    // and enforce ProfileController.manageAuthRequirement before changing a protected PIN, turning Kids off,
+                    // or widening a Kids profile's allowed groups/country filter.
+                    val effectivePin = if (payload.includesCredentials && incoming.pinHash.isNotBlank()) {
+                        incoming.pinHash
+                    } else {
+                        existing.pinHash
+                    }
+                    val changesPin = effectivePin != existing.pinHash
+                    val turnsOffKids = existing.isKidsProfile && !incoming.isKidsProfile
+                    val widensKidsScope = existing.isKidsProfile && ProfileController.widensKidsScope(
+                        existing = existing,
+                        allowedGroupsJson = incoming.allowedGroupsJson,
+                        countryFilterJson = incoming.countryFilterJson,
+                        clearAllowedGroups = incoming.allowedGroupsJson.isNullOrBlank(),
+                        clearCountryFilter = incoming.countryFilterJson.isNullOrBlank(),
+                    )
+                    val auth = ProfileController.manageAuthRequirement(
+                        existing = existing,
+                        changesPin = changesPin,
+                        turnsOffKids = turnsOffKids,
+                        widensKidsScope = widensKidsScope,
+                        deleting = false,
+                        adminPinSet = adminPinSet,
+                        parentalEnabled = uiState.parent.enabled,
+                        parentPinVerified = uiState.isParentPinVerified,
+                    )
+                    if (auth != ProfileController.ProfileManageAuth.NONE) {
+                        incoming.copy(
+                            pinHash = existing.pinHash,
+                            isKidsProfile = existing.isKidsProfile,
+                            allowedGroupsJson = existing.allowedGroupsJson,
+                            countryFilterJson = existing.countryFilterJson,
+                        )
+                    } else {
+                        incoming.copy(pinHash = effectivePin)
+                    }
                 }
             }
             store.db.userProfileDao().upsertAll(restoredProfiles)
