@@ -138,6 +138,7 @@ object ExternalPlayerLauncher {
         request: ResolvedPlaybackRequest,
         title: String,
         dnsPreValidated: Boolean = false,
+        startPositionMs: Long = 0L,
     ): Result {
         // Defence in depth: every UI entry point shows the one-time disclosure first; refuse to hand
         // credentials to another app if a caller ever skips it.
@@ -186,6 +187,10 @@ object ExternalPlayerLauncher {
             putExtra("secure_uri", true)
             putExtra("return_result", true)
             putExtra("from_start", false)
+            if (startPositionMs > 0L) {
+                // M47: MX Player / Just Player read Int `position` (ms) on the base VIEW intent.
+                putExtra("position", startPositionMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+            }
             if (context !is ExternalPlayerResultHost) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -195,6 +200,12 @@ object ExternalPlayerLauncher {
         }
         val chooserTitle = AppLocaleContext.wrap(context).getString(R.string.player_external_chooser_title)
         val chooser = Intent.createChooser(viewIntent, chooserTitle).apply {
+            if (startPositionMs > 0L) {
+                // M47: VLC Android expects a Long `position` extra, supplied via chooser replacement extras.
+                val vlcExtras = android.os.Bundle().apply { putLong("position", startPositionMs) }
+                val replacements = android.os.Bundle().apply { putBundle("org.videolan.vlc", vlcExtras) }
+                putExtra(Intent.EXTRA_REPLACEMENT_EXTRAS, replacements)
+            }
             if (context !is ExternalPlayerResultHost) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_USER_ACTION)
             } else {

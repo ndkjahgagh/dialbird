@@ -727,6 +727,10 @@ data class MainUiState(
     val startupCatalogCacheEnabled: Boolean = true,
     val startupCacheStats: StartupCacheStats = StartupCacheStats(),
     val hasLoadedCatalog: Boolean = false,
+    // M120: Distinguishes full Room catalog projection from the capped 2,500-channel startup cache,
+    // and tracks when startup Plex/Jellyfin credentials have been hydrated into UI state.
+    val catalogFromDatabase: Boolean = false,
+    val startupCredentialsHydrated: Boolean = false,
     val afrMode: AfrMode = AfrMode.SEAMLESS_ONLY,
     val afrSwitchDelayMs: Int = 0,
     val liveBufferProfile: LiveBufferProfile = LiveBufferProfile.NORMAL,

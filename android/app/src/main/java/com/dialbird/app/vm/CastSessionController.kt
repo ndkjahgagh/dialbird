@@ -92,6 +92,8 @@ interface CastHost {
     fun enabledChannelsById(): Map<String, ChannelEntity>
     fun rawReplays(): List<SportsReplayEntity>
     fun findResidentIptvVodMatch(st: MainUiState, itemId: String): Pair<VodCatalogItem, VodEpisodeItem?>?
+    /** `M55`: Advances an active multi-part Plex cast to the next part starting at [nextTitleStartMs]. */
+    fun advanceCastToNextPlexPart(target: ActivePlaybackTarget.PlexItemTarget, nextTitleStartMs: Long): Boolean = false
 }
 
 /**
@@ -122,6 +124,7 @@ class CastSessionController(
     private var castControllerWired = false
     private var castProgressTickerJob: Job? = null
     var activeCastTarget: ActivePlaybackTarget? = null
+    private var activeCastTargetRef: CastTargetRef? = null
     var pendingCastTarget: ActivePlaybackTarget? = null
     var pendingCastStartPosMs: Long = 0L
     var pendingResumedCastRef: CastTargetRef? = null
@@ -136,6 +139,7 @@ class CastSessionController(
 
     fun updateActiveCastTarget(target: ActivePlaybackTarget?, ref: CastTargetRef?) {
         activeCastTarget = target
+        activeCastTargetRef = ref
         host.bindCastProgressOwner(ref?.localOwnerProfileId)
         persistActiveCastRef(ref)
         syncCastProgressTicker(target)
@@ -467,7 +471,21 @@ class CastSessionController(
             disconnectCast()
             return
         }
-        val resolved = resolveCastTargetFromRef(ref)
+        // M54: On a transient Wi-Fi drop (onSessionResumed) where our rich in-memory activeCastTarget
+        // still matches the verified receiver ref (loadNonce + contentHash), keep the rich target
+        // instead of overwriting it with a blank-id stub from resolveCastTargetFromRef().
+        val existingTarget = activeCastTarget
+        val existingRef = activeCastTargetRef ?: localRef
+        val sameInMemoryTarget = existingTarget != null &&
+            existingRef != null &&
+            ref.loadNonce.isNotEmpty() &&
+            existingRef.loadNonce == ref.loadNonce &&
+            existingRef.contentHash == ref.contentHash
+        val resolved = if (sameInMemoryTarget) {
+            existingTarget
+        } else {
+            resolveCastTargetFromRef(ref)
+        }
         if (resolved == null) {
             if (effRules.restricted && st.hasLoadedCatalog) {
                 disconnectCast()
@@ -531,6 +549,14 @@ class CastSessionController(
                 rehydrateResumedCastSession(ref)
             }
         }
+        // M180: If CastContext was initialized because of a persisted session ref from a prior
+        // process death and no session is actually connected, clear the stale ref so future cold
+        // starts keep H09 lazy-init intact.
+        castController.onInitializedWithoutConnectedSession = {
+            if (activeCastTarget == null && !castController.state.value.isConnectingOrConnected) {
+                prefs.clearLastCastRef()
+            }
+        }
         castController.onSessionConnected = { deviceName, isResume ->
             host.stopGuidePreview()
             host.releaseMultiViewPlayers()
@@ -568,8 +594,13 @@ class CastSessionController(
                         host.requestCastForTarget(pending, startPositionMs = pendingStart)
                     }
                     currentLocal != null && ui.value.singlePlayer.isSinglePlayerOpen -> {
-                        val posMs = if (currentLocal is ActivePlaybackTarget.LiveChannel) 0L
-                        else playback.slot0PositionMs()?.takeIf { it > 0L } ?: 0L
+                        val rawPosMs = playback.slot0PositionMs()?.takeIf { it > 0L } ?: 0L
+                        // M55: Always pass title time to requestCastForTarget for multi-part Plex titles.
+                        val posMs = when (currentLocal) {
+                            is ActivePlaybackTarget.LiveChannel -> 0L
+                            is ActivePlaybackTarget.PlexItemTarget -> currentLocal.plan.partSpan?.titleTime(rawPosMs) ?: rawPosMs
+                            else -> rawPosMs
+                        }
                         host.requestCastForTarget(currentLocal, startPositionMs = posMs)
                     }
                     deviceName.isNotBlank() -> {
@@ -626,15 +657,41 @@ class CastSessionController(
             )
         }
         castController.onMediaEnded = {
-            val castProg = castController.progress.value
-            val endPosMs = castProg.durationMs.takeIf { it > 0L }
-                ?: castProg.positionMs.takeIf { it > 0L }
-            teardownRemotePlayback(
-                target = activeCastTarget,
-                markCompleted = true,
-                jellyfinPosMs = endPosMs,
-                alwaysPersistAndRelease = true,
-            )
+            val curTarget = activeCastTarget
+            val plexTarget = curTarget as? ActivePlaybackTarget.PlexItemTarget
+            val span = plexTarget?.plan?.partSpan
+            if (plexTarget != null && span != null && span.endMs < span.totalMs) {
+                // M55: Part 1..N-1 of a multi-part Plex movie ended — never mark the movie watched;
+                // persist intermediate progress and advance the cast to the next part.
+                host.persistCastNonLiveProgressWithPlexState(
+                    markCompleted = false,
+                    overridePosMs = span.durationMs,
+                    overrideDurMs = span.durationMs,
+                    includeJellyfin = false,
+                    plexStopped = false,
+                    plexPaused = false,
+                )
+                if (!host.advanceCastToNextPlexPart(plexTarget, nextTitleStartMs = span.endMs)) {
+                    teardownRemotePlayback(
+                        target = curTarget,
+                        markCompleted = false,
+                        overridePosMs = span.durationMs,
+                        overrideDurMs = span.durationMs,
+                        plexStopped = true,
+                        alwaysPersistAndRelease = true,
+                    )
+                }
+            } else {
+                val castProg = castController.progress.value
+                val endPosMs = castProg.durationMs.takeIf { it > 0L }
+                    ?: castProg.positionMs.takeIf { it > 0L }
+                teardownRemotePlayback(
+                    target = curTarget,
+                    markCompleted = true,
+                    jellyfinPosMs = endPosMs,
+                    alwaysPersistAndRelease = true,
+                )
+            }
         }
     }
 
@@ -644,6 +701,12 @@ class CastSessionController(
         if (!st.cast.isConnected && !ParentalGate.allowsExternalHandoff(st.effectiveParentRules)) {
             toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
             return
+        }
+        // M145: Clear any stale pending channel from an earlier dismissed picker when DISCONNECTED
+        // (preserve pendingCastTarget while CONNECTING so in-flight routing completes).
+        if (st.cast.connectionState == com.dialbird.app.cast.CastConnectionState.DISCONNECTED) {
+            pendingCastTarget = null
+            pendingCastStartPosMs = 0L
         }
         castController.showRoutePicker(activity, isDarkPalette)
     }

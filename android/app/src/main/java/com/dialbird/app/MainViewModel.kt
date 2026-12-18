@@ -118,6 +118,7 @@ class MainViewModel(
             val request: com.dialbird.app.data.config.ResolvedPlaybackRequest,
             val title: String,
             val isCurrentStream: Boolean,
+            val startPositionMs: Long = 0L,
         ) : ExternalPlayerLaunchEvent
 
         data object Aborted : ExternalPlayerLaunchEvent
@@ -472,11 +473,28 @@ class MainViewModel(
                     showToast(androidStrings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
                     return@launch
                 }
+                // M47: Pass current non-live playback position to the external player so it can resume
+                // instead of restarting at 0:00 and overwriting the saved resume point on return.
+                val startPosMs = if (target is ActivePlaybackTarget.LiveChannel) {
+                    0L
+                } else {
+                    val slotPos = if (playbackEngine.hasSlot(0)) {
+                        playbackEngine.acquireSlot(0).currentPositionMs()?.takeIf { it > 0L }
+                    } else {
+                        null
+                    }
+                    val rawPos = slotPos ?: 0L
+                    when (target) {
+                        is ActivePlaybackTarget.PlexItemTarget -> target.plan.partSpan?.titleTime(rawPos) ?: rawPos
+                        else -> rawPos
+                    }.coerceAtLeast(0L)
+                }
                 _externalPlayerLaunchEvents.send(
                     ExternalPlayerLaunchEvent.Launch(
                         request = selectedRequest,
                         title = title,
                         isCurrentStream = true,
+                        startPositionMs = startPosMs,
                     ),
                 )
                 dispatched = true

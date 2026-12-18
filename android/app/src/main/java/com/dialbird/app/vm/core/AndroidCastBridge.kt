@@ -116,7 +116,7 @@ internal class CastLiveHistoryGate(
 class AndroidCastBridge(
     private val ops: CastStoreOps,
     val castDevice: CastDevice,
-    castPrefs: CastPrefs,
+    private val castPrefs: CastPrefs,
 ) : CastBridge {
 
     private fun MainUiState.quotaFor(id: String) =
@@ -224,6 +224,17 @@ class AndroidCastBridge(
         override fun rawReplays() = ops.rawReplays
         override fun findResidentIptvVodMatch(st: MainUiState, itemId: String): Pair<VodCatalogItem, VodEpisodeItem?>? =
             ops.findResidentIptvVodMatch(st, itemId)
+        override fun advanceCastToNextPlexPart(target: ActivePlaybackTarget.PlexItemTarget, nextTitleStartMs: Long): Boolean {
+            if (!castDevice.state.value.isConnected) return false
+            ops.openPlexPlayback(
+                item = target.item,
+                nextEpisode = target.nextEpisode,
+                episodeQueue = target.episodeQueue,
+                startOver = false,
+                overrideStartPositionMs = nextTitleStartMs,
+            )
+            return true
+        }
     }
 
     val controller: CastSessionController = CastSessionController(
@@ -258,6 +269,13 @@ class AndroidCastBridge(
             controller.wireCastControllerIfNeeded()
             // H09: do NOT initialize CastContext on startup; check capability only and defer SDK init to explicit Cast tap.
             castDevice.checkSupportWithoutInit(isTvDevice = false)
+            // M180: Exception — if a persisted Cast session ref from an active cast exists across
+            // activity finish / process death, initialize CastContext so we reattach to the running session.
+            val hasPersistedSession = !castPrefs.lastCastSessionId().isNullOrBlank() &&
+                !castPrefs.lastCastRefJson().isNullOrBlank()
+            if (hasPersistedSession) {
+                castDevice.initializeIfAllowed(isTvDevice = false)
+            }
         }
     }
 
@@ -690,12 +708,18 @@ class AndroidCastBridge(
                         overrideStartPositionMs = safeOverrideStartMs,
                     )
                     is ActivePlaybackTarget.PlexItemTarget -> {
+                        // M55: Convert part-local receiver position back to title time before reopening locally.
+                        val plexTitleStartMs = if (safeOverrideStartMs > 0L) {
+                            target.plan.partSpan?.titleTime(safeOverrideStartMs) ?: safeOverrideStartMs
+                        } else {
+                            safeOverrideStartMs
+                        }
                         ops.openPlexPlayback(
                             item = target.item,
                             nextEpisode = target.nextEpisode,
                             episodeQueue = target.episodeQueue,
                             startOver = false,
-                            overrideStartPositionMs = safeOverrideStartMs,
+                            overrideStartPositionMs = plexTitleStartMs,
                         )
                     }
                 }
@@ -959,6 +983,12 @@ class AndroidCastBridge(
                 )
 
             val targetRef = controller.buildCastTargetRef(resolvedTarget)
+            // M55: startPositionMs is in title time; convert to part-local time for multi-part Plex casts.
+            val castLocalStartPosMs = if (resolvedTarget is ActivePlaybackTarget.PlexItemTarget) {
+                resolvedTarget.plan.partSpan?.localTime(startPositionMs) ?: startPositionMs
+            } else {
+                startPositionMs
+            }
             val plan = CastStreamPlanner.plan(
                 rawUrl = resolvedReq.url,
                 sourceType = sourceType,
@@ -966,7 +996,7 @@ class AndroidCastBridge(
                 title = title,
                 subtitle = subtitle,
                 logoUrl = logoUrl,
-                startPositionMs = startPositionMs,
+                startPositionMs = castLocalStartPosMs,
                 customHeaders = resolvedReq.headers,
                 streamRefHint = streamRefHint,
                 allowPrivateLan = allowPrivateLan,
@@ -1086,7 +1116,8 @@ class AndroidCastBridge(
                             true,
                         )
                         if (resolvedTarget is ActivePlaybackTarget.PlexItemTarget) {
-                            val durFallback = resolvedTarget.item.primaryPart?.durationMs?.takeIf { it > 0L }
+                            val durFallback = resolvedTarget.plan.partSpan?.totalMs?.takeIf { it > 0L }
+                                ?: resolvedTarget.item.primaryPart?.durationMs?.takeIf { it > 0L }
                                 ?: resolvedTarget.item.durationMs
                             ops.reportPlexTimelineTransition(
                                 item = resolvedTarget.item,
@@ -1105,7 +1136,8 @@ class AndroidCastBridge(
                     } else if (resolvedTarget is ActivePlaybackTarget.LiveChannel) {
                         confirmLiveCast(resolvedTarget, stampedRef)
                     } else if (resolvedTarget is ActivePlaybackTarget.PlexItemTarget) {
-                        val durFallback = resolvedTarget.item.primaryPart?.durationMs?.takeIf { it > 0L }
+                        val durFallback = resolvedTarget.plan.partSpan?.totalMs?.takeIf { it > 0L }
+                            ?: resolvedTarget.item.primaryPart?.durationMs?.takeIf { it > 0L }
                             ?: resolvedTarget.item.durationMs
                         ops.reportPlexTimelineTransition(
                             item = resolvedTarget.item,
@@ -1203,15 +1235,20 @@ class AndroidCastBridge(
                 }
             }
             is ActivePlaybackTarget.PlexItemTarget -> {
-                val effectiveDurMs = durMs.takeIf { it > 0L }
-                    ?: target.item.primaryPart?.durationMs?.takeIf { it > 0L }
+                val fallbackDurMs = target.item.primaryPart?.durationMs?.takeIf { it > 0L }
                     ?: target.item.durationMs
+                val (effectivePosMs, effectiveDurMs) = computePlexCastTimelineReport(
+                    span = target.plan.partSpan,
+                    receiverPosMs = posMs,
+                    receiverDurMs = durMs,
+                    fallbackDurMs = fallbackDurMs,
+                    markCompleted = markCompleted,
+                )
                 val stateStr = when {
                     markCompleted || plexStopped -> "stopped"
                     plexPaused || ops.ui.value.cast.isPaused -> "paused"
                     else -> "playing"
                 }
-                val effectivePosMs = if (markCompleted && effectiveDurMs > 0L) effectiveDurMs else posMs
                 ops.reportPlexTimelineTransition(
                     item = target.item,
                     sessionIdentifier = target.plan.sessionIdentifier,
@@ -1226,4 +1263,29 @@ class AndroidCastBridge(
     }
 
     override fun onCleared() = controller.onCleared()
+
+    companion object {
+        /**
+         * `M55`: Converts part-local receiver progress into whole-title `(positionMs, durationMs)`
+         * for multi-part Plex movies so finishing Part 1 reports Part 1's end against total title
+         * duration rather than 100% completion.
+         */
+        internal fun computePlexCastTimelineReport(
+            span: com.dialbird.app.plex.PlexPartSpan?,
+            receiverPosMs: Long,
+            receiverDurMs: Long,
+            fallbackDurMs: Long,
+            markCompleted: Boolean,
+        ): Pair<Long, Long> {
+            val safePos = receiverPosMs.coerceAtLeast(0L)
+            if (span != null) {
+                val totalDur = span.totalMs.takeIf { it > 0L } ?: span.durationMs
+                val localPos = if (markCompleted) span.durationMs else safePos
+                return span.titleTime(localPos) to totalDur
+            }
+            val effectiveDur = receiverDurMs.takeIf { it > 0L } ?: fallbackDurMs
+            val effectivePos = if (markCompleted && effectiveDur > 0L) effectiveDur else safePos
+            return effectivePos to effectiveDur
+        }
+    }
 }

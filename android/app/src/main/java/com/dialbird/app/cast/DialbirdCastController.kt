@@ -55,6 +55,8 @@ class DialbirdCastController(
     var onMediaEnded: (() -> Unit)? = null
     var onMediaCanceled: ((lastPositionMs: Long, lastDurationMs: Long) -> Unit)? = null
     var onRemoteMediaHydrated: ((CastTargetRef?) -> Unit)? = null
+    /** `M180`: Invoked when CastContext initializes with no active connected session (clears stale persisted refs). */
+    var onInitializedWithoutConnectedSession: (() -> Unit)? = null
 
     private val initInFlight = AtomicBoolean(false)
     @Volatile private var initialized = false
@@ -452,8 +454,11 @@ class DialbirdCastController(
                     ctx.sessionManager.addSessionManagerListener(sessionManagerListener, CastSession::class.java)
                     _state.update { it.copy(isSupported = true) }
                     refreshRoutes()
-                    ctx.sessionManager.currentCastSession?.takeIf { it.isConnected }?.let {
-                        attachSession(it, isResume = true)
+                    val connectedSession = ctx.sessionManager.currentCastSession?.takeIf { it.isConnected }
+                    if (connectedSession != null) {
+                        attachSession(connectedSession, isResume = true)
+                    } else {
+                        onInitializedWithoutConnectedSession?.invoke()
                     }
                     val callbacks = ArrayList(pendingOnInitialized)
                     pendingOnInitialized.clear()

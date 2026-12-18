@@ -808,6 +808,14 @@ internal class PlexAuthAndHomeDelegate(
             if (shouldClearWatchNext) {
                 // M19: Clear launcher Watch Next cards when switching into a restricted/locked-VOD profile.
                 ctx.platform.publishWatchNext(emptyList(), PlexConfig())
+            } else if (!shouldLoadHubs) {
+                // M17: Republish re-filtered Continue Watching items so tighter profile rating ceilings
+                // immediately prune restricted Plex Watch Next rows on the same Plex Home user.
+                val filteredContinue = ctx.ui.value.plex.hubs
+                    .firstOrNull { it.hubIdentifier == com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID }
+                    ?.items
+                    .orEmpty()
+                ctx.platform.publishWatchNext(filteredContinue, cfg, ctx.activeEndpoint?.baseUrl.orEmpty())
             }
             if (shouldLoadHubs && ctx.activeEndpoint != null) {
                 onLoadHomeHubs(false)

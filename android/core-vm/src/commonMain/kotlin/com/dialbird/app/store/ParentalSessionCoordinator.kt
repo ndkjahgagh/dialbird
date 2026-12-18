@@ -290,8 +290,32 @@ internal class ParentalSessionCoordinator(
         store.tvHomeHook.invalidateCache()
         store.catalogProjection.scheduleTvHomeChannelSync()
         store.catalogProjection.scheduleTvHomeWatchNextSync(store.catalogProjection.rawContinueWatching)
+        syncPlexWatchNextForParentalRules(ParentalGate.effectiveRules(saved, store.uiStateHolder.value.activeProfile))
         store.epgGuide.rebuildEpgAndSportsIndex()
         store.sports.updateScoreAlertPolling()
+    }
+
+    /**
+     * `M17`: Re-publishes or clears launcher Plex Watch Next rows whenever parental rules change
+     * (including when Live TV is off or on-demand is locked so `loadHomeHubs` will not run).
+     */
+    private fun syncPlexWatchNextForParentalRules(effRules: ParentRules) {
+        val snap = store.uiStateHolder.value
+        if (!snap.enabledModules.plex) return
+        val continueItems = if (effRules.restricted && effRules.lockReplays) {
+            emptyList()
+        } else {
+            snap.plex.hubs
+                .firstOrNull { it.hubIdentifier == com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID }
+                ?.items
+                .orEmpty()
+        }
+        val activeBaseUrl = snap.plex.activeBaseUrl
+        store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
+            val cfg = runCatching { store.plexSecretStore.getPlexConfig() }.getOrDefault(PlexConfig())
+            if (!cfg.isConfigured) return@launchTracked
+            store.resolvedPlexPlatform.publishWatchNext(continueItems, cfg, activeBaseUrl)
+        }
     }
 
     fun disableParentalControls() {
@@ -527,6 +551,7 @@ internal class ParentalSessionCoordinator(
             if (effRules.restricted) {
                 base.copy(
                     hasLoadedCatalog = false,
+                    catalogFromDatabase = false,
                     allEnabledChannels = emptyList(),
                     visibleChannels = emptyList(),
                     catalogRevision = cur.catalogRevision + 1L,
@@ -609,6 +634,7 @@ internal class ParentalSessionCoordinator(
             }
         }
         store.tvHomeHook.invalidateCache()
+        syncPlexWatchNextForParentalRules(effRules)
         store.sports.updateScoreAlertPolling()
     }
 

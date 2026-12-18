@@ -26,6 +26,9 @@ interface CastDevice {
     var onMediaEnded: (() -> Unit)?
     var onMediaCanceled: ((lastPositionMs: Long, lastDurationMs: Long) -> Unit)?
     var onRemoteMediaHydrated: ((CastTargetRef?) -> Unit)?
+    var onInitializedWithoutConnectedSession: (() -> Unit)?
+        get() = null
+        set(_) = Unit
 
     fun currentRemoteTargetRef(): CastTargetRef?
     fun currentRemoteContentHash(): String?
@@ -73,6 +76,9 @@ class DialbirdCastDevice(private val controller: DialbirdCastController) : CastD
     override var onRemoteMediaHydrated: ((CastTargetRef?) -> Unit)?
         get() = controller.onRemoteMediaHydrated
         set(value) { controller.onRemoteMediaHydrated = value }
+    override var onInitializedWithoutConnectedSession: (() -> Unit)?
+        get() = controller.onInitializedWithoutConnectedSession
+        set(value) { controller.onInitializedWithoutConnectedSession = value }
 
     override fun currentRemoteTargetRef(): CastTargetRef? = controller.currentRemoteTargetRef()
     override fun currentRemoteContentHash(): String? = controller.currentRemoteContentHash()

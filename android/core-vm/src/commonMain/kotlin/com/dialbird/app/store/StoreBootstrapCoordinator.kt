@@ -558,6 +558,7 @@ internal fun DialbirdStore.bootstrap_startBackgroundInitialization(skipCustomSee
                     },
                     tmdbConfigured = tmdbCfg.isConfigured,
                     extraEpgDisplayHosts = if (cur.extraEpgDisplayHosts == initialUiExtra) extraHosts else cur.extraEpgDisplayHosts,
+                    startupCredentialsHydrated = true,
                 )
             }
             if (recoveredKeystore) {

@@ -52,6 +52,8 @@ internal class DeepLinkAndSearchRouter(
             val plexUserUuid: String = "",
             val jellyfinUserId: String = "",
             val jellyfinServerUrl: String = "",
+            val launchPositionMs: Long = 0L,
+            val launchedAtElapsedMs: Long = 0L,
         ) : ExternalPlayerTargetSnapshot
 
         data class ChannelTarget(
@@ -148,11 +150,19 @@ internal class DeepLinkAndSearchRouter(
                                 clearPendingExternalPlayerTarget()
                                 return@collect
                             }
+                            val curPending = pendingExternalPlayerTarget
+                            if (curPending is ExternalPlayerTargetSnapshot.ActiveTarget) {
+                                pendingExternalPlayerTarget = curPending.copy(
+                                    launchPositionMs = event.startPositionMs.coerceAtLeast(0L),
+                                    launchedAtElapsedMs = android.os.SystemClock.elapsedRealtime(),
+                                )
+                            }
                             val result = ExternalPlayerLauncher.launchExternalPlayer(
                                 context = activity,
                                 request = event.request,
                                 title = event.title,
                                 dnsPreValidated = true,
+                                startPositionMs = event.startPositionMs,
                             )
                             if (result != ExternalPlayerLauncher.Result.LAUNCHED) {
                                 clearPendingExternalPlayerTarget()
@@ -352,7 +362,7 @@ internal class DeepLinkAndSearchRouter(
         mediaSearchJob?.cancel()
         mediaSearchJob = activity.lifecycleScope.launch {
             val readyState = withTimeoutOrNull(8_000L) {
-                vm.uiState.first(::isCatalogReadyForVoiceSearch)
+                vm.uiState.first { isCatalogReadyForVoiceSearch(it, request.preferVod) }
             } ?: vm.uiState.value
 
             val q = request.query
@@ -376,8 +386,9 @@ internal class DeepLinkAndSearchRouter(
                 val epgHits = runSuspendCatching { vm.searchGuidePrograms(q, includeCatchupDays = 0, limit = 10) }
                     .getOrDefault(emptyList())
                 val nowSec = System.currentTimeMillis() / 1000L
-                val liveHit = epgHits.firstOrNull { nowSec in it.program.startEpochSec..it.program.endEpochSec }
-                    ?: epgHits.firstOrNull()
+                // M119: Only tune a guide hit that is actually on air right now; upcoming airings
+                // must not preempt Plex, Jellyfin, replay, or IPTV VOD library matches.
+                val liveHit = selectLiveGuideMatch(epgHits, nowSec)
                 if (liveHit != null) {
                     vm.handleDeepLinkChannel(liveHit.channel.channelId)
                     return@launch
@@ -432,6 +443,22 @@ internal class DeepLinkAndSearchRouter(
         val profileId = snapshot.profileId
         val effectivePosMs = parsed.positionMs.coerceAtLeast(0L)
         val effectiveDurMs = parsed.durationMs.coerceAtLeast(0L)
+        val sessionDurationMs = if (snapshot.launchedAtElapsedMs > 0L) {
+            (android.os.SystemClock.elapsedRealtime() - snapshot.launchedAtElapsedMs).coerceAtLeast(0L)
+        } else {
+            Long.MAX_VALUE
+        }
+        // M47: Do not let a short external-player session that ignored the resume extra and started
+        // near 0:00 overwrite an existing deep resume point or seek slot 0 backwards.
+        if (!shouldAcceptExternalPlayerReturnPosition(
+                launchPositionMs = snapshot.launchPositionMs,
+                returnedPositionMs = effectivePosMs,
+                completed = parsed.completed,
+                sessionDurationMs = sessionDurationMs,
+            )
+        ) {
+            return
+        }
 
         when (target) {
             is ActivePlaybackTarget.LiveChannel -> Unit
@@ -539,6 +566,50 @@ internal class DeepLinkAndSearchRouter(
             state.hasLoadedCatalog ||
                 state.visibleChannels.isNotEmpty() ||
                 state.showOnDemandTab
+
+        /**
+         * `M120`: Cold-start readiness predicate for Assistant `MEDIA_PLAY_FROM_SEARCH`.
+         * Waits for full Room catalog projection (`catalogFromDatabase`, not just the 2,500-channel
+         * startup cache) when Live TV is active, and waits for `startupCredentialsHydrated` when
+         * Plex/Jellyfin or VOD search is enabled so `plex.isConfigured` / `jellyfin.isConfigured`
+         * are populated before routing.
+         */
+        internal fun isCatalogReadyForVoiceSearch(state: MainUiState, preferVod: Boolean): Boolean {
+            val needsFullCatalog = !preferVod && state.enabledModules.iptvLive
+            val needsCredentials = state.enabledModules.plex || state.enabledModules.jellyfin || preferVod
+            if (!needsFullCatalog && !needsCredentials) {
+                return state.startupCredentialsHydrated || state.hasLoadedCatalog
+            }
+            return (!needsFullCatalog || state.catalogFromDatabase) &&
+                (!needsCredentials || state.startupCredentialsHydrated)
+        }
+
+        /** `M119`: Returns only a guide search hit whose programme is currently on air (`[start, end)`). */
+        internal fun selectLiveGuideMatch(
+            epgHits: List<EpgSearchResult>,
+            nowSec: Long,
+        ): EpgSearchResult? =
+            epgHits.firstOrNull { nowSec in it.program.startEpochSec until it.program.endEpochSec }
+
+        /**
+         * `M47`: Guards against an external player that ignored the `position` extra, restarted
+         * near 0:00, and was exited quickly — preventing it from clobbering a deeper saved resume point.
+         */
+        internal fun shouldAcceptExternalPlayerReturnPosition(
+            launchPositionMs: Long,
+            returnedPositionMs: Long,
+            completed: Boolean,
+            sessionDurationMs: Long,
+        ): Boolean {
+            if (completed) return true
+            if (launchPositionMs >= 60_000L &&
+                returnedPositionMs < launchPositionMs &&
+                sessionDurationMs < 5L * 60_000L
+            ) {
+                return false
+            }
+            return true
+        }
 
         internal fun parseMediaPlayFromSearchExtras(
             action: String?,

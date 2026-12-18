@@ -330,8 +330,7 @@ internal object TvPreviewChannelPublisher {
     ): Int = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
         if (!TvHomeChannelPublisher.isTvHomeSupported(appContext)) return@withContext 0
-        val prefs = appContext.getSharedPreferences(TvHomeChannelPublisher.PREFS_NAME, Context.MODE_PRIVATE)
-        if (!PeriodicSyncWorker.readModuleFlags(prefs).iptvLive) return@withContext 0
+        // M181: Always prune expired LIVE game cards even if the Live TV module was subsequently turned off.
         TvHomeChannelPublisher.syncMutex.withLock {
             runSuspendCatching {
                 val stored = readStoredLiveExpiries(appContext)

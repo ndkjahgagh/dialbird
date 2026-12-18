@@ -431,6 +431,11 @@ object ParentalGate {
                         true
                     }
                 }
+                "offline_vod" -> {
+                    // M144: Offline Plex/Jellyfin downloads have no channelId; never prune them
+                    // against channel IDs here (per-download checks run in filterWatchNextForProfile).
+                    !rules.restricted
+                }
                 else -> {
                     val chId = item.channelId?.takeIf { it.isNotBlank() } ?: item.itemId
                     val ch = chById[chId]

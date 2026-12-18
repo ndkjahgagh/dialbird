@@ -408,6 +408,13 @@ class AndroidStorePlatformHost(
                 TvHomeChannelPublisher.clearPlexWatchNext(app)
             }
         }
+        // M181: Clear Home preview channel cards and IPTV/DVR Watch Next rows when Live TV is turned off.
+        if (!modules.iptvLive && TvHomeChannelPublisher.isTvHomeSupported(app)) {
+            tvHomePublishScope.launch {
+                TvHomeChannelPublisher.syncHomeChannel(app, emptyList(), emptyList(), emptyList())
+                TvHomeChannelPublisher.publishWatchNext(app, emptyList())
+            }
+        }
         val needsPeriodicWork = modules.iptvLive || modules.plex
         if (!needsPeriodicWork) {
             PeriodicSyncWorker.cancel(app)

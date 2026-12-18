@@ -627,6 +627,7 @@ internal class CatalogProjectionCoordinator(
             )
             val previewState = snap.copy(
                 hasLoadedCatalog = true,
+                catalogFromDatabase = true,
                 sources = effSources,
                 groupPrefs = effGroupPrefs,
                 hiddenGroups = effHiddenGroups,
@@ -674,6 +675,7 @@ internal class CatalogProjectionCoordinator(
             published = true
             cur.copy(
                 hasLoadedCatalog = true,
+                catalogFromDatabase = true,
                 sources = effSources,
                 groupPrefs = effGroupPrefs,
                 hiddenGroups = effHiddenGroups,
