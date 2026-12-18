@@ -353,6 +353,7 @@ internal class CompanionStreamHandler(
         private val EXPLICIT_SCHEME_RE = Regex("""^([A-Za-z][A-Za-z0-9+.\-]*):""")
         private val URI_ATTR_RE = Regex("""URI="([^"]*)"""", RegexOption.IGNORE_CASE)
         private val DRIVE_PREFIX_RE = Regex("""^[A-Za-z]:.*""")
+        private val PLAIN_FILENAME_RE = Regex("""^[A-Za-z0-9_-]+\.[A-Za-z0-9]+$""")
 
         val ALLOWED_HLS_MEDIA_EXTENSIONS: Set<String> = setOf(
             "m3u8",
@@ -413,15 +414,44 @@ internal class CompanionStreamHandler(
             currentDirRel: String,
             rawRelativeUri: String,
         ): Pair<File, String>? {
+            val baseCanonical = runCatching { baseDir.canonicalFile }.getOrNull() ?: return null
+            val basePath = baseCanonical.toPath().normalize()
+            return resolveContainedMediaFileWithBase(
+                baseCanonical = baseCanonical,
+                basePath = basePath,
+                currentDirRel = currentDirRel,
+                rawRelativeUri = rawRelativeUri,
+                allowPlainFilenameFastPath = false,
+            )
+        }
+
+        private fun resolveContainedMediaFileWithBase(
+            baseCanonical: File,
+            basePath: java.nio.file.Path,
+            currentDirRel: String,
+            rawRelativeUri: String,
+            allowPlainFilenameFastPath: Boolean,
+        ): Pair<File, String>? {
             val cleanQueryless = rawRelativeUri.trim().substringBefore('?').substringBefore('#')
             if (cleanQueryless.isEmpty()) return null
             if (cleanQueryless.any { it.code < 0x20 || it == '\u007F' }) return null
+            // P23: Fast path for plain segment names during playlist rewriting — serving still canonicalizes strictly.
+            if (allowPlainFilenameFastPath &&
+                currentDirRel.isBlank() &&
+                '%' !in cleanQueryless &&
+                PLAIN_FILENAME_RE.matches(cleanQueryless)
+            ) {
+                val dot = cleanQueryless.lastIndexOf('.')
+                val ext = if (dot > 0) cleanQueryless.substring(dot + 1).lowercase(Locale.ROOT) else ""
+                if (ext in ALLOWED_HLS_MEDIA_EXTENSIONS) {
+                    return File(baseCanonical, cleanQueryless) to cleanQueryless
+                }
+                return null
+            }
             val decoded = decodePercentPathStrict(cleanQueryless) ?: return null
             if (decoded.isEmpty() || decoded.startsWith("/") || '\\' in decoded) return null
             if (DRIVE_PREFIX_RE.matches(decoded)) return null
 
-            val baseCanonical = runCatching { baseDir.canonicalFile }.getOrNull() ?: return null
-            val basePath = baseCanonical.toPath().normalize()
             val currentDir = if (currentDirRel.isBlank()) {
                 baseCanonical
             } else {
@@ -450,10 +480,13 @@ internal class CompanionStreamHandler(
             allowLoopback: Boolean = false,
         ): String {
             val encodedId = java.net.URLEncoder.encode(recordingId, Charsets.UTF_8).replace("+", "%20")
+            val baseCanonical = runCatching { baseDir.canonicalFile }.getOrNull() ?: baseDir.absoluteFile
+            val basePath = baseCanonical.toPath().normalize()
             return rewriteHlsLines(manifestText) { rawUri ->
                 rewriteLocalPlaylistUri(
                     rawUri = rawUri,
-                    baseDir = baseDir,
+                    baseCanonical = baseCanonical,
+                    basePath = basePath,
                     currentPlaylistDirRel = currentPlaylistDirRel,
                     encodedId = encodedId,
                     partIndex = partIndex,
@@ -497,7 +530,8 @@ internal class CompanionStreamHandler(
 
         private fun rewriteLocalPlaylistUri(
             rawUri: String,
-            baseDir: File,
+            baseCanonical: File,
+            basePath: java.nio.file.Path,
             currentPlaylistDirRel: String,
             encodedId: String,
             partIndex: Int,
@@ -512,10 +546,12 @@ internal class CompanionStreamHandler(
                 val ok = StreamUrlResolver.isSafeHttpUrl(trimmed) || (allowLoopback && StreamUrlResolver.isLoopbackHttpUrl(trimmed))
                 return if (ok) trimmed else null
             }
-            val (_, canonicalRel) = resolveContainedMediaFile(
-                baseDir = baseDir,
+            val (_, canonicalRel) = resolveContainedMediaFileWithBase(
+                baseCanonical = baseCanonical,
+                basePath = basePath,
                 currentDirRel = currentPlaylistDirRel,
                 rawRelativeUri = trimmed,
+                allowPlainFilenameFastPath = true,
             ) ?: return null
             val encodedPath = canonicalRel.split('/').joinToString("/") { seg ->
                 java.net.URLEncoder.encode(seg, Charsets.UTF_8).replace("+", "%20")

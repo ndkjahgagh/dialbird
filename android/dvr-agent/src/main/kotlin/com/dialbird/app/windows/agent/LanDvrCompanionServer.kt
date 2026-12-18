@@ -16,11 +16,13 @@ import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.vm.ExternalProfilePolicy
 import com.dialbird.app.vm.ProfileController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -41,8 +43,10 @@ import java.security.PrivateKey
 import java.security.cert.X509Certificate
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.KeyManager
@@ -216,17 +220,19 @@ class LanDvrCompanionServer(
         ThreadPoolExecutor.AbortPolicy(),
     )
     private val streamCounter = AtomicInteger(1)
+    // M150: Use SynchronousQueue so up to 8 concurrent streams/probes/seeks run immediately
+    // instead of stalling behind 2 core threads while 16 requests sit in a blocking queue.
     private val streamPool = ThreadPoolExecutor(
-        2,
+        8,
         8,
         60L,
         TimeUnit.SECONDS,
-        ArrayBlockingQueue(16),
+        SynchronousQueue(),
         ThreadFactory { r ->
             Thread(r, "dialbird-companion-stream-${streamCounter.getAndIncrement()}").apply { isDaemon = true }
         },
         ThreadPoolExecutor.AbortPolicy(),
-    )
+    ).apply { allowCoreThreadTimeOut(true) }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private data class PolicyCacheEntry(
@@ -234,6 +240,7 @@ class LanDvrCompanionServer(
         val rules: ParentRules,
         val policy: ExternalProfilePolicy,
         val expiresAtNs: Long,
+        @Volatile var lastAccessNs: Long,
     )
 
     private val dbLock = Any()
@@ -372,14 +379,27 @@ class LanDvrCompanionServer(
         serverSocket = socket
         port = socket.localPort
 
+        val lastAcceptErrLogNs = AtomicLong(0L)
         acceptJob = scope.launch {
             while (isActive && !socket.isClosed) {
                 val client = try {
                     socket.accept() as SSLSocket
                 } catch (_: java.net.SocketTimeoutException) {
                     continue
-                } catch (_: Throwable) {
-                    break
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    // M158: Keep accepting across transient accept errors while socket remains open.
+                    if (!isActive || socket.isClosed) break
+                    val nowNs = System.nanoTime()
+                    val prevNs = lastAcceptErrLogNs.get()
+                    if ((prevNs == 0L || nowNs - prevNs >= ACCEPT_ERR_LOG_INTERVAL_NS) &&
+                        lastAcceptErrLogNs.compareAndSet(prevNs, nowNs)
+                    ) {
+                        System.err.println("LanDvrCompanionServer accept warning: ${t.javaClass.simpleName}")
+                    }
+                    delay(250L)
+                    continue
                 }
                 val peerAddr = client.inetAddress
                 val lanAllowed = SmbRecordingStorage.isAllowedLanInetAddress(peerAddr) ||
@@ -392,7 +412,7 @@ class LanDvrCompanionServer(
                     workerPool.execute {
                         handleConnection(client)
                     }
-                } catch (_: RejectedExecutionException) {
+                } catch (_: Throwable) {
                     runCatching { client.close() }
                 }
             }
@@ -487,7 +507,7 @@ class LanDvrCompanionServer(
                         CompanionHttpCodec.writeErrorJson(json, output, 401, "Unauthorized companion client")
                         return
                     }
-                    routeAuthenticated(req, pathOnly, output)
+                    routeAuthenticated(req, pathOnly, peerCertFingerprint, output)
                 }
             }
         } finally {
@@ -502,29 +522,41 @@ class LanDvrCompanionServer(
         val currentRules = parental.rules()
         val nowNs = System.nanoTime()
         val existing = cachedPolicy
-        if (existing != null &&
-            existing.activeProfileId == activeProfileId &&
-            existing.rules == currentRules &&
-            nowNs - existing.expiresAtNs < 0L
-        ) {
-            return existing.policy
+        if (existing != null) {
+            val expired = nowNs - existing.expiresAtNs >= 0L
+            val idleTooLong = nowNs - existing.lastAccessNs >= POLICY_IDLE_CLEAR_NS
+            if (!expired && !idleTooLong &&
+                existing.activeProfileId == activeProfileId &&
+                existing.rules == currentRules
+            ) {
+                existing.lastAccessNs = nowNs
+                return existing.policy
+            }
         }
         return policyMutex.withLock {
             val recheck = cachedPolicy
             val recheckNowNs = System.nanoTime()
-            if (recheck != null &&
-                recheck.activeProfileId == activeProfileId &&
-                recheck.rules == currentRules &&
-                recheckNowNs - recheck.expiresAtNs < 0L
-            ) {
-                return@withLock recheck.policy
+            if (recheck != null) {
+                val expired = recheckNowNs - recheck.expiresAtNs >= 0L
+                val idleTooLong = recheckNowNs - recheck.lastAccessNs >= POLICY_IDLE_CLEAR_NS
+                if (!expired && !idleTooLong &&
+                    recheck.activeProfileId == activeProfileId &&
+                    recheck.rules == currentRules
+                ) {
+                    recheck.lastAccessNs = recheckNowNs
+                    return@withLock recheck.policy
+                }
+                if (idleTooLong) {
+                    cachedPolicy = null
+                }
             }
             val loaded = ExternalProfilePolicy.load(db, activeProfileId, parental)
             cachedPolicy = PolicyCacheEntry(
                 activeProfileId = activeProfileId,
                 rules = currentRules,
                 policy = loaded,
-                expiresAtNs = System.nanoTime() + POLICY_CACHE_TTL_NS,
+                expiresAtNs = recheckNowNs + POLICY_CACHE_TTL_NS,
+                lastAccessNs = recheckNowNs,
             )
             loaded
         }
@@ -538,7 +570,7 @@ class LanDvrCompanionServer(
     private fun canAccessRecording(db: DialbirdDatabase, rec: Recording, mutate: Boolean, output: OutputStream): Boolean {
         val allowed = runBlocking {
             val access = policy(db)
-            (!mutate || !access.mutationRestricted) && access.allowsRecording(rec)
+            (!mutate || !access.mutationRestricted) && access.allowsSingleRecording(rec)
         }
         if (!allowed) CompanionHttpCodec.writeErrorJson(json, output, 403, "Recording access denied")
         return allowed
@@ -547,9 +579,20 @@ class LanDvrCompanionServer(
     private fun routeAuthenticated(
         req: CompanionHttpRequest,
         path: String,
+        peerCertFingerprint: String?,
         output: OutputStream,
     ) {
         when {
+            (req.method == "POST" && path == "/api/dvr/unpair") ||
+                (req.method == "DELETE" && path == "/api/dvr/pair") -> {
+                // M02: Allow paired clients (e.g. Apple Unpair) to revoke their own bearer token server-side.
+                val revoked = authLimiter.revokeByAuthorization(req.headers, peerCertFingerprint)
+                CompanionHttpCodec.writeJsonResponse(
+                    output,
+                    200,
+                    """{"ok":true,"revoked":$revoked}""",
+                )
+            }
             req.method == "GET" && path == "/api/dvr/status" -> {
                 val db = getDatabase()
                 val all = runBlocking { visibleRecordings(db) }
@@ -625,7 +668,10 @@ class LanDvrCompanionServer(
 
     companion object {
         const val DEFAULT_PORT = 44789
-        private val POLICY_CACHE_TTL_NS = TimeUnit.SECONDS.toNanos(5L)
+        // P56: Cache profile policy for 5 min (cleared after 60s idle) instead of reloading 40k channels every 5s.
+        private val POLICY_CACHE_TTL_NS = TimeUnit.MINUTES.toNanos(5L)
+        private val POLICY_IDLE_CLEAR_NS = TimeUnit.SECONDS.toNanos(60L)
+        private val ACCEPT_ERR_LOG_INTERVAL_NS = TimeUnit.SECONDS.toNanos(30L)
         const val MAX_HEADER_BYTES = CompanionHttpCodec.MAX_HEADER_BYTES
         const val MAX_BODY_BYTES = CompanionHttpCodec.MAX_BODY_BYTES
         const val MAX_PAIR_BODY_BYTES = CompanionHttpCodec.MAX_PAIR_BODY_BYTES

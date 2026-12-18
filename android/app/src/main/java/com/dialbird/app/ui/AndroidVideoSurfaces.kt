@@ -1131,11 +1131,22 @@ class AndroidSavedRecordingPlayer(
 
     override fun appendMediaItems(uriStrings: List<String>) {
         if (isPlayerReleased || uriStrings.isEmpty()) return
+        // M117: Match desktop dedup so a transient lead-part shift never appends a duplicate part.
+        val existingUris = HashSet<String>(exoPlayer.mediaItemCount)
+        for (i in 0 until exoPlayer.mediaItemCount) {
+            exoPlayer.getMediaItemAt(i).localConfiguration?.uri?.toString()?.let(existingUris::add)
+        }
+        var appended = false
         uriStrings.forEach { raw ->
             if (isPlayerReleased) return
-            exoPlayer.addMediaItem(MediaItem.fromUri(Uri.parse(raw)))
+            if (existingUris.add(raw)) {
+                exoPlayer.addMediaItem(MediaItem.fromUri(Uri.parse(raw)))
+                appended = true
+            }
         }
-        publishState()
+        if (appended) {
+            publishState()
+        }
     }
 
     override fun prepareAndPlay() {

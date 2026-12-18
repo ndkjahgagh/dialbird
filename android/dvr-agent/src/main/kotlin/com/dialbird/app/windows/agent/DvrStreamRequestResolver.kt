@@ -151,7 +151,7 @@ internal class DvrStreamRequestResolver(
             secretsForSource(srcId)
         }
         val (primaryAccount, _) = com.dialbird.app.recording.ProviderQuota.forSource(effectiveSourceId, enabledSources, accountGroups)
-        val failoverSpecs = LiveCapture.buildOrderedDvrFailoverSpecs(
+        val failoverSpecsWithSource = LiveCapture.buildOrderedDvrFailoverSpecsWithSource(
             primaryChannel = channel,
             primarySource = source,
             primarySecrets = secrets,
@@ -162,26 +162,16 @@ internal class DvrStreamRequestResolver(
             allowLoopbackStreams = allowLoopbackStreams,
             primaryDnsIndex = 0,
         )
-        val peerUrlToSourceId = HashMap<String, String>()
-        for ((peerCh, peerSrc) in peers) {
-            val peerSecrets = secretsForSource(peerCh.sourceId)
-            val peerReq = StreamUrlResolver.resolveLivePlaybackAtDnsIndex(
-                channel = peerCh,
-                source = peerSrc,
-                secrets = peerSecrets,
-                globalDefaultUserAgent = defaultUa,
-                backupDnsIndex = 0,
-            )
-            peerUrlToSourceId[peerReq.url] = peerCh.sourceId
-        }
-        val failoverQueue = ArrayDeque(failoverSpecs)
+        // M110: Keep the owning sourceId attached to every failover spec across all Xtream mirror DNS indices.
+        val failoverQueue = ArrayDeque(failoverSpecsWithSource)
         val seenUrls = HashSet<String>().apply { add(primary.url) }
         val backupProvider: () -> ResolvedPlaybackRequest? = provider@{
             synchronized(failoverQueue) {
                 while (failoverQueue.isNotEmpty()) {
-                    val next = failoverQueue.removeFirst()
+                    val spec = failoverQueue.removeFirst()
+                    val next = spec.request
                     if (!seenUrls.add(next.url)) continue
-                    val targetSourceId = peerUrlToSourceId[next.url] ?: effectiveSourceId
+                    val targetSourceId = spec.sourceId ?: effectiveSourceId
                     if (targetSourceId != effectiveSourceId) {
                         val (targetAccount, targetLimit) = com.dialbird.app.recording.ProviderQuota.forSource(
                             targetSourceId,
@@ -218,7 +208,7 @@ internal class DvrStreamRequestResolver(
             }
         }
         val usesLoopback = StreamUrlResolver.isLoopbackHttpUrl(primary.url) ||
-            failoverSpecs.any { StreamUrlResolver.isLoopbackHttpUrl(it.url) }
+            failoverSpecsWithSource.any { StreamUrlResolver.isLoopbackHttpUrl(it.request.url) }
         return ResolvedCaptureRequests(
             primary = primary,
             backupProvider = backupProvider,

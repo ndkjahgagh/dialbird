@@ -106,8 +106,13 @@ class DaemonEpgRefresher(
         ).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
         val plan = RefreshPlan(playlistGuides = playlistsDue, extraSources = extraDue, userAgent = userAgent, nowSec = nowSec)
         return try {
-            (refreshAction ?: ::performRefresh)(plan)
-            Outcome.REFRESHED
+            val ok = if (refreshAction != null) {
+                refreshAction.invoke(plan)
+                true
+            } else {
+                performRefresh(plan)
+            }
+            if (ok) Outcome.REFRESHED else Outcome.FAILED
         } catch (c: CancellationException) {
             throw c
         } catch (t: Throwable) {
@@ -116,10 +121,27 @@ class DaemonEpgRefresher(
         }
     }
 
-    private suspend fun performRefresh(plan: RefreshPlan) {
+    /** M109: Returns false when every attempted playlist/extra-EPG source failed so the daemon retries early. */
+    private suspend fun performRefresh(plan: RefreshPlan): Boolean {
         val repo = syncRepositoryFactory()
-        if (plan.playlistGuides) repo.syncEpgOnlyEnabledSources(plan.userAgent)
-        if (plan.extraSources.isNotEmpty()) refreshExtraEpg(repo, plan.extraSources, plan.userAgent, plan.nowSec)
+        var playlistFailedAll = false
+        var extraFailedAll = false
+        if (plan.playlistGuides) {
+            val summary = repo.syncEpgOnlyEnabledSources(plan.userAgent)
+            if (summary.syncedSources == 0 && summary.failedSources > 0) {
+                playlistFailedAll = true
+                System.err.println("DVR daemon guide refresh: 0 synced, ${summary.failedSources} playlist source(s) failed.")
+            }
+        }
+        if (plan.extraSources.isNotEmpty()) {
+            val (okCount, failCount) = refreshExtraEpg(repo, plan.extraSources, plan.userAgent, plan.nowSec)
+            if (okCount == 0 && failCount > 0) {
+                extraFailedAll = true
+                System.err.println("DVR daemon guide refresh: 0 synced, $failCount extra EPG source(s) failed.")
+            }
+        }
+        return !(playlistFailedAll && (!plan.extraSources.isNotEmpty() || extraFailedAll)) &&
+            !(extraFailedAll && !plan.playlistGuides)
     }
 
     private suspend fun refreshExtraEpg(
@@ -127,16 +149,19 @@ class DaemonEpgRefresher(
         sources: List<ExtraEpgSourceEntity>,
         userAgent: String,
         nowSec: Long,
-    ) {
+    ): Pair<Int, Int> {
         val inputs = sources.mapNotNull { row ->
             val url = runCatching { secretProvider.getExtraEpgUrl(row.id) }.getOrDefault("").ifBlank { row.epgUrl }.trim()
             if (url.isEmpty()) null else ExtraEpgInput(id = row.id, name = row.name, epgUrl = url, etag = row.etag)
         }
-        if (inputs.isEmpty()) return
+        if (inputs.isEmpty()) return 0 to 0
         val byId = sources.associateBy { it.id }
+        var succeededCount = 0
+        var failedCount = 0
         for (res in repo.syncExtraEpgSources(inputs, retentionHours = 48, globalDefaultUserAgent = userAgent)) {
             val prev = byId[res.id] ?: continue
             val succeeded = res.error.isNullOrBlank()
+            if (succeeded) succeededCount++ else failedCount++
             runSuspendCatching {
                 db.extraEpgSourceDao().updateSyncMeta(
                     id = res.id,
@@ -147,6 +172,7 @@ class DaemonEpgRefresher(
                 )
             }
         }
+        return succeededCount to failedCount
     }
 
     companion object {

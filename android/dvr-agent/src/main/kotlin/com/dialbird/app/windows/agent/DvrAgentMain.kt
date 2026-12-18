@@ -634,20 +634,30 @@ object DvrAgentRunner {
             hookRegistered = runCatching { Runtime.getRuntime().addShutdownHook(shutdownHook) }.isSuccess
             autoDvrJob = scope.launch {
                 delay(DaemonAutoDvrEvaluator.INITIAL_DELAY_MS)
+                var failedRefreshStreak = 0
                 while (isActive && !shuttingDown.get()) {
                     // Android PeriodicSyncWorker order: refresh the guide, then evaluate the rules against it.
                     val refresh = runSuspendCatching { epgRefresher.refreshIfDue() }.getOrDefault(DaemonEpgRefresher.Outcome.FAILED)
                     runSuspendCatching { autoDvrEvaluator.evaluateOnce() }.onFailure { err ->
                         System.err.println("DVR daemon Auto-DVR evaluation failed: ${err.javaClass.simpleName}")
                     }
-                    // A refresh deferred by an active capture is retried soon instead of a full interval later.
-                    delay(
-                        if (refresh == DaemonEpgRefresher.Outcome.BUSY) {
+                    // M109: Retry early on BUSY or FAILED (capped exponential backoff) instead of waiting 6h.
+                    val nextDelayMs = when (refresh) {
+                        DaemonEpgRefresher.Outcome.BUSY -> {
+                            failedRefreshStreak = 0
                             DaemonAutoDvrEvaluator.BUSY_RETRY_MS
-                        } else {
+                        }
+                        DaemonEpgRefresher.Outcome.FAILED -> {
+                            val shift = failedRefreshStreak.coerceIn(0, 3)
+                            failedRefreshStreak++
+                            minOf(DaemonAutoDvrEvaluator.INTERVAL_MS, DaemonAutoDvrEvaluator.BUSY_RETRY_MS shl shift)
+                        }
+                        else -> {
+                            failedRefreshStreak = 0
                             DaemonAutoDvrEvaluator.INTERVAL_MS
-                        },
-                    )
+                        }
+                    }
+                    delay(nextDelayMs)
                 }
             }
             pollJob = scope.launch {

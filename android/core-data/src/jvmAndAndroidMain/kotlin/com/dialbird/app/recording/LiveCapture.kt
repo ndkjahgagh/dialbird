@@ -1500,7 +1500,16 @@ class LiveCapture(
             return out
         }
 
-        fun buildOrderedDvrFailoverSpecs(
+        data class DvrFailoverSpec(
+            val request: ResolvedPlaybackRequest,
+            val sourceId: String?,
+        )
+
+        /**
+         * M110: Returns failover playback requests paired with their owning `sourceId` so callers
+         * enforce backup-account connection quotas across ALL Xtream mirror DNS indices.
+         */
+        fun buildOrderedDvrFailoverSpecsWithSource(
             primaryChannel: ChannelEntity,
             primarySource: PlaylistSourceEntity?,
             primarySecrets: SourceSecrets,
@@ -1510,7 +1519,7 @@ class LiveCapture(
             globalDefaultUserAgent: String,
             allowLoopbackStreams: Boolean = false,
             primaryDnsIndex: Int = 0,
-        ): List<ResolvedPlaybackRequest> {
+        ): List<DvrFailoverSpec> {
             val targets = buildOrderedDvrFailoverTargets(
                 primaryChannel = primaryChannel,
                 primarySource = primarySource,
@@ -1522,7 +1531,7 @@ class LiveCapture(
             val seenUrls = HashSet<String>().apply {
                 if (primaryUrl.isNotBlank()) add(primaryUrl)
             }
-            val specs = ArrayList<ResolvedPlaybackRequest>(targets.size)
+            val specs = ArrayList<DvrFailoverSpec>(targets.size)
             for (target in targets) {
                 val targetSecrets = target.source?.let { secretsForSource(it.id) } ?: primarySecrets
                 val req = StreamUrlResolver.resolveLivePlaybackAtDnsIndex(
@@ -1538,11 +1547,33 @@ class LiveCapture(
                     req
                 }
                 if (seenUrls.add(normalized.url)) {
-                    specs.add(normalized)
+                    specs.add(DvrFailoverSpec(request = normalized, sourceId = target.source?.id))
                 }
             }
             return specs
         }
+
+        fun buildOrderedDvrFailoverSpecs(
+            primaryChannel: ChannelEntity,
+            primarySource: PlaylistSourceEntity?,
+            primarySecrets: SourceSecrets,
+            primaryUrl: String,
+            peers: List<Pair<ChannelEntity, PlaylistSourceEntity>>,
+            secretsForSource: (String) -> SourceSecrets,
+            globalDefaultUserAgent: String,
+            allowLoopbackStreams: Boolean = false,
+            primaryDnsIndex: Int = 0,
+        ): List<ResolvedPlaybackRequest> = buildOrderedDvrFailoverSpecsWithSource(
+            primaryChannel = primaryChannel,
+            primarySource = primarySource,
+            primarySecrets = primarySecrets,
+            primaryUrl = primaryUrl,
+            peers = peers,
+            secretsForSource = secretsForSource,
+            globalDefaultUserAgent = globalDefaultUserAgent,
+            allowLoopbackStreams = allowLoopbackStreams,
+            primaryDnsIndex = primaryDnsIndex,
+        ).map { it.request }
 
         private val RETRYABLE_HTTP_CODES = setOf(408, 425, 429, 500, 502, 503, 504)
         private const val STREAM_BUFFER_BYTES = 64 * 1024

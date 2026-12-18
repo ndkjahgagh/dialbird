@@ -251,10 +251,39 @@ class WindowsTlsKeyStore internal constructor(
         }
     }
 
+    /**
+     * M02: Rotates the LAN Companion pairing secret and optionally revokes all previously paired clients.
+     */
+    fun rotateCompanionPairingSecret(clearClients: Boolean = false): String = WindowsDpapi.withLockedFile(pairedClientsFile) {
+        val current = readClientsVaultLocked()
+        val bytes = ByteArray(24).also(SecureRandom()::nextBytes)
+        val secret = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+        val nextClients = if (clearClients) emptyList() else current.clients
+        val next = current.copy(clients = nextClients, pairingSecret = secret)
+        cachedPairedClients = null
+        writeEncryptedJsonLocked(
+            file = pairedClientsFile,
+            plainJson = json.encodeToString(CompanionClientsVault.serializer(), next),
+            entropy = CLIENTS_ENTROPY,
+            description = "Dialbird LAN Companion Clients",
+        )
+        updatePairedClientsCacheLocked(nextClients)
+        secret
+    }
+
     fun upsertPairedClient(client: PairedCompanionClient) {
         WindowsDpapi.withLockedFile(pairedClientsFile) {
             val current = readClientsVaultLocked()
-            val nextClients = current.clients.filterNot { it.clientId == client.clientId } + client
+            val normFp = client.certSha256Fingerprint?.trim()?.filter { it.isLetterOrDigit() }?.uppercase(java.util.Locale.ROOT)
+                ?.takeIf { it.isNotEmpty() }
+            // M02: Deduplicate on re-pair ONLY when a non-null mTLS client cert fingerprint is present;
+            // Apple URLSession clients pair without client certs and must not evict each other.
+            val nextClients = current.clients.filterNot { existing ->
+                existing.clientId == client.clientId || (
+                    normFp != null &&
+                        existing.certSha256Fingerprint?.trim()?.filter { it.isLetterOrDigit() }?.uppercase(java.util.Locale.ROOT) == normFp
+                    )
+            } + client
             val next = current.copy(clients = nextClients)
             cachedPairedClients = null
             writeEncryptedJsonLocked(
@@ -264,6 +293,43 @@ class WindowsTlsKeyStore internal constructor(
                 description = "Dialbird LAN Companion Clients",
             )
             updatePairedClientsCacheLocked(nextClients)
+        }
+    }
+
+    /** M02: Self-revokes the paired client matching [bearerToken] (and optional [peerCertFp]). */
+    fun removePairedClientByToken(bearerToken: String, peerCertFp: String?): Boolean {
+        val cleanToken = bearerToken.trim()
+        if (cleanToken.isEmpty()) return false
+        val tokenBytes = cleanToken.toByteArray(Charsets.UTF_8)
+        val normPeer = peerCertFp?.filter { it.isLetterOrDigit() }?.uppercase(java.util.Locale.ROOT)?.takeIf { it.isNotEmpty() }
+        return WindowsDpapi.withLockedFile(pairedClientsFile) {
+            val current = readClientsVaultLocked()
+            val nextClients = current.clients.filterNot { existing ->
+                val tokenMatch = java.security.MessageDigest.isEqual(
+                    existing.bearerToken.toByteArray(Charsets.UTF_8),
+                    tokenBytes,
+                )
+                if (!tokenMatch) return@filterNot false
+                val boundFp = existing.certSha256Fingerprint?.filter { it.isLetterOrDigit() }?.uppercase(java.util.Locale.ROOT)
+                    ?.takeIf { it.isNotEmpty() }
+                boundFp == null || (
+                    normPeer != null &&
+                        java.security.MessageDigest.isEqual(
+                            boundFp.toByteArray(Charsets.US_ASCII),
+                            normPeer.toByteArray(Charsets.US_ASCII),
+                        )
+                    )
+            }
+            if (nextClients.size == current.clients.size) return@withLockedFile false
+            cachedPairedClients = null
+            writeEncryptedJsonLocked(
+                file = pairedClientsFile,
+                plainJson = json.encodeToString(CompanionClientsVault.serializer(), current.copy(clients = nextClients)),
+                entropy = CLIENTS_ENTROPY,
+                description = "Dialbird LAN Companion Clients",
+            )
+            updatePairedClientsCacheLocked(nextClients)
+            true
         }
     }
 

@@ -82,6 +82,8 @@ data class Recording(
         const val DISMISSED = "Dismissed"
         const val NAS_SHARED_SOURCE_ID = "nas_shared"
         const val PREF_DVR_SAF_TREE_URI = "dvr_saf_tree_uri"
+        /** M43: Newline-delimited history of prior custom desktop DVR folder URIs so old recordings remain playable/deletable. */
+        const val PREF_DVR_PRIOR_ROOT_URIS = "dvr_prior_root_uris"
         const val CHASE_PLAY_MIN_BYTES = 256L * 1024L
         const val MIN_VALID_TS_BYTES = 188L
     }

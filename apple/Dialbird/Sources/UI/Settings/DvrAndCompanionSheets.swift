@@ -109,12 +109,14 @@ struct CompanionPairingSheet: View {
                                 status = model.loc("parental_access_required")
                                 return
                             }
-                            do {
-                                try model.companionClient.unpair()
-                                status = ""
-                                model.refreshCompanionStatus()
-                            } catch {
-                                status = error.localizedDescription
+                            Task {
+                                do {
+                                    try await model.companionClient.unpairAsync()
+                                    status = ""
+                                    model.refreshCompanionStatus()
+                                } catch {
+                                    status = error.localizedDescription
+                                }
                             }
                         }
                         .disabled(model.uiState.isMutationRestricted)

@@ -38,6 +38,7 @@ class DesktopPlatformPaths internal constructor(
     val packageFullName: String?,
     val packageFamilyName: String?,
     val rootDir: File,
+    private val defaultUserMediaBaseDir: File? = null,
 ) {
     val databaseFile: File get() = File(rootDir, "dialbird.db")
     val parentalPrefsFile: File get() = File(rootDir, "parental-prefs.json")
@@ -48,8 +49,10 @@ class DesktopPlatformPaths internal constructor(
         get() = File(rootDir, if (os == DesktopOs.WINDOWS) "tls-keys.dpapi.json" else "tls-keys.vault.json")
     val pairedClientsFile: File
         get() = File(rootDir, if (os == DesktopOs.WINDOWS) "companion-clients.dpapi.json" else "companion-clients.vault.json")
-    val recordingsDir: File get() = File(rootDir, "Recordings")
-    val downloadsDir: File get() = File(rootDir, "Downloads")
+    // M56: For packaged MSIX installs, default recordings and downloads live under Videos\Dialbird
+    // instead of package LocalState so uninstall or Apps > Reset never deletes user media.
+    val recordingsDir: File get() = File(defaultUserMediaBaseDir ?: rootDir, "Recordings")
+    val downloadsDir: File get() = File(defaultUserMediaBaseDir ?: rootDir, "Downloads")
     val cacheDir: File get() = File(rootDir, "Cache")
     val backupsDir: File get() = File(rootDir, "Backups")
     val dvrLogsDir: File get() = File(rootDir, "DvrLogs")
@@ -210,14 +213,73 @@ class DesktopPlatformPaths internal constructor(
                 }
             }
 
+            val userMediaBase = if (explicitDir == null && os == DesktopOs.WINDOWS && packaged) {
+                resolveWindowsVideosDialbirdDir(homeDir, env)
+            } else {
+                null
+            }
+
             return DesktopPlatformPaths(
                 os = os,
                 isPackaged = packaged,
                 packageFullName = fullName,
                 packageFamilyName = familyName,
                 rootDir = resolvedRoot.absoluteFile,
+                defaultUserMediaBaseDir = userMediaBase?.absoluteFile,
             )
         }
+
+        internal fun resolveWindowsVideosDialbirdDir(
+            homeDir: File,
+            env: (String) -> String?,
+            isPackagedForTest: Boolean = false,
+        ): File {
+            val userProfile = env("USERPROFILE")?.trim()?.takeIf { it.isNotEmpty() }?.let(::File) ?: homeDir
+            val videosDir = if (!isPackagedForTest && Platform.isWindows()) {
+                queryKnownVideosFolder() ?: userProfile.resolve("Videos")
+            } else {
+                userProfile.resolve("Videos")
+            }
+            return videosDir.resolve("Dialbird")
+        }
+
+        private interface Shell32Videos : StdCallLibrary {
+            fun SHGetKnownFolderPath(
+                rfid: com.sun.jna.platform.win32.Guid.GUID,
+                dwFlags: Int,
+                hToken: com.sun.jna.Pointer?,
+                ppszPath: com.sun.jna.ptr.PointerByReference,
+            ): Int
+
+            companion object {
+                val FOLDERID_VIDEOS = com.sun.jna.platform.win32.Guid.GUID("{18989B1D-99B5-455B-841C-AB7C74E4DDFC}")
+                val INSTANCE: Shell32Videos? by lazy {
+                    if (!Platform.isWindows()) null
+                    else runCatching {
+                        Native.load("shell32", Shell32Videos::class.java, W32APIOptions.UNICODE_OPTIONS)
+                    }.getOrNull()
+                }
+            }
+        }
+
+        private fun queryKnownVideosFolder(): File? = runCatching {
+            val shell = Shell32Videos.INSTANCE ?: return null
+            val outPtr = com.sun.jna.ptr.PointerByReference()
+            val hr = shell.SHGetKnownFolderPath(Shell32Videos.FOLDERID_VIDEOS, 0, null, outPtr)
+            val ptr = outPtr.value
+            try {
+                if (hr == 0 && ptr != null) {
+                    val path = ptr.getWideString(0).trim()
+                    if (path.isNotEmpty()) File(path) else null
+                } else {
+                    null
+                }
+            } finally {
+                if (ptr != null) {
+                    runCatching { com.sun.jna.platform.win32.Ole32.INSTANCE.CoTaskMemFree(ptr) }
+                }
+            }
+        }.getOrNull()
 
         private fun queryPackageString(
             call: (AppModelKernel32, IntByReference, CharArray?) -> Int,

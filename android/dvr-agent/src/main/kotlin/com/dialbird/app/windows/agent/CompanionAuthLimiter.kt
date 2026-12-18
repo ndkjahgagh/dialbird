@@ -34,6 +34,15 @@ internal class CompanionAuthLimiter(
 
     fun pairingSecret(): String = tlsKeyStore.getOrCreateCompanionPairingSecret()
 
+    /** M02: Revokes the paired client identified by its Authorization header and optional mTLS cert fingerprint. */
+    fun revokeByAuthorization(headers: Map<String, String>, peerCertFp: String?): Boolean {
+        val auth = headers["authorization"].orEmpty()
+        if (!auth.startsWith("Bearer ", ignoreCase = true)) return false
+        val token = auth.substring(7).trim()
+        if (token.isEmpty()) return false
+        return tlsKeyStore.removePairedClientByToken(token, peerCertFp)
+    }
+
     fun trackedIpCount(): Int = pairAttemptsByIp.size
 
     fun isAuthorized(headers: Map<String, String>, peerCertFp: String?): Boolean {

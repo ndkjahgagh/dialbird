@@ -270,6 +270,20 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         notify?()
     }
 
+    /// M02: Best-effort server-side revocation (`POST /api/dvr/unpair`) before forgetting local credentials.
+    func unpairAsync() async throws {
+        try ensurePairingMutationAllowed()
+        if let server = currentServer {
+            _ = try? await authorizedRequest(
+                server: server,
+                path: "/api/dvr/unpair",
+                method: "POST",
+                resourceTimeout: 3.0
+            )
+        }
+        try unpair()
+    }
+
     func probe(host: String, port: Int = 44789) async throws -> String {
         guard let urlHost = Self.validatedLanHostForUrl(host), port > 0 && port <= 65535 else {
             throw NSError(domain: "LanCompanion", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid Companion LAN host or port"])

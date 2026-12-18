@@ -437,6 +437,10 @@ class WindowsRecordingScheduler(
                                 detailCode = RecordingDetailCodes.STOPPED_BY_USER,
                             )
                         } else {
+                            // M42: Finalize open EVENT HLS playlists when GUI takes over stopping an unlocked capture.
+                            for (dir in WindowsRecordingStorage.candidateRecordingDirs(existing, paths, prefs)) {
+                                runCatching { com.dialbird.app.recording.finalizeOpenHlsPlaylistsInDir(dir) }
+                            }
                             val hasMedia = WindowsRecordingStorage.hasLocalMediaParts(existing, paths, prefs) ||
                                 !existing.smbRelativePath.isNullOrBlank()
                             val nextStatus = if (hasMedia) Recording.PARTIAL else Recording.FAILED
@@ -573,6 +577,7 @@ class WindowsRecordingScheduler(
     }
 
     override fun clearSafTreeUri() {
+        WindowsRecordingStorage.recordPriorRootUri(prefs, prefs.getString(Recording.PREF_DVR_SAF_TREE_URI))
         prefs.edit { remove(Recording.PREF_DVR_SAF_TREE_URI) }
     }
 
@@ -598,7 +603,11 @@ class WindowsRecordingScheduler(
     }
 
     override fun saveSafTreeUri(treeUri: String) {
+        val prev = prefs.getString(Recording.PREF_DVR_SAF_TREE_URI)
         val normalized = WindowsRecordingStorage.parseLocalDirectoryPath(treeUri)?.toURI()?.toString() ?: treeUri
+        if (!prev.isNullOrBlank() && !prev.equals(normalized, ignoreCase = true)) {
+            WindowsRecordingStorage.recordPriorRootUri(prefs, prev)
+        }
         prefs.edit { putString(Recording.PREF_DVR_SAF_TREE_URI, normalized) }
     }
 

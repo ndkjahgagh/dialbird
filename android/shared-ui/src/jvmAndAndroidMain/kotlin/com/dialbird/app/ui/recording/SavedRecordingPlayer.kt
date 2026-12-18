@@ -427,11 +427,10 @@ internal fun SavedPlayer(
     suspend fun appendNewlyResolvedParts(): Int = partAppendMutex.withLock {
         if (overrideUris != null) return@withLock -1
         val refreshed = withContext(Dispatchers.IO) { viewModel.resolveRecordingPlaybackUriStrings(latestItem.value) }
-        if (refreshed.size > committedUris.size) {
+        val added = computeAppendedParts(committedUris, refreshed)
+        if (added.isNotEmpty()) {
             val oldSize = committedUris.size
-            val added = refreshed.subList(oldSize, refreshed.size)
-            committedUris.clear()
-            committedUris.addAll(refreshed)
+            committedUris.addAll(added)
             val snapshot = committedUris.toList()
             multipartTimeline.expandTo(snapshot.size)
             withContext(Dispatchers.IO) { platformUi.prefillMultipartTimeline(multipartTimeline, snapshot) }
@@ -445,10 +444,9 @@ internal fun SavedPlayer(
 
     LaunchedEffect(sessionKey, uris, platformUi) {
         partAppendMutex.withLock {
-            if (uris.size > committedUris.size) {
-                val added = uris.subList(committedUris.size, uris.size)
-                committedUris.clear()
-                committedUris.addAll(uris)
+            val added = computeAppendedParts(committedUris, uris)
+            if (added.isNotEmpty()) {
+                committedUris.addAll(added)
                 val snapshot = committedUris.toList()
                 multipartTimeline.expandTo(snapshot.size)
                 withContext(Dispatchers.IO) { platformUi.prefillMultipartTimeline(multipartTimeline, snapshot) }
@@ -1528,6 +1526,27 @@ private fun SavedPlayerTransportBar(
  * `withTimeoutOrNull` so Compose Desktop virtual clocks (`FlushCoroutineDispatcher`) advance
  * OSD auto-hide timeouts deterministically in tests as well as on Android/JVM.
  */
+/**
+ * M117: Anchors chase-play part discovery on the last committed URI rather than list size so
+ * a transient NAS lead part appearing or disappearing never duplicates, skips, or shifts parts.
+ */
+internal fun computeAppendedParts(
+    committed: List<String>,
+    refreshed: List<String>,
+): List<String> {
+    if (refreshed.isEmpty()) return emptyList()
+    val last = committed.lastOrNull() ?: return refreshed.distinct()
+    val anchor = refreshed.lastIndexOf(last)
+    if (anchor < 0 || anchor + 1 >= refreshed.size) return emptyList()
+    val seen = HashSet(committed)
+    val added = ArrayList<String>(refreshed.size - anchor - 1)
+    for (i in anchor + 1 until refreshed.size) {
+        val candidate = refreshed[i]
+        if (seen.add(candidate)) added.add(candidate)
+    }
+    return added
+}
+
 private suspend fun awaitSavedPlayerKeepAliveOrDelay(timeoutMs: Long, channel: Channel<Unit>): Unit? = coroutineScope {
     val timer = launch { delay(timeoutMs) }
     try {

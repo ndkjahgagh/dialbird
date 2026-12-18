@@ -16,6 +16,7 @@ import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingRemoveResult
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.recording.SmbSharedDvrIndex
+import com.dialbird.app.recording.SmbSizeResult
 import com.dialbird.app.vm.ControllerAccessPolicy
 import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.vm.core.DvrScheduleFailure
@@ -282,6 +283,43 @@ internal class LocalDvrDelegate(
                                 if (ctx.db.recordingDao().deleteSharedIndexCacheRow(stale.id) > 0) {
                                     ctx.db.playbackProgressDao().deleteByKeyAllProfiles(
                                         PlaybackProgressEntity.buildKey("recording", stale.id),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (targetId != null) {
+                    // M35: Reconcile owned NAS-only recordings that disappeared from the shared index
+                    // (e.g. deleted by a peer device). Probe SMB directly and delete ONLY on NotFound,
+                    // never on Unreachable or when local split parts exist.
+                    val missingOwnedIds = ArrayList<String>()
+                    for (owned in local) {
+                        if (owned.sourceId == Recording.NAS_SHARED_SOURCE_ID) continue
+                        if (owned.smbTargetId != targetId) continue
+                        if (owned.status != Recording.COMPLETE && owned.status != Recording.PARTIAL) continue
+                        if (ctx.platform.isRecordingDeleting(owned.id)) continue
+                        if (ctx.platform.isRecordingServiceRunning(owned.id)) continue
+                        if (owned.id in indexIds) continue
+                        val ownedRel = owned.smbRelativePath
+                            ?.let(SmbRecordingStorage::sanitizeRelativeFilePath)
+                            ?: continue
+                        val ownedSubdir = ownedRel.substringBeforeLast('\\', "")
+                        if (!ownedSubdir.equals(canonicalSubdir, ignoreCase = true)) continue
+                        if (ctx.platform.hasLocalMediaParts(owned)) continue
+                        val probe = runCatching { SmbRecordingStorage.recordingSizeResult(smbCfg, ownedRel) }.getOrNull()
+                        if (probe is SmbSizeResult.NotFound) {
+                            missingOwnedIds.add(owned.id)
+                        }
+                    }
+                    if (missingOwnedIds.isNotEmpty()) {
+                        ctx.db.runInWriteTransaction {
+                            for (missingId in missingOwnedIds) {
+                                if (ctx.platform.isRecordingDeleting(missingId)) continue
+                                if (ctx.platform.isRecordingServiceRunning(missingId)) continue
+                                if (ctx.db.recordingDao().deleteIdle(missingId) > 0) {
+                                    ctx.db.playbackProgressDao().deleteByKeyAllProfiles(
+                                        PlaybackProgressEntity.buildKey("recording", missingId),
                                     )
                                 }
                             }

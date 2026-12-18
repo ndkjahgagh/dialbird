@@ -132,6 +132,47 @@ class ExternalProfilePolicy private constructor(
         return !hasChannelRestrictions
     }
 
+    /**
+     * P56: Single-recording access check for stream/range/segment requests that avoids loading the
+     * entire channel catalogue (40k+ rows) into memory when a direct channel row lookup suffices.
+     */
+    suspend fun allowsSingleRecording(rec: Recording): Boolean {
+        val current = profile ?: return false
+        if (rules.restricted && rules.blockAdult && (
+                ParentalGate.isAdultCategory(rec.title) ||
+                    ParentalGate.isAdultCategory(rec.groupKey) ||
+                    ParentalGate.isAdultCategory(rec.channelTitle)
+                )
+        ) {
+            return false
+        }
+        val snap = cachedSnapshot
+        if (snap != null) {
+            return allowsRecording(rec)
+        }
+        val direct = rec.channelId.trim().takeIf { it.isNotEmpty() }?.let { id ->
+            db.channelDao().getById(id)
+        }
+        if (direct != null) {
+            val pref = db.channelPrefDao().getById(direct.channelId)
+            val source = db.playlistSourceDao().getById(direct.sourceId)
+            val chMap = mapOf(direct.channelId to direct)
+            val prefMap = if (pref != null) mapOf(direct.channelId to pref) else emptyMap()
+            if (!ParentalGate.allowsRecording(rec, chMap, rules, prefMap, emptyMap(), emptyMap())) {
+                return false
+            }
+            return isAllowedVisibility(direct.visibility) && pref?.hidden != true &&
+                ProfileController.allowsChannel(direct, current, pref?.customGroup, source?.sourceType)
+        }
+        if (rec.sourceId == Recording.NAS_SHARED_SOURCE_ID) {
+            return allowsRecording(rec)
+        }
+        if (!ParentalGate.allowsRecording(rec, emptyMap(), rules, emptyMap(), emptyMap(), emptyMap())) {
+            return false
+        }
+        return !hasChannelRestrictions
+    }
+
     companion object {
         private val ALLOWED_VISIBILITIES = setOf("visible", "standby")
 

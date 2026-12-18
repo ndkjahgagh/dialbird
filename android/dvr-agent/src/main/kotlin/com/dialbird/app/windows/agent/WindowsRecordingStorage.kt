@@ -510,6 +510,30 @@ object WindowsRecordingStorage {
         val recordingRoots: Set<Path>,
     )
 
+    private const val MAX_PRIOR_ROOTS = 16
+
+    /** M43: Remembers a previous custom DVR folder URI so changing/resetting folders never orphans earlier recordings. */
+    fun recordPriorRootUri(prefs: PreferencesStore, previousUri: String?) {
+        val clean = previousUri?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val dir = parseLocalDirectoryPath(clean) ?: return
+        val normalized = dir.toURI().toString()
+        val existing = prefs.getString(Recording.PREF_DVR_PRIOR_ROOT_URIS)
+            ?.lineSequence()
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() && !it.equals(normalized, ignoreCase = true) }
+            ?.toList()
+            .orEmpty()
+        val updated = (listOf(normalized) + existing).take(MAX_PRIOR_ROOTS)
+        prefs.edit { putString(Recording.PREF_DVR_PRIOR_ROOT_URIS, updated.joinToString("\n")) }
+    }
+
+    private fun configuredPriorRootDirs(prefs: PreferencesStore): List<File> =
+        prefs.getString(Recording.PREF_DVR_PRIOR_ROOT_URIS)
+            ?.lineSequence()
+            ?.mapNotNull { parseLocalDirectoryPath(it.trim()) }
+            ?.toList()
+            .orEmpty()
+
     internal fun computeStorageRootPaths(
         paths: WindowsPlatformPaths,
         prefs: PreferencesStore,
@@ -519,11 +543,22 @@ object WindowsRecordingStorage {
         val recordingsPath = runCatching { paths.recordingsDir.canonicalFile.toPath() }.getOrNull()
         val configuredPath = runCatching { configuredRoot.canonicalFile.toPath() }.getOrNull()
         val safTreePath = safTreeDir?.let { runCatching { it.canonicalFile.toPath() }.getOrNull() }
+        // M56: Keep legacy LocalState\Dialbird\Recordings accessible when packaged defaults move to Videos\Dialbird.
+        val legacyLocalStateRecordings = paths.rootDir.resolve("Recordings")
+        val legacyPath = if (legacyLocalStateRecordings != paths.recordingsDir) {
+            runCatching { legacyLocalStateRecordings.canonicalFile.toPath() }.getOrNull()
+        } else {
+            null
+        }
 
-        val recRoots = LinkedHashSet<Path>(3)
+        val recRoots = LinkedHashSet<Path>(6)
         recordingsPath?.let(recRoots::add)
         configuredPath?.let(recRoots::add)
         safTreePath?.let(recRoots::add)
+        legacyPath?.let(recRoots::add)
+        for (priorDir in configuredPriorRootDirs(prefs)) {
+            runCatching { priorDir.canonicalFile.toPath() }.getOrNull()?.let(recRoots::add)
+        }
 
         val protRoots = LinkedHashSet<Path>(8)
         listOf(
@@ -934,8 +969,11 @@ object WindowsRecordingStorage {
         invalidateCachedLocalMediaBytes(recording.id)
         val roots = computeStorageRootPaths(paths, prefs)
         var allDeleted = true
-        parseLocalDirectoryPath(recording.safDocumentUri)?.let { direct ->
+        var handledExplicitLocalUri = false
+        val explicitTarget = parseLocalDirectoryPath(recording.safDocumentUri)
+        explicitTarget?.let { direct ->
             if (direct.isFile && isVerifiedDirectMediaFile(direct, recording, roots)) {
+                handledExplicitLocalUri = true
                 val deleted = runCatching { direct.delete() }.getOrDefault(false)
                 if (!deleted && direct.exists()) {
                     allDeleted = false
@@ -944,11 +982,21 @@ object WindowsRecordingStorage {
         }
         for (dir in candidateRecordingDirs(recording, paths, roots)) {
             if (dir.isDirectory && isVerifiedPerRecordingDir(dir, recording, roots)) {
+                if (explicitTarget != null &&
+                    runCatching { dir.canonicalFile == explicitTarget.canonicalFile }.getOrDefault(false)
+                ) {
+                    handledExplicitLocalUri = true
+                }
                 val deleted = runCatching { deleteRecordingDirectory(dir); true }.getOrDefault(false)
                 if (!deleted && dir.exists()) {
                     allDeleted = false
                 }
             }
+        }
+        // M43: Fail closed instead of reporting success when an explicit local safDocumentUri still
+        // exists on disk outside the current/prior verified roots (e.g. legacy folder change before M43).
+        if (!handledExplicitLocalUri && explicitTarget != null && explicitTarget.exists()) {
+            allDeleted = false
         }
         return allDeleted
     }

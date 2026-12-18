@@ -7,6 +7,8 @@ import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDao
 import com.dialbird.app.recording.RecordingDetailCodes
 import com.dialbird.app.recording.SmbRecordingStorage
+import com.dialbird.app.recording.SmbSizeResult
+import com.dialbird.app.recording.finalizeOpenHlsPlaylistsInDir
 
 /**
  * Crash/reboot recovery shared by the agent (`--recover`, `--daemon`) and the desktop GUI startup reconcile.
@@ -37,6 +39,12 @@ object DesktopRecordingRecovery {
         UNCHANGED,
     }
 
+    enum class MediaCheck {
+        PRESENT,
+        ABSENT,
+        UNKNOWN,
+    }
+
     suspend fun recoverInterruptedActive(
         rec: Recording,
         dao: RecordingDao,
@@ -47,6 +55,11 @@ object DesktopRecordingRecovery {
     ): Outcome {
         val lock = WindowsRecordingStorage.tryAcquireRecordingLock(paths, rec.id) ?: return Outcome.STILL_RUNNING
         return lock.use {
+            // M42: Repair open EVENT HLS playlists left behind by a crash/kill before resuming into session-N
+            // or finalizing, so playback starts from segment 0 and reaches ENDLIST cleanly.
+            for (dir in WindowsRecordingStorage.candidateRecordingDirs(rec, paths, prefs)) {
+                runCatching { finalizeOpenHlsPlaylistsInDir(dir) }
+            }
             if (rec.endMs > nowMs + RESUME_MIN_REMAINING_MS) {
                 val resumed = dao.transitionWithCode(
                     id = rec.id,
@@ -68,7 +81,8 @@ object DesktopRecordingRecovery {
 
     /**
      * Ends an interrupted recording whose window can no longer be resumed: PARTIAL when any captured part exists
-     * (local or NAS), FAILED otherwise. Details stay blank so the Recordings UI shows localized text (D-45).
+     * (local or NAS) or when NAS reachability is unknown (M41), FAILED only when media is confirmed absent.
+     * Details stay blank so the Recordings UI shows localized text (D-45).
      */
     suspend fun finalizeInterrupted(
         rec: Recording,
@@ -80,13 +94,14 @@ object DesktopRecordingRecovery {
         /** The row was already resumed once; callers holding a freshly claimed `ACTIVE` copy pass it explicitly. */
         resumedBefore: Boolean = rec.detailCode == RecordingDetailCodes.INTERRUPTED_RESUMED,
     ): Int {
-        val hasMedia = hasRecoverableMedia(rec, paths, prefs, smbConfigProvider)
+        val mediaCheck = checkRecoverableMedia(rec, paths, prefs, smbConfigProvider)
+        val keepAsPartial = mediaCheck != MediaCheck.ABSENT
         return dao.transitionWithCode(
             id = rec.id,
             expected = expected,
-            next = if (hasMedia) Recording.PARTIAL else Recording.FAILED,
+            next = if (keepAsPartial) Recording.PARTIAL else Recording.FAILED,
             detail = "",
-            detailCode = if (hasMedia && resumedBefore) {
+            detailCode = if (keepAsPartial && resumedBefore) {
                 RecordingDetailCodes.INTERRUPTED_RESUMED
             } else {
                 RecordingDetailCodes.INTERRUPTED
@@ -94,16 +109,30 @@ object DesktopRecordingRecovery {
         )
     }
 
+    /** M41: Tri-state media check distinguishing confirmed NotFound from transient Unreachable/unconfigured NAS. */
+    fun checkRecoverableMedia(
+        rec: Recording,
+        paths: WindowsPlatformPaths,
+        prefs: PreferencesStore,
+        smbConfigProvider: () -> SmbDvrConfig,
+    ): MediaCheck {
+        if (WindowsRecordingStorage.localMediaBytes(rec, paths, prefs) >= Recording.MIN_VALID_TS_BYTES) {
+            return MediaCheck.PRESENT
+        }
+        val rel = rec.smbRelativePath?.takeIf { it.isNotBlank() } ?: return MediaCheck.ABSENT
+        val smbCfg = runCatching { smbConfigProvider() }.getOrNull() ?: return MediaCheck.UNKNOWN
+        if (!smbCfg.isConfigured || !rec.matchesSmbConfig(smbCfg)) return MediaCheck.UNKNOWN
+        return when (val res = runCatching { SmbRecordingStorage.recordingSizeResult(smbCfg, rel) }.getOrNull()) {
+            is SmbSizeResult.Found -> if (res.bytes >= Recording.MIN_VALID_TS_BYTES) MediaCheck.PRESENT else MediaCheck.ABSENT
+            is SmbSizeResult.NotFound -> MediaCheck.ABSENT
+            is SmbSizeResult.Unreachable, null -> MediaCheck.UNKNOWN
+        }
+    }
+
     fun hasRecoverableMedia(
         rec: Recording,
         paths: WindowsPlatformPaths,
         prefs: PreferencesStore,
         smbConfigProvider: () -> SmbDvrConfig,
-    ): Boolean {
-        if (WindowsRecordingStorage.localMediaBytes(rec, paths, prefs) >= Recording.MIN_VALID_TS_BYTES) return true
-        val rel = rec.smbRelativePath?.takeIf { it.isNotBlank() } ?: return false
-        val smbCfg = runCatching { smbConfigProvider() }.getOrNull() ?: return false
-        return smbCfg.isConfigured && rec.matchesSmbConfig(smbCfg) &&
-            (runCatching { SmbRecordingStorage.recordingByteSize(smbCfg, rel) }.getOrNull() ?: 0L) >= Recording.MIN_VALID_TS_BYTES
-    }
+    ): Boolean = checkRecoverableMedia(rec, paths, prefs, smbConfigProvider) == MediaCheck.PRESENT
 }
