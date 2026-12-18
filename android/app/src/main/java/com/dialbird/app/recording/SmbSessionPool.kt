@@ -93,6 +93,7 @@ class SmbReadAheadBuffer(
         length: Int,
         refillToCapacity: Boolean,
         maxFetchBytes: Int,
+        allowShortFill: Boolean = false,
         sourceReader: (offset: Long, target: ByteArray, targetOffset: Int, maxLen: Int) -> Int,
     ): Int {
         if (length <= 0) return 0
@@ -114,6 +115,7 @@ class SmbReadAheadBuffer(
             if (n <= 0) break
             filled += n
             readPos += n.toLong()
+            if (allowShortFill) break
         }
 
         if (filled <= 0) {

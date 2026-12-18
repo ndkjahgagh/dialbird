@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.sp
 import coil3.ImageLoader
 import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.DialbirdStore
+import com.dialbird.app.JellyfinSkipSegmentMode
 import com.dialbird.app.JellyfinTrickplayTileSpec
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
@@ -139,6 +140,67 @@ internal fun PlayerJumpToLivePill(
     }
 }
 
+/**
+ * Phase 2 (`M199`): Coalesces rapid D-pad timeline key-repeats and held FF/RW media keys into a single
+ * previewed target position, committing one seek on KeyUp or idle timeout instead of 20 seeks/sec.
+ */
+internal class CoalescedSeekController {
+    var pendingTargetMs: Long? = null
+        private set
+    var accumulatedDeltaMs: Long = 0L
+        private set
+    var isLiveTimeshift: Boolean = false
+        private set
+
+    val isActive: Boolean
+        get() = pendingTargetMs != null || accumulatedDeltaMs != 0L
+
+    fun step(
+        currentPosMs: Long,
+        durationMs: Long,
+        deltaMs: Long,
+        isLiveTimeshift: Boolean = false,
+    ): Long {
+        this.isLiveTimeshift = isLiveTimeshift
+        accumulatedDeltaMs += deltaMs
+        val base = pendingTargetMs ?: currentPosMs.coerceAtLeast(0L)
+        val rawNext = base + deltaMs
+        val clamped = if (!isLiveTimeshift && durationMs > 0L) {
+            rawNext.coerceIn(0L, durationMs)
+        } else {
+            rawNext.coerceAtLeast(0L)
+        }
+        pendingTargetMs = clamped
+        return clamped
+    }
+
+    fun consumeCommitTarget(): Long? {
+        val target = pendingTargetMs
+        pendingTargetMs = null
+        accumulatedDeltaMs = 0L
+        return target
+    }
+
+    fun consumeCommitDelta(): Long? {
+        val delta = accumulatedDeltaMs
+        pendingTargetMs = null
+        accumulatedDeltaMs = 0L
+        return delta.takeIf { it != 0L }
+    }
+
+    fun cancel() {
+        pendingTargetMs = null
+        accumulatedDeltaMs = 0L
+        isLiveTimeshift = false
+    }
+}
+
+internal fun shouldPollForSkipSegments(
+    skipMode: JellyfinSkipSegmentMode,
+    supportsSkipSegments: Boolean,
+    hasSegments: Boolean,
+): Boolean = skipMode != JellyfinSkipSegmentMode.OFF && supportsSkipSegments && hasSegments
+
 @Composable
 internal fun PlayerTimelineSection(
     activeChannelId: String,
@@ -158,6 +220,9 @@ internal fun PlayerTimelineSection(
     onSeekTo: (Long) -> Unit,
     onSeekRelative: (Long, String) -> Unit,
     onInteraction: () -> Unit,
+    coalescedSeekTargetMs: Long? = null,
+    onCoalescedSeekStep: ((deltaMs: Long, isRepeat: Boolean) -> Unit)? = null,
+    onCoalescedSeekFlush: (() -> Unit)? = null,
 ) {
     val haptics = LocalHapticFeedback.current
     val durationMs = progressState.durationMs
@@ -168,15 +233,20 @@ internal fun PlayerTimelineSection(
         val liveFraction = (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
         val timelineA11y = stringResource(Res.string.a11y_playback_timeline_slider)
         var scrubFraction by remember(activeChannelId) { mutableStateOf<Float?>(null) }
-        val displayFraction = scrubFraction ?: liveFraction
-        val displayPosMs = if (scrubFraction != null) {
-            (displayFraction * durationMs.toFloat()).toLong().coerceIn(0L, durationMs)
-        } else {
-            positionMs
+        val effectiveCoalescedMs = coalescedSeekTargetMs?.coerceIn(0L, durationMs)
+        val displayFraction = when {
+            scrubFraction != null -> scrubFraction!!
+            effectiveCoalescedMs != null -> (effectiveCoalescedMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+            else -> liveFraction
+        }
+        val displayPosMs = when {
+            scrubFraction != null -> (displayFraction * durationMs.toFloat()).toLong().coerceIn(0L, durationMs)
+            effectiveCoalescedMs != null -> effectiveCoalescedMs
+            else -> positionMs
         }
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                if (scrubFraction != null) {
+                if (scrubFraction != null || effectiveCoalescedMs != null) {
                     val trickSpec = trickplaySpecProvider(displayPosMs)
                     Column(
                         modifier = Modifier.align(Alignment.CenterHorizontally),
@@ -243,8 +313,16 @@ internal fun PlayerTimelineSection(
                         timelineA11y = timelineA11y,
                         tvTimelineFocusRequester = tvTimelineFocusRequester,
                         playPauseFocusRequester = playPauseFocusRequester,
-                        onSeekLeft = { onSeekRelative(-15_000L, seekMinus15Label) },
-                        onSeekRight = { onSeekRelative(15_000L, seekPlus15Label) },
+                        onSeekLeft = { isRepeat ->
+                            if (onCoalescedSeekStep != null) onCoalescedSeekStep(-15_000L, isRepeat)
+                            else onSeekRelative(-15_000L, seekMinus15Label)
+                        },
+                        onSeekRight = { isRepeat ->
+                            if (onCoalescedSeekStep != null) onCoalescedSeekStep(15_000L, isRepeat)
+                            else onSeekRelative(15_000L, seekPlus15Label)
+                        },
+                        onSeekKeyUp = { onCoalescedSeekFlush?.invoke() },
+                        onFocusLost = { onCoalescedSeekFlush?.invoke() },
                         onSetFraction = { targetFrac ->
                             val targetMs = (targetFrac.coerceIn(0f, 1f) * durationMs.toFloat()).toLong()
                             onSeekTo(targetMs)
@@ -286,8 +364,16 @@ internal fun PlayerTimelineSection(
                     timelineA11y = timelineA11y,
                     tvTimelineFocusRequester = tvTimelineFocusRequester,
                     playPauseFocusRequester = playPauseFocusRequester,
-                    onSeekLeft = { onSeekRelative(-15_000L, seekMinus15Label) },
-                    onSeekRight = { onSeekRelative(15_000L, seekPlus15Label) },
+                    onSeekLeft = { isRepeat ->
+                        if (onCoalescedSeekStep != null) onCoalescedSeekStep(-15_000L, isRepeat)
+                        else onSeekRelative(-15_000L, seekMinus15Label)
+                    },
+                    onSeekRight = { isRepeat ->
+                        if (onCoalescedSeekStep != null) onCoalescedSeekStep(15_000L, isRepeat)
+                        else onSeekRelative(15_000L, seekPlus15Label)
+                    },
+                    onSeekKeyUp = { onCoalescedSeekFlush?.invoke() },
+                    onFocusLost = { onCoalescedSeekFlush?.invoke() },
                     onSetFraction = null,
                 )
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -317,32 +403,50 @@ private fun TvFocusableScrubBar(
     timelineA11y: String,
     tvTimelineFocusRequester: FocusRequester,
     playPauseFocusRequester: FocusRequester,
-    onSeekLeft: () -> Unit,
-    onSeekRight: () -> Unit,
+    onSeekLeft: (isRepeat: Boolean) -> Unit,
+    onSeekRight: (isRepeat: Boolean) -> Unit,
+    onSeekKeyUp: () -> Unit = {},
+    onFocusLost: () -> Unit = {},
     onSetFraction: ((Float) -> Unit)?,
 ) {
     var timelineFocused by remember { mutableStateOf(false) }
     val modern = LocalReimagined.current
     val focusColor = if (modern) Color.White else PlayerFocusRing
     val clamped = fraction.coerceIn(0f, 1f)
+    DisposableEffect(Unit) {
+        onDispose { onFocusLost() }
+    }
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(28.dp)
             .focusRequester(tvTimelineFocusRequester)
             .focusProperties { down = playPauseFocusRequester }
-            .onFocusChanged { timelineFocused = it.hasFocus }
+            .onFocusChanged {
+                val hadFocus = timelineFocused
+                timelineFocused = it.hasFocus
+                if (hadFocus && !it.hasFocus) onFocusLost()
+            }
             .focusable()
             .onKeyEvent { ev ->
-                if (ev.type != KeyEventType.KeyDown) return@onKeyEvent false
-                when {
-                    ev.isDpadLeftKey() -> {
-                        onSeekLeft()
-                        true
+                when (ev.type) {
+                    KeyEventType.KeyDown -> when {
+                        ev.isDpadLeftKey() -> {
+                            onSeekLeft(ev.dialbirdRepeatCount > 0)
+                            true
+                        }
+                        ev.isDpadRightKey() -> {
+                            onSeekRight(ev.dialbirdRepeatCount > 0)
+                            true
+                        }
+                        else -> false
                     }
-                    ev.isDpadRightKey() -> {
-                        onSeekRight()
-                        true
+                    KeyEventType.KeyUp -> when {
+                        ev.isDpadLeftKey() || ev.isDpadRightKey() -> {
+                            onSeekKeyUp()
+                            true
+                        }
+                        else -> false
                     }
                     else -> false
                 }
@@ -457,6 +561,7 @@ internal fun PlayerUpNextCountdownCard(
 @Composable
 internal fun PlayerSkipSegmentHost(
     sp: ActivePlaybackState,
+    jellyfinSkipMode: JellyfinSkipSegmentMode,
     progressState: PlayerProgressState,
     viewModel: DialbirdStore,
     touchLocked: Boolean,
@@ -473,7 +578,8 @@ internal fun PlayerSkipSegmentHost(
     onSeekPerformed: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    val activeSkipSeg = if (sp.supportsSkipSegments && !touchLocked && !hasModalOpen &&
+    val activeSkipSeg = if (jellyfinSkipMode != JellyfinSkipSegmentMode.OFF &&
+        sp.supportsSkipSegments && !touchLocked && !hasModalOpen &&
         !isInPictureInPictureMode && !effectiveRecoveryVisible && !showUpNextCard
     ) {
         sp.activeSkipSegment(progressState.positionMs)

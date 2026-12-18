@@ -1609,6 +1609,9 @@ interface ChannelPrefDao {
     @Query("SELECT * FROM channel_prefs WHERE channelId = :channelId LIMIT 1")
     suspend fun getById(channelId: String): ChannelPrefEntity?
 
+    @Query("SELECT * FROM channel_prefs WHERE channelId IN (:ids)")
+    suspend fun getByIds(ids: List<String>): List<ChannelPrefEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(pref: ChannelPrefEntity)
 

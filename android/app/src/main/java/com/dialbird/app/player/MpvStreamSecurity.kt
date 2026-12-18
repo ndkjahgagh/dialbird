@@ -118,6 +118,21 @@ internal object MpvStreamSecurity {
             val reason: String,
             val cause: Throwable? = null,
         ) : RedirectResolutionResult
+
+        /** M230: Transient DNS/connect/read IOException — retryable (backup DNS & feed failover), not a policy block. */
+        data class NetworkFailure(
+            val reason: String,
+            val cause: IOException,
+            val isDnsFailure: Boolean = false,
+        ) : RedirectResolutionResult
+    }
+
+    private fun isPolicyBlockException(e: IOException): Boolean {
+        if (CredentialTransportException.find(e) != null) return true
+        val msg = e.message.orEmpty()
+        return msg.contains("Blocked", ignoreCase = true) ||
+            msg.contains("restricted", ignoreCase = true) ||
+            msg.contains("private LAN", ignoreCase = true)
     }
 
     @JvmOverloads
@@ -403,10 +418,18 @@ internal object MpvStreamSecurity {
                         val resolved = try {
                             httpClient.dns.lookup(rawHost)
                         } catch (e: IOException) {
-                            return RedirectResolutionResult.Blocked(
-                                reason = "Failed to resolve playback host: ${e.message ?: e::class.simpleName}",
-                                cause = e,
-                            )
+                            return if (isPolicyBlockException(e)) {
+                                RedirectResolutionResult.Blocked(
+                                    reason = "Blocked playback host: ${e.message ?: e::class.simpleName}",
+                                    cause = e,
+                                )
+                            } else {
+                                RedirectResolutionResult.NetworkFailure(
+                                    reason = "Failed to resolve playback host: ${e.message ?: e::class.simpleName}",
+                                    cause = e,
+                                    isDnsFailure = true,
+                                )
+                            }
                         }
                         if (!isResolvedNativeTargetAllowed(resolved, request.allowPrivateLan, allowMulticastGroups = isMulticastScheme)) {
                             return RedirectResolutionResult.Blocked("Blocked playback URL resolving to restricted IP address")
@@ -432,10 +455,18 @@ internal object MpvStreamSecurity {
             val resolved = try {
                 httpClient.dns.lookup(currentUrl.host)
             } catch (e: IOException) {
-                return RedirectResolutionResult.Blocked(
-                    reason = "Failed to resolve playback host: ${e.message ?: e::class.simpleName}",
-                    cause = e,
-                )
+                return if (isPolicyBlockException(e)) {
+                    RedirectResolutionResult.Blocked(
+                        reason = "Blocked playback host: ${e.message ?: e::class.simpleName}",
+                        cause = e,
+                    )
+                } else {
+                    RedirectResolutionResult.NetworkFailure(
+                        reason = "Failed to resolve playback host: ${e.message ?: e::class.simpleName}",
+                        cause = e,
+                        isDnsFailure = true,
+                    )
+                }
             }
             if (resolved.isEmpty() ||
                 resolved.any { StreamUrlResolver.isBlockedSpecialAddress(it) || StreamUrlResolver.isEmbeddedIpv4Address(it) } ||
@@ -486,10 +517,18 @@ internal object MpvStreamSecurity {
                     response.code to response.header("Location")?.trim().orEmpty()
                 }
             } catch (e: IOException) {
-                return RedirectResolutionResult.Blocked(
-                    reason = "Failed to verify redirect policy for stream: ${e.message ?: e::class.simpleName}",
-                    cause = e,
-                )
+                return if (isPolicyBlockException(e)) {
+                    RedirectResolutionResult.Blocked(
+                        reason = "Failed to verify redirect policy for stream: ${e.message ?: e::class.simpleName}",
+                        cause = e,
+                    )
+                } else {
+                    RedirectResolutionResult.NetworkFailure(
+                        reason = "Failed to verify redirect policy for stream: ${e.message ?: e::class.simpleName}",
+                        cause = e,
+                        isDnsFailure = e is java.net.UnknownHostException,
+                    )
+                }
             }
 
             if (code !in REDIRECT_CODES || location.isEmpty()) {

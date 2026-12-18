@@ -650,6 +650,9 @@ internal fun PlayerBottomOsdBar(
     onRememberFocusTarget: (FocusRequester) -> Unit,
     onSeekTo: (Long) -> Unit,
     onSeekRelative: (Long, String?) -> Unit,
+    coalescedSeekTargetMs: Long? = null,
+    onCoalescedSeekStep: ((deltaMs: Long, isRepeat: Boolean) -> Unit)? = null,
+    onCoalescedSeekFlush: (() -> Unit)? = null,
     onJumpToLive: () -> Unit,
     onStartOver: () -> Unit,
     onOpenGoBackTo: () -> Unit,
@@ -727,6 +730,9 @@ internal fun PlayerBottomOsdBar(
             onSeekTo = onSeekTo,
             onSeekRelative = { deltaMs, label -> onSeekRelative(deltaMs, label) },
             onInteraction = onBumpOsdTimer,
+            coalescedSeekTargetMs = coalescedSeekTargetMs,
+            onCoalescedSeekStep = onCoalescedSeekStep,
+            onCoalescedSeekFlush = onCoalescedSeekFlush,
         )
 
         // UI-P1-12: Consolidated primary Bottom OSD actions (transport cluster | tools cluster) + bidirectional scroll fades.

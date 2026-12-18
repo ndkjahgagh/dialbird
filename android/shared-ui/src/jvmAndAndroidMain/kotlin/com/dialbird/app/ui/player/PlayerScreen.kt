@@ -563,6 +563,61 @@ fun PlayerScreen(
                 showExternalWarningDialog = true
             }
         }
+        val seekCoalescer = remember(playbackSessionKey) { CoalescedSeekController() }
+        var coalescedSeekTargetMs by remember(playbackSessionKey) { mutableStateOf<Long?>(null) }
+        var coalescedSeekJob by remember(playbackSessionKey) { mutableStateOf<Job?>(null) }
+
+        fun flushCoalescedSeek() {
+            coalescedSeekJob?.cancel()
+            coalescedSeekJob = null
+            if (!seekCoalescer.isActive) {
+                coalescedSeekTargetMs = null
+                return
+            }
+            val wasLiveTimeshift = seekCoalescer.isLiveTimeshift
+            if (wasLiveTimeshift) {
+                val delta = seekCoalescer.consumeCommitDelta()
+                coalescedSeekTargetMs = null
+                if (delta != null) {
+                    markSubtitleSeekDiscontinuity()
+                    viewModel.seekRelativeSinglePlayer(delta)
+                }
+            } else {
+                val target = seekCoalescer.consumeCommitTarget()
+                coalescedSeekTargetMs = null
+                if (target != null) {
+                    markSubtitleSeekDiscontinuity()
+                    viewModel.seekToSinglePlayer(target)
+                }
+            }
+        }
+
+        fun stepCoalescedSeek(deltaMs: Long, isRepeat: Boolean) {
+            bumpOsdTimer()
+            val isLiveTimeshift = sp.isLiveStream
+            val previewTarget = seekCoalescer.step(
+                currentPosMs = progressState.positionMs,
+                durationMs = progressState.durationMs,
+                deltaMs = deltaMs,
+                isLiveTimeshift = isLiveTimeshift,
+            )
+            coalescedSeekTargetMs = if (isLiveTimeshift) null else previewTarget
+            coalescedSeekJob?.cancel()
+            val delayMs = if (isRepeat) 240L else 420L
+            coalescedSeekJob = scope.launch {
+                delay(delayMs)
+                flushCoalescedSeek()
+            }
+        }
+
+        DisposableEffect(playbackSessionKey) {
+            onDispose {
+                coalescedSeekJob?.cancel()
+                coalescedSeekJob = null
+                seekCoalescer.cancel()
+            }
+        }
+
         val hasPreviousChannel = remember(state.recentChannelIds, sp.activeChannelId) {
             state.recentChannelIds.any { it != sp.activeChannelId }
         }
@@ -945,6 +1000,13 @@ fun PlayerScreen(
                         return@onPreviewKeyEvent true
                     }
 
+                    if (isUp && (ev.isMediaFastForwardKey() || ev.isMediaRewindKey())) {
+                        if (seekCoalescer.isActive) {
+                            flushCoalescedSeek()
+                            return@onPreviewKeyEvent true
+                        }
+                    }
+
                     if (isDown) {
                         bumpOsdTimer()
 
@@ -971,16 +1033,14 @@ fun PlayerScreen(
                             }
                             ev.isMediaFastForwardKey() -> {
                                 if (!sp.isLiveStream || (state.liveTimeshiftSec > 0 && sp.isSeekable)) {
-                                    markSubtitleSeekDiscontinuity()
-                                    viewModel.seekRelativeSinglePlayer(15_000L)
+                                    stepCoalescedSeek(15_000L, isRepeat = repeatCount > 0)
                                     showOsd = true
                                     return@onPreviewKeyEvent true
                                 }
                             }
                             ev.isMediaRewindKey() -> {
                                 if (!sp.isLiveStream || (state.liveTimeshiftSec > 0 && sp.isSeekable)) {
-                                    markSubtitleSeekDiscontinuity()
-                                    viewModel.seekRelativeSinglePlayer(-15_000L)
+                                    stepCoalescedSeek(-15_000L, isRepeat = repeatCount > 0)
                                     showOsd = true
                                     return@onPreviewKeyEvent true
                                 }
@@ -1539,6 +1599,7 @@ fun PlayerScreen(
 
                     PlayerSkipSegmentHost(
                         sp = sp,
+                        jellyfinSkipMode = state.jellyfinSkipMode,
                         progressState = progressState,
                         viewModel = viewModel,
                         touchLocked = touchLocked,
@@ -1782,6 +1843,9 @@ fun PlayerScreen(
                             lastTapSeekLabel = label
                         }
                     },
+                    coalescedSeekTargetMs = coalescedSeekTargetMs,
+                    onCoalescedSeekStep = ::stepCoalescedSeek,
+                    onCoalescedSeekFlush = ::flushCoalescedSeek,
                     onJumpToLive = {
                         bumpOsdTimer()
                         markSubtitleSeekDiscontinuity()
@@ -2111,7 +2175,7 @@ private fun PlayerProgressPollerLeaf(
     val needsProgressPolling = (
         showOsd ||
             isTabletopMode ||
-            (sp.supportsSkipSegments && sp.activeMediaSegments.isNotEmpty()) ||
+            shouldPollForSkipSegments(jellyfinSkipMode, sp.supportsSkipSegments, sp.activeMediaSegments.isNotEmpty()) ||
             positiveSubtitleDelayActive
         ) && (!sp.isLiveStream || liveTimeshiftSec > 0 || sp.isPaused)
 

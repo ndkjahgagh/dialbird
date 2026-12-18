@@ -179,6 +179,7 @@ internal fun IptvPlayerPool.ext_ensureAudioCapabilitiesReceiver() {
                 appContext,
                 { caps ->
                     DialbirdAudioCapabilities.invalidateDirectAudioProbeCache()
+                    DialbirdAudioCapabilities.prewarmDirectAudioCapabilitiesAsync(appContext, mediaAudioAttributes)
                     DeviceMediaCapabilities.invalidateDynamicCache()
                     val btActive = DialbirdAudioCapabilities.isBluetoothAudioOutputActive(appContext, mediaAudioAttributes)
                     val newSig = DeviceMediaCapabilities.buildAudioCapabilitiesSignature(
@@ -240,6 +241,7 @@ internal fun IptvPlayerPool.ext_cancelPendingAudioHotplug() {
 internal fun IptvPlayerPool.ext_onAudioDeviceTopologyChanged() {
     if (poolReleased) return
     DialbirdAudioCapabilities.invalidateDirectAudioProbeCache()
+    DialbirdAudioCapabilities.prewarmDirectAudioCapabilitiesAsync(appContext, mediaAudioAttributes)
     DeviceMediaCapabilities.invalidateDynamicCache()
     val btActive = DialbirdAudioCapabilities.isBluetoothAudioOutputActive(context, mediaAudioAttributes)
     val caps = runCatching { AudioCapabilities.getCapabilities(context, mediaAudioAttributes, null) }

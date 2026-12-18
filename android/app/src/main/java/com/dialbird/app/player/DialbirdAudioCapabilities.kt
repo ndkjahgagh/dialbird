@@ -17,6 +17,7 @@ import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioSink
 import com.dialbird.app.data.config.PlexAudioPassthroughCodec
+import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -80,8 +81,38 @@ object DialbirdAudioCapabilities {
 
     private val directAudioProbeCache = ConcurrentHashMap<DirectAudioProbeKey, DirectAudioProbeResult>()
 
+    internal val mediaMovieAudioAttributes: AudioAttributes = AudioAttributes.Builder()
+        .setUsage(C.USAGE_MEDIA)
+        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+        .build()
+
+    private val prewarmScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO,
+    )
+
+    @Volatile
+    internal var isMainThreadChecker: () -> Boolean = {
+        runCatching { android.os.Looper.myLooper() == android.os.Looper.getMainLooper() }.getOrDefault(false)
+    }
+
     fun invalidateDirectAudioProbeCache() {
         directAudioProbeCache.clear()
+    }
+
+    fun prewarmDirectAudioCapabilitiesAsync(
+        context: Context,
+        audioAttributes: AudioAttributes = mediaMovieAudioAttributes,
+    ) {
+        val appCtx = context.applicationContext
+        prewarmScope.launch {
+            runCatching {
+                probeDirectAudioCapabilities(
+                    context = appCtx,
+                    audioAttributes = audioAttributes,
+                    verifyAudioTrackProbe = true,
+                )
+            }
+        }
     }
 
     private val iamfEncodingsLazy: IntArray by lazy { resolveIamfEncodingsReflection() }
@@ -217,6 +248,15 @@ object DialbirdAudioCapabilities {
             verifyAudioTrackProbe = verifyAudioTrackProbe,
         )
         directAudioProbeCache[cacheKey]?.let { return it }
+        // M207: Never run synchronous AudioTrack create/release verification probes on the Main thread.
+        // Return the fast non-blocking profile query immediately and warm the verified cache off-Main.
+        val deferAudioTrackVerify = verifyAudioTrackProbe && isMainThreadChecker()
+        if (deferAudioTrackVerify) {
+            prewarmDirectAudioCapabilitiesAsync(appCtx, audioAttributes)
+            val fastKey = cacheKey.copy(verifyAudioTrackProbe = false)
+            directAudioProbeCache[fastKey]?.let { return it }
+        }
+        val effectiveVerify = verifyAudioTrackProbe && !deferAudioTrackVerify
         val androidAttrs = audioAttributes.audioAttributesV21.audioAttributes
         val encodings = LinkedHashSet<Int>()
         var maxChannels = 2
@@ -231,7 +271,7 @@ object DialbirdAudioCapabilities {
                     val chMasks = profile.channelMasks
                     val profileChannels = chMasks.maxOfOrNull { Integer.bitCount(it) }?.coerceAtLeast(2) ?: 2
                     val probeMask = chMasks.firstOrNull() ?: defaultChannelMaskForEncoding(fmt)
-                    if (!verifyAudioTrackProbe || isLinearPcmPlatformEncoding(fmt) ||
+                    if (!effectiveVerify || isLinearPcmPlatformEncoding(fmt) ||
                         probeAudioTrackVerification(fmt, 48_000, probeMask, androidAttrs)
                     ) {
                         encodings.add(fmt)
@@ -253,7 +293,7 @@ object DialbirdAudioCapabilities {
                 val directSupported = runCatching {
                     AudioTrack.isDirectPlaybackSupported(format, androidAttrs)
                 }.getOrDefault(false)
-                if (directSupported && (!verifyAudioTrackProbe || probeAudioTrackVerification(enc, 48_000, chMask, androidAttrs))) {
+                if (directSupported && (!effectiveVerify || probeAudioTrackVerification(enc, 48_000, chMask, androidAttrs))) {
                     encodings.add(enc)
                     maxChannels = maxOf(maxChannels, Integer.bitCount(chMask))
                 }
@@ -265,7 +305,8 @@ object DialbirdAudioCapabilities {
             maxChannelCount = maxChannels.coerceAtLeast(2),
             bluetoothAudioActive = false,
         )
-        directAudioProbeCache[cacheKey] = result
+        val storeKey = if (deferAudioTrackVerify) cacheKey.copy(verifyAudioTrackProbe = false) else cacheKey
+        directAudioProbeCache[storeKey] = result
         return result
     }
 

@@ -233,6 +233,7 @@ internal class SlicedUiStateHolder(initial: MainUiState) {
             a.dohProvider != b.dohProvider ||
             a.introDbEnabled != b.introDbEnabled ||
             a.jellyfinSkipMode != b.jellyfinSkipMode ||
+            a.offlineMaxStorageGb != b.offlineMaxStorageGb ||
             a.doviProfile7Mode != b.doviProfile7Mode ||
             a.pgsHdrBrightnessPercent != b.pgsHdrBrightnessPercent ||
             a.useLibassForAss != b.useLibassForAss ||

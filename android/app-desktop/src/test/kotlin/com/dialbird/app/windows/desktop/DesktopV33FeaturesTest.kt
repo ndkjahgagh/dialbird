@@ -144,6 +144,17 @@ class DesktopV33FeaturesTest {
             assertTrue(outsideFile.exists())
             assertTrue(host.deleteLocalFile(insideFile.absolutePath))
             assertFalse(insideFile.exists())
+
+            val cappedHost = DesktopVodDownloadPlatformHost(
+                downloadsDir = downloadsDir,
+                maxOfflineStorageBytesProvider = { 10L * 1024L * 1024L * 1024L },
+            )
+            assertEquals(10L * 1024L * 1024L * 1024L, cappedHost.maxOfflineStorageBytes())
+            val clampedHost = DesktopVodDownloadPlatformHost(
+                downloadsDir = downloadsDir,
+                maxOfflineStorageBytesProvider = { -5L },
+            )
+            assertEquals(0L, clampedHost.maxOfflineStorageBytes())
         } finally {
             tempRoot.deleteRecursively()
         }

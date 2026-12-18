@@ -82,11 +82,37 @@ class PeriodicSyncWorker(
             runCatching { cancel(applicationContext) }
             return Result.success()
         }
-        // Defer background EPG/playlist sync while local video or Cast playback is active (or just stopped).
-        if (com.dialbird.app.data.sync.PlaybackActivityGate.isPlaybackActiveOrRecent() && runAttemptCount < 3) {
-            return Result.retry()
-        }
         val db = DialbirdDatabase.getInstance(applicationContext)
+        // M203: Defer background EPG/playlist sync while local video/Cast playback OR an active local
+        // recording is running, using a delayed OneTimeWorkRequest instead of burning WorkManager retries.
+        val isPlaybackBusy = com.dialbird.app.data.sync.PlaybackActivityGate.isPlaybackActiveOrRecent()
+        val hasActiveLocalRecording = runSuspendCatching {
+            withContext(Dispatchers.IO) {
+                db.recordingDao().getAll().any {
+                    it.status == com.dialbird.app.recording.Recording.ACTIVE &&
+                        it.sourceId != com.dialbird.app.recording.Recording.NAS_SHARED_SOURCE_ID
+                }
+            }
+        }.getOrDefault(false)
+        val nowMs = System.currentTimeMillis()
+        val deferCount = prefs.getInt(PREF_BG_SYNC_DEFER_COUNT, 0)
+        val firstDeferredAtMs = prefs.getLong(PREF_BG_SYNC_DEFER_SINCE_MS, 0L)
+        if (shouldDeferBackgroundSync(isPlaybackBusy, hasActiveLocalRecording, deferCount, firstDeferredAtMs, nowMs)) {
+            val nextCount = deferCount + 1
+            val nextSince = if (firstDeferredAtMs > 0L) firstDeferredAtMs else nowMs
+            prefs.edit()
+                .putInt(PREF_BG_SYNC_DEFER_COUNT, nextCount)
+                .putLong(PREF_BG_SYNC_DEFER_SINCE_MS, nextSince)
+                .apply()
+            enqueueDeferredSync(applicationContext, allowMetered = prefs.getBoolean("sync_on_metered", false))
+            return Result.success()
+        }
+        if (deferCount > 0 || firstDeferredAtMs > 0L) {
+            prefs.edit()
+                .remove(PREF_BG_SYNC_DEFER_COUNT)
+                .remove(PREF_BG_SYNC_DEFER_SINCE_MS)
+                .apply()
+        }
         val creds = CredentialStore.getInstance(applicationContext)
         val plexCfg = runCatching { creds.getPlexConfig() }.getOrDefault(PlexConfig())
 
@@ -512,7 +538,43 @@ class PeriodicSyncWorker(
 
     companion object {
         private const val WORK_NAME = "dialbird_periodic_sync"
+        private const val WORK_NAME_DEFERRED = "dialbird_periodic_sync_deferred"
+        internal const val PREF_BG_SYNC_DEFER_COUNT = "bg_sync_defer_count"
+        internal const val PREF_BG_SYNC_DEFER_SINCE_MS = "bg_sync_defer_since_ms"
+        internal const val MAX_BG_SYNC_DEFERRALS = 8
+        internal const val MAX_BG_SYNC_DEFER_WINDOW_MS = 2L * 60L * 60L * 1_000L
+        internal const val DEFERRED_SYNC_DELAY_MINUTES = 15L
+        internal const val RETRY_BACKOFF_MINUTES = 5L
         private const val CHANNEL_PAGE_SIZE = 250
+
+        internal fun shouldDeferBackgroundSync(
+            isPlaybackActiveOrRecent: Boolean,
+            hasActiveLocalRecording: Boolean,
+            deferCount: Int,
+            firstDeferredAtMs: Long,
+            nowMs: Long,
+        ): Boolean {
+            if (!isPlaybackActiveOrRecent && !hasActiveLocalRecording) return false
+            if (deferCount >= MAX_BG_SYNC_DEFERRALS) return false
+            if (firstDeferredAtMs > 0L && (nowMs - firstDeferredAtMs) >= MAX_BG_SYNC_DEFER_WINDOW_MS) return false
+            return true
+        }
+
+        internal fun enqueueDeferredSync(context: Context, allowMetered: Boolean) {
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(if (allowMetered) NetworkType.CONNECTED else NetworkType.UNMETERED)
+                .build()
+            val deferredReq = androidx.work.OneTimeWorkRequestBuilder<PeriodicSyncWorker>()
+                .setInitialDelay(DEFERRED_SYNC_DELAY_MINUTES, TimeUnit.MINUTES)
+                .setConstraints(constraints)
+                .setBackoffCriteria(androidx.work.BackoffPolicy.EXPONENTIAL, RETRY_BACKOFF_MINUTES, TimeUnit.MINUTES)
+                .build()
+            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                WORK_NAME_DEFERRED,
+                androidx.work.ExistingWorkPolicy.REPLACE,
+                deferredReq,
+            )
+        }
         private val workerJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
         const val PREF_BG_SYNC_ENABLED = "bg_sync_enabled"
         const val PREF_BG_SYNC_SCOPE = "bg_sync_scope"
@@ -607,7 +669,9 @@ class PeriodicSyncWorker(
         }
 
         fun cancel(context: Context) {
-            WorkManager.getInstance(context.applicationContext).cancelUniqueWork(WORK_NAME)
+            val wm = WorkManager.getInstance(context.applicationContext)
+            wm.cancelUniqueWork(WORK_NAME)
+            wm.cancelUniqueWork(WORK_NAME_DEFERRED)
         }
 
         fun schedule(
@@ -630,6 +694,7 @@ class PeriodicSyncWorker(
                 .build()
             val req = PeriodicWorkRequestBuilder<PeriodicSyncWorker>(hours, TimeUnit.HOURS)
                 .setConstraints(constraints)
+                .setBackoffCriteria(androidx.work.BackoffPolicy.EXPONENTIAL, RETRY_BACKOFF_MINUTES, TimeUnit.MINUTES)
                 .build()
             WorkManager.getInstance(appCtx).enqueueUniquePeriodicWork(
                 WORK_NAME,

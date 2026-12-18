@@ -368,7 +368,8 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
                     }
                 }
             }
-            val activeThemeTz = remember(useDeviceTz, manualTz) {
+            val tzRev = com.dialbird.app.ui.theme.SystemTimeZoneRevision.current
+            val activeThemeTz = remember(useDeviceTz, manualTz, tzRev) {
                 com.dialbird.app.ui.theme.resolveDisplayTimeZone(useDeviceTz, manualTz)
             }
             val activePalette by remember(themeMode, systemDark, activeThemeTz, themeLightStartMin, themeDarkStartMin) {
@@ -497,8 +498,35 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
         deepLinkRouter.handleIncomingIntent(intent, isNewIntent = true)
     }
 
+    private var lastKnownTimeZoneId: String = java.util.TimeZone.getDefault().id
+    private var timeZoneReceiverRegistered: Boolean = false
+    private val timeZoneChangeReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_TIMEZONE_CHANGED) {
+                syncSystemTimeZoneRevision()
+            }
+        }
+    }
+
+    private fun syncSystemTimeZoneRevision(force: Boolean = false) {
+        val currentId = java.util.TimeZone.getDefault().id
+        if (force || currentId != lastKnownTimeZoneId) {
+            lastKnownTimeZoneId = currentId
+            com.dialbird.app.ui.theme.SystemTimeZoneRevision.bump()
+        }
+    }
+
     override fun onStart() {
         super.onStart()
+        if (!timeZoneReceiverRegistered) {
+            androidx.core.content.ContextCompat.registerReceiver(
+                this,
+                timeZoneChangeReceiver,
+                android.content.IntentFilter(Intent.ACTION_TIMEZONE_CHANGED),
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            timeZoneReceiverRegistered = true
+        }
         afrController.registerDisplayListener()
         thermalMonitor.register()
         pipController.onStart()
@@ -508,6 +536,7 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
 
     override fun onResume() {
         super.onResume()
+        syncSystemTimeZoneRevision()
         isActivityResumedState.value = true
         hasWindowFocusState.value = window?.decorView?.hasWindowFocus() ?: true
         motionEnabledState.value = readMotionEnabled()
@@ -535,6 +564,10 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
     }
 
     override fun onStop() {
+        if (timeZoneReceiverRegistered) {
+            runCatching { unregisterReceiver(timeZoneChangeReceiver) }
+            timeZoneReceiverRegistered = false
+        }
         thermalMonitor.unregister()
         afrController.unregisterDisplayListener()
         pipController.onStop()

@@ -71,12 +71,16 @@ class SmbMedia3DataSource(
     private val relativePath: String? = null,
     private val expectedTargetId: String? = null,
     private val isGrowingProvider: () -> Boolean = { false },
+    readAheadBytes: Int = SmbReadAheadBuffer.DEFAULT_READ_AHEAD_BYTES,
+    private val sessionOpener: ((SmbDvrConfig, String) -> SmbReadSession)? = null,
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     constructor(config: SmbDvrConfig, relativePath: String) : this({ config }, relativePath)
 
+    private val readAhead = SmbReadAheadBuffer(readAheadBytes)
     private var currentUri: Uri? = null
     private var readHandle: SmbRecordingStorageBase.ReadHandle? = null
+    private var customSession: SmbReadSession? = null
     private var currentOffset: Long = 0L
     private var bytesRemaining: Long = 0L
     private var opened: Boolean = false
@@ -87,6 +91,7 @@ class SmbMedia3DataSource(
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
         closedFlag = false
+        readAhead.reset()
         currentUri = dataSpec.uri
         val targetPath = relativePath?.takeIf { it.isNotBlank() }
             ?: SmbRecordingStorage.parseSmbRelativePath(dataSpec.uri)
@@ -101,13 +106,25 @@ class SmbMedia3DataSource(
         if (isRunningOnAndroidMainThread()) {
             throw IOException("SMB I/O must not run on the main thread")
         }
-        val handle = SmbRecordingStorage.openReadSession(cfg, targetPath)
-        val fileLen = handle.fileLength
-        if (dataSpec.position < 0L || (fileLen >= 0L && dataSpec.position > fileLen)) {
-            handle.close()
-            throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+        val fileLen = if (sessionOpener != null) {
+            val session = sessionOpener.invoke(cfg, targetPath)
+            val len = session.fileLength
+            if (dataSpec.position < 0L || (len >= 0L && dataSpec.position > len)) {
+                session.close()
+                throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+            }
+            customSession = session
+            len
+        } else {
+            val handle = SmbRecordingStorage.openReadSession(cfg, targetPath)
+            val len = handle.fileLength
+            if (dataSpec.position < 0L || (len >= 0L && dataSpec.position > len)) {
+                handle.close()
+                throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+            }
+            readHandle = handle
+            len
         }
-        readHandle = handle
         currentOffset = dataSpec.position
         openedGrowing = isGrowingProvider() && dataSpec.length == C.LENGTH_UNSET.toLong()
         bytesRemaining = when {
@@ -126,7 +143,9 @@ class SmbMedia3DataSource(
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
         if (bytesRemaining == 0L || closedFlag) return C.RESULT_END_OF_INPUT
-        val handle = readHandle ?: throw IOException("SMB data source is not open")
+        val handle = readHandle
+        val custom = customSession
+        if (handle == null && custom == null) throw IOException("SMB data source is not open")
         var stallWaitedMs = 0L
         while (!closedFlag) {
             val toRead = if (bytesRemaining == C.LENGTH_UNSET.toLong()) {
@@ -134,18 +153,40 @@ class SmbMedia3DataSource(
             } else {
                 minOf(length.toLong(), bytesRemaining).toInt()
             }
-            val bytesRead = try {
-                handle.file.read(buffer, currentOffset, offset, toRead)
-            } catch (e: SMBApiException) {
-                if (e.status == NtStatus.STATUS_END_OF_FILE) {
-                    0
-                } else {
+            val maxFetch = if (bytesRemaining == C.LENGTH_UNSET.toLong()) {
+                readAhead.capacityBytes
+            } else {
+                minOf(bytesRemaining, readAhead.capacityBytes.toLong()).toInt().coerceAtLeast(1)
+            }
+            // P02: Serve sequential TS/MP4 reads through 1 MiB SmbReadAheadBuffer; for growing recordings,
+            // accept short refills immediately without blocking for a full buffer fill.
+            val bytesRead = readAhead.read(
+                fileOffset = currentOffset,
+                dst = buffer,
+                dstOffset = offset,
+                length = toRead,
+                refillToCapacity = true,
+                maxFetchBytes = maxFetch,
+                allowShortFill = openedGrowing,
+            ) { srcOffset, target, targetOffset, maxLen ->
+                try {
+                    val n = if (custom != null) {
+                        custom.readAt(srcOffset, target, targetOffset, maxLen)
+                    } else {
+                        handle!!.file.read(target, srcOffset, targetOffset, maxLen)
+                    }
+                    if (n <= 0) -1 else n
+                } catch (e: SMBApiException) {
+                    if (e.status == NtStatus.STATUS_END_OF_FILE) {
+                        -1
+                    } else {
+                        throw IOException("SMB read error", e)
+                    }
+                } catch (e: Exception) {
+                    if (closedFlag) return@read -1
+                    if (e is IOException) throw e
                     throw IOException("SMB read error", e)
                 }
-            } catch (e: Exception) {
-                if (closedFlag) return C.RESULT_END_OF_INPUT
-                if (e is IOException) throw e
-                throw IOException("SMB read error", e)
             }
             if (bytesRead > 0) {
                 currentOffset += bytesRead.toLong()
@@ -170,10 +211,14 @@ class SmbMedia3DataSource(
     override fun close() {
         closedFlag = true
         synchronized(waitLock) { waitLock.notifyAll() }
+        readAhead.reset()
         currentUri = null
         val handle = readHandle
         readHandle = null
         runCatching { handle?.close() }
+        val custom = customSession
+        customSession = null
+        runCatching { custom?.close() }
         if (opened) {
             opened = false
             transferEnded()

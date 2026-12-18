@@ -442,7 +442,10 @@ internal class DesktopAppServices(
                 jellyfinSecretStore = creds,
                 tmdbSecretStore = creds,
                 userSyncSecretStore = creds,
-                vodDownloadPlatform = DesktopVodDownloadPlatformHost(paths.downloadsDir),
+                vodDownloadPlatform = DesktopVodDownloadPlatformHost(
+                    downloadsDir = paths.downloadsDir,
+                    maxOfflineStorageBytesProvider = { DialbirdStore.readStoredOfflineMaxStorageBytes(prefs) },
+                ),
                 plexSecretStore = plexSecretStore,
                 plexPlatform = plexPlatform,
                 dbProvider = ::getDb,

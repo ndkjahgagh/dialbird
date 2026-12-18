@@ -104,6 +104,11 @@ object DeviceMediaCapabilities {
                 MultiViewBudgetPolicy.probeRecommendedDecoderCap(appCtx)
                 DialbirdAudioCapabilities.probeDirectAudioCapabilities(
                     context = appCtx,
+                    audioAttributes = DialbirdAudioCapabilities.mediaMovieAudioAttributes,
+                    verifyAudioTrackProbe = true,
+                )
+                DialbirdAudioCapabilities.probeDirectAudioCapabilities(
+                    context = appCtx,
                     verifyAudioTrackProbe = true,
                 )
             }

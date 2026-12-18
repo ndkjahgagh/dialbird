@@ -501,6 +501,7 @@ class DialbirdStore(
                 jellyfinSkipMode = prefs.getString("jellyfin_skip_mode", null)?.let { raw ->
                     JellyfinSkipSegmentMode.entries.firstOrNull { it.name.equals(raw, ignoreCase = true) }
                 } ?: JellyfinSkipSegmentMode.PROMPT,
+                offlineMaxStorageGb = readStoredOfflineMaxStorageGb(prefs),
                 speedTest = SpeedTestUiState(
                     lastResult = initialSpeedHistory.firstOrNull(),
                     history = initialSpeedHistory,
@@ -2182,6 +2183,19 @@ class DialbirdStore(
     fun setDohSettings(enabled: Boolean, provider: DohProvider) = uxPersonalization.setDohSettings(enabled, provider)
     fun setDohSettings(enabled: Boolean, providerId: String) = uxPersonalization.setDohSettings(enabled, providerId)
     fun setIntroDbEnabled(enabled: Boolean) = uxPersonalization.setIntroDbEnabled(enabled)
+
+    fun setOfflineMaxStorageGb(gb: Int) {
+        if (uiStateHolder.value.isMutationRestricted) {
+            showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+            return
+        }
+        val clamped = gb.coerceIn(0, 1024)
+        prefs.edit(commit = false) {
+            putInt(PREF_OFFLINE_MAX_STORAGE_GB, clamped)
+            remove(PREF_OFFLINE_MAX_STORAGE_BYTES)
+        }
+        uiStateHolder.update { it.copy(offlineMaxStorageGb = clamped) }
+    }
     fun runCatchupDiagnostics(channel: ChannelEntity) = uxPersonalization.runCatchupDiagnostics(channel)
     fun dismissCatchupDiagnostics() = uxPersonalization.dismissCatchupDiagnostics()
     fun runNetworkSpeedTest(targetUrl: String? = null, targetLabel: String? = null): Job =
@@ -2347,6 +2361,23 @@ class DialbirdStore(
         uxPersonalization.openUnifiedContinueWatchingItem(item, startOver)
 
     companion object {
+        internal const val PREF_OFFLINE_MAX_STORAGE_GB = "plex_offline_max_storage_gb"
+        internal const val PREF_OFFLINE_MAX_STORAGE_BYTES = "plex_offline_max_storage_bytes"
+
+        fun readStoredOfflineMaxStorageGb(prefs: PreferencesStore): Int {
+            val gb = prefs.getInt(PREF_OFFLINE_MAX_STORAGE_GB, 0)
+            if (gb > 0) return gb.coerceIn(0, 1024)
+            val explicitBytes = prefs.getLong(PREF_OFFLINE_MAX_STORAGE_BYTES, 0L)
+            if (explicitBytes <= 0L) return 0
+            return (explicitBytes / (1024L * 1024L * 1024L)).toInt().coerceIn(0, 1024)
+        }
+
+        fun readStoredOfflineMaxStorageBytes(prefs: PreferencesStore): Long {
+            val explicitBytes = prefs.getLong(PREF_OFFLINE_MAX_STORAGE_BYTES, 0L)
+            if (explicitBytes > 0L) return explicitBytes
+            val gb = prefs.getInt(PREF_OFFLINE_MAX_STORAGE_GB, 0)
+            return if (gb > 0) gb.toLong() * 1024L * 1024L * 1024L else 0L
+        }
 
         fun resolveEnabledSection(
             requested: NavSection,

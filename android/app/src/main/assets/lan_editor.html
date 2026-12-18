@@ -270,8 +270,8 @@ async function api(path,method,body){
   return d;
 }
 async function postChunks(path,patches,onChunkCommitted){
-  for(var i=0;i<patches.length;i+=250){
-    var end=Math.min(i+250,patches.length);
+  for(var i=0;i<patches.length;i+=2500){
+    var end=Math.min(i+2500,patches.length);
     await api(path,'POST',{patches:patches.slice(i,end)});
     if(onChunkCommitted)onChunkCommitted(i,end);
   }

@@ -960,6 +960,7 @@ class WindowsLanPlatform(
  */
 class DesktopVodDownloadPlatformHost(
     private val downloadsDir: File,
+    private val maxOfflineStorageBytesProvider: () -> Long = { 0L },
 ) : VodDownloadPlatformHost {
     override fun downloadsDirPath(): String {
         if (!downloadsDir.exists()) {
@@ -967,6 +968,8 @@ class DesktopVodDownloadPlatformHost(
         }
         return downloadsDir.absolutePath
     }
+
+    override fun maxOfflineStorageBytes(): Long = maxOfflineStorageBytesProvider().coerceAtLeast(0L)
 
     override fun deleteLocalFile(path: String): Boolean {
         val trimmed = path.trim()

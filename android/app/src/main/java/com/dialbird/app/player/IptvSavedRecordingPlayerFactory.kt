@@ -235,8 +235,22 @@ internal fun IptvPlayerPool.ext_createSavedRecordingPlayer(
         passthroughActive = routingPlan.bitstreamPassthroughActive,
         stereoDownmix = routingPlan.poolDownmix,
     )
+    // M211: Use RAM-tiered DynamicAdaptiveLoadControl and register with pool memory-pressure shedding.
+    val bufferPolicy = DynamicAdaptiveLoadControl.computePolicy(
+        isMultiView = false,
+        multiViewTileCount = 1,
+        isLiveContent = false,
+        liveBufferProfile = config.liveBufferProfile,
+        effectiveLiveBackBufferMs = 0,
+        forwardCapBytes = DeviceProfile.media3ForwardBufferCapBytes(context),
+        backCapBytes = DeviceProfile.media3BackBufferCapBytes(context),
+        totalMemBytes = DynamicAdaptiveLoadControl.queryDeviceTotalMemBytes(context),
+    )
+    val loadControl = DynamicAdaptiveLoadControl(bufferPolicy)
+    registerExternalLoadControl(loadControl)
     return ExoPlayer.Builder(context, renderersFactory)
         .setTrackSelector(trackSelector)
+        .setLoadControl(loadControl)
         .setAudioAttributes(slotAttrs, true)
         .setWakeMode(C.WAKE_MODE_NETWORK)
         .setUsePlatformDiagnostics(false)

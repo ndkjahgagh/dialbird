@@ -1016,6 +1016,17 @@ class RecordingService : Service() {
                                 transitionStatus = { dao.transitionWithCode(id, Recording.ACTIVE, status, finalDetail, finalCode) },
                                 requireExternalPathPersisted = playable && (!persistSmbPath.isNullOrBlank() || !persistSafUri.isNullOrBlank()),
                             )
+                            if (finalStateCommitted && RecordingScheduler.shouldNotifyRecordingOutcome(status, finalCode)) {
+                                runCatching {
+                                    RecordingScheduler.notifyRecordingOutcome(
+                                        context = applicationContext,
+                                        item = effectiveItem,
+                                        finalStatus = status,
+                                        reason = finalDetail,
+                                        detailCode = finalCode,
+                                    )
+                                }
+                            }
                             if (finalStateCommitted && !persistSmbPath.isNullOrBlank() && effectiveItem.matchesSmbConfig(smbConfigSnapshot)) {
                                 // Never publish split SMB+internal recordings (fallback OR process-restart split) to peer TVs.
                                 val splitWithInternalFallback = hasInternalMedia

@@ -361,6 +361,6 @@ class LanPlaylistEditorHandler internal constructor(
         const val MAX_PROBE_CHANNELS = 25
         const val PROBE_CONCURRENCY = 5
         const val PROBE_TIMEOUT_MS = 5_000L
-        private const val MAX_PATCH_BATCH = 250
+        private const val MAX_PATCH_BATCH = 5_000
     }
 }

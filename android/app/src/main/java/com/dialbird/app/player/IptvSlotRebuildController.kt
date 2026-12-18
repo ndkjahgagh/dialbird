@@ -216,6 +216,8 @@ internal fun IptvPlayerPool.ext_rebuildAndReplay(
         ) {
             return@post
         }
+        val savedResolutionTier = slot.currentResolutionTier
+        val savedHfrDropBursts = slot.hfrDropBurstCount
         val rebuilt = getOrCreateSlot(
             slotIndex = slotIndex,
             isMultiView = isMultiView,
@@ -225,6 +227,19 @@ internal fun IptvPlayerPool.ext_rebuildAndReplay(
             isLiveContent = isLive,
         )
         applyLiveSettings(slotIndex, updatedConfig, savedAspect)
+        if (isMultiView) {
+            // M204: Restore Multi-View tile resolution/fps/bitrate/thermal caps and hero role after rebuild.
+            rebuilt.currentResolutionTier = savedResolutionTier
+            rebuilt.hfrDropBurstCount = savedHfrDropBursts
+            lastMultiViewLayoutParams?.let { snap ->
+                updateMultiViewTileVideoCaps(
+                    layout = snap.layout,
+                    focusedSlotIndex = snap.focusedSlotIndex,
+                    tileCount = snap.tileCount,
+                    smartScalingEnabled = snap.smartScalingEnabled,
+                )
+            }
+        }
         playStream(
             slot = rebuilt,
             channelId = channelId,

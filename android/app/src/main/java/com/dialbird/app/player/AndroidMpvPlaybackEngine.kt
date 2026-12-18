@@ -720,7 +720,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         runOnMain {
             val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return@runOnMain
             if (holder.isDisposedOrDestroying()) return@runOnMain
+            val prevConfig = holder.engineConfig
             val normalized = config.normalized()
+            val delta = computeLiveMpvConfigDelta(prevConfig, normalized)
             holder.engineConfig = normalized
             holder.aspectMode = aspectMode
             holder.audioGainPercent = normalized.clampedAudioGainPercent
@@ -728,11 +730,71 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             globalLoudnessMode = normalized.broadcastLoudnessMode
             val delayMs = normalized.audioSyncOffsetMs.coerceIn(-1000, 1000).toLong()
             holder.audioDelayMs = delayMs
-            applyAudioFiltersAndVolume(holder)
             applyAspectMode(holder)
             applyPictureControlsNativeAsync(holder)
             applyVideoFiltersNativeAsync(holder)
+            if (delta.audioRoutingChanged) {
+                val btActive = holder.bluetoothAudioActive
+                val spdif = buildAudioSpdifString(
+                    codecs = normalized.plexAudioPassthroughCodecs,
+                    forceTrueHd = normalized.forceTrueHdPassthrough,
+                    bluetoothAudioActive = btActive,
+                )
+                val targetStage = if (btActive ||
+                    normalized.audioOutputMode == AudioOutputMode.SOFTWARE_PCM ||
+                    normalized.stereoDownmix ||
+                    spdif.isEmpty()
+                ) {
+                    AudioPassthroughStage.LPCM_7_1_FALLBACK
+                } else {
+                    AudioPassthroughStage.IEC_CARRIER_8CH_192K
+                }
+                synchronized(holder.aoFallbackLock) {
+                    holder.aoReloadAttempts.set(0)
+                    holder.audioStage = targetStage
+                }
+                val (afChain, effectiveVol) = resolveAudioFiltersAndVolume(holder, targetStage)
+                holder.nativeExecutor.submit {
+                    runCatching {
+                        when (targetStage) {
+                            AudioPassthroughStage.IEC_CARRIER_8CH_192K -> {
+                                holder.mpv.setPropertyString("audio-spdif", spdif)
+                                holder.mpv.setPropertyString("audio-channels", "7.1,5.1,stereo")
+                                holder.mpv.setPropertyInt("audio-samplerate", 192_000)
+                            }
+                            AudioPassthroughStage.RAW_DIRECT_FORMAT -> {
+                                holder.mpv.setPropertyString("audio-spdif", spdif)
+                                holder.mpv.setPropertyString("audio-channels", "7.1,5.1,stereo")
+                                holder.mpv.setPropertyInt("audio-samplerate", 0)
+                            }
+                            AudioPassthroughStage.LPCM_7_1_FALLBACK -> {
+                                holder.mpv.setPropertyString("audio-spdif", "")
+                                holder.mpv.setPropertyInt("audio-samplerate", 0)
+                                holder.mpv.setPropertyString(
+                                    "audio-channels",
+                                    if (normalized.stereoDownmix || btActive) "stereo" else "7.1,5.1,stereo",
+                                )
+                                holder.mpv.setPropertyString("audio-format", "s24")
+                            }
+                        }
+                        holder.mpv.setPropertyString("af", afChain)
+                        holder.mpv.setPropertyInt("volume", effectiveVol)
+                        holder.mpv.command(arrayOf("ao-reload"))
+                    }
+                }
+            } else {
+                applyAudioFiltersAndVolume(holder)
+            }
             holder.nativeExecutor.submit {
+                if (delta.videoDecoderChanged) {
+                    val hwdecTarget = if (normalized.videoDecoderMode == VideoDecoderMode.SOFTWARE) "no" else "mediacodec-copy"
+                    runCatching { holder.mpv.setPropertyString("hwdec", hwdecTarget) }
+                }
+                if (delta.doviModeChanged) {
+                    val forceHdr10 = normalized.doviProfile7Mode == DoviProfile7Mode.FORCE_HDR10
+                    runCatching { holder.mpv.setPropertyString("target-colorspace-hint", if (forceHdr10) "no" else "yes") }
+                    runCatching { holder.mpv.setPropertyString("hdr-compute-peak", if (forceHdr10) "yes" else "auto") }
+                }
                 holder.mpv.setPropertyDouble("audio-delay", delayMs / 1000.0)
             }
             maybeApplySeamlessSurfaceFrameRate(holder)
@@ -2286,6 +2348,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         holder: MpvSlotHolder,
         errorCode: PlaybackErrorCode,
         message: String,
+        retryable: Boolean = false,
     ) {
         holder.openJob?.cancel()
         holder.openJob = null
@@ -2300,7 +2363,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             revokeSmbLoopbackRoute(proxyUrl)
         }
         holder.status = SlotPlaybackStatus.ERROR
-        holder.playWhenReady = false
+        if (!retryable) {
+            holder.playWhenReady = false
+        }
         holder.isBuffering = false
         holder.isPlaying = false
         holder.errorCode = errorCode
@@ -2314,7 +2379,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         listeners.forEach {
             it.onPlaybackStatusChanged(holder.slotId, SlotPlaybackStatus.ERROR)
             it.onSlotError(holder.slotId, errEvent)
-            it.onStreamUnavailable(holder.slotId, errorCode, message)
+            if (!retryable) {
+                it.onStreamUnavailable(holder.slotId, errorCode, message)
+            }
         }
     }
 
@@ -2768,6 +2835,14 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
 
                             val resolvedFinal = when (redirectResult) {
                                 is MpvStreamSecurity.RedirectResolutionResult.Success -> redirectResult.request
+                                is MpvStreamSecurity.RedirectResolutionResult.NetworkFailure -> {
+                                    // M230: Transient DNS/connect failures during redirect preflight are retryable
+                                    // network errors; keep playWhenReady intact and let SinglePlaybackRecoveryDelegate
+                                    // run backup DNS / feed failover instead of firing terminal onStreamUnavailable.
+                                    val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
+                                    failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg, retryable = true)
+                                    return@launch
+                                }
                                 is MpvStreamSecurity.RedirectResolutionResult.Blocked -> {
                                     val transportErr = redirectResult.cause?.let { CredentialTransportException.find(it) }
                                     val code = if (transportErr != null) {
@@ -3638,6 +3713,24 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             isLive: Boolean,
             memoryTier: DeviceMemoryTier,
         ): Int = MpvOptionsBuilder.cacheSecsForProfile(profile, isLive, memoryTier)
+
+        internal data class LiveMpvConfigDelta(
+            val videoDecoderChanged: Boolean,
+            val doviModeChanged: Boolean,
+            val audioRoutingChanged: Boolean,
+        )
+
+        internal fun computeLiveMpvConfigDelta(
+            prev: PlayerEngineConfig,
+            next: PlayerEngineConfig,
+        ): LiveMpvConfigDelta = LiveMpvConfigDelta(
+            videoDecoderChanged = prev.videoDecoderMode != next.videoDecoderMode,
+            doviModeChanged = prev.doviProfile7Mode != next.doviProfile7Mode,
+            audioRoutingChanged = prev.audioOutputMode != next.audioOutputMode ||
+                prev.stereoDownmix != next.stereoDownmix ||
+                prev.plexAudioPassthroughCodecs != next.plexAudioPassthroughCodecs ||
+                prev.forceTrueHdPassthrough != next.forceTrueHdPassthrough,
+        )
 
         internal fun parseHttpStatusFromMpvLog(text: String): Int? =
             MpvOptionsBuilder.parseHttpStatusFromMpvLog(text)

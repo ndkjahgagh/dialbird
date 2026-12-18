@@ -116,12 +116,20 @@ internal class LanEditorCoordinator(
                         check(!store.uiStateHolder.value.isMutationRestricted) { store.str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
                         val prefDao = store.db.channelPrefDao()
                         val favDao = store.db.favoriteDao()
+                        // P44: Batch-prefetch existing channel prefs in 900-ID chunks instead of N per-row getById queries.
+                        val prefetchedPrefs = HashMap<String, ChannelPrefEntity>(patches.size)
+                        val distinctPatchIds = patches.mapTo(LinkedHashSet(patches.size)) { it.channelId }.toList()
+                        for (idChunk in distinctPatchIds.chunked(900)) {
+                            for (row in prefDao.getByIds(idChunk)) {
+                                prefetchedPrefs[row.channelId] = row
+                            }
+                        }
                         val accumulatedPrefs = LinkedHashMap<String, ChannelPrefEntity>(patches.size)
                         val curFavIds = favDao.getAllIds(activeProfileId).toHashSet()
                         var favOrderNext = (favDao.getAll(activeProfileId).maxOfOrNull { it.sortOrder } ?: -1) + 1
                         for (p in patches) {
                             val existing = accumulatedPrefs[p.channelId]
-                                ?: prefDao.getById(p.channelId)
+                                ?: prefetchedPrefs[p.channelId]
                                 ?: ChannelPrefEntity(channelId = p.channelId)
                             val updatedTvg = p.customTvgId?.trim()?.take(160) ?: existing.customEpgTvgId
                             if (updatedTvg != existing.customEpgTvgId) epgTouched = true

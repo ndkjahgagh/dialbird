@@ -313,6 +313,58 @@ object RecordingScheduler {
         )
     }
 
+    internal fun shouldNotifyRecordingOutcome(finalStatus: String, detailCode: String?): Boolean {
+        if (detailCode == RecordingDetailCodes.STOPPED_BY_USER) return false
+        return finalStatus == Recording.FAILED || finalStatus == Recording.PARTIAL
+    }
+
+    internal fun notifyRecordingOutcome(
+        context: Context,
+        item: Recording,
+        finalStatus: String,
+        reason: String,
+        detailCode: String?,
+    ) {
+        if (!shouldNotifyRecordingOutcome(finalStatus, detailCode)) return
+        val localized = AppLocaleContext.wrap(context)
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        if (!manager.areNotificationsEnabled() || (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED)) return
+        manager.createNotificationChannel(
+            NotificationChannel(
+                RESUME_CHANNEL,
+                localized.getString(R.string.notif_interrupted_recordings_channel),
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ),
+        )
+        val open = PendingIntent.getActivity(
+            context,
+            item.id.hashCode(),
+            Intent(context, com.dialbird.app.MainActivity::class.java)
+                .setAction(RecordingService.OPEN_LIBRARY)
+                .putExtra(
+                    com.dialbird.app.reminder.ReminderAlarmReceiver.EXTRA_INTERNAL_TOKEN,
+                    com.dialbird.app.reminder.ReminderAlarmReceiver.internalIntentToken(context),
+                )
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val title = "$finalStatus · ${item.title.ifBlank { item.channelTitle }}"
+        val body = reason.ifBlank { localized.getString(R.string.recordings_detail_interrupted) }
+        manager.notify(
+            "outcome_${item.id}",
+            RESUME_HINT + 1,
+            NotificationCompat.Builder(localized, RESUME_CHANNEL)
+                .setSmallIcon(R.drawable.ic_stat_dialbird)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .build(),
+        )
+    }
+
     suspend fun finishUnavailable(
         context: Context,
         id: String,
@@ -330,7 +382,9 @@ object RecordingScheduler {
                 status == Recording.PARTIAL -> RecordingDetailCodes.PARTIAL
                 else -> expiredDetailCode(item)
             }
-            dao.transitionWithCode(id, item.status, status, reason, resolvedCode)
+            if (dao.transitionWithCode(id, item.status, status, reason, resolvedCode) != 0) {
+                runCatching { notifyRecordingOutcome(context, item, status, reason, resolvedCode) }
+            }
         }
     }
 

@@ -800,6 +800,20 @@ class IptvPlayerPool(
         clearMemoryPressureInternal()
     }
 
+    private val externalLoadControlRefs = mutableListOf<java.lang.ref.WeakReference<DynamicAdaptiveLoadControl>>()
+
+    internal fun registerExternalLoadControl(loadControl: DynamicAdaptiveLoadControl) {
+        synchronized(externalLoadControlRefs) {
+            externalLoadControlRefs.removeAll { it.get() == null || it.get() === loadControl }
+            externalLoadControlRefs.add(java.lang.ref.WeakReference(loadControl))
+        }
+    }
+
+    private fun snapshotExternalLoadControls(): List<DynamicAdaptiveLoadControl> = synchronized(externalLoadControlRefs) {
+        externalLoadControlRefs.removeAll { it.get() == null }
+        externalLoadControlRefs.mapNotNull { it.get() }
+    }
+
     private fun clearMemoryPressureInternal() {
         if (poolReleased) return
         mainHandler.removeCallbacks(clearTrimMemoryRunnable)
@@ -807,6 +821,9 @@ class IptvPlayerPool(
             if (!slot.released) {
                 slot.loadControl.clearMemoryPressure()
             }
+        }
+        for (lc in snapshotExternalLoadControls()) {
+            lc.clearMemoryPressure()
         }
     }
 
@@ -825,6 +842,9 @@ class IptvPlayerPool(
                 if (!slot.released) {
                     slot.loadControl.shedBuffersForMemoryPressure(level)
                 }
+            }
+            for (lc in snapshotExternalLoadControls()) {
+                lc.shedBuffersForMemoryPressure(level)
             }
             mainHandler.removeCallbacks(clearTrimMemoryRunnable)
             if (level > 0) {
