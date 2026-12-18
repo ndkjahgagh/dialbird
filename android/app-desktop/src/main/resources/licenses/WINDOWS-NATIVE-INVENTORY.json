@@ -1,5 +1,5 @@
 {
-  "release_channel_url": "https://gitlab.com/dialbird-app/dialbird/-/releases",
+  "release_channel_url": "https://github.com/ndkjahgagh/dialbird/releases",
   "companion_source_archive_pattern": "DialbirdDesktop-{version}-windows-x86_64-lgpl-sources.zip",
   "binary_artifact": {
     "filename": "libmpv-2.dll",

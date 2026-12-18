@@ -90,7 +90,7 @@ LGPLv3 Section 4(d)(1)):
 - Each Windows release of Dialbird Desktop publishes a companion LGPL
   corresponding-source archive
   (DialbirdDesktop-<version>-windows-x86_64-lgpl-sources.zip) alongside
-  DialbirdDesktop.msix on https://gitlab.com/dialbird-app/dialbird/-/releases and
+  DialbirdDesktop.msix on https://github.com/ndkjahgagh/dialbird/releases and
   through the same Dialbird release channel from which the Windows package was
   obtained. Public release builds also include the exact download URL and
   SHA-256 digest in licenses/WINDOWS-NATIVE-SOURCE-OFFER.txt.

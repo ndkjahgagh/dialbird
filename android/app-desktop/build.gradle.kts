@@ -895,7 +895,7 @@ val verifyDesktopLicenses by tasks.registering {
         ) {
             throw GradleException("REFUSING TO PACKAGE: Unresolved TODO or release blocker found in ${noticesFile.absolutePath}")
         }
-        if (!noticesText.contains("https://gitlab.com/dialbird-app/dialbird/-/releases")) {
+        if (!noticesText.contains("https://github.com/ndkjahgagh/dialbird/releases")) {
             throw GradleException("REFUSING TO PACKAGE: Expected Windows release channel URL missing in ${noticesFile.absolutePath}")
         }
         if (!noticesText.contains("WINDOWS-NATIVE-INVENTORY.json")) {
