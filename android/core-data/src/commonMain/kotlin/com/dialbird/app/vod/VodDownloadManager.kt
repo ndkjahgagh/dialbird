@@ -629,7 +629,7 @@ class VodDownloadManager(
         } else {
             entry.streamRef
         }
-        val url = StreamUrlResolver.resolveStreamRef(rawRef, secrets, useBackupDns = false)
+        val url = StreamUrlResolver.resolveStreamRef(rawRef, secrets, useBackupDns = true)
         val parsed = url.toParsedHttpUrlOrNull()
         val isPinnedPlexLan = entry.sourceId == "plex" && parsed != null &&
             LanArtworkOriginPolicy.pinnedLanOriginFor(

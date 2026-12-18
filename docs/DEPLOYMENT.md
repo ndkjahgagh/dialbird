@@ -74,7 +74,7 @@ What [`android/build-local.ps1`](../android/build-local.ps1) does:
    - `zipalign -c -P 16 4` (16 KiB alignment);
    - `aapt2 dump configurations`, verifying `localeFilters` stripped all dropped locales and retained only the unified 7 locales;
    - `apkanalyzer manifest print`, which checks:
-     - the package is `com.dialbird.app` and `targetSdkVersion` is at least `36`, and it reports the `versionCode` and `versionName` (`354` / `3.5.4`);
+     - the package is `com.dialbird.app` and `targetSdkVersion` is at least `36`, and it reports the `versionCode` and `versionName` (`359` / `3.5.9`);
      - the required permissions (`SCHEDULE_EXACT_ALARM`, `FOREGROUND_SERVICE_SPECIAL_USE`, `FOREGROUND_SERVICE_MEDIA_PLAYBACK`, `FOREGROUND_SERVICE_DATA_SYNC` (offline downloads via `VodDownloadService`), `RECEIVE_BOOT_COMPLETED`) are present;
      - forbidden permissions such as `USE_EXACT_ALARM`, `SYSTEM_ALERT_WINDOW` and `AD_ID` are absent;
      - no `<uses-feature>` is marked as required (one would block TV installs);
@@ -83,8 +83,8 @@ What [`android/build-local.ps1`](../android/build-local.ps1) does:
    - Run the ARMv7 rebuild on a filesystem that supports atomic directory exchange. Under WSL, use a checkout or output directory on its native Linux filesystem. The rebuild checks its destination before compiling.
 4. **[3b/4] Per-ABI APKs.** Builds `assembleRelease -PdialbirdAbiSplits=true` and verifies each per-ABI APK's signer and alignment.
 5. **[4/4] Publish to `dist/`:**
-   - `dist/dialbird-release.aab` and `dist/Dialbird-3.5.4.aab`
-   - `dist/dialbird-release.apk` and `dist/Dialbird-3.5.4.apk` (universal)
+   - `dist/dialbird-release.aab` and `dist/Dialbird-3.5.9.aab`
+   - `dist/dialbird-release.apk` and `dist/Dialbird-3.5.9.apk` (universal)
    - `dist/dialbird-release-arm64-v8a.apk` and `dist/dialbird-release-armeabi-v7a.apk`
 
 ### Inspecting the signed media payloads
@@ -146,7 +146,7 @@ Optional settings: `DIALBIRD_DISPATCHARR_PROFILE`, `DIALBIRD_DISPATCHARR_USER` a
 
 1. **Check the two service URLs.** In `android/shared-ui/src/commonMain/composeResources/values/strings.xml`, confirm that `privacy_policy_url` (`https://dialbird.app/privacy`) and `feedback_endpoint_url` (`https://dialbird.app/api/feedback`) match your live Dialbird endpoints. To change them, see [PLAY_STORE_SUBMISSION.md](PLAY_STORE_SUBMISSION.md#5-customizing-privacy_policy_url--feedback_endpoint_url).
 2. **Build.** Run `.\android\build-local.ps1` and confirm that the unit tests, lint, signature, 16 KiB ELF alignment, locale filter and debug-symbol checks all pass.
-3. **Upload.** In **Google Play Console**, upload `dist/Dialbird-3.5.4.aab` and move it through `Internal testing` → `Closed testing` → `Production`.
+3. **Upload.** In **Google Play Console**, upload `dist/Dialbird-3.5.9.aab` and move it through `Internal testing` → `Closed testing` → `Production`.
 4. **Configure the listing:**
    - Enable **Google Play App Signing** with your RSA-4096 upload key.
    - Opt into the **Android TV** form factor.
@@ -166,7 +166,7 @@ adb devices
 adb connect <DEVICE_IP>:5555
 
 # Install or upgrade the release APK
-adb install -r .\dist\Dialbird-3.5.4.apk
+adb install -r .\dist\Dialbird-3.5.9.apk
 
 # Launch Dialbird
 adb shell monkey -p com.dialbird.app -c android.intent.category.LAUNCHER 1

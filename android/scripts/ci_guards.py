@@ -286,10 +286,16 @@ def check_version_single_source(root: pathlib.Path) -> str | None:
                     return f"Version drift in {rel}: CFBundleShortVersionString fallback {fallback!r} != {name!r}"
 
     hardcoded = re.compile(r'(?:const\s+val\s+\w*VERSION\w*|appVersionName\(\)\s*:\s*String|val\s+versionName\s*:\s*String)\s*=\s*"\d+\.\d+\.\d+"')
-    for kt in sorted((root / "android").rglob("*.kt")):
-        rel_parts = kt.relative_to(root).parts
-        if "build" in rel_parts or "test" in rel_parts or any(part.endswith("Test") for part in rel_parts):
-            continue
+    kt_files: list[pathlib.Path] = []
+    for dirpath, dirnames, filenames in os.walk(root / "android"):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in ("build", ".gradle", "test") and not d.endswith("Test")
+        )
+        for fn in sorted(filenames):
+            if fn.endswith(".kt"):
+                kt_files.append(pathlib.Path(dirpath) / fn)
+    for kt in kt_files:
         hit = hardcoded.search(kt.read_text(encoding="utf-8", errors="replace"))
         if hit:
             return f"Hard-coded app version in {kt}: {hit.group(0)!r}; use DialbirdBuildConstants.VERSION_NAME"

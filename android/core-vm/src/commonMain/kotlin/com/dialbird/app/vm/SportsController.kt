@@ -400,7 +400,12 @@ class SportsController(
 
     private fun isScoreAlertPollingEligible(): Boolean {
         val st = ui.value
-        return st.enabledModules.effectiveSports && host.isHostForeground() && st.scoreAlertsEnabled && st.singlePlayer.isSinglePlayerOpen && !st.effectiveParentRules.restricted
+        return st.enabledModules.effectiveSports &&
+            host.isHostForeground() &&
+            st.scoreAlertsEnabled &&
+            st.singlePlayer.isSinglePlayerOpen &&
+            !st.effectiveParentRules.restricted &&
+            st.myTeamEntities.any { it.enabled }
     }
 
     fun updateScoreAlertPolling() {

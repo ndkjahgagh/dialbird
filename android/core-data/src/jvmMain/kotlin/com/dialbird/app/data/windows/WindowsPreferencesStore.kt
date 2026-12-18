@@ -133,7 +133,7 @@ class WindowsPreferencesStore internal constructor(
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = false
-        prettyPrint = true
+        prettyPrint = false
     }
 
     private val prefsPath: Path = prefsFile.toPath().toAbsolutePath().normalize()

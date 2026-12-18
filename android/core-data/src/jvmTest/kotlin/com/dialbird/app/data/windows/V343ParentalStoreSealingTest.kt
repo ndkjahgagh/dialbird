@@ -164,7 +164,7 @@ class V343ParentalStoreSealingTest {
         assertTrue(reopened.verify("8642"))
 
         // Tampering ciphertext or replacing with plaintext must fail closed.
-        paths.parentalPrefsFile.writeText(raw.replace("\"payload\": \"", "\"payload\": \"AAAA"))
+        paths.parentalPrefsFile.writeText(raw.replace(Regex("\"payload\"\\s*:\\s*\""), "\"payload\":\"AAAA"))
         val tampered = ParentalControls(open(paths, protector))
         assertTrue(tampered.rules().enabled)
         assertTrue(tampered.integrityFailed())

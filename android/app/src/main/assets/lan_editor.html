@@ -230,7 +230,8 @@ var T=Object.assign({},DEFAULT_I18N,window.__DIALBIRD_I18N__||{});
 var CAT={channels:[],groups:[],extraEpgs:[]},PROBE=Object.create(null),UNDO=[],chPage=0,PG_SIZE=40,busy=false;
 function fmt(s,vars){return String(s).replace(/\{(\w+)\}/g,function(_,k){return vars&&vars[k]!=null?vars[k]:'';});}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
-function pinVal(){return document.getElementById('pin').value.trim();}
+function normalizeDigits(s){return (s||'').replace(/[\u0660-\u0669]/g,function(c){return String(c.charCodeAt(0)-0x0660);}).replace(/[\u06F0-\u06F9]/g,function(c){return String(c.charCodeAt(0)-0x06F0);});}
+function pinVal(){return normalizeDigits(document.getElementById('pin').value).trim();}
 function showStatus(ok,txt){var el=document.getElementById('statusMsg');el.className='msg '+(ok?'ok':'err');el.textContent=txt;}
 function applyI18n(){
   document.title=T.pageTitle;

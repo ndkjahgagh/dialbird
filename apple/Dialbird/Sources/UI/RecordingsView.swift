@@ -113,9 +113,6 @@ struct RecordingsView: View {
         }
         .onAppear {
             model.refreshCompanionStatus()
-            if serverListVisible {
-                model.refreshDispatcharrDvr(silent: true)
-            }
         }
         .onDisappear {
             openRecordingTask?.cancel()

@@ -1545,9 +1545,9 @@ internal class SinglePlaybackRecoveryDelegate(
         val projected = store.catalogProjection.enabledChannelsById[current.channelId] ?: current
         val explicitBackupId = state.channelPrefs[current.channelId]?.backupChannelId?.trim().orEmpty()
         if (explicitBackupId.isNotEmpty() && explicitBackupId !in playback.singleSessionTriedChannelIds) {
-            val explicitMatch = state.allEnabledChannels.firstOrNull {
-                it.channelId == explicitBackupId && store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs)
-            }
+            val explicitMatch = (store.catalogProjection.rawEnabledChannelsById[explicitBackupId]
+                ?: state.allEnabledChannels.firstOrNull { it.channelId == explicitBackupId })
+                ?.takeIf { store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs) }
             if (explicitMatch != null) return explicitMatch
         }
         val sourceTypeById = state.sources.associate { it.id to it.sourceType }
@@ -1562,9 +1562,9 @@ internal class SinglePlaybackRecoveryDelegate(
                 ),
             )
         for (opt in sortedOpts) {
-            val match = state.allEnabledChannels.firstOrNull {
-                it.channelId == opt.channelId && store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs)
-            }
+            val match = (store.catalogProjection.rawEnabledChannelsById[opt.channelId]
+                ?: state.allEnabledChannels.firstOrNull { it.channelId == opt.channelId })
+                ?.takeIf { store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs) }
             if (match != null && ChannelGrouping.allowsAutomaticPeer(projected, match) &&
                 !DispatcharrFailoverPolicy.isRedundantHop(current, match, sourceTypeById)
             ) return match

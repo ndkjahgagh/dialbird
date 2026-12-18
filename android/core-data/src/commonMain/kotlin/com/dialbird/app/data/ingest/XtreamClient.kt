@@ -557,31 +557,42 @@ class XtreamClient(
             return LanArtworkOriginPolicy.pinOf(parsed.host, parsed.port)
         }
 
-        private inline fun forEachArrayOrObjectItem(
+        private inline fun forEachArrayOrObjectItemWhile(
             reader: PureJsonReader,
             allowEmptyObject: Boolean = false,
-            onItem: () -> Unit,
+            onItem: () -> Boolean,
         ): Boolean = when (reader.peek()) {
             PureJsonToken.BEGIN_ARRAY -> {
                 reader.beginArray()
-                while (reader.hasNext()) {
-                    onItem()
+                var keepReading = true
+                while (keepReading && reader.hasNext()) {
+                    keepReading = onItem()
                 }
-                reader.endArray()
+                if (keepReading) reader.endArray()
                 true
             }
             PureJsonToken.BEGIN_OBJECT -> {
                 reader.beginObject()
                 var sawObjectEntry = false
-                while (reader.hasNext()) {
+                var keepReading = true
+                while (keepReading && reader.hasNext()) {
                     reader.nextName()
                     if (reader.peek() == PureJsonToken.BEGIN_OBJECT) sawObjectEntry = true
-                    onItem()
+                    keepReading = onItem()
                 }
-                reader.endObject()
+                if (keepReading) reader.endObject()
                 allowEmptyObject || sawObjectEntry
             }
             else -> false
+        }
+
+        private inline fun forEachArrayOrObjectItem(
+            reader: PureJsonReader,
+            allowEmptyObject: Boolean = false,
+            onItem: () -> Unit,
+        ): Boolean = forEachArrayOrObjectItemWhile(reader, allowEmptyObject) {
+            onItem()
+            true
         }
 
         private fun parseIsoTimestampEpochSec(raw: String): Long? {
@@ -1063,15 +1074,14 @@ class XtreamClient(
             var truncated = false
             val bounded = BoundedBufferedSource(source, MAX_JSON_STREAM_BYTES).buffer()
             PureJsonReader(bounded, lenient = true).use { reader ->
-                val ok = forEachArrayOrObjectItem(reader) {
+                val ok = forEachArrayOrObjectItemWhile(reader) {
                     if (out.size >= maxItems) {
                         truncated = true
-                        reader.skipValue()
-                        return@forEachArrayOrObjectItem
+                        return@forEachArrayOrObjectItemWhile false
                     }
                     if (reader.peek() != PureJsonToken.BEGIN_OBJECT) {
                         reader.skipValue()
-                        return@forEachArrayOrObjectItem
+                        return@forEachArrayOrObjectItemWhile true
                     }
                     var streamId = 0
                     var name = ""
@@ -1116,9 +1126,9 @@ class XtreamClient(
                     }
                     reader.endObject()
 
-                    if (streamId < 1 || name.isEmpty()) return@forEachArrayOrObjectItem
+                    if (streamId < 1 || name.isEmpty()) return@forEachArrayOrObjectItemWhile true
                     val id = "xc_vod:$sourceId:$streamId"
-                    if (!seenIds.add(id)) return@forEachArrayOrObjectItem
+                    if (!seenIds.add(id)) return@forEachArrayOrObjectItemWhile true
                     val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(name))
                     val effectiveYear = year.ifEmpty { IngestRegexes.YEAR_HINT_RE.find(cleanTitle)?.groupValues?.getOrNull(1).orEmpty() }
                     out.add(
@@ -1139,6 +1149,7 @@ class XtreamClient(
                             isAdult = isAdult,
                         ),
                     )
+                    true
                 }
                 if (!ok) return VodCategoryPageResult(emptyList())
             }
@@ -1158,15 +1169,14 @@ class XtreamClient(
             var truncated = false
             val bounded = BoundedBufferedSource(source, MAX_JSON_STREAM_BYTES).buffer()
             PureJsonReader(bounded, lenient = true).use { reader ->
-                val ok = forEachArrayOrObjectItem(reader) {
+                val ok = forEachArrayOrObjectItemWhile(reader) {
                     if (out.size >= maxItems) {
                         truncated = true
-                        reader.skipValue()
-                        return@forEachArrayOrObjectItem
+                        return@forEachArrayOrObjectItemWhile false
                     }
                     if (reader.peek() != PureJsonToken.BEGIN_OBJECT) {
                         reader.skipValue()
-                        return@forEachArrayOrObjectItem
+                        return@forEachArrayOrObjectItemWhile true
                     }
                     var seriesId = 0
                     var name = ""
@@ -1206,9 +1216,9 @@ class XtreamClient(
                     }
                     reader.endObject()
 
-                    if (seriesId < 1 || name.isEmpty()) return@forEachArrayOrObjectItem
+                    if (seriesId < 1 || name.isEmpty()) return@forEachArrayOrObjectItemWhile true
                     val id = "xc_ser:$sourceId:$seriesId"
-                    if (!seenIds.add(id)) return@forEachArrayOrObjectItem
+                    if (!seenIds.add(id)) return@forEachArrayOrObjectItemWhile true
                     val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(name))
                     val effectiveYear = year.ifEmpty { IngestRegexes.YEAR_HINT_RE.find(cleanTitle)?.groupValues?.getOrNull(1).orEmpty() }
                     out.add(
@@ -1229,6 +1239,7 @@ class XtreamClient(
                             isAdult = isAdult,
                         ),
                     )
+                    true
                 }
                 if (!ok) return VodCategoryPageResult(emptyList())
             }

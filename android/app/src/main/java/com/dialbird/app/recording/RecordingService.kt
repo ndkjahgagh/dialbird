@@ -384,11 +384,10 @@ class RecordingService : Service() {
             val seenFailoverUrls = HashSet<String>().apply { add(req.url) }
             withContext(Dispatchers.IO) {
                 val policy = externalPolicy()
-                val channelPrefsById = db.channelPrefDao().getAll().associateBy { it.channelId }
                 val enabledById = sources.associateBy { it.id }
                 val seenBackupIds = HashSet<String>().apply { add(channel.channelId) }
                 val peers = ArrayList<Pair<com.dialbird.app.data.db.ChannelEntity, com.dialbird.app.data.db.PlaylistSourceEntity>>()
-                val explicitId = channelPrefsById[channel.channelId]?.backupChannelId?.trim()
+                val explicitId = db.channelPrefDao().getById(channel.channelId)?.backupChannelId?.trim()
                 if (!explicitId.isNullOrEmpty() && seenBackupIds.add(explicitId)) {
                     val explicitCh = db.channelDao().getById(explicitId)
                     val explicitSrc = explicitCh?.let { enabledById[it.sourceId] }
@@ -399,16 +398,11 @@ class RecordingService : Service() {
                     }
                 }
                 if (channel.canonicalKey.isNotBlank()) {
-                    val candidateIds = db.channelDao().getDedupRowsForEnabledSources()
-                        .asSequence()
-                        .filter {
-                            it.channelId !in seenBackupIds &&
-                                it.canonicalKey == channel.canonicalKey &&
-                                it.sourceId != channel.sourceId
-                        }
-                        .map { it.channelId }
-                        .take(16)
-                        .toList()
+                    val candidateIds = db.channelDao().getBackupCandidateIdsByCanonicalKey(
+                        canonicalKey = channel.canonicalKey,
+                        excludeSourceId = channel.sourceId,
+                        limit = 16,
+                    ).filter { it !in seenBackupIds }
                     val candidatesById = if (candidateIds.isEmpty()) {
                         emptyMap()
                     } else {

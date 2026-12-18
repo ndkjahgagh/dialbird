@@ -2520,7 +2520,9 @@ internal class SinglePlaybackCoordinator(
         val hasLease = slot0.ownsCapacityLease()
         if (hasLease && state0.isConnecting && state0.channelId == state.singlePlayer.activeChannelId) {
             slot0.setPlayWhenReady(true)
-            if (!state.singlePlayer.isLiveStream) startWatchProgressTracker()
+            val usesExternalHeartbeat = store.activeTarget is ActivePlaybackTarget.JellyfinItemTarget ||
+                store.activeTarget is ActivePlaybackTarget.PlexItemTarget
+            if (!state.singlePlayer.isLiveStream && !usesExternalHeartbeat) startWatchProgressTracker()
             return
         }
         if (!hasLease ||
