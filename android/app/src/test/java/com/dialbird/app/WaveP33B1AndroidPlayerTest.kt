@@ -95,13 +95,13 @@ class WaveP33B1AndroidPlayerTest {
         val mkvReq = ResolvedPlaybackRequest(
             url = "https://cdn.example.invalid/vod/movie.mkv",
             userAgent = "Dialbird/3.5",
-            headers = mapOf("X-Plex-Token" to "plex-tok"),
+            headers = mapOf("X-Plex-Token" to "secret-tok"),
         )
         val mkvOpts = AndroidMpvPlaybackEngine.buildMpvOptions(
             request = mkvReq,
             config = SlotPlaybackConfig(channelId = "vod_mkv", isLive = false),
         )
-        assertTrue(mkvOpts["http-header-fields"].orEmpty().contains("X-Plex-Token: plex-tok"))
+        assertTrue(mkvOpts["http-header-fields"].orEmpty().contains("X-Plex-Token: secret-tok"))
     }
 
     @Test
