@@ -563,7 +563,7 @@ internal fun PlexLibraryBody(
     val sectionRowState = rememberLazyListState()
 
     val route = plex.selectedSectionKey
-    val watchingHome = route == null && state.isHostForeground && !state.singlePlayer.isSinglePlayerOpen &&
+    val watchingHome = route == null && state.isHostForeground && state.isHostWindowVisible && !state.singlePlayer.isSinglePlayerOpen &&
         !profiles.requiresChoice && plex.detailItem == null &&
         !showLocalDownloads && plex.searchQuery.isBlank() && !profilePopup.open && plex.activeBaseUrl.isNotBlank()
     LaunchedEffect(watchingHome, state.activeProfile.id, plex.activeHomeUserUuid, plex.serverMachineId, plex.activeBaseUrl) {

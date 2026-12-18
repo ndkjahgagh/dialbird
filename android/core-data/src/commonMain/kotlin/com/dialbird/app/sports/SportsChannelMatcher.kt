@@ -180,12 +180,31 @@ class SportsChannelMatcher(
         loadPrograms: ((List<ChannelEntity>) -> Map<String, List<EpgProgramEntity>>)? = null,
     ): GameEventItem = matchFeeds(game, index, nowMs, loadPrograms).applyTo(game)
 
-    fun matchFeeds(
+    private class GameCandidatePlan(
+        val league: String,
+        val bcasts: Set<String>,
+        val teamSpecificToks: List<String>,
+        val homeMatchToks: List<String>,
+        val awayMatchToks: List<String>,
+        val singleEventNorm: String,
+        val singleEventPadded: String,
+        val localCallSignMeta: HashMap<String, Pair<String, Int>>,
+        val allTeamCallSigns: HashMap<String, Int>,
+        val paddedRsnKeywords: List<String>,
+        val candById: LinkedHashMap<String, ChannelEntity>,
+        val epgMatchupPairs: Pair<List<String>, List<String>>,
+        val eventTitle: String?,
+    )
+
+    fun prefilterCandidateChannelsForGame(
         game: GameEventItem,
         index: CatalogIndex,
-        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
-        loadPrograms: ((List<ChannelEntity>) -> Map<String, List<EpgProgramEntity>>)? = null,
-    ): MatchedFeedAttachment {
+    ): List<ChannelEntity> = buildGameCandidatePlan(game, index).candById.values.toList()
+
+    private fun buildGameCandidatePlan(
+        game: GameEventItem,
+        index: CatalogIndex,
+    ): GameCandidatePlan {
         val home = game.homeTeam
         val away = game.awayTeam
         val league = game.league
@@ -328,6 +347,43 @@ class SportsChannelMatcher(
                 }
             }
         }
+        return GameCandidatePlan(
+            league = league,
+            bcasts = bcasts,
+            teamSpecificToks = teamSpecificToks,
+            homeMatchToks = homeMatchToks,
+            awayMatchToks = awayMatchToks,
+            singleEventNorm = singleEventNorm,
+            singleEventPadded = singleEventPadded,
+            localCallSignMeta = localCallSignMeta,
+            allTeamCallSigns = allTeamCallSigns,
+            paddedRsnKeywords = paddedRsnKeywords,
+            candById = candById,
+            epgMatchupPairs = epgMatchupPairs,
+            eventTitle = eventTitle,
+        )
+    }
+
+    fun matchFeeds(
+        game: GameEventItem,
+        index: CatalogIndex,
+        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+        loadPrograms: ((List<ChannelEntity>) -> Map<String, List<EpgProgramEntity>>)? = null,
+    ): MatchedFeedAttachment {
+        val plan = buildGameCandidatePlan(game, index)
+        val league = plan.league
+        val bcasts = plan.bcasts
+        val teamSpecificToks = plan.teamSpecificToks
+        val homeMatchToks = plan.homeMatchToks
+        val awayMatchToks = plan.awayMatchToks
+        val singleEventNorm = plan.singleEventNorm
+        val singleEventPadded = plan.singleEventPadded
+        val localCallSignMeta = plan.localCallSignMeta
+        val allTeamCallSigns = plan.allTeamCallSigns
+        val paddedRsnKeywords = plan.paddedRsnKeywords
+        val candById = plan.candById
+        val epgMatchupPairs = plan.epgMatchupPairs
+        val eventTitle = plan.eventTitle
 
         val programs = loadPrograms?.invoke(candById.values.toList())
         fun programsFor(ch: ChannelEntity): List<EpgProgramEntity> =

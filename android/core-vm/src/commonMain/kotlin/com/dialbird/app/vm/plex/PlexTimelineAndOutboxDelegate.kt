@@ -31,6 +31,7 @@ internal class PlexTimelineAndOutboxDelegate(
     private val router: PlexEndpointRouter,
 ) {
     private var heartbeatJob: Job? = null
+    private var debouncedOutboxFlushJob: Job? = null
     private val stoppedSessions = LinkedHashSet<String>()
     private val scrobbledSessions = LinkedHashSet<Pair<String, String>>()
     private var lastOutboxWallClockMs: Long = Long.MIN_VALUE
@@ -363,6 +364,22 @@ internal class PlexTimelineAndOutboxDelegate(
                 lastError = "",
             ),
         )
+        scheduleDebouncedOutboxFlush()
+    }
+
+    private fun scheduleDebouncedOutboxFlush() {
+        val st = ctx.ui.value
+        if (ctx.activeEndpoint == null || !st.enabledModules.plex || st.plex.homeSessionLocked) return
+        debouncedOutboxFlushJob?.cancel()
+        debouncedOutboxFlushJob = ctx.scope.launch {
+            delay(OUTBOX_FLUSH_DEBOUNCE_MS)
+            runSuspendCatching { flushOfflineProgressOutbox() }
+        }
+    }
+
+    fun cancelDebouncedOutboxFlush() {
+        debouncedOutboxFlushJob?.cancel()
+        debouncedOutboxFlushJob = null
     }
 
     suspend fun flushOfflineProgressOutbox(): Int {
@@ -585,6 +602,7 @@ internal class PlexTimelineAndOutboxDelegate(
 
     companion object {
         private const val SHUTDOWN_STOP_TIMEOUT_MS = 2_500L
+        private const val OUTBOX_FLUSH_DEBOUNCE_MS = 5_000L
         private const val MAX_SCROBBLED_KEYS = 64
     }
 }

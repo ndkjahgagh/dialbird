@@ -117,7 +117,7 @@ internal class PlexLibraryDelegate(
         val generation = ctx.plexSessionGen.get()
         fun stillVisible(): Boolean {
             val current = ctx.ui.value
-            return current.isHostForeground && !current.singlePlayer.isSinglePlayerOpen &&
+            return current.isHostForeground && current.isHostWindowVisible && !current.singlePlayer.isSinglePlayerOpen &&
                 current.plex.selectedSectionKey == null && current.plex.searchQuery.isBlank() &&
                 !current.isProfileSelectionRequired && !current.plex.homeSessionLocked &&
                 current.activeProfile.id == initial.activeProfile.id &&
@@ -144,10 +144,16 @@ internal class PlexLibraryDelegate(
                 val startedClockMs = ctx.clock()
                 val startedElapsedMs = ctx.platform.elapsedRealtime()
                 val streamResult = runSuspendCatching {
-                    client.observeRemoteStops(endpoint.baseUrl, token, cfg.clientIdentifier) {
+                    client.observeRemoteStops(
+                        baseUrl = endpoint.baseUrl,
+                        token = token,
+                        clientId = cfg.clientIdentifier,
+                        onConnected = { ctx.sseHealthy = true },
+                    ) {
                         changes.trySend(Unit)
                     }
                 }
+                ctx.sseHealthy = false
                 if (streamResult.exceptionOrNull() is CancellationException) {
                     throw streamResult.exceptionOrNull()!!
                 }
@@ -163,7 +169,12 @@ internal class PlexLibraryDelegate(
         }
         try {
             while (isActive && stillVisible()) {
-                val event = withTimeoutOrNull(PlexControllerContext.HOME_ACTIVITY_TTL_MS) { changes.receive() } != null
+                val waitTtlMs = if (ctx.sseHealthy) {
+                    PlexControllerContext.HOME_ACTIVITY_TTL_SSE_HEALTHY_MS
+                } else {
+                    PlexControllerContext.HOME_ACTIVITY_TTL_MS
+                }
+                val event = withTimeoutOrNull(waitTtlMs) { changes.receive() } != null
                 if (event) {
                     delay(1_000)
                     changes.tryReceive()
@@ -173,9 +184,30 @@ internal class PlexLibraryDelegate(
                 if (ctx.plexHomeStale) loadHomeHubs(forceRefresh = false)
             }
         } finally {
+            ctx.sseHealthy = false
             listener.cancel()
             changes.close()
         }
+    }
+
+    internal suspend fun fetchEpisodeSeasonQueueAsync(parentRatingKey: String): List<PlexMediaItem> {
+        val cleanKey = parentRatingKey.trim()
+        if (cleanKey.isEmpty()) return emptyList()
+        val st = ctx.ui.value
+        val ep = ctx.activeEndpoint ?: return emptyList()
+        if (!ctx.isPlexModuleEnabled(st) || st.plex.homeSessionLocked) return emptyList()
+        val cfg = runSuspendCatching { ctx.secretStore.getPlexConfig() }.getOrNull() ?: return emptyList()
+        val token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)
+        if (token.isBlank()) return emptyList()
+        val plexClient = ctx.getOrCreateClient()
+        return runSuspendCatching {
+            plexClient.fetchChildren(
+                baseUrl = ep.baseUrl,
+                token = token,
+                clientIdentifier = cfg.clientIdentifier,
+                ratingKey = cleanKey,
+            )
+        }.getOrDefault(emptyList())
     }
 
     fun loadHomeHubs(forceRefresh: Boolean = false) {
@@ -301,7 +333,12 @@ internal class PlexLibraryDelegate(
                             ),
                         )
                     }
-                    ctx.onSmartDownloadSyncRequested?.invoke(cfg, usedEp.baseUrl, usedEp.tier)
+                    val nowMs = ctx.clock()
+                    val lastSmartSync = ctx.lastHomeSmartDownloadSyncAtMs.get()
+                    if (forceRefresh || lastSmartSync == 0L || (nowMs - lastSmartSync) >= PlexControllerContext.HOME_SMART_DOWNLOAD_THROTTLE_MS) {
+                        ctx.lastHomeSmartDownloadSyncAtMs.set(nowMs)
+                        ctx.onSmartDownloadSyncRequested?.invoke(cfg, usedEp.baseUrl, usedEp.tier)
+                    }
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
                     ctx.ui.update { cur ->

@@ -114,6 +114,7 @@ suspend fun PlexClient.observeRemoteStops(
     baseUrl: String,
     token: String,
     clientId: String,
+    onConnected: () -> Unit = {},
     onRemoteStop: () -> Unit,
 ) {
     val url = baseUrl.trimEnd('/')
@@ -134,6 +135,7 @@ suspend fun PlexClient.observeRemoteStops(
             }
             try {
                 if (response.contentType?.substringBefore(';')?.trim()?.lowercase() != "text/event-stream") return@use
+                onConnected()
                 val events = PlexActivityEvents(clientId)
                 while (true) {
                     ctx.ensureActive()

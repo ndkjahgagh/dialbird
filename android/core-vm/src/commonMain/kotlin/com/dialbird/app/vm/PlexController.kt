@@ -541,6 +541,13 @@ class PlexController(
     @Throws(Exception::class)
     suspend fun flushOfflineProgressOutbox(): Int = timelineDelegate.flushOfflineProgressOutbox()
 
+    fun bumpHomeRevision() {
+        ctx.homeRevision.incrementAndGet()
+    }
+
+    internal suspend fun fetchEpisodeSeasonQueueAsync(parentRatingKey: String): List<PlexMediaItem> =
+        libraryDelegate.fetchEpisodeSeasonQueueAsync(parentRatingKey)
+
     /**
      * Immediately halts all active Plex jobs, clears transient UI state & artwork auth,
      * while preserving saved credentials/config in [PlexSecretStore].
@@ -552,6 +559,7 @@ class PlexController(
         endpointRouter.cancelAllJobs()
         libraryDelegate.cancelAllJobs(clearLoadingFlags = false)
         timelineDelegate.stopTimelineHeartbeat()
+        timelineDelegate.cancelDebouncedOutboxFlush()
         playbackDelegate.cancelPendingPlaybackPlan()
         ctx.clearTrackedPartAndStreamSelections()
         ctx.interactiveHomeSession = null

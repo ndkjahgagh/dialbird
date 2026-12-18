@@ -311,16 +311,31 @@ internal class HostLifecycleCoordinator(
         }
     }
 
-    fun setHostWindowHidden(hidden: Boolean) {
-        if (hostWindowHidden == hidden) return
-        hostWindowHidden = hidden
+    fun setHostWindowHidden(hidden: Boolean, playbackVisibleElsewhere: Boolean = false) {
+        val effectivelyHidden = hidden && !playbackVisibleElsewhere
+        if (hostWindowHidden == effectivelyHidden) return
+        hostWindowHidden = effectivelyHidden
+        store.uiStateHolder.update { cur ->
+            val nextVisible = !effectivelyHidden
+            if (cur.isHostWindowVisible == nextVisible) cur else cur.copy(isHostWindowVisible = nextVisible)
+        }
         store.reminders.syncForegroundReminderHandler()
+        if (isHostForeground) {
+            if (effectivelyHidden) {
+                store.sync.stopDispatcharrWatcher()
+                store.sports.setSportsForeground(false)
+            } else {
+                val mods = store.uiStateHolder.value.enabledModules
+                if (mods.iptvLive) store.sync.startDispatcharrWatcherIfNeeded()
+                if (mods.effectiveSports) store.sports.setSportsForeground(true)
+            }
+        }
     }
 
     fun onHostWindowHiddenToTray(playbackVisibleElsewhere: Boolean = false): Boolean {
         val keepLiveAudio = !playbackVisibleElsewhere && store.shouldContinueBackgroundLiveAudio()
         hostWindowTrayHidden = true
-        setHostWindowHidden(true)
+        setHostWindowHidden(true, playbackVisibleElsewhere = playbackVisibleElsewhere)
         store.stopGuidePreview()
         if (store.uiStateHolder.value.parent.unlocked) store.lockParentalControls() else store.lockKidsSettings()
         if (playbackVisibleElsewhere) return false
@@ -482,6 +497,11 @@ internal class HostLifecycleCoordinator(
     }
 
     fun onCleared() {
+        runCatching {
+            store.prefs.edit(commit = true) {
+                putBoolean(StoreBootstrapCoordinator.PREF_DB_CLEAN_SHUTDOWN, true)
+            }
+        }
         val posMs = if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs() else null
         store.jellyfin.onCleared(
             isCasting = store.uiStateHolder.value.cast.isConnected,

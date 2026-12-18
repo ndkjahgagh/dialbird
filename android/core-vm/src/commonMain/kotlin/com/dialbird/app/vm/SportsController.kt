@@ -61,6 +61,12 @@ interface SportsHost {
         windowStartSec: Long,
         windowEndSec: Long,
     ): Map<String, List<EpgProgramEntity>> = queryChannelPrograms(channels, windowStartSec, windowEndSec)
+    /** Slim sports-match EPG lookup (drops description/iconUrl, retains normBlob) (`M210`). */
+    suspend fun queryChannelProgramsForSportsMatchAsync(
+        channels: List<ChannelEntity>,
+        windowStartSec: Long,
+        windowEndSec: Long,
+    ): Map<String, List<EpgProgramEntity>> = queryChannelProgramsAsync(channels, windowStartSec, windowEndSec)
     fun scheduleTvHomeChannelSync()
     fun reclassifyLocalChannelsAsync()
 }
@@ -110,9 +116,18 @@ class SportsController(
         val awayName: String,
         val broadcasts: List<String>,
     )
-    private class BoundedLruMap<K, V>(private val maxEntries: Int) {
+    private class BoundedLruMap<K, V>(initialMaxEntries: Int) {
         private val lock = SynchronizedObject()
+        private var maxEntries: Int = initialMaxEntries.coerceAtLeast(1)
         private val entries = LinkedHashMap<K, V>(64)
+
+        fun ensureCapacity(minEntries: Int) = synchronized(lock) {
+            if (minEntries > maxEntries) {
+                maxEntries = minEntries
+            }
+        }
+
+        fun size(): Int = synchronized(lock) { entries.size }
 
         operator fun get(key: K): V? = synchronized(lock) {
             val existing = entries.remove(key) ?: return@synchronized null
@@ -132,19 +147,39 @@ class SportsController(
         }
     }
 
+    private class RowBoundedEpgCache(private val maxTotalRows: Int) {
+        private val lock = SynchronizedObject()
+        private val entries = LinkedHashMap<Pair<String, Long>, List<EpgProgramEntity>>(64)
+        private var totalRows: Int = 0
+
+        operator fun get(key: Pair<String, Long>): List<EpgProgramEntity>? = synchronized(lock) {
+            val existing = entries.remove(key) ?: return@synchronized null
+            entries[key] = existing
+            existing
+        }
+
+        operator fun set(key: Pair<String, Long>, rows: List<EpgProgramEntity>) {
+            synchronized(lock) {
+                entries.remove(key)?.let { prev -> totalRows -= prev.size }
+                entries[key] = rows
+                totalRows += rows.size
+                while (totalRows > maxTotalRows && entries.size > 1) {
+                    val oldestKey = entries.keys.firstOrNull() ?: break
+                    val removed = entries.remove(oldestKey) ?: break
+                    totalRows -= removed.size
+                }
+            }
+        }
+    }
+
     private data class OnDemandEpgEnv(
         val catalogGen: Long,
         val epgRev: Long,
     )
-    private data class CachedChannelPrograms(
-        val windowStartSec: Long,
-        val windowEndSec: Long,
-        val programs: List<EpgProgramEntity>,
-    )
 
     private val sportsReplaysGen = VmAtomicLong(0L)
     private val sportsMatchCacheRef = VmAtomicReference<Pair<SportsMatchEnv, BoundedLruMap<SportsMatchGameKey, SportsChannelMatcher.MatchedFeedAttachment>>?>(null)
-    private val onDemandEpgCacheRef = VmAtomicReference<Pair<OnDemandEpgEnv, BoundedLruMap<String, CachedChannelPrograms>>?>(null)
+    private val onDemandEpgCacheRef = VmAtomicReference<Pair<OnDemandEpgEnv, RowBoundedEpgCache>?>(null)
     @Volatile private var cachedEffectiveDmaDirectory: Map<String, Map<String, List<String>>> = emptyMap()
     @Volatile private var cachedSportsMatcherKey: Int = 0
     @Volatile private var cachedSportsMatcher: SportsChannelMatcher? = null
@@ -556,14 +591,6 @@ class SportsController(
                 teamsHash = teamsKey,
                 healthSnapshot = feedHealthStore.healthSnapshot(nowMs),
             )
-            val cachePair = sportsMatchCacheRef.get()
-            val activeCache = if (cachePair != null && cachePair.first == env) {
-                cachePair.second
-            } else {
-                BoundedLruMap<SportsMatchGameKey, SportsChannelMatcher.MatchedFeedAttachment>(MAX_MATCH_CACHE_ENTRIES).also {
-                    sportsMatchCacheRef.set(env to it)
-                }
-            }
             val rawLeagueEvents = if (leagueKey == "all") {
                 snap.allEvents.filter { it.league in enabledLeagueSet }
             } else {
@@ -587,8 +614,23 @@ class SportsController(
                     !g.isCompleted || (nowSec - g.startTs) <= 7L * 86_400L
                 }
             }
+            // P01: Dynamically size match cache from current snapshot game count so >400 games never cyclically thrash.
+            val totalActiveGames = filteredEvents.size + teamRelevantByKey.values.sumOf { it.size }
+            val desiredMatchCap = maxOf(MAX_MATCH_CACHE_ENTRIES, (totalActiveGames * 5) / 4).coerceAtMost(4_000)
+            val cachePair = sportsMatchCacheRef.get()
+            val activeCache = if (cachePair != null && cachePair.first == env) {
+                cachePair.second.also { it.ensureCapacity(desiredMatchCap) }
+            } else {
+                BoundedLruMap<SportsMatchGameKey, SportsChannelMatcher.MatchedFeedAttachment>(desiredMatchCap).also {
+                    sportsMatchCacheRef.set(env to it)
+                }
+            }
+            fun epgBucketStartForGame(startTs: Long): Long {
+                val gWinStart = startTs - 1_800L
+                return (gWinStart / ON_DEMAND_EPG_BUCKET_STEP_SEC) * ON_DEMAND_EPG_BUCKET_STEP_SEC
+            }
             var epgPreloadFailed = false
-            val preloadedByChannelId: Map<String, List<EpgProgramEntity>> = if (idx != null && idx.queryProgramsOnDemand) {
+            val preloadedByBucketAndChannel: Map<Pair<Long, String>, List<EpgProgramEntity>> = if (idx != null && idx.queryProgramsOnDemand) {
                 val uncachedGames = buildList {
                     addAll(filteredEvents)
                     teamRelevantByKey.values.forEach(::addAll)
@@ -614,75 +656,55 @@ class SportsController(
                 if (epgRelevantGames.isEmpty()) {
                     emptyMap()
                 } else {
-                    val candMap = LinkedHashMap<String, ChannelEntity>()
-                    idx.byCallSign.values.forEach { list -> list.forEach { candMap[it.channelId] = it } }
-                    idx.visibleByNetwork.values.forEach { list -> list.forEach { candMap[it.channelId] = it } }
-                    idx.ukCaEpgChannels.forEach { candMap[it.channelId] = it }
-                    val sportsBuckets = setOf(
-                        "Live Events",
-                        "Hidden UK/CA Sports",
-                        "Hidden US Team Feeds",
-                        "US Sports",
-                        "Sports",
-                        "Regional TV",
-                        "Local TV",
-                        "US Local TV",
-                    )
-                    for (ch in idx.channels) {
-                        if (idx.matchBucket(ch) in sportsBuckets) {
-                            candMap[ch.channelId] = ch
+                    val epgEnv = OnDemandEpgEnv(catalogGen = env.catalogGen, epgRev = env.epgRev)
+                    val epgCachePair = onDemandEpgCacheRef.get()
+                    val activeEpgCache = if (epgCachePair != null && epgCachePair.first == epgEnv) {
+                        epgCachePair.second
+                    } else {
+                        RowBoundedEpgCache(MAX_ON_DEMAND_EPG_CACHED_ROWS).also {
+                            onDemandEpgCacheRef.set(epgEnv to it)
                         }
                     }
-                    if (candMap.isEmpty()) {
-                        emptyMap()
-                    } else {
-                        val clampMin = horizonStart - ON_DEMAND_EPG_LEAD_SEC
-                        val clampMax = horizonEnd + ON_DEMAND_EPG_TRAIL_SEC
-                        val winStart = (epgRelevantGames.minOf { it.startTs } - ON_DEMAND_EPG_LEAD_SEC)
-                            .coerceIn(clampMin, clampMax)
-                        val winEnd = (epgRelevantGames.maxOf { it.startTs } + ON_DEMAND_EPG_TRAIL_SEC)
-                            .coerceIn(winStart, clampMax)
-                        val epgEnv = OnDemandEpgEnv(catalogGen = env.catalogGen, epgRev = env.epgRev)
-                        val epgCachePair = onDemandEpgCacheRef.get()
-                        val activeEpgCache = if (epgCachePair != null && epgCachePair.first == epgEnv) {
-                            epgCachePair.second
-                        } else {
-                            BoundedLruMap<String, CachedChannelPrograms>(MAX_ON_DEMAND_EPG_CACHE_ENTRIES).also {
-                                onDemandEpgCacheRef.set(epgEnv to it)
-                            }
-                        }
-                        val loaded = HashMap<String, List<EpgProgramEntity>>(candMap.size)
-                        val channelsToQuery = ArrayList<ChannelEntity>()
-                        for (ch in candMap.values) {
+                    // M210: Query only per-game prefiltered candidates over narrow 6h-aligned buckets (10h span) with slim projection.
+                    val loaded = HashMap<Pair<Long, String>, List<EpgProgramEntity>>()
+                    val missingByBucket = LinkedHashMap<Long, LinkedHashMap<String, ChannelEntity>>()
+                    for (game in epgRelevantGames) {
+                        ensureActive()
+                        val bucketStart = epgBucketStartForGame(game.startTs)
+                        val bucketEnd = bucketStart + ON_DEMAND_EPG_BUCKET_SPAN_SEC
+                        val candidates = matcher.prefilterCandidateChannelsForGame(game, idx)
+                        for (ch in candidates) {
+                            val key = bucketStart to ch.channelId
+                            if (key in loaded) continue
                             val indexed = idx.getPrograms(ch)
                             if (indexed.isNotEmpty() &&
-                                indexed.minOf { it.startEpochSec } <= winStart &&
-                                indexed.maxOf { it.endEpochSec } >= winEnd
+                                indexed.minOf { it.startEpochSec } <= bucketStart &&
+                                indexed.maxOf { it.endEpochSec } >= bucketEnd
                             ) {
-                                loaded[ch.channelId] = indexed
+                                loaded[key] = indexed
                                 continue
                             }
-                            val cached = activeEpgCache[ch.channelId]
-                            if (cached != null && cached.windowStartSec <= winStart && cached.windowEndSec >= winEnd) {
-                                loaded[ch.channelId] = cached.programs
+                            val cached = activeEpgCache[ch.channelId to bucketStart]
+                            if (cached != null) {
+                                loaded[key] = cached
                                 continue
                             }
-                            if (indexed.isNotEmpty()) {
-                                loaded[ch.channelId] = indexed
-                            }
-                            channelsToQuery.add(ch)
+                            missingByBucket.getOrPut(bucketStart) { LinkedHashMap() }[ch.channelId] = ch
                         }
-                        for (batch in channelsToQuery.chunked(160)) {
+                    }
+                    for ((bucketStart, chMap) in missingByBucket) {
+                        val bucketEnd = bucketStart + ON_DEMAND_EPG_BUCKET_SPAN_SEC
+                        for (batch in chMap.values.chunked(160)) {
                             ensureActive()
                             val batchRes = runSuspendCatching {
-                                host.queryChannelProgramsAsync(batch, winStart, winEnd)
+                                host.queryChannelProgramsForSportsMatchAsync(batch, bucketStart, bucketEnd)
                             }
                             batchRes.fold(
                                 onSuccess = { rowsByChannel ->
                                     for (ch in batch) {
                                         val rows = rowsByChannel[ch.channelId].orEmpty()
-                                        loaded[ch.channelId] = rows
-                                        activeEpgCache[ch.channelId] = CachedChannelPrograms(winStart, winEnd, rows)
+                                        loaded[bucketStart to ch.channelId] = rows
+                                        activeEpgCache[ch.channelId to bucketStart] = rows
                                     }
                                 },
                                 onFailure = { err ->
@@ -691,8 +713,8 @@ class SportsController(
                                 },
                             )
                         }
-                        loaded
                     }
+                    loaded
                 }
             } else {
                 emptyMap()
@@ -717,10 +739,11 @@ class SportsController(
                     )
                     val gWinStart = game.startTs - 1_800L
                     val gWinEnd = game.startTs + 14_400L
+                    val bucketStart = epgBucketStartForGame(game.startTs)
                     val attachment = activeCache[gameKey] ?: matcher.matchFeeds(game, idx, nowMs) { candidates ->
                         buildMap(candidates.size) {
                             for (c in candidates) {
-                                val rows = preloadedByChannelId[c.channelId]?.filter {
+                                val rows = preloadedByBucketAndChannel[bucketStart to c.channelId]?.filter {
                                     it.endEpochSec > gWinStart && it.startEpochSec < gWinEnd
                                 }
                                 if (!rows.isNullOrEmpty()) put(c.channelId, rows)
@@ -1070,11 +1093,11 @@ class SportsController(
 
     private companion object {
         const val MAX_MATCH_CACHE_ENTRIES = 400
-        const val MAX_ON_DEMAND_EPG_CACHE_ENTRIES = 2_000
+        const val MAX_ON_DEMAND_EPG_CACHED_ROWS = 25_000
         const val MAX_STANDINGS_CACHE_ENTRIES = 64
         const val MAX_BOX_SCORE_CACHE_ENTRIES = 256
-        const val ON_DEMAND_EPG_LEAD_SEC = 2L * 3_600L
-        const val ON_DEMAND_EPG_TRAIL_SEC = 6L * 3_600L
+        const val ON_DEMAND_EPG_BUCKET_STEP_SEC = 6L * 3_600L
+        const val ON_DEMAND_EPG_BUCKET_SPAN_SEC = 11L * 3_600L
         const val ON_DEMAND_EPG_MAX_PAST_SEC = 7L * 86_400L
         const val ON_DEMAND_EPG_MAX_FUTURE_SEC = 14L * 86_400L
     }

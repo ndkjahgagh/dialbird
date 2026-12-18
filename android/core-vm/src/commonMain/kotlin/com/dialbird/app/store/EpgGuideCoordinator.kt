@@ -3,6 +3,7 @@ package com.dialbird.app.store
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.DialbirdStoreKeys
 import com.dialbird.app.EpgSearchResult
+import com.dialbird.app.GuideCombinedSearchResult
 import com.dialbird.app.GuideProgramFilter
 import com.dialbird.app.LiveNowSearchHit
 import com.dialbird.app.LiveSearchMatchKind
@@ -15,6 +16,7 @@ import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.EpgChannelOption
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.searchWinningProgramsLikeStreamed
 import com.dialbird.app.sports.EpgSelectionPolicy
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.GameScorecardPolicy
@@ -27,12 +29,15 @@ import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.sports.ProviderEvents
 import com.dialbird.app.sports.SportsChannelMatcher
 import com.dialbird.app.vm.core.VmAtomicLong
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import kotlin.math.abs
 
 /**
@@ -49,11 +54,28 @@ internal class EpgGuideCoordinator(
     val epgIndexGen = VmAtomicLong(0L)
     val savedGuideSearches = SavedGuideSearches(store.prefs) { store.uiStateHolder.value }
 
+    // P41: Persistent now/next summary cache retained across rebuilds (hide/unhide, short resumes).
+    private val summaryCacheLock = SynchronizedObject()
+    private var cachedSummaryEpgRev: Long = Long.MIN_VALUE
+    private var cachedSummarySourcesSig: Int = 0
+    private val cachedSummaryByChannelId = HashMap<String, List<EpgProgramEntity>>()
+    private val cachedSummaryRefreshAt = HashMap<String, Long>()
+    private val cachedSummaryChannelSig = HashMap<String, Long>()
+    private var lastReplayLoadKey: Triple<Long, Long, String>? = null
+
     fun rebuildEpgAndSportsIndex() {
-        if (!store.uiStateHolder.value.enabledModules.iptvLive) return
+        val currentState = store.uiStateHolder.value
+        if (!currentState.enabledModules.iptvLive) return
         refreshGuideHealth()
-        if (store.uiStateHolder.value.tvGuideReplaysOnly) {
-            loadReplayWindowProgramsAsync()
+        if (currentState.tvGuideReplaysOnly) {
+            val replayKey = Triple(
+                SyncRepository.epgRevision.value,
+                currentState.catalogRevision,
+                currentState.activeProfile.id,
+            )
+            if (replayKey != lastReplayLoadKey) {
+                loadReplayWindowProgramsAsync()
+            }
         }
         store.jobs.cancel(ParentalSessionCoordinator.JOB_EPG_RELOAD)
         if (!store.hostLifecycle.isHostForeground) return
@@ -99,65 +121,36 @@ internal class EpgGuideCoordinator(
                 }
             }
             var revision = SyncRepository.epgRevision.value
-            var cache = GuideSummaryCache(epgChannels)
             val epgChannelIdSet = epgChannels.mapTo(HashSet(epgChannels.size)) { it.channelId }
-            val summaryRefreshTimes = HashMap<String, Long>((epgChannels.size * 4) / 3 + 1)
-            var nextSummaryRefresh = Long.MIN_VALUE
+            val sourcesSig = enabledSources.fold(1) { acc, s ->
+                31 * acc + (s.id.hashCode() * 31 + s.epgOffsetMinutes) * 31 + s.priority
+            }
+            fun channelSig(ch: ChannelEntity): Long {
+                val pref = safeChPrefs[ch.channelId]
+                val effTvg = pref?.customEpgTvgId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: ch.tvgIdLower
+                val offMin = (pref?.epgOffsetMinutes ?: 0) + ch.tvgShiftMinutes
+                val h1 = (effTvg.hashCode() * 31 + ch.sourceId.hashCode()).toLong()
+                return (h1 shl 20) xor (offMin.toLong() and 0xFFFFFL)
+            }
+            val currentChannelSigs = HashMap<String, Long>((epgChannels.size * 4) / 3 + 1).apply {
+                for (ch in epgChannels) put(ch.channelId, channelSig(ch))
+            }
+            synchronized(summaryCacheLock) {
+                if (cachedSummaryEpgRev != revision || cachedSummarySourcesSig != sourcesSig) {
+                    cachedSummaryByChannelId.clear()
+                    cachedSummaryRefreshAt.clear()
+                    cachedSummaryChannelSig.clear()
+                    cachedSummaryEpgRev = revision
+                    cachedSummarySourcesSig = sourcesSig
+                }
+            }
             var lastSummaryClock = Long.MIN_VALUE
             var nextEventRefresh = 0L
             val sportsChannels = state.visibleChannels.filter(ProviderEvents::candidate)
             val maxSrcOff = enabledSources.maxOfOrNull { abs(it.epgOffsetMinutes) } ?: 0
-            while (true) {
-                val published = SyncRepository.epgRevision.value
-                if (published != revision) {
-                    revision = published
-                    cache = GuideSummaryCache(epgChannels)
-                    summaryRefreshTimes.clear()
-                    nextSummaryRefresh = Long.MIN_VALUE
-                    lastSummaryClock = Long.MIN_VALUE
-                    nextEventRefresh = 0L
-                }
-                val now = store.storePlatform.currentTimeMs() / 1000L
-                val clockMovedBack = now < lastSummaryClock
-                lastSummaryClock = now
-                val summaries = if (clockMovedBack || now >= nextSummaryRefresh) {
-                    val dueChannels = if (clockMovedBack || nextSummaryRefresh == Long.MIN_VALUE) {
-                        epgChannels
-                    } else {
-                        epgChannels.filter { (summaryRefreshTimes[it.channelId] ?: Long.MIN_VALUE) <= now }
-                    }
-                    val prefetched = HashMap<String, List<EpgProgramEntity>>(dueChannels.size * 2)
-                    val chunks = dueChannels.chunked(96)
-                    for ((chunkIdx, batch) in chunks.withIndex()) {
-                        ensureActive()
-                        val rows = queryChannelPrograms(
-                            channels = batch,
-                            windowStartSec = now,
-                            windowEndSec = now + GuideSummaryCache.SEARCH_HORIZON,
-                            sourcesByIdOverride = allSourcesById,
-                            maxSrcOffOverride = maxSrcOff,
-                        )
-                        prefetched.putAll(rows)
-                        for (ch in batch) {
-                            val (cur, nxt) = EpgSelectionPolicy.selectCurrentAndNext(rows[ch.channelId].orEmpty(), now)
-                            val boundary = cur?.endEpochSec ?: nxt?.startEpochSec ?: Long.MAX_VALUE
-                            val rawNext = if (nxt == null) minOf(now + 3600L, boundary) else boundary
-                            summaryRefreshTimes[ch.channelId] = if (rawNext == Long.MAX_VALUE) {
-                                Long.MAX_VALUE
-                            } else {
-                                rawNext.coerceAtLeast(now + MIN_BOUNDARY_STEP_SEC)
-                            }
-                        }
-                        if (chunkIdx < chunks.lastIndex) {
-                            delay(CHUNK_YIELD_MS)
-                        }
-                    }
-                    nextSummaryRefresh = summaryRefreshTimes.values.minOrNull() ?: Long.MAX_VALUE
-                    cache.refresh(now) { _, _, _ -> prefetched }
-                } else {
-                    null
-                }
-                if (summaries != null) withContext(store.mainImmediate) {
+
+            suspend fun publishSummarySnapshot(snapshot: Map<String, List<EpgProgramEntity>>, nowSec: Long) {
+                withContext(store.mainImmediate) {
                     if (epgIndexGen.get() != expectedEpgGen ||
                         store.uiStateHolder.value.activeProfile.id != state.activeProfile.id ||
                         store.uiStateHolder.value.effectiveParentRules != effParent
@@ -167,15 +160,15 @@ internal class EpgGuideCoordinator(
                         val preservedShortEpg = cur.epgByChannelId.filter { (chId, progs) ->
                             chId !in epgChannelIdSet &&
                                 chId in enabledById &&
-                                progs.any { p -> p.endEpochSec > now }
+                                progs.any { p -> p.endEpochSec > nowSec }
                         }
-                        val mergedSummaries = if (preservedShortEpg.isEmpty()) summaries else preservedShortEpg + summaries
+                        val mergedSummaries = if (preservedShortEpg.isEmpty()) snapshot else preservedShortEpg + snapshot
                         val updatedSp = if (cur.singlePlayer.isSinglePlayerOpen && cur.singlePlayer.isLiveStream) {
                             val chId = cur.singlePlayer.activeChannelId
                             val ch = enabledById[chId]
-                            val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(mergedSummaries[chId].orEmpty(), now)
+                            val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(mergedSummaries[chId].orEmpty(), nowSec)
                             val canStartOver = ch != null && ch.hasCatchup && nowProg != null &&
-                                StreamUrlResolver.isCatchupAvailable(ch, nowProg, now) &&
+                                StreamUrlResolver.isCatchupAvailable(ch, nowProg, nowSec) &&
                                 !(cur.effectiveParentRules.restricted && cur.effectiveParentRules.lockReplays)
                             cur.singlePlayer.copy(
                                 subtitle = nowProg?.title.orEmpty(),
@@ -188,9 +181,105 @@ internal class EpgGuideCoordinator(
                         } else {
                             cur.singlePlayer
                         }
-                        cur.copy(epgByChannelId = mergedSummaries, epgSummaryEpochSec = now, singlePlayer = updatedSp)
+                        cur.copy(epgByChannelId = mergedSummaries, epgSummaryEpochSec = nowSec, singlePlayer = updatedSp)
                     }
                     store.uxPersonalization.evaluateFollowedProgrammesAsync()
+                }
+            }
+
+            fun snapshotCachedSummaries(): Map<String, List<EpgProgramEntity>> = synchronized(summaryCacheLock) {
+                val out = HashMap<String, List<EpgProgramEntity>>((epgChannels.size * 4) / 3 + 1)
+                for (ch in epgChannels) {
+                    val progs = cachedSummaryByChannelId[ch.channelId]
+                    if (!progs.isNullOrEmpty()) out[ch.channelId] = progs
+                }
+                out
+            }
+
+            var publishedInitialForRebuild = false
+            while (true) {
+                val published = SyncRepository.epgRevision.value
+                if (published != revision) {
+                    revision = published
+                    synchronized(summaryCacheLock) {
+                        cachedSummaryByChannelId.clear()
+                        cachedSummaryRefreshAt.clear()
+                        cachedSummaryChannelSig.clear()
+                        cachedSummaryEpgRev = revision
+                        cachedSummarySourcesSig = sourcesSig
+                    }
+                    lastSummaryClock = Long.MIN_VALUE
+                    nextEventRefresh = 0L
+                    publishedInitialForRebuild = false
+                }
+                val now = store.storePlatform.currentTimeMs() / 1000L
+                val clockMovedBack = now < lastSummaryClock
+                lastSummaryClock = now
+                val dueChannels = synchronized(summaryCacheLock) {
+                    epgChannels.filter { ch ->
+                        clockMovedBack ||
+                            cachedSummaryChannelSig[ch.channelId] != currentChannelSigs[ch.channelId] ||
+                            (cachedSummaryRefreshAt[ch.channelId] ?: Long.MIN_VALUE) <= now
+                    }
+                }
+                if (dueChannels.isNotEmpty()) {
+                    // P41: Prioritize favorites, active single-player channel, and Multi-View tiles first.
+                    val orderedDue = if (prioritySummaryIds.isEmpty()) {
+                        dueChannels
+                    } else {
+                        val hi = ArrayList<ChannelEntity>(prioritySummaryIds.size)
+                        val rest = ArrayList<ChannelEntity>(dueChannels.size)
+                        for (ch in dueChannels) {
+                            if (ch.channelId in prioritySummaryIds) hi.add(ch) else rest.add(ch)
+                        }
+                        if (hi.isEmpty()) dueChannels else hi + rest
+                    }
+                    val chunks = orderedDue.chunked(SUMMARY_CHUNK_SIZE)
+                    for ((chunkIdx, batch) in chunks.withIndex()) {
+                        ensureActive()
+                        val rows = queryChannelPrograms(
+                            channels = batch,
+                            windowStartSec = now,
+                            windowEndSec = now + GuideSummaryCache.SEARCH_HORIZON,
+                            sourcesByIdOverride = allSourcesById,
+                            maxSrcOffOverride = maxSrcOff,
+                            slim = true,
+                        )
+                        synchronized(summaryCacheLock) {
+                            if (cachedSummaryEpgRev == revision) {
+                                for (ch in batch) {
+                                    val (cur, nxt) = EpgSelectionPolicy.selectCurrentAndNext(rows[ch.channelId].orEmpty(), now)
+                                    val slimPair = listOfNotNull(cur, nxt)
+                                    if (slimPair.isEmpty()) {
+                                        cachedSummaryByChannelId.remove(ch.channelId)
+                                    } else {
+                                        cachedSummaryByChannelId[ch.channelId] = slimPair
+                                    }
+                                    val boundary = cur?.endEpochSec ?: nxt?.startEpochSec ?: Long.MAX_VALUE
+                                    val rawNext = if (nxt == null) minOf(now + 3600L, boundary) else boundary
+                                    cachedSummaryRefreshAt[ch.channelId] = if (rawNext == Long.MAX_VALUE) {
+                                        Long.MAX_VALUE
+                                    } else {
+                                        rawNext.coerceAtLeast(now + MIN_BOUNDARY_STEP_SEC)
+                                    }
+                                    cachedSummaryChannelSig[ch.channelId] = currentChannelSigs[ch.channelId] ?: 0L
+                                }
+                            }
+                        }
+                        // Publish immediately after chunk 0 when priority channels are present so UI updates fast.
+                        if (chunkIdx == 0 && chunks.size > 1 && prioritySummaryIds.isNotEmpty()) {
+                            publishSummarySnapshot(snapshotCachedSummaries(), now)
+                            publishedInitialForRebuild = true
+                        }
+                        if (chunkIdx < chunks.lastIndex) {
+                            yield()
+                        }
+                    }
+                    publishSummarySnapshot(snapshotCachedSummaries(), now)
+                    publishedInitialForRebuild = true
+                } else if (!publishedInitialForRebuild) {
+                    publishSummarySnapshot(snapshotCachedSummaries(), now)
+                    publishedInitialForRebuild = true
                 }
                 if (now >= nextEventRefresh) {
                     val programs = mutableMapOf<String, List<EpgProgramEntity>>()
@@ -225,8 +314,18 @@ internal class EpgGuideCoordinator(
                     nextEventRefresh = now + 300L
                 }
                 if (epgChannels.isEmpty() && sportsChannels.isEmpty()) break
-                val waitMs = cache.delayMillis(store.storePlatform.currentTimeMs() / 1000L)
-                    .coerceAtLeast(MIN_EPG_REFRESH_POLL_MS)
+                val nowAfter = store.storePlatform.currentTimeMs() / 1000L
+                val nextSummaryTarget = synchronized(summaryCacheLock) {
+                    epgChannels.minOfOrNull { cachedSummaryRefreshAt[it.channelId] ?: Long.MAX_VALUE } ?: Long.MAX_VALUE
+                }
+                val waitSec = if (nextSummaryTarget <= nowAfter) {
+                    1L
+                } else if (nowAfter <= 0L && nextSummaryTarget > Long.MAX_VALUE + nowAfter) {
+                    60L
+                } else {
+                    (nextSummaryTarget - nowAfter).coerceIn(1L, 60L)
+                }
+                val waitMs = (waitSec * 1_000L).coerceAtLeast(MIN_EPG_REFRESH_POLL_MS)
                 withTimeoutOrNull(waitMs) {
                     SyncRepository.epgRevision.first { it != revision }
                 }
@@ -248,6 +347,8 @@ internal class EpgGuideCoordinator(
         windowEndSec: Long,
         sourcesByIdOverride: Map<String, PlaylistSourceEntity>? = null,
         maxSrcOffOverride: Int? = null,
+        slim: Boolean = false,
+        sportsMatchSlim: Boolean = false,
     ): Map<String, List<EpgProgramEntity>> {
         if (channels.isEmpty()) return emptyMap()
         val st = store.uiStateHolder.value
@@ -269,22 +370,30 @@ internal class EpgGuideCoordinator(
         if (tvgs.isEmpty()) return emptyMap()
         val padSec = (maxSrcOff + maxChOff) * 60L
         val allTvgs = tvgs.toList()
-        val rows = if (allTvgs.size <= 450) {
-            store.db.epgProgramDao().getProgramsForTvgsInWindow(
-                tvgIdsLower = allTvgs,
+        val epgDao = store.db.epgProgramDao()
+        suspend fun fetchChunk(chunk: List<String>): List<EpgProgramEntity> = when {
+            slim -> epgDao.getSlimProgramsForTvgsInWindow(
+                tvgIdsLower = chunk,
                 windowStartSec = windowStartSec - padSec,
                 windowEndSec = windowEndSec + padSec,
             )
+            sportsMatchSlim -> epgDao.getSportsMatchProgramsForTvgsInWindow(
+                tvgIdsLower = chunk,
+                windowStartSec = windowStartSec - padSec,
+                windowEndSec = windowEndSec + padSec,
+            )
+            else -> epgDao.getProgramsForTvgsInWindow(
+                tvgIdsLower = chunk,
+                windowStartSec = windowStartSec - padSec,
+                windowEndSec = windowEndSec + padSec,
+            )
+        }
+        val rows = if (allTvgs.size <= 450) {
+            fetchChunk(allTvgs)
         } else {
             val acc = ArrayList<EpgProgramEntity>()
             for (chunk in allTvgs.chunked(450)) {
-                acc.addAll(
-                    store.db.epgProgramDao().getProgramsForTvgsInWindow(
-                        tvgIdsLower = chunk,
-                        windowStartSec = windowStartSec - padSec,
-                        windowEndSec = windowEndSec + padSec,
-                    ),
-                )
+                acc.addAll(fetchChunk(chunk))
             }
             acc
         }
@@ -344,6 +453,7 @@ internal class EpgGuideCoordinator(
         if (replaysOnly) {
             loadReplayWindowProgramsAsync()
         } else {
+            lastReplayLoadKey = null
             store.jobs.cancel(SettingsCoordinator.JOB_REPLAY_GUIDE_LOAD)
         }
     }
@@ -351,19 +461,68 @@ internal class EpgGuideCoordinator(
     fun loadReplayWindowProgramsAsync() {
         store.jobs.launchKeyed(store.parentScope, SettingsCoordinator.JOB_REPLAY_GUIDE_LOAD, store.ioDispatcher) {
             val st = store.uiStateHolder.value
-            val catchupChannels = st.visibleChannels.filter { it.hasCatchup }
-            if (catchupChannels.isEmpty()) {
+            val replayKey = Triple(SyncRepository.epgRevision.value, st.catalogRevision, st.activeProfile.id)
+            val rawCatchup = st.visibleChannels.filter { it.hasCatchup }
+            if (rawCatchup.isEmpty()) {
+                lastReplayLoadKey = replayKey
                 withContext(store.mainImmediate) {
                     store.uiStateHolder.update { it.copy(replayWindowProgramsByChannelId = emptyMap()) }
                 }
                 return@launchKeyed
             }
+            // M209: Prioritize favorites, use per-channel catchupDays with slim projections, and bound tail rows.
+            val favs = st.favoriteChannelIds
+            val ordered = if (favs.isEmpty()) {
+                rawCatchup
+            } else {
+                val hi = ArrayList<ChannelEntity>()
+                val rest = ArrayList<ChannelEntity>(rawCatchup.size)
+                for (ch in rawCatchup) {
+                    if (ch.channelId in favs) hi.add(ch) else rest.add(ch)
+                }
+                hi + rest
+            }
             val nowSec = store.storePlatform.currentTimeMs() / 1000L
-            val maxDays = catchupChannels.maxOfOrNull { it.catchupDays.coerceIn(1, 14) } ?: 7
-            val winStart = nowSec - (maxDays * 86_400L) - 3600L
             val winEnd = nowSec + 1800L
-            val loaded = queryChannelPrograms(catchupChannels, winStart, winEnd)
+            val loaded = LinkedHashMap<String, List<EpgProgramEntity>>(ordered.size)
+            var totalRows = 0
+
+            val head = ordered.take(MAX_REPLAY_PRELOAD_CHANNELS)
+            for ((days, group) in head.groupBy { it.catchupDays.coerceIn(1, 14) }) {
+                ensureActive()
+                if (totalRows >= MAX_REPLAY_PRELOAD_ROWS) break
+                val winStart = nowSec - (days * 86_400L) - 3600L
+                val rowsByCh = queryChannelPrograms(group, winStart, winEnd, slim = true)
+                for ((chId, rows) in rowsByCh) {
+                    if (rows.isEmpty()) continue
+                    val remaining = MAX_REPLAY_PRELOAD_ROWS - totalRows
+                    if (remaining <= 0) break
+                    val kept = if (rows.size > remaining) rows.takeLast(remaining) else rows
+                    loaded[chId] = kept
+                    totalRows += kept.size
+                }
+            }
+
+            val tail = ordered.drop(MAX_REPLAY_PRELOAD_CHANNELS)
+            if (tail.isNotEmpty() && totalRows < MAX_REPLAY_PRELOAD_ROWS) {
+                val tailWinStart = nowSec - 86_400L - 3600L
+                for (chunk in tail.chunked(200)) {
+                    ensureActive()
+                    if (totalRows >= MAX_REPLAY_PRELOAD_ROWS) break
+                    val rowsByCh = queryChannelPrograms(chunk, tailWinStart, winEnd, slim = true)
+                    for ((chId, rows) in rowsByCh) {
+                        if (rows.isEmpty()) continue
+                        val remaining = MAX_REPLAY_PRELOAD_ROWS - totalRows
+                        if (remaining <= 0) break
+                        val cap = minOf(MAX_REPLAY_ROWS_PER_TAIL_CHANNEL, remaining)
+                        val kept = if (rows.size > cap) rows.takeLast(cap) else rows
+                        loaded[chId] = kept
+                        totalRows += kept.size
+                    }
+                }
+            }
             ensureActive()
+            lastReplayLoadKey = replayKey
             withContext(store.mainImmediate) {
                 if (store.uiStateHolder.value.tvGuideReplaysOnly) {
                     store.uiStateHolder.update { it.copy(replayWindowProgramsByChannelId = loaded) }
@@ -483,7 +642,11 @@ internal class EpgGuideCoordinator(
             } else emptySet()
             ensureActive()
             val mergedHits: Set<String> = directAndPrefHits + ftsHits.orEmpty() + likeHits
-            val epgMatched = collectEligibleGuideMatches(stSnap, trimmed, includeCatchupDays = 0, limit = 30)
+            val epgMatched = if (trimmed.length >= 2) {
+                collectEligibleGuideMatches(stSnap, trimmed, includeCatchupDays = 0, limit = 30)
+            } else {
+                emptyList()
+            }
             val liveNowMatched = collectLiveNowMatches(
                 state = stSnap,
                 trimmed = trimmed,
@@ -544,7 +707,7 @@ internal class EpgGuideCoordinator(
         limit: Int = 150,
     ): List<EpgSearchResult> = withContext(store.ioDispatcher) {
         val trimmed = query.trim()
-        if (trimmed.isEmpty()) return@withContext emptyList()
+        if (trimmed.length < 2) return@withContext emptyList()
         collectEligibleGuideMatches(store.uiStateHolder.value, trimmed, includeCatchupDays, limit.coerceIn(1, 150))
     }
 
@@ -555,6 +718,29 @@ internal class EpgGuideCoordinator(
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@withContext emptyList()
         collectLiveNowMatches(store.uiStateHolder.value, trimmed, limit.coerceIn(1, 150))
+    }
+
+    suspend fun searchGuideProgramsAndLiveNow(
+        query: String,
+        includeCatchupDays: Int = 7,
+        programLimit: Int = 150,
+        liveLimit: Int = 60,
+    ): GuideCombinedSearchResult = withContext(store.ioDispatcher) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@withContext GuideCombinedSearchResult()
+        val state = store.uiStateHolder.value
+        val programs = if (trimmed.length >= 2) {
+            collectEligibleGuideMatches(state, trimmed, includeCatchupDays, programLimit.coerceIn(1, 150))
+        } else {
+            emptyList()
+        }
+        val liveNow = collectLiveNowMatches(
+            state = state,
+            trimmed = trimmed,
+            limit = liveLimit.coerceIn(1, 150),
+            precomputedEpg = programs,
+        )
+        GuideCombinedSearchResult(programHits = programs, liveNowHits = liveNow)
     }
 
     private fun gameMatchesLiveQuery(
@@ -725,6 +911,7 @@ internal class EpgGuideCoordinator(
         limit: Int,
         savedFilter: GuideProgramFilter? = null,
     ): List<EpgSearchResult> {
+        if (savedFilter == null && query.trim().length < 2) return emptyList()
         val nowSec = store.storePlatform.currentTimeMs() / 1000L
         val allSources = state.sources.associateBy { it.id }
         val enabledSources = allSources.filterValues { it.enabled }
@@ -773,38 +960,70 @@ internal class EpgGuideCoordinator(
         suspend fun collect(ftsQuery: String?): List<EpgSearchResult> {
             var best: List<EpgSearchResult> = emptyList()
             val pageSize = 512
+            val mergeThreshold = (limit * 4).coerceAtLeast(128)
+            fun mergeIntoBest(incoming: List<EpgSearchResult>) {
+                if (incoming.isEmpty()) return
+                best = (best + incoming).sortedWith(order)
+                    .distinctBy { savedFilter?.airingKey(it) ?: (it.channel.channelId to it.program.startEpochSec) }
+                    .take(limit)
+            }
             for ((sourceId, tvgs) in selectedChannels) {
                 val channelOptions = tvgs.mapValues { (_, channels) -> channels.sortedBy { it.sourceId != sourceId } }
-                for (tvgsChunk in channelOptions.keys.chunked(900)) {
-                    var afterId = Long.MIN_VALUE
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val page = runSuspendCatching {
-                            if (ftsQuery != null) {
+                val sourceShift = enabledSources[sourceId]?.epgOffsetMinutes ?: 0
+                if (ftsQuery != null) {
+                    for (tvgsChunk in channelOptions.keys.chunked(900)) {
+                        var afterId = Long.MIN_VALUE
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val page = runSuspendCatching {
                                 epgDao.searchWinningProgramsFtsPage(ftsQuery, sourceId, tvgsChunk, minDatabaseEnd, afterId, pageSize)
-                            } else {
-                                epgDao.searchWinningProgramsLikePage(query, sourceId, tvgsChunk, minDatabaseEnd, afterId, pageSize)
+                            }.getOrDefault(emptyList())
+                            // P2-03: expand all eligible sibling channels sharing tvgIdLower instead of dropping after the first.
+                            val matches = page.flatMap { rawProgram ->
+                                channelOptions[rawProgram.tvgIdLower].orEmpty().mapNotNull { channel ->
+                                    val channelShift = (channelPrefs[channel.channelId]?.epgOffsetMinutes ?: 0) + channel.tvgShiftMinutes
+                                    val display = rawProgram.withDisplayOffset(sourceShift + channelShift)
+                                    val eligible = display.endEpochSec > nowSec ||
+                                        (catchupDays > 0 && display.endEpochSec >= minDisplayEnd &&
+                                            StreamUrlResolver.isCatchupAvailable(channel, display, nowSec))
+                                    if (eligible && savedFilter?.accepts(channel, display) != false) EpgSearchResult(channel, display) else null
+                                }
                             }
-                        }.getOrDefault(emptyList())
-                        // P2-03: expand all eligible sibling channels sharing tvgIdLower instead of dropping after the first.
-                        val matches = page.flatMap { rawProgram ->
-                            channelOptions[rawProgram.tvgIdLower].orEmpty().mapNotNull { channel ->
-                                val sourceShift = enabledSources[sourceId]?.epgOffsetMinutes ?: 0
+                            mergeIntoBest(matches)
+                            if (page.size < pageSize) break
+                            afterId = page.last().id
+                        }
+                    }
+                } else {
+                    // M195: Single streamed pass per 900-tvg chunk pinned to the tvgIdLower index, no ORDER BY/LIMIT paging.
+                    val pending = ArrayList<EpgSearchResult>(mergeThreshold)
+                    runSuspendCatching {
+                        store.db.searchWinningProgramsLikeStreamed(
+                            query = query,
+                            sourceId = sourceId,
+                            tvgIdsLower = channelOptions.keys.toList(),
+                            minEndSec = minDatabaseEnd,
+                        ) { rawProgram ->
+                            val channels = channelOptions[rawProgram.tvgIdLower].orEmpty()
+                            for (channel in channels) {
                                 val channelShift = (channelPrefs[channel.channelId]?.epgOffsetMinutes ?: 0) + channel.tvgShiftMinutes
                                 val display = rawProgram.withDisplayOffset(sourceShift + channelShift)
                                 val eligible = display.endEpochSec > nowSec ||
                                     (catchupDays > 0 && display.endEpochSec >= minDisplayEnd &&
                                         StreamUrlResolver.isCatchupAvailable(channel, display, nowSec))
-                                if (eligible && savedFilter?.accepts(channel, display) != false) EpgSearchResult(channel, display) else null
+                                if (eligible && savedFilter?.accepts(channel, display) != false) {
+                                    pending.add(EpgSearchResult(channel, display))
+                                    if (pending.size >= mergeThreshold) {
+                                        mergeIntoBest(pending)
+                                        pending.clear()
+                                    }
+                                }
                             }
                         }
-                        if (matches.isNotEmpty()) {
-                            best = (best + matches).sortedWith(order)
-                                .distinctBy { savedFilter?.airingKey(it) ?: (it.channel.channelId to it.program.startEpochSec) }
-                                .take(limit)
-                        }
-                        if (page.size < pageSize) break
-                        afterId = page.last().id
+                    }
+                    if (pending.isNotEmpty()) {
+                        mergeIntoBest(pending)
+                        pending.clear()
                     }
                 }
             }
@@ -823,6 +1042,9 @@ internal class EpgGuideCoordinator(
     private companion object {
         const val MIN_EPG_REFRESH_POLL_MS = 5_000L
         const val MIN_BOUNDARY_STEP_SEC = 5L
-        const val CHUNK_YIELD_MS = 10L
+        const val SUMMARY_CHUNK_SIZE = 256
+        const val MAX_REPLAY_PRELOAD_CHANNELS = 60
+        const val MAX_REPLAY_ROWS_PER_TAIL_CHANNEL = 4
+        const val MAX_REPLAY_PRELOAD_ROWS = 20_000
     }
 }

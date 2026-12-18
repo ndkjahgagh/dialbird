@@ -810,7 +810,12 @@ class MultiViewAndSyncRemediationTest {
         override fun putEnabledLeagues(leagues: Set<String>) = Unit
     }
 
-    private fun sportsGame(id: String, startTs: Long, league: String = "nfl") = GameEventItem(
+    private fun sportsGame(
+        id: String,
+        startTs: Long,
+        league: String = "nfl",
+        broadcastNetworks: List<String> = emptyList(),
+    ) = GameEventItem(
         gameId = id,
         league = league,
         isLive = false,
@@ -818,6 +823,7 @@ class MultiViewAndSyncRemediationTest {
         startTs = startTs,
         homeTeam = TeamCompetitor(espnId = "h$id", name = "Home", abbreviation = "HOM"),
         awayTeam = TeamCompetitor(espnId = "a$id", name = "Away", abbreviation = "AWY"),
+        broadcastNetworks = broadcastNetworks,
     )
 
     @Test
@@ -855,7 +861,7 @@ class MultiViewAndSyncRemediationTest {
             EspnFetchSnapshot(
                 scoreboardEventsByLeague = emptyMap(),
                 teamSchedules = emptyMap(),
-                allEvents = listOf(sportsGame("g1", 1_700_003_600L)),
+                allEvents = listOf(sportsGame("g1", 1_700_003_600L, broadcastNetworks = listOf("ESPN"))),
                 scoresStale = false,
                 lastSuccessEpochSec = 100.0,
             )
@@ -951,7 +957,7 @@ class MultiViewAndSyncRemediationTest {
                 EspnFetchSnapshot(
                     scoreboardEventsByLeague = emptyMap(),
                     teamSchedules = emptyMap(),
-                    allEvents = listOf(sportsGame("g1", 1_700_003_600L)),
+                    allEvents = listOf(sportsGame("g1", 1_700_003_600L, broadcastNetworks = listOf("ESPN"))),
                     scoresStale = false,
                     lastSuccessEpochSec = 100.0,
                 )
@@ -984,7 +990,7 @@ class MultiViewAndSyncRemediationTest {
             // Run bootstrap concurrently with refresh to verify matcherLock synchronization.
             val bootJob = launch(ioDispatcher) { c.bootstrap() }
             withContext(mainDispatcher) { c.refreshSportsData(force = true) }
-            epgEntered.await()
+            kotlinx.coroutines.withTimeout(10_000L) { epgEntered.await() }
             bootJob.join()
 
             // Disable Sports module while recomputeMatchedSports is awaiting EPG query.
@@ -993,7 +999,7 @@ class MultiViewAndSyncRemediationTest {
                 c.shutdownForModuleDisabled()
             }
             epgRelease.complete(Unit)
-            epgExited.await()
+            kotlinx.coroutines.withTimeout(10_000L) { epgExited.await() }
 
             // Flush main dispatcher to verify no stale publish occurred.
             withContext(mainDispatcher) { Unit }
@@ -1011,10 +1017,10 @@ class MultiViewAndSyncRemediationTest {
     @Test
     fun sportsOnDemandEpgPreloadBoundsWindowAndSkipsCachedChannels() = runTest(dispatcher) {
         val nowSec = 1_700_000_000L
-        val earlyNearGame = sportsGame("g_today_early", startTs = nowSec + 1_800L)
-        val lateNearGame = sportsGame("g_today_late", startTs = nowSec + 7_200L)
-        val middleNearGame = sportsGame("g_today_mid", startTs = nowSec + 3_600L)
-        val farSeasonGame = sportsGame("g_season_end", startTs = nowSec + 90L * 86_400L)
+        val earlyNearGame = sportsGame("g_today_early", startTs = nowSec + 1_800L, broadcastNetworks = listOf("ESPN", "FOX"))
+        val lateNearGame = sportsGame("g_today_late", startTs = nowSec + 7_200L, broadcastNetworks = listOf("ESPN", "FOX"))
+        val middleNearGame = sportsGame("g_today_mid", startTs = nowSec + 3_600L, broadcastNetworks = listOf("ESPN", "FOX"))
+        val farSeasonGame = sportsGame("g_season_end", startTs = nowSec + 90L * 86_400L, broadcastNetworks = listOf("ESPN", "FOX"))
 
         val queries = mutableListOf<Triple<List<String>, Long, Long>>()
         val host = object : SportsHost {
@@ -1078,8 +1084,10 @@ class MultiViewAndSyncRemediationTest {
         assertEquals(1, queries.size)
         val (queriedIds, winStart, winEnd) = queries.single()
         assertEquals(listOf("espn1", "fox1"), queriedIds)
-        assertEquals("winStart must be minNearGameStart - 2h", earlyNearGame.startTs - 2L * 3_600L, winStart)
-        assertEquals("winEnd must be maxNearGameStart + 6h (excluding 90d far season game)", lateNearGame.startTs + 6L * 3_600L, winEnd)
+        assertTrue("winStart must cover earlyNearGame - 30m", winStart <= earlyNearGame.startTs - 1_800L)
+        assertTrue("winEnd must cover lateNearGame + 4h", winEnd >= lateNearGame.startTs + 14_400L)
+        assertEquals("bucket span must be 11h", 11L * 3_600L, winEnd - winStart)
+        assertTrue("winEnd must exclude 90d far season game", winEnd < farSeasonGame.startTs - 80L * 86_400L)
 
         // Second recompute with another game whose [start - 2h, start + 6h] window falls strictly inside
         // the already-cached window at the same epgRev must reuse cached channels without re-querying SQLite.

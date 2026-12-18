@@ -245,6 +245,19 @@ internal class StoreBootstrapCoordinator(
     fun startBackgroundInitialization(skipCustomSeed: Boolean = false) = store.bootstrap_startBackgroundInitialization(skipCustomSeed)
     suspend fun applyUserSyncModuleInference() = store.bootstrap_applyUserSyncModuleInference()
     fun reloadUxAndProfilePrefs(profileId: String) = store.bootstrap_reloadUxAndProfilePrefs(profileId)
+
+    companion object {
+        const val PREF_DB_QUICK_CHECK_AT_MS = "db_quick_check_at_ms"
+        const val PREF_DB_CLEAN_SHUTDOWN = "db_clean_shutdown"
+        const val QUICK_CHECK_INTERVAL_MS = 14L * 24L * 60L * 60L * 1_000L
+        const val JOB_DB_INTEGRITY_CHECK = "db_integrity_quick_check"
+
+        internal fun shouldRunIntegrityQuickCheck(
+            hadCleanShutdown: Boolean,
+            lastCheckAtMs: Long,
+            nowMs: Long,
+        ): Boolean = !hadCleanShutdown || lastCheckAtMs <= 0L || (nowMs - lastCheckAtMs) >= QUICK_CHECK_INTERVAL_MS
+    }
 }
 
 internal fun DialbirdStore.bootstrap_readStoredRemoteKeyBindings(): RemoteKeyBindings {
@@ -565,6 +578,9 @@ internal fun DialbirdStore.bootstrap_startBackgroundInitialization(skipCustomSee
                 sports.bootstrap()
             }
         }
+        val hadCleanShutdown = prefs.getBoolean(StoreBootstrapCoordinator.PREF_DB_CLEAN_SHUTDOWN, true)
+        val lastQuickCheckAtMs = prefs.getLong(StoreBootstrapCoordinator.PREF_DB_QUICK_CHECK_AT_MS, 0L)
+        prefs.edit(commit = false) { putBoolean(StoreBootstrapCoordinator.PREF_DB_CLEAN_SHUTDOWN, false) }
         val stSnap = uiStateHolder.value
         resolvedSourceSyncPlatform.schedulePeriodicSync(
             intervalHours = stSnap.epgRefreshIntervalHours,
@@ -580,11 +596,8 @@ internal fun DialbirdStore.bootstrap_startBackgroundInitialization(skipCustomSee
                 sync.maybeSyncOnLaunch()
             }
         }
-        val dbCheck = runSuspendCatching { db.runIntegrityQuickCheck() }.getOrNull()
-        if (dbCheck != null && !dbCheck.ok) {
-            withContext(mainImmediate) {
-                showToast(str(VmStringKey.ERR_DATABASE_INTEGRITY_WARNING, dbCheck.messages.firstOrNull().orEmpty()))
-            }
+        if (StoreBootstrapCoordinator.shouldRunIntegrityQuickCheck(hadCleanShutdown, lastQuickCheckAtMs, storePlatform.currentTimeMs())) {
+            scheduleDeferredIntegrityQuickCheck(initialDelayMs = 15_000L)
         }
         } finally {
             withContext(mainImmediate) {
@@ -598,6 +611,42 @@ internal fun DialbirdStore.bootstrap_startBackgroundInitialization(skipCustomSee
                 if (!startupStateHydrated) {
                     startupStateHydrated = true
                     deepLinks.maybeExecutePendingDeepLink()
+                }
+            }
+        }
+    }
+}
+
+internal fun DialbirdStore.scheduleDeferredIntegrityQuickCheck(
+    initialDelayMs: Long = 15_000L,
+    force: Boolean = false,
+) {
+    jobs.launchKeyed(parentScope, StoreBootstrapCoordinator.JOB_DB_INTEGRITY_CHECK, ioDispatcher) {
+        if (initialDelayMs > 0L) kotlinx.coroutines.delay(initialDelayMs)
+        fun isStoreBusy(): Boolean {
+            val st = uiStateHolder.value
+            return st.isSyncing ||
+                st.singlePlayer.isSinglePlayerOpen ||
+                st.multiView.tileChannels.isNotEmpty() ||
+                st.recordings.any { it.status == com.dialbird.app.recording.Recording.ACTIVE }
+        }
+        if (!force) {
+            var attempts = 0
+            while (attempts < 8 && isStoreBusy()) {
+                attempts++
+                kotlinx.coroutines.delay(15_000L)
+            }
+            if (isStoreBusy()) return@launchKeyed
+        }
+        val dbCheck = runSuspendCatching { db.runIntegrityQuickCheck() }.getOrNull()
+        if (dbCheck != null) {
+            if (dbCheck.ok) {
+                prefs.edit(commit = false) {
+                    putLong(StoreBootstrapCoordinator.PREF_DB_QUICK_CHECK_AT_MS, storePlatform.currentTimeMs())
+                }
+            } else {
+                withContext(mainImmediate) {
+                    showToast(str(VmStringKey.ERR_DATABASE_INTEGRITY_WARNING, dbCheck.messages.firstOrNull().orEmpty()))
                 }
             }
         }

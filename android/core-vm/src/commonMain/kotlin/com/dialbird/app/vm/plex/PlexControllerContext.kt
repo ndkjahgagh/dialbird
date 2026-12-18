@@ -76,6 +76,8 @@ internal class PlexControllerContext(
     val homeRevision = VmAtomicLong(0L)
     val loadedHomeRevision = VmAtomicLong(0L)
     val homeLoadedAtMs = VmAtomicLong(0L)
+    val lastHomeSmartDownloadSyncAtMs = VmAtomicLong(0L)
+    @Volatile var sseHealthy: Boolean = false
 
     var plexPlaybackPlanJob: Job? = null
 
@@ -126,8 +128,9 @@ internal class PlexControllerContext(
     val plexHomeStale: Boolean
         get() {
             val last = homeLoadedAtMs.get()
+            val ttlMs = if (sseHealthy) HOME_ACTIVITY_TTL_SSE_HEALTHY_MS else HOME_ACTIVITY_TTL_MS
             return homeRevision.get() != loadedHomeRevision.get() ||
-                (last != 0L && clock() - last >= HOME_ACTIVITY_TTL_MS)
+                (last != 0L && clock() - last >= ttlMs)
         }
 
     fun showToast(msg: String) = toasts.showToast(msg)
@@ -502,6 +505,8 @@ internal class PlexControllerContext(
 
     companion object {
         internal const val HOME_ACTIVITY_TTL_MS = 60_000L
+        internal const val HOME_ACTIVITY_TTL_SSE_HEALTHY_MS = 12L * 60_000L
+        internal const val HOME_SMART_DOWNLOAD_THROTTLE_MS = 15L * 60_000L
         internal const val MAX_STOPPED_SESSIONS = 32
         internal const val MAX_TRACKED_PART_SELECTIONS = 128
     }

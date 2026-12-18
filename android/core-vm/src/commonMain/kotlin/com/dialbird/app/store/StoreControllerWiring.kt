@@ -828,6 +828,12 @@ internal fun DialbirdStore.createSports(): SportsController = SportsController(
             windowEndSec: Long,
         ): Map<String, List<EpgProgramEntity>> =
             epgGuide.queryChannelPrograms(channels, windowStartSec, windowEndSec)
+        override suspend fun queryChannelProgramsForSportsMatchAsync(
+            channels: List<ChannelEntity>,
+            windowStartSec: Long,
+            windowEndSec: Long,
+        ): Map<String, List<EpgProgramEntity>> =
+            epgGuide.queryChannelPrograms(channels, windowStartSec, windowEndSec, sportsMatchSlim = true)
         override fun scheduleTvHomeChannelSync() = catalogProjection.scheduleTvHomeChannelSync()
         override fun reclassifyLocalChannelsAsync() = catalogProjection.reclassifyLocalChannelsAsync()
     },

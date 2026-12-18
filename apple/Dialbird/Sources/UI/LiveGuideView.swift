@@ -1948,8 +1948,9 @@ struct LiveGuideView: View {
         guard taskKey.query.count >= 2 else { return }
         do {
             try await Task.sleep(nanoseconds: 150_000_000)
-            let hits = try await model.store.searchGuidePrograms(query: taskKey.query, includeCatchupDays: 7, limit: 80)
-            let liveHits = try await model.store.searchLiveNowMatches(query: taskKey.query, limit: 40)
+            let combined = try await model.store.searchGuideProgramsAndLiveNow(query: taskKey.query, includeCatchupDays: 7, programLimit: 80, liveLimit: 40)
+            let hits = combined.programHits
+            let liveHits = combined.liveNowHits
             let current = model.uiState
             let currentQuery = (pendingQuery ?? current.directorySearchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !Task.isCancelled,

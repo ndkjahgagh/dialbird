@@ -13,6 +13,9 @@ import androidx.sqlite.execSQL
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDao
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 expect open class DialbirdDatabaseCompanionBase()
@@ -555,6 +558,87 @@ abstract class DialbirdDatabase : RoomDatabase() {
                     messages = listOf(err.message ?: err::class.simpleName ?: "quick_check_failed"),
                 )
             }
+    }
+}
+
+/**
+ * Single streamed pass per 900-tvg chunk for EPG LIKE fallback (`M195`), pinned to
+ * `index_epg_programs_tvgIdLower_startEpochSec_endEpochSec` with unary `+e.sourceId = ?`
+ * and no `ORDER BY`/`LIMIT`/`afterId` paging so SQLite walks each winning channel's
+ * index slice once with periodic cancellation checks.
+ */
+suspend fun DialbirdDatabase.searchWinningProgramsLikeStreamed(
+    query: String,
+    sourceId: String,
+    tvgIdsLower: List<String>,
+    minEndSec: Long,
+    onMatch: (EpgProgramEntity) -> Unit,
+) {
+    val cleanQuery = query.trim()
+    if (cleanQuery.isEmpty() || tvgIdsLower.isEmpty()) return
+    val likePattern = buildString(cleanQuery.length + 8) {
+        append('%')
+        for (ch in cleanQuery) {
+            when (ch) {
+                '\\', '%', '_' -> {
+                    append('\\')
+                    append(ch)
+                }
+                else -> append(ch)
+            }
+        }
+        append('%')
+    }
+    val job = currentCoroutineContext()[Job]
+    val distinct = tvgIdsLower.distinct()
+    for (chunk in distinct.chunked(900)) {
+        currentCoroutineContext().ensureActive()
+        val placeholders = List(chunk.size) { "?" }.joinToString(",")
+        val sql =
+            "SELECT e.id, e.sourceId, e.tvgIdLower, e.startEpochSec, e.endEpochSec, e.title, " +
+                "e.subtitle, e.description, e.category, e.isLive, e.isNew, e.iconUrl, " +
+                "e.normBlob, e.isSpecificMatchup, e.feedKey, e.catchupId " +
+                "FROM epg_programs e INDEXED BY index_epg_programs_tvgIdLower_startEpochSec_endEpochSec " +
+                "WHERE e.tvgIdLower IN ($placeholders) AND e.endEpochSec >= ? AND +e.sourceId = ? " +
+                "AND (e.title LIKE ? ESCAPE '\\' OR e.subtitle LIKE ? ESCAPE '\\' OR e.description LIKE ? ESCAPE '\\')"
+        useReaderConnection { transactor ->
+            transactor.usePrepared(sql) { stmt ->
+                var idx = 1
+                for (tvg in chunk) {
+                    stmt.bindText(idx++, tvg)
+                }
+                stmt.bindLong(idx++, minEndSec)
+                stmt.bindText(idx++, sourceId)
+                stmt.bindText(idx++, likePattern)
+                stmt.bindText(idx++, likePattern)
+                stmt.bindText(idx, likePattern)
+                var scanned = 0
+                while (stmt.step()) {
+                    if ((scanned and 255) == 0 && job?.isActive == false) break
+                    scanned++
+                    onMatch(
+                        EpgProgramEntity(
+                            id = stmt.getLong(0),
+                            sourceId = stmt.getText(1),
+                            tvgIdLower = stmt.getText(2),
+                            startEpochSec = stmt.getLong(3),
+                            endEpochSec = stmt.getLong(4),
+                            title = stmt.getText(5),
+                            subtitle = stmt.getText(6),
+                            description = stmt.getText(7),
+                            category = stmt.getText(8),
+                            isLive = stmt.getLong(9) != 0L,
+                            isNew = stmt.getLong(10) != 0L,
+                            iconUrl = stmt.getText(11),
+                            normBlob = stmt.getText(12),
+                            isSpecificMatchup = stmt.getLong(13) != 0L,
+                            feedKey = stmt.getLong(14),
+                            catchupId = stmt.getText(15),
+                        ),
+                    )
+                }
+            }
+        }
     }
 }
 

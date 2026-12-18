@@ -339,8 +339,12 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
         }
     }
 
-    LaunchedEffect(isVisible, windowState.isMinimized) {
-        store.setHostWindowHidden((!isVisible || windowState.isMinimized) && trayManager.isInstalled)
+    LaunchedEffect(isVisible, windowState.isMinimized, popOutMultiViewWorkspace, poppedOutTileIndices) {
+        val playbackVisibleElsewhere = popOutMultiViewWorkspace || poppedOutTileIndices.isNotEmpty()
+        store.setHostWindowHidden(
+            hidden = !isVisible || windowState.isMinimized,
+            playbackVisibleElsewhere = playbackVisibleElsewhere,
+        )
         if (isVisible && !windowState.isMinimized) {
             withContext(Dispatchers.IO) { DesktopTimeZoneRefresher.refresh() }
             periodicSyncScheduler.nudge()

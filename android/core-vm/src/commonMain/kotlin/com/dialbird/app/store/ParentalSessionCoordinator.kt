@@ -565,6 +565,7 @@ internal class ParentalSessionCoordinator(
                         !(curRules.restricted && curRules.lockReplays)
                     ) {
                         store.plexController.syncPlexArtworkAuth(pCfg)
+                        store.plexController.bumpHomeRevision()
                     }
                 }
             }

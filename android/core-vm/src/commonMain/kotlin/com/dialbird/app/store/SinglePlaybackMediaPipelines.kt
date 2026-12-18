@@ -1165,7 +1165,10 @@ internal class SinglePlaybackMediaPipelines(
         val planGen = store.plexController.plexPlaybackPlanGen.incrementAndGet()
         val sessionGen = store.plexController.plexSessionGen.get()
         val initialQueue = episodeQueue.ifEmpty {
-            if (item.type.equals("episode", ignoreCase = true) && item.grandparentRatingKey.isNotBlank()) {
+            if (item.type.equals("episode", ignoreCase = true) &&
+                item.grandparentRatingKey.isNotBlank() &&
+                st.plex.detailChildren.any { it.ratingKey == item.ratingKey }
+            ) {
                 st.plex.detailChildren
             } else {
                 emptyList()
@@ -1247,7 +1250,24 @@ internal class SinglePlaybackMediaPipelines(
                 ) {
                     return@launch
                 }
-                val allowedQueue = initialQueue.filter { ep ->
+                val sourceQueue = if (initialQueue.isEmpty() &&
+                    !plan.isOffline &&
+                    resolvedItem.type.equals("episode", ignoreCase = true)
+                ) {
+                    val seasonKey = resolvedItem.parentRatingKey.ifBlank { item.parentRatingKey }
+                    if (seasonKey.isNotBlank()) {
+                        withContext(store.ioDispatcher) {
+                            runSuspendCatching {
+                                store.plexController.fetchEpisodeSeasonQueueAsync(seasonKey)
+                            }.getOrDefault(emptyList())
+                        }
+                    } else {
+                        emptyList()
+                    }
+                } else {
+                    initialQueue
+                }
+                val allowedQueue = sourceQueue.filter { ep ->
                     isPlexEpisodeAllowed(ep, effectiveSection, latestState)
                 }
                 val resolvedNextEpisode = nextEpisode?.takeIf { ne ->

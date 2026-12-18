@@ -1360,13 +1360,14 @@ class SourceSyncController(
      */
     fun startDispatcharrWatcherIfNeeded() {
         if (!ui.value.enabledModules.iptvLive) return
-        if (!host.isHostForeground() || dispatcharrWatchJob?.isActive == true) return
+        if (!host.isHostForeground() || !ui.value.isHostWindowVisible || dispatcharrWatchJob?.isActive == true) return
         dispatcharrWatchJob = scope.launch {
             delay(DispatcharrRefreshPolicy.FIRST_CHECK_DELAY_MS)
             while (isActive) {
                 val st = ui.value
                 if (st.enabledModules.iptvLive &&
                     host.isHostForeground() &&
+                    st.isHostWindowVisible &&
                     hasEnabledDispatcharrSource() &&
                     syncJob?.isActive != true &&
                     !st.effectiveParentRules.restricted &&

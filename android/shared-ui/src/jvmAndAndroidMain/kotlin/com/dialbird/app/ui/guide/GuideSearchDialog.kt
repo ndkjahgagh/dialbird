@@ -179,15 +179,33 @@ internal fun GuideProgramSearchDialog(
         catalog.dispatcharrRecordings.takeIf { saved?.excludeRecorded == true },
     ) { Any() }
     val channelHits = rememberGuideHits(term, scope) { onSearchChannels(it).distinctBy { ch -> ch.channelId } }
-    val programHits = rememberGuideHits(term, scope) {
-        val preset = saved
-        (if (preset != null) guideStore.runSavedGuideSearch(owner, preset) else onSearch(it))
-            .distinctBy { hit -> hit.channel.channelId to hit.program.startEpochSec }
-    }
     val liveScope = remember(scope, catalog.games, catalog.epgSummaryEpochSec) { Any() }
-    val liveNowHits = rememberGuideHits(term, liveScope) {
-        if (saved != null) emptyList() else guideStore.searchLiveNowMatches(it)
-    }
+    val combinedSearchHits = rememberGuideHits(term, liveScope) { q ->
+        val preset = saved
+        if (preset != null) {
+            listOf(
+                com.dialbird.app.GuideCombinedSearchResult(
+                    programHits = guideStore.runSavedGuideSearch(owner, preset)
+                        .distinctBy { hit -> hit.channel.channelId to hit.program.startEpochSec },
+                    liveNowHits = emptyList(),
+                ),
+            )
+        } else {
+            val combined = guideStore.searchGuideProgramsAndLiveNow(
+                query = q,
+                includeCatchupDays = 7,
+                programLimit = 150,
+                liveLimit = 60,
+            )
+            listOf(
+                combined.copy(
+                    programHits = combined.programHits.distinctBy { hit -> hit.channel.channelId to hit.program.startEpochSec },
+                ),
+            )
+        }
+    }?.firstOrNull()
+    val programHits = combinedSearchHits?.programHits
+    val liveNowHits = combinedSearchHits?.liveNowHits
     val libraryScope = remember(
         scope, catalog.iptvVod, catalog.plex, catalog.jellyfin, catalog.enabledModules,
         catalog.sources, catalog.iptvVodEnabled, libraryEnabled,

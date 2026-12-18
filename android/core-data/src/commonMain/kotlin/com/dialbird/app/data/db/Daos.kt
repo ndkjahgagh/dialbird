@@ -581,6 +581,84 @@ interface EpgProgramDao {
     }
 
     @Query(
+        "SELECT e.id, e.sourceId, e.tvgIdLower, e.startEpochSec, e.endEpochSec, e.title, e.subtitle, " +
+            "'' AS description, e.category, e.isLive, e.isNew, '' AS iconUrl, '' AS normBlob, " +
+            "e.isSpecificMatchup, e.feedKey, e.catchupId " +
+            "FROM epg_programs e " +
+            "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
+            "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
+            "WHERE (s.enabled = 1 OR x.enabled = 1) AND e.tvgIdLower IN (:tvgIdsLower) " +
+            "AND e.endEpochSec > :windowStartSec AND e.startEpochSec < :windowEndSec " +
+            "ORDER BY COALESCE(s.priority, 100000) ASC, e.startEpochSec ASC"
+    )
+    suspend fun getSlimProgramsForTvgsInWindowChunk(
+        tvgIdsLower: List<String>,
+        windowStartSec: Long,
+        windowEndSec: Long,
+    ): List<EpgProgramEntity>
+
+    suspend fun getSlimProgramsForTvgsInWindow(
+        tvgIdsLower: List<String>,
+        windowStartSec: Long,
+        windowEndSec: Long,
+    ): List<EpgProgramEntity> {
+        if (tvgIdsLower.isEmpty()) return emptyList()
+        val distinct = tvgIdsLower.distinct()
+        if (distinct.size <= 900) {
+            return getSlimProgramsForTvgsInWindowChunk(distinct, windowStartSec, windowEndSec)
+        }
+        val priorityBySourceId = getPlaylistSourcesForRanking().associate { it.id to it.priority }
+        return distinct.chunked(900)
+            .flatMap { chunk -> getSlimProgramsForTvgsInWindowChunk(chunk, windowStartSec, windowEndSec) }
+            .sortedWith(
+                compareBy<EpgProgramEntity>(
+                    { priorityBySourceId[it.sourceId] ?: EXTRA_EPG_FALLBACK_PRIORITY },
+                    { it.startEpochSec },
+                    { it.id },
+                ),
+            )
+    }
+
+    @Query(
+        "SELECT e.id, e.sourceId, e.tvgIdLower, e.startEpochSec, e.endEpochSec, e.title, e.subtitle, " +
+            "'' AS description, e.category, e.isLive, e.isNew, '' AS iconUrl, e.normBlob, " +
+            "e.isSpecificMatchup, e.feedKey, e.catchupId " +
+            "FROM epg_programs e " +
+            "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
+            "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
+            "WHERE (s.enabled = 1 OR x.enabled = 1) AND e.tvgIdLower IN (:tvgIdsLower) " +
+            "AND e.endEpochSec > :windowStartSec AND e.startEpochSec < :windowEndSec " +
+            "ORDER BY COALESCE(s.priority, 100000) ASC, e.startEpochSec ASC"
+    )
+    suspend fun getSportsMatchProgramsForTvgsInWindowChunk(
+        tvgIdsLower: List<String>,
+        windowStartSec: Long,
+        windowEndSec: Long,
+    ): List<EpgProgramEntity>
+
+    suspend fun getSportsMatchProgramsForTvgsInWindow(
+        tvgIdsLower: List<String>,
+        windowStartSec: Long,
+        windowEndSec: Long,
+    ): List<EpgProgramEntity> {
+        if (tvgIdsLower.isEmpty()) return emptyList()
+        val distinct = tvgIdsLower.distinct()
+        if (distinct.size <= 900) {
+            return getSportsMatchProgramsForTvgsInWindowChunk(distinct, windowStartSec, windowEndSec)
+        }
+        val priorityBySourceId = getPlaylistSourcesForRanking().associate { it.id to it.priority }
+        return distinct.chunked(900)
+            .flatMap { chunk -> getSportsMatchProgramsForTvgsInWindowChunk(chunk, windowStartSec, windowEndSec) }
+            .sortedWith(
+                compareBy<EpgProgramEntity>(
+                    { priorityBySourceId[it.sourceId] ?: EXTRA_EPG_FALLBACK_PRIORITY },
+                    { it.startEpochSec },
+                    { it.id },
+                ),
+            )
+    }
+
+    @Query(
         "SELECT e.tvgIdLower AS tvgIdLower, e.sourceId AS sourceId FROM epg_programs e " +
             "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
             "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +

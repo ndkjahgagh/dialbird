@@ -636,15 +636,23 @@ class LocalizedBackupRestoreException(
     cause: Throwable? = null,
 ) : IllegalArgumentException(message, cause)
 
+data class GuideCombinedSearchResult(
+    val programHits: List<EpgSearchResult> = emptyList(),
+    val liveNowHits: List<LiveNowSearchHit> = emptyList(),
+)
+
 data class MainUiState(
     val parent: ParentRules = ParentRules(),
     val recordings: List<Recording> = emptyList(),
     val activeSection: NavSection = NavSection.TV_GUIDE,
     val activeSportsTab: SportsSubTab = SportsSubTab.GAME_HUB,
+    val catalogRevision: Long = 0L,
+    val epgRevision: Long = 0L,
+    val epgSummaryEpochSec: Long = 0L,
+    val isHostWindowVisible: Boolean = true,
     val sources: List<PlaylistSourceEntity> = emptyList(),
     val visibleChannels: List<ChannelEntity> = emptyList(),
     val allEnabledChannels: List<ChannelEntity> = emptyList(),
-    val catalogRevision: Long = 0L,
     val buckets: List<String> = emptyList(),
     val selectedBucket: String? = null,
     val tvGuideGridMode: Boolean = true,
@@ -667,8 +675,6 @@ data class MainUiState(
     val favoriteOrderIds: List<String> = emptyList(),
     val recentChannelIds: List<String> = emptyList(),
     val epgByChannelId: Map<String, List<EpgProgramEntity>> = emptyMap(),
-    val epgRevision: Long = 0L,
-    val epgSummaryEpochSec: Long = 0L,
     val sportsReplays: List<SportsReplayEntity> = emptyList(),
     val replayCountsBySource: Map<String, Int> = emptyMap(),
     val myTeamEntities: List<MyTeamEntity> = emptyList(),

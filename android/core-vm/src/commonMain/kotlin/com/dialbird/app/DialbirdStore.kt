@@ -1071,6 +1071,13 @@ class DialbirdStore(
         limit: Int = 60,
     ): List<LiveNowSearchHit> = epgGuide.searchLiveNowMatches(query, limit)
 
+    suspend fun searchGuideProgramsAndLiveNow(
+        query: String,
+        includeCatchupDays: Int = 7,
+        programLimit: Int = 150,
+        liveLimit: Int = 60,
+    ): GuideCombinedSearchResult = epgGuide.searchGuideProgramsAndLiveNow(query, includeCatchupDays, programLimit, liveLimit)
+
     suspend fun searchGuideChannels(query: String, limit: Int = 80): List<ChannelEntity> =
         epgGuide.searchGuideChannels(query, limit)
 
@@ -1759,7 +1766,8 @@ class DialbirdStore(
     fun onHostWindowRefocused() {
         plexController.onForeground()
     }
-    fun setHostWindowHidden(hidden: Boolean) = hostLifecycle.setHostWindowHidden(hidden)
+    fun setHostWindowHidden(hidden: Boolean, playbackVisibleElsewhere: Boolean = false) =
+        hostLifecycle.setHostWindowHidden(hidden, playbackVisibleElsewhere)
     fun onHostWindowHiddenToTray(playbackVisibleElsewhere: Boolean = false): Boolean =
         hostLifecycle.onHostWindowHiddenToTray(playbackVisibleElsewhere)
     fun onHostWindowShownFromTray() = hostLifecycle.onHostWindowShownFromTray()
