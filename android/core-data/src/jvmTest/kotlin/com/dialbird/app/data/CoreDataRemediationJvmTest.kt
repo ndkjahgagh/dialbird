@@ -42,6 +42,7 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import okio.BufferedSource
+import okio.buffer
 import java.io.File
 import java.io.IOException
 import java.net.InetAddress
@@ -554,6 +555,200 @@ class CoreDataRemediationJvmTest {
             ChannelIdRemapper.remapChannelIdsLocked(db, mapOf("old1" to "old2", "old2" to "new3"))
             assertEquals("old2", db.recordingDao().find("rec-a")?.channelId)
             assertEquals("new3", db.recordingDao().find("rec-b")?.channelId)
+        } finally {
+            db.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun h12_sanitizeRequestHeadersPreservesCookieAndStripsOnCrossOriginRedirect() = runBlocking {
+        val sanitized = com.dialbird.app.data.ingest.IptvHttpSecurity.sanitizeRequestHeaders(
+            userAgent = "Dialbird/3.5.7",
+            headers = mapOf("Cookie" to "sid=abc123\r\nEvil: 1", "Referer" to "https://origin.example/"),
+        )
+        assertEquals("sid=abc123Evil: 1", sanitized["Cookie"])
+        assertEquals("https://origin.example/", sanitized["Referer"])
+        // User-entered custom header validator must still reject Cookie.
+        assertFalse(com.dialbird.app.data.config.StreamUrlResolver.isValidCustomHeaderName("Cookie"))
+
+        // Wire-level verification: Cookie reaches same-origin request and is stripped on cross-origin redirect.
+        val seenCookies = java.util.concurrent.CopyOnWriteArrayList<Pair<String, String?>>()
+        val fakeDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("93.184.216.34"))
+        }
+        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakeDns, defaultAllowPrivateLan = false)
+            .newBuilder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                seenCookies.add(req.url.host to req.header("Cookie"))
+                if (req.url.host == "origin.example") {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(302)
+                        .message("Found")
+                        .header("Location", "https://cdn.other.example/video.ts")
+                        .body("".toResponseBody("text/plain".toMediaType()))
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body("TS_DATA".toResponseBody("application/octet-stream".toMediaType()))
+                        .build()
+                }
+            }
+            .build()
+        val http = IptvHttpClient(okClient)
+        http.openStreamBufferedAsync(
+            url = "https://origin.example/live.ts",
+            headers = mapOf("Cookie" to "sid=abc123"),
+        ).use { resp ->
+            assertEquals("TS_DATA", resp.source.readUtf8())
+        }
+        assertEquals(listOf("origin.example" to "sid=abc123", "cdn.other.example" to null), seenCookies.toList())
+    }
+
+    @Test
+    fun h10_vodDownloadRebasesStaleContainerPathAndDeletesOrphanedRecord() = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-h10-test-").toFile()
+        val dirA = tempDir.resolve("container-old/downloads").apply { mkdirs() }
+        val dirB = tempDir.resolve("container-new/downloads").apply { mkdirs() }
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
+        try {
+            val fileName = "Movie_dl1.mp4"
+            val movedFile = dirB.resolve(fileName).apply { writeText("VIDEO_BYTES") }
+            val stalePath = dirA.resolve(fileName).absolutePath
+
+            db.vodDownloadDao().upsert(
+                com.dialbird.app.data.db.VodDownloadEntity(
+                    downloadId = "dl1",
+                    profileId = "default",
+                    sourceId = "iptv",
+                    itemKind = "iptv_movie",
+                    itemId = "m1",
+                    title = "Movie",
+                    streamRef = "https://example.com/m1.mp4",
+                    localPath = stalePath,
+                    bytesDownloaded = 11L,
+                    totalBytes = 11L,
+                    status = com.dialbird.app.data.db.VodDownloadEntity.STATUS_COMPLETED,
+                ),
+            )
+            val mgr = com.dialbird.app.vod.VodDownloadManager(
+                dao = db.vodDownloadDao(),
+                downloadsDir = dirB.absolutePath.toPath(),
+                httpClient = IptvHttpClient(),
+            )
+            // download() rebases stale dirA path onto dirB and updates Room row.
+            val loaded = mgr.download("dl1")
+            assertEquals(movedFile.absolutePath.toPath().normalized().toString(), loaded.localPath)
+            assertEquals(com.dialbird.app.data.db.VodDownloadEntity.STATUS_COMPLETED, loaded.status)
+
+            // cancel(deleteRecord=true) deletes both the rebased file and Room row.
+            mgr.cancel("dl1", deleteRecord = true)
+            assertFalse(movedFile.exists())
+            assertEquals(null, db.vodDownloadDao().getById("dl1"))
+
+            // Unresolvable stale container path still deletes Room row on cancel(deleteRecord=true) without touching dirA.
+            val untouchedOutside = dirA.resolve("outside_only.mp4").apply { writeText("DO_NOT_DELETE") }
+            db.vodDownloadDao().upsert(
+                com.dialbird.app.data.db.VodDownloadEntity(
+                    downloadId = "dl_orphan",
+                    profileId = "default",
+                    sourceId = "iptv",
+                    itemKind = "iptv_movie",
+                    itemId = "m2",
+                    title = "Orphan",
+                    streamRef = "https://example.com/m2.mp4",
+                    localPath = untouchedOutside.absolutePath,
+                    status = com.dialbird.app.data.db.VodDownloadEntity.STATUS_COMPLETED,
+                ),
+            )
+            mgr.cancel("dl_orphan", deleteRecord = true)
+            assertEquals(null, db.vodDownloadDao().getById("dl_orphan"))
+            assertTrue(untouchedOutside.exists())
+        } finally {
+            db.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun h41_vodDownloadAutoResumesMidBodyIoExceptionOnRangeServer() = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-h41-test-").toFile()
+        val dlDir = tempDir.resolve("downloads").apply { mkdirs() }
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
+        try {
+            val fullPayload = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".encodeToByteArray()
+            val seenRanges = java.util.concurrent.CopyOnWriteArrayList<String?>()
+            var callCount = 0
+            val mgr = com.dialbird.app.vod.VodDownloadManager(
+                dao = db.vodDownloadDao(),
+                downloadsDir = dlDir.absolutePath.toPath(),
+                httpClient = IptvHttpClient(),
+                delayFn = { /* instant backoff in test */ },
+                streamOpener = { url, _, headers, _ ->
+                    val range = headers.entries.firstOrNull { it.key.equals("Range", ignoreCase = true) }?.value
+                    seenRanges.add(range)
+                    callCount++
+                    if (callCount == 1) {
+                        // First call delivers 10 bytes then throws mid-body IOException (connection reset).
+                        val faultySource = object : okio.Source {
+                            private var sent = false
+                            override fun read(sink: Buffer, byteCount: Long): Long {
+                                if (!sent) {
+                                    sent = true
+                                    sink.write(fullPayload, 0, 10)
+                                    return 10L
+                                }
+                                throw okio.IOException("Connection reset by peer")
+                            }
+                            override fun timeout(): okio.Timeout = okio.Timeout.NONE
+                            override fun close() {}
+                        }
+                        com.dialbird.app.data.ingest.HttpBufferedResponse(
+                            source = faultySource.buffer(),
+                            code = 200,
+                            finalUrl = url,
+                            contentLength = fullPayload.size.toLong(),
+                            etagHeader = "\"etag-h41\"",
+                        )
+                    } else {
+                        val start = range?.removePrefix("bytes=")?.substringBefore('-')?.toIntOrNull() ?: 0
+                        val rem = fullPayload.copyOfRange(start, fullPayload.size)
+                        com.dialbird.app.data.ingest.HttpBufferedResponse(
+                            source = Buffer().write(rem),
+                            code = 206,
+                            finalUrl = url,
+                            contentLength = rem.size.toLong(),
+                            contentRangeHeader = "bytes $start-${fullPayload.size - 1}/${fullPayload.size}",
+                            etagHeader = "\"etag-h41\"",
+                        )
+                    }
+                },
+            )
+            mgr.enqueue(
+                downloadId = "dl_h41",
+                sourceId = "iptv",
+                itemKind = "iptv_movie",
+                itemId = "m41",
+                title = "ResumeMovie",
+                streamRef = "https://example.com/m41.mp4",
+            )
+            val result = mgr.download(
+                downloadId = "dl_h41",
+                request = com.dialbird.app.data.config.ResolvedPlaybackRequest(
+                    url = "https://example.com/m41.mp4",
+                    userAgent = "Dialbird/3.5.7",
+                ),
+            )
+            assertEquals(com.dialbird.app.data.db.VodDownloadEntity.STATUS_COMPLETED, result.status)
+            assertEquals(listOf(null, "bytes=10-"), seenRanges.toList())
+            assertEquals(fullPayload.decodeToString(), File(result.localPath).readText())
         } finally {
             db.close()
             tempDir.deleteRecursively()

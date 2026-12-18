@@ -273,9 +273,17 @@ class PlexTranscodeDownloader(
         deviceCapabilities: DeviceCapabilitySnapshot? = null,
         ffmpegAudioAvailable: Boolean = true,
     ): VodDownloadEntity {
-        val entry = dao.getById(cleanId)
+        val rawEntry = dao.getById(cleanId)
             ?: throw IllegalArgumentException("Unknown VOD download id: $cleanId")
-        val targetPath = entry.localPath.toPath().normalized()
+        val (entry, rebasedPath) = com.dialbird.app.vod.OfflineSidecarFetcher.rebaseEntryIfNeeded(
+            entry = rawEntry,
+            normalizedDir = normalizedDir,
+            fileSystem = fileSystem,
+        )
+        if (rebasedPath != null && entry != rawEntry) {
+            dao.upsert(entry)
+        }
+        val targetPath = rebasedPath ?: entry.localPath.toPath().normalized()
         require(targetPath.parent == normalizedDir) { "Download target outside downloads directory" }
         if (entry.status == VodDownloadEntity.STATUS_COMPLETED && fileSystem.exists(targetPath)) {
             return entry
@@ -1012,19 +1020,22 @@ class PlexTranscodeDownloader(
             ConcurrentDownloadCoordinator.withClaim("${normalizedDir}|${cleanId}") {
                 val entry = dao.getById(cleanId)
                 if (entry != null) {
-                    val targetPath = runCatching { entry.localPath.toPath().normalized() }.getOrNull()
-                    if (targetPath == null || targetPath.parent != normalizedDir) {
-                        return@withClaim
+                    val targetPath = com.dialbird.app.vod.OfflineSidecarFetcher.rebasePathIntoDir(
+                        rawPath = entry.localPath,
+                        normalizedDir = normalizedDir,
+                        fileSystem = fileSystem,
+                        checkPartSuffix = true,
+                    )
+                    if (targetPath != null && targetPath.parent == normalizedDir) {
+                        val partPath = "${targetPath}.part".toPath()
+                        val ckptPath = "${targetPath}.ckpt".toPath()
+                        if (partPath.parent == normalizedDir && ckptPath.parent == normalizedDir) {
+                            runCatching { fileSystem.delete(partPath, mustExist = false) }
+                            runCatching { fileSystem.delete(ckptPath, mustExist = false) }
+                            runCatching { fileSystem.delete("${ckptPath}.tmp".toPath(), mustExist = false) }
+                            runCatching { fileSystem.delete(targetPath, mustExist = false) }
+                        }
                     }
-                    val partPath = "${targetPath}.part".toPath()
-                    val ckptPath = "${targetPath}.ckpt".toPath()
-                    if (partPath.parent != normalizedDir || ckptPath.parent != normalizedDir) {
-                        return@withClaim
-                    }
-                    runCatching { fileSystem.delete(partPath, mustExist = false) }
-                    runCatching { fileSystem.delete(ckptPath, mustExist = false) }
-                    runCatching { fileSystem.delete("${ckptPath}.tmp".toPath(), mustExist = false) }
-                    runCatching { fileSystem.delete(targetPath, mustExist = false) }
                     VodDownloadManager.deleteLocalPlexSidecarsAndPoster(entry, normalizedDir, fileSystem)
                     if (deleteRecord) {
                         dao.deleteById(cleanId)

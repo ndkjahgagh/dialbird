@@ -712,14 +712,15 @@ class VodDownloadManagerRemediationTest {
             "At least one concurrent download must hit quota when combined bytes exceed 50B: r1=${r1.status}/${r1.errorDetail}, r2=${r2.status}/${r2.errorDetail}",
         )
 
-        // C) Sidecars respect maxStorageBytes remaining quota
-        val dirSidecar = "/p137_sidecar_quota".toPath().also { fs.createDirectories(it) }
+        // C) Sidecars respect maxStorageBytes remaining quota (use isolated FakeFileSystem since Okio's FakeFileSystem.openFiles is not thread-safe after Part B's concurrent IO)
+        val fsSidecar = FakeFileSystem()
+        val dirSidecar = "/p137_sidecar_quota".toPath().also { fsSidecar.createDirectories(it) }
         val bigSubPayload = ByteArray(50) { 'S'.code.toByte() }
         val videoPayload = ByteArray(80) { 'V'.code.toByte() }
         val sidecarMgr = VodDownloadManager(
             dao = dao,
             downloadsDir = dirSidecar,
-            fileSystem = fs,
+            fileSystem = fsSidecar,
             defaultMaxStorageBytes = 90L, // 80B video fits; 50B subtitle exceeds 10B remaining!
             minHostRequestIntervalMs = 0L,
             streamOpener = { url, _, _, _ ->
@@ -746,8 +747,8 @@ class VodDownloadManagerRemediationTest {
             "dl_sidecar_quota",
             ResolvedPlaybackRequest("https://plex.example.com/library/parts/7/file.mp4", "UA"),
         )
-        assertEquals(VodDownloadEntity.STATUS_COMPLETED, sidecarDone.status)
-        assertTrue(VodDownloadManager.usedStorageBytes(fs, dirSidecar) <= 90L)
+        assertEquals(VodDownloadEntity.STATUS_COMPLETED, sidecarDone.status, "sidecarDone.errorDetail=${sidecarDone.errorDetail}")
+        assertTrue(VodDownloadManager.usedStorageBytes(fsSidecar, dirSidecar) <= 90L)
         val persistedSubs = json.decodeFromString<List<PlexExternalSubtitle>>(sidecarDone.subtitleSidecarsJson)
         assertTrue(persistedSubs.single().url.startsWith("https://"), "Oversized sidecar must not be written past quota")
     }

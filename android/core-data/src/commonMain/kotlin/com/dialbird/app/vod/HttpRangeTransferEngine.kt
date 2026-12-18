@@ -284,6 +284,9 @@ internal class HttpRangeTransferEngine(
                     var nextExistingBytes = existingPartBytes
                     var nextReqHeaders = reqHeaders
                     var rangeChunks = 0
+                    var serverProvenRangeSupport = existingPartBytes > 0L && readDownloadCheckpoint(fileSystem, ckptPath) != null
+                    var consecutiveNoProgressRetries = 0
+                    var totalMidBodyResumes = 0
                     var terminalResult: VodDownloadEntity? = null
                     while (terminalResult == null) {
                         if (wifiOnly && !isWifiConnected()) {
@@ -405,6 +408,9 @@ internal class HttpRangeTransferEngine(
                                         val prevCkpt = if (isPartial) readDownloadCheckpoint(fileSystem, ckptPath) else null
                                         val respEtag = resp.etagHeader?.trim().orEmpty().ifEmpty { prevCkpt?.etag.orEmpty() }
                                         val respLm = resp.lastModifiedHeader?.trim().orEmpty().ifEmpty { prevCkpt?.lastModified.orEmpty() }
+                                        if (resp.code == 206 || respEtag.isNotEmpty() || respLm.isNotEmpty()) {
+                                            serverProvenRangeSupport = true
+                                        }
                                         if (respEtag.isNotEmpty() || respLm.isNotEmpty() || totalBytes > 0L) {
                                             writeDownloadCheckpoint(
                                                 fileSystem = fileSystem,
@@ -424,6 +430,7 @@ internal class HttpRangeTransferEngine(
                                         var completed = false
                                         var quotaExceededDuringWrite = false
                                         var pausedForWifi = false
+                                        var midBodyIoError: IOException? = null
                                         val bytesBeforeChunk = currentDownloaded
 
                                         try {
@@ -476,8 +483,51 @@ internal class HttpRangeTransferEngine(
                                                 }
                                             }
                                             sink.flush()
+                                        } catch (io: IOException) {
+                                            runCatching { sink.flush() }
+                                            midBodyIoError = io
                                         } finally {
                                             runCatching { sink.close() }
+                                        }
+
+                                        if (midBodyIoError != null &&
+                                            !ConcurrentDownloadCoordinator.isPauseOrCancelRequested(transferKey)
+                                        ) {
+                                            val canAutoResume = entry.itemKind != VodDownloadManager.CATCHUP &&
+                                                serverProvenRangeSupport &&
+                                                currentDownloaded > 0L
+                                            if (canAutoResume) {
+                                                if (currentDownloaded > bytesBeforeChunk) {
+                                                    consecutiveNoProgressRetries = 0
+                                                } else {
+                                                    consecutiveNoProgressRetries++
+                                                }
+                                                if (consecutiveNoProgressRetries <= MAX_MID_BODY_NO_PROGRESS_RETRIES &&
+                                                    totalMidBodyResumes < MAX_MID_BODY_RESUMES
+                                                ) {
+                                                    totalMidBodyResumes++
+                                                    dao.updateProgress(
+                                                        downloadId = cleanId,
+                                                        bytesDownloaded = currentDownloaded,
+                                                        totalBytes = totalBytes,
+                                                        status = VodDownloadEntity.STATUS_DOWNLOADING,
+                                                        errorDetail = "",
+                                                        updatedAtEpochMs = nowMs(),
+                                                    )
+                                                    val backoffMs = minOf(
+                                                        1_000L shl minOf(consecutiveNoProgressRetries, 4),
+                                                        MAX_RATE_LIMIT_BACKOFF_MS,
+                                                    )
+                                                    delayFn(backoffMs)
+                                                    nextExistingBytes = currentDownloaded
+                                                    nextReqHeaders = LinkedHashMap<String, String>(activeBaseRequest.headers).apply {
+                                                        putHeaderCaseInsensitive(this, "Range", "bytes=$currentDownloaded-")
+                                                    }
+                                                    continueNextRange = true
+                                                    return@use null
+                                                }
+                                            }
+                                            throw midBodyIoError
                                         }
 
                                         if (pausedForWifi) {
@@ -1156,12 +1206,15 @@ internal class HttpRangeTransferEngine(
             headers = headers,
             longCatalogImport = true,
             allowPrivateLan = request.allowPrivateLan,
+            unboundedBodyTimeout = true,
         )
     }
 
     companion object {
         private const val CHUNK_BYTES = 64L * 1024L
         private const val MAX_206_CHUNK_CONTINUATIONS = 4096
+        private const val MAX_MID_BODY_NO_PROGRESS_RETRIES = 5
+        private const val MAX_MID_BODY_RESUMES = 64
         private const val PROGRESS_REPORT_STEP_BYTES = 256L * 1024L
         private const val PROGRESS_REPORT_INTERVAL_MS = 500L
         private const val MAX_RATE_LIMIT_BACKOFF_MS = 16_000L

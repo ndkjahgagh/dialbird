@@ -121,13 +121,20 @@ class VodDownloadManager(
         return ConcurrentDownloadCoordinator.withClaim(key) {
             val existing = dao.getById(cleanId)
             if (existing != null) {
-                val existingPath = runCatching { existing.localPath.toPath().normalized() }.getOrNull()
-                val existingCompletedValid = existing.status == VodDownloadEntity.STATUS_COMPLETED &&
+                val (rebasedExisting, existingPath) = OfflineSidecarFetcher.rebaseEntryIfNeeded(
+                    entry = existing,
+                    normalizedDir = normalizedDir,
+                    fileSystem = fileSystem,
+                )
+                val existingCompletedValid = rebasedExisting.status == VodDownloadEntity.STATUS_COMPLETED &&
                     existingPath != null &&
                     existingPath.parent == normalizedDir &&
                     fileSystem.exists(existingPath)
-                if (existingCompletedValid || existing.status == VodDownloadEntity.STATUS_DOWNLOADING) {
-                    return@withClaim existing
+                if (existingCompletedValid || rebasedExisting.status == VodDownloadEntity.STATUS_DOWNLOADING) {
+                    if (rebasedExisting != existing) {
+                        dao.upsert(rebasedExisting)
+                    }
+                    return@withClaim rebasedExisting
                 }
             }
             val targetPath = resolveSafeTargetPath(cleanId, title, containerExt)
@@ -333,6 +340,9 @@ class VodDownloadManager(
         )
     }
 
+    fun rebaseEntry(entry: VodDownloadEntity): Pair<VodDownloadEntity, Path?> =
+        OfflineSidecarFetcher.rebaseEntryIfNeeded(entry, downloadsDir.normalized(), fileSystem)
+
     suspend fun download(
         downloadId: String,
         request: ResolvedPlaybackRequest? = null,
@@ -350,9 +360,17 @@ class VodDownloadManager(
                 ?: throw IllegalArgumentException("Unknown VOD download id: $cleanId")
             val normalizedDir = downloadsDir.normalized()
             ConcurrentDownloadCoordinator.withClaim(key) {
-                val freshEntry = dao.getById(cleanId)
+                val rawFreshEntry = dao.getById(cleanId)
                     ?: throw CancellationException("VOD download record missing: $cleanId")
-                val freshTargetPath = freshEntry.localPath.toPath().normalized()
+                val (freshEntry, rebasedPath) = OfflineSidecarFetcher.rebaseEntryIfNeeded(
+                    entry = rawFreshEntry,
+                    normalizedDir = normalizedDir,
+                    fileSystem = fileSystem,
+                )
+                if (rebasedPath != null && freshEntry != rawFreshEntry) {
+                    dao.upsert(freshEntry)
+                }
+                val freshTargetPath = rebasedPath ?: freshEntry.localPath.toPath().normalized()
                 require(freshTargetPath.parent == normalizedDir) { "Download target outside downloads directory" }
                 if (freshEntry.status == VodDownloadEntity.STATUS_COMPLETED && fileSystem.exists(freshTargetPath)) {
                     return@withClaim freshEntry
@@ -449,18 +467,21 @@ class VodDownloadManager(
             ConcurrentDownloadCoordinator.withClaim(key) {
                 val entry = dao.getById(cleanId)
                 if (entry != null) {
-                    val targetPath = runCatching { entry.localPath.toPath().normalized() }.getOrNull()
-                    if (targetPath == null || targetPath.parent != normalizedDir) {
-                        return@withClaim
+                    val targetPath = OfflineSidecarFetcher.rebasePathIntoDir(
+                        rawPath = entry.localPath,
+                        normalizedDir = normalizedDir,
+                        fileSystem = fileSystem,
+                        checkPartSuffix = true,
+                    )
+                    if (targetPath != null && targetPath.parent == normalizedDir) {
+                        val partPath = partPathFor(targetPath)
+                        val ckptPath = checkpointPathFor(targetPath)
+                        if (partPath.parent == normalizedDir && ckptPath.parent == normalizedDir) {
+                            runCatching { fileSystem.delete(partPath, mustExist = false) }
+                            runCatching { fileSystem.delete(ckptPath, mustExist = false) }
+                            runCatching { fileSystem.delete(targetPath, mustExist = false) }
+                        }
                     }
-                    val partPath = partPathFor(targetPath)
-                    val ckptPath = checkpointPathFor(targetPath)
-                    if (partPath.parent != normalizedDir || ckptPath.parent != normalizedDir) {
-                        return@withClaim
-                    }
-                    runCatching { fileSystem.delete(partPath, mustExist = false) }
-                    runCatching { fileSystem.delete(ckptPath, mustExist = false) }
-                    runCatching { fileSystem.delete(targetPath, mustExist = false) }
                     deleteLocalPlexSidecarsAndPoster(entry, normalizedDir, fileSystem)
                     if (deleteRecord) {
                         dao.deleteById(cleanId)

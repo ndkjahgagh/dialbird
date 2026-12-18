@@ -1632,29 +1632,30 @@ internal class SinglePlaybackMediaPipelines(
             store.showToast(store.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE))
             return store.selectSection(NavSection.SETTINGS)
         }
-        val fileUrl = localPathToFileUri(download.localPath)
-        val progressKey = PlaybackProgressEntity.buildKey("offline_vod", download.downloadId)
+        val effectiveDownload = store.vodDownloadController.rebaseDownloadForCurrentDir(download)
+        val fileUrl = localPathToFileUri(effectiveDownload.localPath)
+        val progressKey = PlaybackProgressEntity.buildKey("offline_vod", effectiveDownload.downloadId)
         val resumePosMs = when {
             startOver -> PlaybackConstants.TIME_UNSET
             overrideStartPositionMs != PlaybackConstants.TIME_UNSET -> overrideStartPositionMs
             else -> playback.resolveResumablePositionMs(progressKey)
         }
-        val isPlexOffline = download.sourceId == "plex"
+        val isPlexOffline = effectiveDownload.sourceId == "plex"
         val offlineSegments = if (isPlexOffline) {
-            store.plexController.offlineMarkersToSegments(download.markersJson, download.itemId)
+            store.plexController.offlineMarkersToSegments(effectiveDownload.markersJson, effectiveDownload.itemId)
         } else {
             emptyList()
         }
         val offlineSubtitles = if (isPlexOffline) {
-            toExternalSubtitleConfigs(PlexController.decodeOfflineSidecars(download.subtitleSidecarsJson))
+            toExternalSubtitleConfigs(PlexController.decodeOfflineSidecars(effectiveDownload.subtitleSidecarsJson))
         } else {
             emptyList()
         }
 
         playback.beginLocalTargetTransition(
             target = null,
-            ownerProfileId = download.profileId,
-            offlineDownload = download,
+            ownerProfileId = effectiveDownload.profileId,
+            offlineDownload = effectiveDownload,
         ) { cur ->
             cur.copy(
                 guidePreviewChannelId = null,

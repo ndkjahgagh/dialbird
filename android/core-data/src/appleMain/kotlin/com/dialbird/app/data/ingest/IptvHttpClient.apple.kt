@@ -610,8 +610,9 @@ private object GuardedAppleHttpTransport {
             throw t
         }
         task.resume()
+        val headerWaitTimeoutMs = minOf(callTimeoutMs, maxOf(readTimeoutMs, 240_000L))
         val outcome = try {
-            withTimeoutOrNull(callTimeoutMs) {
+            withTimeoutOrNull(headerWaitTimeoutMs) {
                 ctx.headersDeferred.await()
             } ?: run {
                 ctx.cancelFromCaller()
@@ -743,9 +744,14 @@ actual class IptvHttpClient actual constructor() {
         headers: Map<String, String>,
         longCatalogImport: Boolean,
         allowPrivateLan: Boolean,
+        unboundedBodyTimeout: Boolean,
     ): HttpBufferedResponse = withContext(Dispatchers.IO) {
         val syncReqs = SyncRequests.currentSuspendOrNull()
-        val callTimeout = if (longCatalogImport) 20L * 60_000L else DEFAULT_CALL_TIMEOUT_MS
+        val callTimeout = when {
+            unboundedBodyTimeout -> UNBOUNDED_BODY_CALL_TIMEOUT_MS
+            longCatalogImport -> 20L * 60_000L
+            else -> DEFAULT_CALL_TIMEOUT_MS
+        }
         val opened = executeWithGuardedRedirects(
             url = url,
             method = "GET",
@@ -1267,6 +1273,7 @@ actual class IptvHttpClient actual constructor() {
         private const val DEFAULT_CONNECT_TIMEOUT_MS = 12_000L
         private const val DEFAULT_READ_TIMEOUT_MS = 45_000L
         private const val DEFAULT_CALL_TIMEOUT_MS = 240_000L
+        private const val UNBOUNDED_BODY_CALL_TIMEOUT_MS = 7L * 24L * 3600L * 1000L
 
         private val sharedDns = AppleDnsCache(negativeTtlMs = 15_000L)
 

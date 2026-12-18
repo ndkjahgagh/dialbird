@@ -149,6 +149,95 @@ internal object OfflineSidecarFetcher {
         return runCatching { clean.toPath().normalized().parent == normalizedDir }.getOrDefault(false)
     }
 
+    /**
+     * H10: Resolves a stored local download/sidecar path relative to [normalizedDir], rebasing stale
+     * absolute paths (e.g. after an iOS/tvOS data-container UUID move on app update) to `normalizedDir / name`
+     * when that file (or its `.part` file if [checkPartSuffix]) exists inside [normalizedDir].
+     * Never rebases paths containing `..` traversal segments.
+     */
+    fun rebasePathIntoDir(
+        rawPath: String,
+        normalizedDir: Path,
+        fileSystem: FileSystem,
+        checkPartSuffix: Boolean = false,
+    ): Path? {
+        val clean = rawPath.trim()
+        if (clean.isEmpty() || clean.startsWith("http://", true) || clean.startsWith("https://", true)) return null
+        if (clean.split('/', '\\').any { it == ".." }) return null
+        val parsed = runCatching { clean.toPath().normalized() }.getOrNull() ?: return null
+        if (parsed.parent == normalizedDir) return parsed
+        val name = parsed.name.trim()
+        if (name.isEmpty() || name == "." || name == ".." || '/' in name || '\\' in name) return null
+        val candidate = (normalizedDir / name).normalized()
+        if (candidate.parent != normalizedDir) return null
+        if (fileSystem.exists(candidate)) return candidate
+        if (checkPartSuffix && fileSystem.exists("${candidate}.part".toPath())) return candidate
+        return null
+    }
+
+    fun rebaseEntryIfNeeded(
+        entry: VodDownloadEntity,
+        normalizedDir: Path,
+        fileSystem: FileSystem,
+    ): Pair<VodDownloadEntity, Path?> {
+        val targetPath = rebasePathIntoDir(entry.localPath, normalizedDir, fileSystem, checkPartSuffix = true)
+            ?: return entry to null
+        val nextLocalPath = targetPath.toString()
+        val nextPosterUrl = if (entry.posterUrl.isNotBlank() &&
+            !entry.posterUrl.startsWith("http://", true) &&
+            !entry.posterUrl.startsWith("https://", true)
+        ) {
+            rebasePathIntoDir(entry.posterUrl, normalizedDir, fileSystem, checkPartSuffix = false)?.toString()
+                ?: entry.posterUrl
+        } else {
+            entry.posterUrl
+        }
+        val nextSidecarsJson = if (entry.subtitleSidecarsJson.isNotBlank() && entry.subtitleSidecarsJson != "[]") {
+            val decoded = runCatching {
+                plexJson.decodeFromString<List<PlexExternalSubtitle>>(entry.subtitleSidecarsJson)
+            }.getOrNull()
+            if (decoded != null && decoded.isNotEmpty()) {
+                var sidecarChanged = false
+                val updated = decoded.map { sub ->
+                    val rawSub = sub.url.trim()
+                    if (rawSub.isNotEmpty() && !rawSub.startsWith("http://", true) && !rawSub.startsWith("https://", true)) {
+                        val rebased = rebasePathIntoDir(rawSub, normalizedDir, fileSystem, checkPartSuffix = false)?.toString()
+                        if (rebased != null && rebased != sub.url) {
+                            sidecarChanged = true
+                            sub.copy(url = rebased)
+                        } else {
+                            sub
+                        }
+                    } else {
+                        sub
+                    }
+                }
+                if (sidecarChanged) {
+                    runCatching { plexJson.encodeToString(updated) }.getOrDefault(entry.subtitleSidecarsJson)
+                } else {
+                    entry.subtitleSidecarsJson
+                }
+            } else {
+                entry.subtitleSidecarsJson
+            }
+        } else {
+            entry.subtitleSidecarsJson
+        }
+        val updatedEntry = if (nextLocalPath != entry.localPath ||
+            nextPosterUrl != entry.posterUrl ||
+            nextSidecarsJson != entry.subtitleSidecarsJson
+        ) {
+            entry.copy(
+                localPath = nextLocalPath,
+                posterUrl = nextPosterUrl,
+                subtitleSidecarsJson = nextSidecarsJson,
+            )
+        } else {
+            entry
+        }
+        return updatedEntry to targetPath
+    }
+
     fun usedStorageBytes(
         fileSystem: FileSystem,
         normalizedDir: Path,
@@ -358,12 +447,14 @@ internal object OfflineSidecarFetcher {
             plexJson.decodeFromString<List<PlexExternalSubtitle>>(entry.subtitleSidecarsJson)
         }.getOrDefault(emptyList())
         for (sub in sidecars) {
-            if (isPathInsideDir(sub.url, normalizedDir)) {
-                runCatching { fileSystem.delete(sub.url.toPath().normalized(), mustExist = false) }
+            val resolved = rebasePathIntoDir(sub.url, normalizedDir, fileSystem, checkPartSuffix = false)
+            if (resolved != null && resolved.parent == normalizedDir) {
+                runCatching { fileSystem.delete(resolved, mustExist = false) }
             }
         }
-        if (isPathInsideDir(entry.posterUrl, normalizedDir)) {
-            runCatching { fileSystem.delete(entry.posterUrl.toPath().normalized(), mustExist = false) }
+        val resolvedPoster = rebasePathIntoDir(entry.posterUrl, normalizedDir, fileSystem, checkPartSuffix = false)
+        if (resolvedPoster != null && resolvedPoster.parent == normalizedDir) {
+            runCatching { fileSystem.delete(resolvedPoster, mustExist = false) }
         }
     }
 

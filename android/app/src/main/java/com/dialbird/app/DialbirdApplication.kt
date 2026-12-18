@@ -14,6 +14,7 @@ import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.AndroidArtworkLoaders
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.ingest.PublicDohResolver
 import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.player.AndroidMpvPlaybackEngine
 import com.dialbird.app.player.DeviceMediaCapabilities
@@ -49,8 +50,10 @@ class DialbirdApplication : Application(), Configuration.Provider, SingletonImag
         SyncRepository.hasRunningRecordingsHook = RecordingService::hasRunningRecordings
         SmbSharedDvrIndex.isDeletingHook = RecordingScheduler::isDeleting
         SmbSharedDvrIndex.isActivelyRecordingHook = RecordingService::isRunning
-        // Apply the credential policy synchronously before workers or activities can make requests.
-        StreamUrlResolver.hydrateStrictHttpsPref(AndroidSharedPreferencesStore(prefs))
+        // Apply credential & DoH policies synchronously before workers, alarms, or activities can make requests (H05).
+        val prefStore = AndroidSharedPreferencesStore(prefs)
+        StreamUrlResolver.hydrateStrictHttpsPref(prefStore)
+        PublicDohResolver.hydrateFromPrefs(prefStore)
         appInitScope.launch {
             runCatching {
                 val store = CredentialStore.getInstance(this@DialbirdApplication)

@@ -3,8 +3,10 @@ package com.dialbird.app.windows.agent
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.UxPreferenceKeys
 import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.desktop.DesktopPlatformPaths
+import com.dialbird.app.data.ingest.PublicDohResolver
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
@@ -81,12 +83,25 @@ internal class AgentConfiguredSecretsRegistrar(
     @Volatile
     private var attempted = false
 
-    private fun currentStamp(): Pair<Any?, Boolean> {
+    private data class RegistrarStamp(
+        val vaultStamp: Any?,
+        val strictHttps: Boolean,
+        val dohEnabled: Boolean,
+        val dohProvider: String,
+    )
+
+    private fun currentStamp(): RegistrarStamp {
         val vStamp = runCatching { vaultStamp() }.getOrNull()
         val strictHttps = runCatching {
             prefs?.getBoolean(StreamUrlResolver.PREF_STRICT_HTTPS_CREDENTIALS, false) ?: false
         }.getOrDefault(false)
-        return vStamp to strictHttps
+        val dohEnabled = runCatching {
+            prefs?.getBoolean(UxPreferenceKeys.KEY_DOH_ENABLED, false) ?: false
+        }.getOrDefault(false)
+        val dohProvider = runCatching {
+            prefs?.getString(UxPreferenceKeys.KEY_DOH_PROVIDER, "cloudflare") ?: "cloudflare"
+        }.getOrDefault("cloudflare")
+        return RegistrarStamp(vStamp, strictHttps, dohEnabled, dohProvider)
     }
 
     /** Registers now. Returns false (keeping the previous registration) when the vault cannot be read. */
@@ -95,7 +110,10 @@ internal class AgentConfiguredSecretsRegistrar(
         attemptedStamp = currentStamp()
         attempted = true
         return runCatching {
-            prefs?.let { StreamUrlResolver.hydrateStrictHttpsPref(it) }
+            prefs?.let {
+                StreamUrlResolver.hydrateStrictHttpsPref(it)
+                PublicDohResolver.hydrateFromPrefs(it)
+            }
             StreamUrlResolver.updateActiveConfiguredSecrets(
                 allSecrets = provider.allSecrets().values,
                 extraEpgUrls = provider.allExtraEpgUrls().values,

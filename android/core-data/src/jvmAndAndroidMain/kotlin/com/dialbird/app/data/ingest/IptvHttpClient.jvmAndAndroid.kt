@@ -69,11 +69,16 @@ actual class IptvHttpClient(
         headers: Map<String, String>,
         longCatalogImport: Boolean,
         allowPrivateLan: Boolean,
+        unboundedBodyTimeout: Boolean,
     ): HttpBufferedResponse {
         val syncReqs = SyncRequests.currentSuspendOrNull()
         val req = buildRequest(url, userAgent, headers, etag = "", lastModified = "", allowPrivateLan = allowPrivateLan)
         val call = client.newCall(req)
-        if (longCatalogImport) call.timeout().timeout(20, TimeUnit.MINUTES)
+        // H41: Large VOD transfers clear the whole-call deadline while keeping the 45s readTimeout for stalls.
+        when {
+            unboundedBodyTimeout -> call.timeout().clearTimeout()
+            longCatalogImport -> call.timeout().timeout(20, TimeUnit.MINUTES)
+        }
         val (resp, cancelHook) = awaitEnqueuedResponse(call, syncReqs)
         if (!resp.isSuccessful) {
             val code = resp.code

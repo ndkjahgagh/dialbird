@@ -236,28 +236,38 @@ class VodDownloadController(
         }
     }
 
-    private suspend fun transferArchive(manager: VodDownloadManager, row: VodDownloadEntity): VodDownloadEntity {
-        val ref = CatchupRef.decode(row.itemId) ?: error(strings.str(VmStringKey.ERR_CATCHUP_EXPIRED))
-        val archive = currentArchive(row.profileId, row.sourceId, ref)
-            ?: error(strings.str(VmStringKey.ERR_CATCHUP_EXPIRED))
+    internal fun rebaseDownloadForCurrentDir(entry: VodDownloadEntity): VodDownloadEntity {
+        val manager = getOrCreateManager() ?: return entry
+        val (rebased, path) = manager.rebaseEntry(entry)
+        return if (path != null) rebased else entry
+    }
+
+    private suspend fun <T> withIptvCapacityLease(
+        manager: VodDownloadManager,
+        row: VodDownloadEntity,
+        validateBeforeAcquire: (MainUiState) -> Unit = {},
+        onLimitReached: suspend () -> T,
+        block: suspend () -> T,
+    ): T {
         val owner = Any()
         val job = currentCoroutineContext()[Job]!!
         // Acquisition and release share the player's dispatcher. A recorder may preempt this
         // low-priority viewer. Never evict an existing viewer to start an offline transfer.
         return withContext(mainImmediate) {
             val state = ui.value
-            if (row.downloadId != ref.downloadId(row.profileId, row.sourceId) ||
-                !OfflineDownloadPolicy.canMutate(row, state) || state.isMutationRestricted
-            ) error(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE))
+            validateBeforeAcquire(state)
             val quota = ProviderQuota.forSource(row.sourceId, state.sources, state.multiViewBudget.accountBySource)
             val capacity = StreamCapacity.device
             if (!capacity.watch(owner, quota, { false }) {
                     val close = manager.detachPreemptedTransfer(row.downloadId)
                     job.cancel()
                     if (close != null) scope.launch(ioDispatcher) { close() }
-                }) error(strings.str(VmStringKey.ERR_MULTIVIEW_ACCOUNT_LIMIT, archive.channel.title))
+                }
+            ) {
+                return@withContext onLimitReached()
+            }
             try {
-                manager.download(row.downloadId, archive.resolved, maxStorageBytes = platform.maxOfflineStorageBytes())
+                block()
             } finally {
                 capacity.release(owner)
                 if (job.isCancelled) withContext(NonCancellable) {
@@ -265,6 +275,46 @@ class VodDownloadController(
                 }
             }
         }
+    }
+
+    private suspend fun pauseForCapacityLimit(row: VodDownloadEntity): VodDownloadEntity {
+        val msg = strings.str(VmStringKey.ERR_MULTIVIEW_ACCOUNT_LIMIT, row.title)
+        val now = vmCurrentTimeMs()
+        withContext(ioDispatcher) {
+            db.vodDownloadDao().updateProgress(
+                downloadId = row.downloadId,
+                bytesDownloaded = row.bytesDownloaded,
+                totalBytes = row.totalBytes,
+                status = VodDownloadEntity.STATUS_PAUSED,
+                errorDetail = msg,
+                updatedAtEpochMs = now,
+            )
+        }
+        toasts.showToast(msg)
+        return row.copy(
+            status = VodDownloadEntity.STATUS_PAUSED,
+            errorDetail = msg,
+            updatedAtEpochMs = now,
+        )
+    }
+
+    private suspend fun transferArchive(manager: VodDownloadManager, row: VodDownloadEntity): VodDownloadEntity {
+        val ref = CatchupRef.decode(row.itemId) ?: error(strings.str(VmStringKey.ERR_CATCHUP_EXPIRED))
+        val archive = currentArchive(row.profileId, row.sourceId, ref)
+            ?: error(strings.str(VmStringKey.ERR_CATCHUP_EXPIRED))
+        return withIptvCapacityLease(
+            manager = manager,
+            row = row,
+            validateBeforeAcquire = { state ->
+                if (row.downloadId != ref.downloadId(row.profileId, row.sourceId) ||
+                    !OfflineDownloadPolicy.canMutate(row, state) || state.isMutationRestricted
+                ) error(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE))
+            },
+            onLimitReached = { error(strings.str(VmStringKey.ERR_MULTIVIEW_ACCOUNT_LIMIT, archive.channel.title)) },
+            block = {
+                manager.download(row.downloadId, archive.resolved, maxStorageBytes = platform.maxOfflineStorageBytes())
+            },
+        )
     }
 
     fun enqueueVodDownload(
@@ -328,7 +378,17 @@ class VodDownloadController(
             }
             refreshDownloadsSnapshotForProfile(profileId)
             notifyActiveDownloads(enqueued.title)
-            val done = manager.download(enqueued.downloadId, resolvedRequest)
+            // H14: IPTV VOD downloads consume a provider connection and must hold a StreamCapacity watch lease.
+            val done = if (enqueued.itemKind.startsWith("iptv_")) {
+                withIptvCapacityLease(
+                    manager = manager,
+                    row = enqueued,
+                    onLimitReached = { pauseForCapacityLimit(enqueued) },
+                    block = { manager.download(enqueued.downloadId, resolvedRequest) },
+                )
+            } else {
+                manager.download(enqueued.downloadId, resolvedRequest)
+            }
             refreshDownloadsSnapshotForProfile(profileId)
             if (done.status == VodDownloadEntity.STATUS_COMPLETED) {
                 toasts.showToast(strings.str(VmStringKey.VOD_DOWNLOAD_COMPLETED, done.title))
@@ -1027,7 +1087,16 @@ class VodDownloadController(
                                 it.wifiOnly
                         }
                     val effectiveWifiOnly = matchedRuleWifiOnly || existing.errorDetail == VodDownloadManager.ERR_WIFI_REQUIRED
-                    manager.resume(cleanId, resolvedRequest, wifiOnly = effectiveWifiOnly)
+                    if (existing.itemKind.startsWith("iptv_")) {
+                        withIptvCapacityLease(
+                            manager = manager,
+                            row = existing,
+                            onLimitReached = { pauseForCapacityLimit(existing) },
+                            block = { manager.resume(cleanId, resolvedRequest, wifiOnly = effectiveWifiOnly) },
+                        )
+                    } else {
+                        manager.resume(cleanId, resolvedRequest, wifiOnly = effectiveWifiOnly)
+                    }
                 }
                 refreshDownloadsSnapshotForProfile(profileId)
                 if (done.status == VodDownloadEntity.STATUS_COMPLETED) {
@@ -1275,9 +1344,25 @@ class VodDownloadController(
     }
 
     private suspend fun refreshDownloadsSnapshotForProfile(profileId: String) {
-        val rows = withContext(ioDispatcher) {
+        val rawRows = withContext(ioDispatcher) {
             runSuspendCatching { db.vodDownloadDao().getForProfile(profileId) }.getOrNull()
         } ?: return
+        val manager = getOrCreateManager()
+        val rows = if (manager != null) {
+            withContext(ioDispatcher) {
+                rawRows.map { row ->
+                    val (rebased, path) = manager.rebaseEntry(row)
+                    if (path != null && rebased != row) {
+                        runSuspendCatching { db.vodDownloadDao().upsert(rebased) }
+                        rebased
+                    } else {
+                        row
+                    }
+                }
+            }
+        } else {
+            rawRows
+        }
         withContext(mainImmediate) {
             if (ui.value.activeProfile.id == profileId) {
                 onRawDownloadsRefreshed(rows)

@@ -564,4 +564,32 @@ class V354DvrAgentHardeningAndOptTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun h05_agentConfiguredSecretsRegistrarHydratesAndTracksDohPrefs() {
+        val prefs = com.dialbird.app.data.config.InMemoryPreferencesStore()
+        val secretStore = com.dialbird.app.data.config.InMemorySecretStore()
+        try {
+            com.dialbird.app.data.ingest.PublicDohResolver.configure(enabled = false, providerId = "cloudflare")
+            prefs.edit {
+                putBoolean(com.dialbird.app.data.config.UxPreferenceKeys.KEY_DOH_ENABLED, true)
+                putString(com.dialbird.app.data.config.UxPreferenceKeys.KEY_DOH_PROVIDER, "google")
+            }
+            val registrar = AgentConfiguredSecretsRegistrar(provider = secretStore, prefs = prefs)
+            assertTrue(registrar.registerIfChanged())
+            assertTrue(com.dialbird.app.data.ingest.PublicDohResolver.isEnabled())
+            assertEquals("google", com.dialbird.app.data.ingest.PublicDohResolver.currentProvider().id)
+            // Unchanged prefs -> no-op
+            assertFalse(registrar.registerIfChanged())
+
+            // Changing DoH setting updates stamp and re-hydrates immediately
+            prefs.edit {
+                putBoolean(com.dialbird.app.data.config.UxPreferenceKeys.KEY_DOH_ENABLED, false)
+            }
+            assertTrue(registrar.registerIfChanged())
+            assertFalse(com.dialbird.app.data.ingest.PublicDohResolver.isEnabled())
+        } finally {
+            com.dialbird.app.data.ingest.PublicDohResolver.configure(enabled = false, providerId = "cloudflare")
+        }
+    }
 }

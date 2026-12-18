@@ -457,7 +457,9 @@ object IptvHttpSecurity {
             if (safeLastModified.isNotEmpty()) out["If-Modified-Since"] = safeLastModified
         }
         for ((k, v) in headers) {
-            if (StreamUrlResolver.isValidCustomHeaderName(k)) {
+            // H12: Preserve already-origin-scoped Cookie headers from M3U entries for recordings & downloads;
+            // user-entered custom headers remain guarded separately by StreamUrlResolver.safeCustomHeadersForUrl.
+            if (k.trim().equals("cookie", ignoreCase = true) || StreamUrlResolver.isValidCustomHeaderName(k)) {
                 val safeV = StreamUrlResolver.sanitizeHeaderValue(v)
                 if (safeV.isNotEmpty()) {
                     val cleanKey = k.trim()
@@ -749,6 +751,7 @@ expect class IptvHttpClient() {
         headers: Map<String, String> = emptyMap(),
         longCatalogImport: Boolean = false,
         allowPrivateLan: Boolean = false,
+        unboundedBodyTimeout: Boolean = false,
     ): HttpBufferedResponse
 
     suspend fun openStreamConditionalBufferedAsync(

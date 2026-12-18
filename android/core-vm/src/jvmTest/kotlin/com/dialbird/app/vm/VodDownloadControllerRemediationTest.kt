@@ -12,7 +12,10 @@ import com.dialbird.app.data.config.PlexDownloadMode
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
@@ -20,6 +23,10 @@ import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaPart
 import com.dialbird.app.plex.PlexMediaVersion
+import com.dialbird.app.recording.ProviderQuota
+import com.dialbird.app.recording.StreamCapacity
+import com.dialbird.app.recording.forSource
+import okio.Path.Companion.toPath
 import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.UiStateAccess
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
@@ -372,6 +379,99 @@ class VodDownloadControllerRemediationTest {
             assertTrue(smartSyncCompleted.get(), "deleteAllForProfile must join in-flight smartSyncJob before returning")
             controller.onCleared()
         } finally {
+            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
+            runCatching { db.close() }
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun h14_iptvVodDownloadHoldsStreamCapacityLeaseAndIsPreemptedByRecorder(): Unit = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-h14-capacity-").toFile()
+        val dlDir = tempDir.resolve("downloads").apply { mkdirs() }
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("test.db"))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val recorderOwner = Any()
+        try {
+            val streamOpened = CompletableDeferred<Unit>()
+            val releaseStream = CompletableDeferred<Unit>()
+            val source = PlaylistSourceEntity(
+                id = "src-iptv-1",
+                name = "SingleConn",
+                sourceType = SourceType.M3U_PLAYLIST.name,
+                classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+                maxConnections = 1,
+                providerConnectionLimit = 1,
+            )
+            val ui = FakeUi(
+                MainUiState(
+                    sources = listOf(source),
+                    enabledModules = EnabledAppModules(iptvVod = true),
+                ),
+            )
+            val manager = com.dialbird.app.vod.VodDownloadManager(
+                dao = db.vodDownloadDao(),
+                downloadsDir = dlDir.absolutePath.toPath(),
+                httpClient = IptvHttpClient(OkHttpClient()),
+                streamOpener = { url, _, _, _ ->
+                    streamOpened.complete(Unit)
+                    runBlocking { releaseStream.await() }
+                    com.dialbird.app.data.ingest.HttpBufferedResponse(
+                        source = okio.Buffer().writeUtf8("DATA"),
+                        code = 200,
+                        finalUrl = url,
+                        contentLength = 4L,
+                    )
+                },
+            )
+            val platform = object : VodDownloadPlatformHost {
+                override fun downloadsDirPath(): String = dlDir.absolutePath
+                override fun isWifiConnected(): Boolean = true
+                override fun maxOfflineStorageBytes(): Long = 500L * 1024L * 1024L
+            }
+            val controller = VodDownloadController(
+                parent = scope,
+                ui = ui,
+                dbProvider = { db },
+                secretStore = InMemorySecretStore(),
+                httpClient = IptvHttpClient(OkHttpClient()),
+                platform = platform,
+                toasts = ToastController(scope, mainImmediate = Dispatchers.Default),
+                playback = FakePlaybackHost(),
+                openOfflineFile = {},
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = Dispatchers.Default,
+                managerOverride = manager,
+            )
+            val downloadId = controller.enqueueVodDownload(
+                sourceId = "src-iptv-1",
+                itemKind = "iptv_movie",
+                itemId = "m1",
+                title = "Action Movie",
+                streamRef = "https://example.com/movie.mp4",
+                resolvedRequest = com.dialbird.app.data.config.ResolvedPlaybackRequest(
+                    url = "https://example.com/movie.mp4",
+                    userAgent = "Dialbird/3.5.7",
+                ),
+            )
+            withTimeout(5_000) { streamOpened.await() }
+
+            // While IPTV VOD download holds the 1-connection quota, another non-evicting viewer is rejected...
+            val quota = ProviderQuota.forSource("src-iptv-1", listOf(source), emptyMap())
+            val otherViewer = Any()
+            assertFalse(StreamCapacity.device.watch(otherViewer, quota, { false }) {})
+
+            // ...and a recorder preempts the IPTV VOD download cleanly!
+            assertTrue(StreamCapacity.device.record(recorderOwner, quota))
+            releaseStream.complete(Unit)
+            withTimeout(5_000) {
+                while (controller.activeJobForTest(downloadId)?.isActive == true) delay(15)
+            }
+            val row = db.vodDownloadDao().getById(downloadId)
+            assertEquals(com.dialbird.app.data.db.VodDownloadEntity.STATUS_PAUSED, row?.status)
+            controller.onCleared()
+        } finally {
+            com.dialbird.app.recording.StreamCapacity.device.release(recorderOwner)
             withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
             runCatching { db.close() }
             tempDir.deleteRecursively()
