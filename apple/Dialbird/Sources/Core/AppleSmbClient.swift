@@ -10,7 +10,7 @@ import AMSMB2
 final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
     static let shared = AppleSmbClient()
     static let maxAtomicTextBytes = 2 * 1024 * 1024
-    private static let smbReadWindowBytes: UInt64 = 1024 * 1024
+    fileprivate static let smbReadWindowBytes: UInt64 = 1024 * 1024
 
     private let syncWorkQueue = DispatchQueue(label: "com.dialbird.smb.sync", attributes: .concurrent)
     private var streamProxy: SmbLoopbackStreamProxy?

@@ -656,7 +656,10 @@ class DialbirdStoreJvmTest {
                 withTimeout(10_000) {
                     store.uiState.first { 0 in it.multiView.tileErrors }
                 }
-                val audioCall = engine.focusedAudioCalls.last()
+                val audioCall = withTimeout(10_000) {
+                    while (engine.focusedAudioCalls.isEmpty()) kotlinx.coroutines.delay(10L)
+                    engine.focusedAudioCalls.last()
+                }
                 assertEquals(1, audioCall.first)
                 assertTrue(
                     "setFocusedAudioSlot must run on mainImmediate, was ${audioCall.second}",

@@ -91,13 +91,12 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
 
         // 2. Native iOS/tvOS 16+ String Catalog locale lookup.
         let nativeLocalized = String(
-            localized: String.LocalizationValue(stringLiteral: resourceKey),
-            defaultValue: String.LocalizationValue(stringLiteral: Self.missingSentinel),
+            localized: String.LocalizationValue(resourceKey),
             table: "Localizable",
             bundle: bundle,
             locale: locale
         )
-        if nativeLocalized != Self.missingSentinel {
+        if !nativeLocalized.isEmpty && nativeLocalized != resourceKey {
             return dialbirdFormatString(nativeLocalized, args: args)
         }
 
@@ -366,13 +365,12 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
 
         // 3. Native iOS/tvOS 16+ String Catalog fallback.
         let native = String(
-            localized: String.LocalizationValue(stringLiteral: resourceKey),
-            defaultValue: String.LocalizationValue(stringLiteral: Self.missingSentinel),
+            localized: String.LocalizationValue(resourceKey),
             table: "Localizable",
             bundle: bundle,
             locale: locale
         )
-        if native != Self.missingSentinel {
+        if !native.isEmpty && native != resourceKey {
             return native
         }
         return bundle.localizedString(forKey: resourceKey, value: resourceKey, table: "Localizable")

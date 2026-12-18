@@ -1,6 +1,14 @@
 import Foundation
 import DialbirdCore
 
+extension SourceType {
+    /// Kotlin/Native exports `M3U_PLAYLIST` with an uppercase `U` after the digit (`m3UPlaylist`)
+    /// rather than `m3uPlaylist`; expose `.m3uPlaylist` consistently across all Swift call sites.
+    static var m3uPlaylist: SourceType {
+        SourceType.companion.fromString(raw: "M3U_PLAYLIST")
+    }
+}
+
 extension Data {
     init(kotlinByteArray: KotlinByteArray) {
         if kotlinByteArray.size <= 0 {
