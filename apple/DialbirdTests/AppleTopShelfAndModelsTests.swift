@@ -87,12 +87,13 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
             preferencesSuiteName: nil,
             strings: AppleStringsBridgeFactory.shared.create(delegate: strings),
             sportsBundleJsonLoader: { nil },
-            onLocaleChanged: { _ in KotlinUnit() },
-            onClearJellyfinArtworkCache: { KotlinUnit() },
-            onClearPlexArtworkCache: { KotlinUnit() },
-            onLocalPlaybackActive: { _ in KotlinUnit() },
+            onLocaleChanged: { _ in },
+            onClearJellyfinArtworkCache: { },
+            onClearPlexArtworkCache: { },
+            onLocalPlaybackActive: { _ in },
             platformDownloadsDir: nil,
-            vodDownloadPlatformHost: nil
+            vodDownloadPlatformHost: nil,
+            reminderDelegate: nil
         )
         defer { container.dispose() }
 
@@ -128,12 +129,13 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
             preferencesSuiteName: nil,
             strings: AppleStringsBridgeFactory.shared.create(delegate: strings),
             sportsBundleJsonLoader: { nil },
-            onLocaleChanged: { _ in KotlinUnit() },
-            onClearJellyfinArtworkCache: { KotlinUnit() },
-            onClearPlexArtworkCache: { KotlinUnit() },
-            onLocalPlaybackActive: { _ in KotlinUnit() },
+            onLocaleChanged: { _ in },
+            onClearJellyfinArtworkCache: { },
+            onClearPlexArtworkCache: { },
+            onLocalPlaybackActive: { _ in },
             platformDownloadsDir: nil,
-            vodDownloadPlatformHost: nil
+            vodDownloadPlatformHost: nil,
+            reminderDelegate: nil
         )
         defer { container.dispose() }
 

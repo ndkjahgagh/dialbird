@@ -1082,7 +1082,7 @@ struct PlayerOverlayView: View {
                 }
 
                 if sp.isPlexPlayback {
-                    let plexTarget = model.store.activeTarget as? ActivePlaybackTarget.PlexItemTarget
+                    let plexTarget = model.store.activeTarget as? ActivePlaybackTargetPlexItemTarget
                     let currentPlexMode = plexTarget?.plan.playbackMode ?? st.plex.preferredPlaybackMode
                     Section(model.loc("settings_plex_av_title")) {
                         Picker(model.loc("settings_plex_play_mode_title"), selection: Binding(
@@ -1139,7 +1139,7 @@ struct PlayerOverlayView: View {
                         Button {
                             model.store.selectAudioTrack(option: track)
                             if sp.isPlexPlayback,
-                               let plexTarget = model.store.activeTarget as? ActivePlaybackTarget.PlexItemTarget,
+                               let plexTarget = model.store.activeTarget as? ActivePlaybackTargetPlexItemTarget,
                                let part = plexTarget.item.primaryPart {
                                 let audioStreams = part.streams.filter { $0.isAudio }
                                 if let matched = matchingPlexStream(track: track, streams: audioStreams) {
@@ -1165,7 +1165,7 @@ struct PlayerOverlayView: View {
                     Button(model.loc("player_captions_off_disable")) {
                         model.store.selectSubtitleTrack(option: nil)
                         if sp.isPlexPlayback,
-                           let plexTarget = model.store.activeTarget as? ActivePlaybackTarget.PlexItemTarget,
+                           let plexTarget = model.store.activeTarget as? ActivePlaybackTargetPlexItemTarget,
                            let part = plexTarget.item.primaryPart {
                             Task {
                                 _ = await model.persistSelectedPartStreams(
@@ -1180,7 +1180,7 @@ struct PlayerOverlayView: View {
                         Button {
                             model.store.selectSubtitleTrack(option: track)
                             if sp.isPlexPlayback,
-                               let plexTarget = model.store.activeTarget as? ActivePlaybackTarget.PlexItemTarget,
+                               let plexTarget = model.store.activeTarget as? ActivePlaybackTargetPlexItemTarget,
                                let part = plexTarget.item.primaryPart {
                                 let subStreams = part.streams.filter { $0.isSubtitle }
                                 if let matched = matchingPlexStream(track: track, streams: subStreams) {

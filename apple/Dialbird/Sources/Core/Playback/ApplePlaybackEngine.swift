@@ -512,7 +512,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     var currentVolume: Float = 1.0
     var currentAudioGainPercent: Int32 = PlaybackConstants.shared.MIN_AUDIO_GAIN_PERCENT
     var currentSpeed: Float = 1.0
-    private var currentAudioDelayMs: Int64 = 0
+    var currentAudioDelayMs: Int64 = 0
     private var currentSubtitleDelayMs: Int64 = 0
     var currentAspectMode: VideoAspectMode = .fit
     var currentAllowPrivateLan: Bool = false
@@ -686,7 +686,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
 
         AppleSmbClient.shared.revokeStreamingLoopbackUrl(oldLoopback)
 
-        engine?.initOrUpdateSlotOpening(slotId: slotId, config: config, streamUrl: resolved.url)
+        engine?.beginOrUpdateSlotOpening(slotId: slotId, config: config, streamUrl: resolved.url)
         engine?.notifyPoolChanged()
         engine?.notifyPlaybackActivityChanged()
 

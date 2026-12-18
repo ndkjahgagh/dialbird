@@ -259,6 +259,7 @@ final class ApplePlexSecretStore: NSObject, PlexSecretStore, @unchecked Sendable
         var smbAllowUnencryptedSmb2Fallback: Bool
         var smbPathMappings: [SerializedMapping]
         var homeSessionLocked: Bool? = nil
+        var verifiedSingleUnprotectedOwnerUuid: String? = nil
     }
 
     private static let logger = Logger(subsystem: "com.dialbird.app", category: "PlexSecretStore")
@@ -454,7 +455,8 @@ final class ApplePlexSecretStore: NSObject, PlexSecretStore, @unchecked Sendable
             smbDomain: "",
             smbAllowUnencryptedSmb2Fallback: false,
             smbPathMappings: [],
-            homeSessionLocked: false
+            homeSessionLocked: false,
+            verifiedSingleUnprotectedOwnerUuid: ""
         )
     }
 
@@ -492,7 +494,8 @@ final class ApplePlexSecretStore: NSObject, PlexSecretStore, @unchecked Sendable
                     smbSubdir: $0.smbSubdir
                 )
             },
-            homeSessionLocked: config.homeSessionLocked
+            homeSessionLocked: config.homeSessionLocked,
+            verifiedSingleUnprotectedOwnerUuid: config.verifiedSingleUnprotectedOwnerUuid
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -545,7 +548,8 @@ final class ApplePlexSecretStore: NSObject, PlexSecretStore, @unchecked Sendable
                         id: $0.id
                     )
                 },
-                homeSessionLocked: dto.homeSessionLocked ?? false
+                homeSessionLocked: dto.homeSessionLocked ?? false,
+                verifiedSingleUnprotectedOwnerUuid: dto.verifiedSingleUnprotectedOwnerUuid ?? ""
             )
             return .success(config)
         } catch {

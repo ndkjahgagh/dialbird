@@ -68,7 +68,7 @@ final class AppModel {
     private let networkPathMonitor = NWPathMonitor()
     private let networkMonitorQueue = DispatchQueue(label: "com.dialbird.net.monitor")
     private var lastNetworkPathSignature: String?
-    private var pendingNetworkChangeWork: DispatchWorkItem?
+    @ObservationIgnored nonisolated(unsafe) private var pendingNetworkChangeWork: DispatchWorkItem?
 
     var isMpvActiveOnPrimarySlot: Bool {
         playbackEngine.isMpvBackendActive(slotId: 0)
@@ -132,14 +132,14 @@ final class AppModel {
 
     private static let sharedQrCIContext = CIContext(options: [.useSoftwareRenderer: false])
 
-    private var stateTask: Task<Void, Never>?
-    private var toastTask: Task<Void, Never>?
-    private var syncStatusTask: Task<Void, Never>?
-    private var subtitleCuesTask: Task<Void, Never>?
-    private var providerHealthTask: Task<Void, Never>?
-    private var companionRefreshTask: Task<Void, Never>?
-    private var toastDismissWork: Task<Void, Never>?
-    private var topShelfPersistWork: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var stateTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var toastTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var syncStatusTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var subtitleCuesTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var providerHealthTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var companionRefreshTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var toastDismissWork: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var topShelfPersistWork: Task<Void, Never>?
     private var lastAppliedLanguageTag: String?
     private var lastPlexArtworkAuthSignature: String?
     private var lastTopShelfKey: String = ""
@@ -219,22 +219,18 @@ final class AppModel {
                 } else {
                     UserDefaults.standard.set([tag], forKey: "AppleLanguages")
                 }
-                return KotlinUnit()
             },
             onClearJellyfinArtworkCache: {
                 URLCache.shared.removeAllCachedResponses()
-                return KotlinUnit()
             },
             onClearPlexArtworkCache: {
                 ApplePlexArtworkAuthStore.shared.clearAndPurgeCache()
-                return KotlinUnit()
             },
             onLocalPlaybackActive: { active in
                 let on = active.boolValue
                 DispatchQueue.main.async {
                     UIApplication.shared.isIdleTimerDisabled = on
                 }
-                return KotlinUnit()
             },
             platformDownloadsDir: downloadManager.downloadsDirPath(),
             vodDownloadPlatformHost: downloadManager,
@@ -256,7 +252,7 @@ final class AppModel {
             weakContainerRef?.store.plexSecretStore.getPlexConfig()
         }
         engine.plexActiveTargetFallbackProvider = { [weak weakContainerRef] in
-            (weakContainerRef?.store.activeTarget as? ActivePlaybackTarget.PlexItemTarget)?.plan.fallbackUrl
+            (weakContainerRef?.store.activeTarget as? ActivePlaybackTargetPlexItemTarget)?.plan.fallbackUrl
         }
         engine.plexActiveBaseUrlProvider = { [weak weakContainerRef] in
             weakContainerRef?.uiState.value.plex.activeBaseUrl ?? ""

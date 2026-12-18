@@ -144,7 +144,7 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
 
     fun currentPrepGen(slotId: Int): Long = _slots.value[slotId]?.prepGen ?: 0L
 
-    fun initOrUpdateSlotOpening(
+    fun beginOrUpdateSlotOpening(
         slotId: Int,
         config: SlotPlaybackConfig,
         streamUrl: String,

@@ -199,6 +199,9 @@ struct CompanionSchedulePayload: Codable, Equatable, Sendable {
 /// Pinned-TLS + Bearer client for Dialbird's Windows Desktop LAN DVR Companion (`:dvr-agent`),
 /// enabling iPhone, iPad, and Apple TV to schedule closed-app recordings onto a Windows PC / NAS.
 final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
+    static let shared = LanDvrCompanionClient(keychain: AppleKeychainStore())
+    private static let instancesLock = NSLock()
+    private static let activeInstances = NSHashTable<LanDvrCompanionClient>.weakObjects()
     static let keychainKey = "dialbird.lan_companion_server_v1"
     static let bonjourServiceType = "_dialbird-dvr._tcp"
     /// `NSError.userInfo` key carrying the companion's machine-readable error `code`, when it sent one.
@@ -215,6 +218,9 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
     init(keychain: AppleKeychainStore) {
         self.keychain = keychain
         super.init()
+        Self.instancesLock.lock()
+        Self.activeInstances.add(self)
+        Self.instancesLock.unlock()
         if let raw = keychain.getString(key: Self.keychainKey),
            let data = raw.data(using: .utf8),
            let decoded = try? JSONDecoder().decode(CompanionServerRecord.self, from: data) {
@@ -549,7 +555,14 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         lock.lock()
         let proxy = loopbackProxy
         lock.unlock()
-        return proxy?.isRegisteredLoopbackUrl(url) ?? false
+        if proxy?.isRegisteredLoopbackUrl(url) == true {
+            return true
+        }
+        guard self === Self.shared else { return false }
+        Self.instancesLock.lock()
+        let others = Self.activeInstances.allObjects.filter { $0 !== self }
+        Self.instancesLock.unlock()
+        return others.contains { $0.isRegisteredLoopbackUrl(url) }
     }
 
     /// Starts or returns a localhost loopback proxy URL that authenticates with the Windows PC
