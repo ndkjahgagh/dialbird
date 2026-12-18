@@ -83,6 +83,7 @@ import com.dialbird.app.ui.browse.ChannelListPreviewSection
 import com.dialbird.app.ui.browse.rememberIsCompactKeyboardOpen
 import com.dialbird.app.ui.recording.RecordDialog
 import com.dialbird.app.ui.rememberChannelNumberInput
+import com.dialbird.app.ui.rememberPlatformNotificationPermissionRequester
 import com.dialbird.app.ui.theme.ChannelContextMenuDialog
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -534,6 +535,7 @@ fun TvGuideScreen(
     }
 
     val listState = rememberLazyListState()
+    val requestNotifyPermission = rememberPlatformNotificationPermissionRequester()
     val targetChannelId = remember(state.lastReturnedChannelId, displayedChannels) {
         state.lastReturnedChannelId?.takeIf { id -> displayedChannels.any { it.channelId == id } }
             ?: displayedChannels.firstOrNull()?.channelId
@@ -1219,6 +1221,7 @@ fun TvGuideScreen(
                     if (rem != null) {
                         viewModel.cancelReminder(rem.reminderId)
                     } else {
+                        requestNotifyPermission()
                         viewModel.scheduleReminder(
                             title = prog.title,
                             subtitle = ch.title,

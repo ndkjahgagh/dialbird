@@ -66,6 +66,7 @@ import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.LocalVectorBadge
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.parseHexColor
+import com.dialbird.app.ui.rememberPlatformNotificationPermissionRequester
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -185,6 +186,7 @@ internal fun MyTeamsTab(
     }
 
     val outerState = rememberLazyListState()
+    val requestNotifyPermission = rememberPlatformNotificationPermissionRequester()
     val restoreGroupIndex = when {
         restoreTeamTarget == null -> -1
         restoreTeamTarget.startsWith("team_") -> 2 + schedule.next7Days.size
@@ -230,7 +232,7 @@ internal fun MyTeamsTab(
                     onOpenBoxScore = onOpenBoxScore,
                     onRecordFocusForBoxScore = onRecordFocusForBoxScore,
                     onToggleReminder = { g, chId, rem ->
-                        toggleSportsGameReminder(viewModel, state, g, chId, rem)
+                        toggleSportsGameReminder(viewModel, state, g, chId, rem, requestNotifyPermission)
                     },
                 )
             }
@@ -305,7 +307,7 @@ internal fun MyTeamsTab(
                                             !g.isLive && !g.isCompleted && g.startTs > nowSec && canMutateReminders -> {
                                                 val rem = state.reminders.firstOrNull { it.gameId == g.gameId }
                                                 val topId = g.feeds.getOrNull(selectHealthyFeedIndex(g.feeds, state.unhealthyChannelIds))?.channelId.orEmpty()
-                                                toggleSportsGameReminder(viewModel, state, g, topId, rem)
+                                                toggleSportsGameReminder(viewModel, state, g, topId, rem, requestNotifyPermission)
                                             }
                                             g.isCompleted && !replaysLocked -> viewModel.openGameReplayIfAvailable(g, item.matchedTeams.firstOrNull()?.key)
                                         }
@@ -389,7 +391,7 @@ internal fun MyTeamsTab(
                                         !g.isLive && !g.isCompleted && g.startTs > nowSec && canMutateReminders -> {
                                             val rem = state.reminders.firstOrNull { it.gameId == g.gameId }
                                             val topId = g.feeds.getOrNull(selectHealthyFeedIndex(g.feeds, state.unhealthyChannelIds))?.channelId.orEmpty()
-                                            toggleSportsGameReminder(viewModel, state, g, topId, rem)
+                                            toggleSportsGameReminder(viewModel, state, g, topId, rem, requestNotifyPermission)
                                         }
                                     }
                                 },
@@ -551,7 +553,7 @@ internal fun MyTeamsTab(
                 broadcastPickerGame = g
             },
             onToggleReminder = { g, chId, rem ->
-                toggleSportsGameReminder(viewModel, state, g, chId, rem)
+                toggleSportsGameReminder(viewModel, state, g, chId, rem, requestNotifyPermission)
             },
             onDismiss = { scheduleDialogTeam = null },
         )

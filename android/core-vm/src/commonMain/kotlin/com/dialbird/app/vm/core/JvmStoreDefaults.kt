@@ -200,7 +200,7 @@ class JvmReminderAlarms(
     override var activeBannerReminderId: String? = null
     override fun schedule(reminder: ReminderEntity): Boolean = false
     override fun cancel(reminderId: String) = Unit
-    override fun postNotificationNow(reminder: ReminderEntity) = Unit
+    override fun postNotificationNow(reminder: ReminderEntity): Boolean = false
     override fun parentRules(): ParentRules = parental.rules()
     override fun registerForegroundEntityHandler(handler: ((ReminderEntity) -> Boolean)?) = Unit
     override fun registerForegroundHandler(handler: ((String) -> Boolean)?) = Unit

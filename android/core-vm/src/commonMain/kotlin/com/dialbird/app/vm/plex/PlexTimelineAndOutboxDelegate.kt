@@ -172,21 +172,23 @@ internal class PlexTimelineAndOutboxDelegate(
                     return@withLock
                 }
                 val timelineResult = runSuspendCatching {
-                    plexClient.reportTimeline(
-                        baseUrl = ep.baseUrl,
-                        token = token,
-                        clientIdentifier = cfg.clientIdentifier,
-                        sessionIdentifier = sessionIdentifier,
-                        ratingKey = item.ratingKey,
-                        state = normalizedState,
-                        timeMs = safePos,
-                        durationMs = safeDur,
-                        platform = ctx.plexPlatformName(),
-                        platformVersion = ctx.plexPlatformVersion(),
-                        device = ctx.plexDevice(),
-                        deviceName = ctx.plexDeviceName(),
-                        playbackId = ctx.lookupPlaybackId(sessionIdentifier),
-                    )
+                    router.executeWithRouteRetry(ep) { activeEp ->
+                        plexClient.reportTimeline(
+                            baseUrl = activeEp.baseUrl,
+                            token = token,
+                            clientIdentifier = cfg.clientIdentifier,
+                            sessionIdentifier = sessionIdentifier,
+                            ratingKey = item.ratingKey,
+                            state = normalizedState,
+                            timeMs = safePos,
+                            durationMs = safeDur,
+                            platform = ctx.plexPlatformName(),
+                            platformVersion = ctx.plexPlatformVersion(),
+                            device = ctx.plexDevice(),
+                            deviceName = ctx.plexDeviceName(),
+                            playbackId = ctx.lookupPlaybackId(sessionIdentifier),
+                        )
+                    }.second
                 }
                 if (timelineResult.isFailure) {
                     if (transcodeToStopOnStopped != null) {

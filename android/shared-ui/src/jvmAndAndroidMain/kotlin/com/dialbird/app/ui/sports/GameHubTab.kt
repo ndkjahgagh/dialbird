@@ -61,6 +61,7 @@ import com.dialbird.app.sports.GameStatusCategory
 import com.dialbird.app.sports.PrimaryActionKind
 import com.dialbird.app.sports.selectHealthyFeedIndex
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.rememberPlatformNotificationPermissionRequester
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -103,6 +104,7 @@ internal fun GameHubTab(
     onRecordFocusForBoxScore: (FocusRequester) -> Unit = {},
 ) {
     var broadcastPickerGame by remember { mutableStateOf<GameEventItem?>(null) }
+    val requestNotifyPermission = rememberPlatformNotificationPermissionRequester()
     val focusRestore = rememberTvFocusRestoreScope()
     val allEventsFocus = remember { FocusRequester() }
     RestoreFocusOnOverlayDismiss(
@@ -307,7 +309,7 @@ internal fun GameHubTab(
                                         !g.isLive && !g.isCompleted && g.startTs > clickNowSec && !state.isMutationRestricted -> {
                                             val rem = state.reminders.firstOrNull { it.gameId == g.gameId }
                                             val topId = g.feeds.getOrNull(selectHealthyFeedIndex(g.feeds, state.unhealthyChannelIds))?.channelId.orEmpty()
-                                            toggleSportsGameReminder(viewModel, state, g, topId, rem)
+                                            toggleSportsGameReminder(viewModel, state, g, topId, rem, requestNotifyPermission)
                                         }
                                         g.isCompleted && !replaysLocked -> viewModel.openGameReplayIfAvailable(g)
                                     }

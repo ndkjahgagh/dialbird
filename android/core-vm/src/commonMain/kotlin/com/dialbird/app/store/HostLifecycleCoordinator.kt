@@ -227,7 +227,11 @@ internal class HostLifecycleCoordinator(
         }
     }
 
-    fun onBackgroundStop(keepLiveAudioAlive: Boolean = false, bgHandoffAttemptId: Long = 0L) {
+    fun onBackgroundStop(
+        keepLiveAudioAlive: Boolean = false,
+        bgHandoffAttemptId: Long = 0L,
+        keepPictureInPicture: Boolean = false,
+    ) {
         store.parentalSession.parentSession++
         isHostForeground = false
         deferredForegroundStartPending = false
@@ -244,17 +248,25 @@ internal class HostLifecycleCoordinator(
         }
         store.jellyfin.cancelPendingJellyfinPlaybackPlan()
         store.plexController.cancelPendingPlaybackPlan()
-        store.singlePlayback.stopActiveJellyfinSessionIfNeeded(
-            target = if (!store.uiStateHolder.value.cast.isConnected) store.activeTarget else null,
-            posMs = bgPosMs,
-            isPaused = true,
-        )
-        store.singlePlayback.stopActivePlexSessionIfNeeded(
-            target = if (!store.uiStateHolder.value.cast.isConnected) store.activeTarget else null,
-            posMs = bgPosMs,
-        )
-        store.jobs.cancel(JOB_WATCH_PROGRESS)
+        // Relock parental/Kids sessions before checking whether PiP or background audio may stay active.
         if (store.uiStateHolder.value.parent.unlocked) store.lockParentalControls() else store.lockKidsSettings()
+        val preState = store.uiStateHolder.value
+        val canKeepPip = keepPictureInPicture &&
+            preState.singlePlayer.isSinglePlayerOpen &&
+            !preState.isTvDevice &&
+            store.canEnterPictureInPicture()
+        if (!canKeepPip) {
+            store.singlePlayback.stopActiveJellyfinSessionIfNeeded(
+                target = if (!preState.cast.isConnected) store.activeTarget else null,
+                posMs = bgPosMs,
+                isPaused = true,
+            )
+            store.singlePlayback.stopActivePlexSessionIfNeeded(
+                target = if (!preState.cast.isConnected) store.activeTarget else null,
+                posMs = bgPosMs,
+            )
+            store.jobs.cancel(JOB_WATCH_PROGRESS)
+        }
         store.jobs.cancel(ParentalSessionCoordinator.JOB_EPG_RELOAD)
         store.sports.setSportsForeground(false)
         store.reminders.stopWatcher()
@@ -276,9 +288,9 @@ internal class HostLifecycleCoordinator(
                 state.singlePlayer.isLiveStream &&
                 !state.singlePlayer.isPaused &&
                 store.canEnterPictureInPicture()
-            if (canKeepBgAudio) {
-                activeBgHandoffAttemptId = bgHandoffAttemptId
-                backgroundLiveAudioActive = true
+            if (canKeepPip || canKeepBgAudio) {
+                activeBgHandoffAttemptId = if (canKeepBgAudio) bgHandoffAttemptId else 0L
+                backgroundLiveAudioActive = canKeepBgAudio
                 pausedByBackgroundStop = false
                 if (wasAfrPaused && store.playbackEngine.hasSlot(0)) {
                     store.slot0HandleInternal().play()
@@ -365,6 +377,45 @@ internal class HostLifecycleCoordinator(
     suspend fun runInProcessPeriodicRefresh(allowWhileBusy: Boolean): PeriodicRefreshOutcome {
         if (isGatedByCustomSeedBootstrap()) return PeriodicRefreshOutcome.DISABLED
         return store.sync.runPeriodicRefresh(allowWhileBusy)
+    }
+
+    /**
+     * H40: Suspends slot 0 when iOS/iPadOS Picture-in-Picture closes or fails while the app is still
+     * backgrounded, unless live background audio is explicitly allowed.
+     */
+    fun onPictureInPictureStoppedWhileBackgrounded() {
+        if (isHostForeground || backgroundLiveAudioActive) return
+        val state = store.uiStateHolder.value
+        if (!state.singlePlayer.isSinglePlayerOpen) return
+        val canKeepBgAudio = !state.isTvDevice &&
+            state.bgAudioEnabled &&
+            state.singlePlayer.isLiveStream &&
+            !state.singlePlayer.isPaused &&
+            store.canEnterPictureInPicture()
+        if (canKeepBgAudio) {
+            backgroundLiveAudioActive = true
+            pausedByBackgroundStop = false
+            return
+        }
+        store.singlePlayback.persistActiveNonLiveProgress(includeJellyfin = state.cast.isConnected)
+        val bgPosMs = if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs()?.takeIf { it >= 0L } else null
+        if (store.activeTarget is ActivePlaybackTarget.JellyfinItemTarget && bgPosMs != null && bgPosMs > 0L) {
+            store.jellyfin.jellyfinBackgroundResumePosMs = bgPosMs
+        }
+        if (store.activeTarget is ActivePlaybackTarget.PlexItemTarget && bgPosMs != null && bgPosMs > 0L) {
+            store.plexController.plexBackgroundResumePosMs = store.playerTitlePosition(bgPosMs)
+        }
+        store.singlePlayback.stopActiveJellyfinSessionIfNeeded(
+            target = if (!state.cast.isConnected) store.activeTarget else null,
+            posMs = bgPosMs,
+            isPaused = true,
+        )
+        store.singlePlayback.stopActivePlexSessionIfNeeded(
+            target = if (!state.cast.isConnected) store.activeTarget else null,
+            posMs = bgPosMs,
+        )
+        store.jobs.cancel(JOB_WATCH_PROGRESS)
+        suspendSlot0ForBackgroundStop(state, wasRecovering = false, wasAfrPaused = false)
     }
 
     fun onBackgroundFgsPromotionFailed(failedAttemptId: Long) {

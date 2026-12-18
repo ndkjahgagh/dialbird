@@ -26,7 +26,7 @@ class AndroidReminderAlarms(private val app: Application) : ReminderAlarms {
         return ReminderScheduler.scheduleReminder(app, reminder)
     }
     override fun cancel(reminderId: String) = ReminderScheduler.cancelReminder(app, reminderId)
-    override fun postNotificationNow(reminder: ReminderEntity) =
+    override fun postNotificationNow(reminder: ReminderEntity): Boolean =
         ReminderAlarmReceiver.postReminderNotificationNow(app, reminder)
     override fun parentRules(): ParentRules = ParentalControls(app).rules()
     override fun warnsOnInexactAlarm(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S

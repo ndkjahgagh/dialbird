@@ -82,6 +82,7 @@ class ReminderControllerTest {
     private class FakeAlarms : ReminderAlarms {
         var exact = true
         var warnsInexact = true
+        var postResult = true
         var rules = ParentRules()
         val scheduled = mutableListOf<String>()
         val cancelled = mutableListOf<String>()
@@ -90,7 +91,10 @@ class ReminderControllerTest {
         var entityHandler: ((ReminderEntity) -> Boolean)? = null
         override fun schedule(reminder: ReminderEntity): Boolean { scheduled += reminder.reminderId; return exact }
         override fun cancel(reminderId: String) { cancelled += reminderId }
-        override fun postNotificationNow(reminder: ReminderEntity) { notified += reminder.reminderId }
+        override fun postNotificationNow(reminder: ReminderEntity): Boolean {
+            notified += reminder.reminderId
+            return postResult
+        }
         override fun parentRules() = rules
         override fun warnsOnInexactAlarm(): Boolean = warnsInexact
         override fun registerForegroundEntityHandler(handler: ((ReminderEntity) -> Boolean)?) { entityHandler = handler }
@@ -582,6 +586,21 @@ class ReminderControllerTest {
         assertTrue(e.host.tuned.isEmpty())
         assertNull(e.ui.value.activeReminderBanner)
         assertEquals(listOf("r1"), e.alarms.notified)
+        e.parent.cancel()
+    }
+
+    @Test fun h52_postNotificationReturningFalseLeavesReminderPending() = runTest(dispatcher) {
+        val e = env()
+        e.host.channels["ch1"] = channel("ch1")
+        e.alarms.postResult = false
+        val r = reminder("r-nopost")
+        e.store.rows["r-nopost"] = r
+        e.ui.update { it.copy(reminders = listOf(r)) }
+        e.c.startReminderWatcher(); runCurrent()
+        e.host.windowHidden = true
+        e.c.syncForegroundReminderHandler(); runCurrent()
+        assertEquals(listOf("r-nopost"), e.alarms.notified)
+        assertFalse(e.store.rows.getValue("r-nopost").fired)
         e.parent.cancel()
     }
 

@@ -198,6 +198,10 @@ interface RecordingDao {
     @Query("DELETE FROM recordings WHERE id=:id AND status != 'Recording'")
     suspend fun deleteIdle(id: String): Int
 
+    // H11: Clean up Companion-owned local rows on Apple when the Companion no longer reports them.
+    @Query("DELETE FROM recordings WHERE id=:id AND sourceId != 'nas_shared' AND status != 'Deleting'")
+    suspend fun deleteCompanionSyncedRow(id: String): Int
+
     @Query("DELETE FROM recordings WHERE id=:id AND sourceId = 'nas_shared'")
     suspend fun deleteSharedIndexCacheRow(id: String): Int
 

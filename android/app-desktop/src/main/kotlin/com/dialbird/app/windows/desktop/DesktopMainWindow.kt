@@ -768,13 +768,20 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
             store.onForegroundStart()
         }
 
-        // VP2-DSK-06 & VP2-DSK-09: refresh OS timezone off-EDT and clear stale tray notification click action on focus.
+        // VP2-DSK-06, VP2-DSK-09 & H42: refresh OS timezone off-EDT, clear stale tray click action,
+        // and periodically trigger stale Plex route re-race on focus after laptop roaming/sleep.
+        val lastFocusRouteCheckMs = remember { AtomicLong(monotonicNowMs()) }
         DisposableEffect(window) {
             val focusListener = object : WindowAdapter() {
                 override fun windowGainedFocus(e: WindowEvent?) {
                     sessionLocked = false
                     trayManager.clearPendingNotificationAction()
                     ioScope.launch(Dispatchers.IO) { DesktopTimeZoneRefresher.refresh() }
+                    val nowMs = monotonicNowMs()
+                    val prevMs = lastFocusRouteCheckMs.get()
+                    if (nowMs - prevMs >= 60_000L && lastFocusRouteCheckMs.compareAndSet(prevMs, nowMs)) {
+                        store.onHostWindowRefocused()
+                    }
                 }
             }
             window.addWindowFocusListener(focusListener)

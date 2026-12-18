@@ -11,10 +11,13 @@ interface ReminderAlarms {
     /** True when an exact alarm was scheduled. */
     fun schedule(reminder: ReminderEntity): Boolean
     fun cancel(reminderId: String)
-    fun postNotificationNow(reminder: ReminderEntity)
+    /** H52: Returns true only when an OS notification was actually posted/enqueued; false leaves the reminder pending. */
+    fun postNotificationNow(reminder: ReminderEntity): Boolean
     fun parentRules(): ParentRules
-    /** True on Android 12+ (API 31+) where inexact reminders warrant a one-time permission prompt. */
+    /** True on Android 12+ (API 31+) or tvOS where reminders warrant a one-time notice. */
     fun warnsOnInexactAlarm(): Boolean = false
+    /** Optional platform-specific notice when [schedule] returns false and [warnsOnInexactAlarm] is true. */
+    fun inexactAlarmWarningMessage(): String? = null
 
     fun registerForegroundEntityHandler(handler: ((ReminderEntity) -> Boolean)?)
     fun registerForegroundHandler(handler: ((String) -> Boolean)?)

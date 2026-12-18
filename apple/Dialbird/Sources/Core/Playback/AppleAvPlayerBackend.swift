@@ -9,8 +9,17 @@ extension ApplePlayerSlotHandle {
     #if !os(tvOS)
     func setPipActiveFlag(_ active: Bool) {
         stateLock.lock()
+        let wasActive = pipActiveFlag
         pipActiveFlag = active
         stateLock.unlock()
+        if slotId == 0 && wasActive && !active {
+            let callback = engine?.onSlot0PipEnded
+            if let callback {
+                DispatchQueue.main.async {
+                    callback()
+                }
+            }
+        }
     }
 
     func isPictureInPictureActive() -> Bool {

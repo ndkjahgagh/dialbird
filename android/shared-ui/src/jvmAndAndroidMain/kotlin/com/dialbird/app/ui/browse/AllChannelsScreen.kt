@@ -63,6 +63,7 @@ import com.dialbird.app.ui.guide.ProgramDetailDialog
 import com.dialbird.app.ui.guide.RestoreChannelFocusEffect
 import com.dialbird.app.ui.guide.restoreChannelOrFallbackFocus
 import com.dialbird.app.ui.isFKey
+import com.dialbird.app.ui.rememberPlatformNotificationPermissionRequester
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
@@ -98,6 +99,7 @@ fun AllChannelsScreen(
     isPhoneCompact: Boolean = false,
 ) {
     val haptic = LocalHapticFeedback.current
+    val requestNotifyPermission = rememberPlatformNotificationPermissionRequester()
     val activeLocale = rememberActiveDialbirdLocale()
     val isVoiceAvailable = LocalIsVoiceSearchAvailable.current
     val launchVoice = LocalLaunchVoiceSearch.current
@@ -729,6 +731,7 @@ fun AllChannelsScreen(
                     if (existing != null) {
                         viewModel.cancelReminder(existing.reminderId)
                     } else {
+                        requestNotifyPermission()
                         viewModel.scheduleReminder(
                             title = prog.title,
                             subtitle = ch.title,

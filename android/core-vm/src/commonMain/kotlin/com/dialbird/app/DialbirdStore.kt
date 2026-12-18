@@ -2332,6 +2332,7 @@ class DialbirdStore(
 
     // ==================== EPG, GUIDE & SEARCH ====================
 
+    @Throws(Exception::class)
     suspend fun loadProgramsForWindow(
         channels: List<ChannelEntity>,
         windowStartSec: Long,
@@ -3036,8 +3037,18 @@ class DialbirdStore(
     fun completeAfrResyncPauseNow() = hostLifecycle.completeAfrResyncPauseNow()
     fun applyAfrResyncPause(delayMs: Int) = hostLifecycle.applyAfrResyncPause(delayMs)
     fun onForegroundStart() = hostLifecycle.onForegroundStart()
-    fun onBackgroundStop(keepLiveAudioAlive: Boolean = false, bgHandoffAttemptId: Long = 0L) =
-        hostLifecycle.onBackgroundStop(keepLiveAudioAlive, bgHandoffAttemptId)
+    fun onBackgroundStop(
+        keepLiveAudioAlive: Boolean = false,
+        bgHandoffAttemptId: Long = 0L,
+        keepPictureInPicture: Boolean = false,
+    ) = hostLifecycle.onBackgroundStop(keepLiveAudioAlive, bgHandoffAttemptId, keepPictureInPicture)
+
+    fun onPictureInPictureStoppedWhileBackgrounded() = hostLifecycle.onPictureInPictureStoppedWhileBackgrounded()
+
+    /** H42: Desktop window focus hook to re-race stale Plex routes after roaming/sleep without full foreground reset. */
+    fun onHostWindowRefocused() {
+        plexController.onForeground()
+    }
     fun setHostWindowHidden(hidden: Boolean) = hostLifecycle.setHostWindowHidden(hidden)
     fun onHostWindowHiddenToTray(playbackVisibleElsewhere: Boolean = false): Boolean =
         hostLifecycle.onHostWindowHiddenToTray(playbackVisibleElsewhere)

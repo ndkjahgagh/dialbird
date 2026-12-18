@@ -236,57 +236,60 @@ internal class PlexLibraryDelegate(
                 val res = withContext(ctx.ioDispatcher) {
                     runSuspendCatching {
                         if (forceRefresh) plexClient.clearCache()
-                        SyncRequests.run {
-                            val sections = plexClient.fetchSections(
-                                baseUrl = ep.baseUrl,
-                                token = token,
-                                clientIdentifier = cfg.clientIdentifier,
-                                forceRefresh = forceRefresh,
-                            )
-                            coroutineScope {
-                                val history = async {
-                                    plexClient.fetchWatchHistory(
-                                        baseUrl = ep.baseUrl,
-                                        token = token,
-                                        clientIdentifier = cfg.clientIdentifier,
-                                        sections = sections.filter { ctx.allowsCategory(it.title, st) },
-                                    )
-                                }
-                                val hubs = plexClient.fetchHomeHubs(
-                                    baseUrl = ep.baseUrl,
+                        router.executeWithRouteRetry(ep) { activeEp ->
+                            SyncRequests.run {
+                                val sections = plexClient.fetchSections(
+                                    baseUrl = activeEp.baseUrl,
                                     token = token,
                                     clientIdentifier = cfg.clientIdentifier,
-                                    forceRefresh = refreshActivity,
+                                    forceRefresh = forceRefresh,
                                 )
-                                // Avoid blocking a cold start on slow history sections.
-                                // Publish once on a fast connection, then enrich only if needed.
-                                val recent = withTimeoutOrNull(HISTORY_GRACE_MS) { history.await() }
-                                if (recent == null && st.plex.hubs.isEmpty()) {
-                                    ctx.ui.update { cur ->
-                                        if (!canPublish(cur) || cur.plex.hubs.isNotEmpty()) return@update cur
-                                        cur.copy(
-                                            plex = cur.plex.copy(
-                                                sections = sections.filter { ctx.allowsCategory(it.title, cur) },
-                                                hubs = visibleHomeRows(cur, hubs, emptyList()),
-                                            ),
+                                coroutineScope {
+                                    val history = async {
+                                        plexClient.fetchWatchHistory(
+                                            baseUrl = activeEp.baseUrl,
+                                            token = token,
+                                            clientIdentifier = cfg.clientIdentifier,
+                                            sections = sections.filter { ctx.allowsCategory(it.title, st) },
                                         )
                                     }
+                                    val hubs = plexClient.fetchHomeHubs(
+                                        baseUrl = activeEp.baseUrl,
+                                        token = token,
+                                        clientIdentifier = cfg.clientIdentifier,
+                                        forceRefresh = refreshActivity,
+                                    )
+                                    // Avoid blocking a cold start on slow history sections.
+                                    // Publish once on a fast connection, then enrich only if needed.
+                                    val recent = withTimeoutOrNull(HISTORY_GRACE_MS) { history.await() }
+                                    if (recent == null && st.plex.hubs.isEmpty()) {
+                                        ctx.ui.update { cur ->
+                                            if (!canPublish(cur) || cur.plex.hubs.isNotEmpty()) return@update cur
+                                            cur.copy(
+                                                plex = cur.plex.copy(
+                                                    sections = sections.filter { ctx.allowsCategory(it.title, cur) },
+                                                    hubs = visibleHomeRows(cur, hubs, emptyList()),
+                                                ),
+                                            )
+                                        }
+                                    }
+                                    Triple(sections, hubs, recent ?: history.await())
                                 }
-                                Triple(sections, hubs, recent ?: history.await())
                             }
                         }
                     }
                 }
                 val postSt = ctx.ui.value
                 if (!canPublish(postSt)) return@launch
-                res.onSuccess { (sections, hubs, history) ->
+                res.onSuccess { (usedEp, data) ->
+                    val (sections, hubs, history) = data
                     val allowedSections = sections.filter { ctx.allowsCategory(it.title, postSt) }
                     val allowedHubs = visibleHomeRows(postSt, hubs, history)
                     val continueItems = allowedHubs.firstOrNull { it.hubIdentifier == PLEX_CONTINUE_WATCHING_HUB_ID }
                         ?.items.orEmpty()
                     ctx.loadedHomeRevision.set(requestedRevision)
                     ctx.homeLoadedAtMs.set(ctx.clock())
-                    ctx.platform.publishWatchNext(continueItems, cfg, ep.baseUrl)
+                    ctx.platform.publishWatchNext(continueItems, cfg, usedEp.baseUrl)
                     ctx.ui.update { cur ->
                         if (cur.plex.homeSessionLocked || ctx.plexSessionGen.get() != sessionGen) return@update cur
                         cur.copy(
@@ -298,7 +301,7 @@ internal class PlexLibraryDelegate(
                             ),
                         )
                     }
-                    ctx.onSmartDownloadSyncRequested?.invoke(cfg, ep.baseUrl, ep.tier)
+                    ctx.onSmartDownloadSyncRequested?.invoke(cfg, usedEp.baseUrl, usedEp.tier)
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
                     ctx.ui.update { cur ->
@@ -416,16 +419,18 @@ internal class PlexLibraryDelegate(
                 val safeOffset = offset.coerceAtLeast(0)
                 val res = withContext(ctx.ioDispatcher) {
                     runSuspendCatching {
-                        SyncRequests.run {
-                            plexClient.fetchSectionItems(
-                                baseUrl = ep.baseUrl,
-                                token = token,
-                                clientIdentifier = cfg.clientIdentifier,
-                                sectionKey = sectionKey,
-                                start = safeOffset,
-                                size = clampedLimit,
-                            )
-                        }
+                        router.executeWithRouteRetry(ep) { activeEp ->
+                            SyncRequests.run {
+                                plexClient.fetchSectionItems(
+                                    baseUrl = activeEp.baseUrl,
+                                    token = token,
+                                    clientIdentifier = cfg.clientIdentifier,
+                                    sectionKey = sectionKey,
+                                    start = safeOffset,
+                                    size = clampedLimit,
+                                )
+                            }
+                        }.second
                     }
                 }
                 val postSt = ctx.ui.value
@@ -500,14 +505,16 @@ internal class PlexLibraryDelegate(
                 }
                 val res = withContext(ctx.ioDispatcher) {
                     runSuspendCatching {
-                        SyncRequests.run {
-                            plexClient.fetchChildren(
-                                baseUrl = ep.baseUrl,
-                                token = token,
-                                clientIdentifier = cfg.clientIdentifier,
-                                ratingKey = cleanKey,
-                            )
-                        }
+                        router.executeWithRouteRetry(ep) { activeEp ->
+                            SyncRequests.run {
+                                plexClient.fetchChildren(
+                                    baseUrl = activeEp.baseUrl,
+                                    token = token,
+                                    clientIdentifier = cfg.clientIdentifier,
+                                    ratingKey = cleanKey,
+                                )
+                            }
+                        }.second
                     }
                 }
                 val postSt = ctx.ui.value
@@ -620,56 +627,58 @@ internal class PlexLibraryDelegate(
                 }
                 val res = withContext(ctx.ioDispatcher) {
                     runSuspendCatching {
-                        SyncRequests.run {
-                            var fullItem = plexClient.fetchMetadataDetail(
-                                baseUrl = ep.baseUrl,
-                                token = token,
-                                clientIdentifier = cfg.clientIdentifier,
-                                ratingKey = normalizedItem.ratingKey,
-                                forceRefresh = true,
-                            )?.let { fetched ->
-                                val effRating = ParentalGate.effectiveItemRating(fetched.contentRating, normalizedItem.contentRating)
-                                val effSection = fetched.librarySectionTitle.ifBlank { normalizedItem.librarySectionTitle }
-                                if (fetched.contentRating == effRating && fetched.librarySectionTitle == effSection) {
-                                    fetched
-                                } else {
-                                    fetched.copy(contentRating = effRating, librarySectionTitle = effSection)
-                                }
-                            } ?: normalizedItem
-                            if (fullItem.contentRating.isBlank()) {
-                                val ancestorKey = fullItem.grandparentRatingKey.ifBlank { fullItem.parentRatingKey }
-                                if (ancestorKey.isNotBlank() && ancestorKey != fullItem.ratingKey) {
-                                    val ancestor = runSuspendCatching {
-                                        plexClient.fetchMetadataDetail(
-                                            baseUrl = ep.baseUrl,
-                                            token = token,
-                                            clientIdentifier = cfg.clientIdentifier,
-                                            ratingKey = ancestorKey,
-                                            forceRefresh = false,
-                                        )
-                                    }.getOrNull()
-                                    if (ancestor != null && (ancestor.contentRating.isNotBlank() || ancestor.librarySectionTitle.isNotBlank())) {
-                                        fullItem = fullItem.copy(
-                                            contentRating = ParentalGate.effectiveItemRating(fullItem.contentRating, ancestor.contentRating),
-                                            librarySectionTitle = fullItem.librarySectionTitle.ifBlank { ancestor.librarySectionTitle },
-                                        )
-                                    }
-                                }
-                            }
-                            val children = if (fullItem.type.equals("show", ignoreCase = true) ||
-                                fullItem.type.equals("season", ignoreCase = true)
-                            ) {
-                                plexClient.fetchChildren(
-                                    baseUrl = ep.baseUrl,
+                        router.executeWithRouteRetry(ep) { activeEp ->
+                            SyncRequests.run {
+                                var fullItem = plexClient.fetchMetadataDetail(
+                                    baseUrl = activeEp.baseUrl,
                                     token = token,
                                     clientIdentifier = cfg.clientIdentifier,
-                                    ratingKey = fullItem.ratingKey,
-                                )
-                            } else {
-                                emptyList()
+                                    ratingKey = normalizedItem.ratingKey,
+                                    forceRefresh = true,
+                                )?.let { fetched ->
+                                    val effRating = ParentalGate.effectiveItemRating(fetched.contentRating, normalizedItem.contentRating)
+                                    val effSection = fetched.librarySectionTitle.ifBlank { normalizedItem.librarySectionTitle }
+                                    if (fetched.contentRating == effRating && fetched.librarySectionTitle == effSection) {
+                                        fetched
+                                    } else {
+                                        fetched.copy(contentRating = effRating, librarySectionTitle = effSection)
+                                    }
+                                } ?: normalizedItem
+                                if (fullItem.contentRating.isBlank()) {
+                                    val ancestorKey = fullItem.grandparentRatingKey.ifBlank { fullItem.parentRatingKey }
+                                    if (ancestorKey.isNotBlank() && ancestorKey != fullItem.ratingKey) {
+                                        val ancestor = runSuspendCatching {
+                                            plexClient.fetchMetadataDetail(
+                                                baseUrl = activeEp.baseUrl,
+                                                token = token,
+                                                clientIdentifier = cfg.clientIdentifier,
+                                                ratingKey = ancestorKey,
+                                                forceRefresh = false,
+                                            )
+                                        }.getOrNull()
+                                        if (ancestor != null && (ancestor.contentRating.isNotBlank() || ancestor.librarySectionTitle.isNotBlank())) {
+                                            fullItem = fullItem.copy(
+                                                contentRating = ParentalGate.effectiveItemRating(fullItem.contentRating, ancestor.contentRating),
+                                                librarySectionTitle = fullItem.librarySectionTitle.ifBlank { ancestor.librarySectionTitle },
+                                            )
+                                        }
+                                    }
+                                }
+                                val children = if (fullItem.type.equals("show", ignoreCase = true) ||
+                                    fullItem.type.equals("season", ignoreCase = true)
+                                ) {
+                                    plexClient.fetchChildren(
+                                        baseUrl = activeEp.baseUrl,
+                                        token = token,
+                                        clientIdentifier = cfg.clientIdentifier,
+                                        ratingKey = fullItem.ratingKey,
+                                    )
+                                } else {
+                                    emptyList()
+                                }
+                                fullItem to children
                             }
-                            fullItem to children
-                        }
+                        }.second
                     }
                 }
                 val postSt = ctx.ui.value
@@ -766,13 +775,15 @@ internal class PlexLibraryDelegate(
                 val plexClient = ctx.getOrCreateClient()
                 withContext(ctx.ioDispatcher) {
                     runSuspendCatching {
-                        plexClient.fetchMetadataDetail(
-                            baseUrl = ep.baseUrl,
-                            token = token,
-                            clientIdentifier = latestCfg.clientIdentifier,
-                            ratingKey = cleanKey,
-                            forceRefresh = true,
-                        )
+                        router.executeWithRouteRetry(ep) { activeEp ->
+                            plexClient.fetchMetadataDetail(
+                                baseUrl = activeEp.baseUrl,
+                                token = token,
+                                clientIdentifier = latestCfg.clientIdentifier,
+                                ratingKey = cleanKey,
+                                forceRefresh = true,
+                            )
+                        }.second
                     }.getOrNull()
                 }
             } else {
@@ -893,14 +904,16 @@ internal class PlexLibraryDelegate(
                 }
                 val res = withContext(ctx.ioDispatcher) {
                     runSuspendCatching {
-                        SyncRequests.run {
-                            plexClient.search(
-                                baseUrl = ep.baseUrl,
-                                token = token,
-                                clientIdentifier = cfg.clientIdentifier,
-                                query = clean,
-                            )
-                        }
+                        router.executeWithRouteRetry(ep) { activeEp ->
+                            SyncRequests.run {
+                                plexClient.search(
+                                    baseUrl = activeEp.baseUrl,
+                                    token = token,
+                                    clientIdentifier = cfg.clientIdentifier,
+                                    query = clean,
+                                )
+                            }
+                        }.second
                     }
                 }
                 val postSt = ctx.ui.value

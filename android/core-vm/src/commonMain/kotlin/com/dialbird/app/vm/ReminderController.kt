@@ -185,7 +185,6 @@ class ReminderController(
         scope.launch(ioDispatcher) {
             val current = store.getById(reminder.reminderId) ?: return@launch
             if (!current.fired) {
-                store.markFired(current.reminderId)
                 val rules = com.dialbird.app.data.config.ParentalGate.effectiveRules(
                     alarms.parentRules(),
                     ui.value.activeProfile,
@@ -198,9 +197,19 @@ class ReminderController(
                     } else {
                         true
                     }
-                    if (blocked) return@launch
+                    if (blocked) {
+                        store.markFired(current.reminderId)
+                        return@launch
+                    }
                 }
-                if (host.allowsChannelId(current.channelId)) alarms.postNotificationNow(current)
+                if (!host.allowsChannelId(current.channelId)) {
+                    store.markFired(current.reminderId)
+                    return@launch
+                }
+                // H52: Only mark fired if the OS notification was actually posted/enqueued.
+                if (alarms.postNotificationNow(current)) {
+                    store.markFired(current.reminderId)
+                }
             }
         }
     }
@@ -291,7 +300,7 @@ class ReminderController(
             withContext(mainImmediate) {
                 if (!exactScheduled && alarms.warnsOnInexactAlarm() && !exactAlarmReminderWarned) {
                     exactAlarmReminderWarned = true
-                    showToast(str(VmStringKey.RECORDINGS_ALARM_PERMISSION_PROMPT))
+                    showToast(alarms.inexactAlarmWarningMessage() ?: str(VmStringKey.RECORDINGS_ALARM_PERMISSION_PROMPT))
                 } else {
                     showToast(str(VmStringKey.ERR_REMINDER_SET, title))
                 }

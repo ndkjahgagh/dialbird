@@ -46,17 +46,18 @@ class DesktopReminderAlarms(
 
     override fun cancel(reminderId: String) = Unit
 
-    override fun postNotificationNow(reminder: ReminderEntity) {
+    override fun postNotificationNow(reminder: ReminderEntity): Boolean {
         val langTag = languageTagProvider()
         val scope = notificationScope
-        if (scope != null) {
+        return if (scope != null) {
             scope.launch(Dispatchers.IO) {
                 val (caption, body) = notificationTextAsync(reminder, langTag)
                 runCatching { notifier(caption, body, reminder) }
             }
+            true
         } else {
             val (caption, body) = notificationText(reminder, langTag)
-            runCatching { notifier(caption, body, reminder) }
+            runCatching { notifier(caption, body, reminder) }.getOrDefault(false)
         }
     }
 

@@ -95,11 +95,13 @@ internal fun toggleSportsGameReminder(
     game: GameEventItem,
     channelId: String,
     existingReminder: ReminderEntity?,
+    requestNotifyPermission: () -> Unit = {},
 ) {
     if (state.isMutationRestricted) return
     if (existingReminder != null) {
         viewModel.cancelReminder(existingReminder.reminderId)
     } else {
+        requestNotifyPermission()
         viewModel.scheduleReminder(
             title = game.title.ifBlank { game.shortTitle },
             subtitle = game.broadcastNetworks.firstOrNull().orEmpty(),

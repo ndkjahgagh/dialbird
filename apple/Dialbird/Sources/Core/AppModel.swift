@@ -1,7 +1,9 @@
 import Foundation
+import Network
 import SwiftUI
 import Observation
 import CoreImage
+import UIKit
 import DialbirdCore
 #if os(tvOS)
 import TVServices
@@ -62,6 +64,11 @@ final class AppModel {
     /// Raw `/api/dvr/recordings` reply. Never render this directly: use `companionRecordings`.
     private var companionRecordingsRaw: [CompanionRecordingItem] = []
     private var lastCompanionProfileId: String?
+    private var isAppBackgrounded: Bool = false
+    private let networkPathMonitor = NWPathMonitor()
+    private let networkMonitorQueue = DispatchQueue(label: "com.dialbird.net.monitor")
+    private var lastNetworkPathSignature: String?
+    private var pendingNetworkChangeWork: DispatchWorkItem?
 
     var isMpvActiveOnPrimarySlot: Bool {
         playbackEngine.isMpvBackendActive(slotId: 0)
@@ -222,9 +229,16 @@ final class AppModel {
                 ApplePlexArtworkAuthStore.shared.clearAndPurgeCache()
                 return KotlinUnit()
             },
-            onLocalPlaybackActive: { _ in KotlinUnit() },
+            onLocalPlaybackActive: { active in
+                let on = active.boolValue
+                DispatchQueue.main.async {
+                    UIApplication.shared.isIdleTimerDisabled = on
+                }
+                return KotlinUnit()
+            },
             platformDownloadsDir: downloadManager.downloadsDirPath(),
-            vodDownloadPlatformHost: downloadManager
+            vodDownloadPlatformHost: downloadManager,
+            reminderDelegate: AppleReminderBridge.shared
         )
         weakContainerRef = builtContainer
         self.container = builtContainer
@@ -256,6 +270,12 @@ final class AppModel {
         engine.afrScopeProvider = { [weak weakContainerRef] in
             weakContainerRef?.uiState.value.afrScope ?? .all
         }
+        engine.onSlot0PipEnded = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isAppBackgrounded else { return }
+                self.container.onPictureInPictureStoppedWhileBackgrounded()
+            }
+        }
         downloadManager.setMaxOfflineStorageBytesProvider { [weak weakContainerRef] in
             weakContainerRef?.maxOfflineStorageBytes ?? 0
         }
@@ -276,9 +296,41 @@ final class AppModel {
         }
 
         startObservers()
+        startNetworkMonitor()
+    }
+
+    private func startNetworkMonitor() {
+        networkPathMonitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let iface: String
+            if path.usesInterfaceType(.wifi) { iface = "wifi" }
+            else if path.usesInterfaceType(.wiredEthernet) { iface = "eth" }
+            else if path.usesInterfaceType(.cellular) { iface = "cell" }
+            else { iface = "other" }
+            let signature = "\(path.status)|\(iface)|\(path.isExpensive)|\(path.isConstrained)"
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let previous = self.lastNetworkPathSignature
+                self.lastNetworkPathSignature = signature
+                // Skip the initial path callback on startup so cold-start racing is undisturbed.
+                guard previous != nil, previous != signature else { return }
+                self.pendingNetworkChangeWork?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    self?.store.onNetworkConnectivityChanged()
+                }
+                self.pendingNetworkChangeWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+            }
+        }
+        networkPathMonitor.start(queue: networkMonitorQueue)
     }
 
     deinit {
+        networkPathMonitor.cancel()
+        pendingNetworkChangeWork?.cancel()
+        DispatchQueue.main.async {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
         stateTask?.cancel()
         toastTask?.cancel()
         syncStatusTask?.cancel()
@@ -315,12 +367,17 @@ final class AppModel {
     func handleScenePhase(_ phase: ScenePhase) {
         switch phase {
         case .active:
+            isAppBackgrounded = false
             container.onForeground()
             refreshCompanionStatus()
         case .background:
-            let keepLiveAudio = uiState.bgAudioEnabled && uiState.singlePlayer.isSinglePlayerOpen && uiState.singlePlayer.isLiveStream
+            isAppBackgrounded = true
+            let keepLiveAudio = uiState.bgAudioEnabled && uiState.singlePlayer.isSinglePlayerOpen && uiState.singlePlayer.isLiveStream && !uiState.singlePlayer.isPaused
             let keepPipAlive = playbackEngine.isPictureInPictureActive(slotId: 0)
-            container.onBackground(keepLiveAudioAlive: keepLiveAudio || keepPipAlive)
+            if !keepLiveAudio && !keepPipAlive {
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+            container.onBackground(keepLiveAudioAlive: keepLiveAudio, keepPictureInPicture: keepPipAlive)
         default:
             break
         }
@@ -380,6 +437,32 @@ final class AppModel {
             guard !Task.isCancelled else { return }
             if let recs, self.uiState.activeProfile.id == requestedProfileId {
                 self.companionRecordingsRaw = recs
+                // H11: Reconcile local Apple-scheduled rows in Room against the authoritative Companion list.
+                let mapped: [Recording] = recs.map { r in
+                    Recording(
+                        id: r.id,
+                        channelId: r.channelId,
+                        sourceId: r.sourceId,
+                        channelTitle: r.channelTitle,
+                        groupKey: r.groupKey ?? "",
+                        feedKey: r.feedKey ?? "",
+                        title: r.title,
+                        startMs: r.startMs,
+                        endMs: r.endMs,
+                        status: r.status,
+                        detail: r.detail,
+                        safDocumentUri: nil,
+                        prePaddingMinutes: Int32(r.prePaddingMinutes ?? 0),
+                        postPaddingMinutes: Int32(r.postPaddingMinutes ?? 0),
+                        detailCode: r.detailCode,
+                        smbRelativePath: r.smbRelativePath,
+                        adMarkersJson: r.adMarkersJson,
+                        failoverCount: Int32(r.failoverCount ?? 0),
+                        originDevice: nil,
+                        smbTargetId: nil
+                    )
+                }
+                try? await self.container.reconcileCompanionRecordings(items: mapped)
             }
         }
     }

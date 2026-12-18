@@ -14,6 +14,7 @@ import com.dialbird.app.UserSyncStatus
 import com.dialbird.app.data.config.DiscoveredCloneTv
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.JellyfinConfig
+import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexSecretStore
@@ -34,6 +35,7 @@ import com.dialbird.app.data.config.UserSyncResult
 import com.dialbird.app.data.config.UserSyncSecretStore
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.db.VodMetadataCacheEntity
@@ -80,6 +82,7 @@ import com.dialbird.app.vm.core.LanPlatform
 import com.dialbird.app.vm.core.LocaleHost
 import com.dialbird.app.vm.core.PendingNasManifestRemoval
 import com.dialbird.app.vm.core.PlexPlatform
+import com.dialbird.app.vm.core.ReminderAlarms
 import com.dialbird.app.vm.core.SmbDvrSecretStore
 import com.dialbird.app.vm.core.SourceSyncPlatform
 import com.dialbird.app.vm.core.StorePlatformHost
@@ -132,6 +135,37 @@ interface AppleKeychainStringStore {
     fun setString(key: String, value: String?)
     fun allKeys(): List<String>
     fun consumeCorruptionFlag(): Boolean
+}
+
+/** Swift UserNotifications-backed reminder bridge for [AppleReminderAlarms] (H52). */
+interface AppleReminderDelegate {
+    fun schedule(reminder: ReminderEntity): Boolean
+    fun cancel(reminderId: String)
+    fun postNotificationNow(reminder: ReminderEntity): Boolean
+    fun warnsOnInexactAlarm(): Boolean
+    fun inexactAlarmWarningMessage(): String?
+}
+
+/** Apple [ReminderAlarms] backed by [AppleReminderDelegate] (UNUserNotificationCenter on iOS/iPadOS; in-app notice on tvOS). */
+private class AppleReminderAlarms(
+    private val parental: ParentalControls,
+    private val delegate: AppleReminderDelegate?,
+    private val isTvDevice: Boolean,
+) : ReminderAlarms {
+    override var activeBannerReminderId: String? = null
+    override fun schedule(reminder: ReminderEntity): Boolean = delegate?.schedule(reminder) ?: false
+    override fun cancel(reminderId: String) {
+        delegate?.cancel(reminderId)
+    }
+    override fun postNotificationNow(reminder: ReminderEntity): Boolean =
+        delegate?.postNotificationNow(reminder) ?: false
+    override fun parentRules(): ParentRules = parental.rules()
+    override fun warnsOnInexactAlarm(): Boolean = delegate?.warnsOnInexactAlarm() ?: isTvDevice
+    override fun inexactAlarmWarningMessage(): String? =
+        delegate?.inexactAlarmWarningMessage()
+            ?: if (isTvDevice) "Reminders on Apple TV appear while Dialbird is open." else null
+    override fun registerForegroundEntityHandler(handler: ((ReminderEntity) -> Boolean)?) = Unit
+    override fun registerForegroundHandler(handler: ((String) -> Boolean)?) = Unit
 }
 
 /** Outcome of an Apple DVR scheduling request routed through [AppleDvrDelegate]. */
@@ -572,6 +606,42 @@ class AppleDvrPlatform(
             // if the requesting screen or Auto-DVR scan is cancelled in the meantime.
             withContext(NonCancellable) { block(db) }
         }
+
+    /**
+     * H11: Reconciles local Apple-scheduled / Companion-owned rows in Room against the Companion's
+     * authoritative `/api/dvr/recordings` snapshot so rows never stay stuck in Scheduled/Recording.
+     */
+    suspend fun reconcileCompanionRows(items: List<Recording>) {
+        withContext(Dispatchers.IO) {
+            val db = dbProvider() ?: return@withContext
+            val byId = items.associateBy { it.id }
+            db.runInWriteTransaction {
+                val dao = db.recordingDao()
+                val localRows = dao.getAll()
+                for (row in localRows) {
+                    if (row.sourceId == Recording.NAS_SHARED_SOURCE_ID) continue
+                    val remote = byId[row.id]
+                    if (remote != null) {
+                        val updated = row.copy(
+                            status = remote.status,
+                            detail = remote.detail,
+                            detailCode = remote.detailCode,
+                            startMs = remote.startMs,
+                            endMs = remote.endMs,
+                            smbRelativePath = remote.smbRelativePath?.takeIf { it.isNotBlank() } ?: row.smbRelativePath,
+                            failoverCount = remote.failoverCount,
+                            adMarkersJson = remote.adMarkersJson?.takeIf { it.isNotBlank() } ?: row.adMarkersJson,
+                        )
+                        if (updated != row) {
+                            dao.upsert(updated)
+                        }
+                    } else if (row.status != Recording.DELETING) {
+                        dao.deleteCompanionSyncedRow(row.id)
+                    }
+                }
+            }
+        }
+    }
 
     override fun stopRecordingService(recordingId: String) {
         delegate?.stopRecording(recordingId)
@@ -1476,6 +1546,7 @@ class DialbirdAppleContainer(
     onLocalPlaybackActive: (Boolean) -> Unit = {},
     platformDownloadsDir: String? = null,
     vodDownloadPlatformHost: VodDownloadPlatformHost? = null,
+    reminderDelegate: AppleReminderDelegate? = null,
 ) {
     val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     val prefs: PreferencesStore = AppleUserDefaultsPreferencesStore(suiteName = preferencesSuiteName)
@@ -1523,14 +1594,21 @@ class DialbirdAppleContainer(
             storeRef.get()?.runInProcessPeriodicRefresh(allowWhileBusy) ?: PeriodicRefreshOutcome.DISABLED
         },
     )
+    private val parentalControls: ParentalControls = ParentalControls(
+        prefs = parentalPrefs,
+        elapsed = appleStorePlatform::elapsedRealtimeMs,
+        bootCount = appleStorePlatform::bootCount,
+    )
+    private val appleDvrPlatform = AppleDvrPlatform(
+        prefs = prefs,
+        delegate = dvrDelegate,
+        dbProvider = { db },
+        smbSecretStore = smbSecretStore,
+    )
     val store: DialbirdStore = DialbirdStore(
         parentScope = scope,
         prefs = prefs,
-        parental = ParentalControls(
-            prefs = parentalPrefs,
-            elapsed = appleStorePlatform::elapsedRealtimeMs,
-            bootCount = appleStorePlatform::bootCount,
-        ),
+        parental = parentalControls,
         secretStore = secretStore,
         smbSecretStore = smbSecretStore,
         jellyfinSecretStore = jellyfinSecretStore,
@@ -1541,11 +1619,11 @@ class DialbirdAppleContainer(
         playbackEngine = playbackEngine,
         storePlatform = storePlatform,
         localeHost = localeHost,
-        dvrPlatform = AppleDvrPlatform(
-            prefs = prefs,
-            delegate = dvrDelegate,
-            dbProvider = { db },
-            smbSecretStore = smbSecretStore,
+        dvrPlatform = appleDvrPlatform,
+        reminderAlarms = AppleReminderAlarms(
+            parental = parentalControls,
+            delegate = reminderDelegate,
+            isTvDevice = isTvDevice,
         ),
         sourceSyncPlatform = AppleSourceSyncPlatform(
             storePlatform = appleStorePlatform,
@@ -1820,11 +1898,20 @@ class DialbirdAppleContainer(
     @Throws(Exception::class)
     suspend fun syncNowWithUserRemoteAsync(): UserSyncResult = store.syncNowWithUserRemoteAsync()
 
+    @Throws(Exception::class)
+    suspend fun reconcileCompanionRecordings(items: List<Recording>) =
+        appleDvrPlatform.reconcileCompanionRows(items)
+
     fun onForeground() {
         store.onForegroundStart()
         periodicSyncScheduler.nudge()
     }
-    fun onBackground(keepLiveAudioAlive: Boolean = false) = store.onBackgroundStop(keepLiveAudioAlive = keepLiveAudioAlive)
+    fun onBackground(keepLiveAudioAlive: Boolean = false, keepPictureInPicture: Boolean = false) =
+        store.onBackgroundStop(
+            keepLiveAudioAlive = keepLiveAudioAlive,
+            keepPictureInPicture = keepPictureInPicture,
+        )
+    fun onPictureInPictureStoppedWhileBackgrounded() = store.onPictureInPictureStoppedWhileBackgrounded()
 
     fun dispose() {
         periodicSyncScheduler.stop()

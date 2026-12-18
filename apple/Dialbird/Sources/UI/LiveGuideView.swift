@@ -93,6 +93,9 @@ struct LiveGuideView: View {
     @State private var pendingQuery: String?
     @State private var queryRevision: UInt64 = 0
     @State private var activeSavedSearch: SavedGuideSearch?
+    @State private var windowPrograms: [String: [EpgProgramEntity]] = [:]
+    @State private var loadedGridWindowKey: String = ""
+    @State private var gridAnchorIndex: Int = 0
     @State private var showSavedSearchesSheet = false
     @State private var showProviderHealthSheet = false
     @State private var programSearchSnapshot: AppleGuideProgramSearchSnapshot?
@@ -689,8 +692,8 @@ struct LiveGuideView: View {
                     .padding(.vertical, 6)
                     .background(theme.drawer)
 
-                    ForEach(channels, id: \.channelId) { ch in
-                        let progs = (st.epgByChannelId[ch.channelId] ?? [])
+                    ForEach(Array(channels.enumerated()), id: \.element.channelId) { rowIdx, ch in
+                        let progs = (windowPrograms[ch.channelId] ?? st.epgByChannelId[ch.channelId] ?? [])
                             .filter { $0.endEpochSec > windowStart && $0.startEpochSec < windowEnd }
                             .sorted { $0.startEpochSec < $1.startEpochSec }
                         let isSelected = (ch.channelId == selectedId)
@@ -718,6 +721,12 @@ struct LiveGuideView: View {
                                 }
                                 .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                                 .focused($focusedChannelId, equals: ch.channelId)
+                                .onAppear {
+                                    // H53: Shift the lazy EPG chunk anchor when scrolling near the edge of the loaded chunk.
+                                    if abs(rowIdx - gridAnchorIndex) >= 32 {
+                                        gridAnchorIndex = rowIdx
+                                    }
+                                }
 
                                 Button {
                                     model.store.toggleFavorite(channelId: ch.channelId, channelTitle: ch.title)
@@ -810,6 +819,36 @@ struct LiveGuideView: View {
                 }
                 .padding(14)
             }
+            }
+            .task(id: "\(windowStart)|\(windowEnd)|\(st.epgRevision)|\(channels.count)|\(gridAnchorIndex / 32)") {
+                let winKey = "\(windowStart)|\(windowEnd)|\(st.epgRevision)"
+                if loadedGridWindowKey != winKey {
+                    loadedGridWindowKey = winKey
+                    windowPrograms = [:]
+                }
+                guard !channels.isEmpty else { return }
+                let clampedAnchor = max(0, min(channels.count - 1, gridAnchorIndex))
+                let chunkStart = max(0, clampedAnchor - 24)
+                let chunkEnd = min(channels.count, chunkStart + 96)
+                let chunk = Array(channels[chunkStart..<chunkEnd])
+                let missing = chunk.filter { windowPrograms[$0.channelId] == nil }
+                guard !missing.isEmpty else { return }
+                if let fetched = try? await model.store.loadProgramsForWindow(
+                    channels: missing,
+                    windowStartSec: windowStart,
+                    windowEndSec: windowEnd
+                ) {
+                    guard !Task.isCancelled, loadedGridWindowKey == winKey else { return }
+                    var merged = windowPrograms
+                    for ch in missing {
+                        merged[ch.channelId] = fetched[ch.channelId] ?? []
+                    }
+                    if merged.count > 256 {
+                        let keepIds = Set(chunk.map(\.channelId))
+                        merged = merged.filter { keepIds.contains($0.key) }
+                    }
+                    windowPrograms = merged
+                }
             }
         }
     }
@@ -1180,19 +1219,52 @@ struct LiveGuideView: View {
                                     .tint(isFollowed ? theme.accent : nil)
 
                                     if st.enabledModules.effectiveDvr && !st.isMutationRestricted {
-                                        Button(model.loc("guide_record_program")) {
-                                            Task {
-                                                _ = try? await model.store.addRecording(
-                                                    channel: ch,
-                                                    title: prog.title,
-                                                    startMs: prog.startEpochSec * 1000,
-                                                    endMs: prog.endEpochSec * 1000,
-                                                    prePaddingMin: st.dvrPrePaddingMin,
-                                                    postPaddingMin: st.dvrPostPaddingMin
-                                                )
+                                        let canDispatcharr = model.store.canRecordOnDispatcharr(channel: ch)
+                                        let canRecord = model.isCompanionPaired || canDispatcharr
+                                        if canRecord {
+                                            Button(model.loc("guide_record_program")) {
+                                                Task {
+                                                    do {
+                                                        let err: String?
+                                                        if canDispatcharr {
+                                                            err = try await model.store.scheduleDispatcharrRecording(
+                                                                channel: ch,
+                                                                title: prog.title,
+                                                                startMs: prog.startEpochSec * 1000,
+                                                                endMs: prog.endEpochSec * 1000,
+                                                                prePaddingMin: st.dvrPrePaddingMin,
+                                                                postPaddingMin: st.dvrPostPaddingMin
+                                                            )
+                                                        } else {
+                                                            err = try await model.store.addRecording(
+                                                                channel: ch,
+                                                                title: prog.title,
+                                                                startMs: prog.startEpochSec * 1000,
+                                                                endMs: prog.endEpochSec * 1000,
+                                                                prePaddingMin: st.dvrPrePaddingMin,
+                                                                postPaddingMin: st.dvrPostPaddingMin
+                                                            )
+                                                        }
+                                                        if let err, !err.isEmpty {
+                                                            model.store.showToast(msg: err, action: nil)
+                                                        }
+                                                    } catch {
+                                                        model.store.showToast(msg: model.loc("err_recording_schedule_failed"), action: nil)
+                                                    }
+                                                }
+                                            }
+                                            .buttonStyle(.bordered)
+                                        } else {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Button(model.loc("guide_record_program")) {}
+                                                    .buttonStyle(.bordered)
+                                                    .disabled(true)
+                                                Text(model.loc("companion_pair_subtitle"))
+                                                    .font(DialbirdTheme.font(10))
+                                                    .foregroundStyle(theme.textSubtle)
+                                                    .lineLimit(1)
                                             }
                                         }
-                                        .buttonStyle(.bordered)
                                     }
 
                                     if prog.startEpochSec > nowSec {

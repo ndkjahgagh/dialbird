@@ -9,12 +9,14 @@ import com.dialbird.app.vm.hasConfiguredBaseUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.concurrent.Volatile
 
 /**
  * Handles Plex endpoint racing (`LAN_SMB -> LAN_HTTP -> TAILSCALE -> WAN`), active route tracking,
@@ -24,12 +26,48 @@ internal class PlexEndpointRouter(
     private val ctx: PlexControllerContext,
 ) {
     private var raceJob: Job? = null
+    @Volatile
+    private var lastSuccessfulProbeMs: Long = 0L
 
     fun cancelAllJobs() {
         raceJob?.cancel()
         raceJob = null
         ctx.activeProbe?.cancel()
         ctx.activeProbe = null
+    }
+
+    /**
+     * H42: Guarded route invalidation — clears `activeEndpoint` only if its baseUrl still matches
+     * the failing endpoint, and bumps `routeRevision` under `routeMutex`.
+     */
+    suspend fun invalidateEndpointIfMatches(staleBaseUrl: String): Boolean = ctx.routeMutex.withLock {
+        if (ctx.activeEndpoint?.baseUrl == staleBaseUrl) {
+            ctx.activeEndpoint = null
+            lastSuccessfulProbeMs = 0L
+            ctx.routeRevision.incrementAndGet()
+            true
+        } else {
+            false
+        }
+    }
+
+    /**
+     * H42: Runs [block] against [initialEndpoint]; on a transport failure (`IOException` / timeout),
+     * invalidates the stale route, forces a single re-race, and retries once (bounded, never loops).
+     */
+    suspend fun <T> executeWithRouteRetry(
+        initialEndpoint: PlexEndpointProbeResult,
+        block: suspend (PlexEndpointProbeResult) -> T,
+    ): Pair<PlexEndpointProbeResult, T> {
+        return try {
+            initialEndpoint to block(initialEndpoint)
+        } catch (err: Throwable) {
+            if (err is CancellationException && err !is TimeoutCancellationException) throw err
+            if (!isTransportFailure(err)) throw err
+            invalidateEndpointIfMatches(initialEndpoint.baseUrl)
+            val reraced = raceEndpoints(forceRefresh = true) ?: throw err
+            reraced to block(reraced)
+        }
     }
 
     fun raceEndpointsAsync(forceRefresh: Boolean = false) {
@@ -117,6 +155,7 @@ internal class PlexEndpointRouter(
                     return@withContext
                 }
                 ctx.activeEndpoint = winner
+                lastSuccessfulProbeMs = if (winner != null) ctx.clock() else 0L
                 ctx.routeRevision.incrementAndGet()
                 if (winner != null) {
                     ctx.syncPlexArtworkAuth(cfg, winner.baseUrl)
@@ -185,6 +224,7 @@ internal class PlexEndpointRouter(
         val session = ctx.plexSessionGen.get()
         ctx.activeProbe?.cancel()
         ctx.activeEndpoint = null
+        lastSuccessfulProbeMs = 0L
         if (!ctx.ui.value.enabledModules.plex) return
         if (ctx.ui.value.plex.homeSessionLocked) {
             // H36: If locked only because the Home roster has not been hydrated yet (offline cold start), retry hydration.
@@ -235,13 +275,47 @@ internal class PlexEndpointRouter(
             }
             val state = ctx.ui.value
             if (!cfg.isConfigured || !ctx.isPlexModuleEnabled(state) || ctx.isPlexSessionLocked(cfg, state)) return@launch
-            val winner = raceEndpoints(forceRefresh = ctx.activeEndpoint == null)
+            val probeAgeMs = (ctx.clock() - lastSuccessfulProbeMs).coerceAtLeast(0L)
+            val shouldForceRefresh = ctx.activeEndpoint == null ||
+                lastSuccessfulProbeMs <= 0L ||
+                probeAgeMs >= FOREGROUND_ROUTE_STALE_MS
+            val winner = raceEndpoints(forceRefresh = shouldForceRefresh)
             if (winner != null) {
                 onFlushOutbox()
                 if (ctx.plexHomeStale) {
                     onLoadHomeHubs(true)
                 }
             }
+        }
+    }
+
+    companion object {
+        private const val FOREGROUND_ROUTE_STALE_MS = 3L * 60_000L
+
+        internal fun isTransportFailure(err: Throwable): Boolean {
+            var cur: Throwable? = err
+            var depth = 0
+            while (cur != null && depth++ < 8) {
+                if (cur is TimeoutCancellationException) return true
+                val name = cur::class.simpleName.orEmpty()
+                if (name.contains("PlexApiException", ignoreCase = true) ||
+                    name.contains("HttpException", ignoreCase = true)
+                ) {
+                    return false
+                }
+                if (cur is okio.IOException ||
+                    name.contains("IOException", ignoreCase = true) ||
+                    name.contains("SocketTimeout", ignoreCase = true) ||
+                    name.contains("ConnectException", ignoreCase = true) ||
+                    name.contains("UnknownHost", ignoreCase = true) ||
+                    name.contains("NoRouteToHost", ignoreCase = true) ||
+                    name.contains("NetworkError", ignoreCase = true)
+                ) {
+                    return true
+                }
+                cur = cur.cause
+            }
+            return false
         }
     }
 }

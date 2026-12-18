@@ -428,32 +428,35 @@ internal class PlexPlaybackDelegate(
         if (!cfg.isConfigured) {
             throw IllegalStateException(ctx.str(VmStringKey.PLEX_NOT_CONNECTED))
         }
-        val baseRoute = (ctx.activeEndpoint ?: router.raceEndpoints(forceRefresh = false))
+        val initialRoute = (ctx.activeEndpoint ?: router.raceEndpoints(forceRefresh = false))
             ?.takeIf { cfg.hasConfiguredBaseUrl(it.baseUrl) }
             ?: throw IllegalStateException(ctx.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE))
         val token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)
         if (token.isBlank()) {
             throw IllegalStateException(ctx.str(VmStringKey.PLEX_ERR_HOME_SWITCH_FAILED))
         }
-        val resolvedItem = if (item.primaryPart == null || item.markers.isEmpty()) {
+        val (baseRoute, resolvedItem) = if (item.primaryPart == null || item.markers.isEmpty()) {
             withContext(ctx.ioDispatcher) {
-                val fetched = runSuspendCatching {
-                    plexClient.fetchMetadataDetail(
-                        baseUrl = baseRoute.baseUrl,
-                        token = token,
-                        clientIdentifier = cfg.clientIdentifier,
-                        ratingKey = item.ratingKey,
-                        forceRefresh = false,
-                    )
-                }.getOrNull()
-                when {
+                val (usedRoute, fetched) = runSuspendCatching {
+                    router.executeWithRouteRetry(initialRoute) { activeEp ->
+                        plexClient.fetchMetadataDetail(
+                            baseUrl = activeEp.baseUrl,
+                            token = token,
+                            clientIdentifier = cfg.clientIdentifier,
+                            ratingKey = item.ratingKey,
+                            forceRefresh = false,
+                        )
+                    }
+                }.getOrElse { initialRoute to null }
+                val merged = when {
                     fetched == null -> item
                     fetched.media.isEmpty() && item.media.isNotEmpty() -> fetched.copy(media = item.media)
                     else -> fetched
                 }
+                usedRoute to merged
             }
         } else {
-            item
+            initialRoute to item
         }
         val selected = resolveTargetPart(item, resolvedItem, part)
         val span = PlexPartSpan.resolve(resolvedItem, selected, positionForItem?.invoke(resolvedItem))

@@ -36,6 +36,8 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
     let audioSessionLock = NSLock()
     var audioSessionActive: Bool = false
     var audioSessionConfiguredForHdmi: Bool? = nil
+    /// H40: Invoked on main queue when slot 0 exits Picture-in-Picture (used to suspend playback if backgrounded).
+    var onSlot0PipEnded: (() -> Void)? = nil
 
     var backgroundAudioOnly: Bool {
         telemetryLock.lock()
