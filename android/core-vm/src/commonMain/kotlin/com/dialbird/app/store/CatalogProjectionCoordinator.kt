@@ -989,9 +989,18 @@ internal class CatalogProjectionCoordinator(
                 }
         }
         observed += store.jobs.launchTracked(store.parentScope) {
+            var lastDownloadEmitAtMs = 0L
+            var lastDownloadStatusSignature: List<Triple<String, String, String>>? = null
             activeProfileIds.flatMapLatest { pid ->
-                store.db.vodDownloadDao().observeForProfile(pid)
+                store.db.vodDownloadDao().observeForProfile(pid).distinctUntilChanged()
             }.collectLatest { downloads ->
+                val statusSignature = downloads.map { Triple(it.downloadId, it.status, it.errorDetail) }
+                if (statusSignature == lastDownloadStatusSignature) {
+                    val elapsed = store.storePlatform.currentTimeMs() - lastDownloadEmitAtMs
+                    if (elapsed in 0L until 450L) {
+                        kotlinx.coroutines.delay(450L - elapsed)
+                    }
+                }
                 hasLoadedVodDownloads = true
                 rawVodDownloads = downloads
                 val snap = store.uiStateHolder.value
@@ -1014,6 +1023,8 @@ internal class CatalogProjectionCoordinator(
                     )
                     DownloadProjection(dls, cw, map, ucw)
                 }
+                lastDownloadEmitAtMs = store.storePlatform.currentTimeMs()
+                lastDownloadStatusSignature = statusSignature
                 store.uiStateHolder.update { cur ->
                     val sameGuard = sameProjectionSessionGuard(cur, snap)
                     if (!sameGuard) return@update projectWatchProgress(
@@ -1418,10 +1429,13 @@ internal class CatalogProjectionCoordinator(
                 } + existingByKey.values.filter { it.groupKey !in orderedSet }.mapIndexed { offset, hiddenPref ->
                     hiddenPref.copy(sortOrder = ordered.size + offset)
                 }
-                store.db.runInWriteTransaction {
-                    store.db.groupPrefDao().upsertAll(updated)
+                val changed = updated.filter { existingByKey[it.groupKey] != it }
+                if (changed.isNotEmpty()) {
+                    store.db.runInWriteTransaction {
+                        store.db.groupPrefDao().upsertAll(changed)
+                    }
+                    store.userSync.recordGroupPrefsUpdated(changed.map { it.groupKey })
                 }
-                updated.forEach { store.userSync.recordGroupPrefUpdated(it.groupKey) }
             }
         }
     }
@@ -1692,7 +1706,7 @@ internal class CatalogProjectionCoordinator(
                     store.db.runInWriteTransaction {
                         store.db.channelPrefDao().upsertAll(updated)
                     }
-                    updated.forEach { store.userSync.recordChannelPrefUpdated(it.channelId) }
+                    store.userSync.recordChannelPrefsUpdated(updated.map { it.channelId })
                 }
             }
         }

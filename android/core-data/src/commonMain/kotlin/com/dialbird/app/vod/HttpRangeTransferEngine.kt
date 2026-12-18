@@ -461,8 +461,10 @@ internal class HttpRangeTransferEngine(
                                                     currentDownloaded += read
                                                     ConcurrentDownloadCoordinator.updateActiveQuotaBytes(dirKey, transferKey, currentDownloaded)
                                                     val tNow = nowMs()
-                                                    if (currentDownloaded - lastReportedBytes >= PROGRESS_REPORT_STEP_BYTES ||
-                                                        tNow - lastReportMs >= PROGRESS_REPORT_INTERVAL_MS
+                                                    val elapsedReportMs = tNow - lastReportMs
+                                                    if (elapsedReportMs >= PROGRESS_REPORT_INTERVAL_MS ||
+                                                        (currentDownloaded - lastReportedBytes >= PROGRESS_REPORT_FAST_STEP_BYTES &&
+                                                            elapsedReportMs >= PROGRESS_REPORT_MIN_INTERVAL_MS)
                                                     ) {
                                                         sink.flush()
                                                         lastReportedBytes = currentDownloaded
@@ -1215,8 +1217,9 @@ internal class HttpRangeTransferEngine(
         private const val MAX_206_CHUNK_CONTINUATIONS = 4096
         private const val MAX_MID_BODY_NO_PROGRESS_RETRIES = 5
         private const val MAX_MID_BODY_RESUMES = 64
-        private const val PROGRESS_REPORT_STEP_BYTES = 256L * 1024L
-        private const val PROGRESS_REPORT_INTERVAL_MS = 500L
+        private const val PROGRESS_REPORT_FAST_STEP_BYTES = 32L * 1024L * 1024L
+        private const val PROGRESS_REPORT_INTERVAL_MS = 1_000L
+        private const val PROGRESS_REPORT_MIN_INTERVAL_MS = 250L
         private const val MAX_RATE_LIMIT_BACKOFF_MS = 16_000L
         private const val MAX_HOST_THROTTLES = 64
         private val RATE_LIMIT_HTTP_CODES = setOf(429, 503)

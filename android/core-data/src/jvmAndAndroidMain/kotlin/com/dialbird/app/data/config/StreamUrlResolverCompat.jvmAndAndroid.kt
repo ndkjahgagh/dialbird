@@ -16,8 +16,12 @@ actual open class StreamUrlResolverBase : StreamUrlResolverPlatformBase() {
         userAgent: String,
         command: String,
         replay: Boolean,
-    ): ResolvedPlaybackRequest =
-        com.dialbird.app.data.ingest.StalkerPortal(secrets, userAgent).connect().tune(command, replay = replay)
+    ): ResolvedPlaybackRequest = kotlinx.coroutines.runBlocking {
+        val cacheKey = com.dialbird.app.data.ingest.StalkerPortal.sessionSignature(secrets, userAgent)
+        com.dialbird.app.data.ingest.StalkerPortal
+            .acquireSharedSessionAsync(cacheKey, secrets, userAgent)
+            .tuneAsync(command, replay = replay)
+    }
 
     fun isEmbeddedIpv4Address(addr: InetAddress): Boolean =
         DialbirdIpUtils.isEmbeddedIpv4AddressBytes(addr.address)

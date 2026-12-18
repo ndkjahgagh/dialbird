@@ -851,6 +851,9 @@ internal class BackupRestoreService(
                             restoredFavCount = store.db.runInWriteTransaction {
                                 restoreDatabaseRows(payload, existingExtraUrls, preserveMetaAndValidatorsIds)
                             }
+                            if (payload.resetChannelPrefIds.isNotEmpty()) {
+                                store.userSync.recordChannelPrefsDeleted(payload.resetChannelPrefIds.distinct())
+                            }
                             if (nextJellyfin != null) {
                                 restoredJfCredGen = store.jellyfin.jellyfinCredentialGen.incrementAndGet()
                                 store.jellyfin.jellyfinSessionGen.incrementAndGet()
@@ -1531,7 +1534,6 @@ internal class BackupRestoreService(
         if (payload.resetChannelPrefIds.isNotEmpty()) {
             val resetIds = payload.resetChannelPrefIds.distinct()
             store.db.channelPrefDao().deleteByIdsChunked(resetIds)
-            resetIds.forEach { store.userSync.recordChannelPrefDeleted(it) }
         }
         if (payload.channelPrefs.isNotEmpty()) {
             store.db.channelPrefDao().upsertAll(

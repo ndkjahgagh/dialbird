@@ -526,8 +526,11 @@ class LibMpvPlaybackEngine(
         @Volatile private var lastHdrDispatchKey: HdrControllerDispatchKey? = null
         private val sceneMaxLatch = MpvHdrMetadataExtractor.SceneMaxLatch()
         @Volatile private var cachedPositionMs: Long = 0L
+        @Volatile private var cachedTimePosSec: Double = Double.NaN
         @Volatile private var cachedDurationMs: Long = 0L
         @Volatile private var cachedBufferSec: Double = 0.0
+        @Volatile private var cachedCacheEndSec: Double = Double.NaN
+        @Volatile private var cachedSeekable: Boolean = false
         @Volatile private var firstFrameSeenForGen: Long = -1L
 
         private val videoProgress = DesktopVideoProgress()
@@ -1225,7 +1228,11 @@ class LibMpvPlaybackEngine(
                     }
                 }
                 "time-pos" -> if (prop.format == LibMpvNative.MPV_FORMAT_DOUBLE) {
-                    cachedPositionMs = (data.getDouble(0) * 1000.0).toLong().coerceAtLeast(0L)
+                    val sec = data.getDouble(0)
+                    if (sec.isFinite() && sec >= 0.0) {
+                        cachedTimePosSec = sec
+                        cachedPositionMs = (sec * 1000.0).toLong().coerceAtLeast(0L)
+                    }
                 }
                 "duration" -> if (prop.format == LibMpvNative.MPV_FORMAT_DOUBLE) {
                     cachedDurationMs = (data.getDouble(0) * 1000.0).toLong().coerceAtLeast(0L)
@@ -1233,8 +1240,15 @@ class LibMpvPlaybackEngine(
                 "demuxer-cache-duration" -> if (prop.format == LibMpvNative.MPV_FORMAT_DOUBLE) {
                     cachedBufferSec = data.getDouble(0).coerceAtLeast(0.0)
                 }
+                "demuxer-cache-time" -> if (prop.format == LibMpvNative.MPV_FORMAT_DOUBLE) {
+                    val endSec = data.getDouble(0)
+                    if (endSec.isFinite() && endSec >= 0.0) {
+                        cachedCacheEndSec = endSec
+                    }
+                }
                 "seekable" -> if (prop.format == LibMpvNative.MPV_FORMAT_FLAG) {
                     val seekable = data.getInt(0) != 0
+                    cachedSeekable = seekable
                     updateSlotState(slotId) { st -> st.copy(isSeekable = seekable) }
                     dispatchListeners { it.onSeekableChanged(slotId, seekable) }
                 }
@@ -1922,7 +1936,11 @@ class LibMpvPlaybackEngine(
                         decoderOverride = config.videoDecoderOverride
                         currentSpeed = 1.0f
                         cachedPositionMs = 0L
+                        cachedTimePosSec = Double.NaN
                         cachedDurationMs = 0L
+                        cachedBufferSec = 0.0
+                        cachedCacheEndSec = Double.NaN
+                        cachedSeekable = false
                         rebufferCounter.set(0)
                         wasapiFallbackStep.set(0)
                         wasapiStepPending.set(false)
@@ -2307,8 +2325,11 @@ class LibMpvPlaybackEngine(
                 pendingSmbFallbackResumePosMs = null
                 smbFallbackAttemptedForGen = false
                 cachedPositionMs = 0L
+                cachedTimePosSec = Double.NaN
                 cachedDurationMs = 0L
                 cachedBufferSec = 0.0
+                cachedCacheEndSec = Double.NaN
+                cachedSeekable = false
                 nativeVideoW = 0
                 nativeVideoH = 0
                 displayVideoW = 0
@@ -2413,6 +2434,39 @@ class LibMpvPlaybackEngine(
         override fun durationMs(): Long? = if (mpvPtr != null && cachedDurationMs > 0L) cachedDurationMs else null
 
         override fun bufferedPositionMs(): Long = cachedPositionMs + (cachedBufferSec * 1000.0).toLong()
+
+        override fun currentLiveOffsetMs(): Long? {
+            if (mpvPtr == null || released.get()) return null
+            return com.dialbird.app.player.api.LibMpvLiveEdgeMath.computeLiveOffsetMs(
+                isLive = currentConfig.isLive,
+                isSeekable = cachedSeekable,
+                timePosSec = cachedTimePosSec,
+                cacheEndSec = cachedCacheEndSec,
+            )
+        }
+
+        override fun liveBehindOffsetMs(): Long = currentLiveOffsetMs() ?: 0L
+
+        override fun jumpToLiveEdge(): Boolean {
+            if (mpvPtr == null || released.get()) return false
+            val targetSec = com.dialbird.app.player.api.LibMpvLiveEdgeMath.computeLiveEdgeSeekSec(
+                isLive = currentConfig.isLive,
+                isSeekable = cachedSeekable,
+                cacheEndSec = cachedCacheEndSec,
+            ) ?: return false
+            interruptVideoObservation()
+            val gen = openGeneration.get()
+            cachedTimePosSec = targetSec
+            cachedPositionMs = (targetSec * 1000.0).toLong().coerceAtLeast(0L)
+            val secs = String.format(Locale.US, "%.3f", targetSec)
+            withLiveMpv(expectedGen = gen) { mpv ->
+                LibMpvNative.command(mpv, "seek", secs, "absolute")
+                if (isPausedState) {
+                    renderPipeline.triggerPausedFrameDrain()
+                }
+            }
+            return true
+        }
 
         override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = synchronized(handleLifecycleLock) {
             if (released.get()) return@synchronized StreamDiagnosticsSnapshot.EMPTY

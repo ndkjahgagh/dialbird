@@ -58,6 +58,7 @@ internal object MpvHdrMetadataExtractor {
         "duration" to LibMpvNative.MPV_FORMAT_DOUBLE,
         "time-pos" to LibMpvNative.MPV_FORMAT_DOUBLE,
         "demuxer-cache-duration" to LibMpvNative.MPV_FORMAT_DOUBLE,
+        "demuxer-cache-time" to LibMpvNative.MPV_FORMAT_DOUBLE,
         "seekable" to LibMpvNative.MPV_FORMAT_FLAG,
         "width" to LibMpvNative.MPV_FORMAT_INT64,
         "height" to LibMpvNative.MPV_FORMAT_INT64,

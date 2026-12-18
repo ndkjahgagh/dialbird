@@ -510,8 +510,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         var audioTracks: List<MediaTrackOption> = emptyList(),
         var subtitleTracks: List<MediaTrackOption> = emptyList(),
         @Volatile var lastKnownPositionMs: Long = 0L,
+        @Volatile var lastKnownTimePosSec: Double = Double.NaN,
         @Volatile var lastKnownDurationMs: Long = 0L,
         @Volatile var lastKnownBufferSec: Double = 0.0,
+        @Volatile var lastKnownCacheEndSec: Double = Double.NaN,
         @Volatile var lastObservedVfFps: Double = 0.0,
         @Volatile var lastObservedHttpStatus: Int? = null,
         @Volatile var lastObservedTlsError: String? = null,
@@ -1434,6 +1436,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 if (holder.isDisposedOrDestroying()) return
                 when (property) {
                     "time-pos" -> if (value.isFinite() && value >= 0.0) {
+                        holder.lastKnownTimePosSec = value
                         holder.lastKnownPositionMs = (value * 1000.0).toLong()
                     }
                     "duration" -> if (value.isFinite() && value > 0.0) {
@@ -1441,6 +1444,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     }
                     "demuxer-cache-duration" -> if (value.isFinite() && value >= 0.0) {
                         holder.lastKnownBufferSec = value
+                    }
+                    "demuxer-cache-time" -> if (value.isFinite() && value >= 0.0) {
+                        holder.lastKnownCacheEndSec = value
                     }
                     "video-bitrate" -> if (value.isFinite() && value > 0.0) {
                         holder.cachedVideoBitrateKbps = (value / 1000.0).roundToInt()
@@ -1816,6 +1822,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             holder.mpv.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
             holder.mpv.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
             holder.mpv.observeProperty("demuxer-cache-duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
+            holder.mpv.observeProperty("demuxer-cache-time", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
             holder.mpv.observeProperty("seekable", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
             holder.mpv.observeProperty("video-params/w", MPVLib.MpvFormat.MPV_FORMAT_INT64)
             holder.mpv.observeProperty("video-params/h", MPVLib.MpvFormat.MPV_FORMAT_INT64)
@@ -1838,6 +1845,11 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     }
 
     private fun refreshCachedMpvDiagnosticsProperties(holder: MpvSlotHolder) {
+        val posSec = runCatching { holder.mpv.getPropertyDouble("time-pos") }.getOrNull()
+        if (posSec != null && posSec.isFinite() && posSec >= 0.0) {
+            holder.lastKnownTimePosSec = posSec
+            holder.lastKnownPositionMs = (posSec * 1000.0).toLong()
+        }
         val durSec = runCatching { holder.mpv.getPropertyDouble("duration") }.getOrNull()
         if (durSec != null && durSec.isFinite() && durSec > 0.0) {
             holder.lastKnownDurationMs = (durSec * 1000.0).toLong()
@@ -1845,6 +1857,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         val cacheSec = runCatching { holder.mpv.getPropertyDouble("demuxer-cache-duration") }.getOrNull()
         if (cacheSec != null && cacheSec.isFinite() && cacheSec >= 0.0) {
             holder.lastKnownBufferSec = cacheSec
+        }
+        val cacheEndSec = runCatching { holder.mpv.getPropertyDouble("demuxer-cache-time") }.getOrNull()
+        if (cacheEndSec != null && cacheEndSec.isFinite() && cacheEndSec >= 0.0) {
+            holder.lastKnownCacheEndSec = cacheEndSec
         }
         val vCodec = runCatching { holder.mpv.getPropertyString("video-codec") }.getOrNull()
             ?.substringBefore(' ')?.trim().orEmpty()
@@ -3133,6 +3149,44 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             val pos = currentPositionMs() ?: 0L
             val cacheMs = (holder.lastKnownBufferSec.coerceAtLeast(0.0) * 1000.0).toLong()
             return pos + cacheMs
+        }
+
+        override fun currentLiveOffsetMs(): Long? {
+            val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return null
+            if (holder.isDisposedOrDestroying()) return null
+            return com.dialbird.app.player.api.LibMpvLiveEdgeMath.computeLiveOffsetMs(
+                isLive = holder.isLive,
+                isSeekable = holder.isSeekable,
+                timePosSec = holder.lastKnownTimePosSec,
+                cacheEndSec = holder.lastKnownCacheEndSec,
+            )
+        }
+
+        override fun liveBehindOffsetMs(): Long = currentLiveOffsetMs() ?: 0L
+
+        override fun jumpToLiveEdge(): Boolean {
+            val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return false
+            if (holder.isDisposedOrDestroying()) return false
+            val targetSec = com.dialbird.app.player.api.LibMpvLiveEdgeMath.computeLiveEdgeSeekSec(
+                isLive = holder.isLive,
+                isSeekable = holder.isSeekable,
+                cacheEndSec = holder.lastKnownCacheEndSec,
+            ) ?: return false
+            val targetMs = (targetSec * 1000.0).toLong().coerceAtLeast(0L)
+            val targetStr = String.format(Locale.US, "%.3f", targetSec)
+            holder.lastKnownTimePosSec = targetSec
+            holder.lastKnownPositionMs = targetMs
+            holder.nativeExecutor.submit {
+                holder.mpv.command(arrayOf("seek", targetStr, "absolute"))
+            }
+            runOnMain {
+                if (!holder.isDisposedOrDestroying()) {
+                    holder.interruptOutputObservation()
+                    holder.smoothnessDetector.reset(nowMs = SystemClock.elapsedRealtime())
+                    publishSlotState(holder)
+                }
+            }
+            return true
         }
 
         override fun ownsCapacityLease(): Boolean {

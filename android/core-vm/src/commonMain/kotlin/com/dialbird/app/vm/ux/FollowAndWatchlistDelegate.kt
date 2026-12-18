@@ -77,26 +77,16 @@ internal class FollowAndWatchlistDelegate(
         val effectiveKey = item.itemKey.trim().ifEmpty {
             buildVodWatchlistKey(item.itemId, item.itemKind, item.sourceId)
         }
-        val currentList = UxPreferencesStore.readVodWatchlist(ctx.prefs, profileId = profileId)
-        val existing = currentList.firstOrNull { cur ->
-            cur.itemKey == effectiveKey ||
-                (cur.itemId == item.itemId &&
-                    cur.itemKind.equals(item.itemKind, ignoreCase = true) &&
-                    (item.sourceId.isBlank() || cur.sourceId.isBlank() || cur.sourceId == item.sourceId))
-        }
-        return if (existing != null) {
-            val updated = UxPreferencesStore.removeVodWatchlistItem(ctx.prefs, profileId, existing.itemKey, nowMs = now)
-            ctx.ui.update { it.copy(vodWatchlist = updated) }
-            false
-        } else {
-            val normalized = item.copy(
-                profileId = profileId,
-                itemKey = effectiveKey,
-            )
-            val updated = UxPreferencesStore.upsertVodWatchlistItem(ctx.prefs, normalized, nowMs = now)
-            ctx.ui.update { it.copy(vodWatchlist = updated) }
-            true
-        }
+        val (added, updated) = UxPreferencesStore.toggleVodWatchlistItem(
+            prefs = ctx.prefs,
+            profileId = profileId,
+            item = item,
+            effectiveKey = effectiveKey,
+            nowMs = now,
+            commit = false,
+        )
+        ctx.ui.update { it.copy(vodWatchlist = updated) }
+        return added
     }
 
     // ==================== FOLLOW-A-PROGRAMME & AUTO-DVR HOOK ====================
@@ -135,34 +125,31 @@ internal class FollowAndWatchlistDelegate(
         val effectiveAutoRecord = autoRecord && ControllerAccessPolicy.allowsDvrMutation(st)
         val profileId = st.activeProfile.id.ifBlank { UserProfileEntity.DEFAULT_ID }
         val now = ctx.nowMs()
-        val currentRules = UxPreferencesStore.readFollowedProgrammes(ctx.prefs, profileId = profileId)
-        val existing = currentRules.firstOrNull { rule ->
-            rule.titleQuery.equals(cleanTitle, ignoreCase = true) &&
-                (rule.channelId?.trim().orEmpty() == (cleanChannelId ?: ""))
-        }
-        return if (existing != null) {
-            val updated = UxPreferencesStore.removeFollowedProgramme(ctx.prefs, profileId, existing.id, nowMs = now)
-            ctx.ui.update { it.copy(followedProgrammes = updated) }
-            evaluateFollowedProgrammesAsync()
-            null
-        } else {
-            val rule = FollowedProgrammeRule(
-                id = "fp_${PlatformCrypto.generateUuid().take(12)}",
-                profileId = profileId,
-                titleQuery = cleanTitle,
-                channelId = cleanChannelId,
-                channelName = channelName?.trim()?.takeIf { it.isNotEmpty() },
-                notifyBeforeMinutes = notifyBeforeMinutes.coerceIn(0, 120),
-                notifyEnabled = notifyEnabled,
-                autoRecord = effectiveAutoRecord,
-                createdAtEpochMs = now,
-                updatedAtEpochMs = now,
-            )
-            val updated = UxPreferencesStore.upsertFollowedProgramme(ctx.prefs, rule, nowMs = now)
-            ctx.ui.update { it.copy(followedProgrammes = updated) }
-            evaluateFollowedProgrammesAsync()
-            rule
-        }
+        val (createdRule, updated) = UxPreferencesStore.toggleFollowedProgramme(
+            prefs = ctx.prefs,
+            profileId = profileId,
+            titleQuery = cleanTitle,
+            channelId = cleanChannelId,
+            createRule = {
+                FollowedProgrammeRule(
+                    id = "fp_${PlatformCrypto.generateUuid().take(12)}",
+                    profileId = profileId,
+                    titleQuery = cleanTitle,
+                    channelId = cleanChannelId,
+                    channelName = channelName?.trim()?.takeIf { it.isNotEmpty() },
+                    notifyBeforeMinutes = notifyBeforeMinutes.coerceIn(0, 120),
+                    notifyEnabled = notifyEnabled,
+                    autoRecord = effectiveAutoRecord,
+                    createdAtEpochMs = now,
+                    updatedAtEpochMs = now,
+                )
+            },
+            nowMs = now,
+            commit = false,
+        )
+        ctx.ui.update { it.copy(followedProgrammes = updated) }
+        evaluateFollowedProgrammesAsync()
+        return createdRule
     }
 
     fun removeFollowedProgramme(id: String) {
@@ -174,7 +161,13 @@ internal class FollowAndWatchlistDelegate(
         val cleanId = id.trim()
         if (cleanId.isEmpty()) return
         val profileId = st.activeProfile.id.ifBlank { UserProfileEntity.DEFAULT_ID }
-        val updated = UxPreferencesStore.removeFollowedProgramme(ctx.prefs, profileId, cleanId, nowMs = ctx.nowMs())
+        val updated = UxPreferencesStore.removeFollowedProgramme(
+            ctx.prefs,
+            profileId,
+            cleanId,
+            nowMs = ctx.nowMs(),
+            commit = false,
+        )
         ctx.ui.update { it.copy(followedProgrammes = updated) }
         evaluateFollowedProgrammesAsync()
     }

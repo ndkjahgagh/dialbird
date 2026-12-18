@@ -254,3 +254,32 @@ interface PlayerSlotHandle {
     fun markJellyfinTranscodeFallbackAttempted() {}
     fun ownsCapacityLease(): Boolean = false
 }
+
+/**
+ * Shared live-edge math for libmpv slot handles (Android & Desktop) using observed
+ * `time-pos`, `demuxer-cache-time`, and `seekable` properties (`M224`).
+ */
+object LibMpvLiveEdgeMath {
+    fun computeLiveOffsetMs(
+        isLive: Boolean,
+        isSeekable: Boolean,
+        timePosSec: Double,
+        cacheEndSec: Double,
+    ): Long? {
+        if (!isLive || !isSeekable || !timePosSec.isFinite() || !cacheEndSec.isFinite() || cacheEndSec <= 0.0) {
+            return null
+        }
+        return ((cacheEndSec - timePosSec) * 1000.0).toLong().coerceAtLeast(0L)
+    }
+
+    fun computeLiveEdgeSeekSec(
+        isLive: Boolean,
+        isSeekable: Boolean,
+        cacheEndSec: Double,
+    ): Double? {
+        if (!isLive || !isSeekable || !cacheEndSec.isFinite() || cacheEndSec <= 0.0) {
+            return null
+        }
+        return (cacheEndSec - 1.0).coerceAtLeast(0.0)
+    }
+}

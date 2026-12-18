@@ -40,7 +40,7 @@ expect open class IptvVodRepositoryBase() {
  * and allocates zero network calls until explicitly queried from the On-Demand tab).
  */
 class IptvVodRepository(
-    internal val httpClient: IptvHttpClient = IptvHttpClient(),
+    internal val httpClient: IptvHttpClient = StalkerPortal.defaultHttpClient,
 ) : IptvVodRepositoryBase() {
     private data class M3uCacheKey(
         val sourceId: String,
@@ -65,33 +65,22 @@ class IptvVodRepository(
     private var cachedM3uKey: M3uCacheKey? = null
     private var cachedM3uCatalog: M3uVodCatalog? = null
     private val m3uInFlightLocks = HashMap<String, RefCountedMutex>()
-    private val stalkerPortals = HashMap<String, Pair<String, StalkerPortal>>()
 
     internal suspend fun stalkerSessionAsync(
         sourceId: String,
         secrets: SourceSecrets,
         ua: String,
         forceReconnect: Boolean = false,
-    ): StalkerPortal {
-        val signature = sha256Hex(
-            "${secrets.portalUrl}\u0000${secrets.portalMac}\u0000${secrets.portalUser}\u0000${secrets.portalPassword}\u0000$ua",
-        )
-        val portal = synchronized(lock) {
-            val existing = stalkerPortals[sourceId]
-            if (!forceReconnect && existing != null && existing.first == signature) {
-                existing.second
-            } else {
-                StalkerPortal(secrets, ua, httpClient).also { created ->
-                    stalkerPortals[sourceId] = signature to created
-                }
-            }
-        }
-        return if (forceReconnect) portal.connectAsync() else portal.ensureConnectedAsync()
-    }
+    ): StalkerPortal = StalkerPortal.acquireSharedSessionAsync(
+        cacheKey = sourceId,
+        secrets = secrets,
+        userAgent = ua,
+        httpClient = httpClient,
+        forceReconnect = forceReconnect,
+    )
 
-    internal fun stalkerPortalSignatureForTest(sourceId: String): String? = synchronized(lock) {
-        stalkerPortals[sourceId]?.first
-    }
+    internal fun stalkerPortalSignatureForTest(sourceId: String): String? =
+        StalkerPortal.sharedSessionSignatureForTest(sourceId)
 
     fun clearAll() {
         synchronized(lock) {
@@ -100,8 +89,8 @@ class IptvVodRepository(
             detailCache.clear()
             cachedM3uKey = null
             cachedM3uCatalog = null
-            stalkerPortals.clear()
         }
+        StalkerPortal.clearSharedSessions()
     }
 
     fun clearSource(sourceId: String) {
@@ -110,12 +99,12 @@ class IptvVodRepository(
             categoriesCache.keys.removeAll { it.startsWith(prefix) }
             itemsCache.keys.removeAll { it.startsWith(prefix) }
             detailCache.keys.removeAll { it.startsWith(prefix) }
-            stalkerPortals.remove(sourceId)
             if (cachedM3uKey?.sourceId == sourceId) {
                 cachedM3uKey = null
                 cachedM3uCatalog = null
             }
         }
+        StalkerPortal.invalidateSharedSession(sourceId)
     }
 
     suspend fun getCategoriesAsync(

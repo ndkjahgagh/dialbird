@@ -187,6 +187,18 @@ object MultiViewBudgetPolicy {
         return !ParentalGate.isAdultCategory(metadata) && sports.containsMatchIn(metadata)
     }
 
+    fun computeEligibleSportsIds(channels: List<ChannelEntity>): Set<String> {
+        if (channels.isEmpty()) return emptySet()
+        val seen = HashSet<String>(channels.size)
+        val eligible = HashSet<String>()
+        for (ch in channels) {
+            if (seen.add(ch.channelId) && isEligibleSports(ch)) {
+                eligible.add(ch.channelId)
+            }
+        }
+        return eligible
+    }
+
     fun pickAutoFillSportsChannels(
         channels: List<ChannelEntity>,
         sourcesById: Map<String, PlaylistSourceEntity>,
@@ -195,20 +207,26 @@ object MultiViewBudgetPolicy {
         accountBySource: Map<String, String> = emptyMap(),
         peerPool: List<ChannelEntity> = emptyList(),
         reservedByAccount: Map<String, Int> = emptyMap(),
+        precomputedSportsIds: Set<String>? = null,
     ): List<ChannelEntity> {
         val preferredOrder = listOf("US Sports", "Live Events", "Regional TV", "Local TV", "US Local TV")
+        val localSportsMemo = if (precomputedSportsIds == null) HashMap<String, Boolean>() else null
+        fun isSports(ch: ChannelEntity): Boolean {
+            if (precomputedSportsIds != null) return ch.channelId in precomputedSportsIds
+            return localSportsMemo!!.getOrPut(ch.channelId) { isEligibleSports(ch) }
+        }
         val eligibleVisible = channels
             .filter {
                 it.visibility == "visible" &&
                     it.sourceId in sourcesById &&
                     it.channelId !in unhealthyIds &&
-                    isEligibleSports(it)
+                    isSports(it)
             }
         val eligiblePeers = (eligibleVisible + peerPool.filter {
             (it.visibility == "visible" || it.visibility == "standby") &&
                 it.channelId !in unhealthyIds &&
                 it.sourceId in sourcesById &&
-                isEligibleSports(it)
+                isSports(it)
         }).distinctBy { it.channelId }
         val hdPeerComparator = compareBy<ChannelEntity>(
             { if (it.heightPx in 1..1080) 0 else 1 },

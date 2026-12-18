@@ -157,9 +157,7 @@ actual class IptvHttpClient(
         }
     }
 
-    actual suspend fun executeRawAsync(spec: HttpRequestSpec): HttpRawResponse {
-        val syncReqs = if (spec.registerWithSyncRequests) SyncRequests.currentSuspendOrNull() else null
-        syncReqs?.checkActive()
+    private fun buildRawCall(spec: HttpRequestSpec): Call {
         val sanitizedHeaders = IptvHttpSecurity.sanitizeRequestHeaders(
             userAgent = spec.userAgent,
             headers = spec.headers,
@@ -212,7 +210,13 @@ actual class IptvHttpClient(
             client
         }
 
-        val call = effectiveClient.newCall(reqBuilder.build())
+        return effectiveClient.newCall(reqBuilder.build())
+    }
+
+    actual suspend fun executeRawAsync(spec: HttpRequestSpec): HttpRawResponse {
+        val syncReqs = if (spec.registerWithSyncRequests) SyncRequests.currentSuspendOrNull() else null
+        syncReqs?.checkActive()
+        val call = buildRawCall(spec)
         return executeEnqueuedWithBodyCancellably(
             call = call,
             syncReqs = syncReqs,
@@ -245,6 +249,30 @@ actual class IptvHttpClient(
                 contentType = resp.body?.contentType()?.toString() ?: resp.header("Content-Type"),
             )
         }
+    }
+
+    actual suspend fun openRawStreamAsync(spec: HttpRequestSpec): HttpBufferedResponse {
+        val syncReqs = if (spec.registerWithSyncRequests) SyncRequests.currentSuspendOrNull() else null
+        syncReqs?.checkActive()
+        val call = buildRawCall(spec)
+        val (resp, cancelHook) = awaitEnqueuedResponse(call, syncReqs)
+        val wrapped = wrapUnregisterOnClose(resp, call, syncReqs, cancelHook)
+        val body = wrapped.body
+        if (body == null) {
+            return HttpBufferedResponse(
+                source = okio.Buffer(),
+                code = wrapped.code,
+                finalUrl = wrapped.request.url.toString(),
+                contentType = wrapped.header("Content-Type"),
+                charsetName = extractCharsetNameFromContentType(wrapped.header("Content-Type")),
+                contentLength = 0L,
+                closeAction = { runCatching { wrapped.close() } },
+                contentRangeHeader = wrapped.header("Content-Range"),
+                etagHeader = wrapped.header("ETag"),
+                lastModifiedHeader = wrapped.header("Last-Modified"),
+            )
+        }
+        return toBufferedResponse(wrapped)
     }
 
     private suspend fun awaitEnqueuedResponse(

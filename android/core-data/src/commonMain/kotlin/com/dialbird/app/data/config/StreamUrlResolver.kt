@@ -1059,6 +1059,8 @@ object StreamUrlResolver : StreamUrlResolverBase() {
             (source?.let { isSourceConfiguredOnPrivateLan(SourceType.fromString(it.sourceType), secrets) }
                 ?: isSourceConfiguredOnPrivateLan(secrets))
         if (source?.sourceType == SourceType.STALKER.name) {
+            val stalkerCacheKey = source.id.takeIf { it.isNotBlank() }
+                ?: channel.sourceId.ifBlank { StalkerPortal.sessionSignature(secrets, ua) }
             return ResolvedPlaybackRequest(
                 "stalker:${channel.channelId}",
                 ua,
@@ -1069,7 +1071,8 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 allowPrivateLan = allowPrivateLan,
                 resolvePortalLinkSuspend = {
                     val command = StreamFieldCipher.open(channel.streamRef, secrets)
-                    StalkerPortal(secrets, ua).connectAsync().tuneAsync(command, replay = false)
+                    StalkerPortal.acquireSharedSessionAsync(stalkerCacheKey, secrets, ua)
+                        .tuneAsync(command, replay = false)
                 },
             )
         }
@@ -1166,6 +1169,8 @@ object StreamUrlResolver : StreamUrlResolverBase() {
             (source?.let { isSourceConfiguredOnPrivateLan(SourceType.fromString(it.sourceType), secrets) }
                 ?: isSourceConfiguredOnPrivateLan(secrets))
         if (source?.sourceType == SourceType.STALKER.name) {
+            val stalkerCacheKey = source.id.takeIf { it.isNotBlank() }
+                ?: replay.sourceId.ifBlank { StalkerPortal.sessionSignature(secrets, ua) }
             return ResolvedPlaybackRequest(
                 "stalker:${replay.replayId}",
                 ua,
@@ -1175,7 +1180,8 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 allowPrivateLan = allowPrivateLan,
                 resolvePortalLinkSuspend = {
                     val command = StreamFieldCipher.open(replay.streamRef, secrets)
-                    StalkerPortal(secrets, ua).connectAsync().tuneAsync(command, replay = true)
+                    StalkerPortal.acquireSharedSessionAsync(stalkerCacheKey, secrets, ua)
+                        .tuneAsync(command, replay = true)
                 },
             )
         }
@@ -1491,6 +1497,8 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         val openedStreamRef = openStreamRefForPlayback(channel.streamRef, secrets)
         val finalUrl = when {
             rawTemplate.isNotBlank() -> {
+                val rawIsRelative = !rawTemplate.startsWith("http://", ignoreCase = true) &&
+                    !rawTemplate.startsWith("https://", ignoreCase = true)
                 val expandedTime = CatchupTemplateEngine.applyCatchupTemplate(
                     template = rawTemplate,
                     startSec = startSec,
@@ -1512,15 +1520,31 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                         )
                     else -> expandedTime
                 }
-                val hostResolved = swapHostForDnsIndex(resolved, secrets, backupDnsIndex)
-                if (backupDnsIndex > 0 && isStrictHttpsCredentialsEnabled() &&
-                    resolved.startsWith("https://", ignoreCase = true) &&
-                    hostResolved.startsWith("http://", ignoreCase = true) &&
-                    !isLoopbackHttpUrl(hostResolved)
-                ) {
-                    hostResolved
+                val originEscaped = if (rawIsRelative) {
+                    val baseParsed = expandTokens(baseLiveUrl, secrets).toParsedHttpUrlOrNull()
+                    val resolvedParsed = expandTokens(resolved, secrets).toParsedHttpUrlOrNull()
+                    baseParsed != null && (
+                        resolvedParsed == null ||
+                            !resolvedParsed.scheme.equals(baseParsed.scheme, ignoreCase = true) ||
+                            !resolvedParsed.host.equals(baseParsed.host, ignoreCase = true) ||
+                            resolvedParsed.port != baseParsed.port
+                        )
                 } else {
-                    expandTokens(hostResolved, secrets)
+                    false
+                }
+                if (originEscaped) {
+                    ""
+                } else {
+                    val hostResolved = swapHostForDnsIndex(resolved, secrets, backupDnsIndex)
+                    if (backupDnsIndex > 0 && isStrictHttpsCredentialsEnabled() &&
+                        resolved.startsWith("https://", ignoreCase = true) &&
+                        hostResolved.startsWith("http://", ignoreCase = true) &&
+                        !isLoopbackHttpUrl(hostResolved)
+                    ) {
+                        hostResolved
+                    } else {
+                        expandTokens(hostResolved, secrets)
+                    }
                 }
             }
             cType == "xc" || (openedStreamRef.startsWith("xtream:live:") && secrets.xtreamBaseUrl.isNotBlank()) -> {

@@ -195,6 +195,8 @@ object IptvHttpSecurity {
         "accept-encoding",
         "accept-language",
         "range",
+        "if-none-match",
+        "if-modified-since",
     )
     private val CRED_FORM_KEYS = setOf(
         "password",
@@ -774,6 +776,8 @@ expect class IptvHttpClient() {
     ): String
 
     suspend fun executeRawAsync(spec: HttpRequestSpec): HttpRawResponse
+
+    suspend fun openRawStreamAsync(spec: HttpRequestSpec): HttpBufferedResponse
 
     class OriginZonePolicy(
         allowPrivateLan: Boolean = true,

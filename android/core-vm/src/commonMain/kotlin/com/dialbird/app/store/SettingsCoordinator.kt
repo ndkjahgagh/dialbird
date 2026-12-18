@@ -176,8 +176,8 @@ internal class SettingsCoordinator(
         store.uiStateHolder.update { it.copy(preferredVodSubtitleLang = norm) }
     }
 
-    fun persistEnabledAppModules(modules: EnabledAppModules, configured: Boolean = true) {
-        ModuleGatingPolicy.persistModules(store.prefs, modules, configured)
+    fun persistEnabledAppModules(modules: EnabledAppModules, configured: Boolean = true, commit: Boolean = true) {
+        ModuleGatingPolicy.persistModules(store.prefs, modules, configured, commit = commit)
     }
 
     fun setEnabledAppModules(next: EnabledAppModules) {
@@ -190,7 +190,7 @@ internal class SettingsCoordinator(
             store.showToast(store.str(VmStringKey.MODULES_AT_LEAST_ONE_REQUIRED))
         }
         val prev = store.uiStateHolder.value.enabledModules
-        persistEnabledAppModules(normalized, configured = true)
+        persistEnabledAppModules(normalized, configured = true, commit = false)
         store.uiStateHolder.update { cur ->
             val provisionallyUpdated = cur.copy(
                 enabledModules = normalized,

@@ -905,6 +905,37 @@ actual class IptvHttpClient actual constructor() {
         }
     }
 
+    actual suspend fun openRawStreamAsync(spec: HttpRequestSpec): HttpBufferedResponse = withContext(Dispatchers.IO) {
+        val syncReqs = if (spec.registerWithSyncRequests) SyncRequests.currentSuspendOrNull() else null
+        syncReqs?.checkActive()
+        val policy = spec.zonePolicy ?: OriginZonePolicy(
+            allowPrivateLan = spec.allowPrivateLan,
+            lanOnly = spec.lanOnly,
+            rootOriginHost = spec.rootOriginHost,
+        )
+        val reqHeaders = IptvHttpSecurity.sanitizeRequestHeaders(spec.userAgent, spec.headers).apply {
+            if (spec.forceCloseConnection) put("Connection", "close")
+            spec.cookieHeader?.let(StreamUrlResolver::sanitizeHeaderValue)?.takeIf { it.isNotEmpty() }?.let { safeCookie ->
+                put("Cookie", safeCookie)
+            }
+        }
+        val readTimeout = spec.readTimeoutMs ?: DEFAULT_READ_TIMEOUT_MS
+        val opened = executeWithGuardedRedirects(
+            url = spec.url,
+            method = spec.method.trim().uppercase(),
+            headers = reqHeaders,
+            formBody = spec.formBody,
+            rawBody = spec.rawBody,
+            contentType = spec.contentType,
+            zonePolicy = policy,
+            connectTimeoutMs = spec.connectTimeoutMs ?: DEFAULT_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = readTimeout,
+            callTimeoutMs = spec.callTimeoutMs ?: DEFAULT_CALL_TIMEOUT_MS,
+            syncReqs = syncReqs,
+        )
+        wrapOpenedStream(opened)
+    }
+
     /**
      * Headers-only status probe (used by [AppleEditorProbeRunner]) that returns the final HTTP status code
      * after guarded redirects and closes the response stream immediately without buffering live media bodies.

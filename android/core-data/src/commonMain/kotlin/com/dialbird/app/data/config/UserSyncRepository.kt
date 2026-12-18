@@ -52,8 +52,8 @@ class UserSyncRepository(
         return sanitizeTombstones(parsed, nowMs())
     }
 
-    private fun saveTombstonesLocked(state: UserSyncTombstoneState) {
-        val sanitized = sanitizeTombstones(state, nowMs())
+    private fun saveTombstonesLocked(state: UserSyncTombstoneState, alreadySanitized: Boolean = false) {
+        val sanitized = if (alreadySanitized) state else sanitizeTombstones(state, nowMs())
         prefs.edit(commit = true) {
             putString(PREF_SYNC_TOMBSTONES, json.encodeToString(sanitized))
         }
@@ -64,7 +64,7 @@ class UserSyncRepository(
             val cur = loadTombstonesLocked()
             val next = sanitizeTombstones(transform(cur), nowMs())
             if (next != cur) {
-                saveTombstonesLocked(next)
+                saveTombstonesLocked(next, alreadySanitized = true)
             }
             next
         }
@@ -150,6 +150,84 @@ class UserSyncRepository(
             cur.copy(
                 groupPrefTombstones = cur.groupPrefTombstones + (groupKey to timestampMs.coerceAtLeast(1L)),
                 groupPrefUpdatedAt = cur.groupPrefUpdatedAt - groupKey,
+            )
+        }
+    }
+
+    fun recordGroupPrefsUpdated(groupKeys: Collection<String>, timestampMs: Long = nowMs()) {
+        if (groupKeys.isEmpty()) return
+        val ts = timestampMs.coerceAtLeast(1L)
+        updateTombstones { cur ->
+            val nextUpdated = LinkedHashMap(cur.groupPrefUpdatedAt)
+            val nextTombstones = LinkedHashMap(cur.groupPrefTombstones)
+            for (groupKey in groupKeys) {
+                nextUpdated[groupKey] = ts
+                nextTombstones.remove(groupKey)
+            }
+            cur.copy(
+                groupPrefUpdatedAt = nextUpdated,
+                groupPrefTombstones = nextTombstones,
+            )
+        }
+    }
+
+    fun recordChannelPrefsUpdated(channelIds: Collection<String>, timestampMs: Long = nowMs()) {
+        if (channelIds.isEmpty()) return
+        val ts = timestampMs.coerceAtLeast(1L)
+        updateTombstones { cur ->
+            val nextUpdated = LinkedHashMap(cur.channelPrefUpdatedAt)
+            val nextTombstones = LinkedHashMap(cur.channelPrefTombstones)
+            for (channelId in channelIds) {
+                nextUpdated[channelId] = ts
+                nextTombstones.remove(channelId)
+            }
+            cur.copy(
+                channelPrefUpdatedAt = nextUpdated,
+                channelPrefTombstones = nextTombstones,
+            )
+        }
+    }
+
+    fun recordChannelPrefsDeleted(channelIds: Collection<String>, timestampMs: Long = nowMs()) {
+        if (channelIds.isEmpty()) return
+        val ts = timestampMs.coerceAtLeast(1L)
+        updateTombstones { cur ->
+            val nextTombstones = LinkedHashMap(cur.channelPrefTombstones)
+            val nextUpdated = LinkedHashMap(cur.channelPrefUpdatedAt)
+            for (channelId in channelIds) {
+                nextTombstones[channelId] = ts
+                nextUpdated.remove(channelId)
+            }
+            cur.copy(
+                channelPrefTombstones = nextTombstones,
+                channelPrefUpdatedAt = nextUpdated,
+            )
+        }
+    }
+
+    fun recordFavoriteChanges(
+        profileId: String,
+        addedChannelIds: Collection<String>,
+        removedChannelIds: Collection<String>,
+        timestampMs: Long = nowMs(),
+    ) {
+        if (addedChannelIds.isEmpty() && removedChannelIds.isEmpty()) return
+        updateTombstones { cur ->
+            val nextUpdated = LinkedHashMap(cur.favoriteUpdatedAt)
+            val nextTombstones = LinkedHashMap(cur.favoriteTombstones)
+            for (cid in addedChannelIds) {
+                val key = scopedKey(profileId, cid)
+                nextTombstones.remove(key)
+                nextUpdated[key] = timestampMs
+            }
+            for (cid in removedChannelIds) {
+                val key = scopedKey(profileId, cid)
+                nextUpdated.remove(key)
+                nextTombstones[key] = timestampMs
+            }
+            cur.copy(
+                favoriteUpdatedAt = nextUpdated,
+                favoriteTombstones = nextTombstones,
             )
         }
     }

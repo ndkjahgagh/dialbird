@@ -119,6 +119,9 @@ class MultiViewController(
 
     private var multiViewHydrateJob: Job? = null
     private val multiViewHydrateGen = VmAtomicLong(0L)
+    private var autoFillJob: Job? = null
+    private val autoFillGen = VmAtomicLong(0L)
+    @Volatile private var cachedSportsEligibility: Pair<Long, Set<String>>? = null
     private val tileHydrateJobs = HashMap<Int, Job>()
     private val flippedUrlsByTile = HashMap<Int, String>()
     private val tileDnsCursors = HashMap<Int, TileDnsCursor>()
@@ -168,6 +171,9 @@ class MultiViewController(
         tileHydrateJobs.clear()
         flippedUrlsByTile.clear()
         tileDnsCursors.clear()
+        autoFillGen.incrementAndGet()
+        autoFillJob?.cancel()
+        autoFillJob = null
         multiViewHydrateJob?.cancel()
     }
 
@@ -238,9 +244,15 @@ class MultiViewController(
     /** lockParentalControls: multiViewHydrateJob cancel + null */
     fun cancelHydrate() {
         multiViewHydrateGen.incrementAndGet()
+        autoFillGen.incrementAndGet()
+        autoFillJob?.cancel()
+        autoFillJob = null
         multiViewStaggerJob?.cancel()
         multiViewStaggerJob = null
         pendingStaggerSlots.clear()
+        autoFillGen.incrementAndGet()
+        autoFillJob?.cancel()
+        autoFillJob = null
         multiViewHydrateJob?.cancel()
         multiViewHydrateJob = null
         tileHydrateJobs.values.forEach { it.cancel() }
@@ -716,17 +728,58 @@ class MultiViewController(
         }
         val maxTiles = maxTilesForEffectiveLayout(budget, state.multiView.layout)
         val sourcesById = state.sources.filter { it.enabled }.associateBy { it.id }
-        val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
-        val picked = MultiViewBudgetPolicy.pickAutoFillSportsChannels(
-            channels = state.visibleChannels.filter(allows),
-            sourcesById = sourcesById,
-            maxTiles = maxTiles,
-            unhealthyIds = state.unhealthyChannelIds,
-            accountBySource = budget.accountBySource,
-            peerPool = state.allEnabledChannels.filter(allows),
-        )
-        assignMultiViewChannelsInternal(picked, sportsOnly = true)
-        if (picked.size < 2) toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_FEWER_SPORTS))
+        val cached = cachedSportsEligibility?.takeIf { it.first == state.catalogRevision }?.second
+        if (cached != null) {
+            val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
+            val allowedAll = state.allEnabledChannels.filter(allows)
+            val allowedIds = allowedAll.mapTo(HashSet(allowedAll.size)) { it.channelId }
+            val allowedVisible = state.visibleChannels.filter { it.channelId in allowedIds }
+            val picked = MultiViewBudgetPolicy.pickAutoFillSportsChannels(
+                channels = allowedVisible,
+                sourcesById = sourcesById,
+                maxTiles = maxTiles,
+                unhealthyIds = state.unhealthyChannelIds,
+                accountBySource = budget.accountBySource,
+                peerPool = allowedAll,
+                precomputedSportsIds = cached,
+            )
+            assignMultiViewChannelsInternal(picked, sportsOnly = true, precomputedSportsIds = cached)
+            if (picked.size < 2) toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_FEWER_SPORTS))
+            return
+        }
+        val expectedGen = autoFillGen.incrementAndGet()
+        autoFillJob?.cancel()
+        autoFillJob = scope.launch {
+            val (sportsIds, picked) = withContext(defaultDispatcher) {
+                val computedSports = MultiViewBudgetPolicy.computeEligibleSportsIds(state.allEnabledChannels)
+                cachedSportsEligibility = state.catalogRevision to computedSports
+                val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
+                val allowedAll = state.allEnabledChannels.filter(allows)
+                val allowedIds = allowedAll.mapTo(HashSet(allowedAll.size)) { it.channelId }
+                val allowedVisible = state.visibleChannels.filter { it.channelId in allowedIds }
+                val selected = MultiViewBudgetPolicy.pickAutoFillSportsChannels(
+                    channels = allowedVisible,
+                    sourcesById = sourcesById,
+                    maxTiles = maxTiles,
+                    unhealthyIds = state.unhealthyChannelIds,
+                    accountBySource = budget.accountBySource,
+                    peerPool = allowedAll,
+                    precomputedSportsIds = computedSports,
+                )
+                computedSports to selected
+            }
+            ensureActive()
+            withContext(mainImmediate) {
+                if (autoFillGen.get() != expectedGen) return@withContext
+                val cur = ui.value
+                if (!host.isHostForeground() || cur.singlePlayer.isSinglePlayerOpen ||
+                    cur.cast.isConnectingOrConnected || cur.activeSection != NavSection.MULTI_VIEW ||
+                    cur.isProfileSelectionRequired || cur.catalogRevision != state.catalogRevision
+                ) return@withContext
+                assignMultiViewChannelsInternal(picked, sportsOnly = true, precomputedSportsIds = sportsIds)
+                if (picked.size < 2) toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_FEWER_SPORTS))
+            }
+        }
     }
 
     fun assignMultiViewChannels(requested: List<ChannelEntity>) {
@@ -737,6 +790,7 @@ class MultiViewController(
         requested: List<ChannelEntity>,
         sportsOnly: Boolean,
         onHydratedSuccess: (() -> Unit)? = null,
+        precomputedSportsIds: Set<String>? = null,
     ): Boolean {
         val state = ui.value
         if (!host.isHostForeground() || state.singlePlayer.isSinglePlayerOpen ||
@@ -748,6 +802,9 @@ class MultiViewController(
             toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_DISABLED_SINGLE))
             return false
         }
+        autoFillGen.incrementAndGet()
+        autoFillJob?.cancel()
+        autoFillJob = null
         val expectedHydrateGen = multiViewHydrateGen.incrementAndGet()
         multiViewHydrateJob?.cancel()
         multiViewHydrateJob = null
@@ -756,10 +813,15 @@ class MultiViewController(
         val maxTiles = maxTilesForEffectiveLayout(budget, state.multiView.layout)
         val sourcesById = state.sources.filter { it.enabled }.associateBy { it.id }
         val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
+        val sportsIds = if (sportsOnly) {
+            precomputedSportsIds ?: cachedSportsEligibility?.takeIf { it.first == state.catalogRevision }?.second
+        } else {
+            null
+        }
         val assigned = MultiViewBudgetPolicy.assignChannelsRespectingSourceLimits(
             requestedChannels = requested.filter(allows),
             allEnabledChannels = state.allEnabledChannels.filter {
-                allows(it) && (!sportsOnly || MultiViewBudgetPolicy.isEligibleSports(it))
+                allows(it) && (!sportsOnly || (if (sportsIds != null) it.channelId in sportsIds else MultiViewBudgetPolicy.isEligibleSports(it)))
             },
             sourcesById = sourcesById,
             maxTiles = maxTiles,
@@ -782,7 +844,7 @@ class MultiViewController(
                 val curAllows = host.compileChannelPredicate(cur.effectiveParentRules, cur.channelPrefs)
                 val allowedHydrated = hydratedList.filter(curAllows)
                 if (allowedHydrated.isNotEmpty() && allowedHydrated.none { it.streamRef.isEmpty() }) {
-                    if (assignMultiViewChannelsInternal(allowedHydrated, sportsOnly)) {
+                    if (assignMultiViewChannelsInternal(allowedHydrated, sportsOnly, precomputedSportsIds = sportsIds)) {
                         onHydratedSuccess?.invoke()
                     }
                 }
@@ -1522,9 +1584,15 @@ class MultiViewController(
 
     fun releaseMultiViewSlotsOnly() {
         multiViewHydrateGen.incrementAndGet()
+        autoFillGen.incrementAndGet()
+        autoFillJob?.cancel()
+        autoFillJob = null
         multiViewStaggerJob?.cancel()
         multiViewStaggerJob = null
         pendingStaggerSlots.clear()
+        autoFillGen.incrementAndGet()
+        autoFillJob?.cancel()
+        autoFillJob = null
         multiViewHydrateJob?.cancel()
         multiViewHydrateJob = null
         tileHydrateJobs.values.forEach { it.cancel() }

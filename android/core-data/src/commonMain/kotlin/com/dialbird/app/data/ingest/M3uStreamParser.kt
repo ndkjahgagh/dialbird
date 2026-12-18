@@ -551,6 +551,12 @@ object M3uStreamParser : M3uStreamParserBase() {
             if (collectEntryExtensions) LinkedHashMap<String, M3uEntryExtensions>() else null
         private val pending = PendingM3uEntryState()
         private var playlistTvgShiftMinutes = 0
+        private var playlistCatchupType = ""
+        private var playlistCatchupDays: String? = null
+        private var playlistCatchupSource = ""
+        private var playlistCatchupCorrectionMinutes = 0
+        private var lastRawGrpFull: String? = null
+        private var lastParsedGrp: Pair<String, List<String>> = "" to emptyList()
         private var truncated = false
         private var validHeader = false
         private var insecureLiveEntries = 0
@@ -587,6 +593,21 @@ object M3uStreamParser : M3uStreamParserBase() {
                     if (!rawShift.isNullOrBlank()) {
                         playlistTvgShiftMinutes = StreamUrlResolver.parseTvgShiftMinutes(rawShift)
                     }
+                    (headerAttrs["catchup"] ?: headerAttrs["catchup-type"])
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let { playlistCatchupType = it.lowercase() }
+                    (headerAttrs["catchup-days"] ?: headerAttrs["tvg-rec"] ?: headerAttrs["timeshift"])
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let { playlistCatchupDays = it }
+                    headerAttrs["catchup-source"]
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let { playlistCatchupSource = it }
+                    headerAttrs["catchup-correction"]
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { playlistCatchupCorrectionMinutes = StreamUrlResolver.parseCatchupCorrectionMinutes(it) }
                     // Union every header guide attribute panels emit (x-tvg-url, url-tvg, tvg-url), each
                     // comma-separated, de-duplicated and capped at 4 feeds like the sync layer.
                     for (attrName in HEADER_EPG_URL_ATTRS) {
@@ -625,25 +646,49 @@ object M3uStreamParser : M3uStreamParserBase() {
                     continue
                 }
 
+                val declaredRadio = isDeclaredRadio(attrs["radio"])
+                if (detectVodEntries && !includeSportsReplayVod && rewriteStreamUrl == null) {
+                    val quickPath = streamLine.substringBefore('|').substringBefore('?')
+                    if ((finiteDuration && !declaredRadio) ||
+                        VOD_PATH_RE.containsMatchIn(quickPath) ||
+                        VOD_EXT_RE.containsMatchIn(quickPath)
+                    ) {
+                        pending.resetAll()
+                        continue
+                    }
+                }
+
                 val parsedPipe = StreamUrlResolver.splitUrlAndPipeHeaders(streamLine)
                 val rawUrl = parsedPipe.cleanUrl.let { u -> rewriteStreamUrl?.invoke(u) ?: u }
                 val rawGrpFull = attrs["group-title"]?.takeIf { it.isNotBlank() } ?: pending.extGrp
-                val (rawGrp, groupTags) = parseGroupTitleAndTags(rawGrpFull)
+                val (rawGrp, groupTags) = if (rawGrpFull == lastRawGrpFull) {
+                    lastParsedGrp
+                } else {
+                    parseGroupTitleAndTags(rawGrpFull).also { parsed ->
+                        lastRawGrpFull = rawGrpFull
+                        lastParsedGrp = parsed
+                    }
+                }
                 val tvgId = attrs["tvg-id"].orEmpty().trim()
                 val tvgName = attrs["tvg-name"].orEmpty().trim()
                 val title = pending.title.ifBlank { inlineTitle }.ifBlank { tvgName }.ifBlank { "Untitled" }
-                val rawCatchupSource = attrs["catchup-source"].orEmpty().trim()
+                val rawCatchupSource = attrs["catchup-source"].orEmpty().trim().ifEmpty { playlistCatchupSource }
                 val rawLogo = attrs["tvg-logo"]
                 val rawChNo = attrs["tvg-chno"] ?: attrs["channel-number"]
                 val catchupType = (attrs["catchup"] ?: attrs["catchup-type"] ?: "").trim().lowercase()
-                val rawCatchupDays = attrs["catchup-days"] ?: attrs["tvg-rec"] ?: attrs["timeshift"]
+                    .ifEmpty { playlistCatchupType }
+                val rawCatchupDays = (attrs["catchup-days"] ?: attrs["tvg-rec"] ?: attrs["timeshift"])
+                    ?.takeIf { it.isNotBlank() }
+                    ?: playlistCatchupDays
                 val rawUa = parsedPipe.userAgent.ifBlank { attrs["user-agent"] ?: pending.userAgent }
                 val rawRef = parsedPipe.referer.ifBlank { attrs["referrer"] ?: attrs["referer"] ?: pending.referer }
                 val rawCookie = parsedPipe.cookie.ifBlank { attrs["cookies"] ?: attrs["cookie"] ?: pending.cookie }
                 val tvgShiftMinutes = attrs["tvg-shift"]?.takeIf { it.isNotBlank() }
                     ?.let(StreamUrlResolver::parseTvgShiftMinutes)
                     ?: playlistTvgShiftMinutes
-                val catchupCorrectionMinutes = StreamUrlResolver.parseCatchupCorrectionMinutes(attrs["catchup-correction"])
+                val catchupCorrectionMinutes = attrs["catchup-correction"]?.takeIf { it.isNotBlank() }
+                    ?.let(StreamUrlResolver::parseCatchupCorrectionMinutes)
+                    ?: playlistCatchupCorrectionMinutes
                 val rawDrmType = pending.drmLicenseType
                 val rawDrmKey = pending.drmLicenseKey
 
@@ -655,7 +700,6 @@ object M3uStreamParser : M3uStreamParserBase() {
                 val pathBeforeQuery = rawUrl.substringBefore('?')
                 // An explicit station declaration beats duration-only VOD heuristics. Track evidence still
                 // decides presentation, so a mislabeled TV stream retains all video and recovery behavior.
-                val declaredRadio = isDeclaredRadio(attrs["radio"])
                 val isVodMedia = detectVodEntries && ((finiteDuration && !declaredRadio) || SportsReplayFilter.isExplicitReplayCategory(rawGrp) ||
                     VOD_PATH_RE.containsMatchIn(pathBeforeQuery) || VOD_EXT_RE.containsMatchIn(pathBeforeQuery))
                 if (isVodMedia) {
@@ -895,7 +939,7 @@ object M3uStreamParser : M3uStreamParserBase() {
         if (clean.startsWith("//")) return false
         if (clean.startsWith("?") || clean.startsWith("/")) return true
         if (URI_SCHEME_RE.containsMatchIn(clean)) return false
-        return false
+        return true
     }
 
     internal fun sanitizeKodiDrmLicenseKey(

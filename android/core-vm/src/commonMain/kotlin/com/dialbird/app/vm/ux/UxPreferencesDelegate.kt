@@ -222,7 +222,7 @@ internal class UxPreferencesDelegate(
         }
         val now = ctx.nowMs()
         val current = UxPreferencesStore.readUxSettings(ctx.prefs)
-        val written = UxPreferencesStore.writeUxSettings(ctx.prefs, transform(current), updatedAtMs = now)
+        val written = UxPreferencesStore.writeUxSettings(ctx.prefs, transform(current), updatedAtMs = now, commit = false)
         IptvHttpClient.configureDoh(written.dohEnabled, written.dohProvider)
         ctx.ui.update { cur ->
             val next = cur.copy(

@@ -173,24 +173,24 @@ internal object EpgSyncCoordinator {
     ): EpgSyncOutcome {
         val stagingId = "${source.id}__staging"
         return try {
-            val programs = portal.guideAsync(stagingId, epgIds)
-            if (programs.isNotEmpty()) {
-                db.epgProgramDao().deleteStagingBySource(stagingId)
-                programs.chunked(500).forEach { chunk ->
-                    db.epgProgramDao().insertStagingBatch(chunk.map { it.toStaging(stagingSourceId = stagingId) })
-                }
+            db.epgProgramDao().deleteStagingBySource(stagingId)
+            val totalInserted = portal.guideStreamingAsync(stagingId, epgIds, batchSize = 500) { chunk ->
+                db.epgProgramDao().insertStagingBatch(chunk.map { it.toStaging(stagingSourceId = stagingId) })
+            }
+            if (totalInserted > 0) {
                 db.runWithDeferredFtsRebuild(deferEpgFts = true) {
                     db.epgProgramDao().commitStagingPrograms(stagingId, source.id)
                 }
                 onPublished()
                 EpgSyncOutcome(
-                    keptCount = programs.size,
+                    keptCount = totalInserted,
                     etag = source.epgEtag,
                     lastModified = source.epgLastModified,
-                    parsedRawCount = programs.size,
+                    parsedRawCount = totalInserted,
                     epgConfigured = true,
                 )
             } else {
+                db.epgProgramDao().deleteStagingBySource(stagingId)
                 EpgSyncOutcome(
                     keptCount = db.epgProgramDao().countForSource(source.id),
                     etag = source.epgEtag,

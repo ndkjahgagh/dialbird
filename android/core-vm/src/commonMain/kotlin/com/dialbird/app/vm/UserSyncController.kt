@@ -605,6 +605,30 @@ class UserSyncController(
         runCatching { repository.recordGroupPrefUpdated(groupKey) }
     }
 
+    fun recordGroupPrefsUpdated(groupKeys: Collection<String>) {
+        if (groupKeys.isEmpty()) return
+        runCatching { repository.recordGroupPrefsUpdated(groupKeys) }
+    }
+
+    fun recordChannelPrefsUpdated(channelIds: Collection<String>) {
+        if (channelIds.isEmpty()) return
+        runCatching { repository.recordChannelPrefsUpdated(channelIds) }
+    }
+
+    fun recordChannelPrefsDeleted(channelIds: Collection<String>) {
+        if (channelIds.isEmpty()) return
+        runCatching { repository.recordChannelPrefsDeleted(channelIds) }
+    }
+
+    fun recordFavoriteChanges(
+        profileId: String,
+        addedChannelIds: Collection<String>,
+        removedChannelIds: Collection<String>,
+    ) {
+        if (addedChannelIds.isEmpty() && removedChannelIds.isEmpty()) return
+        runCatching { repository.recordFavoriteChanges(profileId, addedChannelIds, removedChannelIds) }
+    }
+
     private fun refreshActiveConfiguredSecrets(userSyncConfig: UserSyncConfig) {
         runCatching {
             StreamUrlResolver.updateActiveConfiguredSecrets(

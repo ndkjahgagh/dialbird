@@ -160,9 +160,10 @@ internal class LanEditorCoordinator(
                         }
                     }
                 }
-                for (cid in updatedPrefChannelIds) store.userSync.recordChannelPrefUpdated(cid)
-                for (cid in addedFavIds) store.userSync.recordFavoriteChange(activeProfileId, cid, deleted = false)
-                for (cid in removedFavIds) store.userSync.recordFavoriteChange(activeProfileId, cid, deleted = true)
+                if (updatedPrefChannelIds.isNotEmpty()) store.userSync.recordChannelPrefsUpdated(updatedPrefChannelIds)
+                if (addedFavIds.isNotEmpty() || removedFavIds.isNotEmpty()) {
+                    store.userSync.recordFavoriteChanges(activeProfileId, addedFavIds, removedFavIds)
+                }
                 val curSp = store.uiStateHolder.value.singlePlayer
                 if (curSp.isSinglePlayerOpen && curSp.isLiveStream) {
                     val patchForActive = patches.lastOrNull { it.channelId == curSp.activeChannelId }
@@ -212,7 +213,7 @@ internal class LanEditorCoordinator(
                         }
                     }
                 }
-                for (gk in updatedGroupKeys) store.userSync.recordGroupPrefUpdated(gk)
+                if (updatedGroupKeys.isNotEmpty()) store.userSync.recordGroupPrefsUpdated(updatedGroupKeys)
                 SyncRepository.bumpCatalogRevision()
                 EditorApplyResult(ok = true, updated = patches.size, message = store.str(VmStringKey.COMMON_DONE))
             }
