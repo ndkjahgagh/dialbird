@@ -175,11 +175,10 @@ internal object DialbirdRenderersFactory {
             else -> MediaCodecSelector.DEFAULT
         }
         val supportsDvDisplay = DeviceMediaCapabilities.supportsDolbyVisionDisplay(context)
-        val codecSelector = if (supportsDvDisplay) {
-            baseSelector
-        } else {
-            DolbyVisionFallbackMediaCodecSelector(baseSelector)
-        }
+        // M124: Do not blindly wrap the codec selector to remap all video/dolby-vision MIME
+        // types to HEVC. Profile-aware fallback happens inside MediaCodecVideoRenderer.getDecoderInfos
+        // so non-backward-compatible Profile 5 never decodes on a plain HEVC decoder with green/purple colors.
+        val codecSelector = baseSelector
         val baseFactory = object : DefaultRenderersFactory(context) {
             override fun buildVideoRenderers(
                 context: Context,
@@ -202,6 +201,28 @@ internal object DialbirdRenderersFactory {
                     MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
                 ) {
                     private val secondaryDecimator = SecondaryTileFrameDecimator()
+
+                    override fun getDecoderInfos(
+                        mediaCodecSelector: MediaCodecSelector,
+                        format: Format,
+                        requiresSecureDecoder: Boolean,
+                    ): MutableList<androidx.media3.exoplayer.mediacodec.MediaCodecInfo> {
+                        val baseInfos = super.getDecoderInfos(mediaCodecSelector, format, requiresSecureDecoder)
+                        if (supportsDvDisplay || !format.sampleMimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true)) {
+                            return baseInfos
+                        }
+                        val dvProfile = HdrBitstreamRewriters.extractDolbyVisionProfile(format)
+                        return resolveNonDvDisplayDecoderInfos(
+                            dvProfile = dvProfile,
+                            baseInfos = baseInfos,
+                            hevcInfosProvider = {
+                                mediaCodecSelector.getDecoderInfos(MimeTypes.VIDEO_H265, requiresSecureDecoder, false)
+                            },
+                            avcInfosProvider = {
+                                mediaCodecSelector.getDecoderInfos(MimeTypes.VIDEO_H264, requiresSecureDecoder, false)
+                            },
+                        ).toMutableList()
+                    }
 
                     override fun getCodecMaxValues(
                         codecInfo: androidx.media3.exoplayer.mediacodec.MediaCodecInfo,
@@ -458,20 +479,55 @@ internal object DialbirdRenderersFactory {
         return AssOverlayController.wrapRenderersFactory(baseFactory, assHandler)
     }
 
-    internal class DolbyVisionFallbackMediaCodecSelector(
-        private val delegate: MediaCodecSelector,
-    ) : MediaCodecSelector {
-        override fun getDecoderInfos(
-            mimeType: String,
-            requiresSecureDecoder: Boolean,
-            requiresTunnelingDecoder: Boolean,
-        ) = if (mimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true)) {
-            delegate.getDecoderInfos(MimeTypes.VIDEO_H265, requiresSecureDecoder, requiresTunnelingDecoder)
-                .ifEmpty { delegate.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder) }
-        } else {
-            delegate.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
+    /**
+     * `M124`: Profile-aware Dolby Vision decoder selection on non-DV displays:
+     * - Backward-compatible HEVC base-layer profiles (`4`, `7`, `8`): prepend HEVC decoders so
+     *   HDR10/SDR base-layer fallback works cleanly.
+     * - Backward-compatible AVC base-layer profile (`9`): prepend AVC decoders.
+     * - Profile `5` (IPTPQc2, no backward-compatible base layer): NEVER map to a plain HEVC
+     *   decoder; return only genuine `video/dolby-vision` decoders so devices without a DV
+     *   decoder fail codec init cleanly and fall back to libmpv `gpu-next`.
+     */
+    internal fun <T> resolveNonDvDisplayDecoderInfos(
+        dvProfile: Int?,
+        baseInfos: List<T>,
+        hevcInfosProvider: () -> List<T>,
+        avcInfosProvider: () -> List<T>,
+        isDolbyVisionDecoder: (T) -> Boolean = { true },
+        keyOf: (T) -> Any? = { it },
+    ): List<T> {
+        fun mergeUnique(primary: List<T>, secondary: List<T>): List<T> {
+            val seen = HashSet<Any?>(primary.size + secondary.size)
+            val out = ArrayList<T>(primary.size + secondary.size)
+            for (item in primary) {
+                if (seen.add(keyOf(item))) out.add(item)
+            }
+            for (item in secondary) {
+                if (seen.add(keyOf(item))) out.add(item)
+            }
+            return out
+        }
+        return when (dvProfile) {
+            5 -> baseInfos.filter(isDolbyVisionDecoder)
+            4, 7, 8 -> mergeUnique(hevcInfosProvider(), baseInfos)
+            9 -> mergeUnique(avcInfosProvider(), baseInfos)
+            else -> baseInfos
         }
     }
+
+    internal fun resolveNonDvDisplayDecoderInfos(
+        dvProfile: Int?,
+        baseInfos: List<androidx.media3.exoplayer.mediacodec.MediaCodecInfo>,
+        hevcInfosProvider: () -> List<androidx.media3.exoplayer.mediacodec.MediaCodecInfo>,
+        avcInfosProvider: () -> List<androidx.media3.exoplayer.mediacodec.MediaCodecInfo>,
+    ): List<androidx.media3.exoplayer.mediacodec.MediaCodecInfo> = resolveNonDvDisplayDecoderInfos(
+        dvProfile = dvProfile,
+        baseInfos = baseInfos,
+        hevcInfosProvider = hevcInfosProvider,
+        avcInfosProvider = avcInfosProvider,
+        isDolbyVisionDecoder = { it.mimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true) },
+        keyOf = { it.name },
+    )
 
     internal class HardwareOnlyVideoMediaCodecSelector : MediaCodecSelector {
         override fun getDecoderInfos(

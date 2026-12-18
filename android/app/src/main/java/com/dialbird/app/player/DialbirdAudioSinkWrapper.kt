@@ -180,6 +180,7 @@ internal object DialbirdAudioSinkWrapper {
         bitstreamForceFailed: Boolean,
         bluetoothAudioActive: Boolean,
         skipDownmixForSpatializer: Boolean,
+        hasPassthroughCapabilities: Boolean = true,
     ): DialbirdAudioRoutingPlan {
         val forceLocalPcmForDsp = !isMultiView &&
             (config.broadcastLoudnessMode != BroadcastLoudnessMode.OFF ||
@@ -208,7 +209,10 @@ internal object DialbirdAudioSinkWrapper {
             forceLocalPcmForDsp ||
             bluetoothAudioActive ||
             (effectiveExtAudio && poolAudioMode != AudioOutputMode.HDMI_PASSTHROUGH)
+        // M253: Require actual device/route compressed bitstream capability so phones and AVR-less
+        // TVs in default AUTO mode retain live time-stretch catch-up, background offload, and spatializer.
         val bitstreamPassthroughActive = !isMultiView &&
+            hasPassthroughCapabilities &&
             DialbirdAudioCapabilities.isBitstreamPassthroughEligible(
                 config = config,
                 bitstreamForceFailed = bitstreamForceFailed,

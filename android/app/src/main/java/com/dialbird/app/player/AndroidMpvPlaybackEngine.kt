@@ -438,6 +438,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         var isLive: Boolean = true,
         override var isMultiView: Boolean = false,
         var playWhenReady: Boolean = true,
+        // M121: Separate caller/user play intent from engine-made pause transitions (initial observe / resume-seek pause).
+        var desiredPlayWhenReady: Boolean = playWhenReady,
+        // M191: Track provider account for ViewerTransport external drain handoff on disposeHolder.
+        var capacityAccount: String? = null,
         var status: SlotPlaybackStatus = SlotPlaybackStatus.IDLE,
         var isPlaying: Boolean = false,
         var isBuffering: Boolean = false,
@@ -920,6 +924,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         holder.swFallbackJob = null
         holder.telemetryJob?.cancel()
         holder.telemetryJob = null
+        // M191: Register ViewerTransport drain BEFORE releasing StreamCapacity lease so Media3 awaits mpv teardown.
+        val drainHandle = holder.capacityAccount?.let { ViewerTransport.beginExternalDrain(it) }
+        holder.capacityAccount = null
         StreamCapacity.device.release(holder)
         holder.activeSmbProxyUrl?.let { proxyUrl ->
             holder.activeSmbProxyUrl = null
@@ -944,7 +951,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         timeshiftDir?.let { unregisterActiveTimeshiftDir(it) }
         // All native observer removal, stop, surface detach, and destroy run serialized on the
         // holder's dedicated single-thread executor AFTER draining pending tasks, gated atomically.
-        holder.nativeExecutor.dispose(
+        val disposedHere = holder.nativeExecutor.dispose(
             quiesce = {
                 eventObs?.let { obs -> runCatching { mpvToDestroy.removeObserver(obs) } }
                 logObs?.let { obs -> runCatching { mpvToDestroy.removeLogObserver(obs) } }
@@ -956,12 +963,19 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 }
             },
             destroy = {
-                runCatching { mpvToDestroy.destroy() }
-                if (timeshiftDir != null) {
-                    runCatching { timeshiftDir.deleteRecursively() }
+                try {
+                    runCatching { mpvToDestroy.destroy() }
+                    if (timeshiftDir != null) {
+                        runCatching { timeshiftDir.deleteRecursively() }
+                    }
+                } finally {
+                    drainHandle?.complete()
                 }
             },
         )
+        if (!disposedHere) {
+            drainHandle?.complete()
+        }
         audioFocusTracker.clearTransientPause(holder.slotId)
         updateAudioFocusForActiveHolders()
         syncPlaybackSystemResources()
@@ -1529,6 +1543,13 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 when (property) {
                     "pause" -> runOnMain {
                         if (holder.isDisposedOrDestroying()) return@runOnMain
+                        // M121: Ignore engine-made pause events (initial observeProperty=false or pre-loadfile seek hold)
+                        // before FILE_LOADED so they never overwrite desiredPlayWhenReady or emit spurious pause state.
+                        val hasPendingResumeSeek = !holder.isLive &&
+                            holder.pendingSeekMs > 0L &&
+                            holder.pendingSeekMs != C.TIME_UNSET &&
+                            holder.pendingSeekMs != PlaybackConstants.TIME_UNSET
+                        if (!holder.hasMediaItem || hasPendingResumeSeek) return@runOnMain
                         if (value) holder.interruptOutputObservation()
                         val wantPlay = !value
                         holder.playWhenReady = wantPlay
@@ -1651,7 +1672,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
                             holder.hasMediaItem = true
                             holder.isBuffering = false
-                            holder.isPlaying = holder.playWhenReady
+                            val wantPlayAfterLoad = holder.desiredPlayWhenReady
+                            holder.playWhenReady = wantPlayAfterLoad
+                            holder.isPlaying = wantPlayAfterLoad
                             holder.status = SlotPlaybackStatus.READY
                             holder.errorCode = PlaybackErrorCode.NONE
                             holder.errorMessage = null
@@ -1686,7 +1709,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                                 PlaybackConstants.TIME_UNSET
                             }
                             updateAudioFocusForActiveHolders()
-                            val playWhenReady = holder.playWhenReady
+                            val playWhenReady = holder.desiredPlayWhenReady
                             holder.nativeExecutor.submit {
                                 runCatching { holder.mpv.setPropertyString("af", afChain) }
                                 runCatching { holder.mpv.setPropertyInt("volume", effectiveVol) }
@@ -2148,6 +2171,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     private fun pauseHolderForAudioFocus(holder: MpvSlotHolder, markTransient: Boolean) {
         if (markTransient) {
             audioFocusTracker.markTransientPaused(holder.slotId)
+        } else {
+            holder.desiredPlayWhenReady = false
         }
         holder.playWhenReady = false
         holder.isPlaying = false
@@ -2215,6 +2240,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     if (holder.isDisposedOrDestroying()) continue
                     applyAudioFiltersAndVolume(holder)
                     if (holder.slotId in pausedSlots) {
+                        holder.desiredPlayWhenReady = true
                         holder.playWhenReady = true
                         if (holder.hasMediaItem && !holder.isBuffering) {
                             holder.isPlaying = true
@@ -2541,50 +2567,61 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         }
                     }
 
+                    // M164: Call nativeExecutor.executeSuspend directly (no extra withContext(IO) hop)
+                    // and track the initialized instance in an AtomicReference so cancellation before Main
+                    // resumption can never leak an initialized native MPVLib instance.
+                    val createdInstanceRef = java.util.concurrent.atomic.AtomicReference<MPVLib?>(null)
                     val createdMpv = try {
-                        withContext(Dispatchers.IO) {
-                            nativeExecutor.executeSuspend(
-                                onDropped = { droppedMpv ->
-                                    val disposedHere = nativeExecutor.dispose(
-                                        quiesce = {},
-                                        destroy = {
-                                            if (droppedMpv != null && destroyedMpv.compareAndSet(false, true)) {
-                                                runCatching { droppedMpv.destroy() }
-                                            }
-                                            cleanupTimeshiftDir()
-                                        },
-                                    )
-                                    if (!disposedHere && droppedMpv != null && destroyedMpv.compareAndSet(false, true)) {
-                                        runCatching { droppedMpv.destroy() }
-                                    }
-                                },
-                            ) {
-                                val instance = MPVLib.create(appContext) ?: return@executeSuspend null
-                                for ((k, v) in preInitOptions) {
-                                    instance.setOptionString(k, v)
+                        nativeExecutor.executeSuspend(
+                            onDropped = { droppedMpv ->
+                                val toDestroy = createdInstanceRef.getAndSet(null) ?: droppedMpv
+                                val disposedHere = nativeExecutor.dispose(
+                                    quiesce = {},
+                                    destroy = {
+                                        if (toDestroy != null && destroyedMpv.compareAndSet(false, true)) {
+                                            runCatching { toDestroy.destroy() }
+                                        }
+                                        cleanupTimeshiftDir()
+                                    },
+                                )
+                                if (!disposedHere && toDestroy != null && destroyedMpv.compareAndSet(false, true)) {
+                                    runCatching { toDestroy.destroy() }
                                 }
-                                if (audioOnly) {
-                                    instance.setOptionString("vid", "no")
-                                }
-                                val ok = runCatching {
-                                    instance.init()
-                                    true
-                                }.getOrDefault(false)
-                                if (!ok) {
-                                    runCatching { instance.destroy() }
-                                    null
-                                } else {
-                                    instance
-                                }
+                            },
+                        ) {
+                            val instance = MPVLib.create(appContext) ?: return@executeSuspend null
+                            for ((k, v) in preInitOptions) {
+                                instance.setOptionString(k, v)
                             }
-                        }
+                            if (audioOnly) {
+                                instance.setOptionString("vid", "no")
+                            }
+                            val ok = runCatching {
+                                instance.init()
+                                true
+                            }.getOrDefault(false)
+                            if (!ok) {
+                                runCatching { instance.destroy() }
+                                null
+                            } else {
+                                createdInstanceRef.set(instance)
+                                instance
+                            }
+                        }?.also { createdInstanceRef.set(null) }
                     } catch (c: CancellationException) {
-                        nativeExecutor.dispose(
+                        val leaked = createdInstanceRef.getAndSet(null)
+                        val disposedHere = nativeExecutor.dispose(
                             quiesce = {},
                             destroy = {
+                                if (leaked != null && destroyedMpv.compareAndSet(false, true)) {
+                                    runCatching { leaked.destroy() }
+                                }
                                 cleanupTimeshiftDir()
                             },
                         )
+                        if (!disposedHere && leaked != null && destroyedMpv.compareAndSet(false, true)) {
+                            runCatching { leaked.destroy() }
+                        }
                         throw c
                     }
 
@@ -2724,9 +2761,16 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                             failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg)
                             return@withContext
                         }
+                        holder.capacityAccount = quota.account
                     }
 
                     holder.openJob = scope.launch {
+                        // M191: Wait for any retiring Media3/mpv socket on this account before opening a new stream.
+                        if (quota != null && !ViewerTransport.awaitHandoff(quota.account)) {
+                            val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_prev_stream_closing)
+                            failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg, retryable = true)
+                            return@launch
+                        }
                         val resolvedResult = if (!hasPortalResolver) {
                             Result.success(request)
                         } else {
@@ -2906,7 +2950,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                             loudnessMode = holder.loudnessMode,
                             timeshiftCacheDir = holder.timeshiftDir?.absolutePath,
                         )
-                        val playWhenReady = holder.playWhenReady
+                        val playWhenReady = holder.desiredPlayWhenReady
                         val hasPendingResumeSeek = !holder.isLive &&
                             holder.pendingSeekMs > 0L &&
                             holder.pendingSeekMs != C.TIME_UNSET &&
@@ -2980,6 +3024,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return@runOnMain
                 if (holder.isDisposedOrDestroying()) return@runOnMain
                 audioFocusTracker.clearTransientPause(slotId)
+                holder.desiredPlayWhenReady = true
                 holder.playWhenReady = true
                 updateAudioFocusForActiveHolders()
                 if (holder.playWhenReady) {
@@ -3000,6 +3045,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return@runOnMain
                 if (holder.isDisposedOrDestroying()) return@runOnMain
                 audioFocusTracker.clearTransientPause(slotId)
+                holder.desiredPlayWhenReady = false
                 holder.playWhenReady = false
                 holder.isPlaying = false
                 holder.telemetryJob?.cancel()

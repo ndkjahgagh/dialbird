@@ -70,6 +70,12 @@ internal object CuelessMkvSeekPolicy {
             pointsByTime.entries.firstOrNull { it.value == byteOffset }?.key
 
         @Synchronized
+        internal fun floorClusterFor(targetTimeUs: Long): SeekPointSample? {
+            val entry = pointsByTime.floorEntry(targetTimeUs.coerceAtLeast(0L)) ?: return null
+            return SeekPointSample(timeUs = entry.key, byteOffset = entry.value)
+        }
+
+        @Synchronized
         fun estimateByteOffset(
             targetTimeUs: Long,
             durationUs: Long,
@@ -285,6 +291,7 @@ internal class CuelessMkvExtractor(
     private var hasNativeSeekMap = false
     private var pendingAlignPosition = -1L
     private var pendingSeekTimeUs = 0L
+    private var alignBytesScanned = 0L
     private var timecodeScaleNs = CuelessMkvSeekPolicy.DEFAULT_TIMECODE_SCALE_NS
     private var timecodeScaleProbed = false
     private var scanScratch: ByteArray? = null
@@ -313,6 +320,7 @@ internal class CuelessMkvExtractor(
     }
 
     override fun seek(position: Long, timeUs: Long) {
+        alignBytesScanned = 0L
         if (!hasNativeSeekMap && position > 0L) {
             pendingAlignPosition = position
             pendingSeekTimeUs = timeUs
@@ -332,12 +340,37 @@ internal class CuelessMkvExtractor(
         }
 
         if (!hasNativeSeekMap && pendingAlignPosition > 0L && input.position == pendingAlignPosition) {
-            val match = findClusterNear(input)
-            pendingAlignPosition = -1L
-            if (match != null && match.offset > input.position) {
-                delegate.seek(match.offset, match.timeUs ?: pendingSeekTimeUs)
-                seekPosition.position = match.offset
-                return Extractor.RESULT_SEEK
+            // M122: Never fall through to delegate.read at an unaligned byte offset when a
+            // Cluster marker is not within the first 2 MiB window; keep scanning across windows
+            // up to MAX_TOTAL_ALIGN_SCAN_BYTES, or fall back cleanly to a known Cluster / offset 0.
+            when (val scan = findClusterNear(input)) {
+                is ClusterScanResult.Found -> {
+                    pendingAlignPosition = -1L
+                    alignBytesScanned = 0L
+                    if (scan.match.offset > input.position) {
+                        delegate.seek(scan.match.offset, scan.match.timeUs ?: pendingSeekTimeUs)
+                        seekPosition.position = scan.match.offset
+                        return Extractor.RESULT_SEEK
+                    }
+                }
+                is ClusterScanResult.Missed -> {
+                    alignBytesScanned += scan.bytesScanned.toLong()
+                    val reachedEnd = len > 0L && (input.position + scan.bytesScanned.toLong()) >= len
+                    if (!reachedEnd && scan.bytesScanned > 3 && alignBytesScanned < MAX_TOTAL_ALIGN_SCAN_BYTES) {
+                        val nextPos = input.position + (scan.bytesScanned - 3).toLong()
+                        pendingAlignPosition = nextPos
+                        seekPosition.position = nextPos
+                        return Extractor.RESULT_SEEK
+                    }
+                    pendingAlignPosition = -1L
+                    alignBytesScanned = 0L
+                    val floor = seekIndex.floorClusterFor(pendingSeekTimeUs)
+                    val fallbackOffset = floor?.byteOffset ?: 0L
+                    val fallbackTimeUs = floor?.timeUs ?: 0L
+                    delegate.seek(fallbackOffset, fallbackTimeUs)
+                    seekPosition.position = fallbackOffset
+                    return Extractor.RESULT_SEEK
+                }
             }
         }
         return delegate.read(input, seekPosition)
@@ -352,6 +385,11 @@ internal class CuelessMkvExtractor(
         val offset: Long,
         val timeUs: Long?,
     )
+
+    private sealed interface ClusterScanResult {
+        data class Found(val match: ClusterMatch) : ClusterScanResult
+        data class Missed(val bytesScanned: Int) : ClusterScanResult
+    }
 
     private fun probeTimecodeScale(input: ExtractorInput) {
         val len = input.length
@@ -376,15 +414,15 @@ internal class CuelessMkvExtractor(
         }
     }
 
-    private fun findClusterNear(input: ExtractorInput): ClusterMatch? {
+    private fun findClusterNear(input: ExtractorInput): ClusterScanResult {
         val len = input.length
         val startPos = input.position
         val available = if (len > 0L) (len - startPos).coerceIn(0L, MAX_SCAN_BYTES.toLong()).toInt() else SCAN_CHUNK_BYTES
-        if (available < 8) return null
+        if (available < 8) return ClusterScanResult.Missed(0)
         val scratch = scanScratch ?: ByteArray(SCAN_CHUNK_BYTES).also { scanScratch = it }
         input.resetPeekPosition()
+        var scanned = 0
         try {
-            var scanned = 0
             var carry = 0
             while (scanned < available) {
                 val toRead = minOf(SCAN_CHUNK_BYTES - carry, available - scanned)
@@ -411,7 +449,7 @@ internal class CuelessMkvExtractor(
                     if (actualTimeUs != null) {
                         seekIndex.recordCluster(actualTimeUs, matchOffset)
                     }
-                    return ClusterMatch(offset = matchOffset, timeUs = actualTimeUs)
+                    return ClusterScanResult.Found(ClusterMatch(offset = matchOffset, timeUs = actualTimeUs))
                 }
                 carry = 3.coerceAtMost(windowLen)
                 System.arraycopy(scratch, windowLen - carry, scratch, 0, carry)
@@ -420,7 +458,7 @@ internal class CuelessMkvExtractor(
         } finally {
             runCatching { input.resetPeekPosition() }
         }
-        return null
+        return ClusterScanResult.Missed(scanned)
     }
 
     private fun parseClusterTimecodeFromWindow(
@@ -461,7 +499,9 @@ internal class CuelessMkvExtractor(
         override fun getDurationUs(): Long = declaredDurationUs
 
         override fun getSeekPoints(timeUs: Long): SeekMap.SeekPoints {
-            if (!isSeekable) return SeekMap.SeekPoints(SeekPoint.START)
+            // M122: Always seek directly to offset 0 when targeting the start of the stream so
+            // large pre-cluster font/attachment headers never trigger an unaligned seek scan.
+            if (!isSeekable || timeUs <= 0L) return SeekMap.SeekPoints(SeekPoint.START)
             val estByte = seekIndex.estimateByteOffset(
                 targetTimeUs = timeUs,
                 durationUs = declaredDurationUs,
@@ -475,6 +515,7 @@ internal class CuelessMkvExtractor(
     companion object {
         private const val SCAN_CHUNK_BYTES = 64 * 1024
         private const val MAX_SCAN_BYTES = 2 * 1024 * 1024
+        private const val MAX_TOTAL_ALIGN_SCAN_BYTES = 32L * 1024L * 1024L
         private const val INFO_PROBE_BYTES = 16 * 1024
         private const val CLUSTER_HEADER_PEEK_BYTES = 64
         private const val DEFAULT_HEADER_SKIP_BYTES = 4_096L

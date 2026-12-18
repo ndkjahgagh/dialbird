@@ -297,6 +297,8 @@ internal fun IptvPlayerPool.ext_renegotiateActiveSlotsOnAudioHotplug() {
         slotTunnelingFailed.remove(slotIndex)
         val resumePosMs = resolveHotplugOrRebuildResumePositionMs(slot)
         val wasPlayWhenReady = slot.player.playWhenReady
+        // M125: Snapshot non-live playback speed across structural hotplug rebuilds.
+        val savedSpeed = slot.player.playbackParameters.speed
         val savedConfig = slot.lastEngineConfig
         val enableSession = slot.lastEnableMediaSession
         val isLive = slot.isLiveStream
@@ -307,21 +309,24 @@ internal fun IptvPlayerPool.ext_renegotiateActiveSlotsOnAudioHotplug() {
         val bypassCache = slot.lastBypassVodDiskCache
         val savedFallbackUrl = slot.fallbackHttpUrl
         val savedAspect = slot.lastAspectMode
+        // M269: Snapshot live/VOD track overrides and selected audio/caption hints before release.
+        val savedTrackSnapshot = captureTrackSelectionSnapshot(slot)
         val rebuilt = getOrCreateSlot(
             slotIndex = slotIndex,
             isMultiView = false,
-            preferExtensionAudio = slot.preferExtensionAudio,
+            preferExtensionAudio = slot.requestedPreferExtensionAudio,
             enableMediaSession = enableSession,
             config = savedConfig,
             isLiveContent = isLive,
         )
         rebuilt.audioPipelineSignature = computeAudioPipelineSignature(
             isMultiView = false,
-            preferExtensionAudio = rebuilt.preferExtensionAudio,
+            preferExtensionAudio = rebuilt.requestedPreferExtensionAudio,
             config = savedConfig,
             btActive = latestBluetoothAudioActive,
             bitstreamForceFailed = false,
         )
+        applyTrackSelectionSnapshot(rebuilt, savedTrackSnapshot)
         applyLiveSettings(slotIndex, savedConfig, savedAspect)
         playStream(
             slot = rebuilt,
@@ -338,6 +343,9 @@ internal fun IptvPlayerPool.ext_renegotiateActiveSlotsOnAudioHotplug() {
             preserveTrackOverrides = true,
             fallbackHttpUrl = savedFallbackUrl,
         )
+        if (!isLive && savedSpeed != 1f) {
+            setPlaybackSpeed(slotIndex, savedSpeed)
+        }
     }
 }
 

@@ -140,35 +140,21 @@ internal class AfrDisplayController(
         }
         lastKnownModeSignature = modeSignature
 
-        // Reconcile baseline mode across HDMI/AVR hotplugs where modeId ints may renumber.
-        val resolvedBaseline = baselineDisplaySpec?.let { savedSpec ->
-            effectiveSupported.firstOrNull {
-                it.modeId == baselineDisplayModeId &&
-                    it.physicalWidth == savedSpec.physicalWidth &&
-                    it.physicalHeight == savedSpec.physicalHeight &&
-                    isWithinAfrTolerance(it.refreshRate, savedSpec.refreshRate)
-            } ?: findMatchingMode(effectiveSupported, savedSpec)
-        } ?: effectiveSupported.firstOrNull { it.modeId == baselineDisplayModeId }
-
-        if (resolvedBaseline != null && baselineDisplayId == displayId) {
-            baselineDisplayModeId = resolvedBaseline.modeId
-            baselineDisplaySpec = resolvedBaseline
-        } else if (shouldRefreshBaselineDisplayMode(
-                baselineDisplayId = baselineDisplayId,
-                activeDisplayId = displayId,
-                baselineDisplayModeId = baselineDisplayModeId,
-                lastAppliedDisplayModeId = lastAppliedDisplayModeId,
-                currentModeId = currentSpec.modeId,
-                currentWidth = currentSpec.physicalWidth,
-                currentHeight = currentSpec.physicalHeight,
-                baselineWidth = resolvedBaseline?.physicalWidth,
-                baselineHeight = resolvedBaseline?.physicalHeight,
-            )
-        ) {
-            baselineDisplayId = displayId
-            baselineDisplayModeId = currentSpec.modeId
-            baselineDisplaySpec = currentSpec
-        }
+        // M118: Reconcile baseline display mode (refreshing when idle and system output resolution/mode changed).
+        val reconciled = reconcileBaselineDisplaySpec(
+            baselineDisplayId = baselineDisplayId,
+            activeDisplayId = displayId,
+            baselineDisplayModeId = baselineDisplayModeId,
+            baselineSpec = baselineDisplaySpec,
+            lastAppliedDisplayModeId = lastAppliedDisplayModeId,
+            preferredDisplayModeId = activity.window?.attributes?.preferredDisplayModeId ?: 0,
+            pendingTargetModeId = switchAttemptGuard.activePendingTargetModeId(displayId),
+            currentSpec = currentSpec,
+            effectiveSupported = effectiveSupported,
+        )
+        baselineDisplayId = reconciled.first
+        baselineDisplayModeId = reconciled.second
+        baselineDisplaySpec = reconciled.third
 
         if (resetAppliedIfMismatched || (lastAppliedDisplayModeId > 0 && currentSpec.modeId != lastAppliedDisplayModeId)) {
             if (currentSpec.modeId != lastAppliedDisplayModeId &&
@@ -682,6 +668,66 @@ internal class AfrDisplayController(
             hasActiveReminderBanner ||
             hasCatchupDiagnosticsOpen ||
             (!hasWindowFocus && isResumed && !isInPip)
+
+        internal fun reconcileBaselineDisplaySpec(
+            baselineDisplayId: Int,
+            activeDisplayId: Int,
+            baselineDisplayModeId: Int,
+            baselineSpec: MainActivity.DisplayModeSpec?,
+            lastAppliedDisplayModeId: Int,
+            preferredDisplayModeId: Int,
+            pendingTargetModeId: Int,
+            currentSpec: MainActivity.DisplayModeSpec,
+            effectiveSupported: List<MainActivity.DisplayModeSpec>,
+        ): Triple<Int, Int, MainActivity.DisplayModeSpec?> {
+            val resolvedBaseline = baselineSpec?.let { savedSpec ->
+                effectiveSupported.firstOrNull {
+                    it.modeId == baselineDisplayModeId &&
+                        it.physicalWidth == savedSpec.physicalWidth &&
+                        it.physicalHeight == savedSpec.physicalHeight &&
+                        isWithinAfrTolerance(it.refreshRate, savedSpec.refreshRate)
+                } ?: findMatchingMode(effectiveSupported, savedSpec)
+            } ?: effectiveSupported.firstOrNull { it.modeId == baselineDisplayModeId }
+
+            val isIdle = lastAppliedDisplayModeId == 0 &&
+                preferredDisplayModeId == 0 &&
+                pendingTargetModeId == 0
+            if (baselineDisplayId == activeDisplayId &&
+                isIdle &&
+                resolvedBaseline != null &&
+                shouldRefreshBaselineDisplayMode(
+                    baselineDisplayId = baselineDisplayId,
+                    activeDisplayId = activeDisplayId,
+                    baselineDisplayModeId = resolvedBaseline.modeId,
+                    lastAppliedDisplayModeId = lastAppliedDisplayModeId,
+                    currentModeId = currentSpec.modeId,
+                    currentWidth = currentSpec.physicalWidth,
+                    currentHeight = currentSpec.physicalHeight,
+                    baselineWidth = resolvedBaseline.physicalWidth,
+                    baselineHeight = resolvedBaseline.physicalHeight,
+                )
+            ) {
+                return Triple(activeDisplayId, currentSpec.modeId, currentSpec)
+            }
+            if (resolvedBaseline != null && baselineDisplayId == activeDisplayId) {
+                return Triple(activeDisplayId, resolvedBaseline.modeId, resolvedBaseline)
+            }
+            if (shouldRefreshBaselineDisplayMode(
+                    baselineDisplayId = baselineDisplayId,
+                    activeDisplayId = activeDisplayId,
+                    baselineDisplayModeId = baselineDisplayModeId,
+                    lastAppliedDisplayModeId = lastAppliedDisplayModeId,
+                    currentModeId = currentSpec.modeId,
+                    currentWidth = currentSpec.physicalWidth,
+                    currentHeight = currentSpec.physicalHeight,
+                    baselineWidth = resolvedBaseline?.physicalWidth,
+                    baselineHeight = resolvedBaseline?.physicalHeight,
+                )
+            ) {
+                return Triple(activeDisplayId, currentSpec.modeId, currentSpec)
+            }
+            return Triple(baselineDisplayId, baselineDisplayModeId, baselineSpec)
+        }
 
         internal fun shouldRefreshBaselineDisplayMode(
             baselineDisplayId: Int,

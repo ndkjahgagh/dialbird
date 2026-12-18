@@ -180,6 +180,16 @@ internal fun IptvPlayerPool.ext_createSavedRecordingPlayer(
     val btActive = DialbirdAudioCapabilities.isBluetoothAudioOutputActive(context, mediaAudioAttributes)
     val skipDownmixForSpatializer = config.stereoDownmix &&
         DeviceMediaCapabilities.shouldSkipClientStereoDownmixForSpatializer(context, isTvDevice(context))
+    val forceLocalPcmForDsp = config.broadcastLoudnessMode != BroadcastLoudnessMode.OFF ||
+        config.clampedAudioGainPercent > PlaybackConstants.MIN_AUDIO_GAIN_PERCENT
+    val effectiveAudioCaps = DialbirdAudioCapabilities.buildEffectiveAudioCapabilities(
+        context = context,
+        config = config,
+        bitstreamForceFailed = false,
+        audioAttributes = mediaAudioAttributes,
+        forceLocalPcmForDsp = forceLocalPcmForDsp,
+    )
+    val hasPassthroughCaps = DialbirdAudioCapabilities.supportsAnyEncodedBitstream(effectiveAudioCaps)
     val routingPlan = DialbirdAudioSinkWrapper.resolveAudioRoutingPlan(
         config = config,
         isMultiView = false,
@@ -188,6 +198,7 @@ internal fun IptvPlayerPool.ext_createSavedRecordingPlayer(
         bitstreamForceFailed = false,
         bluetoothAudioActive = btActive,
         skipDownmixForSpatializer = skipDownmixForSpatializer,
+        hasPassthroughCapabilities = hasPassthroughCaps,
     )
     val renderersFactory = buildRenderersFactory(
         config = config,
@@ -207,7 +218,9 @@ internal fun IptvPlayerPool.ext_createSavedRecordingPlayer(
         parameters = buildUponParameters()
             .clearViewportSizeConstraints()
             .clearVideoSizeConstraints()
-            .setTunnelingEnabled(tunnelingAllowed)
+            // M142: Honor the user's tunneledPlayback toggle and any prior slot-0 tunneling failure
+            // on the bare saved-recording player, which has no black-screen fallback watchdog.
+            .setTunnelingEnabled(tunnelingAllowed && config.tunneledPlayback && slotTunnelingFailed[0] != true)
             .build()
     }
     val routingFactory = createSavedRecordingDataSourceFactory(

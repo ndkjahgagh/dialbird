@@ -15,10 +15,46 @@ import kotlinx.serialization.json.contentOrNull
  * (`P0-08` unconditional LAN check on HTTPS license URLs, `P2-31` safe DRM pipe header splitting, `P3-1`).
  */
 object DrmConfigResolver {
+    private const val MANIFEST_TYPE_PREFIX = "__db_manifest="
     private val DRM_PIPE_HEADER_SPLIT_RE = Regex(
         """&(?=(?:user-agent|http-user-agent|referer|referrer|http-referrer|cookie|cookies|origin|authorization|content-type|accept|accept-language|x-[!#$%&'*+\-.^_`|~0-9a-z]+)=)""",
         RegexOption.IGNORE_CASE,
     )
+
+    /**
+     * `M123`: Normalizes `#KODIPROP:inputstream.adaptive.manifest_type` values to canonical tokens
+     * (`"mpd"`, `"hls"`, `"ism"`), or `""` when unrecognized.
+     */
+    fun normalizeManifestType(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        "mpd", "dash", "mpeg-dash" -> "mpd"
+        "hls", "m3u8" -> "hls"
+        "ism", "smoothstreaming", "mss" -> "ism"
+        else -> ""
+    }
+
+    /**
+     * `M123`: Encodes a normalized manifest type inside the existing encrypted `drmLicenseRef`
+     * payload without requiring a Room schema migration. When [manifestType] is blank/unknown,
+     * returns [licenseRef] untouched for backwards compatibility.
+     */
+    fun encodeLicenseRefWithManifestType(licenseRef: String, manifestType: String?): String {
+        val cleanLicense = licenseRef.trim()
+        if (cleanLicense.isEmpty()) return ""
+        val normType = normalizeManifestType(manifestType)
+        if (normType.isEmpty()) return cleanLicense
+        return "$MANIFEST_TYPE_PREFIX$normType\n$cleanLicense"
+    }
+
+    /** `M123`: Extracts `(rawLicense, manifestType)` from a decrypted `drmLicenseRef` payload. */
+    fun decodeLicenseRefAndManifestType(raw: String): Pair<String, String> {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith(MANIFEST_TYPE_PREFIX)) return trimmed to ""
+        val nl = trimmed.indexOf('\n')
+        if (nl <= MANIFEST_TYPE_PREFIX.length) return trimmed to ""
+        val type = normalizeManifestType(trimmed.substring(MANIFEST_TYPE_PREFIX.length, nl))
+        val license = trimmed.substring(nl + 1).trim()
+        return license to type
+    }
 
     fun resolveDrmConfig(
         channel: ChannelEntity,
@@ -33,10 +69,12 @@ object DrmConfigResolver {
             else -> DrmScheme.NONE
         }
         if (scheme == DrmScheme.NONE || channel.drmLicenseRef.isBlank()) return null
-        val rawLicense = runCatching { StreamFieldCipher.open(channel.drmLicenseRef, secrets).trim() }
+        val decryptedRef = runCatching { StreamFieldCipher.open(channel.drmLicenseRef, secrets).trim() }
             .getOrNull()
             ?.takeIf { it.isNotEmpty() }
             ?: return null
+        val (rawLicense, manifestType) = decodeLicenseRefAndManifestType(decryptedRef)
+        if (rawLicense.isEmpty()) return null
 
         if (rawLicense.startsWith("http://", ignoreCase = true) || rawLicense.startsWith("https://", ignoreCase = true)) {
             val pipeIdx = rawLicense.indexOf('|')
@@ -81,6 +119,7 @@ object DrmConfigResolver {
                 scheme = scheme,
                 licenseUrl = expandedUrl,
                 headers = drmHeaders,
+                manifestType = manifestType,
             )
         }
 
@@ -90,6 +129,7 @@ object DrmConfigResolver {
         return DrmPlaybackConfig(
             scheme = DrmScheme.CLEARKEY,
             clearKeyPairs = pairs,
+            manifestType = manifestType,
         )
     }
 

@@ -310,12 +310,18 @@ object DialbirdAudioCapabilities {
         return result
     }
 
-    private fun isLinearPcmPlatformEncoding(encoding: Int): Boolean =
+    internal fun isLinearPcmPlatformEncoding(encoding: Int): Boolean =
         encoding == AudioFormat.ENCODING_PCM_16BIT ||
             encoding == AudioFormat.ENCODING_PCM_8BIT ||
             encoding == AudioFormat.ENCODING_PCM_FLOAT ||
             encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED ||
             encoding == AudioFormat.ENCODING_PCM_32BIT
+
+    /** `M253`: Returns `true` when [capabilities] supports at least one compressed/encoded bitstream format. */
+    fun supportsAnyEncodedBitstream(capabilities: AudioCapabilities): Boolean =
+        KNOWN_DEVICE_ENCODINGS.any { enc ->
+            !Util.isEncodingLinearPcm(enc) && capabilities.supportsEncoding(enc)
+        }
 
     private fun defaultChannelMaskForEncoding(encoding: Int): Int = when (encoding) {
         C.ENCODING_DOLBY_TRUEHD, C.ENCODING_DTS_HD, C.ENCODING_DTS_UHD_P2 -> AudioFormat.CHANNEL_OUT_7POINT1_SURROUND
@@ -493,6 +499,31 @@ object DialbirdAudioCapabilities {
             shouldForceFfmpegForMultichannelAac(format) &&
             ffmpegFormatSupport != null &&
             RendererCapabilities.getFormatSupport(ffmpegFormatSupport) == C.FORMAT_HANDLED
+
+    /**
+     * `M143`: Returns `true` only when [error] is an AudioSink failure on an *encoded/compressed*
+     * output stream (not a benign PCM AudioTrack write/init error), by inspecting the sink's
+     * exception `format` (or falling back to the tracked `AudioTrack.audioFormat` encoding).
+     */
+    fun isEncodedAudioSinkFailure(error: Throwable?, trackedAudioEncoding: Int? = null): Boolean {
+        if (!isAudioSinkFailure(error)) return false
+        var cur: Throwable? = error
+        var depth = 0
+        while (cur != null && depth < 12) {
+            val sinkFormat = when (cur) {
+                is AudioSink.InitializationException -> cur.format
+                is AudioSink.WriteException -> cur.format
+                else -> null
+            }
+            if (sinkFormat != null) {
+                val mime = sinkFormat.sampleMimeType
+                return !mime.isNullOrBlank() && !mime.equals(MimeTypes.AUDIO_RAW, ignoreCase = true)
+            }
+            cur = cur.cause
+            depth++
+        }
+        return trackedAudioEncoding != null && !isLinearPcmPlatformEncoding(trackedAudioEncoding)
+    }
 
     /**
      * Returns `true` when [error] is an [AudioSink.InitializationException], [AudioSink.WriteException],

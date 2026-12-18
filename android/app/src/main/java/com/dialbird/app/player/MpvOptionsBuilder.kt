@@ -966,13 +966,21 @@ internal object MpvOptionsBuilder {
         if (referer.isNotEmpty()) {
             opts["referrer"] = referer
         }
+        val isHttpManifest = run {
+            val lowerPath = request.url.trim().substringBefore('?').substringBefore('#').lowercase(Locale.US)
+            (lowerPath.startsWith("http://") || lowerPath.startsWith("https://")) &&
+                (lowerPath.endsWith(".m3u8") || lowerPath.endsWith(".mpd"))
+        }
         val extraHeaderPairs = request.headers.entries
             .filterNot {
+                val low = it.key.trim().lowercase(Locale.US)
                 it.key.equals("User-Agent", ignoreCase = true) ||
                     it.key.equals("Referer", ignoreCase = true) ||
                     it.key.equals("Referrer", ignoreCase = true) ||
                     it.key.equals("Cookie", ignoreCase = true) ||
-                    it.key.equals(IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER, ignoreCase = true)
+                    it.key.equals(IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER, ignoreCase = true) ||
+                    // M04: Never place non-allowlisted credential headers into global http-header-fields for HLS/DASH manifests.
+                    (isHttpManifest && low !in com.dialbird.app.data.ingest.IptvHttpSecurity.SAFE_CROSS_ORIGIN_REDIRECT_HEADERS && low != "origin")
             }
             .mapNotNull { (rawKey, rawValue) ->
                 val k = sanitizeMpvOptionValue(rawKey)

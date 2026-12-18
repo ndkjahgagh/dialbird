@@ -186,7 +186,7 @@ internal fun IptvPlayerPool.ext_renegotiateSlotInPlaceForAudioChange(
 internal fun IptvPlayerPool.ext_rebuildAndReplay(
     slot: ManagedSlot,
     updatedConfig: PlayerEngineConfig = slot.lastEngineConfig,
-    preferExtensionAudio: Boolean = slot.preferExtensionAudio,
+    preferExtensionAudio: Boolean = slot.requestedPreferExtensionAudio,
     isMultiView: Boolean = slot.isMultiViewMode,
     resumePositionMs: Long = resolveHotplugOrRebuildResumePositionMs(slot),
 ): Boolean {
@@ -197,6 +197,8 @@ internal fun IptvPlayerPool.ext_rebuildAndReplay(
     val channelId = slot.currentChannelId
     val streamUrl = slot.currentStreamUrl
     val wasPlayWhenReady = slot.player.playWhenReady
+    // M125: Snapshot non-live playback speed across structural rebuilds.
+    val savedSpeed = slot.player.playbackParameters.speed
     val enableSession = slot.lastEnableMediaSession
     val isLive = slot.isLiveStream
     val forcedFmt = slot.lastForcedFormat
@@ -218,6 +220,8 @@ internal fun IptvPlayerPool.ext_rebuildAndReplay(
         }
         val savedResolutionTier = slot.currentResolutionTier
         val savedHfrDropBursts = slot.hfrDropBurstCount
+        // M269: Capture active audio/caption overrides and format hints before releasing the old selector.
+        val savedTrackSnapshot = captureTrackSelectionSnapshot(slot)
         val rebuilt = getOrCreateSlot(
             slotIndex = slotIndex,
             isMultiView = isMultiView,
@@ -226,6 +230,7 @@ internal fun IptvPlayerPool.ext_rebuildAndReplay(
             config = updatedConfig,
             isLiveContent = isLive,
         )
+        applyTrackSelectionSnapshot(rebuilt, savedTrackSnapshot)
         applyLiveSettings(slotIndex, updatedConfig, savedAspect)
         if (isMultiView) {
             // M204: Restore Multi-View tile resolution/fps/bitrate/thermal caps and hero role after rebuild.
@@ -255,6 +260,9 @@ internal fun IptvPlayerPool.ext_rebuildAndReplay(
             preserveTrackOverrides = true,
             fallbackHttpUrl = savedFallbackUrl,
         )
+        if (!isLive && savedSpeed != 1f) {
+            setPlaybackSpeed(slotIndex, savedSpeed)
+        }
     }
     return true
 }
@@ -318,6 +326,24 @@ internal fun IptvPlayerPool.ext_watchVideoOutput(slot: ManagedSlot) {
             }
             onVideoStall?.invoke(idx, channelId)
         },
+        onEscalateTileToSoftwareDecoder = { wedgedSlot ->
+            escalateMultiViewTileToSoftwareDecoder(wedgedSlot)
+        },
+        onStopStreamPreserveItems = { s -> stopStream(s, clearItems = false) },
+        onStreamUnavailable = { idx, code, msg ->
+            notifySlotError(idx, code, msg)
+            onStreamUnavailableCode?.invoke(idx, code, msg)
+        },
+    )
+}
+
+internal fun IptvPlayerPool.ext_scheduleTileNoFirstFrameWatchdog(slot: ManagedSlot) {
+    SlotWatchdogController.scheduleTileNoFirstFrameWatchdog(
+        context = context,
+        mainHandler = mainHandler,
+        slot = slot,
+        isPoolReleased = { poolReleased },
+        isSlotCurrent = { idx, s -> slots[idx] === s },
         onEscalateTileToSoftwareDecoder = { wedgedSlot ->
             escalateMultiViewTileToSoftwareDecoder(wedgedSlot)
         },
@@ -496,6 +522,7 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
         override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
             if (!matchesGeneration(eventTime)) return
             cancelBlackScreenWatchdog(managed)
+            cancelTileNoFirstFrameWatchdog(managed)
             managed.firstFrameRendered = true
             managed.renderedSurface = output as? android.view.Surface
             managed.tileOutput.onFrame()
@@ -639,6 +666,8 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
         override fun onTracksChanged(tracks: Tracks) {
             if (slots[slotIndex] !== managed) return
             if (maybeRouteIncompatibleFormatToMpv(tracks) || slots[slotIndex] !== managed || managed.released) return
+            // M269: Re-select saved live/VOD caption & audio tracks after structural rebuild.
+            maybeRestorePendingTrackHints(managed, tracks)
             checkStation(managed)
             onTracksChanged?.invoke(slotIndex)
             notifySlotUpdated(slotIndex)
@@ -767,12 +796,10 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
                 }
             }
 
-            // P0-07: Trigger LPCM fallback on AudioSink failure when bitstream passthrough or
-            // encoded audio output is active.
-            val activeAudioMime = player.audioFormat?.sampleMimeType
-            val encodedAudioActive = activeAudioMime != null && !activeAudioMime.equals(MimeTypes.AUDIO_RAW, ignoreCase = true)
-            if (DialbirdAudioCapabilities.isAudioSinkFailure(error) &&
-                (managed.bitstreamPassthroughActive || encodedAudioActive) &&
+            // P0-07 / M143: Trigger LPCM fallback only when the AudioSink failure occurred on an
+            // actual encoded/compressed bitstream output — never on a benign PCM AudioTrack error.
+            val trackedAudioEncoding = runCatching { managed.trackedAudio.get()?.audioFormat }.getOrNull()
+            if (DialbirdAudioCapabilities.isEncodedAudioSinkFailure(error, trackedAudioEncoding) &&
                 !managed.bitstreamForceFailed
             ) {
                 if (managed.lastPlaybackRequest != null) {

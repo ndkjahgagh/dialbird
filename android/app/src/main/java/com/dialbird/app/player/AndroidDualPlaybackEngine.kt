@@ -115,6 +115,17 @@ object DualEngineRoutingPolicy {
         if (effectivePref == PlaybackEnginePreference.COMPATIBILITY) {
             return EngineTarget.LIBMPV
         }
+        // M04 / M05: Keep HTTP(S) streams with non-allowlisted credential headers or public manifest candidates
+        // on Media3 (which enforces per-origin headers and SocketZoneGuard) rather than auto-hinting to libmpv.
+        val isHttpUrl = request.url.trim().let {
+            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+        }
+        if (isHttpUrl && MpvStreamSecurity.hasNonSafeRedirectHeaders(request.headers)) {
+            return EngineTarget.MEDIA3
+        }
+        if (isHttpUrl && !request.allowPrivateLan && isLikelyHttpManifestCandidate(request)) {
+            return EngineTarget.MEDIA3
+        }
         if (effectivePref == PlaybackEnginePreference.AUTO &&
             shouldRouteHintsToLibMpv(
                 capabilities = capabilities,
@@ -128,6 +139,17 @@ object DualEngineRoutingPolicy {
         return EngineTarget.MEDIA3
     }
 
+    internal fun isLikelyHttpManifestCandidate(request: ResolvedPlaybackRequest): Boolean {
+        val raw = request.url.trim()
+        if (!raw.startsWith("http://", ignoreCase = true) && !raw.startsWith("https://", ignoreCase = true)) {
+            return false
+        }
+        val path = raw.substringBefore('?').substringBefore('#').lowercase(java.util.Locale.US)
+        if (path.endsWith(".m3u8") || path.endsWith(".mpd") || path.contains(".ism/")) return true
+        val lastSeg = path.substringAfterLast('/')
+        return '.' !in lastSeg
+    }
+
     internal fun shouldRouteHintsToLibMpv(
         capabilities: DeviceCapabilitySnapshot?,
         supportsH264Hi10pHardware: Boolean,
@@ -137,6 +159,8 @@ object DualEngineRoutingPolicy {
         if (hints.isH264Hi10p && !supportsH264Hi10pHardware) return true
         if (hints.isVvc && capabilities?.supportsVvcHardware == false) return true
         if (hints.dolbyVisionProfile == 10 && capabilities?.supportsDvProfile10 == false) return true
+        // M124: Route DV Profile 5 to libmpv gpu-next on non-DV displays (plain HEVC produces wrong colours).
+        if (hints.dolbyVisionProfile == 5 && capabilities?.supportsDolbyVisionDisplay == false) return true
         if (hints.isVc1Mkv && (hasMediaTekVc1Quirk || capabilities?.supportsVc1Hardware == false)) return true
         if (hints.isInterlaced1080Broadcast) return true
         return false
@@ -167,6 +191,17 @@ object DualEngineRoutingPolicy {
             return false
         }
         if (event.httpStatusCode != null) return false
+        // M04 / M05: Do not auto-fallback HTTP(S) streams with non-allowlisted credential headers to libmpv,
+        // and let public extensionless/manifest unrecognized-format errors run Media3's TS<->HLS format flip first.
+        val isHttpUrl = request.url.trim().let {
+            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+        }
+        if (isHttpUrl && MpvStreamSecurity.hasNonSafeRedirectHeaders(request.headers)) {
+            return false
+        }
+        if (isHttpUrl && !request.allowPrivateLan && event.isUnrecognizedFormat && isLikelyHttpManifestCandidate(request)) {
+            return false
+        }
         val isContainerOrParserError =
             event.rawErrorCode in MEDIA3_ERROR_CODE_PARSING_CONTAINER_MALFORMED..MEDIA3_ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED
         return event.isDecoderFailure ||

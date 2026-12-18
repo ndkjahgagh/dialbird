@@ -47,8 +47,36 @@ internal class ViewerTransport(private val account: String) : EventListener() {
     companion object {
         private val lock = Any()
         private val draining = mutableSetOf<ViewerTransport>()
+        private val externalDraining = mutableSetOf<ExternalDrainEntry>()
         private var globalSettleUntilNs: Long? = null
         private val settleUntilByAccountNs = HashMap<String, Long>()
+
+        internal class ExternalDrainEntry(
+            val account: String?,
+            val closed: CompletableDeferred<Unit> = CompletableDeferred(),
+        )
+
+        /** M191: Handle representing an asynchronous external engine teardown (e.g. Android libmpv). */
+        internal class ExternalDrainHandle internal constructor(
+            private val entry: ExternalDrainEntry,
+        ) {
+            private var completed = false
+            fun complete() {
+                synchronized(lock) {
+                    if (completed) return
+                    completed = true
+                    externalDraining.remove(entry)
+                    extendSettleWindow(VIEWER_CLOSE_MS, entry.account)
+                }
+                entry.closed.complete(Unit)
+            }
+        }
+
+        internal fun beginExternalDrain(account: String?): ExternalDrainHandle {
+            val entry = ExternalDrainEntry(account = account?.takeIf { it.isNotBlank() })
+            synchronized(lock) { externalDraining.add(entry) }
+            return ExternalDrainHandle(entry)
+        }
 
         // A peer observes FIN asynchronously, especially through a provider proxy.
         private const val VIEWER_CLOSE_MS = 250L
@@ -83,6 +111,7 @@ internal class ViewerTransport(private val account: String) : EventListener() {
         internal fun resetForTests() {
             synchronized(lock) {
                 draining.clear()
+                externalDraining.clear()
                 globalSettleUntilNs = null
                 settleUntilByAccountNs.clear()
             }
@@ -95,6 +124,7 @@ internal class ViewerTransport(private val account: String) : EventListener() {
                     // Fence device-level stream admission across accounts until retired sockets finish draining
                     // (matching StreamCapacity.DEVICE_LIMIT), while keeping settle windows scoped per account.
                     val pending = (draining.firstOrNull { it.account == account } ?: draining.firstOrNull())?.closed
+                        ?: (externalDraining.firstOrNull { it.account == account } ?: externalDraining.firstOrNull())?.closed
                     val globalRemNs = globalSettleUntilNs?.let { it - nowNs } ?: 0L
                     if (globalRemNs <= 0L) globalSettleUntilNs = null
                     val acctRemNs = settleUntilByAccountNs[account]?.let { it - nowNs } ?: 0L

@@ -298,6 +298,15 @@ class AssOverlayController {
         }
     }
 
+    /** M165: Clears a previously drawn ASS frame when subtitles are disabled while paused. */
+    fun clearIfStale() = synchronized(lock) {
+        if (released || !hasDrawnFrame) return
+        if (assTrack == null && boundAssHandler?.track == null) {
+            surfaceView?.holder?.takeIf { it.surface?.isValid == true }?.let { clearCanvasLocked(it) }
+            hasDrawnFrame = false
+        }
+    }
+
     /** Loads a full ASS/SSA subtitle script from text. */
     fun loadAssTrack(text: String): Boolean {
         if (text.isBlank()) return false
@@ -323,7 +332,14 @@ class AssOverlayController {
         if (released || !surfaceReady || surfaceWidth <= 0 || surfaceHeight <= 0) return false
         val hasDirectTrack = assTrack != null
         val handlerTrack = boundAssHandler?.track
-        if (!hasDirectTrack && handlerTrack == null) return false
+        if (!hasDirectTrack && handlerTrack == null) {
+            // M165: Clear any previously drawn ASS subtitle frame when the ASS track is turned off.
+            if (hasDrawnFrame) {
+                surfaceView?.holder?.takeIf { it.surface?.isValid == true }?.let { clearCanvasLocked(it) }
+                hasDrawnFrame = false
+            }
+            return false
+        }
         val render = if (hasDirectTrack) {
             assRender
         } else {

@@ -54,6 +54,20 @@ internal object MpvStreamSecurity {
     private val HTTP_SCHEMES: Set<String> = setOf("http", "https")
     private val REDIRECT_CODES: Set<Int> = setOf(301, 302, 303, 307, 308)
 
+    internal fun hasNonSafeRedirectHeaders(headers: Map<String, String>): Boolean =
+        headers.entries.any { (rawKey, rawValue) ->
+            if (rawValue.isBlank()) return@any false
+            val low = rawKey.trim().lowercase(Locale.US)
+            low.isNotEmpty() &&
+                low !in IptvHttpSecurity.SAFE_CROSS_ORIGIN_REDIRECT_HEADERS &&
+                low != "user-agent" &&
+                low != "origin" &&
+                low != "referer" &&
+                low != "referrer" &&
+                low != "cookie" &&
+                !rawKey.equals(IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER, ignoreCase = true)
+        }
+
     val SENSITIVE_AUTH_HEADER_NAMES: Set<String> = setOf(
         "authorization",
         "proxy-authorization",
@@ -450,7 +464,8 @@ internal object MpvStreamSecurity {
             return RedirectResolutionResult.Blocked("Blocked playback URL targeting restricted or private LAN host")
         }
 
-        val hasAuth = hasSensitiveAuthHeaders(request.headers)
+        // M04: Treat any non-allowlisted custom header (not only denylisted names) as auth so redirects are pre-resolved.
+        val hasAuth = hasSensitiveAuthHeaders(request.headers) || hasNonSafeRedirectHeaders(request.headers)
         if (isLive && !hasAuth && !allowGetFallbackWithoutAuth) {
             val resolved = try {
                 httpClient.dns.lookup(currentUrl.host)

@@ -59,6 +59,7 @@ data class DrmPlaybackConfig(
     val licenseUrl: String? = null,
     val clearKeyPairs: Map<String, String> = emptyMap(),
     val headers: Map<String, String> = emptyMap(),
+    val manifestType: String = "",
 ) {
     override fun toString(): String = "DrmPlaybackConfig([redacted])"
 }

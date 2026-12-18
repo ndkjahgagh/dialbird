@@ -355,6 +355,7 @@ class IptvPlayerPool(
         val liveSpeedControl: DynamicLivePlaybackSpeedControl,
         val isMultiViewMode: Boolean = false,
         val preferExtensionAudio: Boolean = false,
+        val requestedPreferExtensionAudio: Boolean = preferExtensionAudio,
         val requestedVideoDecoderMode: VideoDecoderMode = VideoDecoderMode.HARDWARE,
         val configSignature: String = "",
         @Volatile var liveTimeshiftSec: Int = 0,
@@ -439,6 +440,9 @@ class IptvPlayerPool(
         internal var scrubbingOffRunnable: Runnable? = null
         internal var blackScreenWatchdogRunnable: Runnable? = null
         internal var frameWatchdog: Runnable? = null
+        internal var tileNoFrameRunnable: Runnable? = null
+        internal var pendingRestoredAudioHint: SavedTrackSelectionHint? = null
+        internal var pendingRestoredTextHint: SavedTrackSelectionHint? = null
         internal var renderedSurface: android.view.Surface? = null
         internal var tileView: WeakReference<View>? = null
         internal val tileOutput = Media3TileOutput()
@@ -568,6 +572,7 @@ class IptvPlayerPool(
         slot.prepGen++
         cancelBlackScreenWatchdog(slot)
         cancelFrameWatchdog(slot)
+        cancelTileNoFirstFrameWatchdog(slot)
         slot.renderedSurface = null
         slot.pendingSeekRunnable?.let { mainHandler.removeCallbacks(it) }
         slot.pendingSeekRunnable = null
@@ -1058,10 +1063,125 @@ class IptvPlayerPool(
     ) =
         ext_renegotiateSlotInPlaceForAudioChange(slotIndex, updatedConfig)
 
+    internal data class SavedTrackSelectionHint(
+        val language: String?,
+        val label: String?,
+        val roleFlags: Int,
+        val sampleMimeType: String?,
+        val accessibilityChannel: Int,
+    )
+
+    internal data class SavedTrackSelectionSnapshot(
+        val overrides: Map<androidx.media3.common.TrackGroup, TrackSelectionOverride>,
+        val audioHint: SavedTrackSelectionHint?,
+        val textHint: SavedTrackSelectionHint?,
+        val subtitlesDisabled: Boolean,
+    )
+
+    internal fun captureTrackSelectionSnapshot(slot: ManagedSlot): SavedTrackSelectionSnapshot {
+        val overrides = runCatching { slot.trackSelector.parameters.overrides }.getOrDefault(emptyMap())
+        val tracks = runCatching { slot.player.currentTracks }.getOrNull()
+        fun selectedHint(trackType: Int): SavedTrackSelectionHint? {
+            if (tracks == null) return null
+            for (group in tracks.groups) {
+                if (group.type != trackType) continue
+                for (i in 0 until group.length) {
+                    if (group.isTrackSelected(i)) {
+                        val fmt = group.getTrackFormat(i)
+                        return SavedTrackSelectionHint(
+                            language = fmt.language,
+                            label = fmt.label,
+                            roleFlags = fmt.roleFlags,
+                            sampleMimeType = fmt.sampleMimeType,
+                            accessibilityChannel = fmt.accessibilityChannel,
+                        )
+                    }
+                }
+            }
+            return null
+        }
+        val hasAudioOverride = overrides.values.any { it.type == C.TRACK_TYPE_AUDIO }
+        val hasTextOverrideOrSelected = !slot.subtitlesDisabled && (
+            overrides.values.any { it.type == C.TRACK_TYPE_TEXT } ||
+                tracks?.isTypeSelected(C.TRACK_TYPE_TEXT) == true
+            )
+        return SavedTrackSelectionSnapshot(
+            overrides = LinkedHashMap(overrides),
+            audioHint = if (hasAudioOverride) selectedHint(C.TRACK_TYPE_AUDIO) else null,
+            textHint = if (hasTextOverrideOrSelected) selectedHint(C.TRACK_TYPE_TEXT) else null,
+            subtitlesDisabled = slot.subtitlesDisabled,
+        )
+    }
+
+    internal fun applyTrackSelectionSnapshot(slot: ManagedSlot, snapshot: SavedTrackSelectionSnapshot) {
+        if (snapshot.overrides.isNotEmpty()) {
+            val builder = slot.trackSelector.buildUponParameters()
+            for (override in snapshot.overrides.values) {
+                if (snapshot.subtitlesDisabled && override.type == C.TRACK_TYPE_TEXT) continue
+                builder.addOverride(override)
+            }
+            slot.trackSelector.parameters = builder.build()
+        }
+        slot.pendingRestoredAudioHint = snapshot.audioHint
+        slot.pendingRestoredTextHint = if (snapshot.subtitlesDisabled) null else snapshot.textHint
+    }
+
+    internal fun maybeRestorePendingTrackHints(slot: ManagedSlot, tracks: Tracks) {
+        fun restoreHint(hint: SavedTrackSelectionHint, trackType: Int): Boolean {
+            if (!tracks.containsType(trackType)) return false
+            var bestGroup: Tracks.Group? = null
+            var bestIdx = -1
+            var bestScore = 0
+            for (group in tracks.groups) {
+                if (group.type != trackType) continue
+                for (i in 0 until group.length) {
+                    if (!group.isTrackSupported(i)) continue
+                    val fmt = group.getTrackFormat(i)
+                    var score = 0
+                    if (!hint.language.isNullOrBlank() && hint.language.equals(fmt.language, ignoreCase = true)) score += 4
+                    if (!hint.label.isNullOrBlank() && hint.label.equals(fmt.label, ignoreCase = true)) score += 4
+                    if (!hint.sampleMimeType.isNullOrBlank() && hint.sampleMimeType.equals(fmt.sampleMimeType, ignoreCase = true)) score += 2
+                    if (hint.roleFlags != 0 && hint.roleFlags == fmt.roleFlags) score += 2
+                    if (hint.accessibilityChannel != Format.NO_VALUE && hint.accessibilityChannel == fmt.accessibilityChannel) score += 3
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestGroup = group
+                        bestIdx = i
+                    }
+                }
+            }
+            val matchedGroup = bestGroup ?: return true
+            if (bestIdx >= 0 && !matchedGroup.isTrackSelected(bestIdx)) {
+                val builder = slot.trackSelector.buildUponParameters()
+                    .clearOverridesOfType(trackType)
+                    .addOverride(TrackSelectionOverride(matchedGroup.mediaTrackGroup, bestIdx))
+                if (trackType == C.TRACK_TYPE_TEXT) {
+                    builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                }
+                slot.trackSelector.parameters = builder.build()
+            }
+            return true
+        }
+        slot.pendingRestoredAudioHint?.let { hint ->
+            if (restoreHint(hint, C.TRACK_TYPE_AUDIO)) {
+                slot.pendingRestoredAudioHint = null
+            }
+        }
+        if (!slot.subtitlesDisabled) {
+            slot.pendingRestoredTextHint?.let { hint ->
+                if (restoreHint(hint, C.TRACK_TYPE_TEXT)) {
+                    slot.pendingRestoredTextHint = null
+                }
+            }
+        } else {
+            slot.pendingRestoredTextHint = null
+        }
+    }
+
     internal fun rebuildAndReplay(
         slot: ManagedSlot,
         updatedConfig: PlayerEngineConfig = slot.lastEngineConfig,
-        preferExtensionAudio: Boolean = slot.preferExtensionAudio,
+        preferExtensionAudio: Boolean = slot.requestedPreferExtensionAudio,
         isMultiView: Boolean = slot.isMultiViewMode,
         resumePositionMs: Long = resolveHotplugOrRebuildResumePositionMs(slot),
     ): Boolean =
@@ -1076,11 +1196,17 @@ class IptvPlayerPool(
     internal fun cancelFrameWatchdog(slot: ManagedSlot) =
         ext_cancelFrameWatchdog(slot)
 
+    internal fun cancelTileNoFirstFrameWatchdog(slot: ManagedSlot) =
+        SlotWatchdogController.cancelTileNoFirstFrameWatchdog(mainHandler, slot)
+
     internal fun newVideoOutputGuard(isMultiView: Boolean): VideoOutputGuard =
         ext_newVideoOutputGuard(isMultiView)
 
     internal fun watchVideoOutput(slot: ManagedSlot) =
         ext_watchVideoOutput(slot)
+
+    internal fun scheduleTileNoFirstFrameWatchdog(slot: ManagedSlot) =
+        ext_scheduleTileNoFirstFrameWatchdog(slot)
 
     internal fun escalateMultiViewTileToSoftwareDecoder(slot: ManagedSlot): Boolean =
         ext_escalateMultiViewTileToSoftwareDecoder(slot)
@@ -1148,7 +1274,7 @@ class IptvPlayerPool(
 
         val newAudioSig = computeAudioPipelineSignature(
             isMultiView = slot.isMultiViewMode,
-            preferExtensionAudio = slot.preferExtensionAudio,
+            preferExtensionAudio = slot.requestedPreferExtensionAudio,
             config = config,
             btActive = btActive,
             bitstreamForceFailed = bitstreamForceFailed,
@@ -1251,6 +1377,17 @@ class IptvPlayerPool(
         val skipDownmixForSpatializer = !isMultiView &&
             config.stereoDownmix &&
             DeviceMediaCapabilities.shouldSkipClientStereoDownmixForSpatializer(context, tvDevice)
+        val forceLocalPcmForDsp = !isMultiView &&
+            (config.broadcastLoudnessMode != BroadcastLoudnessMode.OFF ||
+                config.clampedAudioGainPercent > PlaybackConstants.MIN_AUDIO_GAIN_PERCENT)
+        val effectiveAudioCaps = DialbirdAudioCapabilities.buildEffectiveAudioCapabilities(
+            context = context,
+            config = config,
+            bitstreamForceFailed = bitstreamForceFailed,
+            audioAttributes = mediaAudioAttributes,
+            forceLocalPcmForDsp = forceLocalPcmForDsp || isMultiView,
+        )
+        val hasPassthroughCaps = DialbirdAudioCapabilities.supportsAnyEncodedBitstream(effectiveAudioCaps)
         val routingPlan = DialbirdAudioSinkWrapper.resolveAudioRoutingPlan(
             config = config,
             isMultiView = isMultiView,
@@ -1259,6 +1396,7 @@ class IptvPlayerPool(
             bitstreamForceFailed = bitstreamForceFailed,
             bluetoothAudioActive = btActive,
             skipDownmixForSpatializer = skipDownmixForSpatializer,
+            hasPassthroughCapabilities = hasPassthroughCaps,
         )
         val effectiveTunneling = !tunnelingFailed && shouldEnableTunneling(
             config = config,
@@ -1398,9 +1536,12 @@ class IptvPlayerPool(
                     cur.lastPlaybackRequest != null && cur.player.playWhenReady && cur.player.playerError == null &&
                     cur.audioStallRecovery.tryClaim(stalledTrack, generation, trackedAudio.get(), cur.prepGen)
                 ) {
-                    val activeAudioMime = cur.player.audioFormat?.sampleMimeType
-                    val isEncodedAudio = activeAudioMime != null && !activeAudioMime.equals(MimeTypes.AUDIO_RAW, ignoreCase = true)
-                    if ((cur.bitstreamPassthroughActive || isEncodedAudio) && !cur.bitstreamForceFailed) {
+                    // M143: Classify AudioTrack stalls by actual platform AudioTrack output encoding
+                    // so a benign PCM stall never permanently disables bitstream passthrough.
+                    val isEncodedOutput = runCatching {
+                        !DialbirdAudioCapabilities.isLinearPcmPlatformEncoding(stalledTrack.audioFormat)
+                    }.getOrDefault(false)
+                    if (isEncodedOutput && !cur.bitstreamForceFailed) {
                         slotBitstreamForceFailed[slotIndex] = true
                         cur.bitstreamForceFailed = true
                     }
@@ -1452,7 +1593,9 @@ class IptvPlayerPool(
             .setAudioAttributes(slotAudioAttrs, !isMultiView || slotIndex == focusedAudioSlot)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .setUsePlatformDiagnostics(false)
-            .setHandleAudioBecomingNoisy(true)
+            // M166: Do not auto-pause Multi-View tiles on ACTION_AUDIO_BECOMING_NOISY; Multi-View
+            // has no per-tile pause UI and unplugging headphones would otherwise freeze every tile.
+            .setHandleAudioBecomingNoisy(!isMultiView)
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
             .build()
 
@@ -1483,6 +1626,7 @@ class IptvPlayerPool(
             liveSpeedControl = liveSpeedControl,
             isMultiViewMode = isMultiView,
             preferExtensionAudio = routingPlan.effectiveExtAudio,
+            requestedPreferExtensionAudio = preferExtensionAudio,
             requestedVideoDecoderMode = config.videoDecoderMode,
             configSignature = structuralSignature,
             liveTimeshiftSec = effectiveLiveTimeshiftSec,
@@ -1666,6 +1810,8 @@ class IptvPlayerPool(
             slot.backupDnsAttempted = false
             slot.jellyfinTranscodeFallbackAttempted = false
             slot.smbFallbackAttempted = false
+            slot.pendingRestoredAudioHint = null
+            slot.pendingRestoredTextHint = null
         } else if (PlexSmbUri.isAnySmbUri(request.url) && request.url != slot.currentStreamUrl) {
             slot.smbFallbackAttempted = false
         }
@@ -1704,7 +1850,9 @@ class IptvPlayerPool(
         slot.lastBypassVodDiskCache = bypassVodDiskCache
         slot.firstFrameRendered = false
         slot.pausedSinceElapsedMs = if (playWhenReady) 0L else android.os.SystemClock.elapsedRealtime()
-        if (isLive) {
+        // M127: Reset playback speed on live streams OR whenever tuning a different VOD title/episode
+        // on a reused ExoPlayer slot so the previous episode's 1.5x speed never leaks into the next.
+        if (isLive || isNewChannel) {
             slot.player.playbackParameters = PlaybackParameters.DEFAULT
         }
         if (slot.slotIndex == 0) {
@@ -1801,10 +1949,13 @@ class IptvPlayerPool(
                 slot.currentStreamUrl = effectiveResolved.url
             }
             val inferredFormat = inferFormatFromUrl(effectiveResolved.url, isLive)
-            val effectiveFormat = if (forcedFormat != StreamFormat.AUTO) {
-                forcedFormat
-            } else {
-                inferredFormat
+            val drmManifestFormat = DialbirdMediaSourceFactory.streamFormatFromDrmManifestType(
+                effectiveResolved.drmConfig?.manifestType,
+            )
+            val effectiveFormat = when {
+                forcedFormat != StreamFormat.AUTO -> forcedFormat
+                drmManifestFormat != null -> drmManifestFormat
+                else -> inferredFormat
             }
             val shouldUseVodDiskCache = !PlexSmbUri.isAnySmbUri(effectiveResolved.url) &&
                 !isLive && isVodReplay && !bypassVodDiskCache && !slot.isMultiViewMode &&
@@ -2032,10 +2183,13 @@ class IptvPlayerPool(
     ) {
         val isAnySmb = PlexSmbUri.isAnySmbUri(request.url)
         val inferredFormat = if (PlexSmbUri.isPlexSmbUri(request.url)) StreamFormat.PROGRESSIVE_GENERIC else inferFormatFromUrl(request.url, isLive)
-        val effectiveFormat = if (forcedFormat != StreamFormat.AUTO && !isAnySmb) {
-            forcedFormat
-        } else {
-            inferredFormat
+        val drmManifestFormat = DialbirdMediaSourceFactory.streamFormatFromDrmManifestType(
+            request.drmConfig?.manifestType,
+        )
+        val effectiveFormat = when {
+            forcedFormat != StreamFormat.AUTO && !isAnySmb -> forcedFormat
+            drmManifestFormat != null && !isAnySmb -> drmManifestFormat
+            else -> inferredFormat
         }
         slot.currentFormat = effectiveFormat
         slot.lastPlaybackRequest = request
@@ -2113,6 +2267,11 @@ class IptvPlayerPool(
         slot.player.setSeekParameters(if (isLive) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
         slot.player.prepare()
         slot.player.playWhenReady = playWhenReady
+        // M128: Arm the 8s no-first-frame watchdog for Multi-View tiles so a silently wedged HW
+        // decoder escalates to software decoding instead of spinning in STATE_BUFFERING for 10 min.
+        if (slot.isMultiViewMode && playWhenReady) {
+            scheduleTileNoFirstFrameWatchdog(slot)
+        }
     }
 
     /**
@@ -2146,6 +2305,10 @@ class IptvPlayerPool(
             )
             slot.player.setAudioAttributes(attrs, true)
             slot.player.volume = if (slot.audioConfirmed) 1f else 0f
+            // M166: If a Multi-View tile was paused by a transient audio-focus/noisy event, resume it.
+            if (slot.isMultiViewMode && slot.player.playbackState == Player.STATE_READY && !slot.player.playWhenReady) {
+                slot.player.play()
+            }
         }
     }
 

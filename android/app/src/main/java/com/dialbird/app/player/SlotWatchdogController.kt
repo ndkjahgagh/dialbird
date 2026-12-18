@@ -337,6 +337,54 @@ internal object SlotWatchdogController {
         slot.fpsCollapseDetector.reset()
     }
 
+    /** `M128`: Cancels the Multi-View no-first-frame watchdog (isolated from `onIsPlayingChanged(false)`). */
+    fun cancelTileNoFirstFrameWatchdog(mainHandler: Handler, slot: IptvPlayerPool.ManagedSlot) {
+        slot.tileNoFrameRunnable?.let { mainHandler.removeCallbacks(it) }
+        slot.tileNoFrameRunnable = null
+    }
+
+    /**
+     * `M128`: One-shot watchdog for Multi-View tiles stuck in `STATE_BUFFERING` with buffered
+     * video data and no rendered first frame (e.g., a silently wedged HW decoder after `prepare()`
+     * or `rebindTileOutput()`), escalating to software decoding instead of spinning for 10 minutes.
+     */
+    fun scheduleTileNoFirstFrameWatchdog(
+        context: Context,
+        mainHandler: Handler,
+        slot: IptvPlayerPool.ManagedSlot,
+        isPoolReleased: () -> Boolean,
+        isSlotCurrent: (Int, IptvPlayerPool.ManagedSlot) -> Boolean,
+        onEscalateTileToSoftwareDecoder: (IptvPlayerPool.ManagedSlot) -> Boolean,
+        onStopStreamPreserveItems: (IptvPlayerPool.ManagedSlot) -> Unit,
+        onStreamUnavailable: (Int, PlaybackErrorCode, String) -> Unit,
+        timeoutMs: Long = 8_000L,
+    ) {
+        if (!slot.isMultiViewMode || slot.released) return
+        slot.tileNoFrameRunnable?.let { mainHandler.removeCallbacks(it) }
+        val index = slot.slotIndex
+        val gen = slot.prepGen
+        val check = Runnable {
+            slot.tileNoFrameRunnable = null
+            if (isPoolReleased() || !isSlotCurrent(index, slot) || slot.released || slot.prepGen != gen) return@Runnable
+            val player = slot.player
+            if (!player.playWhenReady ||
+                player.playbackState != Player.STATE_BUFFERING ||
+                slot.firstFrameRendered ||
+                !player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) ||
+                player.totalBufferedDuration < 1_000L
+            ) {
+                return@Runnable
+            }
+            if (!onEscalateTileToSoftwareDecoder(slot)) {
+                val message = AppLocaleContext.wrap(context).getString(R.string.err_channel_could_not_play)
+                onStopStreamPreserveItems(slot)
+                onStreamUnavailable(index, PlaybackErrorCode.UNAVAILABLE, message)
+            }
+        }
+        slot.tileNoFrameRunnable = check
+        mainHandler.postDelayed(check, timeoutMs)
+    }
+
     fun scheduleBlackScreenWatchdog(
         mainHandler: Handler,
         slot: IptvPlayerPool.ManagedSlot,
@@ -507,6 +555,16 @@ internal object SlotWatchdogController {
                             isSlotCurrent = isSlotCurrent,
                             isBackgroundAudioOnly = isBackgroundAudioOnly,
                             onVideoStall = onVideoStall,
+                            onEscalateTileToSoftwareDecoder = onEscalateTileToSoftwareDecoder,
+                            onStopStreamPreserveItems = onStopStreamPreserveItems,
+                            onStreamUnavailable = onStreamUnavailable,
+                        )
+                        scheduleTileNoFirstFrameWatchdog(
+                            context = context,
+                            mainHandler = mainHandler,
+                            slot = it,
+                            isPoolReleased = isPoolReleased,
+                            isSlotCurrent = isSlotCurrent,
                             onEscalateTileToSoftwareDecoder = onEscalateTileToSoftwareDecoder,
                             onStopStreamPreserveItems = onStopStreamPreserveItems,
                             onStreamUnavailable = onStreamUnavailable,

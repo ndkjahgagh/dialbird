@@ -422,6 +422,13 @@ internal object DialbirdMediaSourceFactory {
         return (jarPairs + extra).joinToString("; ")
     }
 
+    /** `M123`: Maps `#KODIPROP:inputstream.adaptive.manifest_type` tokens to [StreamFormat]. */
+    fun streamFormatFromDrmManifestType(manifestType: String?): StreamFormat? = when (manifestType?.trim()?.lowercase(Locale.US)) {
+        "mpd", "dash", "mpeg-dash" -> StreamFormat.DASH
+        "hls", "m3u8" -> StreamFormat.HLS
+        else -> null
+    }
+
     fun inferFormatFromUrl(url: String, isLive: Boolean): StreamFormat {
         val path = url.substringBefore('?').lowercase(Locale.US)
         return when {
@@ -674,12 +681,36 @@ internal object DialbirdMediaSourceFactory {
                 factory
             }
         val baseMediaSource: MediaSource = if (inlineClearKeyDrmManager != null) {
+            // M123: Honor effectiveFormat in the inline ClearKey branch instead of letting
+            // DefaultMediaSourceFactory re-infer progressive from an extensionless DASH/HLS URL.
             val drmSessionManager = inlineClearKeyDrmManager
-            DefaultMediaSourceFactory(dsFactory)
-                .setSubtitleParserFactory(subtitleParserFactory)
-                .setDrmSessionManagerProvider { drmSessionManager }
-                .setLoadErrorHandlingPolicy(failFastHlsPolicy)
-                .createMediaSource(mediaItem)
+            when (effectiveFormat) {
+                StreamFormat.DASH -> {
+                    val dashFactory = DashMediaSource.Factory(dsFactory)
+                        .setLoadErrorHandlingPolicy(failFastHlsPolicy)
+                        .setDrmSessionManagerProvider { drmSessionManager }
+                    wrapHdrCompatIfNeeded(dashFactory).createMediaSource(mediaItem)
+                }
+                StreamFormat.HLS -> {
+                    val allowChunkless = shouldAllowHlsChunklessPreparation(
+                        isMultiView = slot.isMultiViewMode,
+                        hasSeenDiscontinuityStall = slot.hlsDiscontinuityStallSeen,
+                    )
+                    val hlsFactory = HlsMediaSource.Factory(dsFactory)
+                        .setExtractorFactory(DefaultHlsExtractorFactory(tsPayloadFlags, true))
+                        .setAllowChunklessPreparation(allowChunkless)
+                        .setLoadErrorHandlingPolicy(failFastHlsPolicy)
+                        .setDrmSessionManagerProvider { drmSessionManager }
+                    wrapHdrCompatIfNeeded(hlsFactory).createMediaSource(mediaItem)
+                }
+                else -> {
+                    DefaultMediaSourceFactory(dsFactory)
+                        .setSubtitleParserFactory(subtitleParserFactory)
+                        .setDrmSessionManagerProvider { drmSessionManager }
+                        .setLoadErrorHandlingPolicy(failFastHlsPolicy)
+                        .createMediaSource(mediaItem)
+                }
+            }
         } else {
             when (effectiveFormat) {
                 StreamFormat.HLS -> {

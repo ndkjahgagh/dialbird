@@ -133,6 +133,7 @@ object M3uStreamParser : M3uStreamParserBase() {
         var cookie: String = ""
         var drmLicenseType: String = ""
         var drmLicenseKey: String = ""
+        var drmManifestType: String = ""
 
         fun resetHeadersOnly() {
             extGrp = ""
@@ -141,6 +142,7 @@ object M3uStreamParser : M3uStreamParserBase() {
             cookie = ""
             drmLicenseType = ""
             drmLicenseKey = ""
+            drmManifestType = ""
         }
 
         fun resetAll() {
@@ -177,6 +179,7 @@ object M3uStreamParser : M3uStreamParserBase() {
                     when (key) {
                         "inputstream.adaptive.license_type" -> drmLicenseType = value
                         "inputstream.adaptive.license_key" -> drmLicenseKey = value
+                        "inputstream.adaptive.manifest_type" -> drmManifestType = value
                     }
                 }
                 return true
@@ -691,6 +694,7 @@ object M3uStreamParser : M3uStreamParserBase() {
                     ?: playlistCatchupCorrectionMinutes
                 val rawDrmType = pending.drmLicenseType
                 val rawDrmKey = pending.drmLicenseKey
+                val rawDrmManifestType = pending.drmManifestType
 
                 pending.resetAll()
 
@@ -771,7 +775,11 @@ object M3uStreamParser : M3uStreamParserBase() {
                     ""
                 }
                 val drmScheme = parseKodiDrmScheme(rawDrmType)
-                val drmLicenseRef = sanitizeKodiDrmLicenseKey(drmScheme, rawDrmKey, ::isAllowedUrl)
+                val sanitizedDrmLicense = sanitizeKodiDrmLicenseKey(drmScheme, rawDrmKey, ::isAllowedUrl)
+                val drmLicenseRef = com.dialbird.app.data.config.DrmConfigResolver.encodeLicenseRefWithManifestType(
+                    licenseRef = sanitizedDrmLicense,
+                    manifestType = rawDrmManifestType,
+                )
                 if (collectEntryExtensions && entryExtensionsByStreamRef != null) {
                     val mediaCue = classifyMultilingualMediaCue(rawGrpFull, title, rawUrl)
                     if (declaredRadio || tvgShiftMinutes != 0 ||

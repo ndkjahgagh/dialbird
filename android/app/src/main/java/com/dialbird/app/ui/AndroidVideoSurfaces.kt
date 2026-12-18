@@ -667,7 +667,13 @@ fun AndroidPlatformVideoSurface(
         }
     }
     LaunchedEffect(useLibassForAss, assController, player, assIsPlaying, assTriggerEpoch, assRenderRevision, assBrightnessPercent) {
-        if (!useLibassForAss || player == null || !player.isSafeToTouch(isSlotReleased()) || !assController.isTrackLoaded) {
+        if (!useLibassForAss || !assController.isTrackLoaded) {
+            // M165: Clear any previously painted ASS frame immediately when subtitles are turned
+            // off or switched to a non-ASS track, even while playback is paused.
+            assController.clearIfStale()
+            return@LaunchedEffect
+        }
+        if (player == null || !player.isSafeToTouch(isSlotReleased())) {
             return@LaunchedEffect
         }
         suspend fun renderCurrentAssFrame() {

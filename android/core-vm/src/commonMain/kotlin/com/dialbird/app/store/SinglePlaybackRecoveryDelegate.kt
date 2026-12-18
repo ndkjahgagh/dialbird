@@ -1311,7 +1311,14 @@ internal class SinglePlaybackRecoveryDelegate(
 
         when (disp) {
             PlaybackEventDisposition.RETRY_ALTERNATE_FORMAT_ZERO_PENALTY -> {
-                val altFmt = state.format.alternateLiveFormat()
+                // M123: For DRM live channels without an explicit manifest_type, try DASH on format flip.
+                val isDrmChannel = curTarget is ActivePlaybackTarget.LiveChannel &&
+                    curTarget.channel.drmScheme.isNotBlank()
+                val altFmt = if (isDrmChannel && state.format != StreamFormat.DASH) {
+                    StreamFormat.DASH
+                } else {
+                    state.format.alternateLiveFormat()
+                }
                 val altUrl = if (curTarget is ActivePlaybackTarget.LiveChannel) {
                     StreamUrlResolver.alternateXtreamLiveUrl(state.currentStreamUrl)
                 } else null
