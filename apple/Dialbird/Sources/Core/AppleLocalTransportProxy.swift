@@ -282,7 +282,7 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         }
     }
 
-    private struct HopProgress {
+    fileprivate struct HopProgress {
         var stillSameOrigin: Bool = true
         var leftLanZone: Bool = false
         var redirectCount: Int = 0

@@ -506,7 +506,7 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
         }
     }
 
-    private static let maxArtworkBytes = 16 * 1024 * 1024
+    private static var maxArtworkBytes: Int { 16 * 1024 * 1024 }
 
     private func loadImageIfNeeded(taskKey: String, expectedEpoch: UInt64) async {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
