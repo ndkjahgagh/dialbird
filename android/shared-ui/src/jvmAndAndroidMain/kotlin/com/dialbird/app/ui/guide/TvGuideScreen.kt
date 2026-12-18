@@ -593,11 +593,12 @@ fun TvGuideScreen(
         }
     }
 
-    LaunchedEffect(state.guideSearchQuery, state.guideSearchRequestSeq) {
-        if ((state.guideSearchQuery.isNotBlank() || state.guideSearchRequestSeq > 0L) &&
+    LaunchedEffect(state.guideSearchQuery, state.guideSearchRequestSeq, state.guideSearchConsumedSeq) {
+        if ((state.guideSearchQuery.isNotBlank() || state.guideSearchRequestSeq > state.guideSearchConsumedSeq) &&
             !state.effectiveParentRules.restricted
         ) {
             showGuideSearch = true
+            viewModel.consumeGuideSearchRequest()
         }
     }
 

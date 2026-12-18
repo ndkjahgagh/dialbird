@@ -531,6 +531,9 @@ class DialbirdStore(
         store = this,
         initialSeedBootstrapGateComplete = runCustomSeedBootstrap == null,
     )
+    // H37: Defer cold-start Plex deep links until startup profile & Plex state hydration complete.
+    @kotlin.concurrent.Volatile
+    internal var startupStateHydrated: Boolean = !autoStartStartupLoads
     val isHostForeground: Boolean get() = hostLifecycle.isHostForeground
     val isBackgroundInitActive: Boolean get() = jobs.isActive(HostLifecycleCoordinator.JOB_BACKGROUND_INIT)
 
@@ -1611,6 +1614,7 @@ class DialbirdStore(
             }
         }
         jobs.launchKeyed(parentScope, HostLifecycleCoordinator.JOB_BACKGROUND_INIT, ioDispatcher) {
+            try {
             if (!skipCustomSeed && runCustomSeedBootstrap != null) {
                 val seedOutcome = runCustomSeedBootstrap.invoke()
                 if (seedOutcome.state == CustomSeedBootstrapState.FAILED) {
@@ -1669,14 +1673,27 @@ class DialbirdStore(
             val prevColdProfile = uiStateHolder.value.activeProfile
             runSuspendCatching { profileController.initialize() }
             val resolvedColdProfile = uiStateHolder.value.activeProfile
+            // H35: Probe Room once after profile initialization so a broken/disk-full DB never crashes
+            // the background init coroutine or Room Flow collectors on every launch.
+            val dbReachable = runSuspendCatching {
+                db.userProfileDao().getAll()
+                true
+            }.getOrDefault(false)
+            if (!dbReachable) {
+                runSuspendCatching { reloadUxAndProfilePrefs(resolvedColdProfile.id) }
+                withContext(mainImmediate) {
+                    showToast(str(VmStringKey.ERR_DATABASE_INTEGRITY_WARNING, "Database unavailable (check device storage)"))
+                }
+                return@launchKeyed
+            }
             if (resolvedColdProfile != prevColdProfile) {
-                catalogProjection.reloadProfileScopedState(resolvedColdProfile.id)
-                reloadUxAndProfilePrefs(resolvedColdProfile.id)
+                runSuspendCatching { catalogProjection.reloadProfileScopedState(resolvedColdProfile.id) }
+                runSuspendCatching { reloadUxAndProfilePrefs(resolvedColdProfile.id) }
                 if (uiStateHolder.value.enabledModules.plex && !uiStateHolder.value.isProfileSelectionRequired) {
-                    plexController.onAppProfileSwitched(resolvedColdProfile)
+                    runSuspendCatching { plexController.onAppProfileSwitched(resolvedColdProfile) }
                 }
             } else {
-                reloadUxAndProfilePrefs(resolvedColdProfile.id)
+                runSuspendCatching { reloadUxAndProfilePrefs(resolvedColdProfile.id) }
             }
             uxPersonalization.warmCaptionOffsetsOnIo()
             if (uiStateHolder.value.enabledModules.iptvLive) {
@@ -1808,6 +1825,9 @@ class DialbirdStore(
                 if (recoveredKeystore) {
                     showToast(str(VmStringKey.ERR_KEYSTORE_RECOVERED))
                 }
+                // H37: Startup profile & Plex state are now hydrated; release any held cold-start Plex deep link.
+                startupStateHydrated = true
+                deepLinks.maybeExecutePendingDeepLink()
             }
             if (effectiveModules.effectiveDvr && smbCfg.isConfigured && uiStateHolder.value.smbDvr.enabled) {
                 dvr.syncSharedNasDvrLibrary(silent = true)
@@ -1840,6 +1860,21 @@ class DialbirdStore(
             if (dbCheck != null && !dbCheck.ok) {
                 withContext(mainImmediate) {
                     showToast(str(VmStringKey.ERR_DATABASE_INTEGRITY_WARNING, dbCheck.messages.firstOrNull().orEmpty()))
+                }
+            }
+            } finally {
+                withContext(mainImmediate) {
+                    if (!hostLifecycle.hasCompletedSeedBootstrapGate) {
+                        hostLifecycle.hasCompletedSeedBootstrapGate = true
+                        if (hostLifecycle.deferredForegroundStartPending && hostLifecycle.isHostForeground) {
+                            hostLifecycle.deferredForegroundStartPending = false
+                            hostLifecycle.onForegroundStart()
+                        }
+                    }
+                    if (!startupStateHydrated) {
+                        startupStateHydrated = true
+                        deepLinks.maybeExecutePendingDeepLink()
+                    }
                 }
             }
         }
@@ -2200,6 +2235,14 @@ class DialbirdStore(
     fun clearGuideSearchQuery() {
         if (uiStateHolder.value.guideSearchQuery.isNotEmpty()) {
             uiStateHolder.update { it.copy(guideSearchQuery = "") }
+        }
+    }
+
+    /** H58: Marks the current guide-search open request as consumed so re-entering Guide does not reopen the modal. */
+    fun consumeGuideSearchRequest() {
+        val st = uiStateHolder.value
+        if (st.guideSearchConsumedSeq < st.guideSearchRequestSeq) {
+            uiStateHolder.update { it.copy(guideSearchConsumedSeq = it.guideSearchRequestSeq) }
         }
     }
 

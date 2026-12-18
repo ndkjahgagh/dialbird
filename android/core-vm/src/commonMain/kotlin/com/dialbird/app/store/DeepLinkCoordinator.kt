@@ -73,6 +73,7 @@ internal class DeepLinkCoordinator(
     var pendingDeepLink: PendingDeepLink? = null
     /** AND-1: the pending deep link waited behind the mandatory (D-17) profile picker; its age restarts once released. */
     var deepLinkHeldByProfilePicker: Boolean = false
+    var deepLinkHeldByStartupHydration: Boolean = false
 
     fun handleReminderDeepLink(reminderId: String, channelId: String, gameId: String = "") {
         store.reminders.acknowledgeFromDeepLink(reminderId)
@@ -166,9 +167,10 @@ internal class DeepLinkCoordinator(
             deepLinkHeldByProfilePicker = true
             return false
         }
-        // AND-1: the 15 s freshness window must not count the time spent picking a profile and typing its PIN.
-        val pending = if (deepLinkHeldByProfilePicker) {
+        // AND-1 / H37: the 15 s freshness window must not count time spent picking a profile or awaiting cold-start hydration.
+        val pending = if (deepLinkHeldByProfilePicker || (deepLinkHeldByStartupHydration && store.startupStateHydrated)) {
             deepLinkHeldByProfilePicker = false
+            if (store.startupStateHydrated) deepLinkHeldByStartupHydration = false
             queued.withCreatedAt(store.storePlatform.elapsedRealtimeMs()).also { pendingDeepLink = it }
         } else {
             queued
@@ -296,6 +298,11 @@ internal class DeepLinkCoordinator(
                 return true
             }
             is PendingDeepLink.Plex -> {
+                // H37: Hold cold-start Plex deep links until profile & Plex state hydration complete.
+                if (!store.startupStateHydrated) {
+                    deepLinkHeldByStartupHydration = true
+                    return false
+                }
                 if (!st.enabledModules.plex || st.plex.homeSessionLocked || (effectiveRules.restricted && effectiveRules.lockReplays)) {
                     pendingDeepLink = null
                     store.selectSection(NavSection.SETTINGS)

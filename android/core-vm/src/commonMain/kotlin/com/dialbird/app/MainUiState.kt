@@ -653,6 +653,7 @@ data class MainUiState(
     val directorySearchQuery: String = "",
     val guideSearchQuery: String = "",
     val guideSearchRequestSeq: Long = 0L,
+    val guideSearchConsumedSeq: Long = 0L,
     val directoryFavoritesOnly: Boolean = false,
     val ftsSearchChannelIds: Set<String>? = null,
     val epgSearchResults: List<EpgSearchResult> = emptyList(),

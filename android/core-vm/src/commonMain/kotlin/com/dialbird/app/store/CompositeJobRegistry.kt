@@ -2,6 +2,7 @@ package com.dialbird.app.store
 
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -21,6 +22,14 @@ internal class CompositeJobRegistry {
     private val keyed = HashMap<String, Job>()
     private val tracked = LinkedHashSet<Job>()
     private var cleared = false
+
+    // H35: Prevent uncaught exceptions in background store jobs on SupervisorJob scopes from terminating the process.
+    private val defaultExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        println("DialbirdStore background coroutine error: ${throwable::class.simpleName}: ${throwable.message}")
+    }
+
+    private fun withDefaultHandler(context: CoroutineContext): CoroutineContext =
+        if (context[CoroutineExceptionHandler] == null) defaultExceptionHandler + context else context
 
     fun get(key: String): Job? = synchronized(lock) { keyed[key] }
 
@@ -59,7 +68,7 @@ internal class CompositeJobRegistry {
         context: CoroutineContext = EmptyCoroutineContext,
         block: suspend CoroutineScope.() -> Unit,
     ): Job {
-        val job = scope.launch(context = context, start = CoroutineStart.LAZY, block = block)
+        val job = scope.launch(context = withDefaultHandler(context), start = CoroutineStart.LAZY, block = block)
         replace(key, job)
         if (!isCleared()) {
             job.start()
@@ -96,7 +105,7 @@ internal class CompositeJobRegistry {
         context: CoroutineContext = EmptyCoroutineContext,
         block: suspend CoroutineScope.() -> Unit,
     ): Job {
-        val job = scope.launch(context = context, start = CoroutineStart.LAZY, block = block)
+        val job = scope.launch(context = withDefaultHandler(context), start = CoroutineStart.LAZY, block = block)
         track(job)
         if (!isCleared()) {
             job.start()
