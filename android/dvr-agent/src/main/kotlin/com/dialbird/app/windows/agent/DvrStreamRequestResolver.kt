@@ -52,7 +52,11 @@ internal class DvrStreamRequestResolver(
         enabled.firstOrNull { it.title.trim().equals(title, ignoreCase = true) }?.let { return it }
         val normTarget = normalizeChannelTitle(title)
         if (normTarget.isNotEmpty()) {
-            enabled.firstOrNull { normalizeChannelTitle(it.title) == normTarget }?.let { return it }
+            val fuzzy = enabled.filter { normalizeChannelTitle(it.title) == normTarget }
+            // M99: Accept fuzzy match only when unambiguous (all matches represent one canonical channel).
+            if (fuzzy.isNotEmpty() && fuzzy.distinctBy { it.canonicalKey.ifBlank { it.channelId } }.size == 1) {
+                return fuzzy.first()
+            }
         }
         return null
     }
@@ -263,9 +267,10 @@ internal class DvrStreamRequestResolver(
     }
 
     companion object {
-        private val NON_ALNUM_RE = Regex("[^a-z0-9]+")
+        // M99: Unicode-aware normalizer preserving non-Latin letters and '+' (e.g. 'Россия 1', 'Canal+').
+        private val NON_ALNUM_RE = Regex("[^\\p{L}\\p{N}+]+")
 
-        private fun normalizeChannelTitle(raw: String): String =
+        internal fun normalizeChannelTitle(raw: String): String =
             raw.trim().lowercase(Locale.ROOT).replace(NON_ALNUM_RE, " ").trim()
     }
 }

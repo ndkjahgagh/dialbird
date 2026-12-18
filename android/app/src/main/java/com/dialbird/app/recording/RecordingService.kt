@@ -14,8 +14,10 @@ import androidx.core.app.NotificationCompat
 import com.dialbird.app.CustomSeedApplier
 import com.dialbird.app.MainActivity
 import com.dialbird.app.R
+import com.dialbird.app.data.config.AndroidSharedPreferencesStore
 import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.ingest.PublicDohResolver
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.i18n.AppLocaleContext
@@ -241,8 +243,21 @@ class RecordingService : Service() {
         var smbTargetIdSnapshot: String? = null
         var wake: PowerManager.WakeLock? = null
         try {
+            // M167: Acquire provisional wakelock immediately at the top of runRecording and hand off
+            // from RecordingScheduler's bridging wakelock before any IO or DB work runs.
+            wake = runCatching {
+                getSystemService(PowerManager::class.java)
+                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Dialbird:Recording")
+                    ?.apply {
+                        setReferenceCounted(false)
+                        acquire(60_000L)
+                    }
+            }.getOrNull()
+            RecordingScheduler.releaseStartBridgeWakeLock()
             withContext(Dispatchers.IO) {
-                StreamUrlResolver.hydrateStrictHttpsPref(this@RecordingService)
+                val prefStore = AndroidSharedPreferencesStore(getSharedPreferences("dialbird_prefs", MODE_PRIVATE))
+                StreamUrlResolver.hydrateStrictHttpsPref(prefStore)
+                PublicDohResolver.hydrateFromPrefs(prefStore)
                 cachedParentalRestricted = runSuspendCatching { externalPolicy().mutationRestricted }.getOrDefault(true)
             }
             val item = dao.find(id) ?: return
@@ -276,8 +291,19 @@ class RecordingService : Service() {
                 detailCode = RecordingDetailCodes.MISSED_WINDOW
                 throw CaptureError(locStr(R.string.recordings_detail_missed_window), RecordingDetailCodes.MISSED_WINDOW)
             }
-            wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Dialbird:Recording")
-            wake.acquire(computeWakeLockTimeoutMs(remaining))
+            val fullWakeTimeoutMs = computeWakeLockTimeoutMs(remaining)
+            if (wake != null) {
+                runCatching { wake.acquire(fullWakeTimeoutMs) }
+            } else {
+                wake = runCatching {
+                    getSystemService(PowerManager::class.java)
+                        ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Dialbird:Recording")
+                        ?.apply {
+                            setReferenceCounted(false)
+                            acquire(fullWakeTimeoutMs)
+                        }
+                }.getOrNull()
+            }
             getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification())
             task.deadline = scope.launch { delay(remaining); task.stopNetwork() }
             withContext(Dispatchers.IO) {

@@ -442,14 +442,19 @@ class LiveCapture(
                         (failure !is CaptureError ||
                             (failure.detailCode != RecordingDetailCodes.NO_SPACE &&
                                 failure.detailCode != RecordingDetailCodes.PROTECTED_STREAM))
+                    if (!canFailover) throw failure
                     if (!transient(failure)) {
-                        if (canFailover && trySwitchToBackupFeed()) {
+                        if (trySwitchToBackupFeed()) {
                             failures = 0
                             continue
                         }
-                        throw failure
+                        // H15: Keep fail-fast when no media has been written (unusable channel / initial 4xx).
+                        // Once media is written, retry non-transient provider hiccups (401/403/509/520-524/HTML 200)
+                        // within the outage budget so a brief reconnect glitch does not forfeit the rest of the window.
+                        if (totalBytesWritten == 0L) {
+                            throw failure
+                        }
                     }
-                    if (!canFailover) throw failure
                 }
                 if (!running()) break
                 missedSegments = true
@@ -811,14 +816,24 @@ class LiveCapture(
                         if (trySwitchToBackupFeed()) {
                             return HlsCaptureOutcome.FAILED_OVER
                         }
-                        throw e
+                        if (totalBytesWritten == 0L) {
+                            throw e
+                        }
+                        missedSegments = true
+                        return HlsCaptureOutcome.REOPEN_ORIGIN
                     }
                     if (!transient(e) && derivedTrackUrl) {
                         if (trySwitchToBackupFeed()) return HlsCaptureOutcome.FAILED_OVER
                         // A fresh master can renew a signed child URL. Bound refreshes per failing track.
                         missedSegments = true
                         val retries = hlsChildRefreshRetries[track.id] ?: 0
-                        if (retries >= 2) return HlsCaptureOutcome.FAILOVER_EXHAUSTED
+                        if (retries >= 2) {
+                            if (totalBytesWritten > 0L && withinOutageBudget()) {
+                                hlsChildRefreshRetries[track.id] = 0
+                                return HlsCaptureOutcome.REOPEN_ORIGIN
+                            }
+                            return HlsCaptureOutcome.FAILOVER_EXHAUSTED
+                        }
                         hlsChildRefreshRetries[track.id] = retries + 1
                         backoff(retries)
                         return HlsCaptureOutcome.REFRESH_MASTER_AFTER_CHILD_FAILURE

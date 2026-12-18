@@ -1133,7 +1133,11 @@ internal class CompanionScheduleHandler(
             enabled.firstOrNull { it.title.trim().equals(title, ignoreCase = true) }?.let { return it }
             val norm = normalizeTitle(title)
             if (norm.isNotEmpty()) {
-                enabled.firstOrNull { normalizeTitle(it.title) == norm }?.let { return it }
+                val fuzzy = enabled.filter { normalizeTitle(it.title) == norm }
+                // M99: Reject ambiguous fuzzy matches so a schedule never silently binds to the wrong channel.
+                if (fuzzy.isNotEmpty() && fuzzy.distinctBy { it.canonicalKey.ifBlank { it.channelId } }.size == 1) {
+                    return fuzzy.first()
+                }
             }
         }
         return null
@@ -1500,9 +1504,7 @@ internal class CompanionScheduleHandler(
         private val ACTIVE_OR_PENDING_STATUSES = setOf(Recording.ACTIVE, Recording.SCHEDULED, Recording.DELETING)
         private val PROTECTED_SAVED_STATUSES = setOf(Recording.COMPLETE, Recording.PARTIAL)
         private val NON_REPLACEABLE_STATUSES = ACTIVE_OR_PENDING_STATUSES + PROTECTED_SAVED_STATUSES
-        private val NON_ALNUM_RE = Regex("[^a-z0-9]+")
-
         private fun normalizeTitle(raw: String): String =
-            raw.trim().lowercase(Locale.ROOT).replace(NON_ALNUM_RE, " ").trim()
+            DvrStreamRequestResolver.normalizeChannelTitle(raw)
     }
 }

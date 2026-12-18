@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.dialbird.app.R
@@ -848,6 +849,38 @@ object RecordingScheduler {
         }
     }
 
+    private val startBridgeLock = Any()
+    @Volatile
+    private var startBridgeWakeLock: PowerManager.WakeLock? = null
+
+    /**
+     * M167: Reference-counted bridging wakelock covering the gap between [RecordingAlarmReceiver]
+     * finishing its broadcast (`pending.finish()`) and [RecordingService.runRecording] acquiring its own lock.
+     */
+    internal fun acquireStartBridgeWakeLock(context: Context) {
+        synchronized(startBridgeLock) {
+            runCatching {
+                val wl = startBridgeWakeLock ?: context.applicationContext
+                    .getSystemService(PowerManager::class.java)
+                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Dialbird:RecordingStart")
+                    ?.apply { setReferenceCounted(true) }
+                    ?.also { startBridgeWakeLock = it }
+                wl?.acquire(60_000L)
+            }
+        }
+    }
+
+    internal fun releaseStartBridgeWakeLock() {
+        synchronized(startBridgeLock) {
+            runCatching {
+                val wl = startBridgeWakeLock
+                if (wl != null && wl.isHeld) {
+                    wl.release()
+                }
+            }
+        }
+    }
+
     suspend fun startDue(context: Context, id: String, fromBootRecovery: Boolean = false) {
         if (!isDvrModuleEnabled(context)) {
             cancelAlarmForRecording(context, id)
@@ -856,9 +889,11 @@ object RecordingScheduler {
         val intent = service(context, START, id).apply {
             if (fromBootRecovery) putExtra(EXTRA_BOOT_RECOVERY, true)
         }
+        acquireStartBridgeWakeLock(context)
         try {
             ContextCompat.startForegroundService(context, intent)
         } catch (_: RuntimeException) {
+            releaseStartBridgeWakeLock()
             if (fromBootRecovery) {
                 markAfterBootAndWaitForForeground(context, id)
             } else {

@@ -355,6 +355,61 @@ class LiveCaptureFailoverTest {
         assertEquals(CaptureMessageKey.NO_MEDIA, resolvedKey)
     }
 
+    @Test
+    fun h15_midRecordingNonTransientHiccupRetriesWithinOutageBudgetWhileZeroByteStillFailsFast() {
+        val validTs = ByteArray(188 * 4).also { buf ->
+            for (i in 0 until 4) buf[i * 188] = 0x47
+        }
+        // 1. Mid-recording 403 after valid TS media retries within outage budget and recovers.
+        val clock = VirtualClock()
+        val dir = scratch.newFolder()
+        var attempts = 0
+        val capture = clock.attach(
+            LiveCapture(
+                dir = dir,
+                request = request("primary"),
+                endMs = clock.wallMs + 30_000L,
+                client = fakeClient { _, _ ->
+                    attempts++
+                    when (attempts) {
+                        1 -> 200 to validTs
+                        2 -> 403 to "Forbidden".encodeToByteArray()
+                        3 -> 200 to validTs
+                        else -> {
+                            clock.wallMs += 40_000L
+                            clock.elapsedMs += 40_000L
+                            200 to validTs
+                        }
+                    }
+                },
+                reconnectOutageBudgetMs = 60_000L,
+            ),
+        )
+        val detail = capture.run()
+        assertTrue("Expected partial detail after mid-recording hiccup, got '$detail'", detail.isNotBlank())
+        assertTrue("Expected >= 3 attempts across 403 hiccup, got $attempts", attempts >= 3)
+        assertTrue(dir.resolve("stream.ts").length() >= validTs.size)
+
+        // 2. Zero-byte capture receiving HTTP 403 on first attempt still fails fast.
+        val zeroClock = VirtualClock()
+        var zeroAttempts = 0
+        val zeroCapture = zeroClock.attach(
+            LiveCapture(
+                dir = scratch.newFolder(),
+                request = request("primary"),
+                endMs = zeroClock.wallMs + 30_000L,
+                client = fakeClient { _, _ ->
+                    zeroAttempts++
+                    403 to "Forbidden".encodeToByteArray()
+                },
+                reconnectOutageBudgetMs = 60_000L,
+            ),
+        )
+        val failErr = assertFailsWith<CaptureError> { zeroCapture.run() }
+        assertEquals(RecordingDetailCodes.STREAM_ERROR, failErr.detailCode)
+        assertEquals(1, zeroAttempts)
+    }
+
     private fun request(host: String, path: String = "recording.ts") =
         ResolvedPlaybackRequest("https://$host.example.invalid/$path", "Dialbird test")
 

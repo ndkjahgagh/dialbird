@@ -592,4 +592,84 @@ class V354DvrAgentHardeningAndOptTest {
             com.dialbird.app.data.ingest.PublicDohResolver.configure(enabled = false, providerId = "cloudflare")
         }
     }
+
+    @Test
+    fun m99_unicodeTitleNormalizationAndAmbiguityGuard() = runBlocking {
+        assertFalse(
+            DvrStreamRequestResolver.normalizeChannelTitle("Россия 1") ==
+                DvrStreamRequestResolver.normalizeChannelTitle("Беларусь 1"),
+        )
+        assertFalse(
+            DvrStreamRequestResolver.normalizeChannelTitle("Canal+") ==
+                DvrStreamRequestResolver.normalizeChannelTitle("Canal"),
+        )
+
+        val tempDir = Files.createTempDirectory("dialbird-m99-test-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
+        try {
+            db.playlistSourceDao().upsert(
+                PlaylistSourceEntity(
+                    id = "src-1",
+                    name = "Provider 1",
+                    sourceType = SourceType.M3U_PLAYLIST.name,
+                    classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+                    enabled = true,
+                ),
+            )
+            db.channelDao().insertBatch(
+                listOf(
+                    ChannelEntity(
+                        channelId = "ch-amb-1",
+                        sourceId = "src-1",
+                        streamRef = "http://203.0.113.10/1.ts",
+                        canonicalKey = "canon-a",
+                        title = "Sport-1!",
+                    ),
+                    ChannelEntity(
+                        channelId = "ch-amb-2",
+                        sourceId = "src-1",
+                        streamRef = "http://203.0.113.10/2.ts",
+                        canonicalKey = "canon-b",
+                        title = "Sport 1?",
+                    ),
+                    ChannelEntity(
+                        channelId = "ch-dup-1",
+                        sourceId = "src-1",
+                        streamRef = "http://203.0.113.10/3.ts",
+                        canonicalKey = "canon-same",
+                        title = "News-24!",
+                    ),
+                    ChannelEntity(
+                        channelId = "ch-dup-2",
+                        sourceId = "src-1",
+                        streamRef = "http://203.0.113.10/4.ts",
+                        canonicalKey = "canon-same",
+                        title = "News 24?",
+                    ),
+                ),
+            )
+            val ambRec = Recording(
+                id = "r-amb",
+                channelId = "missing-id",
+                sourceId = "src-1",
+                channelTitle = "Sport 1",
+                groupKey = "sports",
+                feedKey = "missing-feed",
+                title = "Game",
+                startMs = 1_000L,
+                endMs = 2_000L,
+            )
+            val resolver = DvrStreamRequestResolver(
+                paths = WindowsPlatformPaths.detect(overrideRootDir = tempDir),
+                allowLoopbackStreams = false,
+            )
+            assertEquals(null, resolver.resolveMatchedChannel(ambRec, db))
+
+            val sameCanonRec = ambRec.copy(id = "r-same", channelTitle = "News 24")
+            assertEquals("ch-dup-1", resolver.resolveMatchedChannel(sameCanonRec, db)?.channelId)
+        } finally {
+            db.close()
+            tempDir.deleteRecursively()
+        }
+    }
 }

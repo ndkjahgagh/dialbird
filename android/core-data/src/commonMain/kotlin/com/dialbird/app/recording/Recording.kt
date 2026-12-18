@@ -117,8 +117,8 @@ interface RecordingDao {
     @Query("SELECT * FROM recordings WHERE status IN ('Scheduled','Recording') AND sourceId != 'nas_shared' ORDER BY startMs ASC")
     fun observePending(): Flow<List<Recording>>
 
-    // H02: recover recordings interrupted by daemon shutdown while their broadcast window is still open.
-    @Query("SELECT * FROM recordings WHERE status = 'Partial' AND detailCode IN ('interrupted','interrupted_resumed') AND endMs > :nowMs AND sourceId != 'nas_shared'")
+    // H02/H17: recover recordings interrupted by daemon shutdown while their broadcast window is still open.
+    @Query("SELECT * FROM recordings WHERE status = 'Partial' AND detailCode IN ('INTERRUPTED','INTERRUPTED_RESUMED') AND endMs > :nowMs AND sourceId != 'nas_shared'")
     suspend fun interruptedRecoverable(nowMs: Long): List<Recording>
 
     @Query("SELECT * FROM recordings ORDER BY startMs DESC")

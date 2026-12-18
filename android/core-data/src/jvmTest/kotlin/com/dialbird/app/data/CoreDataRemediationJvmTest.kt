@@ -754,4 +754,79 @@ class CoreDataRemediationJvmTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun h17_interruptedRecoverableMatchesUppercaseDetailCodesOnly() = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-h17-test-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
+        try {
+            val now = 1_700_000_000_000L
+            db.recordingDao().insert(
+                Recording(
+                    id = "rec-int-1",
+                    channelId = "ch-1",
+                    sourceId = "src-1",
+                    channelTitle = "Ch 1",
+                    groupKey = "news",
+                    feedKey = "ch1",
+                    title = "Show 1",
+                    startMs = now - 60_000L,
+                    endMs = now + 120_000L,
+                    status = Recording.PARTIAL,
+                    detailCode = com.dialbird.app.recording.RecordingDetailCodes.INTERRUPTED,
+                ),
+            )
+            db.recordingDao().insert(
+                Recording(
+                    id = "rec-int-2",
+                    channelId = "ch-2",
+                    sourceId = "src-1",
+                    channelTitle = "Ch 2",
+                    groupKey = "news",
+                    feedKey = "ch2",
+                    title = "Show 2",
+                    startMs = now - 60_000L,
+                    endMs = now + 120_000L,
+                    status = Recording.PARTIAL,
+                    detailCode = com.dialbird.app.recording.RecordingDetailCodes.INTERRUPTED_RESUMED,
+                ),
+            )
+            db.recordingDao().insert(
+                Recording(
+                    id = "rec-failed",
+                    channelId = "ch-3",
+                    sourceId = "src-1",
+                    channelTitle = "Ch 3",
+                    groupKey = "news",
+                    feedKey = "ch3",
+                    title = "Failed Show",
+                    startMs = now - 60_000L,
+                    endMs = now + 120_000L,
+                    status = Recording.FAILED,
+                    detailCode = com.dialbird.app.recording.RecordingDetailCodes.INTERRUPTED,
+                ),
+            )
+            db.recordingDao().insert(
+                Recording(
+                    id = "rec-expired",
+                    channelId = "ch-4",
+                    sourceId = "src-1",
+                    channelTitle = "Ch 4",
+                    groupKey = "news",
+                    feedKey = "ch4",
+                    title = "Expired Show",
+                    startMs = now - 120_000L,
+                    endMs = now - 1_000L,
+                    status = Recording.PARTIAL,
+                    detailCode = com.dialbird.app.recording.RecordingDetailCodes.INTERRUPTED,
+                ),
+            )
+
+            val recoverable = db.recordingDao().interruptedRecoverable(now).map { it.id }.toSet()
+            assertEquals(setOf("rec-int-1", "rec-int-2"), recoverable)
+        } finally {
+            db.close()
+            tempDir.deleteRecursively()
+        }
+    }
 }

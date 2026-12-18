@@ -691,16 +691,18 @@ class WindowsDvrExecutor(
         val db = dbOverride ?: openDatabase()
         val prefs = WindowsPreferencesStore(paths)
         val creds = DesktopCredentialStore(DesktopPlatformPaths.detect(paths.rootDir))
-        val dueIds = ArrayList<String>()
+        val dueIds = LinkedHashSet<String>()
         val activeIds = LinkedHashSet<String>()
         val desiredSchedules = LinkedHashMap<String, Long>()
         val desiredEnds = HashMap<String, Long>()
         try {
             val now = System.currentTimeMillis()
             val dao = db.recordingDao()
-            // H02: also recover recordings interrupted by daemon shutdown while their broadcast window is still open.
+            // H02/H17: also recover recordings interrupted by daemon shutdown while their broadcast window is still open.
             for (interrupted in dao.interruptedRecoverable(now)) {
-                if (!WindowsRecordingStorage.isRecordingLockHeld(paths, interrupted.id)) {
+                if (interrupted.endMs - now > DesktopRecordingRecovery.RESUME_MIN_REMAINING_MS &&
+                    !WindowsRecordingStorage.isRecordingLockHeld(paths, interrupted.id)
+                ) {
                     val moved = dao.transitionWithCode(
                         id = interrupted.id,
                         expected = Recording.PARTIAL,
@@ -804,7 +806,7 @@ class WindowsDvrExecutor(
                 }
             }
         }
-        return dueIds
+        return dueIds.toList()
     }
 
     suspend fun findDueScheduledIds(dbOverride: DialbirdDatabase? = null): List<String> {
