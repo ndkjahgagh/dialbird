@@ -551,10 +551,18 @@ struct OnDemandView: View {
                 if items.isEmpty && (jf.isLoadingHome || jf.isLoadingItems) {
                     ProgressView().padding(40)
                 } else if items.isEmpty {
-                    Text(jf.homeError ?? model.loc("vod_no_items_found"))
-                        .font(DialbirdTheme.font(14))
-                        .foregroundStyle(theme.textMuted)
-                        .padding(40)
+                    VStack(spacing: 12) {
+                        Text(jf.homeError ?? model.loc("vod_no_items_found"))
+                            .font(DialbirdTheme.font(14))
+                            .foregroundStyle(theme.textMuted)
+                        if jf.browseHasMore && showBrowse && !jf.isLoadingItems {
+                            Button(model.loc("vod_load_more")) {
+                                model.store.loadMoreJellyfinBrowseItems()
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(40)
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], spacing: 12) {
                         ForEach(items, id: \.id) { item in

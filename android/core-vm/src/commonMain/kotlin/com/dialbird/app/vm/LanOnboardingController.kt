@@ -339,15 +339,19 @@ class LanOnboardingController(
         }
     }
 
-    private fun stopLanOnboardingIfGeneration(expectedGen: Long) {
+    internal fun stopLanOnboardingIfGeneration(expectedGen: Long) {
         if (expectedGen <= 0L) return
         scope.launch(ioDispatcher) {
             lanLifecycleMutex.withLock {
                 val endpoint = serverInstance ?: return@withLock
                 if (endpoint.currentGeneration == expectedGen) {
+                    val seqBeforeStop = lanSessionSeq.get()
                     endpoint.stopIfGeneration(expectedGen, notifyTimeout = false)
+                    // M156: LanOnboardingServer.stopLocked() increments currentGeneration to expectedGen + 1,
+                    // so re-checking currentGeneration == expectedGen after stop can never pass. Guard with
+                    // lanSessionSeq + !endpoint.isRunning inside lanLifecycleMutex instead.
                     withContext(mainImmediate) {
-                        if (endpoint.currentGeneration == expectedGen && !endpoint.isRunning) {
+                        if (lanSessionSeq.get() == seqBeforeStop && !endpoint.isRunning) {
                             ui.update { it.copy(lanSetup = LanSetupUiState()) }
                         }
                     }

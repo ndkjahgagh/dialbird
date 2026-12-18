@@ -10,6 +10,7 @@ import com.dialbird.app.LiveSearchMatchKind
 import com.dialbird.app.MainUiState
 import com.dialbird.app.SavedGuideSearch
 import com.dialbird.app.SavedGuideSearches
+import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
@@ -63,10 +64,48 @@ internal class EpgGuideCoordinator(
     private val cachedSummaryChannelSig = HashMap<String, Long>()
     private var lastReplayLoadKey: Triple<Long, Long, String>? = null
 
-    fun rebuildEpgAndSportsIndex() {
+    // P47: Cache past-window named provider events per (epgRevision, sourcesSig) so 300 s ticks
+    // query only now..now+24h instead of re-reading up to 14 days of full EPG rows every 5 minutes.
+    private val pastEventsCacheLock = SynchronizedObject()
+    private var cachedPastEventsEpgRev: Long = Long.MIN_VALUE
+    private var cachedPastEventsSourcesSig: Int = 0
+    private var cachedPastEventsReady: Boolean = false
+    private val cachedPastEventsByChannelId = HashMap<String, List<EpgProgramEntity>>()
+
+    // P50: Skip heavy CatalogIndex + sports + full EPG scan on foreground return when nothing changed.
+    private data class EpgRebuildKey(
+        val catalogRev: Long,
+        val epgRev: Long,
+        val profileId: String,
+        val parentRules: ParentRules,
+        val sourcesSig: Int,
+    )
+    private var lastCompletedRebuildKey: EpgRebuildKey? = null
+    private var lastCompletedRebuildAtMs: Long = Long.MIN_VALUE
+
+    fun rebuildEpgAndSportsIndex(fromForeground: Boolean = false) {
         val currentState = store.uiStateHolder.value
         if (!currentState.enabledModules.iptvLive) return
-        refreshGuideHealth()
+        val enabledSourcesPre = currentState.sources.filter { it.enabled }
+        val preSourcesSig = enabledSourcesPre.fold(1) { acc, s ->
+            31 * acc + (s.id.hashCode() * 31 + s.epgOffsetMinutes) * 31 + s.priority
+        }
+        val currentRebuildKey = EpgRebuildKey(
+            catalogRev = currentState.catalogRevision,
+            epgRev = SyncRepository.epgRevision.value,
+            profileId = currentState.activeProfile.id,
+            parentRules = currentState.effectiveParentRules,
+            sourcesSig = preSourcesSig,
+        )
+        val nowWallMs = store.storePlatform.currentTimeMs()
+        val isFreshForegroundReturn = fromForeground &&
+            lastCompletedRebuildKey == currentRebuildKey &&
+            (nowWallMs - lastCompletedRebuildAtMs) in 0L until FOREGROUND_REBUILD_FRESH_MS &&
+            store.sports.catalogIndex != null &&
+            currentState.epgByChannelId.isNotEmpty()
+        if (!isFreshForegroundReturn) {
+            refreshGuideHealth()
+        }
         if (currentState.tvGuideReplaysOnly) {
             val replayKey = Triple(
                 SyncRepository.epgRevision.value,
@@ -86,21 +125,23 @@ internal class EpgGuideCoordinator(
             val enabledSources = state.sources.filter { it.enabled }
             val sourcesById = enabledSources.associateBy { it.id }
             val allSourcesById = state.sources.associateBy { it.id }
-            val index = SportsChannelMatcher.CatalogIndex(
-                channels = state.allEnabledChannels,
-                sourcesById = sourcesById,
-                epgBySourceAndTvgIdLower = emptyMap(),
-                epgByTvgIdLower = emptyMap(),
-                replays = state.sportsReplays,
-                queryProgramsOnDemand = true,
-            )
-            withContext(store.mainImmediate) {
-                if (epgIndexGen.get() != expectedEpgGen ||
-                    store.uiStateHolder.value.activeProfile.id != state.activeProfile.id ||
-                    store.uiStateHolder.value.effectiveParentRules != effParent
-                ) return@withContext
-                store.sports.catalogIndex = index
-                store.sports.recomputeMatchedSports()
+            if (!isFreshForegroundReturn) {
+                val index = SportsChannelMatcher.CatalogIndex(
+                    channels = state.allEnabledChannels,
+                    sourcesById = sourcesById,
+                    epgBySourceAndTvgIdLower = emptyMap(),
+                    epgByTvgIdLower = emptyMap(),
+                    replays = state.sportsReplays,
+                    queryProgramsOnDemand = true,
+                )
+                withContext(store.mainImmediate) {
+                    if (epgIndexGen.get() != expectedEpgGen ||
+                        store.uiStateHolder.value.activeProfile.id != state.activeProfile.id ||
+                        store.uiStateHolder.value.effectiveParentRules != effParent
+                    ) return@withContext
+                    store.sports.catalogIndex = index
+                    store.sports.recomputeMatchedSports()
+                }
             }
             val prioritySummaryIds = HashSet<String>(state.favoriteChannelIds).apply {
                 state.multiView.tileChannels.forEach { add(it.channelId) }
@@ -277,29 +318,79 @@ internal class EpgGuideCoordinator(
                     }
                     publishSummarySnapshot(snapshotCachedSummaries(), now)
                     publishedInitialForRebuild = true
+                    lastCompletedRebuildKey = currentRebuildKey.copy(epgRev = revision)
+                    lastCompletedRebuildAtMs = store.storePlatform.currentTimeMs()
                 } else if (!publishedInitialForRebuild) {
-                    publishSummarySnapshot(snapshotCachedSummaries(), now)
+                    if (!isFreshForegroundReturn) {
+                        publishSummarySnapshot(snapshotCachedSummaries(), now)
+                    }
                     publishedInitialForRebuild = true
+                    lastCompletedRebuildKey = currentRebuildKey.copy(epgRev = revision)
+                    lastCompletedRebuildAtMs = store.storePlatform.currentTimeMs()
                 }
                 if (now >= nextEventRefresh) {
+                    val usePastCache = synchronized(pastEventsCacheLock) {
+                        if (cachedPastEventsEpgRev != revision || cachedPastEventsSourcesSig != sourcesSig) {
+                            cachedPastEventsByChannelId.clear()
+                            cachedPastEventsEpgRev = revision
+                            cachedPastEventsSourcesSig = sourcesSig
+                            cachedPastEventsReady = false
+                        }
+                        cachedPastEventsReady
+                    }
                     val programs = mutableMapOf<String, List<EpgProgramEntity>>()
                     for ((days, members) in sportsChannels.groupBy { if (it.hasCatchup) it.catchupDays.coerceIn(0, 14) else 0 }) {
+                        val pastCutoffSec = now - days * 86_400L
+                        val queryStartSec = if (usePastCache || days == 0) now else pastCutoffSec
                         for (chunk in members.chunked(160)) {
                             ensureActive()
-                            queryChannelPrograms(
+                            val queried = queryChannelPrograms(
                                 chunk,
-                                now - days * 86_400L,
+                                queryStartSec,
                                 now + 86_400L,
                                 sourcesByIdOverride = allSourcesById,
                                 maxSrcOffOverride = maxSrcOff,
-                            ).forEach { (channelId, rows) ->
-                                val relevant = rows.filter {
+                            )
+                            for (ch in chunk) {
+                                val channelId = ch.channelId
+                                val freshRelevant = queried[channelId].orEmpty().filter {
                                     now in it.startEpochSec until it.endEpochSec ||
                                         SmartChannelMapper.isNamedProviderEvent(it.title) ||
                                         SmartChannelMapper.isNamedProviderEvent(it.subtitle)
                                 }
-                                if (relevant.isNotEmpty()) programs[channelId] = relevant
+                                if (days == 0) {
+                                    if (freshRelevant.isNotEmpty()) programs[channelId] = freshRelevant
+                                } else {
+                                    val mergedForChannel = synchronized(pastEventsCacheLock) {
+                                        val prevCached = if (usePastCache) {
+                                            cachedPastEventsByChannelId[channelId].orEmpty()
+                                                .filter { it.endEpochSec >= pastCutoffSec }
+                                        } else {
+                                            emptyList()
+                                        }
+                                        val byKey = LinkedHashMap<Pair<Long, Long>, EpgProgramEntity>(prevCached.size + freshRelevant.size)
+                                        for (p in prevCached) byKey[p.startEpochSec to p.endEpochSec] = p
+                                        for (p in freshRelevant) byKey[p.startEpochSec to p.endEpochSec] = p
+                                        val combined = byKey.values.toList()
+                                        val toCache = combined.filter {
+                                            SmartChannelMapper.isNamedProviderEvent(it.title) ||
+                                                SmartChannelMapper.isNamedProviderEvent(it.subtitle)
+                                        }
+                                        if (toCache.isEmpty()) {
+                                            cachedPastEventsByChannelId.remove(channelId)
+                                        } else {
+                                            cachedPastEventsByChannelId[channelId] = toCache
+                                        }
+                                        combined
+                                    }
+                                    if (mergedForChannel.isNotEmpty()) programs[channelId] = mergedForChannel
+                                }
                             }
+                        }
+                    }
+                    synchronized(pastEventsCacheLock) {
+                        if (cachedPastEventsEpgRev == revision && cachedPastEventsSourcesSig == sourcesSig) {
+                            cachedPastEventsReady = true
                         }
                     }
                     val listings = ProviderEvents.discover(sportsChannels, programs, now)
@@ -798,33 +889,47 @@ internal class EpgGuideCoordinator(
         }
 
         // 2. Local Sports Hub corroboration (zero network calls; strictly filtered by visibleById / parental rules).
-        val rawTokens = trimmed.split(searchTokenSplitRe).map { it.trim() }.filter { it.isNotEmpty() }
-        val normTokens = rawTokens.map { SmartChannelMapper.normalizeProviderText(it).uppercase() }
-        for (game in state.games) {
-            if (!game.isLive || game.isCompleted) continue
-            if (!gameMatchesLiveQuery(game, rawTokens, normTokens)) continue
-            val gameLabel = game.shortTitle.ifBlank { game.title }
-            for (feed in game.feeds) {
-                if (!GameScorecardPolicy.isVerifiedLiveBroadcast(feed)) continue
-                val ch = visibleById[feed.channelId] ?: continue
-                val existing = byChannelId[ch.channelId]
-                if (existing != null) {
-                    byChannelId[ch.channelId] = existing.copy(
-                        verifiedGameLabel = existing.verifiedGameLabel.ifBlank { gameLabel },
-                        isVerifiedLiveGame = true,
-                    )
-                } else {
-                    val liveProg = EpgSelectionPolicy.selectCurrentAndNext(
-                        state.epgByChannelId[ch.channelId].orEmpty(),
-                        nowSec,
-                    ).first
-                    byChannelId[ch.channelId] = LiveNowSearchHit(
-                        channel = ch,
-                        program = liveProg,
-                        matchKind = LiveSearchMatchKind.SPORTS_VERIFIED_LIVE,
-                        verifiedGameLabel = gameLabel,
-                        isVerifiedLiveGame = true,
-                    )
+        // M79: Skip stale ESPN snapshots (>5 min old) and games outside their plausible live window so
+        // finished games with stale isLive=true are never shown as verified live.
+        val scoresStale = state.lastScoresRefreshEpochSec > 0L &&
+            (nowSec - state.lastScoresRefreshEpochSec) > LIVE_SCORES_MAX_STALE_SEC
+        if (scoresStale) {
+            if (state.enabledModules.effectiveSports) {
+                store.sports.refreshSportsData(force = false)
+            }
+        } else {
+            val rawTokens = trimmed.split(searchTokenSplitRe).map { it.trim() }.filter { it.isNotEmpty() }
+            val normTokens = rawTokens.map { SmartChannelMapper.normalizeProviderText(it).uppercase() }
+            for (game in state.games) {
+                if (!game.isLive || game.isCompleted) continue
+                if (game.startTs > 0L) {
+                    val maxEndSec = game.startTs + defaultGameDurationSec(game.league) + 3_600L
+                    if (nowSec !in (game.startTs - 900L)..maxEndSec) continue
+                }
+                if (!gameMatchesLiveQuery(game, rawTokens, normTokens)) continue
+                val gameLabel = game.shortTitle.ifBlank { game.title }
+                for (feed in game.feeds) {
+                    if (!GameScorecardPolicy.isVerifiedLiveBroadcast(feed)) continue
+                    val ch = visibleById[feed.channelId] ?: continue
+                    val existing = byChannelId[ch.channelId]
+                    if (existing != null) {
+                        byChannelId[ch.channelId] = existing.copy(
+                            verifiedGameLabel = existing.verifiedGameLabel.ifBlank { gameLabel },
+                            isVerifiedLiveGame = true,
+                        )
+                    } else {
+                        val liveProg = EpgSelectionPolicy.selectCurrentAndNext(
+                            state.epgByChannelId[ch.channelId].orEmpty(),
+                            nowSec,
+                        ).first
+                        byChannelId[ch.channelId] = LiveNowSearchHit(
+                            channel = ch,
+                            program = liveProg,
+                            matchKind = LiveSearchMatchKind.SPORTS_VERIFIED_LIVE,
+                            verifiedGameLabel = gameLabel,
+                            isVerifiedLiveGame = true,
+                        )
+                    }
                 }
             }
         }
@@ -1039,12 +1144,20 @@ internal class EpgGuideCoordinator(
         return collect(ftsQuery = null)
     }
 
-    private companion object {
-        const val MIN_EPG_REFRESH_POLL_MS = 5_000L
-        const val MIN_BOUNDARY_STEP_SEC = 5L
-        const val SUMMARY_CHUNK_SIZE = 256
-        const val MAX_REPLAY_PRELOAD_CHANNELS = 60
-        const val MAX_REPLAY_ROWS_PER_TAIL_CHANNEL = 4
-        const val MAX_REPLAY_PRELOAD_ROWS = 20_000
+    companion object {
+        private const val MIN_EPG_REFRESH_POLL_MS = 5_000L
+        private const val MIN_BOUNDARY_STEP_SEC = 5L
+        private const val SUMMARY_CHUNK_SIZE = 256
+        private const val MAX_REPLAY_PRELOAD_CHANNELS = 60
+        private const val MAX_REPLAY_ROWS_PER_TAIL_CHANNEL = 4
+        private const val MAX_REPLAY_PRELOAD_ROWS = 20_000
+        private const val FOREGROUND_REBUILD_FRESH_MS = 5L * 60_000L
+        private const val LIVE_SCORES_MAX_STALE_SEC = 300L
+
+        internal fun defaultGameDurationSec(league: String): Long = when (league.trim().lowercase()) {
+            "nba", "wnba", "nhl", "ncaab", "ncaaw", "mls", "epl", "ucl", "laliga", "bundesliga", "seriea", "ligue1", "ufc", "boxing" -> 10_800L
+            "pga", "lpga", "golf", "nascar", "f1", "indycar", "tennis", "atp", "wta" -> 18_000L
+            else -> 14_400L // NFL, NCAAF, MLB, etc.
+        }
     }
 }

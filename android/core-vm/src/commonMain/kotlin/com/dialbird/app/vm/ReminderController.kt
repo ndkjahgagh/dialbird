@@ -60,10 +60,13 @@ class ReminderController(
     private val ioDispatcher: CoroutineDispatcher = vmIoDispatcher,
     private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val nowMs: () -> Long = { vmCurrentTimeMs() },
+    private val missedBannerAutoDismissMs: Long = 60_000L,
+    private val watcherPollIntervalMs: Long = 10_000L,
 ) : DomainController(parent) {
     private var exactAlarmReminderWarned = false
     private var reminderTickerJob: Job? = null
     private var reminderCountdownJob: Job? = null
+    private val autoDismissedMissedIds = LinkedHashSet<String>()
 
     /**
      * Seconds left on the active (non-missed) reminder banner's auto-tune countdown, or null when
@@ -93,7 +96,10 @@ class ReminderController(
                 val state = ui.value
                 val now = nowMs() / 1000L
                 val hidden = hostWindowHidden
-                if (state.activeReminderBanner == null && (hidden || !savedRecordingOpen)) {
+                val activeBanner = state.activeReminderBanner
+                // M104: An ignored 'missed' banner must not block a newly due on-time reminder on desktop/Apple.
+                val canEvaluateWatcher = (activeBanner == null || activeBanner.missed) && (hidden || !savedRecordingOpen)
+                if (canEvaluateWatcher) {
                     val effRules = com.dialbird.app.data.config.ParentalGate.effectiveRules(
                         state.parent,
                         state.activeProfile,
@@ -101,13 +107,18 @@ class ReminderController(
                     val restrictionActive = effRules.restricted ||
                         !state.activeProfile.allowedGroupsJson.isNullOrBlank() ||
                         !state.activeProfile.countryFilterJson.isNullOrBlank()
-                    val due = state.reminders.firstOrNull { reminder ->
-                        !reminder.fired && reminder.triggerEpochSec in (now - 3600L)..(now + 15L) &&
-                            // While hidden only on-time reminders become notifications; missed ones wait for the window.
-                            (!hidden || reminder.triggerEpochSec >= now - 15L) &&
+                    val onTimeOnly = hidden || activeBanner?.missed == true
+                    val eligible = state.reminders.filter { reminder ->
+                        val isMissed = reminder.triggerEpochSec < now - 15L
+                        !reminder.fired &&
+                            reminder.reminderId != activeBanner?.reminder?.reminderId &&
+                            reminder.triggerEpochSec in (now - 3600L)..(now + 15L) &&
+                            (!onTimeOnly || !isMissed) &&
+                            (!isMissed || reminder.reminderId !in autoDismissedMissedIds) &&
                             (!restrictionActive || host.hasEnabledChannel(reminder.channelId)) &&
                             host.allowsChannelId(reminder.channelId)
                     }
+                    val due = eligible.firstOrNull { it.triggerEpochSec >= now - 15L } ?: eligible.firstOrNull()
                     if (due != null) {
                         if (hidden) {
                             deliverReminderAsNotification(due)
@@ -117,7 +128,7 @@ class ReminderController(
                         }
                     }
                 }
-                delay(10_000L)
+                delay(watcherPollIntervalMs)
             }
         }
     }
@@ -227,7 +238,23 @@ class ReminderController(
                 )
             )
         }
-        if (missed) return
+        if (missed) {
+            // M104: Auto-dismiss an ignored missed banner after 60 s (unacknowledged) so it cannot linger forever.
+            if (missedBannerAutoDismissMs > 0L) {
+                reminderCountdownJob = scope.launch {
+                    delay(missedBannerAutoDismissMs)
+                    val cur = ui.value.activeReminderBanner
+                    if (cur != null && cur.missed && cur.reminder.reminderId == reminder.reminderId) {
+                        if (autoDismissedMissedIds.size >= 256) {
+                            autoDismissedMissedIds.iterator().let { it.next(); it.remove() }
+                        }
+                        autoDismissedMissedIds.add(reminder.reminderId)
+                        dismissReminderBanner(acknowledge = false)
+                    }
+                }
+            }
+            return
+        }
         reminderCountdownJob = scope.launch {
             for (sec in 14 downTo 0) {
                 delay(1_000L)
@@ -298,6 +325,7 @@ class ReminderController(
             store.upsert(entity)
             val exactScheduled = alarms.schedule(entity)
             withContext(mainImmediate) {
+                autoDismissedMissedIds.remove(id)
                 if (!exactScheduled && alarms.warnsOnInexactAlarm() && !exactAlarmReminderWarned) {
                     exactAlarmReminderWarned = true
                     showToast(alarms.inexactAlarmWarningMessage() ?: str(VmStringKey.RECORDINGS_ALARM_PERMISSION_PROMPT))
@@ -339,6 +367,7 @@ class ReminderController(
      */
     override fun onCleared() {
         super.onCleared()
+        autoDismissedMissedIds.clear()
         alarms.registerForegroundEntityHandler(null)
         alarms.registerForegroundHandler(null)
         alarms.activeBannerReminderId = null

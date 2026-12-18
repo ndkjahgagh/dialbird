@@ -226,9 +226,16 @@ class SyncRepository(
         }
     }
 
+    fun guideHealthSnapshot(): Map<String, SourceGuideHealthEntry> = effectiveGuideHealthStore.snapshot()
+
+    fun recordExtraEpgOutcome(extraEpgId: String, sourceName: String, attemptEpochSec: Long, errorMessage: String?) {
+        effectiveGuideHealthStore.recordExtraEpgOutcome(extraEpgId, sourceName, attemptEpochSec, errorMessage)
+    }
+
     suspend fun syncAllEnabledSources(
         globalDefaultUserAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
         marketPrefs: UserMarketPrefs = UserMarketPrefs(),
+        onlySourceIds: Set<String>? = null,
     ): SyncSummary = globalSyncMutex.withLock {
         SyncRequests.run {
             try {
@@ -244,7 +251,9 @@ class SyncRepository(
                     listOf(msg(SyncStringKey.ERR_CREDS_UNAVAILABLE, "Credential storage unavailable. Unlock the device and retry.")),
                 )
             }
-            val sources = db.playlistSourceDao().getEnabled()
+            val sources = db.playlistSourceDao().getEnabled().let { all ->
+                if (onlySourceIds == null) all else all.filter { it.id in onlySourceIds }
+            }
             if (sources.isEmpty()) {
                 return@run SyncSummary(0, 0, 0, 0, emptyList())
             }
@@ -364,6 +373,9 @@ class SyncRepository(
                 }
                 val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
                 val epgSucceeded = epgOutcome.errorMessage.isBlank()
+                // M184: Advance lastSyncEpochSec on partial multi-feed success where at least one guide feed
+                // kept programs, so one broken secondary feed does not keep the source permanently due.
+                val advanceSyncTimestamp = epgSucceeded || epgOutcome.keptCount > 0
                 val combinedErr = listOf(metaInfo.replayWarning, epgOutcome.errorMessage)
                     .map { it.trim().trimEnd('.') }
                     .filter(String::isNotEmpty)
@@ -373,9 +385,9 @@ class SyncRepository(
                 }
                 db.playlistSourceDao().updateSyncMeta(
                     id = updatedSrc.id,
-                    epochSec = if (epgSucceeded) nowSec else updatedSrc.lastSyncEpochSec,
+                    epochSec = if (advanceSyncTimestamp) nowSec else updatedSrc.lastSyncEpochSec,
                     channelCount = visCount,
-                    epgCount = if (epgSucceeded) epgOutcome.keptCount else updatedSrc.lastSyncEpgCount,
+                    epgCount = if (advanceSyncTimestamp) epgOutcome.keptCount else updatedSrc.lastSyncEpgCount,
                     error = combinedErr,
                     maxConnections = updatedSrc.maxConnections,
                     expiryEpochSec = updatedSrc.accountExpiryEpochSec,
@@ -430,6 +442,7 @@ class SyncRepository(
      */
     suspend fun syncEpgOnlyEnabledSources(
         globalDefaultUserAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
+        onlySourceIds: Set<String>? = null,
     ): SyncSummary = globalSyncMutex.withLock {
         SyncRequests.run {
             try {
@@ -445,7 +458,9 @@ class SyncRepository(
                     listOf(msg(SyncStringKey.ERR_CREDS_UNAVAILABLE, "Credential storage unavailable. Unlock the device and retry.")),
                 )
             }
-            val sources = db.playlistSourceDao().getEnabled()
+            val sources = db.playlistSourceDao().getEnabled().let { all ->
+                if (onlySourceIds == null) all else all.filter { it.id in onlySourceIds }
+            }
             if (sources.isEmpty()) {
                 return@run SyncSummary(0, 0, 0, 0, emptyList())
             }
@@ -537,6 +552,10 @@ class SyncRepository(
         nowSec: Long = (Clock.System.now().toEpochMilliseconds() / 1000L),
         runFullSourceSync: Boolean = false,
     ): DispatcharrCatalogCheck {
+        // M185: Never download or SHA-256-hash the full Dispatcharr M3U while playback, recording, or Cast is active.
+        if (busy) {
+            return DispatcharrCatalogCheck(source, DispatcharrRefreshAction.DEFER)
+        }
         val secrets = try {
             secretProvider.getSecrets(source.id)
         } catch (e: Exception) {
@@ -633,6 +652,12 @@ class SyncRepository(
                 val dispatcharrSources = db.playlistSourceDao().getEnabled()
                     .filter { SourceType.fromString(it.sourceType) == SourceType.DISPATCHARR }
                 if (dispatcharrSources.isEmpty()) return@run DispatcharrChangeCheckResult.EMPTY
+                // M185: Skip secret reads and full M3U downloads when busy with playback, recording, or Cast.
+                if (isBusy()) {
+                    return@run DispatcharrChangeCheckResult.EMPTY.copy(
+                        deferredSourceIds = dispatcharrSources.map { it.id },
+                    )
+                }
                 try {
                     refreshActiveConfiguredSecrets()
                 } catch (e: Exception) {

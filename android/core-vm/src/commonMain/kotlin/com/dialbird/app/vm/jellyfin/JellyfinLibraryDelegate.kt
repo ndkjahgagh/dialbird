@@ -355,121 +355,154 @@ internal class JellyfinLibraryDelegate(
                     return@launch
                 }
                 val client = ctx.getOrCreateJellyfinClient()
-                val res = withContext(ctx.ioDispatcher) {
-                    runSuspendCatching {
-                        val cfg = ctx.secretStore.getJellyfinConfig()
-                        val curSt = ctx.ui.value
-                        val curRules = ParentalGate.effectiveRules(curSt.parent, curSt.activeProfile)
-                        val curViews = curSt.jellyfin.views
-                        val hasGroupGate = (curRules.restricted && curRules.groups.isNotEmpty()) ||
-                            !curSt.activeProfile.allowedGroupsJson.isNullOrBlank()
-                        if (cfg.isConfigured && ctx.jellyfinSessionGen.get() == sessionGen && !(curRules.restricted && curRules.lockReplays)) {
-                            ctx.syncJellyfinArtworkAuth(cfg)
-                        }
-                        SyncRequests.run {
-                            if (parentId == "*" && hasGroupGate) {
-                                val allowedViews = curViews.filter { ctx.allowsViewOrItem(it.name, curSt) }
-                                when {
-                                    allowedViews.isEmpty() -> JellyfinItemsPage(emptyList(), 0, 0)
-                                    allowedViews.size == 1 -> {
-                                        val onlyView = allowedViews[0]
+                var cursorStart = startIndex
+                var pagesScanned = 0
+                var lastPage: JellyfinItemsPage? = null
+                var allowedItems: List<JellyfinItem> = emptyList()
+                var failure: Throwable? = null
+                while (pagesScanned < MAX_EMPTY_FILTERED_PAGES) {
+                    val iterPreSt = ctx.ui.value
+                    val iterPreRules = ParentalGate.effectiveRules(iterPreSt.parent, iterPreSt.activeProfile)
+                    if (browseLoadGen.get() != loadGen ||
+                        ctx.jellyfinSessionGen.get() != sessionGen ||
+                        !iterPreSt.jellyfin.isConfigured ||
+                        (iterPreRules.restricted && iterPreRules.lockReplays)
+                    ) {
+                        return@launch
+                    }
+                    val pageStart = cursorStart
+                    val isFollowUpPage = append || pagesScanned > 0
+                    val res = withContext(ctx.ioDispatcher) {
+                        runSuspendCatching {
+                            val cfg = ctx.secretStore.getJellyfinConfig()
+                            val curSt = ctx.ui.value
+                            val curRules = ParentalGate.effectiveRules(curSt.parent, curSt.activeProfile)
+                            val curViews = curSt.jellyfin.views
+                            val hasGroupGate = (curRules.restricted && curRules.groups.isNotEmpty()) ||
+                                !curSt.activeProfile.allowedGroupsJson.isNullOrBlank()
+                            if (pagesScanned == 0 && cfg.isConfigured && ctx.jellyfinSessionGen.get() == sessionGen && !(curRules.restricted && curRules.lockReplays)) {
+                                ctx.syncJellyfinArtworkAuth(cfg)
+                            }
+                            SyncRequests.run {
+                                if (parentId == "*" && hasGroupGate) {
+                                    val allowedViews = curViews.filter { ctx.allowsViewOrItem(it.name, curSt) }
+                                    when {
+                                        allowedViews.isEmpty() -> JellyfinItemsPage(emptyList(), 0, 0)
+                                        allowedViews.size == 1 -> {
+                                            val onlyView = allowedViews[0]
+                                            val p = client.fetchLibraryItemsAsync(
+                                                config = cfg,
+                                                parentId = onlyView.id,
+                                                startIndex = pageStart,
+                                                limit = 60,
+                                                searchTerm = searchTerm,
+                                                deviceName = ctx.jellyfinDeviceName(),
+                                                collectionType = onlyView.collectionType,
+                                            )
+                                            p.copy(items = p.items.map { it.copy(libraryViewName = onlyView.name) })
+                                        }
+                                        isFollowUpPage -> JellyfinItemsPage(emptyList(), 0, 0)
+                                        else -> {
+                                            val scopedViews = allowedViews.take(8)
+                                            val perViewLimit = (60 / scopedViews.size).coerceIn(10, 40)
+                                            val combined = scopedViews.flatMap { view ->
+                                                runSuspendCatching {
+                                                    client.fetchLibraryItemsAsync(
+                                                        config = cfg,
+                                                        parentId = view.id,
+                                                        startIndex = 0,
+                                                        limit = perViewLimit,
+                                                        searchTerm = searchTerm,
+                                                        deviceName = ctx.jellyfinDeviceName(),
+                                                        collectionType = view.collectionType,
+                                                    ).items.map { it.copy(libraryViewName = view.name) }
+                                                }.getOrDefault(emptyList())
+                                            }.distinctBy { it.id }.sortedBy { it.name.lowercase() }
+                                            JellyfinItemsPage(
+                                                items = combined,
+                                                totalRecordCount = combined.size,
+                                                rawRowCount = combined.size,
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    val matchedView = if (parentId == "*") {
+                                        if (curViews.size == 1) curViews[0] else null
+                                    } else {
+                                        curViews.firstOrNull { it.id == parentId }
+                                    }
+                                    val resolvedViewName = matchedView?.name.orEmpty()
+                                    if (hasGroupGate && !ctx.allowsViewOrItem(resolvedViewName, curSt)) {
+                                        JellyfinItemsPage(emptyList(), 0, 0)
+                                    } else {
                                         val p = client.fetchLibraryItemsAsync(
                                             config = cfg,
-                                            parentId = onlyView.id,
-                                            startIndex = startIndex,
+                                            parentId = parentId,
+                                            startIndex = pageStart,
                                             limit = 60,
                                             searchTerm = searchTerm,
                                             deviceName = ctx.jellyfinDeviceName(),
-                                            collectionType = onlyView.collectionType,
+                                            collectionType = matchedView?.collectionType.orEmpty(),
                                         )
-                                        p.copy(items = p.items.map { it.copy(libraryViewName = onlyView.name) })
-                                    }
-                                    append -> JellyfinItemsPage(emptyList(), 0, 0)
-                                    else -> {
-                                        val scopedViews = allowedViews.take(8)
-                                        val perViewLimit = (60 / scopedViews.size).coerceIn(10, 40)
-                                        val combined = scopedViews.flatMap { view ->
-                                            runSuspendCatching {
-                                                client.fetchLibraryItemsAsync(
-                                                    config = cfg,
-                                                    parentId = view.id,
-                                                    startIndex = 0,
-                                                    limit = perViewLimit,
-                                                    searchTerm = searchTerm,
-                                                    deviceName = ctx.jellyfinDeviceName(),
-                                                    collectionType = view.collectionType,
-                                                ).items.map { it.copy(libraryViewName = view.name) }
-                                            }.getOrDefault(emptyList())
-                                        }.distinctBy { it.id }.sortedBy { it.name.lowercase() }
-                                        JellyfinItemsPage(
-                                            items = combined,
-                                            totalRecordCount = combined.size,
-                                            rawRowCount = combined.size,
-                                        )
-                                    }
-                                }
-                            } else {
-                                val matchedView = if (parentId == "*") {
-                                    if (curViews.size == 1) curViews[0] else null
-                                } else {
-                                    curViews.firstOrNull { it.id == parentId }
-                                }
-                                val resolvedViewName = matchedView?.name.orEmpty()
-                                if (hasGroupGate && !ctx.allowsViewOrItem(resolvedViewName, curSt)) {
-                                    JellyfinItemsPage(emptyList(), 0, 0)
-                                } else {
-                                    val p = client.fetchLibraryItemsAsync(
-                                        config = cfg,
-                                        parentId = parentId,
-                                        startIndex = startIndex,
-                                        limit = 60,
-                                        searchTerm = searchTerm,
-                                        deviceName = ctx.jellyfinDeviceName(),
-                                        collectionType = matchedView?.collectionType.orEmpty(),
-                                    )
-                                    if (resolvedViewName.isNotEmpty()) {
-                                        p.copy(items = p.items.map { it.copy(libraryViewName = resolvedViewName) })
-                                    } else {
-                                        p
+                                        if (resolvedViewName.isNotEmpty()) {
+                                            p.copy(items = p.items.map { it.copy(libraryViewName = resolvedViewName) })
+                                        } else {
+                                            p
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    val postBrowseSt = ctx.ui.value
+                    val postRules = ParentalGate.effectiveRules(postBrowseSt.parent, postBrowseSt.activeProfile)
+                    if (browseLoadGen.get() != loadGen ||
+                        ctx.jellyfinSessionGen.get() != sessionGen ||
+                        !postBrowseSt.jellyfin.isConfigured ||
+                        (postRules.restricted && postRules.lockReplays)
+                    ) {
+                        return@launch
+                    }
+                    val err = res.exceptionOrNull()
+                    if (err != null) {
+                        if (err is CancellationException) throw err
+                        failure = err
+                        break
+                    }
+                    val page = res.getOrThrow()
+                    val filtered = page.items.filter { ctx.allowsViewOrItem(it.libraryViewName, postBrowseSt, it.officialRating) }
+                    lastPage = page
+                    cursorStart = pageStart + page.rawRowCount
+                    pagesScanned += 1
+                    val pageHasMore = page.rawRowCount > 0 && cursorStart < page.totalRecordCount
+                    if (filtered.isNotEmpty() || !pageHasMore) {
+                        allowedItems = filtered
+                        break
+                    }
                 }
-                val postBrowseSt = ctx.ui.value
-                val postRules = ParentalGate.effectiveRules(postBrowseSt.parent, postBrowseSt.activeProfile)
-                if (browseLoadGen.get() != loadGen ||
-                    ctx.jellyfinSessionGen.get() != sessionGen ||
-                    !postBrowseSt.jellyfin.isConfigured ||
-                    (postRules.restricted && postRules.lockReplays)
-                ) {
-                    return@launch
-                }
-                res.onSuccess { page ->
-                    val allowedItems = page.items.filter { ctx.allowsViewOrItem(it.libraryViewName, postBrowseSt, it.officialRating) }
+                val finalPage = lastPage
+                val finalErr = failure
+                if (finalPage != null) {
                     ctx.ui.update { cur ->
                         val merged = if (append) (cur.jellyfin.browseItems + allowedItems).distinctBy { it.id } else allowedItems
-                        val nextStart = startIndex + page.rawRowCount
-                        val hasMore = page.rawRowCount > 0 && nextStart < page.totalRecordCount
+                        val hasMore = finalPage.rawRowCount > 0 && cursorStart < finalPage.totalRecordCount
                         cur.copy(
                             jellyfin = cur.jellyfin.copy(
                                 browseItems = merged,
-                                browseTotalCount = page.totalRecordCount,
-                                browseNextStartIndex = nextStart,
+                                browseTotalCount = finalPage.totalRecordCount,
+                                browseNextStartIndex = cursorStart,
                                 browseHasMore = hasMore,
                                 isLoadingItems = false,
-                                homeError = null,
+                                homeError = if (finalErr != null) ctx.scrubErrorMessage(finalErr.message, VmStringKey.JELLYFIN_ERR_LOAD_FAILED) else null,
                             ),
                         )
                     }
-                }.onFailure { err ->
-                    if (err is CancellationException) throw err
+                } else if (finalErr != null) {
                     ctx.ui.update { cur ->
                         cur.copy(
                             jellyfin = cur.jellyfin.copy(
                                 isLoadingItems = false,
-                                homeError = ctx.scrubErrorMessage(err.message, VmStringKey.JELLYFIN_ERR_LOAD_FAILED),
+                                homeError = ctx.scrubErrorMessage(finalErr.message, VmStringKey.JELLYFIN_ERR_LOAD_FAILED),
                             ),
                         )
                     }
@@ -710,5 +743,6 @@ internal class JellyfinLibraryDelegate(
 
     companion object {
         internal const val DEFAULT_SEARCH_DEBOUNCE_MS = 250L
+        internal const val MAX_EMPTY_FILTERED_PAGES = 10
     }
 }

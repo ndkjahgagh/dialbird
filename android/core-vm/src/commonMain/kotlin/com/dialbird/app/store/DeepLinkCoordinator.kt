@@ -186,12 +186,16 @@ internal class DeepLinkCoordinator(
         } else {
             baseRules
         }
-        val catalogLoaded = st.sources.isNotEmpty() && !st.isSyncing
+        // M133: Only treat a missing channel as unavailable once the full Room catalog projection has
+        // published (catalogProjectionGen > 0); the 2,500-channel startup cache is only a subset.
+        val fullCatalogLoaded = store.catalogProjection.catalogProjectionGen.get() > 0L &&
+            st.sources.isNotEmpty() &&
+            !st.isSyncing
         when (pending) {
             is PendingDeepLink.Channel -> {
                 val ch = store.catalogProjection.enabledChannelsById[pending.channelId]
                 if (ch == null) {
-                    if (catalogLoaded && st.allEnabledChannels.isNotEmpty()) {
+                    if (fullCatalogLoaded && st.allEnabledChannels.isNotEmpty()) {
                         pendingDeepLink = null
                         store.showToast(store.str(VmStringKey.ERR_CHANNEL_NO_LONGER_AVAILABLE))
                     }
@@ -233,7 +237,7 @@ internal class DeepLinkCoordinator(
                 }
                 val ch = store.catalogProjection.enabledChannelsById[pending.channelId]
                 if (ch == null) {
-                    if (catalogLoaded && st.allEnabledChannels.isNotEmpty()) {
+                    if (fullCatalogLoaded && st.allEnabledChannels.isNotEmpty()) {
                         pendingDeepLink = null
                         store.showToast(store.str(VmStringKey.ERR_CHANNEL_NO_LONGER_AVAILABLE))
                     }

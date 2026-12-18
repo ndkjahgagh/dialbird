@@ -158,7 +158,7 @@ internal class HostLifecycleCoordinator(
         val mods = store.uiStateHolder.value.enabledModules
         if (mods.iptvLive) {
             store.sync.startDispatcharrWatcherIfNeeded()
-            store.epgGuide.rebuildEpgAndSportsIndex()
+            store.epgGuide.rebuildEpgAndSportsIndex(fromForeground = true)
             store.reminders.syncForegroundReminderHandler()
         }
         if (mods.plex) {

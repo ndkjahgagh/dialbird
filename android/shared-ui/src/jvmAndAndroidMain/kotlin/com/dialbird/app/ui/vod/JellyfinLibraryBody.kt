@@ -484,11 +484,23 @@ internal fun JellyfinLibraryBody(
                 }
             } else if (visibleBrowseItems.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Box(Modifier.widthIn(max = 520.dp)) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.widthIn(max = 520.dp),
+                    ) {
                         DialbirdInfoCard(
                             title = stringResource(Res.string.vod_no_items_found),
                             body = stringResource(Res.string.vod_search_placeholder),
                         )
+                        if (jf.browseHasMore && !jf.isLoadingItems) {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.vod_load_more),
+                                enabled = !jf.isLoadingItems,
+                                accentTint = DialbirdGold,
+                                onClick = { viewModel.loadMoreJellyfinBrowseItems() },
+                            )
+                        }
                     }
                 }
             } else {

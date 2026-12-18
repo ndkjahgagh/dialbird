@@ -38,6 +38,10 @@ data class SourceGuideHealthEntry(
     val emptyFeedReturned: Boolean = false,
     val lastHealthyChannelCount: Int = 0,
     val updatedAtMs: Long = 0L,
+    /** M184: Epoch seconds of the most recent sync attempt (success or failure) for failure backoff. */
+    val lastAttemptEpochSec: Long = 0L,
+    /** M184: Consecutive failure streak count for exponential backoff; reset to 0 on success. */
+    val consecutiveFailures: Int = 0,
 )
 
 data class GuideHealthSummary(
@@ -288,11 +292,14 @@ class GuideHealthStore(
         synchronized(lock) {
             ensureLoadedLocked()
             val prev = entries[sourceId] ?: SourceGuideHealthEntry(sourceId = sourceId)
+            val cleanErr = errorMessage.trim()
             entries[sourceId] = prev.copy(
                 sourceName = sourceName.ifBlank { prev.sourceName },
                 lastPlaylistSyncEpochSec = syncEpochSec,
-                lastPlaylistError = errorMessage.trim(),
+                lastPlaylistError = cleanErr,
                 updatedAtMs = nowMs,
+                lastAttemptEpochSec = maxOf(prev.lastAttemptEpochSec, syncEpochSec),
+                consecutiveFailures = if (cleanErr.isEmpty()) 0 else (prev.consecutiveFailures + 1).coerceAtMost(6),
             )
             trimLocked()
             persistLocked()
@@ -306,6 +313,7 @@ class GuideHealthStore(
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
     ) {
         if (sourceId.isBlank()) return
+        val attemptSec = (nowMs / 1000L).coerceAtLeast(1L)
         synchronized(lock) {
             ensureLoadedLocked()
             val prev = entries[sourceId] ?: SourceGuideHealthEntry(sourceId = sourceId)
@@ -313,6 +321,8 @@ class GuideHealthStore(
                 sourceName = sourceName.ifBlank { prev.sourceName },
                 lastPlaylistError = errorMessage.trim(),
                 updatedAtMs = nowMs,
+                lastAttemptEpochSec = maxOf(prev.lastAttemptEpochSec, attemptSec),
+                consecutiveFailures = (prev.consecutiveFailures + 1).coerceAtMost(6),
             )
             trimLocked()
             persistLocked()
@@ -336,17 +346,47 @@ class GuideHealthStore(
         synchronized(lock) {
             ensureLoadedLocked()
             val prev = entries[sourceId] ?: SourceGuideHealthEntry(sourceId = sourceId)
+            val cleanErr = if (succeeded && errorMessage.isBlank()) "" else errorMessage.trim()
             entries[sourceId] = prev.copy(
                 sourceName = sourceName.ifBlank { prev.sourceName },
                 lastGuideAttemptEpochSec = attemptEpochSec,
                 lastGuideSuccessEpochSec = if (succeeded && programsKept > 0) attemptEpochSec else prev.lastGuideSuccessEpochSec,
-                lastGuideError = if (succeeded && errorMessage.isBlank()) "" else errorMessage.trim(),
+                lastGuideError = cleanErr,
                 epgConfigured = epgConfigured,
                 programsParsedRaw = programsParsedRaw,
                 programsUnmatchedChannel = programsUnmatchedChannel,
                 programsKept = programsKept,
                 emptyFeedReturned = emptyFeedReturned,
                 updatedAtMs = nowMs,
+                lastAttemptEpochSec = maxOf(prev.lastAttemptEpochSec, attemptEpochSec),
+                consecutiveFailures = if (cleanErr.isEmpty()) 0 else (prev.consecutiveFailures + 1).coerceAtMost(6),
+            )
+            trimLocked()
+            persistLocked()
+        }
+    }
+
+    /** M184: Records an extra-EPG source sync attempt/outcome for failure backoff without schema changes. */
+    fun recordExtraEpgOutcome(
+        extraEpgId: String,
+        sourceName: String,
+        attemptEpochSec: Long,
+        errorMessage: String?,
+        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+    ) {
+        val key = extraEpgKey(extraEpgId) ?: return
+        val cleanErr = errorMessage?.trim().orEmpty()
+        synchronized(lock) {
+            ensureLoadedLocked()
+            val prev = entries[key] ?: SourceGuideHealthEntry(sourceId = key)
+            entries[key] = prev.copy(
+                sourceName = sourceName.ifBlank { prev.sourceName },
+                lastGuideAttemptEpochSec = attemptEpochSec,
+                lastGuideSuccessEpochSec = if (cleanErr.isEmpty()) attemptEpochSec else prev.lastGuideSuccessEpochSec,
+                lastGuideError = cleanErr,
+                updatedAtMs = nowMs,
+                lastAttemptEpochSec = maxOf(prev.lastAttemptEpochSec, attemptEpochSec),
+                consecutiveFailures = if (cleanErr.isEmpty()) 0 else (prev.consecutiveFailures + 1).coerceAtMost(6),
             )
             trimLocked()
             persistLocked()
@@ -444,7 +484,11 @@ class GuideHealthStore(
 
     companion object {
         const val FILE_NAME = "guide_health_v1.json"
+        const val EXTRA_EPG_KEY_PREFIX = "extra:"
         private const val MAX_ENTRIES = 128
         private const val MAX_DISK_BYTES = 128L * 1024L
+
+        fun extraEpgKey(extraEpgId: String): String? =
+            extraEpgId.trim().takeIf { it.isNotEmpty() }?.let { "$EXTRA_EPG_KEY_PREFIX$it" }
     }
 }

@@ -52,6 +52,8 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okio.Path.Companion.toPath
 import kotlin.concurrent.Volatile
@@ -328,23 +330,37 @@ class VodDownloadController(
         )
     }
 
+    // M105: Serialize catch-up archive transfers per provider account BEFORE taking a StreamCapacity
+    // viewer lease, so queued saves do not hold idle viewer leases or fail on single-connection plans.
+    private val catchupAccountSemLock = SynchronizedObject()
+    private val catchupAccountSemaphores = LinkedHashMap<String, Semaphore>()
+
+    private fun catchupSemaphoreFor(accountKey: String): Semaphore = synchronized(catchupAccountSemLock) {
+        catchupAccountSemaphores.getOrPut(accountKey) { Semaphore(1) }
+    }
+
     private suspend fun transferArchive(manager: VodDownloadManager, row: VodDownloadEntity): VodDownloadEntity {
         val ref = CatchupRef.decode(row.itemId) ?: error(strings.str(VmStringKey.ERR_CATCHUP_EXPIRED))
         val archive = currentArchive(row.profileId, row.sourceId, ref)
             ?: error(strings.str(VmStringKey.ERR_CATCHUP_EXPIRED))
-        return withIptvCapacityLease(
-            manager = manager,
-            row = row,
-            validateBeforeAcquire = { state ->
-                if (row.downloadId != ref.downloadId(row.profileId, row.sourceId) ||
-                    !OfflineDownloadPolicy.canMutate(row, state) || state.isMutationRestricted
-                ) error(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE))
-            },
-            onLimitReached = { error(strings.str(VmStringKey.ERR_MULTIVIEW_ACCOUNT_LIMIT, archive.channel.title)) },
-            block = {
-                manager.download(row.downloadId, archive.resolved, maxStorageBytes = platform.maxOfflineStorageBytes())
-            },
-        )
+        val quotaAccountKey = ui.value.let { st ->
+            ProviderQuota.forSource(row.sourceId, st.sources, st.multiViewBudget.accountBySource).account
+        }
+        return catchupSemaphoreFor(quotaAccountKey).withPermit {
+            withIptvCapacityLease(
+                manager = manager,
+                row = row,
+                validateBeforeAcquire = { state ->
+                    if (row.downloadId != ref.downloadId(row.profileId, row.sourceId) ||
+                        !OfflineDownloadPolicy.canMutate(row, state) || state.isMutationRestricted
+                    ) error(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE))
+                },
+                onLimitReached = { pauseForCapacityLimit(row) },
+                block = {
+                    manager.download(row.downloadId, archive.resolved, maxStorageBytes = platform.maxOfflineStorageBytes())
+                },
+            )
+        }
     }
 
     fun enqueueVodDownload(
