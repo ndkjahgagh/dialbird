@@ -7,6 +7,7 @@ struct RecordingsView: View {
 
     @State private var activeSavedPlayback: SavedRecordingTarget?
     @State private var newRuleKeyword = ""
+    @State private var editingRule: AutoDvrRuleEditTarget?
     @State private var openRecordingTask: Task<Void, Never>?
 
     var body: some View {
@@ -97,6 +98,15 @@ struct RecordingsView: View {
                             ))
                             .labelsHidden()
                             .disabled(st.isMutationRestricted)
+                            Button {
+                                guard !st.isMutationRestricted else { return }
+                                editingRule = AutoDvrRuleEditTarget(rule: rule)
+                            } label: {
+                                Image(systemName: "pencil").foregroundStyle(theme.accentText)
+                            }
+                            .accessibilityLabel(model.loc("common_edit"))
+                            .buttonStyle(.dialbirdFocus(cornerRadius: 8))
+                            .disabled(st.isMutationRestricted)
                             Button(role: .destructive) {
                                 guard !st.isMutationRestricted else { return }
                                 model.store.deleteAutoDvrRule(id: rule.id)
@@ -163,6 +173,26 @@ struct RecordingsView: View {
             if let pending = st.pendingForceRemoveRecording {
                 Text("\(pending.recording.title) (\(pending.storageLabel))")
             }
+        }
+        .sheet(item: $editingRule) { target in
+            EditAutoDvrRuleSheet(
+                rule: target.rule,
+                channels: st.visibleChannels,
+                isRestricted: st.isMutationRestricted,
+                onSave: { label, ruleType, matchQuery, channelId, prePad, postPad in
+                    model.store.updateAutoDvrRule(
+                        id: target.rule.id,
+                        label: label,
+                        ruleType: ruleType,
+                        matchQuery: matchQuery,
+                        channelId: channelId,
+                        prePad: Int32(prePad),
+                        postPad: Int32(postPad)
+                    )
+                    editingRule = nil
+                },
+                onDismiss: { editingRule = nil }
+            )
         }
         .fullScreenCover(item: $activeSavedPlayback) { target in
             SavedRecordingPlayerSheet(target: target) {
@@ -945,5 +975,109 @@ private struct SavedRecordingPlayerSheet: View {
         model.playbackEngine.releaseSlot(slotId: 0)
         model.store.setSavedRecordingOpen(open: false)
         onClose()
+    }
+}
+
+private struct AutoDvrRuleEditTarget: Identifiable {
+    let rule: AutoDvrRuleEntity
+    var id: String { rule.id }
+}
+
+private struct EditAutoDvrRuleSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
+
+    let rule: AutoDvrRuleEntity
+    let channels: [ChannelEntity]
+    let isRestricted: Bool
+    let onSave: (String, String, String, String?, Int, Int) -> Void
+    let onDismiss: () -> Void
+
+    @State private var label: String
+    @State private var ruleType: String
+    @State private var matchQuery: String
+    @State private var selectedChannelId: String?
+    @State private var prePad: Int
+    @State private var postPad: Int
+
+    init(
+        rule: AutoDvrRuleEntity,
+        channels: [ChannelEntity],
+        isRestricted: Bool,
+        onSave: @escaping (String, String, String, String?, Int, Int) -> Void,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.rule = rule
+        self.channels = channels
+        self.isRestricted = isRestricted
+        self.onSave = onSave
+        self.onDismiss = onDismiss
+        _label = State(initialValue: rule.label)
+        _ruleType = State(initialValue: rule.ruleType.uppercased())
+        _matchQuery = State(initialValue: rule.matchQuery)
+        _selectedChannelId = State(initialValue: rule.channelId)
+        _prePad = State(initialValue: max(0, min(15, Int(rule.prePaddingMinutes))))
+        _postPad = State(initialValue: max(0, min(120, Int(rule.postPaddingMinutes))))
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker(model.loc("recordings_auto_dvr_type_label"), selection: $ruleType) {
+                        Text(model.loc("recordings_auto_dvr_type_team")).tag("TEAM")
+                        Text(model.loc("recordings_auto_dvr_type_keyword")).tag("KEYWORD")
+                        Text(model.loc("recordings_auto_dvr_type_channel_show")).tag("CHANNEL_SHOW")
+                    }
+                    TextField(model.loc("recordings_auto_dvr_label_field"), text: $label)
+                    TextField(model.loc("recordings_auto_dvr_query_keyword"), text: $matchQuery)
+                }
+
+                if ruleType == "CHANNEL_SHOW" {
+                    Section(model.loc("recordings_choose_channel")) {
+                        Picker(model.loc("recordings_choose_channel"), selection: Binding(
+                            get: { selectedChannelId ?? "" },
+                            set: { selectedChannelId = $0.isEmpty ? nil : $0 }
+                        )) {
+                            Text(model.loc("common_none")).tag("")
+                            ForEach(channels, id: \.channelId) { ch in
+                                Text(ch.title).tag(ch.channelId)
+                            }
+                        }
+                    }
+                }
+
+                Section {
+                    Stepper("-\(prePad)m", value: $prePad, in: 0...15)
+                    Stepper("+\(postPad)m", value: $postPad, in: 0...120, step: 5)
+                }
+            }
+            .navigationTitle(model.loc("recordings_auto_dvr_edit_title"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.loc("common_cancel"), action: onDismiss)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(model.loc("common_save")) {
+                        let cleanQuery = matchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !isRestricted, !cleanQuery.isEmpty else { return }
+                        if ruleType == "CHANNEL_SHOW", (selectedChannelId ?? "").isEmpty { return }
+                        onSave(
+                            label.trimmingCharacters(in: .whitespacesAndNewlines),
+                            ruleType,
+                            cleanQuery,
+                            ruleType == "CHANNEL_SHOW" ? selectedChannelId : nil,
+                            prePad,
+                            postPad
+                        )
+                    }
+                    .disabled(
+                        isRestricted ||
+                            matchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                            (ruleType == "CHANNEL_SHOW" && (selectedChannelId ?? "").isEmpty)
+                    )
+                }
+            }
+        }
     }
 }

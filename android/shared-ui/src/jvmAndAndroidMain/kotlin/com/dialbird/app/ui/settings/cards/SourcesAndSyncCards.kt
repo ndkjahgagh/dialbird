@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.sp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.BackgroundSyncPolicy
+import com.dialbird.app.data.ingest.GuideHealthPolicy
 import com.dialbird.app.data.config.BackgroundSyncScope
 import com.dialbird.app.data.config.SourceExpiryPolicy
 import com.dialbird.app.data.config.SourceExpiryStatus
@@ -548,6 +549,8 @@ private fun SourceEntryCard(
                         val healthBadge = when {
                             guideHealthEntry.lastGuideError.isNotBlank() ->
                                 Res.string.guide_health_badge_stale to DialbirdRose
+                            GuideHealthPolicy.isHorizonFrozen(guideHealthEntry) ->
+                                Res.string.guide_health_badge_frozen to DialbirdGold
                             guideHealthEntry.programsParsedRaw > 0 && guideHealthEntry.programsKept == 0 ->
                                 Res.string.guide_health_badge_unmatched to DialbirdGold
                             !guideHealthEntry.epgConfigured && source.lastSyncEpochSec > 0L ->

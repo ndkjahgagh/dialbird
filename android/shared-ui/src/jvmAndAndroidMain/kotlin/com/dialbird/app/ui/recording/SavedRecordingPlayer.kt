@@ -794,6 +794,22 @@ internal fun SavedPlayer(
                                 }
                             },
                         )
+                    }
+                    .pointerInput(Unit) {
+                        if (com.dialbird.app.ui.PlatformSystemInfo.sdkInt != 0) return@pointerInput
+                        var lastPos: androidx.compose.ui.geometry.Offset? = null
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                if (event.type == PointerEventType.Move || event.type == PointerEventType.Enter) {
+                                    val pos = event.changes.firstOrNull()?.position
+                                    if (pos != null && pos != lastPos) {
+                                        lastPos = pos
+                                        bumpOsd()
+                                    }
+                                }
+                            }
+                        }
                     },
             ) {
                 PlatformSavedVideoSurface(

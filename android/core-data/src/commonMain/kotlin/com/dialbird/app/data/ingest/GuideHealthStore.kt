@@ -42,6 +42,10 @@ data class SourceGuideHealthEntry(
     val lastAttemptEpochSec: Long = 0L,
     /** M184: Consecutive failure streak count for exponential backoff; reset to 0 on success. */
     val consecutiveFailures: Int = 0,
+    /** v3.6.0: Highest `epg_programs.endEpochSec` seen for this source (frozen horizon detection). */
+    val maxProgramEndEpochSec: Long = 0L,
+    /** v3.6.0: Last sync epoch seconds at which `maxProgramEndEpochSec` strictly increased. */
+    val lastHorizonAdvanceEpochSec: Long = 0L,
 )
 
 data class GuideHealthSummary(
@@ -54,6 +58,8 @@ data class GuideHealthSummary(
     val sourceErrorLines: List<String> = emptyList(),
     val hasPlaylistSyncError: Boolean = false,
     val shouldShowBanner: Boolean = false,
+    val horizonFrozen: Boolean = false,
+    val frozenSourceNames: List<String> = emptyList(),
 )
 
 /**
@@ -64,6 +70,19 @@ data class GuideHealthSummary(
 object GuideHealthPolicy {
 
     const val STALE_AGE_SEC: Long = 24L * 3600L
+    const val FROZEN_HORIZON_SEC: Long = 48L * 3600L
+
+    fun isHorizonFrozen(
+        entry: SourceGuideHealthEntry?,
+        nowEpochSec: Long = Clock.System.now().toEpochMilliseconds() / 1000L,
+    ): Boolean {
+        if (entry == null || !entry.epgConfigured || entry.programsKept <= 0) return false
+        if (entry.maxProgramEndEpochSec <= 0L) return false
+        if (entry.maxProgramEndEpochSec <= nowEpochSec) return true
+        return entry.lastHorizonAdvanceEpochSec > 0L &&
+            nowEpochSec > entry.lastHorizonAdvanceEpochSec &&
+            (nowEpochSec - entry.lastHorizonAdvanceEpochSec) >= FROZEN_HORIZON_SEC
+    }
 
     fun evaluate(
         enabledSources: List<PlaylistSourceEntity>,
@@ -250,6 +269,23 @@ object GuideHealthPolicy {
             }
         }
 
+        val frozenSources = enabledSources.filter { src ->
+            isHorizonFrozen(entriesBySourceId[src.id], nowEpochSec)
+        }
+        if (frozenSources.isNotEmpty()) {
+            val frozenNames = frozenSources.map { it.name }.distinct()
+            return GuideHealthSummary(
+                status = GuideHealthStatus.GUIDE_STALE,
+                latestPlaylistSyncEpochSec = latestPlaylistSec,
+                latestGuideSyncEpochSec = latestGuideSuccessSec.takeIf { it > 0L } ?: latestGuideAttemptSec,
+                totalGuideProgramsKept = totalMatchedKept,
+                affectedSourceNames = frozenNames,
+                shouldShowBanner = true,
+                horizonFrozen = true,
+                frozenSourceNames = frozenNames,
+            )
+        }
+
         return GuideHealthSummary(
             status = GuideHealthStatus.HEALTHY,
             latestPlaylistSyncEpochSec = latestPlaylistSec,
@@ -341,12 +377,25 @@ class GuideHealthStore(
         emptyFeedReturned: Boolean,
         errorMessage: String,
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+        maxProgramEndEpochSec: Long? = null,
     ) {
         if (sourceId.isBlank()) return
         synchronized(lock) {
             ensureLoadedLocked()
             val prev = entries[sourceId] ?: SourceGuideHealthEntry(sourceId = sourceId)
             val cleanErr = if (succeeded && errorMessage.isBlank()) "" else errorMessage.trim()
+            val observedMax = maxProgramEndEpochSec?.takeIf { it > 0L }
+            val nextMaxEnd = if (observedMax != null && observedMax > prev.maxProgramEndEpochSec) {
+                observedMax
+            } else {
+                prev.maxProgramEndEpochSec
+            }
+            val nextAdvanceSec = when {
+                observedMax == null -> prev.lastHorizonAdvanceEpochSec
+                observedMax > prev.maxProgramEndEpochSec -> attemptEpochSec
+                prev.lastHorizonAdvanceEpochSec <= 0L && nextMaxEnd > 0L -> attemptEpochSec
+                else -> prev.lastHorizonAdvanceEpochSec
+            }
             entries[sourceId] = prev.copy(
                 sourceName = sourceName.ifBlank { prev.sourceName },
                 lastGuideAttemptEpochSec = attemptEpochSec,
@@ -360,6 +409,8 @@ class GuideHealthStore(
                 updatedAtMs = nowMs,
                 lastAttemptEpochSec = maxOf(prev.lastAttemptEpochSec, attemptEpochSec),
                 consecutiveFailures = if (cleanErr.isEmpty()) 0 else (prev.consecutiveFailures + 1).coerceAtMost(6),
+                maxProgramEndEpochSec = nextMaxEnd,
+                lastHorizonAdvanceEpochSec = nextAdvanceSec,
             )
             trimLocked()
             persistLocked()

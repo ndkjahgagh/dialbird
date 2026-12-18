@@ -27,6 +27,7 @@ import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.recording.forSource
 import com.dialbird.app.sports.GameEventItem
+import com.dialbird.app.store.StreamFormatHintCache
 import com.dialbird.app.vm.core.DomainController
 import com.dialbird.app.vm.core.MultiViewPlatform
 import com.dialbird.app.vm.core.MultiViewStore
@@ -111,6 +112,11 @@ class MultiViewController(
     private val nowMs: () -> Long = { vmCurrentTimeMs() },
     private val tileSustainedPlayResetMs: Long = 8_000L,
 ) : DomainController(parent) {
+    private var streamFormatHintCache: StreamFormatHintCache? = null
+
+    internal fun attachStreamFormatHintCache(cache: StreamFormatHintCache) {
+        streamFormatHintCache = cache
+    }
     private companion object {
         const val RECORDING_HANDOFF_LEGACY = "Watching paused for recording. You can watch again when a connection is free."
     }
@@ -126,6 +132,8 @@ class MultiViewController(
     private val tileHydrateJobs = HashMap<Int, Job>()
     private val flippedUrlsByTile = HashMap<Int, String>()
     private val tileDnsCursors = HashMap<Int, TileDnsCursor>()
+    private val tileUsedFormatHintChannel = HashMap<Int, String>()
+    private val tileFormatFlipAltUrl = HashMap<Int, Boolean>()
     private var budgetRefreshJob: Job? = null
     private val budgetRefreshGen = VmAtomicLong(0L)
     private var multiViewStaggerJob: Job? = null
@@ -321,6 +329,12 @@ class MultiViewController(
         val expectedChId = slot?.currentChannelId.orEmpty()
         val streamUrl = slot?.currentStreamUrl.orEmpty()
         if (slot != null && slot.isMultiViewMode && expectedChId.isNotEmpty()) {
+            val chSourceId = ui.value.multiView.tileChannels.getOrNull(slotIdx)?.sourceId.orEmpty()
+            if (slot.formatFlipAttempted && slot.currentFormat != StreamFormat.AUTO && chSourceId.isNotEmpty()) {
+                streamFormatHintCache?.put(expectedChId, chSourceId, slot.currentFormat, tileFormatFlipAltUrl[slotIdx] == true)
+            }
+            tileUsedFormatHintChannel.remove(slotIdx)
+            tileFormatFlipAltUrl.remove(slotIdx)
             tileSustainedPlayJobs[slotIdx] = scope.launch {
                 if (tileSustainedPlayResetMs > 0L) delay(tileSustainedPlayResetMs)
                 val curSlot = playerPool.getSlot(slotIdx)
@@ -434,6 +448,9 @@ class MultiViewController(
         if (!slot.isMultiViewMode || slot.prepGen != expectedGen || slot.currentChannelId != expectedChannelId ||
             failed.channelId != expectedChannelId || mv.isRecordingHandoff(index)
         ) return
+        if (tileUsedFormatHintChannel.remove(index) == expectedChannelId) {
+            streamFormatHintCache?.invalidate(expectedChannelId)
+        }
         val gateway = httpCode != null && httpCode in 502..504
         if (code == PlaybackErrorCode.UNAVAILABLE && (gateway || (transportFailure && httpCode == null)) &&
             failed.channelId !in originalIdByStandby &&
@@ -1177,6 +1194,8 @@ class MultiViewController(
             retriedChannels.remove(ch.channelId)
             flippedUrlsByTile.remove(tileIndex)
             tileDnsCursors.remove(tileIndex)
+            tileUsedFormatHintChannel.remove(tileIndex)
+            tileFormatFlipAltUrl.remove(tileIndex)
             circuitBreaker.resetChannelFailures(prevSlot?.currentStreamUrl)
             playerPool.resetSlotRetryFlags(tileIndex)
         } else {
@@ -1190,9 +1209,15 @@ class MultiViewController(
             val prevUrl = prevSlot?.currentStreamUrl.orEmpty()
             val prevFormat = prevSlot?.currentFormat ?: StreamFormat.AUTO
             when {
-                !overrideUrl.isNullOrBlank() -> flippedUrlsByTile[tileIndex] = overrideUrl
+                !overrideUrl.isNullOrBlank() -> {
+                    flippedUrlsByTile[tileIndex] = overrideUrl
+                    tileFormatFlipAltUrl[tileIndex] = true
+                }
                 forcedFormat != StreamFormat.AUTO && forcedFormat != prevFormat && prevUrl.isNotBlank() && !rotatedHost -> {
-                    StreamUrlResolver.alternateXtreamLiveUrl(prevUrl)?.let { flippedUrlsByTile[tileIndex] = it }
+                    StreamUrlResolver.alternateXtreamLiveUrl(prevUrl)?.let {
+                        flippedUrlsByTile[tileIndex] = it
+                        tileFormatFlipAltUrl[tileIndex] = true
+                    }
                 }
                 prevSlot?.formatFlipAttempted == true && prevUrl.isNotBlank() && !rotatedHost -> {
                     flippedUrlsByTile[tileIndex] = prevUrl
@@ -1200,7 +1225,16 @@ class MultiViewController(
             }
         }
         if (transportRetry && prevSlot != null) playerPool.stopStream(prevSlot)
-        val effectiveOverrideUrl = if (resetRecovery) null else flippedUrlsByTile[tileIndex]
+        val hint = if (resetRecovery && forcedFormat == StreamFormat.AUTO && overrideUrl.isNullOrBlank() && ch.drmScheme.isBlank()) {
+            streamFormatHintCache?.get(ch.channelId)?.takeIf { it.sourceId == ch.sourceId }
+        } else null
+        val hintedAltUrl = if (hint?.flipXtreamUrl == true) {
+            StreamUrlResolver.alternateXtreamLiveUrl(baseReq.url)
+        } else null
+        if (hint != null) {
+            tileUsedFormatHintChannel[tileIndex] = ch.channelId
+        }
+        val effectiveOverrideUrl = if (resetRecovery) hintedAltUrl else flippedUrlsByTile[tileIndex]
         val req = if (!effectiveOverrideUrl.isNullOrBlank()) baseReq.copy(url = effectiveOverrideUrl) else baseReq
         val cfg = host.currentEngineConfig(null).copy(multiViewTileCount = ui.value.multiView.tileChannels.size)
         val slot = playerPool.getOrCreateSlot(
@@ -1222,7 +1256,7 @@ class MultiViewController(
             slot = slot,
             channelId = ch.channelId,
             request = req,
-            forcedFormat = if (resetRecovery) StreamFormat.AUTO else forcedFormat,
+            forcedFormat = if (resetRecovery) (hint?.format ?: StreamFormat.AUTO) else forcedFormat,
             isLive = true,
         )
         if (resetRecovery) focusMultiViewTile(ui.value.multiView.focusedTileIndex)

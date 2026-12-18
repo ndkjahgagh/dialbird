@@ -302,13 +302,15 @@ class Wave6ADesktopEngineAndWasapiTest {
             brightness = -120,
             saturation = 25,
             gamma = -10,
+            hue = -150,
             sharpen = 5.5f,
         ).normalized()
         assertEquals(100, pic.contrast)
         assertEquals(-100, pic.brightness)
         assertEquals(25, pic.saturation)
         assertEquals(-10, pic.gamma)
-        assertEquals(4.0f, pic.sharpen, 0.001f)
+        assertEquals(-100, pic.hue)
+        assertEquals(2.0f, pic.sharpen, 0.001f)
     }
 
     @Test

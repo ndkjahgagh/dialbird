@@ -863,6 +863,9 @@ data class MainUiState(
     val playerEngineUnavailable: Boolean = false,
     /** M18: Recording IDs trashed for the active profile; excluded from Continue Watching, Watch Next, Home rails & deep links. */
     val trashedRecordingIds: Set<String> = emptySet(),
+    /** v3.6.0: Session-scoped live libmpv picture adjustments & compare-original toggle. */
+    val pictureAdjustments: com.dialbird.app.player.PictureAdjustments = com.dialbird.app.player.PictureAdjustments.DEFAULT,
+    val pictureCompareOriginal: Boolean = false,
 ) {
     val effectiveParentRules: ParentRules get() = ParentalGate.effectiveRules(parent, activeProfile)
 

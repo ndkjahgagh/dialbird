@@ -316,10 +316,18 @@ struct AppleMpvStructuralKey: Equatable {
 extension ApplePlayerSlotHandle {
     func refreshAudioOutputRoute(isHdmi: Bool) {
         #if canImport(Libmpv) || canImport(MPVKit)
-        guard currentBackend() == .mpv else { return }
-        let channels = isHdmi ? "7.1,5.1,stereo" : "auto-safe"
-        currentMpvLifecycle()?.withActiveHandle { mpv in
+        stateLock.lock()
+        let isMpv = (backend == .mpv)
+        let cfg = currentConfig?.engineConfig
+        let lifecycle = mpvLifecycle
+        stateLock.unlock()
+        guard isMpv else { return }
+        let channels = cfg.map { AppleMpvOptionBuilder.audioChannelsOption(engineConfig: $0, isHdmiOutput: isHdmi) }
+            ?? (isHdmi ? "7.1,5.1,stereo" : "auto-safe")
+        let downmix = cfg.map { AppleMpvOptionBuilder.audioDownmixOption(engineConfig: $0) } ?? "no"
+        lifecycle?.withActiveHandle { mpv in
             _ = mpv_set_property_string(mpv, "audio-channels", channels)
+            _ = mpv_set_property_string(mpv, "ad-lavc-downmix", downmix)
         }
         #else
         _ = isHdmi
@@ -537,6 +545,9 @@ extension ApplePlayerSlotHandle {
                 guard ok else { return false }
                 applyMpvAspect(handle, aspectMode: aspectSnapshot)
                 applyMpvPgsHdrBrightness(handle, percent: Int(config.engineConfig.clampedPgsHdrBrightnessPercent))
+                if let pic = engine?.currentPictureAdjustmentsSnapshot() {
+                    applyMpvPictureAdjustments(handle, adjustments: pic)
+                }
                 var speedVal = Double(speedSnapshot)
                 _ = mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &speedVal)
                 var audioDelaySec = Double(audioDelaySnapshot) / 1000.0
@@ -707,6 +718,9 @@ extension ApplePlayerSlotHandle {
         let aspectApplied = coordinator.withActiveHandle { handle -> Bool in
             applyMpvAspect(handle, aspectMode: aspectSnapshot)
             applyMpvPgsHdrBrightness(handle, percent: Int(config.engineConfig.clampedPgsHdrBrightnessPercent))
+            if let pic = engine?.currentPictureAdjustmentsSnapshot() {
+                applyMpvPictureAdjustments(handle, adjustments: pic)
+            }
             if bgAudioOnlySnapshot {
                 _ = mpv_set_property_string(handle, "vid", "no")
             }
@@ -768,6 +782,36 @@ extension ApplePlayerSlotHandle {
         // when supported by the linked libmpv build, affecting PGS/VobSub bitmap overlays too.
         let peakNits = clamped >= 100 ? "auto" : "\(max(60, Int((Double(clamped) * 2.03).rounded())))"
         _ = mpv_set_property_string(mpv, "sub-hdr-peak", peakNits)
+    }
+
+    func applyMpvPictureAdjustments(_ mpv: OpaquePointer, adjustments: PictureAdjustments) {
+        let norm = adjustments.normalized()
+        var contrast = Int64(norm.contrast)
+        var brightness = Int64(norm.brightness)
+        var saturation = Int64(norm.saturation)
+        var gamma = Int64(norm.gamma)
+        var hue = Int64(norm.hue)
+        var sharpen = Double(norm.sharpen)
+        _ = mpv_set_property(mpv, "contrast", MPV_FORMAT_INT64, &contrast)
+        _ = mpv_set_property(mpv, "brightness", MPV_FORMAT_INT64, &brightness)
+        _ = mpv_set_property(mpv, "saturation", MPV_FORMAT_INT64, &saturation)
+        _ = mpv_set_property(mpv, "gamma", MPV_FORMAT_INT64, &gamma)
+        _ = mpv_set_property(mpv, "hue", MPV_FORMAT_INT64, &hue)
+        _ = mpv_set_property(mpv, "sharpen", MPV_FORMAT_DOUBLE, &sharpen)
+    }
+
+    func setPictureAdjustments(_ adjustments: PictureAdjustments) {
+        stateLock.lock()
+        let isMpvBackend = (backend == .mpv)
+        let lifecycle = mpvLifecycle
+        stateLock.unlock()
+        #if canImport(Libmpv) || canImport(MPVKit)
+        if isMpvBackend {
+            lifecycle?.withActiveHandle { mpv in
+                applyMpvPictureAdjustments(mpv, adjustments: adjustments)
+            }
+        }
+        #endif
     }
     #endif
 

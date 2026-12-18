@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.sp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.ingest.GuideHealthPolicy
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.StreamCapacity.RecordingAvailability
 import com.dialbird.app.ui.collectAsStateMultiplatform
@@ -123,14 +124,20 @@ internal fun ProviderDiagnosticsPanel(state: MainUiState, viewModel: DialbirdSto
             )
         }
         val hasSyncErr = source.lastSyncError.isNotBlank() || !guide?.lastGuideError.isNullOrBlank()
+        val isHorizonFrozen = GuideHealthPolicy.isHorizonFrozen(guide)
         Detail(
             text = listOfNotNull(
                 stringResource(Res.string.provider_health_channels) + " " + source.lastSyncChannelCount,
                 guide?.takeIf { it.epgConfigured }?.let { stringResource(Res.string.provider_health_programs) + " " + it.programsKept },
                 if (hasSyncErr) stringResource(Res.string.provider_health_sync_error) else null,
+                if (isHorizonFrozen) stringResource(Res.string.provider_health_epg_frozen) else null,
             ).joinToString("  ·  "),
-            color = if (hasSyncErr) DialbirdRose else DialbirdTextMuted,
-            live = hasSyncErr,
+            color = when {
+                hasSyncErr -> DialbirdRose
+                isHorizonFrozen -> DialbirdGold
+                else -> DialbirdTextMuted
+            },
+            live = hasSyncErr || isHorizonFrozen,
         )
         PlaybackStatistics(health)
         val capacity = when (viewModel.recordingAvailability(source.id)) {

@@ -471,4 +471,17 @@
     <string name="user_sync_counts">已同步个人资料：%1$d。已同步收藏：%2$d。</string>
     <string name="tmdb_key_saved">已保存 TMDB API 密钥</string>
     <string name="tmdb_key_cleared">已清除 TMDB API 密钥</string>
+    <string name="sports_box_score_failed">技术统计加载失败</string>
+    <string name="user_sync_smb_path_required">需要 SMB 同步路径</string>
+    <string name="player_manual_archive_title">回看 · %1$s</string>
+    <string name="sports_standings_unavailable">%1$s 暂无积分榜</string>
+    <string name="player_manual_catchup_subtitle">手动回看</string>
+    <string name="player_manual_archive_category">手动归档</string>
+    <string name="speed_test_failed">测速失败</string>
+    <string name="speed_test_no_result">测速未返回结果</string>
+    <string name="sports_box_score_unavailable">暂无技术统计</string>
+    <string name="player_alternate_stream_label">备用流</string>
+    <string name="sports_standings_failed">积分榜加载失败</string>
+    <string name="followed_programme_toast">已关注的节目：%2$s 的 %1$s</string>
+    <string name="err_playback_seek_unsupported">无法开始播放 — 服务器可能不支持此视频的跳转。请尝试重试或下载以离线播放。</string>
 </resources>

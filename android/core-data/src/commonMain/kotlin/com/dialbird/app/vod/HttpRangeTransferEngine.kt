@@ -2,6 +2,7 @@ package com.dialbird.app.vod
 
 import com.dialbird.app.data.platformFreeSpaceReserveBytes
 import com.dialbird.app.data.platformUsableSpaceBytes
+import com.dialbird.app.data.config.HeadUnsupportedCache
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
@@ -1343,7 +1344,9 @@ internal class HttpRangeTransferEngine(
                 }
             }
         }
-        if (totalBytes == null || etag.isEmpty() || lastModified.isEmpty()) {
+        if ((totalBytes == null || etag.isEmpty() || lastModified.isEmpty()) &&
+            !HeadUnsupportedCache.shared.isHeadUnsupported("", request.url)
+        ) {
             val headResp = runSuspendCatching {
                 httpClient.executeRawAsync(
                     HttpRequestSpec(
@@ -1356,7 +1359,9 @@ internal class HttpRangeTransferEngine(
                     ),
                 )
             }.getOrNull()
-            if (headResp != null && headResp.code in 200..299) {
+            if (headResp != null && (headResp.code == 405 || headResp.code == 501)) {
+                HeadUnsupportedCache.shared.recordHeadUnsupported("", request.url)
+            } else if (headResp != null && headResp.code in 200..299) {
                 if (totalBytes == null) {
                     val cr = headerValueIgnoreCase(headResp.headers, "Content-Range")
                     totalBytes = parseContentRangeTotalBytes(cr)

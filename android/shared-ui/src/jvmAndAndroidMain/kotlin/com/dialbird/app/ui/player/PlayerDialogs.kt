@@ -57,6 +57,14 @@ import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.vod.plexPlaybackModeLabelRes
 import com.dialbird.shared.ui.generated.resources.Res
+import com.dialbird.shared.ui.generated.resources.player_picture_adjustments_title
+import com.dialbird.shared.ui.generated.resources.player_picture_brightness
+import com.dialbird.shared.ui.generated.resources.player_picture_compare_original
+import com.dialbird.shared.ui.generated.resources.player_picture_contrast
+import com.dialbird.shared.ui.generated.resources.player_picture_gamma
+import com.dialbird.shared.ui.generated.resources.player_picture_hue
+import com.dialbird.shared.ui.generated.resources.player_picture_saturation
+import com.dialbird.shared.ui.generated.resources.player_picture_sharpen
 import com.dialbird.shared.ui.generated.resources.caption_edge_none
 import com.dialbird.shared.ui.generated.resources.caption_edge_outline
 import com.dialbird.shared.ui.generated.resources.caption_edge_shadow
@@ -349,6 +357,11 @@ internal fun PlayerQuickOptionsDialog(
     subUseMargins: Boolean,
     allowExternalPlayer: Boolean,
     aspectLabel: String,
+    pictureAdjustments: com.dialbird.app.player.PictureAdjustments = com.dialbird.app.player.PictureAdjustments.DEFAULT,
+    pictureCompareOriginal: Boolean = false,
+    onUpdatePictureAdjustments: (com.dialbird.app.player.PictureAdjustments) -> Unit = {},
+    onTogglePictureCompareOriginal: (Boolean) -> Unit = {},
+    onResetPictureAdjustments: () -> Unit = {},
     onZapChannel: (Int) -> Unit,
     onOpenRecents: () -> Unit,
     onLastChannel: () -> Unit,
@@ -705,6 +718,118 @@ internal fun PlayerQuickOptionsDialog(
                             selectable = true,
                         ) {
                             onSelectPgsHdrBrightnessPercent(pct)
+                        }
+                    }
+                }
+            }
+
+            if (activeEngineBackend.equals("libmpv", ignoreCase = true)) {
+                val isTv = com.dialbird.app.ui.theme.LocalIsTvDevice.current
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(Res.string.player_picture_adjustments_title),
+                            color = DialbirdTextMuted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.player_picture_compare_original),
+                                selected = pictureCompareOriginal,
+                                accentTint = DialbirdGold,
+                                selectable = true,
+                            ) {
+                                onTogglePictureCompareOriginal(!pictureCompareOriginal)
+                            }
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.common_reset),
+                            ) {
+                                onResetPictureAdjustments()
+                            }
+                        }
+                    }
+                    val intRows = listOf<Triple<org.jetbrains.compose.resources.StringResource, Int, (Int) -> Unit>>(
+                        Triple(
+                            Res.string.player_picture_contrast,
+                            pictureAdjustments.contrast,
+                        ) { v: Int -> onUpdatePictureAdjustments(pictureAdjustments.copy(contrast = v)) },
+                        Triple(
+                            Res.string.player_picture_brightness,
+                            pictureAdjustments.brightness,
+                        ) { v: Int -> onUpdatePictureAdjustments(pictureAdjustments.copy(brightness = v)) },
+                        Triple(
+                            Res.string.player_picture_saturation,
+                            pictureAdjustments.saturation,
+                        ) { v: Int -> onUpdatePictureAdjustments(pictureAdjustments.copy(saturation = v)) },
+                        Triple(
+                            Res.string.player_picture_gamma,
+                            pictureAdjustments.gamma,
+                        ) { v: Int -> onUpdatePictureAdjustments(pictureAdjustments.copy(gamma = v)) },
+                        Triple(
+                            Res.string.player_picture_hue,
+                            pictureAdjustments.hue,
+                        ) { v: Int -> onUpdatePictureAdjustments(pictureAdjustments.copy(hue = v)) },
+                    )
+                    intRows.forEach { (labelRes, value, onChange) ->
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("${stringResource(labelRes)}: $value", color = DialbirdWhite, fontSize = 12.sp)
+                                if (isTv) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        DialbirdActionPill("-10") { onChange((value - 10).coerceIn(-100, 100)) }
+                                        DialbirdActionPill("0") { onChange(0) }
+                                        DialbirdActionPill("+10") { onChange((value + 10).coerceIn(-100, 100)) }
+                                    }
+                                }
+                            }
+                            if (!isTv) {
+                                androidx.compose.material3.Slider(
+                                    value = value.toFloat(),
+                                    onValueChange = { onChange(it.toInt().coerceIn(-100, 100)) },
+                                    valueRange = -100f..100f,
+                                )
+                            }
+                        }
+                    }
+                    val sharpLabel = "${kotlin.math.round(pictureAdjustments.sharpen * 100f) / 100f}"
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("${stringResource(Res.string.player_picture_sharpen)}: $sharpLabel", color = DialbirdWhite, fontSize = 12.sp)
+                            if (isTv) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    DialbirdActionPill("-0.25") {
+                                        onUpdatePictureAdjustments(pictureAdjustments.copy(sharpen = (pictureAdjustments.sharpen - 0.25f).coerceIn(0f, 2f)))
+                                    }
+                                    DialbirdActionPill("0") {
+                                        onUpdatePictureAdjustments(pictureAdjustments.copy(sharpen = 0f))
+                                    }
+                                    DialbirdActionPill("+0.25") {
+                                        onUpdatePictureAdjustments(pictureAdjustments.copy(sharpen = (pictureAdjustments.sharpen + 0.25f).coerceIn(0f, 2f)))
+                                    }
+                                }
+                            }
+                        }
+                        if (!isTv) {
+                            androidx.compose.material3.Slider(
+                                value = pictureAdjustments.sharpen,
+                                onValueChange = {
+                                    onUpdatePictureAdjustments(pictureAdjustments.copy(sharpen = it.coerceIn(0f, 2f)))
+                                },
+                                valueRange = 0f..2f,
+                            )
                         }
                     }
                 }

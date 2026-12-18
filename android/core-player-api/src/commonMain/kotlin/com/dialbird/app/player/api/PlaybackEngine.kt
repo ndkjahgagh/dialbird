@@ -4,6 +4,7 @@ import com.dialbird.app.data.config.CaptionStylePrefs
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.MediaTrackOption
+import com.dialbird.app.player.PictureAdjustments
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.PlayerEngineConfig
@@ -210,6 +211,8 @@ interface PlaybackEngine {
     fun updateMultiViewSlotVideoCap(slotId: Int, maxWidth: Int, maxHeight: Int, maxFps: Int) {}
     fun updateAudioSyncOffsetMs(offsetMs: Int) {}
     fun updateBroadcastLoudnessMode(mode: BroadcastLoudnessMode) {}
+    /** v3.6.0: Live libmpv picture adjustments (contrast/brightness/saturation/gamma/hue/sharpen). */
+    fun updatePictureAdjustments(slotId: Int, adjustments: PictureAdjustments) {}
     fun applyLiveSettings(slotId: Int, config: PlayerEngineConfig, aspectMode: VideoAspectMode) {}
     fun releaseAll() {
         slots.value.keys.toList().forEach(::releaseSlot)

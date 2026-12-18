@@ -481,24 +481,26 @@ internal fun OnDemandSettingsCard(
             onCheckedChange = viewModel::setIntroDbEnabled,
         )
 
-        // M222: Offline download storage cap (0 = Off / Unlimited, synced with plex_offline_max_storage_gb).
-        OptionChipGroup(
-            title = stringResource(Res.string.home_plex_downloads),
-        ) {
-            val presets = listOf(0, 2, 5, 10, 25, 50)
-            presets.forEach { gb ->
-                val label = if (gb == 0) {
-                    stringResource(Res.string.settings_jellyfin_skip_off)
-                } else {
-                    "$gb GB"
+        // M222: Offline download storage cap (0 = Unlimited, synced with plex_offline_max_storage_gb).
+        if (state.enabledModules.hasAnyVod || state.vodDownloads.isNotEmpty()) {
+            OptionChipGroup(
+                title = stringResource(Res.string.settings_offline_max_storage_title),
+            ) {
+                val presets = listOf(0, 2, 5, 10, 20, 50)
+                presets.forEach { gb ->
+                    val label = if (gb == 0) {
+                        stringResource(Res.string.settings_offline_max_storage_unlimited)
+                    } else {
+                        "$gb GB"
+                    }
+                    DialbirdActionPill(
+                        label = label,
+                        selected = state.offlineMaxStorageGb == gb,
+                        accentTint = DialbirdGold,
+                        selectable = true,
+                        onClick = { viewModel.setOfflineMaxStorageGb(gb) },
+                    )
                 }
-                DialbirdActionPill(
-                    label = label,
-                    selected = state.offlineMaxStorageGb == gb,
-                    accentTint = DialbirdGold,
-                    selectable = true,
-                    onClick = { viewModel.setOfflineMaxStorageGb(gb) },
-                )
             }
         }
 

@@ -25,6 +25,7 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
     private var _focusedAudioSlotId: Int32 = 0
     private var _backgroundAudioOnly: Bool = false
     private var _captionOffsetMs: Int64 = 0
+    private var _pictureAdjustments: PictureAdjustments = PictureAdjustments.companion.DEFAULT
     private var perTitleSubtitleOffsetsMs: [String: Int64] = [:]
     private var _subUseMargins: Bool = false
     private var _audioSyncOffsetMs: Int32 = 0
@@ -272,6 +273,26 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         let copy = Array(handles.values)
         handlesLock.unlock()
         copy.forEach { $0.setSubtitleDelayMs(clamped) }
+    }
+
+    func currentPictureAdjustmentsSnapshot() -> PictureAdjustments {
+        telemetryLock.lock()
+        let cur = _pictureAdjustments
+        telemetryLock.unlock()
+        return cur
+    }
+
+    override func updatePictureAdjustments(slotId: Int32, adjustments: PictureAdjustments) {
+        let norm = adjustments.normalized()
+        telemetryLock.lock()
+        _pictureAdjustments = norm
+        telemetryLock.unlock()
+        handlesLock.lock()
+        let target = handles[slotId]
+        handlesLock.unlock()
+        #if canImport(Libmpv) || canImport(MPVKit)
+        target?.setPictureAdjustments(norm)
+        #endif
     }
 
     func setPerTitleSubtitleOffsetMs(_ offsetMs: Int64, titleScope: String?) {
@@ -985,8 +1006,13 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         stateLock.unlock()
         #if canImport(Libmpv) || canImport(MPVKit)
         if isMpvBackend {
+            let isHdmi = AppleMpvOptionBuilder.isHdmiRouteActive()
+            let channels = AppleMpvOptionBuilder.audioChannelsOption(engineConfig: config, isHdmiOutput: isHdmi)
+            let downmix = AppleMpvOptionBuilder.audioDownmixOption(engineConfig: config)
             lifecycle?.withActiveHandle { mpv in
                 _ = mpv_set_property_string(mpv, "sub-ass", config.useLibassForAss ? "yes" : "no")
+                _ = mpv_set_property_string(mpv, "audio-channels", channels)
+                _ = mpv_set_property_string(mpv, "ad-lavc-downmix", downmix)
                 applyMpvPgsHdrBrightness(mpv, percent: Int(config.clampedPgsHdrBrightnessPercent))
             }
         }

@@ -20,11 +20,14 @@ import com.dialbird.app.sports.SportsConfigBundle
 import com.dialbird.app.sports.SportsConfigLoader
 import com.dialbird.app.vm.core.DomainController
 import com.dialbird.app.vm.core.EspnFetcher
+import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.SportsPrefs
 import com.dialbird.app.vm.core.SportsTeamStore
+import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.UiStateAccess
 import com.dialbird.app.vm.core.VmAtomicLong
 import com.dialbird.app.vm.core.VmAtomicReference
+import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.vmCurrentTimeMs
 import com.dialbird.app.vm.core.vmIoDispatcher
 import kotlinx.atomicfu.locks.SynchronizedObject
@@ -95,6 +98,7 @@ class SportsController(
     private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val clock: () -> Long = { vmCurrentTimeMs() },
     private val epgRevision: () -> Long = { SyncRepository.epgRevision.value },
+    private val strings: Strings = KeyTokenStrings,
 ) : DomainController(parent) {
     private data class SportsMatchEnv(
         val catalogGen: Long,
@@ -947,7 +951,7 @@ class SportsController(
                         cur.copy(
                             sports = cur.sports.copy(
                                 isLoadingStandings = false,
-                                standingsError = "Standings unavailable for $leagueLabel",
+                                standingsError = strings.str(VmStringKey.SPORTS_STANDINGS_UNAVAILABLE, leagueLabel),
                             ),
                         )
                     }
@@ -958,7 +962,7 @@ class SportsController(
             throw c
         } catch (t: Throwable) {
             val scrubbed = PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(t.message.orEmpty())
-                .ifBlank { "Standings failed to load" }
+                .ifBlank { strings.str(VmStringKey.SPORTS_STANDINGS_FAILED) }
             if (standingsGen.get() == myGen) {
                 withContext(mainImmediate) {
                     if (standingsGen.get() == myGen) {
@@ -1066,7 +1070,7 @@ class SportsController(
                         cur.copy(
                             sports = cur.sports.copy(
                                 isLoadingBoxScore = false,
-                                boxScoreError = "Box score unavailable",
+                                boxScoreError = strings.str(VmStringKey.SPORTS_BOX_SCORE_UNAVAILABLE),
                             ),
                         )
                     }
@@ -1077,7 +1081,7 @@ class SportsController(
             throw c
         } catch (t: Throwable) {
             val scrubbed = PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(t.message.orEmpty())
-                .ifBlank { "Box score failed to load" }
+                .ifBlank { strings.str(VmStringKey.SPORTS_BOX_SCORE_FAILED) }
             if (boxScoreGen.get() == myGen) {
                 withContext(mainImmediate) {
                     if (boxScoreGen.get() == myGen) {

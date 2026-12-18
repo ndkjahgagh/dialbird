@@ -1148,11 +1148,10 @@ struct SettingsView: View {
                             .font(DialbirdTheme.font(13, weight: .semibold))
                             .foregroundStyle(theme.textPrimary)
                         Picker(model.loc("settings_audio_output_mode"), selection: Binding(
-                            get: { st.audioOutputMode },
+                            get: { st.audioOutputMode == .softwarePcm ? AudioOutputMode.softwarePcm : AudioOutputMode.auto },
                             set: { model.store.setAudioOutputMode(mode: $0) }
                         )) {
                             Text(model.loc("player_audio_auto")).tag(AudioOutputMode.auto)
-                            Text(model.loc("player_audio_hdmi_passthrough")).tag(AudioOutputMode.hdmiPassthrough)
                             Text(model.loc("player_audio_software_pcm")).tag(AudioOutputMode.softwarePcm)
                         }
                         .pickerStyle(.segmented)
@@ -1167,7 +1166,9 @@ struct SettingsView: View {
                         .font(DialbirdTheme.font(11))
                         .foregroundStyle(theme.textMuted)
 
-                    let passthrough = st.audioOutputMode == .hdmiPassthrough
+                    // M236: Apple AVFoundation decodes on-device to LPCM (no raw HDMI bitstream passthrough),
+                    // so Broadcast Loudness remains active and is never disabled by a legacy synced passthrough pref.
+                    let passthrough = false
                     VStack(alignment: .leading, spacing: 6) {
                         Text(model.loc("player_loudness_title"))
                             .font(DialbirdTheme.font(13, weight: .semibold))

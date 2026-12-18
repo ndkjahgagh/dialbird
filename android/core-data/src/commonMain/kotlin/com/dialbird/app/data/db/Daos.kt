@@ -1047,6 +1047,9 @@ interface EpgProgramDao {
     @Query("SELECT COUNT(*) FROM epg_programs WHERE sourceId = :sourceId")
     suspend fun countForSource(sourceId: String): Int
 
+    @Query("SELECT MAX(endEpochSec) FROM epg_programs WHERE sourceId = :sourceId")
+    suspend fun maxEndEpochSecForSource(sourceId: String): Long?
+
     @Query("SELECT COUNT(*) FROM epg_programs_staging WHERE sourceId = :sourceId")
     suspend fun countStagingForSource(sourceId: String): Int
 
@@ -1876,6 +1879,21 @@ interface AutoDvrRuleDao {
 
     @Query("UPDATE auto_dvr_rules SET enabled = :enabled WHERE id = :id")
     suspend fun setEnabled(id: String, enabled: Boolean)
+
+    @Query(
+        "UPDATE auto_dvr_rules SET label = :label, ruleType = :ruleType, matchQuery = :matchQuery, " +
+            "channelId = :channelId, prePaddingMinutes = :prePaddingMinutes, postPaddingMinutes = :postPaddingMinutes " +
+            "WHERE id = :id"
+    )
+    suspend fun updateRule(
+        id: String,
+        label: String,
+        ruleType: String,
+        matchQuery: String,
+        channelId: String?,
+        prePaddingMinutes: Int,
+        postPaddingMinutes: Int,
+    ): Int
 
     @Query("DELETE FROM auto_dvr_rules WHERE id = :id")
     suspend fun deleteById(id: String)

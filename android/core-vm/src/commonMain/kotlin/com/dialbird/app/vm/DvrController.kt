@@ -224,6 +224,16 @@ class DvrController(
         postPad: Int = 30,
     ) = autoDvr.addAutoDvrRule(label, ruleType, matchQuery, channelId, prePad, postPad)
 
+    fun updateAutoDvrRule(
+        id: String,
+        label: String,
+        ruleType: String,
+        matchQuery: String,
+        channelId: String? = null,
+        prePad: Int = 2,
+        postPad: Int = 30,
+    ) = autoDvr.updateAutoDvrRule(id, label, ruleType, matchQuery, channelId, prePad, postPad)
+
     fun addMyTeamsAutoDvrRules() = autoDvr.addMyTeamsAutoDvrRules()
 
     fun toggleAutoDvrRule(id: String, enabled: Boolean) = autoDvr.toggleAutoDvrRule(id, enabled)

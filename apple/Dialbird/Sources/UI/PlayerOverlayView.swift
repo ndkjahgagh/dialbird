@@ -1148,6 +1148,50 @@ struct PlayerOverlayView: View {
                     .buttonStyle(.bordered)
                 }
 
+                if model.isMpvActiveOnPrimarySlot || activeEngine.caseInsensitiveCompare("libmpv") == .orderedSame {
+                    let pic = st.pictureAdjustments
+                    Section(model.loc("player_picture_adjustments_title")) {
+                        Toggle(model.loc("player_picture_compare_original"), isOn: Binding(
+                            get: { st.pictureCompareOriginal },
+                            set: { model.store.setPictureCompareOriginal(compare: $0) }
+                        ))
+                        pictureIntControl(
+                            title: model.loc("player_picture_contrast"),
+                            value: Int(pic.contrast),
+                            onChange: { model.store.setPictureAdjustments(adjustments: pic.doCopy(contrast: Int32($0), brightness: pic.brightness, saturation: pic.saturation, gamma: pic.gamma, hue: pic.hue, sharpen: pic.sharpen)) }
+                        )
+                        pictureIntControl(
+                            title: model.loc("player_picture_brightness"),
+                            value: Int(pic.brightness),
+                            onChange: { model.store.setPictureAdjustments(adjustments: pic.doCopy(contrast: pic.contrast, brightness: Int32($0), saturation: pic.saturation, gamma: pic.gamma, hue: pic.hue, sharpen: pic.sharpen)) }
+                        )
+                        pictureIntControl(
+                            title: model.loc("player_picture_saturation"),
+                            value: Int(pic.saturation),
+                            onChange: { model.store.setPictureAdjustments(adjustments: pic.doCopy(contrast: pic.contrast, brightness: pic.brightness, saturation: Int32($0), gamma: pic.gamma, hue: pic.hue, sharpen: pic.sharpen)) }
+                        )
+                        pictureIntControl(
+                            title: model.loc("player_picture_gamma"),
+                            value: Int(pic.gamma),
+                            onChange: { model.store.setPictureAdjustments(adjustments: pic.doCopy(contrast: pic.contrast, brightness: pic.brightness, saturation: pic.saturation, gamma: Int32($0), hue: pic.hue, sharpen: pic.sharpen)) }
+                        )
+                        pictureIntControl(
+                            title: model.loc("player_picture_hue"),
+                            value: Int(pic.hue),
+                            onChange: { model.store.setPictureAdjustments(adjustments: pic.doCopy(contrast: pic.contrast, brightness: pic.brightness, saturation: pic.saturation, gamma: pic.gamma, hue: Int32($0), sharpen: pic.sharpen)) }
+                        )
+                        pictureSharpenControl(
+                            title: model.loc("player_picture_sharpen"),
+                            value: Double(pic.sharpen),
+                            onChange: { model.store.setPictureAdjustments(adjustments: pic.doCopy(contrast: pic.contrast, brightness: pic.brightness, saturation: pic.saturation, gamma: pic.gamma, hue: pic.hue, sharpen: Float($0))) }
+                        )
+                        Button(model.loc("common_reset")) {
+                            model.store.resetPictureAdjustments()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+
                 if let activeCh = activeChannel(for: sp, state: st) {
                     Section(model.loc("catchup_diagnostics_section")) {
                         Button(model.loc("catchup_test_btn")) {
@@ -2213,6 +2257,62 @@ private struct TrickplayTilePreviewView: View {
         }.value
         guard !Task.isCancelled, let cropped else { return }
         tileImage = cropped
+    }
+}
+
+@ViewBuilder
+private func pictureIntControl(
+    title: String,
+    value: Int,
+    onChange: @escaping (Int) -> Void
+) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+        Text("\(title): \(value)")
+            .font(DialbirdTheme.font(12, weight: .semibold))
+        #if os(tvOS)
+        HStack(spacing: 8) {
+            Button("-10") { onChange(max(-100, value - 10)) }.buttonStyle(.bordered)
+            Button("0") { onChange(0) }.buttonStyle(.bordered)
+            Button("+10") { onChange(min(100, value + 10)) }.buttonStyle(.bordered)
+        }
+        #else
+        Slider(
+            value: Binding(
+                get: { Double(value) },
+                set: { onChange(max(-100, min(100, Int($0.rounded())))) }
+            ),
+            in: -100...100,
+            step: 1
+        )
+        #endif
+    }
+}
+
+@ViewBuilder
+private func pictureSharpenControl(
+    title: String,
+    value: Double,
+    onChange: @escaping (Double) -> Void
+) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+        Text("\(title): \(String(format: "%.2f", value))")
+            .font(DialbirdTheme.font(12, weight: .semibold))
+        #if os(tvOS)
+        HStack(spacing: 8) {
+            Button("-0.25") { onChange(max(0, value - 0.25)) }.buttonStyle(.bordered)
+            Button("0") { onChange(0) }.buttonStyle(.bordered)
+            Button("+0.25") { onChange(min(2, value + 0.25)) }.buttonStyle(.bordered)
+        }
+        #else
+        Slider(
+            value: Binding(
+                get: { value },
+                set: { onChange(max(0, min(2, $0))) }
+            ),
+            in: 0...2,
+            step: 0.05
+        )
+        #endif
     }
 }
 

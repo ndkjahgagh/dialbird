@@ -479,4 +479,17 @@
     <string name="user_sync_counts">Profiles synced: %1$d. Favorites synced: %2$d.</string>
     <string name="tmdb_key_saved">TMDB API key saved</string>
     <string name="tmdb_key_cleared">TMDB API key cleared</string>
+    <string name="sports_box_score_failed">Box score failed to load</string>
+    <string name="user_sync_smb_path_required">SMB sync path is required</string>
+    <string name="player_manual_archive_title">Archive · %1$s</string>
+    <string name="sports_standings_unavailable">Standings unavailable for %1$s</string>
+    <string name="player_manual_catchup_subtitle">Manual Catch-Up</string>
+    <string name="player_manual_archive_category">Manual Archive</string>
+    <string name="speed_test_failed">Speed test failed</string>
+    <string name="speed_test_no_result">Speed test returned no result</string>
+    <string name="sports_box_score_unavailable">Box score unavailable</string>
+    <string name="player_alternate_stream_label">Alternate Stream</string>
+    <string name="sports_standings_failed">Standings failed to load</string>
+    <string name="followed_programme_toast">Followed programme: %1$s on %2$s</string>
+    <string name="err_playback_seek_unsupported">Playback could not start — the server may not support seeking this video. Try Retry or Download for offline playback.</string>
 </resources>

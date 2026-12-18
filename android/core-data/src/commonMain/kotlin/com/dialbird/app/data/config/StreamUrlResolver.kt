@@ -1240,6 +1240,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         catchupOffsetMinutes: Int = 0,
         catchupId: String = "",
         catchupCorrectionMinutes: Int? = null,
+        xtreamTimeshiftFormatOverride: String? = null,
     ): ResolvedPlaybackRequest? {
         if (!isCatchupAvailable(channel, program, nowEpochSec)) return null
         val effectiveCorrectionMin = effectiveCatchupCorrectionMinutes(channel, catchupCorrectionMinutes)
@@ -1269,6 +1270,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
             globalDefaultUserAgent = globalDefaultUserAgent,
             backupDnsIndex = backupDnsIndex,
             catchupId = effectiveCatchupId,
+            xtreamTimeshiftFormatOverride = xtreamTimeshiftFormatOverride,
         ).takeIf { request ->
             !containsCredentialPlaceholder(request.url) &&
                 (if (request.allowPrivateLan) isSafeHttpUrl(request.url) else isPublicNonLanHttpUrl(request.url))
@@ -1313,6 +1315,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         catchupOffsetMinutes: Int = 0,
         catchupId: String = "",
         catchupCorrectionMinutes: Int? = null,
+        xtreamTimeshiftFormatOverride: String? = null,
     ): ResolvedPlaybackRequest? {
         if (!channel.hasCatchup || nowEpochSec <= 60L) return null
         if (source?.sourceType == SourceType.STALKER.name && channel.catchupSource.isBlank()) return null
@@ -1348,6 +1351,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
             globalDefaultUserAgent = globalDefaultUserAgent,
             backupDnsIndex = backupDnsIndex,
             catchupId = sanitizeHeaderValue(catchupId),
+            xtreamTimeshiftFormatOverride = xtreamTimeshiftFormatOverride,
         )
         if (containsCredentialPlaceholder(request.url)) return null
         val urlSafe = if (request.allowPrivateLan) {
@@ -1396,23 +1400,43 @@ object StreamUrlResolver : StreamUrlResolverBase() {
             detail = "Unable to construct a safe catch-up archive URL",
         )
 
-        val redactedUrl = redactArchiveSampleUrl(sampleReq.url, source?.id.orEmpty(), secrets)
+        val sourceIdKey = source?.id.orEmpty()
+        val redactedUrl = redactArchiveSampleUrl(sampleReq.url, sourceIdKey, secrets)
         return try {
-            var resp = httpClient.executeRawAsync(
-                HttpRequestSpec(
-                    url = sampleReq.url,
-                    method = "HEAD",
-                    headers = sampleReq.headers,
-                    userAgent = sampleReq.userAgent,
-                    allowPrivateLan = sampleReq.allowPrivateLan,
-                    connectTimeoutMs = 6_000L,
-                    readTimeoutMs = 8_000L,
-                    callTimeoutMs = 10_000L,
-                    maxResponseBytes = 64L * 1024L,
-                    registerWithSyncRequests = false,
-                ),
-            )
-            if (resp.code == 405 || resp.code == 501) {
+            val skipHead = HeadUnsupportedCache.shared.isHeadUnsupported(sourceIdKey, sampleReq.url)
+            var resp = if (skipHead) {
+                httpClient.executeRawAsync(
+                    HttpRequestSpec(
+                        url = sampleReq.url,
+                        method = "GET",
+                        headers = sampleReq.headers + ("Range" to "bytes=0-0"),
+                        userAgent = sampleReq.userAgent,
+                        allowPrivateLan = sampleReq.allowPrivateLan,
+                        connectTimeoutMs = 6_000L,
+                        readTimeoutMs = 8_000L,
+                        callTimeoutMs = 10_000L,
+                        maxResponseBytes = 64L * 1024L,
+                        registerWithSyncRequests = false,
+                    ),
+                )
+            } else {
+                httpClient.executeRawAsync(
+                    HttpRequestSpec(
+                        url = sampleReq.url,
+                        method = "HEAD",
+                        headers = sampleReq.headers,
+                        userAgent = sampleReq.userAgent,
+                        allowPrivateLan = sampleReq.allowPrivateLan,
+                        connectTimeoutMs = 6_000L,
+                        readTimeoutMs = 8_000L,
+                        callTimeoutMs = 10_000L,
+                        maxResponseBytes = 64L * 1024L,
+                        registerWithSyncRequests = false,
+                    ),
+                )
+            }
+            if (!skipHead && (resp.code == 405 || resp.code == 501)) {
+                HeadUnsupportedCache.shared.recordHeadUnsupported(sourceIdKey, sampleReq.url)
                 resp = httpClient.executeRawAsync(
                     HttpRequestSpec(
                         url = sampleReq.url,
@@ -1492,6 +1516,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         globalDefaultUserAgent: String,
         backupDnsIndex: Int,
         catchupId: String = "",
+        xtreamTimeshiftFormatOverride: String? = null,
     ): ResolvedPlaybackRequest {
         val baseLiveUrl = resolveStreamRefAtDnsIndex(channel.streamRef, secrets, backupDnsIndex = backupDnsIndex)
         val primaryLiveUrl = if (backupDnsIndex > 0) {
@@ -1578,7 +1603,11 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                         val streamIdPart = openedStreamRef.removePrefix("xtream:live:").substringBefore('.')
                         val u = UrlSecurityPolicy.urlEncodePreservingAt(secrets.xtreamUsername)
                         val p = UrlSecurityPolicy.urlEncodePreservingAt(secrets.xtreamPassword)
-                        val formattedStart = CatchupTemplateEngine.formatInZone(startSec, "yyyy-MM-dd:HH-mm", tz)
+                        val tsPattern = xtreamTimeshiftFormatOverride
+                            ?.takeIf { it in CatchupTemplateEngine.XTREAM_TIMESHIFT_FORMAT_CANDIDATES }
+                            ?: source?.id?.let(CatchupTemplateEngine::getXtreamTimeshiftFormat)
+                            ?: CatchupTemplateEngine.DEFAULT_XTREAM_TIMESHIFT_FORMAT
+                        val formattedStart = CatchupTemplateEngine.formatCatchupTimestamp(startSec, tsPattern, tz)
                         "$base/timeshift/$u/$p/$durationMin/$formattedStart/$streamIdPart.ts"
                     }
                 } else {
@@ -1590,7 +1619,11 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                         val tail = mXc.tail
                         val idPart = tail.substringBefore('?').substringBefore('.')
                         val query = tail.substringAfter('?', "").let { if (it.isNotEmpty()) "?$it" else "" }
-                        val formattedStart = CatchupTemplateEngine.formatInZone(startSec, "yyyy-MM-dd:HH-mm", tz)
+                        val tsPattern = xtreamTimeshiftFormatOverride
+                            ?.takeIf { it in CatchupTemplateEngine.XTREAM_TIMESHIFT_FORMAT_CANDIDATES }
+                            ?: source?.id?.let(CatchupTemplateEngine::getXtreamTimeshiftFormat)
+                            ?: CatchupTemplateEngine.DEFAULT_XTREAM_TIMESHIFT_FORMAT
+                        val formattedStart = CatchupTemplateEngine.formatCatchupTimestamp(startSec, tsPattern, tz)
                         "$base/timeshift/$u/$p/$durationMin/$formattedStart/$idPart.ts$query"
                     } else {
                         CatchupTemplateEngine.appendUrlSuffix(baseLiveUrl, "utc=$startSec&lutc=$nowEpochSec")

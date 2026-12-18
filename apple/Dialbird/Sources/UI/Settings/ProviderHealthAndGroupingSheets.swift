@@ -102,6 +102,17 @@ struct ProviderHealthSheet: View {
                                 if hasSyncErr {
                                     parts.append(model.loc("provider_health_sync_error"))
                                 }
+                                if let g = guide,
+                                   g.epgConfigured,
+                                   g.programsKept > 0,
+                                   g.maxProgramEndEpochSec > 0 {
+                                    let nowSec = Int64(Date().timeIntervalSince1970)
+                                    let frozen = g.maxProgramEndEpochSec <= nowSec
+                                        || (g.lastHorizonAdvanceEpochSec > 0 && nowSec - g.lastHorizonAdvanceEpochSec >= 172_800)
+                                    if frozen {
+                                        parts.append(model.loc("provider_health_epg_frozen"))
+                                    }
+                                }
                                 return parts
                             }()
                             Text(guideLineParts.joined(separator: "  ·  "))

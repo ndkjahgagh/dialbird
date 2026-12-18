@@ -885,6 +885,7 @@ internal object MpvOptionsBuilder {
         if (pic.brightness != 0) opts["brightness"] = pic.brightness.toString()
         if (pic.saturation != 0) opts["saturation"] = pic.saturation.toString()
         if (pic.gamma != 0) opts["gamma"] = pic.gamma.toString()
+        if (pic.hue != 0) opts["hue"] = pic.hue.toString()
         if (pic.sharpen > 0f) opts["sharpen"] = String.format(Locale.US, "%.2f", pic.sharpen)
 
         // Native libass / PGS subtitle rendering (zero Android 14 SELinux Fontconfig stall)

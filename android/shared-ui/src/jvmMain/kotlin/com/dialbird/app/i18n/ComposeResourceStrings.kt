@@ -315,6 +315,19 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.TMDB_KEY_CLEARED -> Res.string.tmdb_key_cleared
     VmStringKey.VOD_DOWNLOAD_FAILED -> Res.string.vod_download_failed
     VmStringKey.VOD_ERR_LOAD_FAILED -> Res.string.vod_err_load_failed
+    VmStringKey.FOLLOWED_PROGRAMME_TOAST -> Res.string.followed_programme_toast
+    VmStringKey.SPORTS_STANDINGS_UNAVAILABLE -> Res.string.sports_standings_unavailable
+    VmStringKey.SPORTS_STANDINGS_FAILED -> Res.string.sports_standings_failed
+    VmStringKey.SPORTS_BOX_SCORE_UNAVAILABLE -> Res.string.sports_box_score_unavailable
+    VmStringKey.SPORTS_BOX_SCORE_FAILED -> Res.string.sports_box_score_failed
+    VmStringKey.SPEED_TEST_NO_RESULT -> Res.string.speed_test_no_result
+    VmStringKey.SPEED_TEST_FAILED -> Res.string.speed_test_failed
+    VmStringKey.PLAYER_MANUAL_ARCHIVE_TITLE -> Res.string.player_manual_archive_title
+    VmStringKey.PLAYER_MANUAL_CATCHUP_SUBTITLE -> Res.string.player_manual_catchup_subtitle
+    VmStringKey.PLAYER_MANUAL_ARCHIVE_CATEGORY -> Res.string.player_manual_archive_category
+    VmStringKey.PLAYER_ALTERNATE_STREAM_LABEL -> Res.string.player_alternate_stream_label
+    VmStringKey.ERR_PLAYBACK_SEEK_UNSUPPORTED -> Res.string.err_playback_seek_unsupported
+    VmStringKey.USER_SYNC_SMB_PATH_REQUIRED -> Res.string.user_sync_smb_path_required
 }
 
 fun VmPluralKey.toComposeResource(): PluralStringResource = when (this) {

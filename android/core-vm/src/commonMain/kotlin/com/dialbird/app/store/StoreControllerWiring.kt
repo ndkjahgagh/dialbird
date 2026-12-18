@@ -908,6 +908,7 @@ internal fun DialbirdStore.createSports(): SportsController = SportsController(
     defaultDispatcher = defaultDispatcher,
     mainImmediate = mainImmediate,
     clock = storePlatform::currentTimeMs,
+    strings = strings,
 )
 
 
@@ -926,7 +927,11 @@ internal fun DialbirdStore.createSync(): SourceSyncController = SourceSyncContro
             if (uiStateHolder.value.enabledModules.effectiveDvr) dvr.evaluateAutoDvrRules()
             uxPersonalization.evaluateFollowedProgrammesAsync()
         }
-        override fun clearVodSourceCache(sourceId: String) = vod.clearSourceCache(sourceId)
+        override fun clearVodSourceCache(sourceId: String) {
+            vod.clearSourceCache(sourceId)
+            streamFormatHintCache.invalidateSource(sourceId)
+            com.dialbird.app.data.config.HeadUnsupportedCache.shared.invalidateSource(sourceId)
+        }
         override fun onGuideHealthUpdated() = this@createSync.refreshGuideHealth()
         override fun recordSyncEvent(completed: Boolean) = storePlatform.recordSyncFeedbackEvent(completed)
     },
@@ -1004,7 +1009,7 @@ internal fun DialbirdStore.createMultiView(): MultiViewController = MultiViewCon
     defaultDispatcher = defaultDispatcher,
     mainImmediate = mainImmediate,
     nowMs = storePlatform::currentTimeMs,
-)
+).also { it.attachStreamFormatHintCache(streamFormatHintCache) }
 
 internal fun DialbirdStore.createLan(): LanOnboardingController = LanOnboardingController(
     parent = parentScope,

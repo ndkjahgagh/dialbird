@@ -307,7 +307,7 @@ internal class NetworkAndChannelDiagnosticsDelegate(
                     withContext(ctx.mainImmediate) {
                         if (speedTestGen.get() == myGen) {
                             ctx.ui.update { cur ->
-                                cur.copy(speedTest = cur.speedTest.copy(isRunning = false, error = "Speed test returned no result"))
+                                cur.copy(speedTest = cur.speedTest.copy(isRunning = false, error = ctx.str(VmStringKey.SPEED_TEST_NO_RESULT)))
                             }
                         }
                     }
@@ -325,7 +325,7 @@ internal class NetworkAndChannelDiagnosticsDelegate(
             throw c
         } catch (t: Throwable) {
             val safeError = PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(t.message.orEmpty())
-                .ifBlank { "Speed test failed" }
+                .ifBlank { ctx.str(VmStringKey.SPEED_TEST_FAILED) }
             if (speedTestGen.get() == myGen) {
                 withContext(ctx.mainImmediate) {
                     if (speedTestGen.get() == myGen) {

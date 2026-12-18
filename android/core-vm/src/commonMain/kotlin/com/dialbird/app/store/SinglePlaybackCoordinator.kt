@@ -178,6 +178,13 @@ internal class SinglePlaybackCoordinator(
     var previousPlayedChannelId: String? = null
     @Volatile internal var lastZapOrOpenElapsedMs: Long = -1L
     @Volatile private var lastZapPressElapsedMs: Long = -1L
+    internal var slot0UsedFormatHintChannelId: String? = null
+    internal var slot0FormatFlipUsedAltUrl: Boolean = false
+    internal var slot0ActiveSourceId: String = ""
+    internal var slot0ActiveCatchupFormat: String? = null
+    internal var slot0ActiveCatchupSourceId: String = ""
+    internal val slot0TriedCatchupFormats = mutableSetOf<String>()
+    internal var slot0CatchupFormatDiscovered: Boolean = false
     private var appliedVodAudioPrepGen: Long = -1L
     private var appliedVodSubPrepGen: Long = -1L
 
@@ -246,6 +253,17 @@ internal class SinglePlaybackCoordinator(
         backgroundLiveAudioReloadCount = 0
         waitingForConnectivitySlot0 = false
         waitingForConnectivityDnsIndex = 0
+        slot0UsedFormatHintChannelId = null
+        slot0FormatFlipUsedAltUrl = false
+        slot0ActiveCatchupFormat = null
+        slot0ActiveCatchupSourceId = (target as? ActivePlaybackTarget.CatchupProgram)?.channel?.sourceId.orEmpty()
+        slot0TriedCatchupFormats.clear()
+        slot0CatchupFormatDiscovered = false
+        slot0ActiveSourceId = when (target) {
+            is ActivePlaybackTarget.LiveChannel -> target.channel.sourceId
+            is ActivePlaybackTarget.CatchupProgram -> target.channel.sourceId
+            else -> ""
+        }
         store.activeTarget = target
         activePlaybackOwnerProfileId = ownerProfileId
         activeOfflineDownload = offlineDownload
@@ -512,6 +530,20 @@ internal class SinglePlaybackCoordinator(
                         )
                     }
                     val chId = store.uiStateHolder.value.singlePlayer.activeChannelId
+                    val srcId = slot0ActiveSourceId.ifBlank { store.uiStateHolder.value.singlePlayer.activeSourceId }
+                    if (slot.isLive && slot.formatFlipAttempted && slot.format != StreamFormat.AUTO && chId.isNotEmpty() && srcId.isNotEmpty()) {
+                        store.streamFormatHintCache.put(chId, srcId, slot.format, slot0FormatFlipUsedAltUrl)
+                    }
+                    slot0UsedFormatHintChannelId = null
+                    slot0FormatFlipUsedAltUrl = false
+                    if (slot0CatchupFormatDiscovered && slot0ActiveCatchupFormat != null && slot0ActiveCatchupSourceId.isNotEmpty()) {
+                        com.dialbird.app.data.config.CatchupTemplateEngine.setXtreamTimeshiftFormat(
+                            slot0ActiveCatchupSourceId,
+                            slot0ActiveCatchupFormat!!,
+                            store.prefs,
+                        )
+                        slot0CatchupFormatDiscovered = false
+                    }
                     backgroundLiveAudioReloadCount = 0
                     waitingForConnectivitySlot0 = false
                     val gen = store.slotState0Internal()?.prepGen ?: -1L
@@ -867,6 +899,7 @@ internal class SinglePlaybackCoordinator(
         program: EpgProgramEntity,
         backupDnsIndex: Int = 0,
         preparingSinglePlayer: Boolean = false,
+        xtreamTimeshiftFormatOverride: String? = null,
     ): ResolvedPlaybackRequest? =
         if (store.uiStateHolder.value.sources.none { it.id == channel.sourceId && it.enabled } ||
             !store.parentalSession.allowsChannelWithPrefs(channel) ||
@@ -891,6 +924,7 @@ internal class SinglePlaybackCoordinator(
                     nowEpochSec = store.storePlatform.currentTimeMs() / 1000L,
                     backupDnsIndex = backupDnsIndex,
                     catchupOffsetMinutes = catchupOffsetMin,
+                    xtreamTimeshiftFormatOverride = xtreamTimeshiftFormatOverride,
                 )
             } else {
                 resolveCatchupWithSyntheticFallbackAtDnsIndex(
@@ -901,6 +935,7 @@ internal class SinglePlaybackCoordinator(
                     nowEpochSec = store.storePlatform.currentTimeMs() / 1000L,
                     backupDnsIndex = backupDnsIndex,
                     catchupOffsetMinutes = catchupOffsetMin,
+                    xtreamTimeshiftFormatOverride = xtreamTimeshiftFormatOverride,
                 )
             }
             resolved?.copy(
@@ -991,6 +1026,7 @@ internal class SinglePlaybackCoordinator(
         nowEpochSec: Long = store.storePlatform.currentTimeMs() / 1000L,
         backupDnsIndex: Int = 0,
         catchupOffsetMinutes: Int = 0,
+        xtreamTimeshiftFormatOverride: String? = null,
     ): ResolvedPlaybackRequest? {
         val state = store.uiStateHolder.value
         StreamUrlResolver.resolveCatchupPlaybackAtDnsIndex(
@@ -1002,6 +1038,7 @@ internal class SinglePlaybackCoordinator(
             nowEpochSec = nowEpochSec,
             backupDnsIndex = backupDnsIndex,
             catchupOffsetMinutes = catchupOffsetMinutes,
+            xtreamTimeshiftFormatOverride = xtreamTimeshiftFormatOverride,
         )?.let { return it }
 
         if (!isSyntheticCatchupEligible(channel, program, nowEpochSec, state)) return null
@@ -1022,6 +1059,7 @@ internal class SinglePlaybackCoordinator(
                 nowEpochSec = nowEpochSec,
                 backupDnsIndex = backupDnsIndex,
                 catchupOffsetMinutes = catchupOffsetMinutes,
+                xtreamTimeshiftFormatOverride = xtreamTimeshiftFormatOverride,
             )
         } else {
             StreamUrlResolver.resolveManualArchivePlaybackAtDnsIndex(
@@ -1034,6 +1072,7 @@ internal class SinglePlaybackCoordinator(
                 nowEpochSec = nowEpochSec,
                 backupDnsIndex = backupDnsIndex,
                 catchupOffsetMinutes = catchupOffsetMinutes,
+                xtreamTimeshiftFormatOverride = xtreamTimeshiftFormatOverride,
             )
         }
     }
@@ -1624,9 +1663,9 @@ internal class SinglePlaybackCoordinator(
             tvgIdLower = "__manual_archive__",
             startEpochSec = clampedStart,
             endEpochSec = endSec,
-            title = "Archive · $displayTitle",
-            subtitle = "Manual Catch-Up",
-            category = "Manual Archive",
+            title = store.str(VmStringKey.PLAYER_MANUAL_ARCHIVE_TITLE, displayTitle),
+            subtitle = store.str(VmStringKey.PLAYER_MANUAL_CATCHUP_SUBTITLE),
+            category = store.str(VmStringKey.PLAYER_MANUAL_ARCHIVE_CATEGORY),
         )
         val catchupTarget = ActivePlaybackTarget.CatchupProgram(
             channel = rawChannel,
@@ -2046,8 +2085,23 @@ internal class SinglePlaybackCoordinator(
     ) {
         if (!store.hostLifecycle.isHostForeground && !store.hostLifecycle.backgroundLiveAudioActive) return
         singlePlayerBackupDnsIndex = backupDnsIndex
+        slot0ActiveSourceId = channel.sourceId
         val baseReq = liveRequestAtDnsIndex(channel, backupDnsIndex, preparingSinglePlayer = true)
-        val req = if (baseReq != null && !overrideUrl.isNullOrBlank()) baseReq.copy(url = overrideUrl) else baseReq
+        val hint = if (baseReq != null && forcedFormat == StreamFormat.AUTO && overrideUrl.isNullOrBlank() && channel.drmScheme.isBlank()) {
+            store.streamFormatHintCache.get(channel.channelId)?.takeIf { it.sourceId == channel.sourceId }
+        } else null
+        val effFormat = hint?.format ?: forcedFormat
+        val hintedAltUrl = if (hint?.flipXtreamUrl == true && baseReq != null) {
+            StreamUrlResolver.alternateXtreamLiveUrl(baseReq.url)
+        } else null
+        if (hint != null) {
+            slot0UsedFormatHintChannelId = channel.channelId
+        }
+        val req = when {
+            baseReq != null && !overrideUrl.isNullOrBlank() -> baseReq.copy(url = overrideUrl)
+            baseReq != null && !hintedAltUrl.isNullOrBlank() -> baseReq.copy(url = hintedAltUrl)
+            else -> baseReq
+        }
         if (req == null) {
             store.uiStateHolder.update {
                 it.copy(
@@ -2064,7 +2118,7 @@ internal class SinglePlaybackCoordinator(
             request = req,
             channelId = channel.channelId,
             isLive = true,
-            forcedFormat = forcedFormat,
+            forcedFormat = effFormat,
             playWhenReady = playWhenReady,
             preserveTrackOverrides = preserveTrackOverrides,
             preferExtAudio = preferExtAudio,
@@ -2107,16 +2161,27 @@ internal class SinglePlaybackCoordinator(
         resumePlayback: Boolean? = null,
         initialStartPositionMs: Long = PlaybackConstants.TIME_UNSET,
         preserveTrackOverrides: Boolean = false,
+        xtreamTimeshiftFormatOverride: String? = null,
     ) {
         if (!store.hostLifecycle.isHostForeground) return
         singlePlayerBackupDnsIndex = backupDnsIndex
+        slot0ActiveCatchupSourceId = channel.sourceId
+        if (xtreamTimeshiftFormatOverride != null) {
+            slot0ActiveCatchupFormat = xtreamTimeshiftFormatOverride
+        }
         val prevState = store.slotState0Internal()?.takeIf { resume && !it.isLive && it.channelId == channel.channelId }
         val prevPos = if (prevState != null && store.playbackEngine.hasSlot(0)) {
             store.slot0HandleInternal().currentPositionMs()?.takeIf { it > 0L }
         } else null
         val startPosition = prevPos ?: initialStartPositionMs
         val wantPlay = resumePlayback ?: prevState?.takeIf { it.hasMediaItem }?.playWhenReady ?: true
-        val req = archiveRequestAtDnsIndex(channel, program, backupDnsIndex, preparingSinglePlayer = true)
+        val req = archiveRequestAtDnsIndex(
+            channel = channel,
+            program = program,
+            backupDnsIndex = backupDnsIndex,
+            preparingSinglePlayer = true,
+            xtreamTimeshiftFormatOverride = xtreamTimeshiftFormatOverride,
+        )
         if (req == null) {
             store.uiStateHolder.update {
                 it.copy(
@@ -3204,7 +3269,7 @@ internal class SinglePlaybackCoordinator(
         } else {
             variants + StreamVariantOption(
                 variantId = chosenVariantId,
-                label = "Alternate Stream",
+                label = store.str(VmStringKey.PLAYER_ALTERNATE_STREAM_LABEL),
                 streamUrl = candidateUrl,
                 channelId = currentChannel.channelId,
                 isDispatcharr = true,

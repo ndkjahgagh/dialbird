@@ -1394,6 +1394,7 @@ private fun GuideHealthBanner(
             stringResource(Res.string.guide_health_none_body)
         GuideHealthStatus.GUIDE_STALE ->
             when {
+                health.horizonFrozen -> stringResource(Res.string.guide_health_frozen_body, sourcesText)
                 health.hasPlaylistSyncError && displayErrorText.isNotEmpty() -> displayErrorText
                 health.totalGuideProgramsKept == 0 && displayErrorText.isNotEmpty() -> displayErrorText
                 health.totalGuideProgramsKept == 0 -> stringResource(Res.string.guide_health_none_body)

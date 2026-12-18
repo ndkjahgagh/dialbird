@@ -471,4 +471,17 @@
     <string name="user_sync_counts">Perfiles sincronizados: %1$d. Favoritos sincronizados: %2$d.</string>
     <string name="tmdb_key_saved">Clave API de TMDB guardada</string>
     <string name="tmdb_key_cleared">Clave API de TMDB borrada</string>
+    <string name="sports_box_score_failed">Error al cargar el marcador detallado</string>
+    <string name="user_sync_smb_path_required">Se requiere la ruta de sincronización SMB</string>
+    <string name="player_manual_archive_title">Archivo · %1$s</string>
+    <string name="sports_standings_unavailable">Clasificación no disponible para %1$s</string>
+    <string name="player_manual_catchup_subtitle">Repetición manual</string>
+    <string name="player_manual_archive_category">Archivo manual</string>
+    <string name="speed_test_failed">La prueba de velocidad falló</string>
+    <string name="speed_test_no_result">La prueba de velocidad no devolvió resultados</string>
+    <string name="sports_box_score_unavailable">Marcador detallado no disponible</string>
+    <string name="player_alternate_stream_label">Transmisión alternativa</string>
+    <string name="sports_standings_failed">Error al cargar la clasificación</string>
+    <string name="followed_programme_toast">Programa seguido: %1$s en %2$s</string>
+    <string name="err_playback_seek_unsupported">No se pudo iniciar la reproducción: es posible que el servidor no admita buscar en este video. Intenta Reintentar o Descargar para verlo sin conexión.</string>
 </resources>

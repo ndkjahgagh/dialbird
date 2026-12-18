@@ -77,8 +77,14 @@ private class OkHttpEditorProbeRunner(
             }
         }
         return try {
-            var (code, ok) = executeAttempt("HEAD", null)
-            if (!ok && (code == 405 || code == 501 || code == 400)) {
+            val skipHead = HeadUnsupportedCache.shared.isHeadUnsupported("", target.url)
+            var (code, ok) = if (skipHead) {
+                executeAttempt("GET", "bytes=0-0")
+            } else {
+                executeAttempt("HEAD", null)
+            }
+            if (!skipHead && !ok && (code == 405 || code == 501 || code == 400)) {
+                HeadUnsupportedCache.shared.recordHeadUnsupported("", target.url)
                 val retry = executeAttempt("GET", "bytes=0-0")
                 code = retry.first
                 ok = retry.second

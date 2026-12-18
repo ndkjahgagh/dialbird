@@ -1,6 +1,7 @@
 package com.dialbird.app.data.config
 
 import com.dialbird.app.data.BoundedLruCache
+import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
@@ -11,6 +12,8 @@ import kotlinx.datetime.Instant
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.UtcOffset
 import kotlinx.datetime.toLocalDateTime
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 /**
  * Catch-up template expansion, timezone resolution, and O(1) feed-indexed programme catchup-id
@@ -29,6 +32,100 @@ object CatchupTemplateEngine {
 
     private const val MAX_IDS_PER_FEED_BUCKET = 60_000
     private const val MAX_FEED_BUCKETS = 64
+
+    const val PREF_XTREAM_TIMESHIFT_FORMATS_JSON = "xtream_timeshift_formats_json"
+    const val DEFAULT_XTREAM_TIMESHIFT_FORMAT = "yyyy-MM-dd:HH-mm"
+    val XTREAM_TIMESHIFT_FORMAT_CANDIDATES: List<String> = listOf(
+        DEFAULT_XTREAM_TIMESHIFT_FORMAT,
+        "yyyy-MM-dd-HH-mm",
+        "yyyy-MM-dd_HH-mm",
+        "yyyy-MM-dd'T'HH:mm",
+    )
+
+    private val timeshiftPrefJson = Json { ignoreUnknownKeys = true }
+    private val timeshiftFormatLock = SynchronizedObject()
+    private val xtreamTimeshiftFormats = BoundedLruCache<String, String>(16, 128)
+
+    fun getXtreamTimeshiftFormat(sourceId: String): String {
+        val cleanId = sourceId.trim()
+        if (cleanId.isEmpty()) return DEFAULT_XTREAM_TIMESHIFT_FORMAT
+        return synchronized(timeshiftFormatLock) {
+            xtreamTimeshiftFormats[cleanId]?.takeIf { it in XTREAM_TIMESHIFT_FORMAT_CANDIDATES }
+                ?: DEFAULT_XTREAM_TIMESHIFT_FORMAT
+        }
+    }
+
+    fun setXtreamTimeshiftFormat(sourceId: String, pattern: String, prefs: PreferencesStore? = null) {
+        val cleanId = sourceId.trim()
+        if (cleanId.isEmpty() || pattern !in XTREAM_TIMESHIFT_FORMAT_CANDIDATES) return
+        val snapshot = synchronized(timeshiftFormatLock) {
+            if (pattern == DEFAULT_XTREAM_TIMESHIFT_FORMAT) {
+                xtreamTimeshiftFormats.remove(cleanId)
+            } else {
+                xtreamTimeshiftFormats[cleanId] = pattern
+            }
+            xtreamTimeshiftFormats.entriesSnapshot().toMap()
+        }
+        persistXtreamTimeshiftFormats(snapshot, prefs)
+    }
+
+    fun removeXtreamTimeshiftFormat(sourceId: String, prefs: PreferencesStore? = null) {
+        removeXtreamTimeshiftFormat(sourceId) { encoded ->
+            if (prefs != null) {
+                runCatching {
+                    prefs.edit(commit = false) {
+                        if (encoded == null) remove(PREF_XTREAM_TIMESHIFT_FORMATS_JSON)
+                        else putString(PREF_XTREAM_TIMESHIFT_FORMATS_JSON, encoded)
+                    }
+                }
+            }
+        }
+    }
+
+    fun removeXtreamTimeshiftFormat(sourceId: String, persistJson: (String?) -> Unit) {
+        val cleanId = sourceId.trim()
+        if (cleanId.isEmpty()) return
+        val (removed, snapshot) = synchronized(timeshiftFormatLock) {
+            val had = xtreamTimeshiftFormats.remove(cleanId) != null
+            had to xtreamTimeshiftFormats.entriesSnapshot().toMap()
+        }
+        if (removed) {
+            persistJson(if (snapshot.isEmpty()) null else timeshiftPrefJson.encodeToString(snapshot))
+        }
+    }
+
+    fun hydrateXtreamTimeshiftFormats(prefs: PreferencesStore) {
+        val raw = runCatching {
+            prefs.getString(PREF_XTREAM_TIMESHIFT_FORMATS_JSON, null)
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+        val decoded = raw?.let {
+            runCatching { timeshiftPrefJson.decodeFromString<Map<String, String>>(it) }.getOrNull()
+        }.orEmpty()
+        synchronized(timeshiftFormatLock) {
+            xtreamTimeshiftFormats.clear()
+            for ((srcId, fmt) in decoded) {
+                if (srcId.isNotBlank() && fmt in XTREAM_TIMESHIFT_FORMAT_CANDIDATES && fmt != DEFAULT_XTREAM_TIMESHIFT_FORMAT) {
+                    xtreamTimeshiftFormats[srcId.trim()] = fmt
+                }
+            }
+        }
+    }
+
+    fun nextCandidateXtreamTimeshiftFormat(currentFormat: String, triedFormats: Set<String>): String? =
+        XTREAM_TIMESHIFT_FORMAT_CANDIDATES.firstOrNull { it != currentFormat && it !in triedFormats }
+
+    private fun persistXtreamTimeshiftFormats(snapshot: Map<String, String>, prefs: PreferencesStore?) {
+        if (prefs == null) return
+        runCatching {
+            prefs.edit(commit = false) {
+                if (snapshot.isEmpty()) {
+                    remove(PREF_XTREAM_TIMESHIFT_FORMATS_JSON)
+                } else {
+                    putString(PREF_XTREAM_TIMESHIFT_FORMATS_JSON, timeshiftPrefJson.encodeToString(snapshot))
+                }
+            }
+        }
+    }
 
     fun requiresCatchupId(template: String): Boolean =
         template.isNotBlank() && CATCHUP_ID_PLACEHOLDER_RE.containsMatchIn(template)

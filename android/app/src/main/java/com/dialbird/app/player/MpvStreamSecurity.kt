@@ -3,6 +3,7 @@ package com.dialbird.app.player
 import com.dialbird.app.data.ingest.IptvHttpSecurity
 import android.content.Context
 import android.net.Uri
+import com.dialbird.app.data.config.HeadUnsupportedCache
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.CredentialTransportException
@@ -719,19 +720,24 @@ internal object MpvStreamSecurity {
         zonePolicy: IptvHttpClient.OriginZonePolicy,
         allowGetFallback: Boolean,
     ): Response {
-        val headReq = buildProbeRequest(url, headers, userAgent, method = "HEAD", zonePolicy = zonePolicy)
-        val headResp = runCatching { client.newCall(headReq).execute() }
-        if (headResp.isSuccess) {
-            val resp = headResp.getOrThrow()
-            if ((resp.code != 405 && resp.code != 501) || !allowGetFallback) {
-                return resp
+        val urlStr = url.toString()
+        val skipHead = allowGetFallback && HeadUnsupportedCache.shared.isHeadUnsupported("", urlStr)
+        if (!skipHead) {
+            val headReq = buildProbeRequest(url, headers, userAgent, method = "HEAD", zonePolicy = zonePolicy)
+            val headResp = runCatching { client.newCall(headReq).execute() }
+            if (headResp.isSuccess) {
+                val resp = headResp.getOrThrow()
+                if ((resp.code != 405 && resp.code != 501) || !allowGetFallback) {
+                    return resp
+                }
+                HeadUnsupportedCache.shared.recordHeadUnsupported("", urlStr)
+                drainBoundedRedirectBody(resp)
+                resp.close()
+            } else {
+                // Never silently turn a HEAD timeout or network/SSRF error into a second GET probe.
+                throw headResp.exceptionOrNull() as? IOException
+                    ?: IOException("HEAD probe failed", headResp.exceptionOrNull())
             }
-            drainBoundedRedirectBody(resp)
-            resp.close()
-        } else {
-            // Never silently turn a HEAD timeout or network/SSRF error into a second GET probe.
-            throw headResp.exceptionOrNull() as? IOException
-                ?: IOException("HEAD probe failed", headResp.exceptionOrNull())
         }
         val getReq = buildProbeRequest(url, headers, userAgent, method = "GET", zonePolicy = zonePolicy)
         return client.newCall(getReq).execute()

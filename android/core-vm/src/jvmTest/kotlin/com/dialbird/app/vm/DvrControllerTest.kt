@@ -450,6 +450,7 @@ class DvrControllerTest {
     fun restrictedModeRedirectsEveryDvrConfigWriteToSettings() = runTest(dispatcher) {
         val e = env(MainUiState(parent = ParentRules(enabled = true, unlocked = false)))
         e.c.addAutoDvrRule("L", AutoDvrRuleTypes.KEYWORD, "news")
+        e.c.updateAutoDvrRule("id", "L2", AutoDvrRuleTypes.KEYWORD, "news2")
         e.c.addMyTeamsAutoDvrRules()
         e.c.toggleAutoDvrRule("id", true)
         e.c.deleteAutoDvrRule("id")
@@ -457,7 +458,7 @@ class DvrControllerTest {
         e.c.testSmbDvrConnection()
         e.c.clearSmbDvrConfig()
         runCurrent()
-        assertEquals(7, e.host.settingsOpened)
+        assertEquals(8, e.host.settingsOpened)
         assertTrue(e.platform.smbTested.isEmpty())
         assertEquals(0, e.secrets.cleared)
         assertFalse(e.ui.value.smbDvr.testing)
@@ -1206,6 +1207,71 @@ class DvrControllerTest {
                 while (toasts.state.value?.message != "${VmStringKey.DVR_MY_TEAMS_NONE_ENABLED}") delay(10)
             }
             assertTrue(db.autoDvrRuleDao().getAll().isEmpty())
+            c.onCleared()
+        } finally {
+            withContext(NonCancellable) {
+                parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+            }
+            parent.cancel()
+            db.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun updateAutoDvrRulePreservesEnabledAndCreatedAt() = runBlocking {
+        val tempDir = java.nio.file.Files.createTempDirectory("dialbird-update-autodvr-test-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dvr.db"))
+        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val original = AutoDvrRuleEntity(
+                id = "r_edit",
+                label = "Old Name",
+                ruleType = AutoDvrRuleTypes.KEYWORD,
+                matchQuery = "old show",
+                channelId = null,
+                prePaddingMinutes = 2,
+                postPaddingMinutes = 30,
+                enabled = false,
+                createdAtEpochMs = 123_456L,
+            )
+            db.autoDvrRuleDao().upsert(original)
+            val c = DvrController(
+                parent = parent,
+                ui = FakeUi(MainUiState(autoDvrRules = listOf(original))),
+                host = FakeHost(),
+                platform = FakePlatform(),
+                secretStore = FakeSecrets(),
+                dbProvider = { db },
+                configMutex = Mutex(),
+                toasts = ToastController(parent, mainImmediate = Dispatchers.Default),
+                strings = FakeStrings,
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = Dispatchers.Default,
+                nowMs = { NOW_MS },
+            )
+            c.updateAutoDvrRule(
+                id = "r_edit",
+                label = "New Name",
+                ruleType = AutoDvrRuleTypes.CHANNEL_SHOW,
+                matchQuery = "new show",
+                channelId = "ch_42",
+                prePad = 20,
+                postPad = 150,
+            )
+            withTimeout(10_000) {
+                while (db.autoDvrRuleDao().getAll().firstOrNull()?.label != "New Name") delay(10)
+            }
+            val updated = db.autoDvrRuleDao().getAll().single()
+            assertEquals("r_edit", updated.id)
+            assertEquals("New Name", updated.label)
+            assertEquals(AutoDvrRuleTypes.CHANNEL_SHOW, updated.ruleType)
+            assertEquals("new show", updated.matchQuery)
+            assertEquals("ch_42", updated.channelId)
+            assertEquals(15, updated.prePaddingMinutes)
+            assertEquals(120, updated.postPaddingMinutes)
+            assertFalse(updated.enabled)
+            assertEquals(123_456L, updated.createdAtEpochMs)
             c.onCleared()
         } finally {
             withContext(NonCancellable) {

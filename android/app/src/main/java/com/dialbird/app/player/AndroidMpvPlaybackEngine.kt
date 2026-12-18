@@ -108,6 +108,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         val brightness: Int = 0,
         val saturation: Int = 0,
         val gamma: Int = 0,
+        val hue: Int = 0,
         val sharpen: Float = 0f,
     ) {
         fun clamped(): PictureControls = copy(
@@ -115,6 +116,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             brightness = brightness.coerceIn(-100, 100),
             saturation = saturation.coerceIn(-100, 100),
             gamma = gamma.coerceIn(-100, 100),
+            hue = hue.coerceIn(-100, 100),
             sharpen = if (sharpen.isFinite()) sharpen.coerceIn(0f, 2f) else 0f,
         )
     }
@@ -723,6 +725,21 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         slotHolders[slotId]?.takeUnless { it.released }?.pictureControls ?: globalPictureControls
     }
 
+    override fun updatePictureAdjustments(slotId: Int, adjustments: com.dialbird.app.player.PictureAdjustments) {
+        val norm = adjustments.normalized()
+        setPictureControls(
+            slotId = slotId,
+            controls = PictureControls(
+                contrast = norm.contrast,
+                brightness = norm.brightness,
+                saturation = norm.saturation,
+                gamma = norm.gamma,
+                hue = norm.hue,
+                sharpen = norm.sharpen,
+            ),
+        )
+    }
+
     fun setDeinterlaceEnabled(slotId: Int, enabled: Boolean?) {
         runOnMain {
             val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return@runOnMain
@@ -1108,6 +1125,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             runCatching { holder.mpv.setPropertyInt("brightness", c.brightness) }
             runCatching { holder.mpv.setPropertyInt("saturation", c.saturation) }
             runCatching { holder.mpv.setPropertyInt("gamma", c.gamma) }
+            runCatching { holder.mpv.setPropertyInt("hue", c.hue) }
             runCatching { holder.mpv.setPropertyDouble("sharpen", c.sharpen.toDouble()) }
         }
     }
@@ -1792,6 +1810,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                                 runCatching { holder.mpv.setPropertyInt("brightness", picControls.brightness) }
                                 runCatching { holder.mpv.setPropertyInt("saturation", picControls.saturation) }
                                 runCatching { holder.mpv.setPropertyInt("gamma", picControls.gamma) }
+                                runCatching { holder.mpv.setPropertyInt("hue", picControls.hue) }
                                 runCatching { holder.mpv.setPropertyDouble("sharpen", picControls.sharpen.toDouble()) }
                                 if (audioDelayMs != 0L) {
                                     runCatching { holder.mpv.setPropertyDouble("audio-delay", audioDelayMs / 1000.0) }

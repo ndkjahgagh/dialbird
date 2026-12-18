@@ -150,6 +150,8 @@ internal fun VodDownloadsBody(
         }
         return
     }
+    val totalUsedBytes = remember(uniqueDownloads) { uniqueDownloads.sumOf { it.bytesDownloaded.coerceAtLeast(0L) } }
+    val storageCapGb = state?.offlineMaxStorageGb ?: 0
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -158,6 +160,19 @@ internal fun VodDownloadsBody(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         contentPadding = PaddingValues(bottom = 24.dp),
     ) {
+        if (state != null && (totalUsedBytes > 0L || storageCapGb > 0)) {
+            item(key = "vod_downloads_quota_summary", contentType = "vod_downloads_quota") {
+                val capLabel = if (storageCapGb > 0) "$storageCapGb GB" else stringResource(Res.string.settings_offline_max_storage_unlimited)
+                val usedBytesCap = storageCapGb.toLong() * 1024L * 1024L * 1024L
+                val overCap = storageCapGb > 0 && totalUsedBytes >= usedBytesCap
+                Text(
+                    text = "${stringResource(Res.string.settings_offline_max_storage_title)}: ${formatDownloadBytes(totalUsedBytes)} / $capLabel",
+                    color = if (overCap) DialbirdRose else DialbirdTextMuted,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            }
+        }
         itemsIndexed(uniqueDownloads, key = { _, dl -> dl.downloadId }, contentType = { _, _ -> "vod_download" }) { idx, dl ->
             val statusColor = when (dl.status) {
                 VodDownloadEntity.STATUS_COMPLETED -> DialbirdLiveGreen

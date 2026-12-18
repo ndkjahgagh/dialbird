@@ -15,6 +15,7 @@ import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.player.ChannelQualityPeerPolicy
 import com.dialbird.app.sports.EpgSelectionPolicy
 import com.dialbird.app.player.LiveBufferProfile
+import com.dialbird.app.data.config.CatchupTemplateEngine
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.player.UpNextPlaybackPolicy
 import com.dialbird.app.data.db.ChannelEntity
@@ -824,7 +825,7 @@ internal class SinglePlaybackRecoveryDelegate(
                                 isBuffering = false,
                                 isPaused = true,
                                 errorCode = PlaybackErrorCode.UNAVAILABLE,
-                                errorMessage = "Playback could not start — the server may not support seeking this video. Try Retry or Download for offline playback.",
+                                errorMessage = store.str(VmStringKey.ERR_PLAYBACK_SEEK_UNSUPPORTED),
                             ),
                         )
                     }
@@ -1199,6 +1200,69 @@ internal class SinglePlaybackRecoveryDelegate(
             return
         }
 
+        // v3.6.0: If a remembered live StreamFormat hint failed before first frame, drop it and retry AUTO once.
+        if (curTarget is ActivePlaybackTarget.LiveChannel &&
+            !state.firstFrameRendered &&
+            playback.slot0UsedFormatHintChannelId == expectedChannelId
+        ) {
+            store.streamFormatHintCache.invalidate(expectedChannelId)
+            playback.slot0UsedFormatHintChannelId = null
+            val keepDnsIdx = playback.singlePlayerBackupDnsIndex
+            store.jobs.launchKeyed(store.parentScope, SettingsCoordinator.JOB_ERROR_RECOVERY) {
+                val liveState = store.slotState0Internal() ?: return@launchKeyed
+                if ((store.hostLifecycle.isHostForeground || store.hostLifecycle.backgroundLiveAudioActive) &&
+                    store.playbackEngine.hasSlot(0) &&
+                    liveState.prepGen == expectedGen &&
+                    liveState.channelId == expectedChannelId &&
+                    store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen
+                ) {
+                    startTargetPlaybackAtDnsIndex(curTarget, liveState.preferExtensionAudio, StreamFormat.AUTO, keepDnsIdx, true, null)
+                }
+            }
+            return
+        }
+
+        // v3.6.0: Discover alternate Xtream /timeshift/ datetime formats on HTTP 400/404 before failing.
+        if (curTarget is ActivePlaybackTarget.CatchupProgram &&
+            !state.firstFrameRendered &&
+            (httpCode == 400 || httpCode == 404) &&
+            "/timeshift/" in streamUrl.lowercase()
+        ) {
+            val srcId = curTarget.channel.sourceId
+            val currentFmt = playback.slot0ActiveCatchupFormat ?: CatchupTemplateEngine.getXtreamTimeshiftFormat(srcId)
+            playback.slot0TriedCatchupFormats.add(currentFmt)
+            val nextFmt = CatchupTemplateEngine.nextCandidateXtreamTimeshiftFormat(currentFmt, playback.slot0TriedCatchupFormats)
+            if (nextFmt != null) {
+                playback.slot0ActiveCatchupFormat = nextFmt
+                playback.slot0ActiveCatchupSourceId = srcId
+                playback.slot0CatchupFormatDiscovered = true
+                val keepDnsIdx = playback.singlePlayerBackupDnsIndex
+                store.jobs.launchKeyed(store.parentScope, SettingsCoordinator.JOB_ERROR_RECOVERY) {
+                    val liveState = store.slotState0Internal() ?: return@launchKeyed
+                    if (store.hostLifecycle.isHostForeground &&
+                        store.playbackEngine.hasSlot(0) &&
+                        liveState.prepGen == expectedGen &&
+                        liveState.channelId == expectedChannelId &&
+                        store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen
+                    ) {
+                        playback.startCatchupPlaybackAtDnsIndex(
+                            channel = curTarget.channel,
+                            program = curTarget.program,
+                            preferExtAudio = liveState.preferExtensionAudio,
+                            forcedFormat = StreamFormat.AUTO,
+                            backupDnsIndex = keepDnsIdx,
+                            resume = false,
+                            resumePlayback = true,
+                            initialStartPositionMs = playback.rememberedNonLivePositionMs() ?: PlaybackConstants.TIME_UNSET,
+                            preserveTrackOverrides = true,
+                            xtreamTimeshiftFormatOverride = nextFmt,
+                        )
+                    }
+                }
+                return
+            }
+        }
+
         if (curTarget is ActivePlaybackTarget.JellyfinItemTarget &&
             !curTarget.usingTranscode &&
             !state.jellyfinTranscodeFallbackAttempted &&
@@ -1322,6 +1386,8 @@ internal class SinglePlaybackRecoveryDelegate(
                 val altUrl = if (curTarget is ActivePlaybackTarget.LiveChannel) {
                     StreamUrlResolver.alternateXtreamLiveUrl(state.currentStreamUrl)
                 } else null
+                playback.slot0UsedFormatHintChannelId = null
+                playback.slot0FormatFlipUsedAltUrl = !altUrl.isNullOrBlank()
                 slot0.markFormatFlipAttempted()
                 val keepDnsIdx = playback.singlePlayerBackupDnsIndex
                 launchFenced(delayMs) { s ->

@@ -68,6 +68,7 @@ internal fun AutoDvrRulesCard(
     addRuleFocusRequester: FocusRequester? = null,
     onAutoRecordMyTeams: () -> Unit,
     onAddRule: () -> Unit,
+    onEditRule: (AutoDvrRuleEntity) -> Unit = {},
     onToggleRule: (String, Boolean) -> Unit,
     onDeleteRule: (String) -> Unit,
 ) {
@@ -210,6 +211,10 @@ internal fun AutoDvrRulesCard(
                                     )
                                 }
                                 DialbirdActionPill(
+                                    label = stringResource(Res.string.common_edit),
+                                    onClick = { onEditRule(rule) },
+                                )
+                                DialbirdActionPill(
                                     label = stringResource(Res.string.common_delete),
                                     accentTint = DialbirdRose,
                                     onClick = { onDeleteRule(rule.id) },
@@ -314,18 +319,31 @@ internal fun AddAutoDvrRuleDialog(
     channels: List<ChannelEntity>,
     defaultPrePad: Int,
     defaultPostPad: Int,
+    initialRule: AutoDvrRuleEntity? = null,
     onSave: (label: String, ruleType: String, query: String, channelId: String?, prePad: Int, postPad: Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var ruleType by remember { mutableStateOf(AutoDvrRuleTypes.TEAM) }
-    var label by remember { mutableStateOf("") }
-    var matchQuery by remember { mutableStateOf("") }
-    var selectedChannel by remember { mutableStateOf<ChannelEntity?>(null) }
-    var prePad by remember { mutableIntStateOf(defaultPrePad.coerceIn(0, 15)) }
-    var postPad by remember { mutableIntStateOf(defaultPostPad.coerceIn(0, 90)) }
-    var pickingChannel by remember { mutableStateOf(false) }
-    var channelSearch by remember { mutableStateOf("") }
-    var validationError by remember { mutableStateOf<String?>(null) }
+    var ruleType by remember(initialRule?.id) {
+        mutableStateOf(initialRule?.let { AutoDvrRuleTypes.normalize(it.ruleType) } ?: AutoDvrRuleTypes.TEAM)
+    }
+    var label by remember(initialRule?.id) { mutableStateOf(initialRule?.label.orEmpty()) }
+    var matchQuery by remember(initialRule?.id) { mutableStateOf(initialRule?.matchQuery.orEmpty()) }
+    var selectedChannel by remember(initialRule?.id, channels) {
+        mutableStateOf(initialRule?.channelId?.let { cid -> channels.firstOrNull { it.channelId == cid } })
+    }
+    var prePad by remember(initialRule?.id) {
+        mutableIntStateOf(
+            com.dialbird.app.data.config.DvrPaddingPolicy.clampPre(initialRule?.prePaddingMinutes ?: defaultPrePad),
+        )
+    }
+    var postPad by remember(initialRule?.id) {
+        mutableIntStateOf(
+            com.dialbird.app.data.config.DvrPaddingPolicy.clampPost(initialRule?.postPaddingMinutes ?: defaultPostPad),
+        )
+    }
+    var pickingChannel by remember(initialRule?.id) { mutableStateOf(false) }
+    var channelSearch by remember(initialRule?.id) { mutableStateOf("") }
+    var validationError by remember(initialRule?.id) { mutableStateOf<String?>(null) }
 
     val errQuery = stringResource(Res.string.recordings_auto_dvr_err_query)
     val errChannel = stringResource(Res.string.recordings_auto_dvr_err_channel)
@@ -336,7 +354,11 @@ internal fun AddAutoDvrRuleDialog(
     // UI-P0-10: Single AdaptiveDialogScaffold switching inline between form and channel picker (no nested dialog!).
     AdaptiveDialogScaffold(
         title = stringResource(
-            if (pickingChannel) Res.string.recordings_choose_channel else Res.string.recordings_auto_dvr_dialog_title,
+            when {
+                pickingChannel -> Res.string.recordings_choose_channel
+                initialRule != null -> Res.string.recordings_auto_dvr_edit_title
+                else -> Res.string.recordings_auto_dvr_dialog_title
+            },
         ),
         onDismissRequest = { if (pickingChannel) pickingChannel = false else onDismiss() },
         maxWidth = 560.dp,

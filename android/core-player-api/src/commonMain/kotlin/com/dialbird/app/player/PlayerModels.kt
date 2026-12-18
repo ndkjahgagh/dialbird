@@ -248,6 +248,32 @@ data class StreamDiagnosticsSnapshot(
     }
 }
 
+data class PictureAdjustments(
+    val contrast: Int = 0,
+    val brightness: Int = 0,
+    val saturation: Int = 0,
+    val gamma: Int = 0,
+    val hue: Int = 0,
+    val sharpen: Float = 0f,
+) {
+    fun normalized(): PictureAdjustments = copy(
+        contrast = contrast.coerceIn(-100, 100),
+        brightness = brightness.coerceIn(-100, 100),
+        saturation = saturation.coerceIn(-100, 100),
+        gamma = gamma.coerceIn(-100, 100),
+        hue = hue.coerceIn(-100, 100),
+        sharpen = if (sharpen.isFinite()) sharpen.coerceIn(0f, MAX_SHARPEN) else 0f,
+    )
+
+    val isDefault: Boolean
+        get() = contrast == 0 && brightness == 0 && saturation == 0 && gamma == 0 && hue == 0 && sharpen <= 0f
+
+    companion object {
+        const val MAX_SHARPEN: Float = 2f
+        val DEFAULT = PictureAdjustments()
+    }
+}
+
 data class PlayerEngineConfig(
     val liveBufferProfile: LiveBufferProfile = LiveBufferProfile.NORMAL,
     val audioOutputMode: AudioOutputMode = AudioOutputMode.AUTO,

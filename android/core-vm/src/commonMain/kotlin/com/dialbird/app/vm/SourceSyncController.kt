@@ -5,7 +5,9 @@ import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.IptvVodUiState
 import com.dialbird.app.data.config.BackgroundSyncPolicy
 import com.dialbird.app.data.config.BackgroundSyncScope
+import com.dialbird.app.data.config.CatchupTemplateEngine
 import com.dialbird.app.data.config.ConfigBackupCodec
+import com.dialbird.app.data.config.HeadUnsupportedCache
 import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.SourceSecrets
@@ -1371,6 +1373,14 @@ class SourceSyncController(
                 } else {
                     prefs.putString("source_catchup_offsets_json", prefJson.encodeToString(nextOffsets))
                 }
+                CatchupTemplateEngine.removeXtreamTimeshiftFormat(sourceId) { encoded ->
+                    if (encoded == null) {
+                        prefs.remove(CatchupTemplateEngine.PREF_XTREAM_TIMESHIFT_FORMATS_JSON)
+                    } else {
+                        prefs.putString(CatchupTemplateEngine.PREF_XTREAM_TIMESHIFT_FORMATS_JSON, encoded)
+                    }
+                }
+                HeadUnsupportedCache.shared.invalidateSource(sourceId)
             }
             platform.clearVodReplayCache()
             clearStartupCacheSilently()

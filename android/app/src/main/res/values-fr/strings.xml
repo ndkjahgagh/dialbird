@@ -471,4 +471,17 @@
     <string name="user_sync_counts">Profils synchronisés : %1$d. Favoris synchronisés : %2$d.</string>
     <string name="tmdb_key_saved">Clé API TMDB enregistrée</string>
     <string name="tmdb_key_cleared">Clé API TMDB effacée</string>
+    <string name="sports_box_score_failed">Échec du chargement de la feuille de match</string>
+    <string name="user_sync_smb_path_required">Le chemin de synchronisation SMB est requis</string>
+    <string name="player_manual_archive_title">Archive · %1$s</string>
+    <string name="sports_standings_unavailable">Classement indisponible pour %1$s</string>
+    <string name="player_manual_catchup_subtitle">Rattrapage manuel</string>
+    <string name="player_manual_archive_category">Archive manuelle</string>
+    <string name="speed_test_failed">Échec du test de vitesse</string>
+    <string name="speed_test_no_result">Le test de vitesse n\'a renvoyé aucun résultat</string>
+    <string name="sports_box_score_unavailable">Feuille de match indisponible</string>
+    <string name="player_alternate_stream_label">Flux alternatif</string>
+    <string name="sports_standings_failed">Échec du chargement du classement</string>
+    <string name="followed_programme_toast">Programme suivi : %1$s sur %2$s</string>
+    <string name="err_playback_seek_unsupported">Impossible de démarrer la lecture : le serveur ne prend peut-être pas en charge le déplacement dans cette vidéo. Essayez Réessayer ou Télécharger pour la regarder hors ligne.</string>
 </resources>

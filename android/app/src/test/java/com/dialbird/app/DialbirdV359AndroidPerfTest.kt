@@ -212,6 +212,7 @@ class DialbirdV359AndroidPerfTest {
         assertEquals(listOf("HEAD"), seenTimeoutMethods)
 
         for (unsupportedCode in listOf(405, 501)) {
+            com.dialbird.app.data.config.HeadUnsupportedCache.shared.clear()
             val seenMethods = mutableListOf<Pair<String, String?>>()
             val fallbackClient = OkHttpClient.Builder()
                 .dns(publicTestDns)
@@ -263,6 +264,17 @@ class DialbirdV359AndroidPerfTest {
                 listOf("HEAD" to null, "GET" to "bytes=0-0"),
                 seenMethods.take(2),
             )
+            // Repeat call on the same host must skip HEAD via HeadUnsupportedCache.
+            seenMethods.clear()
+            val cachedRes = MpvStreamSecurity.resolveAuthenticatedRedirects(
+                request = authReq,
+                httpClient = fallbackClient,
+                isLive = false,
+                allowGetFallbackWithoutAuth = true,
+            )
+            assertTrue(cachedRes is MpvStreamSecurity.RedirectResolutionResult.Success)
+            assertEquals("GET" to "bytes=0-0", seenMethods.first())
+            com.dialbird.app.data.config.HeadUnsupportedCache.shared.clear()
         }
     }
 

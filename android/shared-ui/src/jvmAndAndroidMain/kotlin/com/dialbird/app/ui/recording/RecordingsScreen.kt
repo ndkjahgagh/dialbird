@@ -127,6 +127,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
     val serverRecordings = if (serverRecordingsReady) serverRecordingsState?.second.orEmpty() else emptyList()
 
     var showAddRuleDialog by remember { mutableStateOf(false) }
+    var editingRule by remember { mutableStateOf<AutoDvrRuleEntity?>(null) }
     LaunchedEffect(
         state.parent,
         state.activeProfile,
@@ -143,6 +144,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
         if (mutationRestricted) {
             picker = false
             showAddRuleDialog = false
+            editingRule = null
             remove = null
             removeServer = null
             removeRule = null
@@ -295,7 +297,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
         }
     }
     val focusRestore = rememberTvFocusRestoreScope()
-    val anyModalOpen = picker || target != null || showAddRuleDialog || remove != null || showTrash ||
+    val anyModalOpen = picker || target != null || showAddRuleDialog || editingRule != null || remove != null || showTrash ||
         removeServer != null || removeRule != null || state.pendingForceRemoveRecording != null
     RestoreFocusOnOverlayDismiss(
         overlayOpen = current != null || playingServer != null,
@@ -375,6 +377,10 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                     onAddRule = {
                         focusRestore.mark("add_rule")
                         showAddRuleDialog = true
+                    },
+                    onEditRule = { rule ->
+                        focusRestore.mark("add_rule")
+                        editingRule = rule
                     },
                     onToggleRule = { id, enabled -> viewModel.toggleAutoDvrRule(id, enabled) },
                     onDeleteRule = { id ->
@@ -549,6 +555,27 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                 )
             },
             onDismiss = { showAddRuleDialog = false },
+        )
+    }
+    editingRule?.takeIf { !state.isMutationRestricted }?.let { rule ->
+        AddAutoDvrRuleDialog(
+            channels = state.visibleChannels,
+            defaultPrePad = state.dvrPrePaddingMin,
+            defaultPostPad = state.dvrPostPaddingMin,
+            initialRule = rule,
+            onSave = { label, ruleType, query, channelId, prePad, postPad ->
+                viewModel.updateAutoDvrRule(
+                    id = rule.id,
+                    label = label,
+                    ruleType = ruleType,
+                    matchQuery = query,
+                    channelId = channelId,
+                    prePad = prePad,
+                    postPad = postPad,
+                )
+                editingRule = null
+            },
+            onDismiss = { editingRule = null },
         )
     }
     target?.takeIf { !state.isMutationRestricted }

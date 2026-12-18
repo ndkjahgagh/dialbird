@@ -577,7 +577,14 @@ struct LiveGuideView: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(theme.warning)
             VStack(alignment: .leading, spacing: 2) {
-                Text(health.errorSummary.isEmpty ? model.loc("guide_health_stale_title") : health.errorSummary)
+                let bannerText: String = {
+                    if health.horizonFrozen {
+                        let names = health.affectedSourceNames.isEmpty ? "-" : health.affectedSourceNames.joined(separator: ", ")
+                        return model.loc("guide_health_frozen_body", names)
+                    }
+                    return health.errorSummary.isEmpty ? model.loc("guide_health_stale_title") : health.errorSummary
+                }()
+                Text(bannerText)
                     .font(DialbirdTheme.font(13, weight: .semibold))
                     .foregroundStyle(theme.textPrimary)
                 if !health.affectedSourceNames.isEmpty {
@@ -2496,6 +2503,20 @@ private struct ProviderHealthSheetView: View {
                             Text(model.loc("provider_health_sync_error"))
                                 .font(DialbirdTheme.font(12, weight: .semibold))
                                 .foregroundStyle(theme.error)
+                        }
+
+                        if let guide,
+                           guide.epgConfigured,
+                           guide.programsKept > 0,
+                           guide.maxProgramEndEpochSec > 0 {
+                            let nowSec = Int64(Date().timeIntervalSince1970)
+                            let frozen = guide.maxProgramEndEpochSec <= nowSec
+                                || (guide.lastHorizonAdvanceEpochSec > 0 && nowSec - guide.lastHorizonAdvanceEpochSec >= 172_800)
+                            if frozen {
+                                Text(model.loc("provider_health_epg_frozen"))
+                                    .font(DialbirdTheme.font(12, weight: .semibold))
+                                    .foregroundStyle(theme.warning)
+                            }
                         }
 
                         if let health, !health.samples.isEmpty {

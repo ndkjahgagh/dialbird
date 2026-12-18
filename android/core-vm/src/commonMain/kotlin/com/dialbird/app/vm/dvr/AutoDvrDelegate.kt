@@ -80,6 +80,47 @@ internal class AutoDvrDelegate(
         }
     }
 
+    fun updateAutoDvrRule(
+        id: String,
+        label: String,
+        ruleType: String,
+        matchQuery: String,
+        channelId: String?,
+        prePad: Int,
+        postPad: Int,
+    ) {
+        if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
+            ctx.host.openSettings()
+            return
+        }
+        val cleanId = id.trim()
+        val cleanQuery = matchQuery.trim().take(120)
+        if (cleanId.isEmpty() || cleanQuery.isEmpty()) return
+        val normalizedType = AutoDvrRuleTypes.normalize(ruleType)
+        val cleanChannelId = channelId?.trim()?.takeIf { it.isNotEmpty() }
+        if (normalizedType == AutoDvrRuleTypes.CHANNEL_SHOW && cleanChannelId == null) return
+        val cleanLabel = label.trim().take(80).ifBlank { cleanQuery.take(80) }
+        val clampedPre = DvrPaddingPolicy.clampPre(prePad)
+        val clampedPost = DvrPaddingPolicy.clampPost(postPad)
+        ctx.launchDvr(ctx.ioDispatcher) {
+            val updated = ctx.configMutex.withLock {
+                if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return@launchDvr
+                ctx.db.autoDvrRuleDao().updateRule(
+                    id = cleanId,
+                    label = cleanLabel,
+                    ruleType = normalizedType,
+                    matchQuery = cleanQuery,
+                    channelId = cleanChannelId,
+                    prePaddingMinutes = clampedPre,
+                    postPaddingMinutes = clampedPost,
+                )
+            }
+            if (updated > 0) {
+                evaluateAutoDvrRules()
+            }
+        }
+    }
+
     fun addMyTeamsAutoDvrRules() {
         if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
             ctx.host.openSettings()

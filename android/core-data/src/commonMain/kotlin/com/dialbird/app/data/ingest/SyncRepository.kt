@@ -397,6 +397,9 @@ class SyncRepository(
                     epgLastModified = epgOutcome.lastModified,
                     serverTimezone = updatedSrc.serverTimezone,
                 )
+                val maxEndEpochSec = if (epgSucceeded) {
+                    db.epgProgramDao().maxEndEpochSecForSource(updatedSrc.id)
+                } else null
                 effectiveGuideHealthStore.recordGuideResult(
                     sourceId = updatedSrc.id,
                     sourceName = updatedSrc.name,
@@ -408,6 +411,7 @@ class SyncRepository(
                     programsKept = if (epgSucceeded) epgOutcome.keptCount else updatedSrc.lastSyncEpgCount,
                     emptyFeedReturned = epgOutcome.emptyFeedReturned,
                     errorMessage = epgOutcome.errorMessage,
+                    maxProgramEndEpochSec = maxEndEpochSec,
                 )
             }
 
@@ -823,6 +827,9 @@ class SyncRepository(
                     epgEtag = epgOutcome.etag,
                     epgLastModified = epgOutcome.lastModified,
                 )
+                val maxEndEpochSec = if (epgSucceeded) {
+                    db.epgProgramDao().maxEndEpochSecForSource(src.id)
+                } else null
                 effectiveGuideHealthStore.recordGuideResult(
                     sourceId = src.id,
                     sourceName = src.name,
@@ -834,6 +841,7 @@ class SyncRepository(
                     programsKept = if (epgSucceeded) epgOutcome.keptCount else src.lastSyncEpgCount,
                     emptyFeedReturned = epgOutcome.emptyFeedReturned,
                     errorMessage = epgOutcome.errorMessage,
+                    maxProgramEndEpochSec = maxEndEpochSec,
                 )
                 return epgOutcome
     }
@@ -942,6 +950,9 @@ class SyncRepository(
                 epgLastModified = epgOutcome.lastModified,
                 serverTimezone = plRes.updatedSource.serverTimezone,
             )
+            val maxEndEpochSec = if (epgSucceeded) {
+                db.epgProgramDao().maxEndEpochSecForSource(source.id)
+            } else null
             effectiveGuideHealthStore.recordGuideResult(
                 sourceId = source.id,
                 sourceName = source.name,
@@ -953,6 +964,7 @@ class SyncRepository(
                 programsKept = if (epgSucceeded) epgOutcome.keptCount else plRes.updatedSource.lastSyncEpgCount,
                 emptyFeedReturned = epgOutcome.emptyFeedReturned,
                 errorMessage = epgOutcome.errorMessage,
+                maxProgramEndEpochSec = maxEndEpochSec,
             )
             return SingleSourceOutcome(playlistError = null, warning = warning.ifBlank { null })
         }

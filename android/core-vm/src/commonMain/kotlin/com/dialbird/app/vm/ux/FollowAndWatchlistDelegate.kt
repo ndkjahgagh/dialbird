@@ -372,7 +372,7 @@ internal class FollowAndWatchlistDelegate(
                         addBoundedDedupKey(notifiedFollowedKeys, dedupKey)
                     }
                     if (shouldNotify) {
-                        ctx.showToast("Followed programme: ${prog.title} on $chTitle")
+                        ctx.showToast(ctx.str(VmStringKey.FOLLOWED_PROGRAMME_TOAST, prog.title, chTitle))
                     }
                     // H13: Persist a ReminderEntity for future followed airings so background reminder schedulers fire even if the app closes.
                     if (rule.notifyEnabled && prog.startEpochSec > nowEpochSec && isSessionStillCurrent()) {

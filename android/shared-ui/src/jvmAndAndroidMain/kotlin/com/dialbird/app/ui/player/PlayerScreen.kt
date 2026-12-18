@@ -350,6 +350,7 @@ fun PlayerScreen(
 
         var showOsd by remember { mutableStateOf(true) }
         var osdOpenedByZap by remember { mutableStateOf(false) }
+        var osdRevealedByPointer by remember { mutableStateOf(false) }
         var touchLocked by remember { mutableStateOf(false) }
         var unlockButtonVisible by remember { mutableStateOf(true) }
         val touchLockKeepAlive = remember { Channel<Unit>(Channel.CONFLATED) }
@@ -749,10 +750,14 @@ fun PlayerScreen(
                 } else if (showUpNextCard && (upNextJustAppeared || !localOsdInteractive)) {
                     runCatching { upNextPlayFocus.requestFocus() }
                 } else if (localOsdInteractive) {
-                    val target = flags.lastOsdFocusTarget
-                    val restored = target != null && runCatching { target.requestFocus() }.getOrDefault(false)
-                    if (!restored) {
-                        runCatching { playPauseFocusRequester.requestFocus() }
+                    val suppressFocusSteal = osdRevealedByPointer && !state.isTvDevice
+                    osdRevealedByPointer = false
+                    if (!suppressFocusSteal) {
+                        val target = flags.lastOsdFocusTarget
+                        val restored = target != null && runCatching { target.requestFocus() }.getOrDefault(false)
+                        if (!restored) {
+                            runCatching { playPauseFocusRequester.requestFocus() }
+                        }
                     }
                     flags.lastOsdFocusTarget = null
                 } else if (!isSkipSegmentFocused) {
@@ -1309,6 +1314,31 @@ fun PlayerScreen(
                                 }
                             },
                         )
+                    }
+                }
+                .pointerInput(state.isTvDevice, state.isInPictureInPictureMode, isCasting, hasModalOpen, touchLocked) {
+                    if (state.isTvDevice || PlatformSystemInfo.sdkInt != 0 || state.isInPictureInPictureMode || isCasting || hasModalOpen || touchLocked) {
+                        return@pointerInput
+                    }
+                    var lastPos: androidx.compose.ui.geometry.Offset? = null
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                            if (event.type == androidx.compose.ui.input.pointer.PointerEventType.Move ||
+                                event.type == androidx.compose.ui.input.pointer.PointerEventType.Enter
+                            ) {
+                                val pos = event.changes.firstOrNull()?.position
+                                if (pos != null && pos != lastPos) {
+                                    lastPos = pos
+                                    if (!showOsd || osdOpenedByZap) {
+                                        osdRevealedByPointer = true
+                                        osdOpenedByZap = false
+                                        showOsd = true
+                                    }
+                                    bumpOsdTimer()
+                                }
+                            }
+                        }
                     }
                 }
                 .pointerInput(isMobileTouch, state.isInPictureInPictureMode, isCasting, hasModalOpen, touchLocked, platformUi) {
@@ -2004,6 +2034,11 @@ fun PlayerScreen(
                     subUseMargins = state.subUseMargins,
                     allowExternalPlayer = sp.errorCode != PlaybackErrorCode.TRANSPORT_BLOCKED && !state.effectiveParentRules.restricted && !state.isMutationRestricted,
                     aspectLabel = stringResource(sp.aspectMode.labelRes()),
+                    pictureAdjustments = state.pictureAdjustments,
+                    pictureCompareOriginal = state.pictureCompareOriginal,
+                    onUpdatePictureAdjustments = viewModel::setPictureAdjustments,
+                    onTogglePictureCompareOriginal = viewModel::setPictureCompareOriginal,
+                    onResetPictureAdjustments = viewModel::resetPictureAdjustments,
                     onZapChannel = { delta ->
                         showTuningModal = false
                         viewModel.zapChannel(delta)

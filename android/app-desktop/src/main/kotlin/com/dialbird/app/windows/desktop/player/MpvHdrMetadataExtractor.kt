@@ -17,6 +17,7 @@ data class DesktopPictureSettings(
     val brightness: Int = 0,
     val saturation: Int = 0,
     val gamma: Int = 0,
+    val hue: Int = 0,
     val sharpen: Float = 0f,
 ) {
     fun normalized(): DesktopPictureSettings = copy(
@@ -24,7 +25,8 @@ data class DesktopPictureSettings(
         brightness = brightness.coerceIn(-100, 100),
         saturation = saturation.coerceIn(-100, 100),
         gamma = gamma.coerceIn(-100, 100),
-        sharpen = sharpen.coerceIn(0f, 4f),
+        hue = hue.coerceIn(-100, 100),
+        sharpen = if (sharpen.isFinite()) sharpen.coerceIn(0f, 2f) else 0f,
     )
 }
 

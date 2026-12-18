@@ -461,6 +461,19 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.TMDB_KEY_CLEARED -> R.string.tmdb_key_cleared
     VmStringKey.VOD_DOWNLOAD_FAILED -> R.string.vod_download_failed
     VmStringKey.VOD_ERR_LOAD_FAILED -> R.string.vod_err_load_failed
+    VmStringKey.FOLLOWED_PROGRAMME_TOAST -> R.string.followed_programme_toast
+    VmStringKey.SPORTS_STANDINGS_UNAVAILABLE -> R.string.sports_standings_unavailable
+    VmStringKey.SPORTS_STANDINGS_FAILED -> R.string.sports_standings_failed
+    VmStringKey.SPORTS_BOX_SCORE_UNAVAILABLE -> R.string.sports_box_score_unavailable
+    VmStringKey.SPORTS_BOX_SCORE_FAILED -> R.string.sports_box_score_failed
+    VmStringKey.SPEED_TEST_NO_RESULT -> R.string.speed_test_no_result
+    VmStringKey.SPEED_TEST_FAILED -> R.string.speed_test_failed
+    VmStringKey.PLAYER_MANUAL_ARCHIVE_TITLE -> R.string.player_manual_archive_title
+    VmStringKey.PLAYER_MANUAL_CATCHUP_SUBTITLE -> R.string.player_manual_catchup_subtitle
+    VmStringKey.PLAYER_MANUAL_ARCHIVE_CATEGORY -> R.string.player_manual_archive_category
+    VmStringKey.PLAYER_ALTERNATE_STREAM_LABEL -> R.string.player_alternate_stream_label
+    VmStringKey.ERR_PLAYBACK_SEEK_UNSUPPORTED -> R.string.err_playback_seek_unsupported
+    VmStringKey.USER_SYNC_SMB_PATH_REQUIRED -> R.string.user_sync_smb_path_required
 }
 
 @PluralsRes

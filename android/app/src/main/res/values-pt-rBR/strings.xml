@@ -471,4 +471,17 @@
     <string name="user_sync_counts">Perfis sincronizados: %1$d. Favoritos sincronizados: %2$d.</string>
     <string name="tmdb_key_saved">Chave da API do TMDB salva</string>
     <string name="tmdb_key_cleared">Chave da API do TMDB removida</string>
+    <string name="sports_box_score_failed">Falha ao carregar as estatísticas</string>
+    <string name="user_sync_smb_path_required">O caminho de sincronização SMB é obrigatório</string>
+    <string name="player_manual_archive_title">Arquivo · %1$s</string>
+    <string name="sports_standings_unavailable">Classificação indisponível para %1$s</string>
+    <string name="player_manual_catchup_subtitle">Replay manual</string>
+    <string name="player_manual_archive_category">Arquivo manual</string>
+    <string name="speed_test_failed">Falha no teste de velocidade</string>
+    <string name="speed_test_no_result">O teste de velocidade não retornou resultado</string>
+    <string name="sports_box_score_unavailable">Estatísticas da partida indisponíveis</string>
+    <string name="player_alternate_stream_label">Transmissão alternativa</string>
+    <string name="sports_standings_failed">Falha ao carregar a classificação</string>
+    <string name="followed_programme_toast">Programa seguido: %1$s em %2$s</string>
+    <string name="err_playback_seek_unsupported">Não foi possível iniciar a reprodução — o servidor pode não oferecer suporte à busca neste vídeo. Tente Novamente ou Baixe para assistir offline.</string>
 </resources>

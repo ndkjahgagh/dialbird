@@ -450,6 +450,10 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
         mpv.updateBroadcastLoudnessMode(mode)
     }
 
+    override fun updatePictureAdjustments(slotId: Int, adjustments: com.dialbird.app.player.PictureAdjustments) {
+        mpv.updatePictureAdjustments(slotId, adjustments)
+    }
+
     /** Binds [controller] to the underlying Media3 engine for ass-media subtitle overlay playback. */
     fun bindMedia3AssOverlayController(controller: AssOverlayController?) {
         (media3 as? AndroidMedia3PlaybackEngine)?.bindAssOverlayController(controller)

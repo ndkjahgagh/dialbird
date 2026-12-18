@@ -35,6 +35,22 @@ enum AppleMpvOptionBuilder {
             lower.contains("output=mpegts") || lower.contains(".m4s")
     }
 
+    static func audioChannelsOption(engineConfig: PlayerEngineConfig, isHdmiOutput: Bool) -> String {
+        if engineConfig.stereoDownmix {
+            return "stereo"
+        }
+        if !isHdmiOutput {
+            return "auto-safe"
+        }
+        // Apple AVFoundation decodes on-device to LPCM (no raw HDMI bitstream passthrough), so
+        // both `.auto` and `.softwarePcm` output multichannel LPCM on HDMI and `auto-safe` elsewhere.
+        return "7.1,5.1,stereo"
+    }
+
+    static func audioDownmixOption(engineConfig: PlayerEngineConfig) -> String {
+        engineConfig.stereoDownmix ? "yes" : "no"
+    }
+
     static func build(
         url: URL,
         engineConfig: PlayerEngineConfig,
@@ -59,8 +75,7 @@ enum AppleMpvOptionBuilder {
         let cacheSecs = timeshiftSec > 0 ? max(baseReadAhead, timeshiftSec) : baseReadAhead
         let backBytes = max(0, Int(engineConfig.liveBackBufferMs)) * 1024
 
-        let forceStereo = engineConfig.stereoDownmix
-        let channelsOpt = forceStereo ? "stereo" : (isHdmiOutput ? "7.1,5.1,stereo" : "auto-safe")
+        let channelsOpt = audioChannelsOption(engineConfig: engineConfig, isHdmiOutput: isHdmiOutput)
         var opts: [String: String] = [
             "vo": "gpu-next",
             "gpu-api": "vulkan",
@@ -75,7 +90,7 @@ enum AppleMpvOptionBuilder {
             "sub-ass-override": "no",
             "sub-use-margins": subUseMargins ? "yes" : "no",
             "image-subs-video-resolution": "yes",
-            "ad-lavc-downmix": forceStereo ? "yes" : "no",
+            "ad-lavc-downmix": audioDownmixOption(engineConfig: engineConfig),
             "demuxer-mkv-probe-start-time": "no",
             "demuxer-lavf-analyzeduration": "1.2",
             "demuxer-lavf-probesize": "1048576",

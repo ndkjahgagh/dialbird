@@ -4,6 +4,7 @@ import com.dialbird.app.cast.CastPlaybackProgress
 import com.dialbird.app.data.config.BackgroundSyncPolicy
 import com.dialbird.app.data.config.BackgroundSyncScope
 import com.dialbird.app.data.config.CaptionStylePrefs
+import com.dialbird.app.data.config.CatchupTemplateEngine
 import com.dialbird.app.data.config.CommercialSkipMode
 import com.dialbird.app.data.config.CommercialSkipPolicy
 import com.dialbird.app.data.config.DiscoveredCloneTv
@@ -122,6 +123,7 @@ import com.dialbird.app.store.LanEditorCoordinator
 import com.dialbird.app.store.ParentalSessionCoordinator
 import com.dialbird.app.store.SettingsCoordinator
 import com.dialbird.app.store.SinglePlaybackCoordinator
+import com.dialbird.app.store.StreamFormatHintCache
 import com.dialbird.app.store.SlicedUiStateHolder
 import com.dialbird.app.ui.theme.AppThemeMode
 import com.dialbird.app.vm.DvrController
@@ -311,6 +313,7 @@ class DialbirdStore(
 
     internal val circuitBreaker = FailoverCircuitBreaker()
     internal val feedHealthStore = FeedHealthStore()
+    internal val streamFormatHintCache = StreamFormatHintCache(clockMs = storePlatform::currentTimeMs)
     internal val reliability = ProviderReliability(storePlatform::elapsedRealtimeMs)
     internal val diagnostics = ProviderDiagnostics(
         parentScope, mainImmediate, ioDispatcher, secretStore, httpClient, reliability, storePlatform::elapsedRealtimeMs,
@@ -445,7 +448,9 @@ class DialbirdStore(
                 ),
                 commercialSkipMode = CommercialSkipMode.fromString(prefs.getString("commercial_skip_mode", CommercialSkipMode.PROMPT.name)),
                 commercialJumpSec = CommercialSkipPolicy.clampJumpSec(prefs.getInt("commercial_jump_sec", CommercialSkipPolicy.DEFAULT_JUMP_SEC)),
-                strictHttpsCredentials = storePlatform.hydrateStrictHttpsPref(),
+                strictHttpsCredentials = storePlatform.hydrateStrictHttpsPref().also {
+                    CatchupTemplateEngine.hydrateXtreamTimeshiftFormats(prefs)
+                },
                 allowedCountries = CountryChannelFilter.normalizeAllowedSet(
                     prefs.getStringSet("allowed_countries", emptySet()).orEmpty(),
                 ),
@@ -1262,6 +1267,18 @@ class DialbirdStore(
     ) {
         if (!uiStateHolder.value.enabledModules.effectiveDvr) return
         dvr.addAutoDvrRule(label, ruleType, matchQuery, channelId, prePad, postPad)
+    }
+    fun updateAutoDvrRule(
+        id: String,
+        label: String,
+        ruleType: String,
+        matchQuery: String,
+        channelId: String? = null,
+        prePad: Int = 2,
+        postPad: Int = 30,
+    ) {
+        if (!uiStateHolder.value.enabledModules.effectiveDvr) return
+        dvr.updateAutoDvrRule(id, label, ruleType, matchQuery, channelId, prePad, postPad)
     }
     fun addMyTeamsAutoDvrRules() {
         if (!uiStateHolder.value.enabledModules.effectiveDvr) return
@@ -2217,7 +2234,7 @@ class DialbirdStore(
     fun setIntroDbEnabled(enabled: Boolean) = uxPersonalization.setIntroDbEnabled(enabled)
 
     fun setOfflineMaxStorageGb(gb: Int) {
-        if (uiStateHolder.value.isMutationRestricted) {
+        if (uiStateHolder.value.isMutationRestricted || uiStateHolder.value.isProfileSelectionRequired) {
             showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
             return
         }
@@ -2227,6 +2244,33 @@ class DialbirdStore(
             remove(PREF_OFFLINE_MAX_STORAGE_BYTES)
         }
         uiStateHolder.update { it.copy(offlineMaxStorageGb = clamped) }
+    }
+
+    fun setPictureAdjustments(adjustments: com.dialbird.app.player.PictureAdjustments) {
+        val norm = adjustments.normalized()
+        uiStateHolder.update { it.copy(pictureAdjustments = norm) }
+        val effective = if (uiStateHolder.value.pictureCompareOriginal) {
+            com.dialbird.app.player.PictureAdjustments.DEFAULT
+        } else {
+            norm
+        }
+        playbackEngine.updatePictureAdjustments(0, effective)
+    }
+
+    fun setPictureCompareOriginal(compare: Boolean) {
+        uiStateHolder.update { it.copy(pictureCompareOriginal = compare) }
+        val effective = if (compare) {
+            com.dialbird.app.player.PictureAdjustments.DEFAULT
+        } else {
+            uiStateHolder.value.pictureAdjustments.normalized()
+        }
+        playbackEngine.updatePictureAdjustments(0, effective)
+    }
+
+    fun resetPictureAdjustments() {
+        val def = com.dialbird.app.player.PictureAdjustments.DEFAULT
+        uiStateHolder.update { it.copy(pictureAdjustments = def, pictureCompareOriginal = false) }
+        playbackEngine.updatePictureAdjustments(0, def)
     }
     fun runCatchupDiagnostics(channel: ChannelEntity) = uxPersonalization.runCatchupDiagnostics(channel)
     fun dismissCatchupDiagnostics() = uxPersonalization.dismissCatchupDiagnostics()

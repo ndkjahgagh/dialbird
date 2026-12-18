@@ -171,7 +171,7 @@ class UserSyncController(
                             }
                             UserSyncBackend.SMB_NAS -> {
                                 val segments = webDavTransport.sanitizeRelativePath(candidate.smbRelativePath)
-                                require(segments.isNotEmpty()) { "SMB sync path is required" }
+                                require(segments.isNotEmpty()) { strings.str(VmStringKey.USER_SYNC_SMB_PATH_REQUIRED) }
                             }
                             UserSyncBackend.NONE -> Unit
                         }

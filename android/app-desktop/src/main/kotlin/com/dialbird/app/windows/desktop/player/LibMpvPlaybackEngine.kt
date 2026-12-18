@@ -262,6 +262,21 @@ class LibMpvPlaybackEngine(
         slotPlayers[slotId]?.applyPictureSettings(normalized)
     }
 
+    override fun updatePictureAdjustments(slotId: Int, adjustments: com.dialbird.app.player.PictureAdjustments) {
+        val norm = adjustments.normalized()
+        updatePictureSettings(
+            slotId = slotId,
+            settings = DesktopPictureSettings(
+                contrast = norm.contrast,
+                brightness = norm.brightness,
+                saturation = norm.saturation,
+                gamma = norm.gamma,
+                hue = norm.hue,
+                sharpen = norm.sharpen,
+            ),
+        )
+    }
+
     fun setAudioMatrixConfig(matrix: DesktopAudioMatrixConfig) {
         audioMatrixOverrides = matrix.copy(
             audioBufferSeconds = clampWasapiAudioBufferSec(matrix.audioBufferSeconds),
@@ -2223,6 +2238,7 @@ class LibMpvPlaybackEngine(
             LibMpvNative.setIntProp(mpv, "brightness", norm.brightness.toLong())
             LibMpvNative.setIntProp(mpv, "saturation", norm.saturation.toLong())
             LibMpvNative.setIntProp(mpv, "gamma", norm.gamma.toLong())
+            LibMpvNative.setIntProp(mpv, "hue", norm.hue.toLong())
             LibMpvNative.setDoubleProp(mpv, "sharpen", norm.sharpen.toDouble())
         }
 
