@@ -11,14 +11,12 @@ import platform.Foundation.NSProcessInfo
 import platform.Foundation.NSString
 import platform.Foundation.NSTimeZone
 import platform.Foundation.currentLocale
-import platform.Foundation.dateFormatFromTemplate
 import platform.Foundation.dateWithTimeIntervalSince1970
 import platform.Foundation.decomposedStringWithCompatibilityMapping
 import platform.Foundation.localTimeZone
 import platform.Foundation.localeIdentifier
 import platform.Foundation.localeWithLocaleIdentifier
 import platform.Foundation.localizedStringForCountryCode
-import platform.Foundation.name
 import platform.Foundation.precomposedStringWithCanonicalMapping
 import platform.Foundation.timeZoneWithName
 import kotlin.native.concurrent.ThreadLocal

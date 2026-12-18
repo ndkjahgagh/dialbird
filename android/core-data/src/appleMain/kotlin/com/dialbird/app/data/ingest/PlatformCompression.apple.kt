@@ -96,8 +96,8 @@ private class AppleGzipSource(
         if (byteCount == 0L) return 0L
 
         while (true) {
-            val needMoreInput: Boolean
-            val compactSingleByte: Boolean
+            var needMoreInput = false
+            var compactSingleByte = false
             synchronized(lock) {
                 if (closed) throw IOException("Gzip stream closed")
                 if (finished) return -1L

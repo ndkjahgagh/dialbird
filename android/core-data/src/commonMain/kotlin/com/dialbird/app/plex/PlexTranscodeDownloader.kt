@@ -42,6 +42,7 @@ import okio.IOException
 import okio.Path
 import okio.Path.Companion.toPath
 import okio.buffer
+import okio.use
 
 /**
  * Resumable segment-checkpointed Space-Saver downloader for Plex Intel Alder Lake-N QSV

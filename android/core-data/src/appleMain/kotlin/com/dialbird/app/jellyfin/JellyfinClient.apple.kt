@@ -112,7 +112,8 @@ private fun enumerateInterfaceBroadcastIpv4Targets(): List<ByteArray> = memScope
                     memcpy(pinned.addressOf(0), bcastIn.pointed.sin_addr.ptr, 4.convert<size_t>())
                 }
                 if (isAllowedLanUdpTargetBytes(bcastBytes)) {
-                    out.putIfAbsent(formatIpv4(bcastBytes), bcastBytes)
+                    val key = formatIpv4(bcastBytes)
+                    if (!out.containsKey(key)) out[key] = bcastBytes
                 }
             }
             cur = iface.ifa_next
@@ -135,7 +136,8 @@ internal actual suspend fun discoverJellyfinServersUdpAsync(
         for (addr in targetAddresses) {
             val bytes = parseIpv4BytesOrNull(addr) ?: continue
             if (isAllowedLanUdpTargetBytes(bytes)) {
-                dedup.putIfAbsent(formatIpv4(bytes), bytes)
+                val key = formatIpv4(bytes)
+                if (!dedup.containsKey(key)) dedup[key] = bytes
             }
         }
         dedup.values.toList()

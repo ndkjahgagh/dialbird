@@ -30,6 +30,7 @@ import okio.IOException
 import okio.Path
 import okio.Path.Companion.toPath
 import okio.buffer
+import okio.use
 
 /**
  * Resumable HTTP Range / 206 / 416 transfer engine with bounded per-host polite throttling,

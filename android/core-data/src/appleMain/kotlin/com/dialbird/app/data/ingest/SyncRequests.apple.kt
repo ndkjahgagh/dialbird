@@ -1,6 +1,9 @@
 package com.dialbird.app.data.ingest
 
-import kotlinx.coroutines.ThreadContextElement
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.CoroutineContext
 import kotlin.native.concurrent.ThreadLocal
@@ -8,22 +11,26 @@ import kotlin.native.concurrent.ThreadLocal
 @ThreadLocal
 private var activeNativeSyncRequests: SyncRequests? = null
 
-private class NativeSyncThreadContextElement(
+private class NativeSyncBindingDispatcher(
+    private val delegate: CoroutineDispatcher,
     private val requests: SyncRequests,
-) : ThreadContextElement<SyncRequests?> {
-    override val key: CoroutineContext.Key<*> get() = Key
+) : CoroutineDispatcher() {
+    override fun isDispatchNeeded(context: CoroutineContext): Boolean = true
 
-    override fun updateThreadContext(context: CoroutineContext): SyncRequests? {
-        val prev = activeNativeSyncRequests
-        activeNativeSyncRequests = requests
-        return prev
+    override fun dispatch(context: CoroutineContext, block: Runnable) {
+        delegate.dispatch(
+            context,
+            Runnable {
+                val prev = activeNativeSyncRequests
+                activeNativeSyncRequests = requests
+                try {
+                    block.run()
+                } finally {
+                    activeNativeSyncRequests = prev
+                }
+            },
+        )
     }
-
-    override fun restoreThreadContext(context: CoroutineContext, oldState: SyncRequests?) {
-        activeNativeSyncRequests = oldState
-    }
-
-    companion object Key : CoroutineContext.Key<NativeSyncThreadContextElement>
 }
 
 internal actual fun currentThreadSyncRequests(): SyncRequests? = activeNativeSyncRequests
@@ -31,7 +38,7 @@ internal actual fun currentThreadSyncRequests(): SyncRequests? = activeNativeSyn
 internal actual suspend fun <T> withPlatformSyncRequestsContext(
     requests: SyncRequests,
     block: suspend () -> T,
-): T = withContext(NativeSyncThreadContextElement(requests)) {
+): T = withContext(NativeSyncBindingDispatcher(Dispatchers.IO, requests)) {
     block()
 }
 

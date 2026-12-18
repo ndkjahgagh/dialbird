@@ -8,6 +8,7 @@ import okio.Buffer
 import okio.BufferedSource
 import okio.HashingSink
 import okio.blackholeSink
+import okio.use
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 expect open class DispatcharrIngestBase()

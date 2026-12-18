@@ -69,7 +69,6 @@ import platform.Foundation.dataWithBytes
 import platform.Foundation.setHTTPBody
 import platform.Foundation.setHTTPMethod
 import platform.Foundation.setHTTPShouldHandleCookies
-import platform.Foundation.setTimeoutInterval
 import platform.Foundation.setValue
 import platform.darwin.NSObject
 import platform.darwin.NSUInteger
@@ -85,6 +84,18 @@ import platform.posix.memcpy
 import platform.posix.size_t
 import platform.posix.sockaddr_in
 import platform.posix.sockaddr_in6
+
+private val appleDohClient: HttpClient by lazy {
+    HttpClient(Darwin) {
+        followRedirects = false
+        expectSuccess = false
+        install(HttpTimeout) {
+            connectTimeoutMillis = 2_000L
+            socketTimeoutMillis = 2_500L
+            requestTimeoutMillis = 3_000L
+        }
+    }
+}
 
 private class AppleDnsCache(
     private val negativeTtlMs: Long = 15_000L,
@@ -250,7 +261,7 @@ private class AppleDnsCache(
             for (recordType in listOf("A", "AAAA")) {
                 val dohUrl = PublicDohPolicy.buildDohQueryUrl(provider, cleanHost, recordType)
                 runCatching {
-                    val stmt = dohClient.prepareRequest {
+                    val stmt = appleDohClient.prepareRequest {
                         this.method = HttpMethod.Get
                         url(dohUrl)
                         headers {
@@ -263,8 +274,7 @@ private class AppleDnsCache(
                             requestTimeoutMillis = 3_000L
                         }
                     }
-                    val resp = stmt.fetchStreamingResponse()
-                    try {
+                    stmt.execute { resp ->
                         if (resp.status.value in 200..299) {
                             val bytes = readDohResponseBounded(resp)
                             if (bytes != null) {
@@ -274,8 +284,6 @@ private class AppleDnsCache(
                                 out.addAll(PublicDohPolicy.parseDohResponse(provider, bytes))
                             }
                         }
-                    } finally {
-                        runCatching { stmt.cleanup(resp) }
                     }
                 }
             }
@@ -307,7 +315,7 @@ internal class DarwinNetworkIOException(
 ) : IOException(message)
 
 private fun formatDarwinNetworkError(err: NSError): DarwinNetworkIOException {
-    val domain = err.domain
+    val domain = err.domain ?: ""
     val code = err.code.toLong()
     val tag = if (domain == "NSURLErrorDomain") {
         when (code) {
@@ -648,6 +656,20 @@ private fun formatIpLiteralForConnectUrl(bytes: ByteArray): String {
         return "${bytes[0].toInt() and 0xFF}.${bytes[1].toInt() and 0xFF}.${bytes[2].toInt() and 0xFF}.${bytes[3].toInt() and 0xFF}"
     }
     return DialbirdIpUtils.canonicalizeIpv6Bytes(bytes)
+}
+
+private class OpenedStream(
+    val ctx: GuardedTaskContext,
+    val meta: GuardedResponseMeta,
+    val finalUrl: ParsedHttpUrl,
+    val syncReqs: SyncRequests?,
+    val cancelHook: SyncCancelHandle,
+    val readTimeoutMs: Long,
+) {
+    fun close() {
+        syncReqs?.unregisterCancel(cancelHook)
+        ctx.cancelFromCaller()
+    }
 }
 
 private class GuardedChannelOkioSource(
@@ -1037,20 +1059,6 @@ actual class IptvHttpClient actual constructor() {
         )
     }
 
-    private class OpenedStream(
-        val ctx: GuardedTaskContext,
-        val meta: GuardedResponseMeta,
-        val finalUrl: ParsedHttpUrl,
-        val syncReqs: SyncRequests?,
-        val cancelHook: SyncCancelHandle,
-        val readTimeoutMs: Long,
-    ) {
-        fun close() {
-            syncReqs?.unregisterCancel(cancelHook)
-            ctx.cancelFromCaller()
-        }
-    }
-
     private suspend fun executeWithGuardedRedirects(
         url: String,
         method: String,
@@ -1307,18 +1315,6 @@ actual class IptvHttpClient actual constructor() {
         private const val UNBOUNDED_BODY_CALL_TIMEOUT_MS = 7L * 24L * 3600L * 1000L
 
         private val sharedDns = AppleDnsCache(negativeTtlMs = 15_000L)
-
-        private val dohClient: HttpClient by lazy {
-            HttpClient(Darwin) {
-                followRedirects = false
-                expectSuccess = false
-                install(HttpTimeout) {
-                    connectTimeoutMillis = 2_000L
-                    socketTimeoutMillis = 2_500L
-                    requestTimeoutMillis = 3_000L
-                }
-            }
-        }
 
         private data class JellyfinArtworkAuthBinding(
             val origin: ParsedHttpUrl,

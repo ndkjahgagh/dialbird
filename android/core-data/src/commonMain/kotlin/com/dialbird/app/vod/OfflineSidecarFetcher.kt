@@ -19,6 +19,7 @@ import okio.IOException
 import okio.Path
 import okio.Path.Companion.toPath
 import okio.buffer
+import okio.use
 
 /**
  * Handles strict same-origin Plex subtitle sidecar & poster fetching, URL/sidecar auth sanitization,
