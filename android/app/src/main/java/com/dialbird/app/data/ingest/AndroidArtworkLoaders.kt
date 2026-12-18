@@ -24,14 +24,19 @@ import kotlinx.coroutines.launch
 import okhttp3.HttpUrl
 import okio.Path.Companion.toOkioPath
 import java.io.File
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
 /** Android Coil 3 [ImageLoader] factories and memory/disk cache management backed by [IptvHttpClient] OkHttp policies. */
 object AndroidArtworkLoaders {
     private const val JELLYFIN_DISK_CACHE_DIR = "jellyfin_image_cache_v2"
     private const val JELLYFIN_DISK_CACHE_GEN_PREFIX = "jellyfin_image_cache_v3_g"
+    private const val JELLYFIN_DISK_CACHE_SCOPED_PREFIX = "jellyfin_image_cache_v4_"
     private const val LEGACY_JELLYFIN_DISK_CACHE_DIR = "jellyfin_image_cache"
     private val jellyfinCacheGenCounter = AtomicLong(0L)
+    @Volatile
+    private var currentJellyfinUserScope: String = ""
     internal const val MIN_MAIN_COIL_RAM_BYTES = 4L * 1024L * 1024L
     internal const val MIN_JELLYFIN_COIL_RAM_BYTES = 2L * 1024L * 1024L
     internal const val MAX_DECODED_ARTWORK_WIDTH_PX = 1920
@@ -57,6 +62,7 @@ object AndroidArtworkLoaders {
         val loader: ImageLoader,
         val pinnedOrigin: HttpUrl,
         val cacheDir: File,
+        val userScope: String,
     )
 
     @Volatile
@@ -87,10 +93,31 @@ object AndroidArtworkLoaders {
         IptvHttpClient.clearPlexArtworkAuth()
     }
 
+    fun setJellyfinUserScope(userScope: String?) {
+        currentJellyfinUserScope = userScope?.trim().orEmpty()
+    }
+
     internal fun nextJellyfinCacheDir(cacheRoot: File): File {
         val gen = jellyfinCacheGenCounter.incrementAndGet()
         val stamp = System.nanoTime()
         return File(cacheRoot, "${JELLYFIN_DISK_CACHE_GEN_PREFIX}${gen}_$stamp")
+    }
+
+    /**
+     * `P60`: Deterministic origin+user-scoped Jellyfin disk cache directory so artwork persists
+     * across cold starts for the same server origin & user while still isolating different
+     * origins/users and rotating cleanly on sign-out or server change.
+     */
+    internal fun stableJellyfinCacheDir(
+        cacheRoot: File,
+        allowedOrigin: HttpUrl,
+        userScope: String = currentJellyfinUserScope,
+    ): File {
+        val canonicalOrigin = "${allowedOrigin.scheme.lowercase(Locale.US)}://${allowedOrigin.host.lowercase(Locale.US)}:${allowedOrigin.port}"
+        val scopeInput = "$canonicalOrigin|${userScope.trim()}"
+        val digest = MessageDigest.getInstance("SHA-256").digest(scopeInput.toByteArray(Charsets.UTF_8))
+        val hex = digest.take(12).joinToString("") { "%02x".format(Locale.US, it) }
+        return File(cacheRoot, "${JELLYFIN_DISK_CACHE_SCOPED_PREFIX}$hex")
     }
 
     internal fun collectRetiredJellyfinCacheDirs(
@@ -117,6 +144,7 @@ object AndroidArtworkLoaders {
                 (f.name == JELLYFIN_DISK_CACHE_DIR ||
                     f.name == LEGACY_JELLYFIN_DISK_CACHE_DIR ||
                     f.name.startsWith(JELLYFIN_DISK_CACHE_GEN_PREFIX) ||
+                    f.name.startsWith(JELLYFIN_DISK_CACHE_SCOPED_PREFIX) ||
                     f.name.startsWith("jellyfin_image_cache_trash_"))
         }?.forEach { leftover ->
             if (leftover.name.startsWith("jellyfin_image_cache_trash_")) {
@@ -182,6 +210,7 @@ object AndroidArtworkLoaders {
         val appCtx = context?.applicationContext
         synchronized(jellyfinLoaderLock) {
             IptvHttpClient.clearJellyfinArtworkAuth()
+            currentJellyfinUserScope = ""
             val prevEntry = jellyfinLoaderEntry
             jellyfinLoaderEntry = null
             if (prevEntry != null) {
@@ -205,18 +234,26 @@ object AndroidArtworkLoaders {
     fun jellyfinImageLoader(context: Context, allowedOrigin: HttpUrl?): ImageLoader? {
         if (allowedOrigin == null) return null
         if (!StreamUrlResolver.isSafeHttpUrl(allowedOrigin.toString())) return null
+        val activeScope = currentJellyfinUserScope
         val entry = jellyfinLoaderEntry
-        if (entry != null && IptvHttpClient.sameOrigin(entry.pinnedOrigin, allowedOrigin)) {
+        if (entry != null &&
+            entry.userScope == activeScope &&
+            IptvHttpClient.sameOrigin(entry.pinnedOrigin, allowedOrigin)
+        ) {
             return entry.loader
         }
         val appCtx = context.applicationContext
         val created: ImageLoader
         synchronized(jellyfinLoaderLock) {
+            val lockedScope = currentJellyfinUserScope
             val curEntry = jellyfinLoaderEntry
-            if (curEntry != null && IptvHttpClient.sameOrigin(curEntry.pinnedOrigin, allowedOrigin)) {
+            if (curEntry != null &&
+                curEntry.userScope == lockedScope &&
+                IptvHttpClient.sameOrigin(curEntry.pinnedOrigin, allowedOrigin)
+            ) {
                 return curEntry.loader
             }
-            val newCacheDir = nextJellyfinCacheDir(appCtx.cacheDir)
+            val newCacheDir = stableJellyfinCacheDir(appCtx.cacheDir, allowedOrigin, lockedScope)
             if (curEntry != null) {
                 runCatching { curEntry.loader.memoryCache?.clear() }
                 runCatching { curEntry.loader.shutdown() }
@@ -258,7 +295,7 @@ object AndroidArtworkLoaders {
                 }
                 .crossfade(false)
                 .build()
-            jellyfinLoaderEntry = JellyfinLoaderEntry(created, allowedOrigin, newCacheDir)
+            jellyfinLoaderEntry = JellyfinLoaderEntry(created, allowedOrigin, newCacheDir, lockedScope)
             if (retired.isNotEmpty()) {
                 scheduleJellyfinCachePurgeAsync(appCtx, retired)
             }

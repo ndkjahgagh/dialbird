@@ -276,7 +276,11 @@ object RecordingScheduler {
         )
     }
 
-    private fun waitForForeground(context: Context, item: Recording) {
+    private fun waitForForeground(
+        context: Context,
+        item: Recording,
+        messageOverride: String? = null,
+    ) {
         val localized = AppLocaleContext.wrap(context)
         // Even a live recording started without exact-alarm access needs eventual finalization.
         armFinalizationAlarm(context, item)
@@ -305,7 +309,7 @@ object RecordingScheduler {
             NotificationCompat.Builder(localized, RESUME_CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_dialbird)
                 .setContentTitle(localized.getString(R.string.notif_recording_interrupted_title))
-                .setContentText(localized.getString(R.string.recordings_detail_after_boot))
+                .setContentText(messageOverride ?: localized.getString(R.string.recordings_detail_after_boot))
                 .setContentIntent(open)
                 .setAutoCancel(true)
                 .setTimeoutAfter((item.endMs - System.currentTimeMillis()).coerceAtLeast(1L))
@@ -596,7 +600,8 @@ object RecordingScheduler {
         val postCommitNow = System.currentTimeMillis()
         for (trimmedRec in trimmedToRearm) {
             if (trimmedRec.startMs > postCommitNow) {
-                if (hasExactAccess(context)) rearm(context, trimmedRec)
+                // M129: Always call rearm() so its setAndAllowWhileIdle fallback is reachable when exact access was revoked.
+                rearm(context, trimmedRec)
             } else if (trimmedRec.endMs > postCommitNow) {
                 // Same background FGS restriction as below: a background caller hands the start to the
                 // exempt exact-alarm path when it can, and only falls back to a direct start otherwise.
@@ -622,7 +627,7 @@ object RecordingScheduler {
                 for (orig in priorTrimSnapshots) {
                     runSuspendCatching {
                         if (dao.updateScheduledWindow(orig.id, orig.startMs, orig.endMs, orig.prePaddingMinutes, orig.postPaddingMinutes) == 1) {
-                            if (orig.startMs > System.currentTimeMillis() && hasExactAccess(context)) {
+                            if (orig.startMs > System.currentTimeMillis()) {
                                 rearm(context, orig)
                             }
                         }
@@ -772,15 +777,15 @@ object RecordingScheduler {
                         }
                         RecordingRemoveResult.BlockedActive
                     } else {
-                        // Delete local recording storage only AFTER DB row removal succeeds so local media
-                        // is never wiped if the DB delete fails or races.
+                        // M48: Delete app-private internal recording parts EVEN when forceRemoveRowOnly
+                        // is set (which only skips unreachable external SMB/SAF media) so split
+                        // recordings never permanently orphan gigabytes in noBackupFilesDir.
                         claimedDeleting = false
                         cancelAlarmForRecording(context, current.id)
-                        if (!forceRemoveRowOnly) {
-                            val localDir = current.directory(context)
-                            if (localDir.exists()) {
-                                runCatching { localDir.deleteRecursively() }
-                            }
+                        if (current.sourceId != Recording.NAS_SHARED_SOURCE_ID) {
+                            runCatching { current.directory(context) }.getOrNull()
+                                ?.takeIf { it.exists() }
+                                ?.let { localDir -> runCatching { localDir.deleteRecursively() } }
                         }
                         RecordingRemoveResult.Removed
                     }
@@ -871,9 +876,22 @@ object RecordingScheduler {
         for (item in pendingItems) {
             val action = decideRecoveryAction(systemAction, item.startMs, item.endMs, now, isAfterBoot(item))
             if (action == BootOrAlarmRecoveryAction.REARM_FUTURE) {
-                if (hasExactAccess(context)) rearm(context, item)
+                // M129: Always call rearm() so setAndAllowWhileIdle arms an inexact fallback when exact access is revoked.
+                rearm(context, item)
             } else {
                 deferredItems.add(item to action)
+            }
+        }
+        if (!hasExactAccess(context)) {
+            val firstScheduled = pendingItems.firstOrNull { it.status == Recording.SCHEDULED && it.endMs > now }
+            if (firstScheduled != null) {
+                runCatching {
+                    waitForForeground(
+                        context = context,
+                        item = firstScheduled,
+                        messageOverride = AppLocaleContext.wrap(context).getString(R.string.recordings_err_exact_alarms),
+                    )
+                }
             }
         }
         for ((item, action) in deferredItems) {
@@ -914,7 +932,72 @@ object RecordingScheduler {
             }
             withContext(NonCancellable) { runSuspendCatching { dao.releaseDeleting(orphan.id, fallbackStatus) } }
         }
+        // M48: Foreground-only orphan sweep for unreferenced internal recording directories (>5 min old).
+        if (systemAction == null) {
+            runSuspendCatching {
+                val rootDir = java.io.File(context.noBackupFilesDir, "recordings")
+                if (rootDir.isDirectory) {
+                    val knownIds = dao.getAll().mapTo(HashSet()) { it.id }
+                    val minAgeCutoff = System.currentTimeMillis() - 5L * 60_000L
+                    rootDir.listFiles()?.forEach { child ->
+                        if (child.isDirectory &&
+                            child.name !in knownIds &&
+                            !RecordingService.isRunning(child.name) &&
+                            !isDeleting(child.name) &&
+                            child.lastModified() < minAgeCutoff &&
+                            runCatching { java.util.UUID.fromString(child.name) }.isSuccess
+                        ) {
+                            runCatching { child.deleteRecursively() }
+                        }
+                    }
+                }
+            }
+        }
     }
+
+    @Volatile
+    private var foregroundDueWatcherJob: Job? = null
+
+    /**
+     * `M129`: While the host activity is in the foreground and exact-alarm access is revoked,
+     * polls every 30 s for due `SCHEDULED` recordings so they start on time without relying on
+     * background FGS exemptions.
+     */
+    fun startForegroundDueWatcher(context: Context, scope: CoroutineScope) {
+        val appContext = context.applicationContext
+        foregroundDueWatcherJob?.cancel()
+        foregroundDueWatcherJob = scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(30_000L)
+                if (!isDvrModuleEnabled(appContext) || hasExactAccess(appContext)) continue
+                runSuspendCatching {
+                    val now = System.currentTimeMillis()
+                    val dao = DialbirdDatabase.getInstance(appContext).recordingDao()
+                    val due = dao.pending().filter {
+                        it.status == Recording.SCHEDULED &&
+                            it.sourceId != Recording.NAS_SHARED_SOURCE_ID &&
+                            it.startMs <= now &&
+                            it.endMs > now &&
+                            !RecordingService.isRunning(it.id)
+                    }
+                    for (rec in due) {
+                        startDue(appContext, rec.id)
+                    }
+                }
+            }
+        }
+    }
+
+    fun stopForegroundDueWatcher() {
+        foregroundDueWatcherJob?.cancel()
+        foregroundDueWatcherJob = null
+    }
+
+    /** `M129`: Keep a scheduled row intact instead of failing with `ANDROID_LIMIT` when exact-alarm access is revoked. */
+    internal fun shouldKeepScheduledOnStartDenied(
+        fromBootRecovery: Boolean,
+        hasExactAlarmAccess: Boolean,
+    ): Boolean = fromBootRecovery || !hasExactAlarmAccess
 
     private val startBridgeLock = Any()
     @Volatile
@@ -961,8 +1044,26 @@ object RecordingScheduler {
             ContextCompat.startForegroundService(context, intent)
         } catch (_: RuntimeException) {
             releaseStartBridgeWakeLock()
-            if (fromBootRecovery) {
-                markAfterBootAndWaitForForeground(context, id)
+            val hasExact = hasExactAccess(context)
+            if (shouldKeepScheduledOnStartDenied(fromBootRecovery, hasExact)) {
+                if (fromBootRecovery) {
+                    markAfterBootAndWaitForForeground(context, id)
+                } else {
+                    // M129: Inexact alarm fired in background without exact-alarm FGS exemption;
+                    // leave the row SCHEDULED and prompt the user to open Dialbird instead of marking FAILED.
+                    val item = runSuspendCatching {
+                        withContext(Dispatchers.IO) { DialbirdDatabase.getInstance(context).recordingDao().find(id) }
+                    }.getOrNull()
+                    if (item != null && item.endMs > System.currentTimeMillis()) {
+                        runCatching {
+                            waitForForeground(
+                                context = context,
+                                item = item,
+                                messageOverride = AppLocaleContext.wrap(context).getString(R.string.recordings_err_exact_alarms),
+                            )
+                        }
+                    }
+                }
             } else {
                 finishUnavailable(context, id, androidLimitMessage(context), RecordingDetailCodes.ANDROID_LIMIT)
             }
@@ -1012,9 +1113,8 @@ class RecordingAlarmReceiver : BroadcastReceiver() {
                     )
                 ) {
                     RecordingScheduler.RecordingAlarmAction.REARM_FUTURE -> {
-                        if (RecordingScheduler.hasExactAccess(appContext)) {
-                            RecordingScheduler.rearmPublic(appContext, item)
-                        }
+                        // M129: Always call rearmPublic so setAndAllowWhileIdle fallback is reachable.
+                        RecordingScheduler.rearmPublic(appContext, item)
                     }
                     RecordingScheduler.RecordingAlarmAction.REARM_FINALIZATION -> {
                         RecordingScheduler.armFinalizationAlarm(appContext, item, now)

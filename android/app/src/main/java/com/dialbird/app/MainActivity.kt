@@ -531,6 +531,7 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
         thermalMonitor.register()
         pipController.onStart()
         com.dialbird.app.player.IptvPlayerPool.notifyHostForeground()
+        com.dialbird.app.recording.RecordingScheduler.startForegroundDueWatcher(applicationContext, lifecycleScope)
         viewModel.onForegroundStart()
     }
 
@@ -571,6 +572,7 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
         thermalMonitor.unregister()
         afrController.unregisterDisplayListener()
         pipController.onStop()
+        com.dialbird.app.recording.RecordingScheduler.stopForegroundDueWatcher()
         super.onStop()
     }
 

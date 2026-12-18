@@ -395,13 +395,16 @@ internal fun SavedPlayer(
     }
 
     val player: PlatformSavedRecordingPlayer = remember(sessionKey, httpHeaders, allowedHttpOriginBaseUrl, playerFactory) {
-        playerFactory?.create(
-            item.channelId.ifBlank { null },
-            item.smbRelativePath.orEmpty(),
-            item.smbTargetId.orEmpty(),
-            { isGrowingState.value },
-            httpHeaders,
-            allowedHttpOriginBaseUrl,
+        playerFactory?.createForSplitGrowing(
+            channelId = item.channelId.ifBlank { null },
+            smbRelativePath = item.smbRelativePath.orEmpty(),
+            expectedTargetId = item.smbTargetId.orEmpty(),
+            isGrowingProvider = { isGrowingState.value },
+            // M130: Once a split recording adds an internal fallback part (index >= 1), part 0 (SMB/SAF)
+            // is final and must return EOF promptly instead of polling for up to 10 minutes.
+            isExternalPartGrowingProvider = { isGrowingState.value && latestTrackedUris.value.size == 1 },
+            httpHeaders = httpHeaders,
+            allowedHttpOriginBaseUrl = allowedHttpOriginBaseUrl,
         ) ?: NoopSavedRecordingPlayer()
     }
 

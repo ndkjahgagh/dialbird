@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -29,6 +30,8 @@ class VodDownloadService : Service() {
     }
 
     private var lastStartId: Int = 0
+    private val wakeLockLock = Any()
+    private var wakeLock: PowerManager.WakeLock? = null
     internal var lastStoppedStartIdForTest: Int? = null
         private set
     internal var lastTimeoutFgsTypeForTest: Int? = null
@@ -122,6 +125,9 @@ class VodDownloadService : Service() {
             stopForegroundAndSelf(lastStartId)
             return START_NOT_STICKY
         }
+        // M170: Hold a bounded non-reference-counted PARTIAL_WAKE_LOCK while active downloads run
+        // so the CPU does not suspend mid-transfer when the screen turns off.
+        acquireWakeLock()
         return START_NOT_STICKY
     }
 
@@ -148,6 +154,7 @@ class VodDownloadService : Service() {
     }
 
     override fun onDestroy() {
+        releaseWakeLock()
         synchronized(stateLock) {
             isRunning = false
             pendingStartCount = 0
@@ -158,6 +165,7 @@ class VodDownloadService : Service() {
     }
 
     internal fun stopForegroundAndSelf(startId: Int) {
+        releaseWakeLock()
         synchronized(stateLock) {
             if (pendingStartCount == 0 || timedOut) {
                 pendingStartCount = 0
@@ -169,6 +177,29 @@ class VodDownloadService : Service() {
         removeNotification()
         runCatching {
             stopSelfResult(startId)
+        }
+    }
+
+    private fun acquireWakeLock() {
+        synchronized(wakeLockLock) {
+            runCatching {
+                val wl = wakeLock ?: getSystemService(PowerManager::class.java)
+                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Dialbird:VodDownload")
+                    ?.apply { setReferenceCounted(false) }
+                    ?.also { wakeLock = it }
+                wl?.acquire(WAKE_LOCK_TIMEOUT_MS)
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        synchronized(wakeLockLock) {
+            runCatching {
+                val wl = wakeLock
+                if (wl != null && wl.isHeld) {
+                    wl.release()
+                }
+            }
         }
     }
 
@@ -213,6 +244,7 @@ class VodDownloadService : Service() {
     }
 
     companion object {
+        private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1_000L
         private const val ACTION_START_OR_UPDATE = "com.dialbird.app.action.VOD_DOWNLOAD_UPDATE"
         private const val EXTRA_ACTIVE_COUNT = "extra_active_count"
         private const val EXTRA_ACTIVE_TITLE = "extra_active_title"

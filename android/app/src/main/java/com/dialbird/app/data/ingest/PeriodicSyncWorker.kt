@@ -27,6 +27,8 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.mapping.CountryFilterMode
+import com.dialbird.app.vm.LaunchSyncAction
+import com.dialbird.app.vm.LaunchSyncPolicy
 import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexEndpointRacer
@@ -116,10 +118,24 @@ class PeriodicSyncWorker(
         val creds = CredentialStore.getInstance(applicationContext)
         val plexCfg = runCatching { creds.getPlexConfig() }.getOrDefault(PlexConfig())
 
+        // M190: Clear prior retry checkpoint on a fresh WorkManager run so only retries after a
+        // Plex-only failure skip re-running an already-completed IPTV sync pass.
+        if (runAttemptCount == 0 && prefs.contains(PREF_IPTV_PASS_OK_AT_MS)) {
+            prefs.edit().remove(PREF_IPTV_PASS_OK_AT_MS).apply()
+        }
+        val skipIptvOnRetry = shouldSkipIptvPassOnRetry(
+            runAttemptCount = runAttemptCount,
+            lastIptvSuccessMs = prefs.getLong(PREF_IPTV_PASS_OK_AT_MS, 0L),
+            nowMs = nowMs,
+        )
+
         var summary: SyncSummary? = null
-        if (flags.iptvLive) {
+        if (flags.iptvLive && !skipIptvOnRetry) {
             summary = runIptvSyncPass(prefs, db, creds, plexCfg)
             if (isStopped) return Result.retry()
+            if (summary.syncedSources > 0 || summary.failedSources == 0) {
+                prefs.edit().putLong(PREF_IPTV_PASS_OK_AT_MS, System.currentTimeMillis()).apply()
+            }
         } else {
             val plexSecretsInit = runCatching {
                 updateSecretRedactionRegistry(
@@ -147,11 +163,15 @@ class PeriodicSyncWorker(
             truncate = !com.dialbird.app.data.sync.PlaybackActivityGate.isPlaybackActiveNow(),
         )
 
-        return resolveWorkerResult(
+        val result = resolveWorkerResult(
             summary = summary,
             plexFailed = plexFailed,
             runAttemptCount = runAttemptCount,
         )
+        if (result == Result.success() && prefs.contains(PREF_IPTV_PASS_OK_AT_MS)) {
+            prefs.edit().remove(PREF_IPTV_PASS_OK_AT_MS).apply()
+        }
+        return result
     }
 
     private suspend fun runPlexSyncAndSmartDownloads(
@@ -243,51 +263,85 @@ class PeriodicSyncWorker(
             context = applicationContext,
         )
         val flags = readModuleFlags(prefs)
-        val summary = when (scope) {
-            BackgroundSyncScope.EPG_ONLY -> repo.syncEpgOnlyEnabledSources(defaultUa)
-            BackgroundSyncScope.FULL_CATALOG_AND_EPG -> {
-                val marketPrefs = if (flags.sportsEnabled) {
-                    val bundle = SportsConfigLoader(applicationContext).loadBundledConfig()
-                    val selectedMetros = prefs.getStringSet("selected_metros", emptySet()) ?: emptySet()
-                    val selectedRegions = prefs.getStringSet("selected_regions", emptySet()) ?: emptySet()
-                    UserMarketPrefs(
-                        primaryMetroKeys = selectedMetros,
-                        enabledRegions = selectedRegions,
-                        allMetros = bundle.regions,
+        // P25: Check per-source staleness before downloading playlists/EPG so sources that were
+        // recently synced in the foreground are not redundantly re-downloaded on WorkManager tick.
+        val enabledPlaylists = runSuspendCatching { db.playlistSourceDao().getEnabled() }.getOrDefault(emptyList())
+        val enabledExtraEpgs = runSuspendCatching { db.extraEpgSourceDao().getEnabled() }.getOrDefault(emptyList())
+        val intervalHours = BackgroundSyncPolicy.clampIntervalHours(
+            prefs.getInt("epg_refresh_hours", BackgroundSyncPolicy.DEFAULT_INTERVAL_HOURS),
+        )
+        val healthBySourceId = runCatching {
+            GuideHealthStore(applicationContext).snapshot()
+        }.getOrDefault(emptyMap())
+        val duePlan = LaunchSyncPolicy.planDueSources(
+            enabled = enabledPlaylists,
+            extraEnabled = enabledExtraEpgs,
+            nowSec = System.currentTimeMillis() / 1000L,
+            intervalHours = intervalHours,
+            scope = scope,
+            healthBySourceId = healthBySourceId,
+            toleranceFraction = BG_SYNC_STALENESS_TOLERANCE_FRACTION,
+        )
+        val duePlaylistIds = duePlan.duePlaylistIds
+        val dueExtraEpgIds = duePlan.dueExtraEpgIds
+        val summary = if (duePlan.action == LaunchSyncAction.NONE || (duePlaylistIds != null && duePlaylistIds.isEmpty())) {
+            SyncSummary(0, 0, 0, 0, emptyList())
+        } else {
+            when (scope) {
+                BackgroundSyncScope.EPG_ONLY -> repo.syncEpgOnlyEnabledSources(
+                    globalDefaultUserAgent = defaultUa,
+                    onlySourceIds = duePlaylistIds,
+                )
+                BackgroundSyncScope.FULL_CATALOG_AND_EPG -> {
+                    val marketPrefs = if (flags.sportsEnabled) {
+                        val bundle = SportsConfigLoader(applicationContext).loadBundledConfig()
+                        val selectedMetros = prefs.getStringSet("selected_metros", emptySet()) ?: emptySet()
+                        val selectedRegions = prefs.getStringSet("selected_regions", emptySet()) ?: emptySet()
+                        UserMarketPrefs(
+                            primaryMetroKeys = selectedMetros,
+                            enabledRegions = selectedRegions,
+                            allMetros = bundle.regions,
+                        )
+                    } else {
+                        UserMarketPrefs()
+                    }
+                    repo.syncAllEnabledSources(
+                        globalDefaultUserAgent = defaultUa,
+                        marketPrefs = marketPrefs,
+                        onlySourceIds = duePlaylistIds,
                     )
-                } else {
-                    UserMarketPrefs()
                 }
-                repo.syncAllEnabledSources(defaultUa, marketPrefs)
             }
         }
         if (isStopped) return summary
-        // Also refresh extra standalone XMLTV feeds during periodic background sync (D-L7).
-        val extraEpgRefresh = runSuspendCatching {
-            val extraSources = db.extraEpgSourceDao().getEnabled()
-            if (extraSources.isNotEmpty()) {
-                val extraById = extraSources.associateBy { it.id }
-                val retentionHours = prefs.getInt("epg_retention_hours", 48).coerceIn(6, 336)
-                val inputs = extraSources.mapNotNull { src ->
-                    val url = creds.getExtraEpgUrl(src.id).ifBlank { src.epgUrl }.trim()
-                    if (url.isBlank()) null else ExtraEpgInput(src.id, src.name, url, src.etag)
-                }
-                val results = repo.syncExtraEpgSources(inputs, retentionHours, defaultUa)
-                val nowSec = System.currentTimeMillis() / 1000L
-                for (r in results) {
-                    val prev = extraById[r.id]
-                    val succeeded = r.error.isNullOrBlank()
-                    db.extraEpgSourceDao().updateSyncMeta(
-                        id = r.id,
-                        etag = r.etag,
-                        lastSyncEpochSec = if (succeeded) nowSec else (prev?.lastSyncEpochSec ?: 0L),
-                        programCount = if (succeeded) r.programCount else (prev?.programCount ?: 0),
-                        lastError = r.error,
-                    )
+        // Also refresh due extra standalone XMLTV feeds during periodic background sync (D-L7, P25).
+        if (duePlan.action != LaunchSyncAction.NONE && (dueExtraEpgIds == null || dueExtraEpgIds.isNotEmpty())) {
+            val extraEpgRefresh = runSuspendCatching {
+                val extraSources = enabledExtraEpgs.filter { dueExtraEpgIds == null || it.id in dueExtraEpgIds }
+                if (extraSources.isNotEmpty()) {
+                    val extraById = extraSources.associateBy { it.id }
+                    val retentionHours = prefs.getInt("epg_retention_hours", 48).coerceIn(6, 336)
+                    val inputs = extraSources.mapNotNull { src ->
+                        val url = creds.getExtraEpgUrl(src.id).ifBlank { src.epgUrl }.trim()
+                        if (url.isBlank()) null else ExtraEpgInput(src.id, src.name, url, src.etag)
+                    }
+                    val results = repo.syncExtraEpgSources(inputs, retentionHours, defaultUa)
+                    val nowSec = System.currentTimeMillis() / 1000L
+                    for (r in results) {
+                        val prev = extraById[r.id]
+                        val succeeded = r.error.isNullOrBlank()
+                        db.extraEpgSourceDao().updateSyncMeta(
+                            id = r.id,
+                            etag = r.etag,
+                            lastSyncEpochSec = if (succeeded) nowSec else (prev?.lastSyncEpochSec ?: 0L),
+                            programCount = if (succeeded) r.programCount else (prev?.programCount ?: 0),
+                            lastError = r.error,
+                        )
+                    }
                 }
             }
+            extraEpgRefresh.exceptionOrNull()?.let { if (it is CancellationException) throw it }
         }
-        extraEpgRefresh.exceptionOrNull()?.let { if (it is CancellationException) throw it }
         if (isStopped) return summary
 
         // Load catalog metadata once and share across Auto-DVR evaluation and StartupCatalogCache rebuild.
@@ -542,11 +596,25 @@ class PeriodicSyncWorker(
         private const val WORK_NAME_DEFERRED = "dialbird_periodic_sync_deferred"
         internal const val PREF_BG_SYNC_DEFER_COUNT = "bg_sync_defer_count"
         internal const val PREF_BG_SYNC_DEFER_SINCE_MS = "bg_sync_defer_since_ms"
+        internal const val PREF_IPTV_PASS_OK_AT_MS = "bg_sync_iptv_pass_ok_at_ms"
+        internal const val IPTV_RETRY_SKIP_WINDOW_MS = 30L * 60_000L
+        internal const val BG_SYNC_STALENESS_TOLERANCE_FRACTION = 0.75
         internal const val MAX_BG_SYNC_DEFERRALS = 8
         internal const val MAX_BG_SYNC_DEFER_WINDOW_MS = 2L * 60L * 60L * 1_000L
         internal const val DEFERRED_SYNC_DELAY_MINUTES = 15L
         internal const val RETRY_BACKOFF_MINUTES = 5L
         private const val CHANNEL_PAGE_SIZE = 250
+
+        /** `M190`: Skip re-downloading IPTV sources on WorkManager retry when IPTV already succeeded in this retry window. */
+        internal fun shouldSkipIptvPassOnRetry(
+            runAttemptCount: Int,
+            lastIptvSuccessMs: Long,
+            nowMs: Long,
+        ): Boolean {
+            if (runAttemptCount <= 0 || lastIptvSuccessMs <= 0L) return false
+            val elapsedMs = nowMs - lastIptvSuccessMs
+            return elapsedMs in 0L until IPTV_RETRY_SKIP_WINDOW_MS
+        }
 
         internal fun shouldDeferBackgroundSync(
             isPlaybackActiveOrRecent: Boolean,

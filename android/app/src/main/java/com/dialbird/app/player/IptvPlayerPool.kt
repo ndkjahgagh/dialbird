@@ -76,6 +76,7 @@ import com.dialbird.app.recording.PlexSmbProber
 import com.dialbird.app.recording.PlexSmbUri
 import com.dialbird.app.recording.SavedRecordingDataSourceFactory
 import com.dialbird.app.recording.SmbLoopbackHttpProxy
+import com.dialbird.app.recording.SmbSessionPool
 import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.tvhome.TvHomeChannelPublisher
 import com.hierynomus.mssmb2.SMBApiException
@@ -234,6 +235,22 @@ class IptvPlayerPool(
         smbLoopbackProxyInstance?.let { return it }
         return synchronized(smbLoopbackProxyLock) {
             smbLoopbackProxyInstance ?: SmbLoopbackHttpProxy().also { smbLoopbackProxyInstance = it }
+        }
+    }
+
+    private val smbMedia3PoolLock = Any()
+    @Volatile
+    private var smbMedia3PoolInstance: SmbSessionPool? = null
+
+    /** `P57`: Shared idle SMB2/SMB3 read session pool for Media3 seeks across Plex SMB and DVR SMB. */
+    internal fun getOrCreateSmbMedia3SessionPool(): SmbSessionPool {
+        smbMedia3PoolInstance?.let { return it }
+        return synchronized(smbMedia3PoolLock) {
+            smbMedia3PoolInstance ?: SmbSessionPool(
+                idleTtlMs = 20_000L,
+                maxIdlePerRoute = 2,
+                maxTotalIdle = 4,
+            ).also { smbMedia3PoolInstance = it }
         }
     }
 
@@ -781,6 +798,10 @@ class IptvPlayerPool(
             runCatching { smbLoopbackProxyInstance?.close() }
             smbLoopbackProxyInstance = null
         }
+        synchronized(smbMedia3PoolLock) {
+            runCatching { smbMedia3PoolInstance?.close() }
+            smbMedia3PoolInstance = null
+        }
         if (audioReceiverRegistered) {
             val rec = audioCapabilitiesReceiver
             audioCapabilitiesReceiver = null
@@ -1045,8 +1066,17 @@ class IptvPlayerPool(
         httpHeaders: Map<String, String> = emptyMap(),
         allowedHttpOriginBaseUrl: String? = null,
         allowPrivateLan: Boolean = false,
+        isExternalPartGrowingProvider: () -> Boolean = isGrowingProvider,
     ): ExoPlayer =
-        ext_createSavedRecordingPlayer(config, smbDataSourceFactory, isGrowingProvider)
+        ext_createSavedRecordingPlayer(
+            config = config,
+            smbDataSourceFactory = smbDataSourceFactory,
+            isGrowingProvider = isGrowingProvider,
+            httpHeaders = httpHeaders,
+            allowedHttpOriginBaseUrl = allowedHttpOriginBaseUrl,
+            allowPrivateLan = allowPrivateLan,
+            isExternalPartGrowingProvider = isExternalPartGrowingProvider,
+        )
 
     fun createSavedRecordingDataSourceFactory(
         smbDataSourceFactory: DataSource.Factory? = null,
@@ -1054,8 +1084,16 @@ class IptvPlayerPool(
         httpHeaders: Map<String, String> = emptyMap(),
         allowedHttpOriginBaseUrl: String? = null,
         allowPrivateLan: Boolean = false,
+        isExternalPartGrowingProvider: () -> Boolean = isGrowingProvider,
     ): DataSource.Factory =
-        ext_createSavedRecordingDataSourceFactory(smbDataSourceFactory, isGrowingProvider)
+        ext_createSavedRecordingDataSourceFactory(
+            smbDataSourceFactory = smbDataSourceFactory,
+            isGrowingProvider = isGrowingProvider,
+            httpHeaders = httpHeaders,
+            allowedHttpOriginBaseUrl = allowedHttpOriginBaseUrl,
+            allowPrivateLan = allowPrivateLan,
+            isExternalPartGrowingProvider = isExternalPartGrowingProvider,
+        )
 
     internal fun renegotiateSlotInPlaceForAudioChange(
         slotIndex: Int,
@@ -2257,6 +2295,7 @@ class IptvPlayerPool(
             slotTransferListener = slotTransferListener,
             resolvePlexConfigOffMain = ::resolvePlexConfigOffMain,
             resolveFallbackSmbDvrConfigOffMain = ::resolveFallbackSmbDvrConfigOffMain,
+            smbSessionPool = getOrCreateSmbMedia3SessionPool(),
         )
 
         if (!isLive && startPositionMs > 0L) {

@@ -1651,7 +1651,7 @@ class SourceSyncController(
     }
 }
 
-internal enum class LaunchSyncAction { NONE, FULL_SYNC, EPG_ONLY }
+enum class LaunchSyncAction { NONE, FULL_SYNC, EPG_ONLY }
 
 /** Result of [SourceSyncController.runPeriodicRefresh]. */
 enum class PeriodicRefreshOutcome {
@@ -1675,7 +1675,7 @@ enum class PeriodicRefreshOutcome {
  * any other stale playlist or extra XMLTV source gets an EPG-only refresh, and a clock that went backwards
  * (now < last sync) counts as stale.
  */
-internal data class LaunchSyncPlan(
+data class LaunchSyncPlan(
     val action: LaunchSyncAction,
     /** Null means all enabled playlist sources; non-null means only these IDs are due. */
     val duePlaylistIds: Set<String>? = null,
@@ -1683,7 +1683,7 @@ internal data class LaunchSyncPlan(
     val dueExtraEpgIds: Set<String>? = null,
 )
 
-internal object LaunchSyncPolicy {
+object LaunchSyncPolicy {
     private const val MIN_FAILURE_BACKOFF_SEC = 30L * 60L
 
     private fun isDue(
@@ -1717,8 +1717,11 @@ internal object LaunchSyncPolicy {
         intervalHours: Int,
         scope: BackgroundSyncScope,
         healthBySourceId: Map<String, com.dialbird.app.data.ingest.SourceGuideHealthEntry> = emptyMap(),
+        toleranceFraction: Double = 1.0,
     ): LaunchSyncPlan {
-        val staleAgeSec = BackgroundSyncPolicy.clampIntervalHours(intervalHours) * 3600L
+        val baseAgeSec = BackgroundSyncPolicy.clampIntervalHours(intervalHours) * 3600L
+        val safeFraction = toleranceFraction.coerceIn(0.1, 1.0)
+        val staleAgeSec = (baseAgeSec * safeFraction).toLong().coerceAtLeast(60L)
         val duePlaylists = LinkedHashSet<String>()
         var anyDueNeverSynced = false
         for (src in enabled) {

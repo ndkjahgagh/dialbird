@@ -86,6 +86,27 @@ fun interface SavedRecordingPlayerFactory {
         httpHeaders: Map<String, String>,
         allowedHttpOriginBaseUrl: String?,
     ): PlatformSavedRecordingPlayer
+
+    /**
+     * `M130`: Split-recording-aware overload allowing external SMB/SAF sources (part 0) to stop
+     * polling once capture has fallen back to internal storage (`trackedUris.size > 1`).
+     */
+    fun createForSplitGrowing(
+        channelId: String?,
+        smbRelativePath: String,
+        expectedTargetId: String,
+        isGrowingProvider: () -> Boolean,
+        isExternalPartGrowingProvider: () -> Boolean,
+        httpHeaders: Map<String, String>,
+        allowedHttpOriginBaseUrl: String?,
+    ): PlatformSavedRecordingPlayer = create(
+        channelId = channelId,
+        smbRelativePath = smbRelativePath,
+        expectedTargetId = expectedTargetId,
+        isGrowingProvider = isGrowingProvider,
+        httpHeaders = httpHeaders,
+        allowedHttpOriginBaseUrl = allowedHttpOriginBaseUrl,
+    )
 }
 
 class NoopSavedRecordingPlayer : PlatformSavedRecordingPlayer {

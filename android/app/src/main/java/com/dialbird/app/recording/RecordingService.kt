@@ -694,6 +694,18 @@ class RecordingService : Service() {
                 }
             }
 
+            // M152: Decouple Room metadata updates (ad markers & backup failovers) from the live
+            // capture thread via a CONFLATED channel so EPG/catalog FTS commits never stall capture.
+            val metadataUpdates = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+            val metadataWriterJob = scope.launch(Dispatchers.IO) {
+                for (signal in metadataUpdates) {
+                    runSuspendCatching {
+                        val markersToKeep = latestAdMarkersJson.get() ?: item.adMarkersJson
+                        dao.updateCaptureMetadata(id, markersToKeep, failoverCountRef.get())
+                    }
+                }
+            }
+
             val capture = LiveCapture(
                 dir = directory,
                 request = req,
@@ -741,12 +753,7 @@ class RecordingService : Service() {
                 backupRequestProvider = backupRequestProvider,
                 onBackupFailover = { count ->
                     failoverCountRef.set(count)
-                    runCatching {
-                        runBlocking {
-                            val markersToKeep = latestAdMarkersJson.get() ?: item.adMarkersJson
-                            dao.updateCaptureMetadata(id, markersToKeep, count)
-                        }
-                    }
+                    metadataUpdates.trySend(Unit)
                 },
                 onAdMarkersUpdated = { markers ->
                     val priorMarkers = if (preservePriorAdMarkers) {
@@ -767,23 +774,30 @@ class RecordingService : Service() {
                     }
                     val encoded = CommercialSkipMarkers.encode(merged)
                     latestAdMarkersJson.set(encoded)
-                    runCatching {
-                        runBlocking {
-                            dao.updateCaptureMetadata(id, encoded, failoverCountRef.get())
-                        }
-                    }
+                    metadataUpdates.trySend(Unit)
                 },
             )
             task.capture = capture
-            if (!task.stopped && System.currentTimeMillis() < item.endMs) {
-                if (startedLate && detail.isEmpty()) {
-                    detail = locStr(R.string.recordings_detail_started_late)
-                    incomplete = true
+            try {
+                if (!task.stopped && System.currentTimeMillis() < item.endMs) {
+                    if (startedLate && detail.isEmpty()) {
+                        detail = locStr(R.string.recordings_detail_started_late)
+                        incomplete = true
+                    }
+                    val captureDetail = withContext(Dispatchers.IO) { capture.run() }
+                    if (captureDetail.isNotBlank()) {
+                        detail = captureDetail
+                        incomplete = true
+                    }
                 }
-                val captureDetail = withContext(Dispatchers.IO) { capture.run() }
-                if (captureDetail.isNotBlank()) {
-                    detail = captureDetail
-                    incomplete = true
+            } finally {
+                metadataUpdates.close()
+                withContext(NonCancellable) {
+                    withTimeoutOrNull(2_000L) { runSuspendCatching { metadataWriterJob.join() } }
+                    runSuspendCatching {
+                        val finalMarkers = latestAdMarkersJson.get() ?: item.adMarkersJson
+                        dao.updateCaptureMetadata(id, finalMarkers, failoverCountRef.get())
+                    }
                 }
             }
         } catch (e: CancellationException) {

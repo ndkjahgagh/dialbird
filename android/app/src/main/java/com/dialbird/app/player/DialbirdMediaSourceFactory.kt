@@ -55,6 +55,7 @@ import com.dialbird.app.recording.PlexSmbDataSourceFactory
 import com.dialbird.app.recording.PlexSmbProbeResult
 import com.dialbird.app.recording.PlexSmbUri
 import com.dialbird.app.recording.SmbDataSourceFactory
+import com.dialbird.app.recording.SmbSessionPool
 import com.google.common.collect.ImmutableList
 import com.suyashbelekar.exoplayerhdrutils.exoplayer.source.HdrCompatMediaSourceFactory
 import io.github.peerless2012.ass.media.AssHandler
@@ -553,6 +554,7 @@ internal object DialbirdMediaSourceFactory {
         slotTransferListener: TransferListener,
         resolvePlexConfigOffMain: () -> PlexConfig?,
         resolveFallbackSmbDvrConfigOffMain: () -> SmbDvrConfig?,
+        smbSessionPool: SmbSessionPool? = null,
     ): MediaSource {
         val isAnySmb = PlexSmbUri.isAnySmbUri(request.url)
         val isFileUri = request.url.trim().startsWith("file://", ignoreCase = true) ||
@@ -591,11 +593,13 @@ internal object DialbirdMediaSourceFactory {
         val dsFactory: DataSource.Factory = when {
             isAnySmb && parsedSmbTarget?.isDvrAuthority == true -> SmbDataSourceFactory(
                 configProvider = { resolveFallbackSmbDvrConfigOffMain() ?: SmbDvrConfig() },
+                sessionPool = smbSessionPool,
             )
             isAnySmb -> PlexSmbDataSourceFactory(
                 plexConfigProvider = resolvePlexConfigOffMain,
                 fallbackSmbDvrConfigProvider = resolveFallbackSmbDvrConfigOffMain,
                 transferListener = slotTransferListener,
+                sessionPool = smbSessionPool,
             )
             isFileUri -> createLocalFileDataSourceFactory(
                 context = context,

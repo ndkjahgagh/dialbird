@@ -141,6 +141,8 @@ class SmbReadAheadBuffer(
  */
 interface SmbReadSession : Closeable {
     val fileLength: Long
+    /** `P57`: Re-queries the remote file length on reused pooled sessions for growing captures. */
+    fun refreshFileLength(): Long = fileLength
     fun readAt(offset: Long, dst: ByteArray, dstOffset: Int, length: Int): Int
 }
 
@@ -149,6 +151,10 @@ internal fun openDefaultSmbReadSession(config: SmbDvrConfig, relativePath: Strin
     return object : SmbReadSession {
         override val fileLength: Long
             get() = handle.fileLength
+
+        override fun refreshFileLength(): Long = runCatching {
+            handle.file.fileInformation.standardInformation.endOfFile
+        }.getOrDefault(handle.fileLength)
 
         override fun readAt(offset: Long, dst: ByteArray, dstOffset: Int, length: Int): Int =
             try {

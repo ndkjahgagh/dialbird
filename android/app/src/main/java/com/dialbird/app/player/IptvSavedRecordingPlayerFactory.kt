@@ -174,6 +174,7 @@ internal fun IptvPlayerPool.ext_createSavedRecordingPlayer(
     httpHeaders: Map<String, String> = emptyMap(),
     allowedHttpOriginBaseUrl: String? = null,
     allowPrivateLan: Boolean = false,
+    isExternalPartGrowingProvider: () -> Boolean = isGrowingProvider,
 ): ExoPlayer {
     ensureAudioCapabilitiesReceiver()
     val isolatedOffsetUs = AtomicLong(config.audioSyncOffsetMs.coerceIn(-1000, 1000) * 1_000L)
@@ -229,6 +230,7 @@ internal fun IptvPlayerPool.ext_createSavedRecordingPlayer(
         httpHeaders = httpHeaders,
         allowedHttpOriginBaseUrl = allowedHttpOriginBaseUrl,
         allowPrivateLan = allowPrivateLan,
+        isExternalPartGrowingProvider = isExternalPartGrowingProvider,
     )
     val pgsMergeFactory = PgsMergeSubtitleParserFactory(useDisplaySetReplacement = true)
     val extractors = DefaultExtractorsFactory()
@@ -278,6 +280,7 @@ internal fun IptvPlayerPool.ext_createSavedRecordingDataSourceFactory(
     httpHeaders: Map<String, String> = emptyMap(),
     allowedHttpOriginBaseUrl: String? = null,
     allowPrivateLan: Boolean = false,
+    isExternalPartGrowingProvider: () -> Boolean = isGrowingProvider,
 ): DataSource.Factory {
     val origin = allowedHttpOriginBaseUrl?.trim()?.takeIf { it.isNotEmpty() }
     val httpFactory = if (origin != null) {
@@ -313,6 +316,12 @@ internal fun IptvPlayerPool.ext_createSavedRecordingDataSourceFactory(
     } else {
         null
     }
-    return SavedRecordingDataSourceFactory(context, smbDataSourceFactory, isGrowingProvider, httpFactory)
+    return SavedRecordingDataSourceFactory(
+        context = context,
+        smbDataSourceFactory = smbDataSourceFactory,
+        isGrowingProvider = isGrowingProvider,
+        httpDataSourceFactory = httpFactory,
+        isExternalPartGrowingProvider = isExternalPartGrowingProvider,
+    )
 }
 

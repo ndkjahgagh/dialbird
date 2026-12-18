@@ -371,6 +371,7 @@ class MainViewModel(
         httpHeaders: Map<String, String> = emptyMap(),
         allowedHttpOriginBaseUrl: String? = null,
         allowPrivateLan: Boolean = false,
+        isExternalPartGrowingProvider: () -> Boolean = isGrowingProvider,
     ): ExoPlayer {
         val resolvedAllowPrivateLan = allowPrivateLan || (
             allowedHttpOriginBaseUrl?.trim()?.takeIf { it.isNotEmpty() }?.toParsedHttpUrlOrNull()?.let { parsed ->
@@ -384,12 +385,14 @@ class MainViewModel(
                 configProvider = { secretStore.getSmbDvrConfig() },
                 relativePath = smbRelativePath,
                 expectedTargetId = expectedTargetId,
-                isGrowingProvider = isGrowingProvider,
+                isGrowingProvider = isExternalPartGrowingProvider,
+                sessionPool = playerPool.getOrCreateSmbMedia3SessionPool(),
             ),
             isGrowingProvider = isGrowingProvider,
             httpHeaders = httpHeaders,
             allowedHttpOriginBaseUrl = allowedHttpOriginBaseUrl,
             allowPrivateLan = resolvedAllowPrivateLan,
+            isExternalPartGrowingProvider = isExternalPartGrowingProvider,
         )
     }
 

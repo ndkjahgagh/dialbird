@@ -24,6 +24,7 @@ import com.dialbird.app.recording.resolvePlaybackUris
 class AndroidDvrPlatform(
     private val app: Application,
     private val prefs: SharedPreferences,
+    private val isAppForegroundProvider: () -> Boolean = ::isAppProcessInForeground,
 ) : DvrPlatform {
     override fun putDvrPadding(pre: Int, post: Int) {
         prefs.edit()
@@ -54,13 +55,21 @@ class AndroidDvrPlatform(
         postPaddingMinutes: Int,
         trims: List<ScheduledWindowTrim>,
     ) {
+        // M169: Use BACKGROUND startMode when a post-sync Auto-DVR evaluation completes while the
+        // activity is stopped so already-airing matches use the exempt exact-alarm path instead of
+        // failing with ANDROID_LIMIT.
+        val mode = if (isAppForegroundProvider()) {
+            RecordingStartMode.FOREGROUND
+        } else {
+            RecordingStartMode.BACKGROUND
+        }
         RecordingScheduler.schedule(
             context = app,
             item = item,
             prePaddingMinutes = prePaddingMinutes,
             postPaddingMinutes = postPaddingMinutes,
             trims = trims,
-            startMode = RecordingStartMode.FOREGROUND,
+            startMode = mode,
         )
     }
 

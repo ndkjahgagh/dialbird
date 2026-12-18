@@ -73,6 +73,7 @@ class SmbMedia3DataSource(
     private val isGrowingProvider: () -> Boolean = { false },
     readAheadBytes: Int = SmbReadAheadBuffer.DEFAULT_READ_AHEAD_BYTES,
     private val sessionOpener: ((SmbDvrConfig, String) -> SmbReadSession)? = null,
+    private val sessionPool: SmbSessionPool? = null,
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     constructor(config: SmbDvrConfig, relativePath: String) : this({ config }, relativePath)
@@ -81,6 +82,7 @@ class SmbMedia3DataSource(
     private var currentUri: Uri? = null
     private var readHandle: SmbRecordingStorageBase.ReadHandle? = null
     private var customSession: SmbReadSession? = null
+    private var activeLease: SmbSessionPool.Lease? = null
     private var currentOffset: Long = 0L
     private var bytesRemaining: Long = 0L
     private var opened: Boolean = false
@@ -114,6 +116,23 @@ class SmbMedia3DataSource(
                 throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
             }
             customSession = session
+            len
+        } else if (sessionPool != null) {
+            // P57: Reuse pooled SMB2/SMB3 read sessions across Media3 seeks instead of
+            // re-running full TCP/SMB handshake on every seek.
+            val routeKey = "${SmbRecordingStorage.computeTargetId(cfg).orEmpty()}|$targetPath"
+            val lease = sessionPool.acquire(routeKey, cfg, targetPath)
+            val len = if (lease.reused && isGrowingProvider()) {
+                lease.session.refreshFileLength()
+            } else {
+                lease.session.fileLength
+            }
+            if (dataSpec.position < 0L || (len >= 0L && dataSpec.position > len)) {
+                lease.close()
+                throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+            }
+            activeLease = lease
+            customSession = lease.session
             len
         } else {
             val handle = SmbRecordingStorage.openReadSession(cfg, targetPath)
@@ -180,10 +199,12 @@ class SmbMedia3DataSource(
                     if (e.status == NtStatus.STATUS_END_OF_FILE) {
                         -1
                     } else {
+                        activeLease?.markBroken()
                         throw IOException("SMB read error", e)
                     }
                 } catch (e: Exception) {
                     if (closedFlag) return@read -1
+                    activeLease?.markBroken()
                     if (e is IOException) throw e
                     throw IOException("SMB read error", e)
                 }
@@ -216,9 +237,15 @@ class SmbMedia3DataSource(
         val handle = readHandle
         readHandle = null
         runCatching { handle?.close() }
+        val lease = activeLease
+        activeLease = null
         val custom = customSession
         customSession = null
-        runCatching { custom?.close() }
+        if (lease != null) {
+            runCatching { lease.close() }
+        } else {
+            runCatching { custom?.close() }
+        }
         if (opened) {
             opened = false
             transferEnded()
@@ -232,6 +259,7 @@ class SmbDataSourceFactory(
     private val relativePath: String? = null,
     private val expectedTargetId: String? = null,
     private val isGrowingProvider: () -> Boolean = { false },
+    private val sessionPool: SmbSessionPool? = null,
 ) : DataSource.Factory {
     constructor(config: SmbDvrConfig, relativePath: String? = null) : this({ config }, relativePath)
 
@@ -240,6 +268,7 @@ class SmbDataSourceFactory(
         relativePath = relativePath,
         expectedTargetId = expectedTargetId,
         isGrowingProvider = isGrowingProvider,
+        sessionPool = sessionPool,
     )
 }
 
@@ -439,12 +468,14 @@ class SavedRecordingDataSourceFactory(
     private val smbDataSourceFactory: DataSource.Factory? = null,
     private val isGrowingProvider: () -> Boolean = { false },
     private val httpDataSourceFactory: DataSource.Factory? = null,
+    private val isExternalPartGrowingProvider: () -> Boolean = isGrowingProvider,
 ) : DataSource.Factory {
     override fun createDataSource(): DataSource = RoutingDataSource(
         appContext = context.applicationContext,
         defaultSource = DefaultDataSource.Factory(context.applicationContext).createDataSource(),
         smbSourceFactory = smbDataSourceFactory,
         isGrowingProvider = isGrowingProvider,
+        isExternalPartGrowingProvider = isExternalPartGrowingProvider,
         httpSourceFactory = httpDataSourceFactory,
     )
 
@@ -453,6 +484,7 @@ class SavedRecordingDataSourceFactory(
         private val defaultSource: DataSource,
         private val smbSourceFactory: DataSource.Factory?,
         private val isGrowingProvider: () -> Boolean,
+        private val isExternalPartGrowingProvider: () -> Boolean,
         private val httpSourceFactory: DataSource.Factory?,
     ) : DataSource {
         private val transferListeners = mutableListOf<TransferListener>()
@@ -497,8 +529,8 @@ class SavedRecordingDataSourceFactory(
                         growingFileSource = created
                     }
                 }
-                isGrowingProvider() && scheme.equals("content", ignoreCase = true) -> {
-                    growingSafSource ?: GrowingSafDataSource(appContext, isGrowingProvider).also { created ->
+                isExternalPartGrowingProvider() && scheme.equals("content", ignoreCase = true) -> {
+                    growingSafSource ?: GrowingSafDataSource(appContext, isExternalPartGrowingProvider).also { created ->
                         transferListeners.forEach(created::addTransferListener)
                         growingSafSource = created
                     }
@@ -795,11 +827,13 @@ class PlexSmbMedia3DataSource(
     private val fallbackSmbDvrConfigProvider: () -> SmbDvrConfig? = { null },
     readAheadBytes: Int = SmbReadAheadBuffer.DEFAULT_READ_AHEAD_BYTES,
     private val sessionOpener: (SmbDvrConfig, String) -> SmbReadSession = ::openDefaultSmbReadSession,
+    private val sessionPool: SmbSessionPool? = null,
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     private val readAhead = SmbReadAheadBuffer(readAheadBytes)
     private var currentUri: Uri? = null
     private var readSession: SmbReadSession? = null
+    private var activeLease: SmbSessionPool.Lease? = null
     private var currentOffset: Long = 0L
     private var bytesRemaining: Long = 0L
     private var opened: Boolean = false
@@ -825,12 +859,26 @@ class PlexSmbMedia3DataSource(
             )
         } ?: throw IOException("Plex SMB credentials or LAN host not configured")
 
-        val session = sessionOpener(targetCfg, parsed.relativePath)
-        val fileLen = session.fileLength
-        if (dataSpec.position < 0L || (fileLen >= 0L && dataSpec.position > fileLen)) {
-            runCatching { session.close() }
-            throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+        val session = if (sessionPool != null) {
+            val routeKey = "${SmbRecordingStorage.computeTargetId(targetCfg).orEmpty()}|${parsed.relativePath}"
+            val lease = sessionPool.acquire(routeKey, targetCfg, parsed.relativePath)
+            val fileLen = lease.session.fileLength
+            if (dataSpec.position < 0L || (fileLen >= 0L && dataSpec.position > fileLen)) {
+                runCatching { lease.close() }
+                throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+            }
+            activeLease = lease
+            lease.session
+        } else {
+            val openedSession = sessionOpener(targetCfg, parsed.relativePath)
+            val fileLen = openedSession.fileLength
+            if (dataSpec.position < 0L || (fileLen >= 0L && dataSpec.position > fileLen)) {
+                runCatching { openedSession.close() }
+                throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+            }
+            openedSession
         }
+        val fileLen = session.fileLength
         readSession = session
         readAhead.reset()
         currentOffset = dataSpec.position
@@ -878,15 +926,19 @@ class PlexSmbMedia3DataSource(
                     if (e.status == NtStatus.STATUS_END_OF_FILE) {
                         0
                     } else {
+                        activeLease?.markBroken()
                         throw IOException("Plex SMB read error", e)
                     }
                 } catch (e: Exception) {
                     if (closedFlag) {
                         0
-                    } else if (e is IOException) {
-                        throw e
                     } else {
-                        throw IOException("Plex SMB read error", e)
+                        activeLease?.markBroken()
+                        if (e is IOException) {
+                            throw e
+                        } else {
+                            throw IOException("Plex SMB read error", e)
+                        }
                     }
                 }
             }
@@ -906,9 +958,15 @@ class PlexSmbMedia3DataSource(
         closedFlag = true
         currentUri = null
         readAhead.reset()
+        val lease = activeLease
+        activeLease = null
         val session = readSession
         readSession = null
-        runCatching { session?.close() }
+        if (lease != null) {
+            runCatching { lease.close() }
+        } else {
+            runCatching { session?.close() }
+        }
         if (opened) {
             opened = false
             transferEnded()
@@ -1012,12 +1070,14 @@ class PlexSmbDataSourceFactory(
     private val transferListener: TransferListener? = null,
     private val readAheadBytes: Int = SmbReadAheadBuffer.DEFAULT_READ_AHEAD_BYTES,
     private val sessionOpener: (SmbDvrConfig, String) -> SmbReadSession = ::openDefaultSmbReadSession,
+    private val sessionPool: SmbSessionPool? = null,
 ) : DataSource.Factory {
     override fun createDataSource(): DataSource = PlexSmbMedia3DataSource(
         plexConfigProvider = plexConfigProvider,
         fallbackSmbDvrConfigProvider = fallbackSmbDvrConfigProvider,
         readAheadBytes = readAheadBytes,
         sessionOpener = sessionOpener,
+        sessionPool = sessionPool,
     ).apply {
         transferListener?.let(::addTransferListener)
     }

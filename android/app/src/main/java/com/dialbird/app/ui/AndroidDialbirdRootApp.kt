@@ -24,13 +24,40 @@ internal fun ProvideAndroidPlatformUi(
         AndroidCastUiDelegate(viewModel)
     }
     val playerFactory = remember(viewModel) {
-        SavedRecordingPlayerFactory { channelId, smbRelativePath, expectedTargetId, isGrowingProvider, httpHeaders, allowedHttpOriginBaseUrl ->
-            AndroidSavedRecordingPlayer(
+        object : SavedRecordingPlayerFactory {
+            override fun create(
+                channelId: String?,
+                smbRelativePath: String,
+                expectedTargetId: String,
+                isGrowingProvider: () -> Boolean,
+                httpHeaders: Map<String, String>,
+                allowedHttpOriginBaseUrl: String?,
+            ): PlatformSavedRecordingPlayer = AndroidSavedRecordingPlayer(
                 viewModel.createSavedRecordingPlayer(
                     channelId = channelId,
-                    smbRelativePath = smbRelativePath?.ifBlank { null },
-                    expectedTargetId = expectedTargetId?.ifBlank { null },
+                    smbRelativePath = smbRelativePath.ifBlank { null },
+                    expectedTargetId = expectedTargetId.ifBlank { null },
                     isGrowingProvider = isGrowingProvider,
+                    httpHeaders = httpHeaders,
+                    allowedHttpOriginBaseUrl = allowedHttpOriginBaseUrl,
+                ),
+            )
+
+            override fun createForSplitGrowing(
+                channelId: String?,
+                smbRelativePath: String,
+                expectedTargetId: String,
+                isGrowingProvider: () -> Boolean,
+                isExternalPartGrowingProvider: () -> Boolean,
+                httpHeaders: Map<String, String>,
+                allowedHttpOriginBaseUrl: String?,
+            ): PlatformSavedRecordingPlayer = AndroidSavedRecordingPlayer(
+                viewModel.createSavedRecordingPlayer(
+                    channelId = channelId,
+                    smbRelativePath = smbRelativePath.ifBlank { null },
+                    expectedTargetId = expectedTargetId.ifBlank { null },
+                    isGrowingProvider = isGrowingProvider,
+                    isExternalPartGrowingProvider = isExternalPartGrowingProvider,
                     httpHeaders = httpHeaders,
                     allowedHttpOriginBaseUrl = allowedHttpOriginBaseUrl,
                 ),

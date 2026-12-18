@@ -25,6 +25,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Isolated `libass-android` ([Ass] / [AssRender] / [AssTrack]) and `ass-media:0.5.1`
@@ -61,6 +66,71 @@ class AssOverlayController {
     private var drawPaintDirty: Boolean = true
     private val _renderRevision = MutableStateFlow(0)
     val renderRevision: StateFlow<Int> = _renderRevision.asStateFlow()
+
+    // P59: Offload libass CPU rasterization and lockCanvas() from Media3's videoTimeCallback
+    // thread onto a dedicated single-thread daemon executor with latest-timestamp conflation.
+    private val pendingVideoTimeMs = AtomicLong(Long.MIN_VALUE)
+    private val renderScheduled = AtomicBoolean(false)
+    @Volatile
+    private var renderExecutorRef: ExecutorService? = null
+    private val renderExecutorLock = Any()
+    private val renderDrainTask = Runnable { drainPendingVideoTimeRender() }
+
+    private fun getOrCreateRenderExecutor(): ExecutorService? {
+        if (released) return null
+        renderExecutorRef?.let { return it }
+        return synchronized(renderExecutorLock) {
+            if (released) {
+                null
+            } else {
+                renderExecutorRef ?: Executors.newSingleThreadExecutor { runnable ->
+                    Thread(runnable, "dialbird-ass-render").apply { isDaemon = true }
+                }.also { renderExecutorRef = it }
+            }
+        }
+    }
+
+    private fun enqueueVideoTimeRender(timeMs: Long) {
+        pendingVideoTimeMs.set(timeMs)
+        if (renderScheduled.compareAndSet(false, true)) {
+            val exec = getOrCreateRenderExecutor()
+            if (exec == null) {
+                renderScheduled.set(false)
+                return
+            }
+            try {
+                exec.execute(renderDrainTask)
+            } catch (_: RejectedExecutionException) {
+                renderScheduled.set(false)
+            }
+        }
+    }
+
+    private fun drainPendingVideoTimeRender() {
+        try {
+            while (!released) {
+                val timeMs = pendingVideoTimeMs.getAndSet(Long.MIN_VALUE)
+                if (timeMs == Long.MIN_VALUE) break
+                if (surfaceReady) {
+                    renderAtTimeMs(timeMs)
+                }
+            }
+        } finally {
+            renderScheduled.set(false)
+            if (!released && pendingVideoTimeMs.get() != Long.MIN_VALUE && renderScheduled.compareAndSet(false, true)) {
+                val exec = getOrCreateRenderExecutor()
+                if (exec == null) {
+                    renderScheduled.set(false)
+                } else {
+                    try {
+                        exec.execute(renderDrainTask)
+                    } catch (_: RejectedExecutionException) {
+                        renderScheduled.set(false)
+                    }
+                }
+            }
+        }
+    }
 
     private val surfaceCallback = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) {
@@ -136,6 +206,7 @@ class AssOverlayController {
             boundAssRender = handler?.render
             hasReceivedNativeVideoTimeCallback = false
             hasDrawnFrame = false
+            pendingVideoTimeMs.set(Long.MIN_VALUE)
             if (handler != null) {
                 handler.renderCallback = { render ->
                     synchronized(lock) {
@@ -154,16 +225,16 @@ class AssOverlayController {
                     }
                     _renderRevision.update { it + 1 }
                 }
-                // H23: ass-media:0.5.1 delivers videoTimeCallback in microseconds; convert to ms for libass
-                // and ignore negative sentinel timestamps (-1 from onMediaItemTransition) before latching callback mode.
+                // H23/P59: ass-media:0.5.1 delivers videoTimeCallback in microseconds; convert to ms for libass,
+                // ignore negative sentinels, and offload CPU rasterization onto the conflated render executor.
                 handler.videoTimeCallback = { timeUs ->
                     val timeMs = nativeVideoTimeUsToMs(timeUs)
                     if (timeMs != null) {
                         if (!hasReceivedNativeVideoTimeCallback) {
                             hasReceivedNativeVideoTimeCallback = true
                         }
-                        if (surfaceReady) {
-                            renderAtTimeMs(timeMs)
+                        if (surfaceReady && !released) {
+                            enqueueVideoTimeRender(timeMs)
                         }
                     }
                 }
@@ -391,6 +462,7 @@ class AssOverlayController {
 
     /** Clears the currently loaded ASS track and wipes the transparent overlay canvas. */
     fun clear() {
+        pendingVideoTimeMs.set(Long.MIN_VALUE)
         synchronized(lock) {
             val prevTrack = assTrack
             assTrack = null
@@ -407,6 +479,12 @@ class AssOverlayController {
 
     /** Releases native libass resources and detaches the overlay [SurfaceView] idempotently. */
     fun release() {
+        pendingVideoTimeMs.set(Long.MIN_VALUE)
+        val execToShutdown = synchronized(renderExecutorLock) {
+            val prev = renderExecutorRef
+            renderExecutorRef = null
+            prev
+        }
         synchronized(lock) {
             if (released) return
             released = true
@@ -430,6 +508,7 @@ class AssOverlayController {
             runCatching { render?.release() }
             runCatching { engine?.release() }
         }
+        runCatching { execToShutdown?.shutdownNow() }
     }
 
     private fun ensureNativeEngineLocked(): Ass? {
