@@ -1474,7 +1474,13 @@ internal class CompanionScheduleHandler(
                 WindowsRecordingStorage.invalidateCachedLocalMediaBytes(id)
                 WindowsRecordingStorage.deleteRecordingLockIfIdle(paths, id)
                 val deletedRows = runBlocking {
-                    if (shared) dao.deleteClaimedSharedIndexRow(id) else dao.deleteIdle(id)
+                    if (shared) {
+                        dao.deleteClaimedSharedIndexRow(id)
+                    } else if (restoreStatus == Recording.SCHEDULED && current.endMs > System.currentTimeMillis()) {
+                        dao.dismissClaimedScheduled(id)
+                    } else {
+                        dao.deleteIdle(id)
+                    }
                 }
                 if (deletedRows == 0 && runBlocking { dao.find(id) } != null) {
                     if (restoreStatus != null && restoreStatus != Recording.DELETING) {

@@ -79,6 +79,7 @@ data class Recording(
         const val FAILED = "Failed"
         const val SKIPPED = "Skipped"
         const val DELETING = "Deleting"
+        const val DISMISSED = "Dismissed"
         const val NAS_SHARED_SOURCE_ID = "nas_shared"
         const val PREF_DVR_SAF_TREE_URI = "dvr_saf_tree_uri"
         const val CHASE_PLAY_MIN_BYTES = 256L * 1024L
@@ -110,7 +111,7 @@ data class Recording(
 
 @Dao
 interface RecordingDao {
-    @Query("SELECT * FROM recordings ORDER BY startMs DESC")
+    @Query("SELECT * FROM recordings WHERE status != 'Dismissed' ORDER BY startMs DESC")
     fun observe(): Flow<List<Recording>>
 
     // Opt #9: observe only active/imminent rows so quota mirroring doesn't re-emit completed history.
@@ -121,8 +122,12 @@ interface RecordingDao {
     @Query("SELECT * FROM recordings WHERE status = 'Partial' AND detailCode IN ('INTERRUPTED','INTERRUPTED_RESUMED') AND endMs > :nowMs AND sourceId != 'nas_shared'")
     suspend fun interruptedRecoverable(nowMs: Long): List<Recording>
 
-    @Query("SELECT * FROM recordings ORDER BY startMs DESC")
+    @Query("SELECT * FROM recordings WHERE status != 'Dismissed' ORDER BY startMs DESC")
     suspend fun getAll(): List<Recording>
+
+    // M241: Auto-DVR planner reads dismissed tombstones so deleted scheduled airings stay suppressed.
+    @Query("SELECT * FROM recordings ORDER BY startMs DESC")
+    suspend fun getAllIncludingDismissed(): List<Recording>
 
     @Query("SELECT * FROM recordings WHERE id=:id")
     suspend fun find(id: String): Recording?
@@ -197,6 +202,16 @@ interface RecordingDao {
 
     @Query("DELETE FROM recordings WHERE id=:id AND status != 'Recording'")
     suspend fun deleteIdle(id: String): Int
+
+    // M241: Convert a claimed scheduled recording into a hidden Dismissed tombstone instead of deleting it.
+    @Query("UPDATE recordings SET status='Dismissed', detail='', detailCode=NULL WHERE id=:id AND status='Deleting'")
+    suspend fun dismissClaimedScheduled(id: String): Int
+
+    @Query("DELETE FROM recordings WHERE channelId=:channelId AND startMs=:startMs AND status='Dismissed'")
+    suspend fun deleteDismissedAtSlot(channelId: String, startMs: Long): Int
+
+    @Query("DELETE FROM recordings WHERE status='Dismissed' AND endMs < :beforeEndMs")
+    suspend fun pruneExpiredDismissed(beforeEndMs: Long): Int
 
     // H11: Clean up Companion-owned local rows on Apple when the Companion no longer reports them.
     @Query("DELETE FROM recordings WHERE id=:id AND sourceId != 'nas_shared' AND status != 'Deleting'")

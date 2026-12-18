@@ -266,6 +266,7 @@ class GoogleMaxAuditRegressionTest {
             startEpochSec = 1_700_000_000L,
             endEpochSec = 1_700_003_600L,
             title = "Live Show",
+            normBlob = "live show news",
         )
         val summary = GuideSummaryCache.buildSummaryMap(
             channels = listOf(ch),

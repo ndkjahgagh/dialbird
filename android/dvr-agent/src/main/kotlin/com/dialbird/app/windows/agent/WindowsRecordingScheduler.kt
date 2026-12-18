@@ -246,6 +246,7 @@ class WindowsRecordingScheduler(
                         "At most ${ProviderQuota.DEVICE_LIMIT} concurrent recordings are supported."
                     }
 
+                    dao.deleteDismissedAtSlot(updated.channelId, updated.startMs)
                     val occupant = dao.findBySlot(updated.channelId, updated.startMs)
                     if (occupant != null && occupant.id != updated.id) {
                         if (occupant.status in setOf(Recording.FAILED, Recording.SKIPPED)) {
@@ -551,6 +552,8 @@ class WindowsRecordingScheduler(
                 if (current != null) {
                     if (current.sourceId == Recording.NAS_SHARED_SOURCE_ID) {
                         dao.deleteClaimedSharedIndexRow(current.id)
+                    } else if (priorStatus == Recording.SCHEDULED && current.endMs > System.currentTimeMillis()) {
+                        dao.dismissClaimedScheduled(current.id)
                     } else {
                         dao.deleteIdle(current.id)
                     }

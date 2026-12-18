@@ -185,38 +185,43 @@ internal class CatalogProjectionCoordinator(
 
     fun launchStartupCatalogCacheLoad() {
         store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
-            val stSnap = store.uiStateHolder.value
-            if (!stSnap.enabledModules.iptvLive) return@launchTracked
-            // PAR-01: behind the locked placeholder the cache is neither shown nor deleted (it belongs to the
-            // restored profile and is applied once that profile's PIN is verified).
-            if (stSnap.isProfileSelectionRequired) return@launchTracked
-            val parentRules = store.parental.rules()
-            val activeProf = stSnap.activeProfile
-            val profileCacheDisallowed = activeProf.isKidsProfile ||
-                !ChannelGrouping.read(store.prefs, activeProf.id).isEmpty ||
-                !activeProf.allowedGroupsJson.isNullOrBlank() ||
-                !activeProf.countryFilterJson.isNullOrBlank()
-            val cacheEnabled = stSnap.startupCatalogCacheEnabled
-            if (parentRules.enabled || profileCacheDisallowed) {
-                store.storePlatform.clearStartupCatalogCache()
-                withContext(store.mainImmediate) {
-                    store.uiStateHolder.update { it.copy(startupCacheStats = StartupCacheStats()) }
-                }
-                return@launchTracked
+            loadStartupCatalogCacheNow()
+        }
+    }
+
+    suspend fun loadStartupCatalogCacheNow() {
+        val stSnap = store.uiStateHolder.value
+        if (!stSnap.enabledModules.iptvLive) return
+        // PAR-01: behind the locked placeholder the cache is neither shown nor deleted (it belongs to the
+        // restored profile and is applied once that profile's PIN is verified).
+        if (stSnap.isProfileSelectionRequired) return
+        val parentRules = store.parental.rules()
+        val activeProf = stSnap.activeProfile
+        val profileCacheDisallowed = activeProf.isKidsProfile ||
+            !ChannelGrouping.read(store.prefs, activeProf.id).isEmpty ||
+            !activeProf.allowedGroupsJson.isNullOrBlank() ||
+            !activeProf.countryFilterJson.isNullOrBlank()
+        val cacheEnabled = stSnap.startupCatalogCacheEnabled
+        if (parentRules.enabled || profileCacheDisallowed) {
+            store.storePlatform.clearStartupCatalogCache()
+            withContext(store.mainImmediate) {
+                store.uiStateHolder.update { it.copy(startupCacheStats = StartupCacheStats()) }
             }
-            val (snap, stats) = if (store.storePlatform is SuspendStartupCatalogReader) {
-                store.storePlatform.readStartupCatalog(cacheEnabled, parentRules.enabled)
-            } else {
-                store.storePlatform.loadStartupCatalog(cacheEnabled, parentRules.enabled)
+            return
+        }
+        val (snap, stats) = if (store.storePlatform is SuspendStartupCatalogReader) {
+            store.storePlatform.readStartupCatalog(cacheEnabled, parentRules.enabled)
+        } else {
+            store.storePlatform.loadStartupCatalog(cacheEnabled, parentRules.enabled)
+        }
+        if (snap != null && !snap.profileId.equals(activeProf.id, ignoreCase = false)) {
+            store.storePlatform.clearStartupCatalogCache()
+            withContext(store.mainImmediate) {
+                store.uiStateHolder.update { it.copy(startupCacheStats = StartupCacheStats()) }
             }
-            if (snap != null && !snap.profileId.equals(activeProf.id, ignoreCase = false)) {
-                store.storePlatform.clearStartupCatalogCache()
-                withContext(store.mainImmediate) {
-                    store.uiStateHolder.update { it.copy(startupCacheStats = StartupCacheStats()) }
-                }
-                return@launchTracked
-            }
-            if (cacheEnabled && snap != null && catalogProjectionGen.get() == 0L && latestRawEnabledChannels.get().isEmpty()) {
+            return
+        }
+        if (cacheEnabled && snap != null && catalogProjectionGen.get() == 0L && latestRawEnabledChannels.get().isEmpty()) {
                 val cachedSources = StartupCatalogCache.toSourceEntities(snap)
                     .map { it.withDispatcharrConnectionPolicy(store.secretStore::getSecrets) }
                 val cachedChannels = StartupCatalogCache.toChannelEntities(snap, parentRules, activeProfile = activeProf)
@@ -267,12 +272,11 @@ internal class CatalogProjectionCoordinator(
                         )
                     }
                 }
-                return@launchTracked
+                return
             }
             withContext(store.mainImmediate) {
                 store.uiStateHolder.update { it.copy(startupCacheStats = stats) }
             }
-        }
     }
 
     fun applyChannelFiltersAndBuckets(

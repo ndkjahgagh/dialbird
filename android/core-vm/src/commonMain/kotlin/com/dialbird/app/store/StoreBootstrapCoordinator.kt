@@ -434,7 +434,7 @@ internal fun DialbirdStore.bootstrap_startBackgroundInitialization(skipCustomSee
         }
         uxPersonalization.warmCaptionOffsetsOnIo()
         if (uiStateHolder.value.enabledModules.iptvLive) {
-            catalogProjection.launchStartupCatalogCacheLoad()
+            catalogProjection.loadStartupCatalogCacheNow()
         }
         withContext(mainImmediate) {
             catalogProjection.observeDatabase()

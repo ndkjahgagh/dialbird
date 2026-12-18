@@ -9,6 +9,8 @@ import java.net.InetAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.Locale
+import java.util.zip.Deflater
+import java.util.zip.GZIPOutputStream
 
 /**
  * Two-phase HTTP/1.1 frame parser and response writer for [LanOnboardingServer].
@@ -368,6 +370,104 @@ internal object LanHttpFrameParser {
         out.write(head.toByteArray(Charsets.US_ASCII))
         out.write(bytes)
         out.flush()
+    }
+
+    /**
+     * P52: Streams a JSON response using HTTP/1.1 `Transfer-Encoding: chunked` (and optional
+     * level-1 gzip when [gzip] is true) so multi-megabyte payloads never materialize as a single
+     * `String` + `ByteArray` in heap.
+     */
+    fun writeChunkedJsonResponse(
+        out: OutputStream,
+        status: Int,
+        gzip: Boolean,
+        writeBody: (OutputStream) -> Unit,
+    ) {
+        val reason = when (status) {
+            200 -> "OK"
+            400 -> "Bad Request"
+            403 -> "Forbidden"
+            404 -> "Not Found"
+            500 -> "Internal Server Error"
+            else -> "Error"
+        }
+        val encHeader = if (gzip) "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n" else ""
+        val head = "HTTP/1.1 $status $reason\r\n" +
+            "Content-Type: application/json\r\n" +
+            encHeader +
+            "Transfer-Encoding: chunked\r\n" +
+            "Cache-Control: no-store\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            "Connection: close\r\n\r\n"
+        out.write(head.toByteArray(Charsets.US_ASCII))
+        val chunkedOut = ChunkedOutputStream(out)
+        if (gzip) {
+            val gz = object : GZIPOutputStream(chunkedOut, 16 * 1024) {
+                init {
+                    def.setLevel(Deflater.BEST_SPEED)
+                }
+            }
+            writeBody(gz)
+            gz.finish()
+            gz.flush()
+        } else {
+            writeBody(chunkedOut)
+            chunkedOut.flush()
+        }
+        chunkedOut.finish()
+        out.flush()
+    }
+
+    private class ChunkedOutputStream(private val target: OutputStream) : OutputStream() {
+        private val buf = ByteArray(16 * 1024)
+        private var pos = 0
+        private var finished = false
+
+        override fun write(b: Int) {
+            buf[pos++] = b.toByte()
+            if (pos >= buf.size) flushChunk()
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            var offset = off
+            var rem = len
+            while (rem > 0) {
+                val space = buf.size - pos
+                val take = minOf(space, rem)
+                System.arraycopy(b, offset, buf, pos, take)
+                pos += take
+                offset += take
+                rem -= take
+                if (pos >= buf.size) flushChunk()
+            }
+        }
+
+        private fun flushChunk() {
+            if (pos <= 0) return
+            val hex = Integer.toHexString(pos) + "\r\n"
+            target.write(hex.toByteArray(Charsets.US_ASCII))
+            target.write(buf, 0, pos)
+            target.write(CRLF_BYTES)
+            pos = 0
+        }
+
+        override fun flush() {
+            flushChunk()
+            target.flush()
+        }
+
+        fun finish() {
+            if (finished) return
+            finished = true
+            flushChunk()
+            target.write(FINAL_CHUNK_BYTES)
+            target.flush()
+        }
+
+        companion object {
+            private val CRLF_BYTES = "\r\n".toByteArray(Charsets.US_ASCII)
+            private val FINAL_CHUNK_BYTES = "0\r\n\r\n".toByteArray(Charsets.US_ASCII)
+        }
     }
 
     /**

@@ -219,7 +219,13 @@ internal class AutoDvrDelegate(
                 windowEndSec = windowEndSec + padSec,
             )
 
-            val existingRecordings = ctx.db.recordingDao().getAll()
+            try {
+                ctx.db.recordingDao().pruneExpiredDismissed(nowSec * 1000L - 86_400_000L)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+            }
+            val existingRecordings = ctx.db.recordingDao().getAllIncludingDismissed()
             val matchedGames = buildList {
                 addAll(state.games)
                 addAll(state.providerEvents)

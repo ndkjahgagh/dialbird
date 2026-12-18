@@ -9,6 +9,7 @@ import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.db.runWithDeferredFtsRebuild
+import com.dialbird.app.data.db.runWithScopedEpgFtsRefresh
 import com.dialbird.app.data.db.toStaging
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
@@ -189,7 +190,7 @@ internal object EpgSyncCoordinator {
                 db.epgProgramDao().insertStagingBatch(chunk.map { it.toStaging(stagingSourceId = stagingId) })
             }
             if (totalInserted > 0) {
-                db.runWithDeferredFtsRebuild(deferEpgFts = true) {
+                db.runWithScopedEpgFtsRefresh(source.id) {
                     db.epgProgramDao().commitStagingPrograms(stagingId, source.id)
                 }
                 onPublished()
@@ -442,7 +443,7 @@ internal object EpgSyncCoordinator {
                                             // M14 / Opt #1: skip FTS4 trigger drop + full rebuild on zero-row import.
                                             db.runInWriteTransaction { commitStagedEpgLocked(0) }
                                         } else {
-                                            db.runWithDeferredFtsRebuild(deferEpgFts = true) {
+                                            db.runWithScopedEpgFtsRefresh(source.id) {
                                                 commitStagedEpgLocked(stats.programsKept)
                                             }
                                         }
@@ -508,7 +509,7 @@ internal object EpgSyncCoordinator {
                         // M14 / Opt #1: skip FTS4 rebuild when no feed contributed any new rows.
                         db.runInWriteTransaction { commitStagedEpgLocked(0) }
                     } else {
-                        db.runWithDeferredFtsRebuild(deferEpgFts = true) {
+                        db.runWithScopedEpgFtsRefresh(source.id) {
                             commitStagedEpgLocked(totalKept)
                         }
                     }

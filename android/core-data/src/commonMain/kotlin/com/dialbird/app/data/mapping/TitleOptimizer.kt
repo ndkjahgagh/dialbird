@@ -2,6 +2,8 @@ package com.dialbird.app.data.mapping
 
 import com.dialbird.app.data.UnicodeTextUtils
 import com.dialbird.app.data.unicodeIgnoreCaseRegex
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 
 data class TitleOptimizerConfig(
     val enabled: Boolean = false,
@@ -44,9 +46,16 @@ object TitleOptimizer {
         private val enabled: Boolean,
         private val stripCountryPrefixes: Boolean,
         private val rules: List<CompiledRule>,
+        private val cacheLock: SynchronizedObject? = null,
+        private val cleanedCache: HashMap<String, String>? = null,
     ) {
         fun clean(rawTitle: String): String {
             if (!enabled) return rawTitle
+            if (cacheLock != null && cleanedCache != null) {
+                synchronized(cacheLock) {
+                    cleanedCache[rawTitle]?.let { return it }
+                }
+            }
             val original = rawTitle.trim()
             if (original.isEmpty()) return rawTitle
             var working = if (stripCountryPrefixes) {
@@ -78,9 +87,23 @@ object TitleOptimizer {
             } else if (working != original) {
                 working = postCleanSeparators(working)
             }
-            return working.ifBlank { original }
+            val result = working.ifBlank { original }
+            if (cacheLock != null && cleanedCache != null) {
+                synchronized(cacheLock) {
+                    if (cleanedCache.size >= MAX_CLEANED_CACHE_ENTRIES) {
+                        cleanedCache.clear()
+                    }
+                    cleanedCache[rawTitle] = result
+                }
+            }
+            return result
         }
     }
+
+    private const val MAX_CLEANED_CACHE_ENTRIES = 50_000
+    private val compileCacheLock = SynchronizedObject()
+    private var cachedConfigKey: TitleOptimizerConfig? = null
+    private var cachedCompiled: Compiled? = null
 
     private fun safeTakeChars(s: String, maxChars: Int): String {
         if (s.length <= maxChars) return s
@@ -138,6 +161,16 @@ object TitleOptimizer {
             return Compiled(enabled = false, stripCountryPrefixes = false, rules = emptyList())
         }
         val normalized = normalizeWords(config.words)
+        val fingerprint = TitleOptimizerConfig(
+            enabled = true,
+            stripCountryPrefixes = config.stripCountryPrefixes,
+            words = normalized.map { it.lowercase() },
+        )
+        synchronized(compileCacheLock) {
+            if (cachedConfigKey == fingerprint) {
+                cachedCompiled?.let { return it }
+            }
+        }
         val compiledRules = ArrayList<CompiledRule>(normalized.size)
         for (token in normalized) {
             // Only use the fast ASCII pre-filter anchor for pure-ASCII tokens so locale/Unicode
@@ -158,11 +191,18 @@ object TitleOptimizer {
                 ),
             )
         }
-        return Compiled(
+        val compiled = Compiled(
             enabled = true,
             stripCountryPrefixes = config.stripCountryPrefixes,
             rules = compiledRules,
+            cacheLock = SynchronizedObject(),
+            cleanedCache = HashMap(256),
         )
+        synchronized(compileCacheLock) {
+            cachedConfigKey = fingerprint
+            cachedCompiled = compiled
+        }
+        return compiled
     }
 
     fun cleanSingle(rawTitle: String, config: TitleOptimizerConfig): String =

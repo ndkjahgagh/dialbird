@@ -278,7 +278,7 @@ internal class CompanionStreamHandler(
         headOnly: Boolean,
         output: OutputStream,
     ) {
-        val rawText = runCatching { playlistFile.readText(Charsets.UTF_8) }.getOrNull() ?: run {
+        val rawText = runCatching { java.nio.file.Files.readString(playlistFile.toPath(), Charsets.UTF_8) }.getOrNull() ?: run {
             CompanionHttpCodec.writeErrorJson(json, output, 500, "Failed reading HLS playlist")
             return
         }

@@ -297,6 +297,16 @@ data class EpgProgramEntity(
     }
 
     /**
+     * Strips heavy description/search-blob fields for summary caches while preserving [displayOffsetSeconds] (`M74`).
+     */
+    fun strippedForSummary(): EpgProgramEntity =
+        if (description.isEmpty() && normBlob.isEmpty()) {
+            this
+        } else {
+            copy(description = "", normBlob = "").also { it.displayOffsetSeconds = this.displayOffsetSeconds }
+        }
+
+    /**
      * Copies this entity while preserving the transient [displayOffsetSeconds] invariant (P1-47)
      * so callers mutating `sourceId`/`feedKey` never silently lose the offset used by
      * [providerStartEpochSec] and [providerEndEpochSec].

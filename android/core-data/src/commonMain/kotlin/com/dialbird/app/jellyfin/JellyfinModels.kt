@@ -59,6 +59,8 @@ data class JellyfinItem(
     val episodeNumber: Int? = null,
     val genres: List<String> = emptyList(),
     val libraryViewName: String = "",
+    val lastPlayedEpochMs: Long = 0L,
+    val dateCreatedEpochMs: Long = 0L,
 ) {
     val durationMs: Long get() = if (runTimeTicks > 0L) runTimeTicks / 10_000L else 0L
     val resumePositionMs: Long get() = if (playbackPositionTicks > 0L) playbackPositionTicks / 10_000L else 0L

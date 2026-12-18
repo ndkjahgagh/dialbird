@@ -222,8 +222,14 @@ class SportsChannelMatcher(
         val isCollegeLeague = league.trim().lowercase() in COLLEGE_LEAGUES
         fun teamSpecificPaddedToks(team: TeamCompetitor): List<String> {
             val locNorm = SmartChannelMapper.normalizeSearchBlob(team.location)
+            val nickNorm = SmartChannelMapper.normalizeSearchBlob(team.nickname)
             val shortVal = team.shortName.trim()
-            val vals = mutableListOf(team.name, team.nickname)
+            val vals = mutableListOf(team.name)
+            // M75: For college leagues, do not include bare single-word nicknames (e.g. WILDCATS/TIGERS/BULLDOGS)
+            // as standalone team tokens because dozens of schools share them.
+            if (!isCollegeLeague || ' ' in nickNorm) {
+                vals.add(team.nickname)
+            }
             if (isCollegeLeague) {
                 // In NCAA sports, ESPN's location/shortName is the university name ("Alabama", "Tennessee"),
                 // which TV guides and replays use directly ("Alabama at Tennessee").
@@ -391,8 +397,9 @@ class SportsChannelMatcher(
 
         val scoredCandidates = mutableListOf<ScoredFeed>()
 
+        val isCollegeLeague = league.trim().lowercase() in COLLEGE_LEAGUES
         for (ch in candById.values) {
-            val epgState = epgStatusForChannel(programsFor(ch), game.startTs, eventTitle, epgMatchupPairs)
+            val epgState = epgStatusForChannel(programsFor(ch), game.startTs, eventTitle, epgMatchupPairs, isCollegeLeague)
             var confidence: String? = null
             var rankTier = 99
             var badge = ""
@@ -461,10 +468,10 @@ class SportsChannelMatcher(
             }
 
             // 4. Dynamic Live Events
-            if (confidence == null && index.matchBucket(ch) == "Live Events") {
+            if (confidence == null && index.matchBucket(ch) == "Live Events" && !hasConflictingSportOrGender(ch.paddedBlob, league)) {
                 val bothTeams = homeMatchToks.isNotEmpty() && awayMatchToks.isNotEmpty() &&
-                    homeMatchToks.any { it in ch.paddedBlob } &&
-                    awayMatchToks.any { it in ch.paddedBlob }
+                    homeMatchToks.any { containsTeamToken(ch.paddedBlob, it, isCollegeLeague) } &&
+                    awayMatchToks.any { containsTeamToken(ch.paddedBlob, it, isCollegeLeague) }
                 val singleEv = singleEventPadded.isNotEmpty() && (
                     singleEventPadded in ch.paddedBlob ||
                         singleEventNorm.split(' ').count { it.length >= 4 && " $it " in ch.paddedBlob } >= 2
@@ -494,11 +501,11 @@ class SportsChannelMatcher(
             // 6. UK / CA English Sports Backups
             if (confidence == null && (index.matchBucket(ch) == "Hidden UK/CA Sports" || SmartChannelMapper.isUkCaChannel(ch))) {
                 val bothTeams = homeMatchToks.isNotEmpty() && awayMatchToks.isNotEmpty() &&
-                    homeMatchToks.any { it in ch.paddedBlob } &&
-                    awayMatchToks.any { it in ch.paddedBlob }
+                    homeMatchToks.any { containsTeamToken(ch.paddedBlob, it, isCollegeLeague) } &&
+                    awayMatchToks.any { containsTeamToken(ch.paddedBlob, it, isCollegeLeague) }
                 if (epgState == "confirmed" || bothTeams || (
                         awayMatchToks.isEmpty() && teamSpecificToks.size >= 2 &&
-                            teamSpecificToks.count { it in ch.paddedBlob } >= 2
+                            teamSpecificToks.count { containsTeamToken(ch.paddedBlob, it, isCollegeLeague) } >= 2
                         )
                 ) {
                     confidence = "unverified_regional"
@@ -670,7 +677,7 @@ class SportsChannelMatcher(
                 val progs = chProgs.filter { it.endEpochSec > winStart && it.startEpochSec < winEnd }
                 val hit = progs.firstOrNull { prog ->
                     StreamUrlResolver.isCatchupAvailable(ch, prog, nowSec) &&
-                        matchesEvent(" ${prog.normBlob} ", eventTitle, epgMatchupPairs)
+                        matchesEvent(" ${prog.normBlob} ", eventTitle, epgMatchupPairs, isCollegeLeague)
                 }
                 if (hit != null) {
                     catchupChanId = ch.channelId
@@ -692,6 +699,20 @@ class SportsChannelMatcher(
         )
     }
 
+    private fun buildDateRegexes(date: kotlinx.datetime.LocalDate): List<Regex> {
+        val yr = date.year
+        val mo = date.monthNumber
+        val moIdx = mo - 1
+        val dy = date.dayOfMonth
+        val iso = "${yr.toString().padStart(4, '0')}-${mo.toString().padStart(2, '0')}-${dy.toString().padStart(2, '0')}"
+        val monthShort = MONTH_ABBREVS_LOWER[moIdx.coerceIn(0, 11)]
+        return listOf(
+            Regex("""(?<!\d)${Regex.escape(iso)}(?!\d)"""),
+            Regex("""(?<!\d)0?$mo[/\-.]0?$dy(?!\d)"""),
+            Regex("""(?<![a-z])${Regex.escape(monthShort)}\s+0?$dy(?!\d)"""),
+        )
+    }
+
     private fun findMatchingSportsReplay(
         game: GameEventItem,
         replays: List<SportsReplayEntity>,
@@ -700,27 +721,27 @@ class SportsChannelMatcher(
         teamSpecificToks: List<String>,
     ): SportsReplayEntity? {
         if (homePadded.isEmpty() && awayPadded.isEmpty() && teamSpecificToks.isEmpty()) return null
-        val gameDate = if (game.startTs > 0L) {
-            Instant.fromEpochSeconds(game.startTs).toLocalDateTime(TimeZone.currentSystemDefault()).date
+        val isCollegeLeague = game.league.trim().lowercase() in COLLEGE_LEAGUES
+        val leagueKeyLow = game.league.trim().lowercase()
+        val leagueTz = if (leagueKeyLow in US_TIMEZONE_LEAGUES) {
+            runCatching { TimeZone.of("America/New_York") }.getOrElse { TimeZone.currentSystemDefault() }
+        } else {
+            TimeZone.currentSystemDefault()
+        }
+        val localTz = TimeZone.currentSystemDefault()
+        val leagueDate = if (game.startTs > 0L) {
+            Instant.fromEpochSeconds(game.startTs).toLocalDateTime(leagueTz).date
         } else {
             null
         }
-        val gameYear = gameDate?.year
-        val dateRegexes = if (gameDate != null) {
-            val yr = gameDate.year
-            val mo = gameDate.monthNumber
-            val moIdx = mo - 1
-            val dy = gameDate.dayOfMonth
-            val iso = "${yr.toString().padStart(4, '0')}-${mo.toString().padStart(2, '0')}-${dy.toString().padStart(2, '0')}"
-            val monthShort = MONTH_ABBREVS_LOWER[moIdx.coerceIn(0, 11)]
-            listOf(
-                Regex("""(?<!\d)${Regex.escape(iso)}(?!\d)"""),
-                Regex("""(?<!\d)0?$mo[/\-.]0?$dy(?!\d)"""),
-                Regex("""(?<![a-z])${Regex.escape(monthShort)}\s+0?$dy(?!\d)"""),
-            )
+        val localDate = if (game.startTs > 0L) {
+            Instant.fromEpochSeconds(game.startTs).toLocalDateTime(localTz).date
         } else {
-            emptyList()
+            null
         }
+        val acceptedYears = setOfNotNull(leagueDate?.year, localDate?.year)
+        val leagueDateRegexes = leagueDate?.let(::buildDateRegexes).orEmpty()
+        val localDateRegexes = if (localDate != null && localDate != leagueDate) buildDateRegexes(localDate) else emptyList()
 
         val candidates = ArrayList<Pair<Long, SportsReplayEntity>>()
         for (rep in replays) {
@@ -730,28 +751,35 @@ class SportsChannelMatcher(
             }
             val padded = " ${rep.normBlob} "
             val teamMatch = if (homePadded.isNotEmpty() && awayPadded.isNotEmpty()) {
-                homePadded.any { it in padded } && awayPadded.any { it in padded }
+                homePadded.any { containsTeamToken(padded, it, isCollegeLeague) } &&
+                    awayPadded.any { containsTeamToken(padded, it, isCollegeLeague) }
             } else if (teamSpecificToks.isNotEmpty()) {
-                teamSpecificToks.any { it in padded }
+                teamSpecificToks.any { containsTeamToken(padded, it, isCollegeLeague) }
             } else {
                 false
             }
             if (!teamMatch) continue
-            if (gameYear != null) {
+            if (acceptedYears.isNotEmpty()) {
                 val titleYears = REPLAY_TITLE_YEAR_RE.findAll(rep.title)
                     .mapNotNull { it.groupValues[1].toIntOrNull() }
                     .toList()
-                if (titleYears.isNotEmpty() && gameYear !in titleYears) continue
+                if (titleYears.isNotEmpty() && titleYears.none { it in acceptedYears }) continue
             }
 
             val titleLow = rep.title.lowercase()
-            val dateHit = dateRegexes.any { it.containsMatchIn(titleLow) }
+            val leagueDateHit = leagueDateRegexes.any { it.containsMatchIn(titleLow) }
+            val localDateHit = !leagueDateHit && localDateRegexes.any { it.containsMatchIn(titleLow) }
             val timeScore = if (game.startTs > 0L && rep.addedEpochSec > 0L) {
                 kotlin.math.abs(rep.addedEpochSec - game.startTs)
             } else {
                 Long.MAX_VALUE / 4L
             }
-            val rankScore = (if (dateHit) 0L else 1_000_000_000L) + timeScore
+            val datePenalty = when {
+                leagueDateHit -> 0L
+                localDateHit -> 500_000_000L
+                else -> 1_000_000_000L
+            }
+            val rankScore = datePenalty + timeScore
             candidates.add(rankScore to rep)
         }
         return candidates.minByOrNull { it.first }?.second
@@ -776,15 +804,22 @@ class SportsChannelMatcher(
         return Triple(emptyMap(), emptyList(), 1)
     }
 
-    private fun matchesEvent(text: String, eventTitle: String?, teams: Pair<List<String>, List<String>>): Boolean =
+    private fun matchesEvent(
+        text: String,
+        eventTitle: String?,
+        teams: Pair<List<String>, List<String>>,
+        isCollegeLeague: Boolean = false,
+    ): Boolean =
         (eventTitle != null && eventTitle in text) ||
-            (teams.first.any { it in text } && teams.second.any { it in text })
+            (teams.first.any { containsTeamToken(text, it, isCollegeLeague) } &&
+                teams.second.any { containsTeamToken(text, it, isCollegeLeague) })
 
     private fun epgStatusForChannel(
         progs: List<EpgProgramEntity>,
         gameStartTs: Long,
         eventTitle: String?,
         matchupPairs: Pair<List<String>, List<String>>,
+        isCollegeLeague: Boolean = false,
     ): String {
         if (gameStartTs <= 0L || progs.isEmpty()) return "blank"
         val winStart = gameStartTs - 1800L
@@ -792,7 +827,7 @@ class SportsChannelMatcher(
         val overlapping = progs.filter { it.endEpochSec > winStart && it.startEpochSec < winEnd }
         if (overlapping.isEmpty()) return "blank"
 
-        if (overlapping.any { matchesEvent(" ${it.normBlob} ", eventTitle, matchupPairs) }) return "confirmed"
+        if (overlapping.any { matchesEvent(" ${it.normBlob} ", eventTitle, matchupPairs, isCollegeLeague) }) return "confirmed"
         val startWinStart = gameStartTs - 600L
         val startWinEnd = gameStartTs + 2400L
         for (p in overlapping) {
@@ -828,6 +863,81 @@ class SportsChannelMatcher(
     companion object {
         private val OTHER_ESPN_FEED = Regex("""(?i)\bESPN\s*(?:8|DEPORTES|COLLEGE EXTRA|NEWS|U\b|\+)|\bESPNU\b""")
         private val COLLEGE_LEAGUES = setOf("cfb", "ncaaf", "ncaab", "ncaaw", "college-baseball", "college-softball", "sec")
+        private val US_TIMEZONE_LEAGUES = setOf(
+            "nfl", "nba", "wnba", "mlb", "nhl", "mls", "cfb", "ncaaf", "ncaab", "ncaaw",
+            "college-baseball", "college-softball", "sec", "ufc",
+        )
+        private val SCHOOL_FOLLOWING_QUALIFIERS = setOf(
+            "STATE", "ST", "TECH", "SOUTHERN", "A", "AM", "CHRISTIAN", "INTERNATIONAL", "OH", "FL",
+        )
+        private val SCHOOL_PRECEDING_QUALIFIERS = setOf(
+            "EASTERN", "WESTERN", "NORTHERN", "SOUTHERN", "CENTRAL", "NORTH", "SOUTH", "EAST", "WEST", "MIDDLE", "UT",
+        )
+        private val WOMENS_GENDER_TOKENS = setOf("WOMEN", "WOMENS", "WBB", "NCAAW", "WNBA", "W SOCCER", "W BASKETBALL", "W VOLLEYBALL", "W HOCKEY")
+        private val MENS_GENDER_TOKENS = setOf("MEN", "MENS", "MBB", "NBA", "NCAAB")
+
+        internal fun containsTeamToken(
+            paddedBlob: String,
+            paddedTok: String,
+            isCollegeLeague: Boolean,
+        ): Boolean {
+            if (paddedTok.isEmpty()) return false
+            val trimmed = paddedTok.trim()
+            val singleWordSchool = isCollegeLeague && ' ' !in trimmed
+            if (!singleWordSchool) return paddedTok in paddedBlob
+            var start = 0
+            while (true) {
+                val idx = paddedBlob.indexOf(paddedTok, startIndex = start)
+                if (idx < 0) return false
+                // Inspect previous word before idx
+                var prevEnd = idx - 1
+                while (prevEnd >= 0 && paddedBlob[prevEnd] == ' ') prevEnd--
+                val prevWord = if (prevEnd >= 0) {
+                    var prevStart = prevEnd
+                    while (prevStart > 0 && paddedBlob[prevStart - 1] != ' ') prevStart--
+                    paddedBlob.substring(prevStart, prevEnd + 1)
+                } else {
+                    ""
+                }
+                // Inspect next word after idx + paddedTok.length
+                var nextStart = idx + paddedTok.length
+                while (nextStart < paddedBlob.length && paddedBlob[nextStart] == ' ') nextStart++
+                val nextWord = if (nextStart < paddedBlob.length) {
+                    var nextEnd = nextStart
+                    while (nextEnd < paddedBlob.length && paddedBlob[nextEnd] != ' ') nextEnd++
+                    paddedBlob.substring(nextStart, nextEnd)
+                } else {
+                    ""
+                }
+                if (prevWord !in SCHOOL_PRECEDING_QUALIFIERS && nextWord !in SCHOOL_FOLLOWING_QUALIFIERS) {
+                    return true
+                }
+                start = idx + 1
+            }
+        }
+
+        internal fun hasConflictingSportOrGender(paddedBlob: String, league: String): Boolean {
+            val l = league.trim().lowercase()
+            val isWomensLeague = l == "wnba" || l == "ncaaw" || l == "college-softball"
+            if (!isWomensLeague && WOMENS_GENDER_TOKENS.any { " $it " in paddedBlob }) return true
+            if (isWomensLeague && MENS_GENDER_TOKENS.any { " $it " in paddedBlob }) return true
+            val isSoccer = l in setOf("epl", "mls", "ucl", "laliga", "bundesliga", "seriea", "ligue1", "soccer")
+            val isBaseball = l in setOf("mlb", "college-baseball")
+            val isSoftball = l == "college-softball"
+            val isHockey = l == "nhl"
+            val isFootball = l in setOf("nfl", "cfb", "ncaaf")
+            val isBasketball = l in setOf("nba", "wnba", "ncaab", "ncaaw")
+            if (!isSoccer && " SOCCER " in paddedBlob) return true
+            if (" VOLLEYBALL " in paddedBlob) return true
+            if (!isSoftball && " SOFTBALL " in paddedBlob) return true
+            if (!isBaseball && (" BASEBALL " in paddedBlob || " MLB " in paddedBlob)) return true
+            if (!isHockey && (" HOCKEY " in paddedBlob || " NHL " in paddedBlob)) return true
+            if (!isFootball && (" NFL " in paddedBlob || " NCAAF " in paddedBlob)) return true
+            if (!isBasketball && (" NBA " in paddedBlob || " NCAAB " in paddedBlob)) return true
+            if (l != "ufc" && " UFC " in paddedBlob) return true
+            if (l != "f1" && " F1 " in paddedBlob) return true
+            return false
+        }
         private val LOCAL_RECOGNIZED_BUCKETS = setOf("Local TV", "Regional TV", "US Local TV")
         private val TEAM_FEED_LEAGUE_RE = Regex("""\b(NFL|NBA|NHL|MLB)\b""", RegexOption.IGNORE_CASE)
         private val GENERIC_EPG_EXCLUSIONS = listOf("NFL FOOTBALL", "COLLEGE FOOTBALL", "SPORTSCENTER", "TO BE ANNOUNCED", "TBA")

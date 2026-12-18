@@ -338,7 +338,8 @@ class PeriodicSyncWorker(
                     val enabledSources = allSources.filter { it.enabled }
                     val sourcesById = enabledSources.associateBy { it.id }
                     val channels = loadEnabledChannelsPaged(db, enabledSources).also { cachedChannels = it }
-                    val existingRecordings = db.recordingDao().getAll()
+                    runCatching { db.recordingDao().pruneExpiredDismissed(nowSec * 1000L - 86_400_000L) }
+                    val existingRecordings = db.recordingDao().getAllIncludingDismissed()
                     val channelPrefs = db.channelPrefDao().getAll().associateBy { it.channelId }.also { cachedChannelPrefs = it }
                     val maxSrcOff = sourcesById.values.maxOfOrNull {
                         kotlin.math.abs(it.epgOffsetMinutes.toLong()).coerceAtMost(24L * 60L)

@@ -714,3 +714,70 @@ suspend fun <R> DialbirdDatabase.runWithDeferredFtsRebuild(
         }
     }
 }
+
+/**
+ * P46 / P55: Scoped incremental FTS4 refresh for single-source EPG commits.
+ * When [sourceId] holds `<= 35%` of `epg_programs` rows before commit (and `<= 40%` after),
+ * deletes only that source's FTS docids before [block] and reinserts only that source's rows
+ * after [block], avoiding full-table FTS rebuilds and WAL blow-ups on multi-source setups.
+ */
+suspend fun <R> DialbirdDatabase.runWithScopedEpgFtsRefresh(
+    sourceId: String,
+    block: suspend () -> R,
+): R = useWriterConnection { transactor ->
+    transactor.withTransaction(Transactor.SQLiteTransactionType.IMMEDIATE) {
+        val hasEpgFts = transactor.usePrepared(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='epg_programs_fts' LIMIT 1",
+        ) { it.step() }
+        if (!hasEpgFts) {
+            return@withTransaction block()
+        }
+        val totalBefore = transactor.usePrepared("SELECT COUNT(*) FROM `epg_programs`") { stmt ->
+            if (stmt.step()) stmt.getLong(0) else 0L
+        }
+        val sourceBefore = transactor.usePrepared("SELECT COUNT(*) FROM `epg_programs` WHERE `sourceId` = ?") { stmt ->
+            stmt.bindText(1, sourceId)
+            if (stmt.step()) stmt.getLong(0) else 0L
+        }
+        val useScoped = totalBefore > 0L && sourceBefore * 100L <= totalBefore * 35L
+        for (trigger in DialbirdDatabase.EPG_FTS_TRIGGER_NAMES) {
+            transactor.usePrepared("DROP TRIGGER IF EXISTS $trigger") { it.step() }
+        }
+        if (useScoped && sourceBefore > 0L) {
+            // External-content FTS4 requires the content rows to still exist while deleting their docids.
+            transactor.usePrepared(
+                "DELETE FROM `epg_programs_fts` WHERE `docid` IN (SELECT `id` FROM `epg_programs` WHERE `sourceId` = ?)",
+            ) { stmt ->
+                stmt.bindText(1, sourceId)
+                stmt.step()
+            }
+        }
+        val result = block()
+        val sourceAfter = if (useScoped) {
+            transactor.usePrepared("SELECT COUNT(*) FROM `epg_programs` WHERE `sourceId` = ?") { stmt ->
+                stmt.bindText(1, sourceId)
+                if (stmt.step()) stmt.getLong(0) else 0L
+            }
+        } else {
+            0L
+        }
+        val estimatedTotalAfter = (totalBefore - sourceBefore + sourceAfter).coerceAtLeast(1L)
+        if (useScoped && sourceAfter * 100L <= estimatedTotalAfter * 40L) {
+            if (sourceAfter > 0L) {
+                transactor.usePrepared(
+                    "INSERT INTO `epg_programs_fts`(`docid`, `title`, `subtitle`, `description`, `category`) " +
+                        "SELECT `id`, `title`, `subtitle`, `description`, `category` FROM `epg_programs` WHERE `sourceId` = ?",
+                ) { stmt ->
+                    stmt.bindText(1, sourceId)
+                    stmt.step()
+                }
+            }
+        } else {
+            transactor.usePrepared("INSERT INTO `epg_programs_fts`(`epg_programs_fts`) VALUES('rebuild')") { it.step() }
+        }
+        for (sql in DialbirdDatabase.EPG_FTS_CREATE_TRIGGER_SQL) {
+            transactor.usePrepared(sql) { it.step() }
+        }
+        result
+    }
+}

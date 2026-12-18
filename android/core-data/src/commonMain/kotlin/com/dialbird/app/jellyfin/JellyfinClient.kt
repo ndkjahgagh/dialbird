@@ -234,7 +234,7 @@ class JellyfinClient(
                                 runSuspendCatching {
                                     executeJsonAsync(
                                         "GET",
-                                        "$base/Users/$uid/Items/Latest?ParentId=$encParent&Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                        "$base/Users/$uid/Items/Latest?ParentId=$encParent&Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                                         base,
                                         config.accessToken,
                                         config.deviceId,
@@ -248,10 +248,19 @@ class JellyfinClient(
                         }
                     }
                 }.awaitAll()
+                val interleavedNextUp = buildList<JellyfinItem> {
+                    val lists = perView.map { it.second }
+                    val maxLen = lists.maxOfOrNull { it.size } ?: 0
+                    for (idx in 0 until maxLen) {
+                        for (list in lists) {
+                            if (idx < list.size) add(list[idx])
+                        }
+                    }
+                }
                 Triple(
-                    perView.flatMap { it.first }.distinctBy { it.id }.take(20),
-                    perView.flatMap { it.second }.distinctBy { it.id }.take(20),
-                    perView.flatMap { it.third }.distinctBy { it.id }.take(24),
+                    perView.flatMap { it.first }.distinctBy { it.id }.sortedByDescending { it.lastPlayedEpochMs }.take(20),
+                    interleavedNextUp.distinctBy { it.id }.take(20),
+                    perView.flatMap { it.third }.distinctBy { it.id }.sortedByDescending { it.dateCreatedEpochMs }.take(24),
                 )
             }
         } else {
@@ -291,7 +300,7 @@ class JellyfinClient(
                     runSuspendCatching {
                         executeJsonAsync(
                             "GET",
-                            "$base/Users/$uid/Items/Latest?Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                            "$base/Users/$uid/Items/Latest?Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                             base,
                             config.accessToken,
                             config.deviceId,
@@ -323,11 +332,23 @@ class JellyfinClient(
         limit: Int = 60,
         searchTerm: String = "",
         deviceName: String = "Dialbird",
+        collectionType: String = "",
     ): JellyfinItemsPage {
         val base = normalizeServerUrl(config.serverUrl)
         val uid = urlEncodeFormUtf8(config.userId)
+        val includeItemTypes = when (collectionType.trim().lowercase()) {
+            "homevideos" -> "Video"
+            "musicvideos" -> "MusicVideo"
+            "trailers" -> "Trailer"
+            "", "mixed", "folders" -> if (parentId.isNotBlank() && parentId != "*" && searchTerm.isBlank()) {
+                "Movie,Series,Video"
+            } else {
+                "Movie,Series"
+            }
+            else -> "Movie,Series"
+        }
         val qs = buildString {
-            append("IncludeItemTypes=Movie,Series&Recursive=true&SortBy=SortName&SortOrder=Ascending")
+            append("IncludeItemTypes=").append(includeItemTypes).append("&Recursive=true&SortBy=SortName&SortOrder=Ascending")
             append("&Fields=Overview,Genres&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb")
             append("&StartIndex=").append(startIndex.coerceAtLeast(0))
             append("&Limit=").append(limit.coerceIn(1, 100))
@@ -1644,6 +1665,14 @@ class JellyfinClient(
                 seasonNumber = obj.intOrNull("ParentIndexNumber"),
                 episodeNumber = obj.intOrNull("IndexNumber"),
                 genres = genres,
+                lastPlayedEpochMs = userData?.str("LastPlayedDate")
+                    ?.takeIf(String::isNotBlank)
+                    ?.let { runCatching { kotlinx.datetime.Instant.parse(it).toEpochMilliseconds() }.getOrDefault(0L) }
+                    ?: 0L,
+                dateCreatedEpochMs = obj.str("DateCreated")
+                    .takeIf(String::isNotBlank)
+                    ?.let { runCatching { kotlinx.datetime.Instant.parse(it).toEpochMilliseconds() }.getOrDefault(0L) }
+                    ?: 0L,
             )
         }
 

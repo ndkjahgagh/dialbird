@@ -420,7 +420,7 @@ class SportsController(
         if (scoreAlertPollJob?.isActive == true) return
         scoreAlertPollJob = scope.launch {
             while (isActive && isScoreAlertPollingEligible()) {
-                refreshSportsData(force = false)
+                refreshSportsData(force = false, alertOnly = ui.value.activeSection != NavSection.SPORTS)
                 delay(45_000L)
             }
         }
@@ -491,7 +491,7 @@ class SportsController(
         }
     }
 
-    fun refreshSportsData(force: Boolean = false) {
+    fun refreshSportsData(force: Boolean = false, alertOnly: Boolean = false) {
         if (!ui.value.enabledModules.effectiveSports) return
         if (!sportsForeground && !isScoreAlertPollingEligible()) return
         sportsJob?.cancel()
@@ -512,7 +512,7 @@ class SportsController(
             val leagueKey = ui.value.selectedLeague
             val enabledLeagueSet = ui.value.enabledLeagues
             val currentBundle = synchronized(matcherLock) { sportsBundle }
-            val targetSb = if (leagueKey == "all" || isScoreAlertPollingEligible()) {
+            val targetSb = if (alertOnly || leagueKey == "all" || isScoreAlertPollingEligible()) {
                 null
             } else {
                 currentBundle.scoreboards.firstOrNull { it.key == leagueKey }
@@ -524,6 +524,7 @@ class SportsController(
                     allScoreboards = currentBundle.scoreboards,
                     forceRefresh = force,
                     enabledLeagues = enabledLeagueSet,
+                    alertOnly = alertOnly,
                 )
             }.getOrElse { err ->
                 if (err is CancellationException) throw err
@@ -536,6 +537,31 @@ class SportsController(
             }
             ensureActive()
             if (refreshGen.get() != myRefreshGen || !ui.value.enabledModules.effectiveSports) return@launch
+            if (alertOnly) {
+                // P53: Evaluate score alerts directly on followed teams' games without running full matcher.
+                withContext(mainImmediate) {
+                    if (refreshGen.get() != myRefreshGen || !ui.value.enabledModules.effectiveSports) return@withContext
+                    val curSt = ui.value
+                    val enabledTeamKeys = enabledTeamConfigs.mapTo(HashSet()) { it.key }
+                    if (curSt.scoreAlertsEnabled && curSt.singlePlayer.isSinglePlayerOpen && !curSt.effectiveParentRules.restricted && enabledTeamKeys.isNotEmpty()) {
+                        val scoreAlert = scoreAlertMonitor.evaluate(
+                            games = snap.allEvents,
+                            enabled = true,
+                            myTeamKeys = enabledTeamKeys,
+                            spoilerSafe = curSt.scoreAlertsSpoilerSafe,
+                        )
+                        if (scoreAlert != null) {
+                            ui.update { cur -> cur.copy(activeScoreAlert = scoreAlert) }
+                            scoreAlertDismissJob?.cancel()
+                            scoreAlertDismissJob = scope.launch {
+                                delay(6_000L)
+                                ui.update { st -> if (st.activeScoreAlert === scoreAlert) st.copy(activeScoreAlert = null) else st }
+                            }
+                        }
+                    }
+                }
+                return@launch
+            }
             lastEspnSnapshot = snap
             recomputeMatchedSports()
         }

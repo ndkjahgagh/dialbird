@@ -575,6 +575,8 @@ object RecordingScheduler {
             require(peakConcurrentInWindow(deviceIntervals, recordToInsert.startMs, recordToInsert.endMs) < ProviderQuota.DEVICE_LIMIT) {
                 loc.getString(R.string.recordings_err_device_limit, ProviderQuota.DEVICE_LIMIT)
             }
+            // M241: Clear any hidden Dismissed tombstone on this slot when the user manually schedules it.
+            dao.deleteDismissedAtSlot(recordToInsert.channelId, recordToInsert.startMs)
             // The (channelId, startMs) unique index would make a plain insert fail when an earlier
             // attempt for the same airing was rejected by Android (FAILED / ANDROID_LIMIT). Reuse that
             // slot so the retry actually records instead of being silently counted as skipped.
@@ -753,7 +755,18 @@ object RecordingScheduler {
                             withContext(NonCancellable) { runSuspendCatching { dao.releaseDeleting(current.id, priorStatus) } }
                         }
                         preDeleteError
-                    } else if (dao.deleteIdle(current.id) != 1) {
+                    } else if (
+                        run {
+                            val shouldDismiss = priorStatus == Recording.SCHEDULED &&
+                                current.sourceId != Recording.NAS_SHARED_SOURCE_ID &&
+                                current.endMs > System.currentTimeMillis()
+                            if (shouldDismiss) {
+                                dao.dismissClaimedScheduled(current.id) != 1
+                            } else {
+                                dao.deleteIdle(current.id) != 1
+                            }
+                        }
+                    ) {
                         if (priorStatus != Recording.DELETING) {
                             withContext(NonCancellable) { runSuspendCatching { dao.releaseDeleting(current.id, priorStatus) } }
                         }

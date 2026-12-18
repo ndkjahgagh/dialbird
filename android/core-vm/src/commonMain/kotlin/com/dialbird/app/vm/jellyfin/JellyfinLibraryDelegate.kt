@@ -380,6 +380,7 @@ internal class JellyfinLibraryDelegate(
                                             limit = 60,
                                             searchTerm = searchTerm,
                                             deviceName = ctx.jellyfinDeviceName(),
+                                            collectionType = onlyView.collectionType,
                                         )
                                         p.copy(items = p.items.map { it.copy(libraryViewName = onlyView.name) })
                                     }
@@ -396,6 +397,7 @@ internal class JellyfinLibraryDelegate(
                                                     limit = perViewLimit,
                                                     searchTerm = searchTerm,
                                                     deviceName = ctx.jellyfinDeviceName(),
+                                                    collectionType = view.collectionType,
                                                 ).items.map { it.copy(libraryViewName = view.name) }
                                             }.getOrDefault(emptyList())
                                         }.distinctBy { it.id }.sortedBy { it.name.lowercase() }
@@ -407,11 +409,12 @@ internal class JellyfinLibraryDelegate(
                                     }
                                 }
                             } else {
-                                val resolvedViewName = if (parentId == "*") {
-                                    if (curViews.size == 1) curViews[0].name else ""
+                                val matchedView = if (parentId == "*") {
+                                    if (curViews.size == 1) curViews[0] else null
                                 } else {
-                                    curViews.firstOrNull { it.id == parentId }?.name.orEmpty()
+                                    curViews.firstOrNull { it.id == parentId }
                                 }
+                                val resolvedViewName = matchedView?.name.orEmpty()
                                 if (hasGroupGate && !ctx.allowsViewOrItem(resolvedViewName, curSt)) {
                                     JellyfinItemsPage(emptyList(), 0, 0)
                                 } else {
@@ -422,6 +425,7 @@ internal class JellyfinLibraryDelegate(
                                         limit = 60,
                                         searchTerm = searchTerm,
                                         deviceName = ctx.jellyfinDeviceName(),
+                                        collectionType = matchedView?.collectionType.orEmpty(),
                                     )
                                     if (resolvedViewName.isNotEmpty()) {
                                         p.copy(items = p.items.map { it.copy(libraryViewName = resolvedViewName) })

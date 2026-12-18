@@ -101,11 +101,12 @@ class DaemonAutoDvrEvaluator(
             windowStartSec = nowSec - padSec,
             windowEndSec = windowEndSec + padSec,
         )
+        runCatching { db.recordingDao().pruneExpiredDismissed(nowSec * 1000L - 86_400_000L) }
         return AutoDvrRuleEvaluator.evaluateAndSchedule(
             rules = rules,
             upcomingPrograms = programs,
             channels = channels,
-            existingRecordings = db.recordingDao().getAll(),
+            existingRecordings = db.recordingDao().getAllIncludingDismissed(),
             nowSec = nowSec,
             maxPerRule = 5,
             channelPrefs = channelPrefs,

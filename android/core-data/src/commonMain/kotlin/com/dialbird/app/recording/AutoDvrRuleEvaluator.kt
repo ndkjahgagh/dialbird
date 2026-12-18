@@ -68,6 +68,7 @@ object AutoDvrRuleEvaluator {
         Recording.ACTIVE,
         Recording.COMPLETE,
         Recording.PARTIAL,
+        Recording.DISMISSED,
     )
 
     private data class OccupiedSlot(
@@ -76,6 +77,7 @@ object AutoDvrRuleEvaluator {
         val rawEndMs: Long,
         val paddedStartMs: Long,
         val paddedEndMs: Long,
+        val normalizedTitle: String = "",
         val selectedIndex: Int = -1,
         val existingRecordingId: String? = null,
         val existingStatus: String? = null,
@@ -197,8 +199,15 @@ object AutoDvrRuleEvaluator {
                     } else {
                         null
                     }
-                    val rows = if (!ftsHits.isNullOrEmpty()) {
-                        ftsHits
+                    val rows = if (ftsHits != null) {
+                        // P13: FTS query succeeded. Do not fall back to an unindexed LIKE scan on empty TEAM results;
+                        // for KEYWORD rules only, allow a single substring LIKE pass if FTS found nothing on page 1.
+                        if (ftsHits.isNotEmpty() || type != AutoDvrRuleTypes.KEYWORD || fetchedForTerm > 0 || clean.length < 3) {
+                            ftsHits
+                        } else {
+                            useFts = false
+                            epgDao.searchProgramsForAutoDvrLike(clean, pageStartSec, windowEndSec, limit = pageLimit)
+                        }
                     } else {
                         if (useFts && fetchedForTerm > 0) {
                             emptyList()
@@ -277,18 +286,29 @@ object AutoDvrRuleEvaluator {
 
     private fun isDuplicateWindow(
         channelId: String,
+        title: String,
         startEpochSec: Long,
         endEpochSec: Long,
         occupied: List<OccupiedSlot>,
     ): Boolean {
         val candStartMs = startEpochSec * 1000L
         val candEndMs = endEpochSec * 1000L
+        val candNormTitle = com.dialbird.app.data.mapping.SmartChannelMapper.normalizeSearchBlob(title)
         return occupied.any { slot ->
             slot.channelId == channelId && (
-                abs(slot.rawStartMs - candStartMs) <= DEDUP_START_TOLERANCE_MS ||
-                    (minOf(slot.rawEndMs, candEndMs) - maxOf(slot.rawStartMs, candStartMs)) >= 60_000L
+                (minOf(slot.rawEndMs, candEndMs) - maxOf(slot.rawStartMs, candStartMs)) >= 60_000L ||
+                    (abs(slot.rawStartMs - candStartMs) <= DEDUP_START_TOLERANCE_MS &&
+                        candNormTitle.isNotEmpty() &&
+                        slot.normalizedTitle == candNormTitle)
                 )
         }
+    }
+
+    private fun overlapsMajority(startA: Long, endA: Long, startB: Long, endB: Long): Boolean {
+        val overlap = minOf(endA, endB) - maxOf(startA, startB)
+        if (overlap <= 0L) return false
+        val minDur = minOf(endA - startA, endB - startB).coerceAtLeast(1L)
+        return overlap * 2L > minDur
     }
 
     /**
@@ -409,6 +429,7 @@ object AutoDvrRuleEvaluator {
                     rawEndMs = rawEnd,
                     paddedStartMs = rec.startMs,
                     paddedEndMs = rec.endMs,
+                    normalizedTitle = com.dialbird.app.data.mapping.SmartChannelMapper.normalizeSearchBlob(rec.title),
                     existingRecordingId = rec.id,
                     existingStatus = rec.status,
                     existingPrePad = rec.prePaddingMinutes,
@@ -553,14 +574,40 @@ object AutoDvrRuleEvaluator {
                 }
             }
 
+            val channelPrefOrder = sortedAllowed.withIndex().associate { it.value.channelId to it.index }
+            val ruleAcceptedWindows = ArrayList<Triple<Long, Long, String>>()
+            val ruleUnpinned = rule.channelId.isNullOrBlank()
             var addedForRule = 0
-            for (cand in ruleCandidates.sortedBy { it.startEpochSec }) {
+            for (cand in ruleCandidates.sortedWith(compareBy<AutoDvrProgramCandidate> { it.startEpochSec }.thenBy { channelPrefOrder[it.channel.channelId] ?: Int.MAX_VALUE })) {
                 if (addedForRule >= safeMaxPerRule) break
-                if (isDuplicateWindow(cand.channel.channelId, cand.startEpochSec, cand.endEpochSec, occupied)) {
+                if (isDuplicateWindow(cand.channel.channelId, cand.title, cand.startEpochSec, cand.endEpochSec, occupied)) {
                     continue
                 }
                 val rawStartMs = cand.startEpochSec * 1000L
                 val rawEndMs = cand.endEpochSec * 1000L
+                val candNormTitle = com.dialbird.app.data.mapping.SmartChannelMapper.normalizeSearchBlob(cand.title)
+                if (ruleUnpinned) {
+                    // M93: Cross-channel dedup within the same unpinned rule.
+                    val dupCrossChannel = when (ruleType) {
+                        AutoDvrRuleTypes.TEAM -> ruleAcceptedWindows.any { (s, e, _) ->
+                            overlapsMajority(s, e, rawStartMs, rawEndMs)
+                        } || occupied.any { slot ->
+                            slot.channelId != cand.channel.channelId &&
+                                overlapsMajority(slot.rawStartMs, slot.rawEndMs, rawStartMs, rawEndMs) &&
+                                candNormTitle.isNotEmpty() && slot.normalizedTitle == candNormTitle
+                        }
+                        else -> candNormTitle.isNotEmpty() && (
+                            ruleAcceptedWindows.any { (s, e, t) ->
+                                t == candNormTitle && overlapsMajority(s, e, rawStartMs, rawEndMs)
+                            } || occupied.any { slot ->
+                                slot.channelId != cand.channel.channelId &&
+                                    slot.normalizedTitle == candNormTitle &&
+                                    overlapsMajority(slot.rawStartMs, slot.rawEndMs, rawStartMs, rawEndMs)
+                            }
+                            )
+                    }
+                    if (dupCrossChannel) continue
+                }
                 var effectiveStartSec = cand.startEpochSec
                 var effectiveEndSec = cand.endEpochSec
                 var effectivePre = cand.prePaddingMinutes
@@ -722,9 +769,11 @@ object AutoDvrRuleEvaluator {
                         rawEndMs = adjEndMs,
                         paddedStartMs = paddedStartMs,
                         paddedEndMs = paddedEndMs,
+                        normalizedTitle = candNormTitle,
                         selectedIndex = newIdx,
                     )
                 )
+                ruleAcceptedWindows.add(Triple(adjStartMs, adjEndMs, candNormTitle))
                 addedForRule++
             }
         }

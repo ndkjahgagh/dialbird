@@ -135,13 +135,13 @@ class LiveCapture(
         REFRESH_MASTER_AFTER_CHILD_FAILURE,
     }
 
-    private data class SegmentKey(
+    internal data class SegmentKey(
         val url: String,
         val byteRangeOffset: Long,
         val byteRangeLength: Long,
     )
 
-    private data class RotationResume(
+    internal data class RotationResume(
         val lastKey: SegmentKey?,
         val nextSeq: Long,
     )
@@ -224,7 +224,13 @@ class LiveCapture(
                 forced = forced || state.structuralChangePending,
             )
         ) {
-            writeTrackPlaylist(trackId, state, finalize = false)
+            // M153: In-progress chase-play playlist writes must never abort capture or trigger failover
+            // when a Windows reader transiently holds index.m3u8 without FILE_SHARE_DELETE.
+            try {
+                writeTrackPlaylist(trackId, state, finalize = false)
+            } catch (_: IOException) {
+                // Leave writtenCount and structuralChangePending unchanged so the next poll retries.
+            }
         }
     }
 
@@ -242,7 +248,11 @@ class LiveCapture(
         if (!activeDir.isDirectory) return
         for ((trackId, state) in persistedTrackStates) {
             if (state.count > 0 && state.lines.isNotEmpty()) {
-                runCatching { writeTrackPlaylist(trackId, state, finalize = true) }
+                for (attempt in 0 until 3) {
+                    val ok = runCatching { writeTrackPlaylist(trackId, state, finalize = true) }.isSuccess
+                    if (ok) break
+                    if (attempt < 2) runCatching { sleepFn(50L) }
+                }
             }
         }
     }
@@ -317,12 +327,15 @@ class LiveCapture(
         }
         var transport = false
         var partIndex = 0
+        var openedTsConnections = 0
         var failures = 0
+        var localOutageGraceStartMs = -1L
         try {
             while (running()) {
                 val openedAt = elapsedRealtimeClock()
                 val bytesAtOpen = totalBytesWritten
                 var reopenOnSafFallback = false
+                var lastFailureWasLocalOutage = false
                 try {
                     val entry = fetch(origin) { response ->
                         val body = response.body ?: throw CaptureError(msg(CaptureMessageKey.NO_MEDIA, "The channel sent no media."), RecordingDetailCodes.STREAM_ERROR)
@@ -357,6 +370,12 @@ class LiveCapture(
                                 body.source().skip(syncOffset)
                             }
                             transport = true
+                            // M96: Re-anchor SCTE-35 media time on every TS reconnect after the first
+                            // so outage duration does not drift ad markers ahead of recorded media.
+                            if (openedTsConnections > 0) {
+                                scte35Scanner.onDiscontinuity(elapsedRealtimeClock())
+                            }
+                            openedTsConnections++
                             val extOut = acquireSafOutput()
                             if (extOut != null) {
                                 activeSessionMode = "TS"
@@ -443,9 +462,11 @@ class LiveCapture(
                             (failure.detailCode != RecordingDetailCodes.NO_SPACE &&
                                 failure.detailCode != RecordingDetailCodes.PROTECTED_STREAM))
                     if (!canFailover) throw failure
+                    lastFailureWasLocalOutage = isLocalNetworkOutage(failure)
                     if (!transient(failure)) {
                         if (trySwitchToBackupFeed()) {
                             failures = 0
+                            localOutageGraceStartMs = -1L
                             continue
                         }
                         // H15: Keep fail-fast when no media has been written (unusable channel / initial 4xx).
@@ -461,10 +482,21 @@ class LiveCapture(
                 // A slow failed request does not count as a healthy capture.
                 if (totalBytesWritten > bytesAtOpen && elapsedRealtimeClock() - openedAt >= 10_000) {
                     failures = 0
+                    localOutageGraceStartMs = -1L
                 }
-                if (failures >= 2) {
+                if (lastFailureWasLocalOutage) {
+                    if (localOutageGraceStartMs < 0L) localOutageGraceStartMs = elapsedRealtimeClock()
+                } else {
+                    localOutageGraceStartMs = -1L
+                }
+                val inLocalOutageGrace = lastFailureWasLocalOutage &&
+                    localOutageGraceStartMs >= 0L &&
+                    (elapsedRealtimeClock() - localOutageGraceStartMs) < LOCAL_OUTAGE_GRACE_MS &&
+                    withinOutageBudget()
+                if (failures >= 2 && !inLocalOutageGrace) {
                     if (trySwitchToBackupFeed()) {
                         failures = 0
+                        localOutageGraceStartMs = -1L
                         continue
                     }
                     // No backup left: keep reconnecting to the same feed (new part / appended playlist,
@@ -574,7 +606,11 @@ class LiveCapture(
         return running() && now - outageStartedAtMs < reconnectOutageBudgetMs
     }
 
-    private fun resolveInitialTrackNext(playlist: HlsMediaPlaylist, resume: RotationResume?): Long {
+    internal fun resolveInitialTrackNext(
+        playlist: HlsMediaPlaylist,
+        resume: RotationResume?,
+        persistedLastKey: SegmentKey? = null,
+    ): Long {
         if (resume != null) {
             val base = playlist.baseUri.toHttpUrlOrNull()
             val lastKey = resume.lastKey
@@ -593,6 +629,20 @@ class LiveCapture(
             missedSegments = true
             return playlist.mediaSequence
         }
+        // M37: On REOPEN_ORIGIN, resume right after persistedLastKey if still in the live playlist window.
+        if (persistedLastKey != null && !playlist.hasEndTag) {
+            val base = playlist.baseUri.toHttpUrlOrNull()
+            if (base != null) {
+                val idx = playlist.segments.indexOfFirst { seg ->
+                    val resolved = base.resolve(seg.url)?.toString() ?: return@indexOfFirst false
+                    SegmentKey(resolved, seg.byteRangeOffset, seg.byteRangeLength) == persistedLastKey
+                }
+                if (idx >= 0) {
+                    return playlist.mediaSequence + idx + 1
+                }
+            }
+            missedSegments = true
+        }
         return playlist.mediaSequence + if (playlist.hasEndTag) 0 else (playlist.segments.size - 1).coerceAtLeast(0)
     }
 
@@ -602,7 +652,7 @@ class LiveCapture(
         val allowSafSingleTs: Boolean,
     ) {
         private val state = persistedTrackStates.getOrPut(id) { PersistedTrackState() }
-        var next = resolveInitialTrackNext(playlist, pendingRotationResumes.remove(id))
+        var next = resolveInitialTrackNext(playlist, pendingRotationResumes.remove(id), state.lastCapturedKey)
         // If resuming/failing over into an already-populated track, insert an HLS discontinuity before the next segment.
         var gap = state.count > 0
         var lastProgressMs = elapsedRealtimeClock()
@@ -669,6 +719,9 @@ class LiveCapture(
                             val url = base.resolve(segment.url)
                                 ?: throw CaptureError(msg(CaptureMessageKey.INVALID_HLS_SEGMENT, "Invalid HLS segment."), RecordingDetailCodes.STREAM_ERROR)
                             val wroteExternal = try {
+                                if (gap && state.count > 0) {
+                                    scte35Scanner.onDiscontinuity(elapsedRealtimeClock())
+                                }
                                 saveSegmentToSaf(url, segment.byteRangeOffset, segment.byteRangeLength, extOut)
                                 true
                             } catch (_: PartialExternalSegmentException) {
@@ -726,6 +779,9 @@ class LiveCapture(
                 val name = "$id-${state.count}.$ext"
                 val url = base.resolve(segment.url)
                     ?: throw CaptureError(msg(CaptureMessageKey.INVALID_HLS_SEGMENT, "Invalid HLS segment."), RecordingDetailCodes.STREAM_ERROR)
+                if (gap && state.count > 0) {
+                    scte35Scanner.onDiscontinuity(elapsedRealtimeClock())
+                }
                 saveSegment(url, segment.byteRangeOffset, segment.byteRangeLength, name)
                 val discontinuity = playlist.discontinuitySequence + segment.relativeDiscontinuitySequence
                 if (state.lastDiscontinuity != null && (gap || state.lastDiscontinuity != discontinuity)) {
@@ -770,8 +826,7 @@ class LiveCapture(
             val variant = master.variants.filter { !it.isTrickPlay }
                 .maxByOrNull { it.bandwidth }
                 ?: throw CaptureError(msg(CaptureMessageKey.NO_HLS_VARIANT, "No playable HLS variant."), RecordingDetailCodes.STREAM_ERROR)
-            val audio = master.audios.filter { it.groupId == variant.audioGroupId && it.url != null }
-                .sortedByDescending { if (it.isDefault) 1 else 0 }.firstOrNull()
+            val audio = selectMasterAudioRendition(master, variant)
             val singleTrack = audio == null
             if (!singleTrack && (outputStreamFactory != null || safOutput != null)) {
                 closeSafOutput()
@@ -1201,14 +1256,29 @@ class LiveCapture(
             val expected = fetch(url, range) { response ->
                 val body = response.body ?: throw CaptureError(msg(CaptureMessageKey.EMPTY_SEGMENT, "Empty media segment."), RecordingDetailCodes.STREAM_ERROR)
                 BufferedOutputStream(tmp.outputStream(), STREAM_BUFFER_BYTES).use {
-                    copy(body.byteStream(), it, checkInternalSpace = true, reportProgress = false)
+                    copy(body.byteStream(), it, checkInternalSpace = true, reportProgress = false, feedScte35 = false)
                 }
                 if (range != null) length else body.contentLength()
             }
             if (!running()) throw CaptureStoppedException()
             if (tmp.length() == 0L || (expected >= 0 && tmp.length() != expected)) throw java.io.EOFException("Incomplete segment")
             val segLen = tmp.length()
-            moveReplacing(tmp, File(activeDir, name))
+            val dest = File(activeDir, name)
+            moveReplacing(tmp, dest)
+            // M96: Feed committed segment bytes to SCTE-35 scanner only after completeness check passes.
+            if (name.endsWith(".ts", ignoreCase = true)) {
+                val nowElapsed = elapsedRealtimeClock()
+                runCatching {
+                    dest.inputStream().use { segIn ->
+                        while (true) {
+                            val r = segIn.read(buffer)
+                            if (r < 0) break
+                            scte35Scanner.feed(buffer, 0, r, nowElapsed)
+                        }
+                    }
+                }
+                maybePublishAdMarkers(nowElapsed)
+            }
             totalBytesWritten += segLen
             onBytesWritten?.invoke(totalBytesWritten)
         } finally { tmp.delete() }
@@ -1220,6 +1290,7 @@ class LiveCapture(
         checkInternalSpace: Boolean = true,
         reportProgress: Boolean = true,
         alignTs188: Boolean = false,
+        feedScte35: Boolean = true,
     ): Long {
         var sinceCheck = 0
         var sinceFlush = 0
@@ -1245,7 +1316,7 @@ class LiveCapture(
                     rem -= take
                     if (tsCarryLen == 188) {
                         output.write(tsCarry, 0, 188)
-                        scte35Scanner.feed(tsCarry, 0, 188, nowElapsed)
+                        if (feedScte35) scte35Scanner.feed(tsCarry, 0, 188, nowElapsed)
                         chunkEmitted += 188
                         tsCarryLen = 0
                     }
@@ -1253,7 +1324,7 @@ class LiveCapture(
                 val alignedLen = rem - (rem % 188)
                 if (alignedLen > 0) {
                     output.write(buffer, pos, alignedLen)
-                    scte35Scanner.feed(buffer, pos, alignedLen, nowElapsed)
+                    if (feedScte35) scte35Scanner.feed(buffer, pos, alignedLen, nowElapsed)
                     chunkEmitted += alignedLen
                     pos += alignedLen
                     rem -= alignedLen
@@ -1265,7 +1336,7 @@ class LiveCapture(
                 emitted = chunkEmitted
             } else {
                 output.write(buffer, 0, n)
-                scte35Scanner.feed(buffer, 0, n, nowElapsed)
+                if (feedScte35) scte35Scanner.feed(buffer, 0, n, nowElapsed)
                 emitted = n
             }
             written += emitted
@@ -1312,14 +1383,62 @@ class LiveCapture(
         }
     }
 
-    private fun moveReplacing(src: File, dest: File) {
+    // M97: RFC 8216 §4.3.4.1 — an EXT-X-MEDIA audio entry without URI is muxed into the variant.
+    internal fun selectMasterAudioRendition(
+        master: HlsMultivariantPlaylist,
+        variant: HlsVariant,
+    ): HlsMediaRendition? {
+        val audioGroup = master.audios.filter { it.groupId == variant.audioGroupId }
+        val defaultAudioMuxedInVariant = audioGroup.any {
+            it.url == null && (it.isDefault || audioGroup.none { g -> g.isDefault })
+        }
+        return if (defaultAudioMuxedInVariant) {
+            null
+        } else {
+            audioGroup.filter { it.url != null }
+                .sortedByDescending { if (it.isDefault) 1 else 0 }
+                .firstOrNull()
+        }
+    }
+
+    internal fun isLocalNetworkOutage(e: Throwable): Boolean {
+        var cur: Throwable? = e
+        var hops = 0
+        while (cur != null && hops < 16) {
+            if (cur is java.net.UnknownHostException ||
+                cur is java.net.NoRouteToHostException ||
+                cur is java.net.ConnectException
+            ) {
+                return true
+            }
+            cur = cur.cause
+            hops++
+        }
+        return false
+    }
+
+    internal fun moveReplacing(src: File, dest: File) {
         val srcPath = src.toPath()
         val destPath = dest.toPath()
-        try {
-            Files.move(srcPath, destPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-            Files.move(srcPath, destPath, StandardCopyOption.REPLACE_EXISTING)
+        var lastErr: java.nio.file.FileSystemException? = null
+        for (attempt in 0..5) {
+            try {
+                try {
+                    Files.move(srcPath, destPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                    Files.move(srcPath, destPath, StandardCopyOption.REPLACE_EXISTING)
+                }
+                return
+            } catch (e: java.nio.file.NoSuchFileException) {
+                throw e
+            } catch (e: java.nio.file.FileSystemException) {
+                lastErr = e
+                if (attempt < 5) {
+                    runCatching { sleepFn(20L * (attempt + 1)) }
+                }
+            }
         }
+        throw lastErr ?: IOException("Failed to replace ${dest.name}")
     }
 
     private inline fun writeText(name: String, write: (java.io.Writer) -> Unit) {
@@ -1329,6 +1448,7 @@ class LiveCapture(
     }
 
     companion object {
+        private const val LOCAL_OUTAGE_GRACE_MS = 45_000L
         data class DvrFailoverTarget(
             val channel: ChannelEntity,
             val source: PlaylistSourceEntity?,

@@ -81,8 +81,7 @@ class GuideSummaryCache(private val channels: List<ChannelEntity>) {
          * per tvgIdLower by lowest priority (matching Room SQL `COALESCE(s.priority, 100000) ASC`), and
          * applies each program's supplying source offset plus the channel override.
          */
-        private fun stripForSummary(p: EpgProgramEntity): EpgProgramEntity =
-            if (p.description.isEmpty() && p.normBlob.isEmpty()) p else p.copy(description = "", normBlob = "")
+        private fun stripForSummary(p: EpgProgramEntity): EpgProgramEntity = p.strippedForSummary()
 
         fun resolveProgramsByChannel(
             channels: List<ChannelEntity>,

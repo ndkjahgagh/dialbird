@@ -121,6 +121,7 @@ actual open class SmbRecordingStorageBase actual constructor() {
         private const val CONNECT_TIMEOUT_SEC = 10L
         private const val SO_TIMEOUT_SEC = 15L
         private const val MAX_WRITE_RECONNECTS = 3
+        private const val SMB_RECONNECT_WINDOW_MS = 45_000L
         private const val SMB_STAGE_BUFFER_BYTES = 64 * 1024
         private const val HEALTHY_BYTES_TO_RESET_RECONNECT = 1024L * 1024L
         private val HOSTNAME_RE =
@@ -518,7 +519,7 @@ actual open class SmbRecordingStorageBase actual constructor() {
                     relativePath,
                     access,
                     EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
-                    EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ),
+                    EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ, SMB2ShareAccess.FILE_SHARE_WRITE),
                     disposition,
                     EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE),
                 )
@@ -625,23 +626,43 @@ actual open class SmbRecordingStorageBase actual constructor() {
                     detached?.closeQuietly()
                     reconnectCount++
                     healthyBytesSinceReconnect = 0L
-                    try {
-                        sleepReconnectBackoff(400L * reconnectCount)
-                    } catch (e: StorageSinkException) {
-                        sinkPoisoned = true
-                        e.addSuppressed(firstErr)
-                        throw e
+                    // M188: Retry openSink(reopen = true) with growing backoff across a 45 s window so
+                    // transient NAS/Wi-Fi drops do not immediately abandon SMB for internal storage.
+                    val reconnectDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SMB_RECONNECT_WINDOW_MS)
+                    var attemptDelayMs = 500L
+                    var lastReErr: Exception? = null
+                    var reconnected: ActiveSmbSink? = null
+                    while (!closedFlag.get()) {
+                        try {
+                            sleepReconnectBackoff(attemptDelayMs)
+                        } catch (e: StorageSinkException) {
+                            sinkPoisoned = true
+                            e.addSuppressed(firstErr)
+                            throw e
+                        }
+                        if (closedFlag.get()) {
+                            sinkPoisoned = true
+                            throw StorageSinkException("SMB recording handle closed during reconnect", firstErr)
+                        }
+                        try {
+                            reconnected = openSink(reopen = true)
+                            break
+                        } catch (reErr: StorageSinkException) {
+                            // Non-retryable truncation or integrity error on the NAS file.
+                            sinkPoisoned = true
+                            reErr.addSuppressed(firstErr)
+                            throw reErr
+                        } catch (reErr: Exception) {
+                            lastReErr = reErr
+                            if (System.nanoTime() >= reconnectDeadlineNs) break
+                            attemptDelayMs = minOf(attemptDelayMs * 2L, 5_000L)
+                        }
                     }
-                    if (closedFlag.get()) {
+                    if (reconnected == null) {
                         sinkPoisoned = true
-                        throw StorageSinkException("SMB recording handle closed during reconnect", firstErr)
-                    }
-                    val reconnected = try {
-                        openSink(reopen = true)
-                    } catch (reErr: Exception) {
-                        sinkPoisoned = true
-                        reErr.addSuppressed(firstErr)
-                        throw StorageSinkException("SMB reconnect failed", reErr)
+                        val err = StorageSinkException("SMB reconnect failed", lastReErr ?: firstErr)
+                        if (lastReErr != null) err.addSuppressed(firstErr)
+                        throw err
                     }
                     val installed = synchronized(ioLock) {
                         if (closedFlag.get()) {

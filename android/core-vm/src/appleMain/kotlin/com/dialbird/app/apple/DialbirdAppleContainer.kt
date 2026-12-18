@@ -543,7 +543,11 @@ class AppleDvrPlatform(
         if (scheduled.status == Recording.FAILED) {
             throw IllegalStateException(scheduled.detail.ifBlank { "Recording could not be scheduled." })
         }
-        db.recordingDao().upsert(scheduled)
+        db.runInWriteTransaction {
+            val dao = db.recordingDao()
+            dao.deleteDismissedAtSlot(scheduled.channelId, scheduled.startMs)
+            dao.upsert(scheduled)
+        }
         scheduled
     }
 
@@ -594,6 +598,7 @@ class AppleDvrPlatform(
                         dao.updateScheduledWindow(cur.id, effStart, effEnd, effPre, effPost)
                     }
                 }
+                dao.deleteDismissedAtSlot(scheduled.channelId, scheduled.startMs)
                 dao.upsert(scheduled)
             }
         }
@@ -729,7 +734,15 @@ class AppleDvrPlatform(
                         if (forceRemoveRowOnly) {
                             dao?.transition(item.id, Recording.ACTIVE, Recording.FAILED, "Removed")
                         }
-                        dao?.deleteIdle(item.id)
+                        val shouldDismiss = claimedPreviousStatus == Recording.SCHEDULED &&
+                            item.endMs > Clock.System.now().toEpochMilliseconds()
+                        if (shouldDismiss) {
+                            if ((dao?.dismissClaimedScheduled(item.id) ?: 0) == 0) {
+                                dao?.deleteIdle(item.id)
+                            }
+                        } else {
+                            dao?.deleteIdle(item.id)
+                        }
                     }
                 } else if (claimedPreviousStatus != null) {
                     dao?.releaseDeleting(item.id, claimedPreviousStatus)

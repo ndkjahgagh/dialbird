@@ -25,8 +25,10 @@ import kotlinx.datetime.UtcOffset
 import kotlinx.datetime.plus
 import kotlinx.datetime.toInstant
 import kotlinx.datetime.toLocalDateTime
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -52,7 +54,83 @@ class EspnClient(
     },
     internal val textFetcher: (suspend (String) -> String)? = null,
 ) {
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+    // P54: Bound concurrent scoreboard JSON deserializations to cap transient heap peak.
+    private val parseSemaphore = Semaphore(2)
+
+    @Serializable
+    private data class EspnScoreboardDto(
+        val events: List<EspnEventDto>? = null,
+    )
+
+    @Serializable
+    private data class EspnEventDto(
+        val id: String = "",
+        val date: String = "",
+        val name: String = "",
+        val shortName: String = "",
+        val status: EspnStatusDto? = null,
+        val competitions: List<EspnCompetitionDto> = emptyList(),
+    )
+
+    @Serializable
+    private data class EspnCompetitionDto(
+        val status: EspnStatusDto? = null,
+        val competitors: List<EspnCompetitorDto> = emptyList(),
+        val broadcast: String = "",
+        val broadcasts: List<EspnBroadcastDto> = emptyList(),
+        val geoBroadcasts: List<EspnBroadcastDto> = emptyList(),
+    )
+
+    @Serializable
+    private data class EspnStatusDto(
+        val period: Int = 0,
+        val type: EspnStatusTypeDto? = null,
+    )
+
+    @Serializable
+    private data class EspnStatusTypeDto(
+        val name: String = "",
+        val shortDetail: String = "",
+        val detail: String = "",
+        val completed: Boolean = false,
+    )
+
+    @Serializable
+    private data class EspnCompetitorDto(
+        val homeAway: String = "",
+        val score: JsonElement? = null,
+        val team: EspnTeamDto? = null,
+        val curatedRank: EspnCuratedRankDto? = null,
+    )
+
+    @Serializable
+    private data class EspnTeamDto(
+        val id: String = "",
+        val displayName: String = "",
+        val shortDisplayName: String = "",
+        val abbreviation: String = "",
+        val location: String = "",
+        val name: String = "",
+        val nickname: String = "",
+        val conferenceId: String = "",
+    )
+
+    @Serializable
+    private data class EspnCuratedRankDto(
+        val current: Int? = null,
+    )
+
+    @Serializable
+    private data class EspnBroadcastDto(
+        val names: List<String> = emptyList(),
+        val media: EspnBroadcastMediaDto? = null,
+    )
+
+    @Serializable
+    private data class EspnBroadcastMediaDto(
+        val shortName: String = "",
+    )
 
     private data class CachedDay(
         val fetchedAtMs: Long,
@@ -184,6 +262,7 @@ class EspnClient(
         allScoreboards: List<ScoreboardConfig>,
         forceRefresh: Boolean = false,
         enabledLeagues: Set<String> = emptySet(),
+        alertOnly: Boolean = false,
     ): EspnFetchSnapshot = SyncRequests.run {
         val localTz = TimeZone.currentSystemDefault()
         val nowMs = nowMillis()
@@ -196,21 +275,33 @@ class EspnClient(
         val localDt = Instant.fromEpochMilliseconds(nowMs).toLocalDateTime(localTz)
         val todayDate = localDt.date
         val todayHour = localDt.hour
-        val daysWindow = listOf(-1, 0, 1).map { offset ->
+        // P53: Alert-only background polling only needs today (plus yesterday before 04:00 local)
+        // and only the leagues of followed teams.
+        val dayOffsets = if (alertOnly) {
+            if (todayHour < 4) listOf(-1, 0) else listOf(0)
+        } else {
+            listOf(-1, 0, 1)
+        }
+        val daysWindow = dayOffsets.map { offset ->
             val d = todayDate.plus(offset, DateTimeUnit.DAY)
             "${d.year.toString().padStart(4, '0')}${d.monthNumber.toString().padStart(2, '0')}${d.dayOfMonth.toString().padStart(2, '0')}"
         }
 
         val failCount = atomic(0)
 
-        val sbToFetch = if (targetScoreboard != null) {
-            listOf(targetScoreboard)
-        } else {
-            val myLeagueKeys = myTeams.flatMap { it.leagues }.map { it.leagueKey }.toSet()
-            val allowed = enabledLeagues + myLeagueKeys
-            val filteredPool = allScoreboards.filter { it.key in allowed }
-            val prioritized = filteredPool.filter { it.key in myLeagueKeys } + filteredPool
-            prioritized.distinctBy { it.key }.take(if (enabledLeagues.isNotEmpty()) 16 else 13)
+        val sbToFetch = when {
+            alertOnly -> {
+                val myLeagueKeys = myTeams.flatMap { it.leagues }.map { it.leagueKey }.toSet()
+                allScoreboards.filter { it.key in myLeagueKeys }
+            }
+            targetScoreboard != null -> listOf(targetScoreboard)
+            else -> {
+                val myLeagueKeys = myTeams.flatMap { it.leagues }.map { it.leagueKey }.toSet()
+                val allowed = enabledLeagues + myLeagueKeys
+                val filteredPool = allScoreboards.filter { it.key in allowed }
+                val prioritized = filteredPool.filter { it.key in myLeagueKeys } + filteredPool
+                prioritized.distinctBy { it.key }.take(if (enabledLeagues.isNotEmpty()) 16 else 13)
+            }
         }
 
         val teamSchedules = HashMap<String, List<GameEventItem>>()
@@ -255,7 +346,9 @@ class EspnClient(
                             )
                             coroutineContext.ensureActive()
                             val fetched = if (text != null) {
-                                runCatching { parseScoreboardJson(text, sb.key, sb.label, myTeams) }
+                                parseSemaphore.withPermit {
+                                    runCatching { parseScoreboardJson(text, sb.key, sb.label, myTeams) }
+                                }
                             } else {
                                 Result.failure(IllegalStateException("Unavailable"))
                             }
@@ -411,20 +504,150 @@ class EspnClient(
         )
     }
 
+    private fun scoreElementToString(el: JsonElement?): String {
+        if (el == null) return ""
+        if (el is JsonPrimitive) return el.contentOrNull?.trim().orEmpty()
+        if (el is JsonObject) {
+            val dv = (el["displayValue"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            if (dv.isNotEmpty()) return dv
+            return (el["value"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        }
+        return ""
+    }
+
     fun parseScoreboardJson(
         rawJson: String,
         leagueKey: String,
         leagueLabel: String,
         myTeams: List<MyTeamConfig>,
     ): List<GameEventItem> {
-        val root = json.parseToJsonElement(rawJson).jsonObject
-        val eventsArr = root["events"] as? JsonArray ?: error("Missing scoreboard events")
-        val out = ArrayList<GameEventItem>(eventsArr.size)
-        for (el in eventsArr) {
-            val ev = el as? JsonObject ?: continue
-            parseSingleEvent(ev, leagueKey, leagueLabel, myTeams)?.let { out.add(it) }
+        val dto = json.decodeFromString<EspnScoreboardDto>(rawJson)
+        val events = dto.events ?: error("Missing scoreboard events")
+        val out = ArrayList<GameEventItem>(events.size)
+        for (ev in events) {
+            parseSingleEventDto(ev, leagueKey, leagueLabel, myTeams)?.let { out.add(it) }
         }
         return out
+    }
+
+    private fun parseSingleEventDto(
+        ev: EspnEventDto,
+        leagueKey: String,
+        leagueLabel: String,
+        myTeams: List<MyTeamConfig>,
+    ): GameEventItem? {
+        val evId = ev.id.trim()
+        if (evId.isEmpty()) return null
+        val startTs = parseIsoTimestampSec(ev.date.trim())
+        val comp = ev.competitions.firstOrNull()
+        val statusObj = comp?.status ?: ev.status
+        val stType = statusObj?.type
+        val stateName = stType?.name?.trim()?.ifBlank { "STATUS_SCHEDULED" } ?: "STATUS_SCHEDULED"
+        val shortDetail = stType?.shortDetail?.trim()?.ifBlank { stType.detail.trim() }.orEmpty()
+        val completed = stType?.completed ?: false
+        val period = statusObj?.period ?: 0
+
+        var homeTeam = TeamCompetitor()
+        var awayTeam = TeamCompetitor()
+        val ranks = mutableListOf<Int>()
+        var isSec = false
+
+        val isNcaaLeague = leagueKey.trim().lowercase() in NCAA_LEAGUES
+        if (comp != null) {
+            for (cObj in comp.competitors) {
+                val tObj = cObj.team
+                val curRank = cObj.curatedRank?.current?.takeIf { it in 1..25 }
+                if (curRank != null) ranks.add(curRank)
+                if (isNcaaLeague && tObj?.conferenceId?.trim() == "8") isSec = true
+
+                val scoreStr = scoreElementToString(cObj.score)
+                val info = TeamCompetitor(
+                    espnId = tObj?.id?.trim().orEmpty(),
+                    name = tObj?.displayName?.trim()?.ifBlank { tObj.shortDisplayName.trim() }
+                        ?.ifBlank { ev.name.trim() }.orEmpty(),
+                    shortName = tObj?.shortDisplayName?.trim()?.ifBlank { tObj.name.trim() }.orEmpty(),
+                    abbreviation = tObj?.abbreviation?.trim().orEmpty().uppercase(),
+                    location = tObj?.location?.trim().orEmpty(),
+                    nickname = tObj?.name?.trim()?.ifBlank { tObj.nickname.trim() }.orEmpty(),
+                    score = scoreStr,
+                    rank = curRank,
+                )
+                when (cObj.homeAway.trim()) {
+                    "away" -> awayTeam = info
+                    "home" -> homeTeam = info
+                    else -> if (homeTeam.name.isEmpty()) homeTeam = info else awayTeam = info
+                }
+            }
+        }
+
+        val bcasts = LinkedHashSet<String>()
+        comp?.broadcast?.split('/', ',')?.forEach { part ->
+            val tok = SportsChannelMatcher.normalizeBroadcastToken(part)
+            if (tok.isNotEmpty()) bcasts.add(tok)
+        }
+        comp?.broadcasts?.forEach { bObj ->
+            bObj.names.forEach { n ->
+                val tok = SportsChannelMatcher.normalizeBroadcastToken(n)
+                if (tok.isNotEmpty()) bcasts.add(tok)
+            }
+            val tok = SportsChannelMatcher.normalizeBroadcastToken(bObj.media?.shortName.orEmpty())
+            if (tok.isNotEmpty()) bcasts.add(tok)
+        }
+        comp?.geoBroadcasts?.forEach { gObj ->
+            val tok = SportsChannelMatcher.normalizeBroadcastToken(gObj.media?.shortName.orEmpty())
+            if (tok.isNotEmpty()) bcasts.add(tok)
+        }
+
+        val title = ev.name.trim().ifBlank { ev.shortName.trim() }
+            .ifBlank { "${awayTeam.name} at ${homeTeam.name}".trim() }
+        val shortName = ev.shortName.trim().ifBlank { title }
+
+        val matchedTeams = LinkedHashSet<String>()
+        for (mt in myTeams) {
+            for (lg in mt.leagues) {
+                if (lg.leagueKey == leagueKey &&
+                    lg.espnId.isNotBlank() &&
+                    (lg.espnId == homeTeam.espnId || lg.espnId == awayTeam.espnId)
+                ) {
+                    matchedTeams.add(mt.key)
+                    if (lg.leagueKey == "sec") isSec = true
+                }
+            }
+        }
+
+        val stateUp = stateName.uppercase()
+        val detailUp = shortDetail.uppercase()
+        val isPostponedOrCanceled = "POSTPONED" in stateUp || "CANCEL" in stateUp ||
+            "POSTPONED" in detailUp || "CANCEL" in detailUp
+        val isDelayedOrSuspended = "DELAY" in stateUp || "SUSPEND" in stateUp ||
+            "DELAY" in detailUp || "SUSPEND" in detailUp
+        val isLive = !isPostponedOrCanceled && (
+            stateName == "STATUS_IN_PROGRESS" ||
+                "IN_PROGRESS" in stateName ||
+                (!completed && !isDelayedOrSuspended && period > 0 && stateName != "STATUS_SCHEDULED")
+            )
+
+        return GameEventItem(
+            gameId = "${leagueKey}_$evId",
+            espnEventId = evId,
+            league = leagueKey,
+            leagueLabel = leagueLabel,
+            title = title,
+            shortTitle = shortName,
+            startTs = startTs,
+            statusName = stateName,
+            statusDetail = shortDetail,
+            isLive = isLive,
+            isCompleted = completed,
+            period = period,
+            homeTeam = homeTeam,
+            awayTeam = awayTeam,
+            broadcastNetworks = bcasts.toList(),
+            isTop25 = ranks.isNotEmpty(),
+            bestRank = ranks.minOrNull(),
+            isSec = isSec,
+            myTeamKeys = matchedTeams.toList(),
+        )
     }
 
     private fun parseSingleEvent(

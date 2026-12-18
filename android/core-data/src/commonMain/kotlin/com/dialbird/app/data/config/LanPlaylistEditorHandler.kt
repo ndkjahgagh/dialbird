@@ -195,6 +195,23 @@ class LanPlaylistEditorHandler internal constructor(
     private fun errJson(msg: String): String =
         """{"ok":false,"error":${json.encodeToString(msg)}}"""
 
+    internal val catalogJson: Json get() = json
+
+    /**
+     * P52: Returns `(status, payload, errorJson)` so JVM/Android HTTP dispatchers can stream
+     * [EditorCatalogPayload] directly through `Json.encodeToStream` + gzip without building a
+     * multi-megabyte intermediate `String` and `ByteArray`.
+     */
+    suspend fun loadCatalogForStreaming(): Triple<Int, EditorCatalogPayload?, String> {
+        if (isParentalRestricted()) return Triple(403, null, errJson("Parental unlock required"))
+        return runCatching {
+            Triple(200, loadCatalogSnapshot(), "")
+        }.getOrElse { err ->
+            if (err is CancellationException) throw err
+            Triple(500, null, errJson("Failed to load catalog"))
+        }
+    }
+
     suspend fun handleGetCatalog(): Pair<Int, String> {
         if (isParentalRestricted()) return 403 to errJson("Parental unlock required")
         return runCatching {

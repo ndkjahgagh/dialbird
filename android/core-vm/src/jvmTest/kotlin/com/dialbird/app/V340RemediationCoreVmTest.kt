@@ -1,5 +1,6 @@
 package com.dialbird.app
 
+import kotlinx.coroutines.async
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.data.config.CachedChannelProjection
 import com.dialbird.app.data.config.CachedSourceSummary
@@ -680,9 +681,14 @@ class V340RemediationCoreVmTest {
                 storePlatform = host,
                 espnFetcher = noOpEspnFetcher(),
                 mainImmediate = testDispatcher,
+                autoStartStartupLoads = false,
             )
-            withTimeout(10_000) {
+            val observedCached = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
                 matchStore.uiState.first { st -> st.visibleChannels.any { it.channelId == "m-1" } }
+            }
+            matchStore.startBackgroundInitialization()
+            withTimeout(10_000) {
+                observedCached.await()
             }
             assertEquals("default", matchStore.uiState.value.activeProfile.id)
         } finally {

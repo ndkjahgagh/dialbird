@@ -6,6 +6,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.encodeToStream
 import java.io.BufferedInputStream
 import java.io.OutputStream
 import java.net.Socket
@@ -343,8 +344,25 @@ internal class LanRouteDispatcher(
                 } else {
                     ""
                 }
+                if (head.method == "GET" && head.path == "/api/editor/catalog") {
+                    // P52: Stream EditorCatalogPayload directly through Json.encodeToStream + optional gzip.
+                    val (status, payload, errBody) = handler.loadCatalogForStreaming()
+                    if (payload == null) {
+                        LanHttpFrameParser.writeResponse(out, status, "application/json", errBody)
+                    } else {
+                        val acceptGzip = head.headers["accept-encoding"]?.contains("gzip", ignoreCase = true) == true
+                        @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+                        LanHttpFrameParser.writeChunkedJsonResponse(out, status, gzip = acceptGzip) { stream ->
+                            handler.catalogJson.encodeToStream(
+                                EditorCatalogPayload.serializer(),
+                                payload,
+                                stream,
+                            )
+                        }
+                    }
+                    return
+                }
                 val (status, jsonBody) = when {
-                    head.method == "GET" && head.path == "/api/editor/catalog" -> handler.handleGetCatalog()
                     head.method == "POST" && head.path == "/api/editor/channels" ->
                         withContext(NonCancellable) { handler.handlePatchChannels(body) }
                     head.method == "POST" && head.path == "/api/editor/groups" ->

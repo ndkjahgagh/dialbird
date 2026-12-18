@@ -1020,7 +1020,7 @@ object WindowsRecordingStorage {
             val child = runCatching { File(dir, rawUri).canonicalFile }.getOrNull() ?: return false
             if (child.parentFile != dirCanonical && !child.path.startsWith(dirCanonical.path + File.separator)) return false
             if (!child.isFile || child.length() <= 0L || !isUnlinkedEntry(child)) return false
-            val childText = runCatching { child.readText() }.getOrNull() ?: return false
+            val childText = runCatching { java.nio.file.Files.readString(child.toPath()) }.getOrNull() ?: return false
             if (!childText.contains("#EXTINF")) return false
         }
         return true
@@ -1038,11 +1038,11 @@ object WindowsRecordingStorage {
         // Preserve single-track / index.m3u8 media-playlist fallback.
         val indexMedia = playlists.firstOrNull { f ->
             f.name.equals("index.m3u8", ignoreCase = true) && f.length() > 0L &&
-                runCatching { f.readText().contains("#EXTINF") }.getOrDefault(false)
+                runCatching { java.nio.file.Files.readString(f.toPath()).contains("#EXTINF") }.getOrDefault(false)
         }
         if (indexMedia != null) return indexMedia
         return playlists.firstOrNull { f ->
-            f.length() > 0L && runCatching { f.readText().contains("#EXTINF") }.getOrDefault(false)
+            f.length() > 0L && runCatching { java.nio.file.Files.readString(f.toPath()).contains("#EXTINF") }.getOrDefault(false)
         }
     }
 

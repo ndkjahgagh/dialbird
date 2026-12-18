@@ -51,10 +51,18 @@ internal class PlexAuthAndHomeDelegate(
     private var pinAuthJob: Job? = null
     private val rosterLock = SynchronizedObject()
     private var rosterRequestSession: Long? = null
+    private var rosterJob: Job? = null
+    private var rosterRequestGen: Long = 0L
 
     fun cancelAllJobs() {
         pinAuthJob?.cancel()
         pinAuthJob = null
+        synchronized(rosterLock) {
+            rosterJob?.cancel()
+            rosterJob = null
+            rosterRequestSession = null
+            rosterRequestGen++
+        }
     }
 
     suspend fun onParentAccessRevoked() {
@@ -437,15 +445,21 @@ internal class PlexAuthAndHomeDelegate(
 
     // ---- Plex Home Users & 4-Digit PIN Switching ----
 
-    fun loadHomeUsers() {
+    fun loadHomeUsers(forceRefresh: Boolean = false) {
         if (!ctx.isPlexModuleEnabled()) return
         val sessionGen = ctx.plexSessionGen.get()
         val plexClient = ctx.getOrCreateClient()
-        synchronized(rosterLock) {
-            if (ctx.plexSessionGen.get() != sessionGen || rosterRequestSession == sessionGen) return
+        val acquired: Pair<Long, Job?> = synchronized(rosterLock) {
+            if (ctx.plexSessionGen.get() != sessionGen) return
+            if (!forceRefresh && rosterRequestSession == sessionGen) return
+            val prior = if (forceRefresh) rosterJob else null
+            val gen = ++rosterRequestGen
             rosterRequestSession = sessionGen
+            gen to prior
         }
-        ctx.scope.launch {
+        val (myGen, priorJob) = acquired
+        priorJob?.cancel()
+        val launched = ctx.scope.launch {
             val usersRes = try {
                 withContext(ctx.ioDispatcher) {
                     runSuspendCatching {
@@ -463,7 +477,10 @@ internal class PlexAuthAndHomeDelegate(
                 }
             } finally {
                 synchronized(rosterLock) {
-                    if (rosterRequestSession == sessionGen) rosterRequestSession = null
+                    if (rosterRequestGen == myGen) {
+                        rosterRequestSession = null
+                        rosterJob = null
+                    }
                 }
             }
             if (!ctx.isPlexModuleEnabled() || ctx.plexSessionGen.get() != sessionGen) return@launch
@@ -547,9 +564,16 @@ internal class PlexAuthAndHomeDelegate(
                     }
                 }
             }
-        }.invokeOnCompletion {
+        }
+        synchronized(rosterLock) {
+            if (rosterRequestGen == myGen) rosterJob = launched
+        }
+        launched.invokeOnCompletion {
             synchronized(rosterLock) {
-                if (rosterRequestSession == sessionGen) rosterRequestSession = null
+                if (rosterRequestGen == myGen) {
+                    rosterRequestSession = null
+                    rosterJob = null
+                }
             }
         }
     }

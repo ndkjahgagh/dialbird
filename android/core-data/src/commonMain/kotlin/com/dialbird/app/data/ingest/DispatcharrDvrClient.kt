@@ -246,6 +246,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
 
     companion object {
         private const val MAX_JSON_BYTES: Long = 2L * 1024L * 1024L
+        private const val SERVER_CHANNEL_CACHE_TTL_MS: Long = 3L * 60_000L
         private const val TIMEOUT_MS: Long = 15_000L
         private const val MAX_PAGINATION_PAGES: Int = 200
         private const val JSON_MEDIA_TYPE = "application/json; charset=utf-8"
@@ -351,23 +352,60 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         return DispatcharrDvrPermissionPolicy.parseUserCapability(body)
     }
 
+    private data class CachedServerChannels(
+        val fetchedAtMs: Long,
+        val channels: List<DispatcharrServerChannel>,
+    )
+
+    private val channelCacheLock = kotlinx.atomicfu.locks.SynchronizedObject()
+    private val serverChannelCache = LinkedHashMap<String, CachedServerChannels>(8)
+
+    fun invalidateServerChannelCache(baseUrl: String? = null) {
+        kotlinx.atomicfu.locks.synchronized(channelCacheLock) {
+            if (baseUrl == null) {
+                serverChannelCache.clear()
+            } else {
+                val prefix = baseUrl.trim().trimEnd('/')
+                serverChannelCache.keys.removeAll { it == prefix || it.startsWith("$prefix/") }
+            }
+        }
+    }
+
     suspend fun fetchServerChannels(
         cfg: DispatcharrConfig,
         secrets: SourceSecrets,
         userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
+        forceRefresh: Boolean = false,
         onTokenRefreshed: suspend (String) -> Unit = {},
     ): List<DispatcharrServerChannel> {
+        val nowMs = kotlinx.datetime.Clock.System.now().toEpochMilliseconds()
+        val cacheKey = DispatcharrUrls.channelsApiUrl(cfg)
+        if (!forceRefresh) {
+            val hit = kotlinx.atomicfu.locks.synchronized(channelCacheLock) {
+                serverChannelCache[cacheKey]?.takeIf { nowMs - it.fetchedAtMs < SERVER_CHANNEL_CACHE_TTL_MS }
+            }
+            if (hit != null) return hit.channels
+        }
         val out = ArrayList<DispatcharrServerChannel>()
+        // M67: Request paginated 1000-row pages so large Dispatcharr lineups stay well under MAX_JSON_BYTES (2 MiB).
+        val initialUrl = "${DispatcharrUrls.channelsApiUrl(cfg)}?page=1&page_size=1000"
         fetchPaginatedPages(
             cfg = cfg,
             secrets = secrets,
-            initialUrl = DispatcharrUrls.channelsApiUrl(cfg),
+            initialUrl = initialUrl,
             userAgent = userAgent,
             onTokenRefreshed = onTokenRefreshed,
         ) { body ->
             out.addAll(parseChannels(body))
         }
-        return out
+        val snapshot = out.toList()
+        kotlinx.atomicfu.locks.synchronized(channelCacheLock) {
+            if (serverChannelCache.size >= 8 && cacheKey !in serverChannelCache) {
+                serverChannelCache.remove(serverChannelCache.keys.first())
+            }
+            serverChannelCache[cacheKey] = CachedServerChannels(nowMs, snapshot)
+        }
+        return snapshot
     }
 
     suspend fun fetchRecordingForPlayback(

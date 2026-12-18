@@ -64,6 +64,21 @@ fun interface EspnFetcher {
         enabledLeagues: Set<String>,
     ): EspnFetchSnapshot
 
+    suspend fun fetchMyTeamsAndLeague(
+        myTeams: List<MyTeamConfig>,
+        targetScoreboard: ScoreboardConfig?,
+        allScoreboards: List<ScoreboardConfig>,
+        forceRefresh: Boolean,
+        enabledLeagues: Set<String>,
+        alertOnly: Boolean,
+    ): EspnFetchSnapshot = fetchMyTeamsAndLeague(
+        myTeams = myTeams,
+        targetScoreboard = targetScoreboard,
+        allScoreboards = allScoreboards,
+        forceRefresh = forceRefresh,
+        enabledLeagues = enabledLeagues,
+    )
+
     suspend fun fetchLeagueStandings(
         leagueKey: String,
         leagueLabel: String,
@@ -97,6 +112,22 @@ class LazyEspnFetcher(factory: () -> EspnClient) : EspnFetcher {
         allScoreboards = allScoreboards,
         forceRefresh = forceRefresh,
         enabledLeagues = enabledLeagues,
+    )
+
+    override suspend fun fetchMyTeamsAndLeague(
+        myTeams: List<MyTeamConfig>,
+        targetScoreboard: ScoreboardConfig?,
+        allScoreboards: List<ScoreboardConfig>,
+        forceRefresh: Boolean,
+        enabledLeagues: Set<String>,
+        alertOnly: Boolean,
+    ): EspnFetchSnapshot = espnClient.fetchMyTeamsAndLeague(
+        myTeams = myTeams,
+        targetScoreboard = targetScoreboard,
+        allScoreboards = allScoreboards,
+        forceRefresh = forceRefresh,
+        enabledLeagues = enabledLeagues,
+        alertOnly = alertOnly,
     )
 
     override suspend fun fetchLeagueStandings(
