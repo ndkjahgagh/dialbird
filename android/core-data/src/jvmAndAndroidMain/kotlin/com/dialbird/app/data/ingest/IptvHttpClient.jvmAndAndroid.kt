@@ -548,6 +548,7 @@ actual class IptvHttpClient(
         private val negativeTtlMs: Long = 10 * 60_000L,
         private val maxNegativeEntries: Int = 256,
         private val dohExecutor: ((Request) -> ByteArray?)? = null,
+        private val allowDoh: Boolean = (upstreamDns === Dns.SYSTEM),
     ) : Dns {
         private data class Entry(val addresses: List<InetAddress>, val expiresAtMs: Long)
         private val startNanos = System.nanoTime()
@@ -615,9 +616,10 @@ actual class IptvHttpClient(
         }
 
         private fun shouldUseDoh(cleanHost: String): Boolean =
-            upstreamDns === Dns.SYSTEM &&
+            allowDoh &&
                 PublicDohResolver.isEnabled() &&
-                !PublicDohPolicy.shouldBypassDoh(cleanHost)
+                !PublicDohPolicy.shouldBypassDoh(cleanHost) &&
+                com.dialbird.app.data.net.LanHostAddressPolicy.parsePlexDirectIpBytes(cleanHost) == null
 
         private class DohNameNotFound(host: String) : UnknownHostException(host)
 

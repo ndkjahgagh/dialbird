@@ -701,24 +701,24 @@ internal object MpvSlotSecurity {
         bypassVodDiskCache: Boolean,
     ): Map<String, String> {
         val timeshiftActive = isLive && config.liveTimeshiftSec > 0
-        val vodDiskCache = !isLive && !bypassVodDiskCache
+        val vodBoundedRamCache = !isLive && !bypassVodDiskCache
         val opts = LinkedHashMap<String, String>(8)
         opts["cache"] = "yes"
-        if (timeshiftActive || vodDiskCache) {
-            opts["cache-on-disk"] = "yes"
-            opts["demuxer-cache-dir"] = cacheRootDir.absolutePath
-            opts["cache-dir"] = cacheRootDir.absolutePath
-            if (timeshiftActive) {
-                opts["demuxer-max-bytes"] = "268435456"
-                opts["demuxer-max-back-bytes"] = "134217728"
-                opts["demuxer-readahead-secs"] = config.liveTimeshiftSec.coerceAtLeast(30).toString()
-            } else {
-                opts["demuxer-max-bytes"] = "134217728"
-                opts["demuxer-max-back-bytes"] = "67108864"
-                opts["demuxer-readahead-secs"] = "30"
-            }
+        // M201/M202: Never use mpv's unbounded append-only on-disk cache (which copies whole multi-GB
+        // recordings/replays to temp disk and writes 3.6+ GB/hr during live timeshift). Use bounded RAM buffers.
+        opts["cache-on-disk"] = "no"
+        if (timeshiftActive) {
+            val timeshiftSecs = config.liveTimeshiftSec.coerceAtLeast(30)
+            opts["demuxer-max-bytes"] = "134217728"
+            opts["demuxer-max-back-bytes"] = if (timeshiftSecs >= 120) "201326592" else "67108864"
+            opts["cache-secs"] = timeshiftSecs.toString()
+            opts["demuxer-readahead-secs"] = "30"
+        } else if (vodBoundedRamCache) {
+            opts["demuxer-max-bytes"] = "134217728"
+            opts["demuxer-max-back-bytes"] = "67108864"
+            opts["cache-secs"] = "30"
+            opts["demuxer-readahead-secs"] = "30"
         } else {
-            opts["cache-on-disk"] = "no"
             opts["demuxer-max-bytes"] = config.liveBufferProfile.targetBytes.toString()
             val backBytes = (config.liveBackBufferMs.coerceAtLeast(0) * 1024L).coerceAtMost(64L * 1024L * 1024L)
             opts["demuxer-max-back-bytes"] = backBytes.toString()

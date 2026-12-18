@@ -557,6 +557,7 @@ internal class DesktopAppServices(
                     recordingId = recId.orEmpty(),
                     sharedPrefs = prefs,
                     sharedProxy = rawPlaybackEngine.sharedOrOwnedPlaybackProxy(),
+                    engineConfigProvider = { store.currentEngineConfig() },
                 )
             }
 

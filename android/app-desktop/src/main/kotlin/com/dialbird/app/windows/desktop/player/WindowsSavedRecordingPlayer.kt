@@ -401,6 +401,7 @@ class WindowsSavedRecordingPlayer(
     sharedPrefs: PreferencesStore? = null,
     private val sharedProxy: OriginBoundPlaybackProxy? = null,
     private val allowPrivateLan: Boolean? = null,
+    private val engineConfigProvider: () -> PlayerEngineConfig = { PlayerEngineConfig() },
 ) : PlatformSavedRecordingPlayer {
 
     private val effectivePrefs: PreferencesStore = sharedPrefs ?: prefs ?: WindowsPreferencesStore(paths)
@@ -419,7 +420,9 @@ class WindowsSavedRecordingPlayer(
         engine.hdrWhiteLevelMetadataFlow(SAVED_SLOT_ID)
 
     @Volatile
-    private var activeEngineConfig: PlayerEngineConfig = PlayerEngineConfig()
+    private var activeEngineConfig: PlayerEngineConfig = engineConfigProvider().normalized()
+
+    internal fun currentEngineConfigForTest(): PlayerEngineConfig = activeEngineConfig
 
     private val _state = MutableStateFlow(SavedRecordingPlaybackState())
     override val state: StateFlow<SavedRecordingPlaybackState> = _state.asStateFlow()
@@ -815,6 +818,8 @@ class WindowsSavedRecordingPlayer(
                 activePartGeneration = mySeq
                 start to wantPlay
             }
+            val currentCfg = engineConfigProvider().normalized()
+            activeEngineConfig = currentCfg
             try {
                 slot.open(
                     request = ResolvedPlaybackRequest(
@@ -830,7 +835,7 @@ class WindowsSavedRecordingPlayer(
                         playWhenReady = effectivePlayWhenReady,
                         startPositionMs = effectiveStartPos.takeIf { it > 0L },
                         enableMediaSession = false,
-                        engineConfig = activeEngineConfig,
+                        engineConfig = currentCfg,
                     ),
                 )
                 if (!isActive || released.get() || openSeq != mySeq) {

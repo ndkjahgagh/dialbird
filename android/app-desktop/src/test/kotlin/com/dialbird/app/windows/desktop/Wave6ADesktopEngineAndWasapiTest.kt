@@ -269,8 +269,10 @@ class Wave6ADesktopEngineAndWasapiTest {
                 isLive = true,
                 bypassVodDiskCache = false,
             )
-            assertEquals("yes", timeshiftOpts["cache-on-disk"])
-            assertEquals(tempRoot.absolutePath, timeshiftOpts["demuxer-cache-dir"])
+            assertEquals("no", timeshiftOpts["cache-on-disk"])
+            assertNull(timeshiftOpts["demuxer-cache-dir"])
+            assertEquals("120", timeshiftOpts["cache-secs"])
+            assertEquals("201326592", timeshiftOpts["demuxer-max-back-bytes"])
 
             val vodOpts = LibMpvPlaybackEngine.buildDesktopCacheOptions(
                 cacheRootDir = tempRoot,
@@ -278,8 +280,9 @@ class Wave6ADesktopEngineAndWasapiTest {
                 isLive = false,
                 bypassVodDiskCache = false,
             )
-            assertEquals("yes", vodOpts["cache-on-disk"])
-            assertEquals(tempRoot.absolutePath, vodOpts["demuxer-cache-dir"])
+            assertEquals("no", vodOpts["cache-on-disk"])
+            assertNull(vodOpts["demuxer-cache-dir"])
+            assertEquals("30", vodOpts["cache-secs"])
 
             val liveRamOpts = LibMpvPlaybackEngine.buildDesktopCacheOptions(
                 cacheRootDir = tempRoot,
@@ -426,9 +429,9 @@ class Wave6ADesktopEngineAndWasapiTest {
             // Single text subtitle render: Skia cue overlay list must remain empty (`sub-visibility=yes` uses libass).
             assertTrue("Expected zero duplicate Skia cues when libass/mpv renders subtitles", readyState.cues.isEmpty())
 
-            // Verify disk-backed demuxer-cache-dir was created for slot 0.
+            // M201/M202: Bounded RAM demuxer cache must not create an on-disk mpv cache directory for slot 0.
             val slotCacheDir = File(File(paths.cacheDir, "mpv-cache"), "slot-0")
-            assertTrue("Expected slot disk cache directory to exist", slotCacheDir.isDirectory)
+            assertFalse("Expected no on-disk slot cache directory with bounded RAM cache", slotCacheDir.exists())
 
             // Pause, capture frameNumber, then perform paused seek & frame step -> must emit fresh frameNumber!
             slot.pause()

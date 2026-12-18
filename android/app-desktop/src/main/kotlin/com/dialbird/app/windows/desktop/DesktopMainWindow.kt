@@ -328,24 +328,25 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
 
     LaunchedEffect(isVisible, popOutMultiViewWorkspace, poppedOutTileIndices) {
         if (isVisible) {
-            rawPlaybackEngine.setBackgroundAudioOnly(false)
             store.onHostWindowShownFromTray()
             withContext(Dispatchers.IO) { DesktopTimeZoneRefresher.refresh() }
             periodicSyncScheduler.nudge()
         } else {
             val playbackVisibleElsewhere = popOutMultiViewWorkspace || poppedOutTileIndices.isNotEmpty()
             store.onHostWindowHiddenToTray(playbackVisibleElsewhere = playbackVisibleElsewhere)
-            rawPlaybackEngine.setBackgroundAudioOnly(!playbackVisibleElsewhere)
         }
     }
 
     LaunchedEffect(isVisible, windowState.isMinimized, popOutMultiViewWorkspace, poppedOutTileIndices) {
         val playbackVisibleElsewhere = popOutMultiViewWorkspace || poppedOutTileIndices.isNotEmpty()
+        val effectivelyHidden = !isVisible || windowState.isMinimized
+        // M200: Pause frame rendering/readback when minimized OR hidden to tray (unless a pop-out window is visible).
+        rawPlaybackEngine.setBackgroundAudioOnly(effectivelyHidden && !playbackVisibleElsewhere)
         store.setHostWindowHidden(
-            hidden = !isVisible || windowState.isMinimized,
+            hidden = effectivelyHidden,
             playbackVisibleElsewhere = playbackVisibleElsewhere,
         )
-        if (isVisible && !windowState.isMinimized) {
+        if (!effectivelyHidden) {
             withContext(Dispatchers.IO) { DesktopTimeZoneRefresher.refresh() }
             periodicSyncScheduler.nudge()
         }
@@ -368,26 +369,23 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
     val popOutActive = popOutMultiViewWorkspace || poppedOutTileIndices.isNotEmpty()
     val savedKeepAwakeCount by com.dialbird.app.ui.DesktopKeepAwakeRegistry.activeCount.collectAsState()
     val savedRecordingKeepAwake = savedKeepAwakeCount > 0
-    val displaySleepInhibit by remember {
-        derivedStateOf {
-            DesktopPowerInhibitor.shouldInhibitDesktopSleep(
-                state = uiState,
-                slots = playbackSlots,
-                popOutMultiViewActive = popOutActive,
-                windowVisible = anyWindowVisible,
-                savedRecordingKeepAwake = savedRecordingKeepAwake,
-            )
-        }
+    // VP1-DSK-11 / M212: Key sleep-inhibitor evaluation on live window visibility so minimizing releases display wake.
+    val displaySleepInhibit = remember(uiState, playbackSlots, anyWindowVisible, popOutActive, savedRecordingKeepAwake) {
+        DesktopPowerInhibitor.shouldInhibitDesktopSleep(
+            state = uiState,
+            slots = playbackSlots,
+            popOutMultiViewActive = popOutActive,
+            windowVisible = anyWindowVisible,
+            savedRecordingKeepAwake = savedRecordingKeepAwake,
+        )
     }
-    val systemSleepInhibit by remember {
-        derivedStateOf {
-            DesktopPowerInhibitor.shouldInhibitDesktopSystemSleep(
-                state = uiState,
-                slots = playbackSlots,
-                popOutMultiViewActive = popOutActive,
-                savedRecordingKeepAwake = savedRecordingKeepAwake,
-            )
-        }
+    val systemSleepInhibit = remember(uiState, playbackSlots, popOutActive, savedRecordingKeepAwake) {
+        DesktopPowerInhibitor.shouldInhibitDesktopSystemSleep(
+            state = uiState,
+            slots = playbackSlots,
+            popOutMultiViewActive = popOutActive,
+            savedRecordingKeepAwake = savedRecordingKeepAwake,
+        )
     }
     val latestSleepState by rememberUpdatedState(displaySleepInhibit to systemSleepInhibit)
     LaunchedEffect(powerInhibitor) {

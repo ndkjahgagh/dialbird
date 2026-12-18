@@ -132,9 +132,9 @@ internal object ProxyTrustStore {
         }
     }
 
-    // H43: Match sharedDns 15s negative TTL so a brief offline/wake drop never blocks playback for 10 minutes.
+    // H43 / M225: Match sharedDns 15s negative TTL and honor Public DNS-over-HTTPS for playback hosts.
     internal val guardedDns: IptvHttpClient.CachedIpv4FirstDns =
-        IptvHttpClient.CachedIpv4FirstDns(plexDirectAwareDns, negativeTtlMs = 15_000L)
+        IptvHttpClient.CachedIpv4FirstDns(plexDirectAwareDns, negativeTtlMs = 15_000L, allowDoh = true)
 
     internal val loopbackOnlyDns: Dns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
@@ -186,8 +186,61 @@ internal object ProxyTrustStore {
         chain.proceed(req)
     }
 
-    fun defaultClient(): OkHttpClient = applyTo(OkHttpClient.Builder())
+    /**
+     * M226: Bounded, RFC-matching in-memory [okhttp3.CookieJar] for the desktop playback proxy so
+     * upstream `Set-Cookie` headers from redirects and rewritten HLS/DASH manifests are sent on
+     * subsequent same-origin variant/key/segment requests without leaking cross-origin.
+     */
+    internal class PlaybackProxyCookieJar(
+        private val maxCookies: Int = 256,
+    ) : okhttp3.CookieJar {
+        private data class CookieKey(val name: String, val domain: String, val path: String)
+
+        private val lock = Any()
+        private val store = LinkedHashMap<CookieKey, okhttp3.Cookie>(32)
+
+        override fun saveFromResponse(url: okhttp3.HttpUrl, cookies: List<okhttp3.Cookie>) {
+            if (cookies.isEmpty()) return
+            val now = System.currentTimeMillis()
+            synchronized(lock) {
+                pruneExpiredLocked(now)
+                for (cookie in cookies) {
+                    val key = CookieKey(cookie.name, cookie.domain, cookie.path)
+                    store.remove(key)
+                    if (cookie.expiresAt > now) {
+                        store[key] = cookie
+                    }
+                }
+                while (store.size > maxCookies) {
+                    val oldest = store.keys.firstOrNull() ?: break
+                    store.remove(oldest)
+                }
+            }
+        }
+
+        override fun loadForRequest(url: okhttp3.HttpUrl): List<okhttp3.Cookie> {
+            val now = System.currentTimeMillis()
+            synchronized(lock) {
+                pruneExpiredLocked(now)
+                return store.values.filter { it.matches(url) }
+            }
+        }
+
+        fun clear() {
+            synchronized(lock) { store.clear() }
+        }
+
+        private fun pruneExpiredLocked(nowMs: Long) {
+            val it = store.entries.iterator()
+            while (it.hasNext()) {
+                if (it.next().value.expiresAt <= nowMs) it.remove()
+            }
+        }
+    }
+
+    fun defaultClient(cookieJar: okhttp3.CookieJar = PlaybackProxyCookieJar()): OkHttpClient = applyTo(OkHttpClient.Builder())
         .dns(guardedDns)
+        .cookieJar(cookieJar)
         .addNetworkInterceptor(IptvHttpClient.SocketZoneGuardInterceptor(defaultAllowPrivateLan = false))
         .addNetworkInterceptor(pinnedOriginSocketGuard)
         .followRedirects(false)

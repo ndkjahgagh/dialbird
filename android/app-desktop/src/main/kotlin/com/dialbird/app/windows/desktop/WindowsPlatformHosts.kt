@@ -1037,8 +1037,14 @@ fun createDesktopEspnFetcher(
     delegateFactory: () -> EspnFetcher = { LazyEspnFetcher { EspnClient(httpClient) } },
 ): EspnFetcher {
     val lazyDelegate = lazy(delegateFactory)
-    return EspnFetcher { myTeams, targetScoreboard, allScoreboards, forceRefresh, enabledLeagues ->
-        if (!isSportsModuleEnabled()) {
+    return object : EspnFetcher {
+        override suspend fun fetchMyTeamsAndLeague(
+            myTeams: List<com.dialbird.app.sports.MyTeamConfig>,
+            targetScoreboard: com.dialbird.app.sports.ScoreboardConfig?,
+            allScoreboards: List<com.dialbird.app.sports.ScoreboardConfig>,
+            forceRefresh: Boolean,
+            enabledLeagues: Set<String>,
+        ): EspnFetchSnapshot = if (!isSportsModuleEnabled()) {
             EspnFetchSnapshot(
                 scoreboardEventsByLeague = emptyMap(),
                 teamSchedules = emptyMap(),
@@ -1053,6 +1059,44 @@ fun createDesktopEspnFetcher(
                 allScoreboards = allScoreboards,
                 forceRefresh = forceRefresh,
                 enabledLeagues = enabledLeagues,
+            )
+        }
+
+        override suspend fun fetchLeagueStandings(
+            leagueKey: String,
+            leagueLabel: String,
+            sportPath: String,
+            forceRefresh: Boolean,
+        ): com.dialbird.app.sports.LeagueStandings? = if (!isSportsModuleEnabled()) {
+            null
+        } else {
+            lazyDelegate.value.fetchLeagueStandings(
+                leagueKey = leagueKey,
+                leagueLabel = leagueLabel,
+                sportPath = sportPath,
+                forceRefresh = forceRefresh,
+            )
+        }
+
+        override suspend fun fetchGameBoxScore(
+            gameId: String,
+            espnEventId: String,
+            leagueKey: String,
+            sportPath: String,
+            isLive: Boolean,
+            isCompleted: Boolean,
+            forceRefresh: Boolean,
+        ): com.dialbird.app.sports.GameBoxScore? = if (!isSportsModuleEnabled()) {
+            null
+        } else {
+            lazyDelegate.value.fetchGameBoxScore(
+                gameId = gameId,
+                espnEventId = espnEventId,
+                leagueKey = leagueKey,
+                sportPath = sportPath,
+                isLive = isLive,
+                isCompleted = isCompleted,
+                forceRefresh = forceRefresh,
             )
         }
     }

@@ -39,7 +39,10 @@ class OriginBoundPlaybackProxy(
 ) : Closeable {
 
     private val ownsUpstreamClient: Boolean = providedUpstreamClient == null
-    private val upstreamClient: OkHttpClient = providedUpstreamClient ?: defaultClient()
+    private val proxyCookieJar: ProxyTrustStore.PlaybackProxyCookieJar? =
+        if (providedUpstreamClient == null) ProxyTrustStore.PlaybackProxyCookieJar() else null
+    private val upstreamClient: OkHttpClient = providedUpstreamClient
+        ?: ProxyTrustStore.defaultClient(proxyCookieJar!!)
 
     data class OriginKey(
         val scheme: String,
@@ -1124,6 +1127,7 @@ class OriginBoundPlaybackProxy(
             cancelSessionCalls(sid)
         }
         derivedClients.clear()
+        proxyCookieJar?.clear()
         httpServer.close()
         if (ownsUpstreamClient) {
             runCatching { upstreamClient.dispatcher.executorService.shutdown() }
