@@ -1029,6 +1029,17 @@ class SourceSyncController(
                         throw failure
                     }
                     refreshActiveConfiguredSecrets()
+                    // M25: Invalidate cached IPTV VOD catalog & UI state on source edit.
+                    host.clearVodSourceCache(source.id)
+                    withContext(mainImmediate) {
+                        ui.update { cur ->
+                            if (cur.iptvVod.selectedSourceId == source.id) {
+                                cur.copy(iptvVod = IptvVodUiState())
+                            } else {
+                                cur
+                            }
+                        }
+                    }
                 }
                 }
             }

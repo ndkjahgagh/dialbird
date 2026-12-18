@@ -4,9 +4,13 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import okio.FileSystem
+import okio.Path
 import platform.Foundation.NSDate
 import platform.Foundation.NSDateFormatter
+import platform.Foundation.NSFileManager
+import platform.Foundation.NSFileSystemFreeSize
 import platform.Foundation.NSLocale
+import platform.Foundation.NSNumber
 import platform.Foundation.NSProcessInfo
 import platform.Foundation.NSString
 import platform.Foundation.NSTimeZone
@@ -24,6 +28,23 @@ import kotlin.native.concurrent.ThreadLocal
 internal actual val platformIoDispatcher: CoroutineDispatcher = Dispatchers.IO
 
 internal actual fun platformFileSystem(): FileSystem = FileSystem.SYSTEM
+
+@OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+internal actual fun platformUsableSpaceBytes(path: Path): Long {
+    val fm = NSFileManager.defaultManager
+    var cur: Path? = path
+    while (cur != null && !fm.fileExistsAtPath(cur.toString())) {
+        val parent = cur.parent
+        if (parent == cur) break
+        cur = parent
+    }
+    val existing = cur?.toString() ?: return -1L
+    val attrs = runCatching { fm.attributesOfFileSystemForPath(existing, null) }.getOrNull() ?: return -1L
+    val free = (attrs[NSFileSystemFreeSize] as? NSNumber)?.longLongValue ?: return -1L
+    return if (free >= 0L) free else -1L
+}
+
+internal actual fun platformFreeSpaceReserveBytes(): Long = 1024L * 1024L * 1024L
 
 internal actual fun platformNormalizeNfkd(text: String): String =
     (text as NSString).decomposedStringWithCompatibilityMapping

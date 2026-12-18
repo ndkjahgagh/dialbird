@@ -15,10 +15,14 @@ import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.LanArtworkOriginPolicy
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.platformFileSystem
+import com.dialbird.app.data.platformFreeSpaceReserveBytes
 import com.dialbird.app.data.platformIoDispatcher
+import com.dialbird.app.data.platformUsableSpaceBytes
 import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.vod.ConcurrentDownloadCoordinator
+import com.dialbird.app.vod.HttpRangeTransferEngine
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
+import com.dialbird.app.vod.OfflineSidecarFetcher
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.vod.VodDownloadManager
 import kotlinx.atomicfu.locks.SynchronizedObject
@@ -71,6 +75,12 @@ class PlexTranscodeDownloader(
     private val maxPlaylistWaitMs: Long = DEFAULT_MAX_PLAYLIST_WAIT_MS,
     private val maxTransientPlaylistErrors: Int = DEFAULT_MAX_TRANSIENT_POLL_ERRORS,
     private val sleeper: suspend (Long) -> Unit = { ms -> delay(ms) },
+    private val maxStorageBytesProvider: (() -> Long)? = null,
+    private val usableSpaceBytesProvider: (Path) -> Long = { path ->
+        if (fileSystem === FileSystem.SYSTEM) platformUsableSpaceBytes(path) else -1L
+    },
+    private val freeSpaceReserveBytes: Long = platformFreeSpaceReserveBytes(),
+    private val maxSegmentRetries: Int = DEFAULT_MAX_SEGMENT_RETRIES,
 ) {
     private val lock = SynchronizedObject()
     private val activeJobs = HashMap<String, Job>()
@@ -119,10 +129,33 @@ class PlexTranscodeDownloader(
         }
         val normalizedDir = downloadsDir.normalized()
         // Controlled transcode streams request container=mpegts, so persist as .ts.
-        val targetPath = resolveSafeTargetPath(cleanId, title, "ts")
+        val existing = dao.getById(cleanId)
+        val existingPath = existing?.let {
+            OfflineSidecarFetcher.rebasePathIntoDir(
+                rawPath = it.localPath,
+                normalizedDir = normalizedDir,
+                fileSystem = fileSystem,
+                checkPartSuffix = true,
+            )
+        }
+        val desiredTargetPath = resolveSafeTargetPath(cleanId, title, "ts")
+        // M26: Reuse existing non-completed .ts targetPath on title rename so .part/.ckpt are never orphaned.
+        val targetPath = if (existing != null &&
+            existing.status != VodDownloadEntity.STATUS_COMPLETED &&
+            existingPath != null &&
+            existingPath.parent == normalizedDir &&
+            existingPath.name.endsWith(".ts", ignoreCase = true)
+        ) {
+            existingPath
+        } else {
+            if (existingPath != null && existingPath.parent == normalizedDir && existingPath != desiredTargetPath) {
+                runCatching { fileSystem.delete("${existingPath}.part".toPath(), mustExist = false) }
+                runCatching { fileSystem.delete("${existingPath}.ckpt".toPath(), mustExist = false) }
+            }
+            desiredTargetPath
+        }
         val partPath = "${targetPath}.part".toPath()
         val partSize = if (fileSystem.exists(partPath)) (fileSystem.metadata(partPath).size ?: 0L) else 0L
-        val existing = dao.getById(cleanId)
 
         val incomingEnvelope = OfflineDownloadMetadataCodec.decode(markersJson)
         val resolvedRating = effectiveRating?.trim()?.takeIf { it.isNotEmpty() }
@@ -183,7 +216,7 @@ class PlexTranscodeDownloader(
             posterUrl = safePoster,
             streamRef = existing?.streamRef.orEmpty(),
             localPath = targetPath.toString(),
-            bytesDownloaded = existing?.bytesDownloaded ?: partSize,
+            bytesDownloaded = partSize,
             totalBytes = existing?.totalBytes ?: -1L,
             status = VodDownloadEntity.STATUS_QUEUED,
             errorDetail = "",
@@ -207,7 +240,7 @@ class PlexTranscodeDownloader(
         routeTier: PlexRouteTier = PlexRouteTier.WAN,
         userUuid: String? = null,
         wifiOnly: Boolean = false,
-        maxStorageBytes: Long = defaultMaxStorageBytes,
+        maxStorageBytes: Long = maxStorageBytesProvider?.invoke() ?: defaultMaxStorageBytes,
         selectedAudioStreamId: Long? = null,
         sessionIdentifier: String = "",
         platform: String = PlexClient.PLEX_PLATFORM,
@@ -406,6 +439,31 @@ class PlexTranscodeDownloader(
             }
         }
 
+        val dirKey = normalizedDir.toString()
+        val transferKey = "${normalizedDir}|${cleanId}"
+        val ownPaths = setOf(targetPath, partPath, ckptPath)
+        var cachedQuotaGen = -1L
+        var cachedInactiveDiskBytes = 0L
+        fun currentOtherUsedBytes(forceRefreshDisk: Boolean = false): Long {
+            if (maxStorageBytes <= 0L) return 0L
+            val gen = ConcurrentDownloadCoordinator.quotaDirGeneration(dirKey)
+            if (forceRefreshDisk || gen != cachedQuotaGen) {
+                val snap = ConcurrentDownloadCoordinator.quotaDirSnapshot(dirKey, excludeTransferKey = transferKey)
+                cachedInactiveDiskBytes = OfflineSidecarFetcher.usedStorageBytes(
+                    fileSystem = fileSystem,
+                    normalizedDir = normalizedDir,
+                    excludePaths = snap.allActivePaths + ownPaths,
+                )
+                cachedQuotaGen = snap.generation
+                return cachedInactiveDiskBytes + snap.otherActiveBytes
+            }
+            return cachedInactiveDiskBytes +
+                ConcurrentDownloadCoordinator.otherActiveBytes(dirKey, excludeTransferKey = transferKey)
+        }
+
+        val initialPartBytesForQuota = fileSystem.metadataOrNull(partPath)?.size?.coerceAtLeast(0L) ?: 0L
+        ConcurrentDownloadCoordinator.registerActiveQuotaPaths(dirKey, transferKey, ownPaths, initialPartBytesForQuota)
+
         try {
             val existingCkpt = readCheckpoint(ckptPath)
             val existingPartSize = if (fileSystem.exists(partPath)) {
@@ -414,6 +472,7 @@ class PlexTranscodeDownloader(
                 0L
             }
             currentDownloaded = existingPartSize
+            ConcurrentDownloadCoordinator.updateActiveQuotaBytes(dirKey, transferKey, currentDownloaded)
 
             if (token.isBlank()) {
                 val failed = entry.copy(
@@ -441,12 +500,7 @@ class PlexTranscodeDownloader(
                 return paused
             }
 
-            val otherUsedBytes = if (maxStorageBytes > 0L) {
-                VodDownloadManager.usedStorageBytes(fileSystem, normalizedDir, excludePaths = setOf(targetPath, partPath, ckptPath))
-            } else {
-                0L
-            }
-            if (maxStorageBytes > 0L && otherUsedBytes + existingPartSize >= maxStorageBytes) {
+            if (maxStorageBytes > 0L && currentOtherUsedBytes(forceRefreshDisk = true) + existingPartSize >= maxStorageBytes) {
                 val failed = entry.copy(
                     bytesDownloaded = existingPartSize,
                     status = VodDownloadEntity.STATUS_FAILED,
@@ -455,6 +509,20 @@ class PlexTranscodeDownloader(
                 )
                 withContext(NonCancellable) {
                     dao.upsert(failed)
+                }
+                return failed
+            }
+            // M23: Free-space reserve guard before starting transcode download.
+            val initialFreeBytes = usableSpaceBytesProvider(normalizedDir)
+            if (initialFreeBytes in 0L until freeSpaceReserveBytes) {
+                val failed = entry.copy(
+                    bytesDownloaded = existingPartSize,
+                    status = VodDownloadEntity.STATUS_FAILED,
+                    errorDetail = VodDownloadManager.ERR_INSUFFICIENT_STORAGE,
+                    updatedAtEpochMs = nowMs(),
+                )
+                withContext(NonCancellable) {
+                    runSuspendCatching { dao.upsert(failed) }
                 }
                 return failed
             }
@@ -607,6 +675,62 @@ class PlexTranscodeDownloader(
             var transientErrors = 0
             var pausedForWifi = false
 
+            var pausedForStorage = false
+            var bytesSinceFreeSpaceCheck = 0L
+
+            suspend fun appendSegmentWithRetry(
+                segmentUrl: String,
+                appendOnFirstAttempt: Boolean,
+                startOffset: Long,
+            ): Long {
+                val maxAttempts = maxSegmentRetries.coerceAtLeast(0) + 1
+                var attempt = 0
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    if (isPauseOrCancelRequested(cleanId)) {
+                        throw CancellationException("Transcode download paused or cancelled")
+                    }
+                    val sink = openOrReusePartSink(append = if (attempt == 0) appendOnFirstAttempt else startOffset > 0L)
+                    try {
+                        val after = appendSegmentToPart(
+                            downloadId = cleanId,
+                            segmentUrl = segmentUrl,
+                            serverBaseUrl = cleanBase,
+                            sink = sink,
+                            headers = headers,
+                            allowPrivateLan = allowPrivateLan,
+                            otherUsedBytesProvider = { currentOtherUsedBytes() },
+                            currentDownloaded = startOffset,
+                            maxStorageBytes = maxStorageBytes,
+                            onProgressBytes = { written ->
+                                ConcurrentDownloadCoordinator.updateActiveQuotaBytes(dirKey, transferKey, written)
+                            },
+                        )
+                        ConcurrentDownloadCoordinator.updateActiveQuotaBytes(dirKey, transferKey, after)
+                        return after
+                    } catch (err: IOException) {
+                        val canRetry = attempt + 1 < maxAttempts &&
+                            !isPauseOrCancelRequested(cleanId) &&
+                            !isSecurityBlockError(err) &&
+                            err !is QuotaExceededException &&
+                            !HttpRangeTransferEngine.isOutOfSpaceError(err)
+                        if (!canRetry) throw err
+                        closePartSink()
+                        if (fileSystem.exists(partPath)) {
+                            fileSystem.openReadWrite(partPath).use { handle ->
+                                if (handle.size() > startOffset) {
+                                    handle.resize(startOffset)
+                                }
+                            }
+                        }
+                        ConcurrentDownloadCoordinator.updateActiveQuotaBytes(dirKey, transferKey, startOffset)
+                        val backoffMs = (500L shl attempt).coerceAtMost(2_000L)
+                        attempt++
+                        sleeper(backoffMs)
+                    }
+                }
+            }
+
             while (true) {
                 currentCoroutineContext().ensureActive()
                 if (isPauseOrCancelRequested(cleanId)) break
@@ -619,17 +743,10 @@ class PlexTranscodeDownloader(
                 if (!initWritten && completedCount == 0 && parsedPlaylist.initSegmentUri != null) {
                     currentCoroutineContext().ensureActive()
                     validatePlaylistOrSegmentUrl(parsedPlaylist.initSegmentUri!!, cleanBase, allowPrivateLan)
-                    val sink = openOrReusePartSink(append = false)
-                    currentDownloaded = appendSegmentToPart(
-                        downloadId = cleanId,
+                    currentDownloaded = appendSegmentWithRetry(
                         segmentUrl = parsedPlaylist.initSegmentUri!!,
-                        serverBaseUrl = cleanBase,
-                        sink = sink,
-                        headers = headers,
-                        allowPrivateLan = allowPrivateLan,
-                        otherUsedBytes = otherUsedBytes,
-                        currentDownloaded = 0L,
-                        maxStorageBytes = maxStorageBytes,
+                        appendOnFirstAttempt = false,
+                        startOffset = 0L,
                     )
                     initWritten = true
                     dirtyCheckpoint = true
@@ -643,6 +760,7 @@ class PlexTranscodeDownloader(
                 totalSegments = parsedPlaylist.segmentUris.size
                 if (completedCount > 0 && totalSegments < completedCount) {
                     resetPartAndCheckpoint()
+                    ConcurrentDownloadCoordinator.updateActiveQuotaBytes(dirKey, transferKey, 0L)
                     initWritten = false
                     continue
                 }
@@ -660,24 +778,26 @@ class PlexTranscodeDownloader(
                     val segUrl = parsedPlaylist.segmentUris[segIdx]
                     validatePlaylistOrSegmentUrl(segUrl, cleanBase, allowPrivateLan)
 
-                    val sink = openOrReusePartSink(
-                        append = segIdx > 0 || parsedPlaylist.initSegmentUri != null || currentDownloaded > 0L,
-                    )
-                    currentDownloaded = appendSegmentToPart(
-                        downloadId = cleanId,
+                    val segStartOffset = currentDownloaded
+                    currentDownloaded = appendSegmentWithRetry(
                         segmentUrl = segUrl,
-                        serverBaseUrl = cleanBase,
-                        sink = sink,
-                        headers = headers,
-                        allowPrivateLan = allowPrivateLan,
-                        otherUsedBytes = otherUsedBytes,
-                        currentDownloaded = currentDownloaded,
-                        maxStorageBytes = maxStorageBytes,
+                        appendOnFirstAttempt = segIdx > 0 || parsedPlaylist.initSegmentUri != null || segStartOffset > 0L,
+                        startOffset = segStartOffset,
                     )
+                    bytesSinceFreeSpaceCheck += (currentDownloaded - segStartOffset).coerceAtLeast(0L)
                     completedCount = segIdx + 1
                     downloadedInPass++
                     segmentsSinceCheckpoint++
                     dirtyCheckpoint = true
+
+                    if (bytesSinceFreeSpaceCheck >= FREE_SPACE_RECHECK_BYTES) {
+                        bytesSinceFreeSpaceCheck = 0L
+                        val freeNow = usableSpaceBytesProvider(normalizedDir)
+                        if (freeNow in 0L until freeSpaceReserveBytes) {
+                            pausedForStorage = true
+                            break
+                        }
+                    }
 
                     val now = nowMs()
                     val shouldFlushBatch = segmentsSinceCheckpoint >= CHECKPOINT_BATCH_SEGMENTS ||
@@ -691,7 +811,7 @@ class PlexTranscodeDownloader(
                     }
                 }
 
-                if (pausedForWifi || isPauseOrCancelRequested(cleanId)) break
+                if (pausedForWifi || pausedForStorage || isPauseOrCancelRequested(cleanId)) break
                 if (parsedPlaylist.hasEndList) break
 
                 if (downloadedInPass > 0) {
@@ -767,7 +887,7 @@ class PlexTranscodeDownloader(
                 return cancelled
             }
 
-            if (pausedForWifi || isPauseRequested(cleanId) || !parsedPlaylist.hasEndList || completedCount < parsedPlaylist.segmentUris.size) {
+            if (pausedForWifi || pausedForStorage || isPauseRequested(cleanId) || !parsedPlaylist.hasEndList || completedCount < parsedPlaylist.segmentUris.size) {
                 closePartSink()
                 if (currentDownloaded > 0L && expectedSessionIdentity.isNotEmpty()) {
                     // Server transcode session is torn down in finally, so mark checkpoint stopped
@@ -789,10 +909,14 @@ class PlexTranscodeDownloader(
                     bytesDownloaded = currentDownloaded,
                     totalBytes = entry.totalBytes,
                     status = VodDownloadEntity.STATUS_PAUSED,
-                    errorDetail = if (pausedForWifi) VodDownloadManager.ERR_WIFI_REQUIRED else "",
+                    errorDetail = when {
+                        pausedForStorage -> VodDownloadManager.ERR_INSUFFICIENT_STORAGE
+                        pausedForWifi -> VodDownloadManager.ERR_WIFI_REQUIRED
+                        else -> ""
+                    },
                     updatedAtEpochMs = nowMs(),
                 )
-                dao.upsert(paused)
+                runSuspendCatching { dao.upsert(paused) }
                 return paused
             }
 
@@ -801,12 +925,25 @@ class PlexTranscodeDownloader(
             runCatching { fileSystem.delete(ckptPath, mustExist = false) }
             val finalSize = fileSystem.metadata(targetPath).size ?: currentDownloaded
 
+            // M91: Rebuild or rebase subtitle sidecar URLs onto the active route origin before fetching.
+            val rebasedSidecarsJson = rebaseSubtitleSidecarsForRoute(
+                entry = entry,
+                item = item,
+                config = config,
+                cleanBase = cleanBase,
+                normalizedDir = normalizedDir,
+            )
+            val remainingQuotaForSidecars = if (maxStorageBytes > 0L) {
+                (maxStorageBytes - currentOtherUsedBytes(forceRefreshDisk = true) - finalSize).coerceAtLeast(0L)
+            } else {
+                Long.MAX_VALUE
+            }
             val posterSourceUrl = item.thumb.takeIf { it.isNotBlank() }?.let { thumbPath ->
                 PlexClient.buildImageUrl(cleanBase, thumbPath, token = "")
             }
             val (updatedSidecarsJson, updatedPosterUrl) = VodDownloadManager.downloadPlexSidecarsAndPoster(
                 downloadId = cleanId,
-                entry = entry,
+                entry = entry.copy(subtitleSidecarsJson = rebasedSidecarsJson),
                 downloadsDir = normalizedDir,
                 fileSystem = fileSystem,
                 openStreamFn = { url, ua, hdrs, allowLan ->
@@ -824,6 +961,7 @@ class PlexTranscodeDownloader(
                 allowPrivateLan = allowPrivateLan,
                 posterSourceUrl = posterSourceUrl,
                 trustedOriginUrl = cleanBase,
+                remainingQuotaBytes = remainingQuotaForSidecars,
             )
 
             val done = entry.copy(
@@ -926,6 +1064,19 @@ class PlexTranscodeDownloader(
                     )
                 }
             }
+            if (HttpRangeTransferEngine.isOutOfSpaceError(t)) {
+                val paused = entry.copy(
+                    bytesDownloaded = currentDownloaded,
+                    totalBytes = entry.totalBytes,
+                    status = VodDownloadEntity.STATUS_PAUSED,
+                    errorDetail = VodDownloadManager.ERR_INSUFFICIENT_STORAGE,
+                    updatedAtEpochMs = nowMs(),
+                )
+                withContext(NonCancellable) {
+                    runSuspendCatching { dao.upsert(paused) }
+                }
+                return paused
+            }
             val safeErr = VodDownloadManager.redactDownloadError(
                 t.message ?: t::class.simpleName ?: "Transcode download error",
                 SourceSecrets(),
@@ -940,7 +1091,7 @@ class PlexTranscodeDownloader(
                 updatedAtEpochMs = nowMs(),
             )
             withContext(NonCancellable) {
-                dao.upsert(failed)
+                runSuspendCatching { dao.upsert(failed) }
             }
             return failed
         } finally {
@@ -963,6 +1114,7 @@ class PlexTranscodeDownloader(
                     }
                 }
             } finally {
+                ConcurrentDownloadCoordinator.unregisterActiveQuota(dirKey, transferKey)
                 synchronized(lock) {
                     if (activeJobs[cleanId] === job) {
                         activeJobs.remove(cleanId)
@@ -975,7 +1127,7 @@ class PlexTranscodeDownloader(
         }
     }
 
-    suspend fun pause(downloadId: String) {
+    suspend fun pause(downloadId: String, userInitiated: Boolean = false) {
         val cleanId = VodDownloadManager.sanitizeIdComponent(downloadId)
         val (jobToCancel, responseToClose) = synchronized(lock) {
             pauseRequestedIds.add(cleanId)
@@ -998,10 +1150,63 @@ class PlexTranscodeDownloader(
                 bytesDownloaded = entry.bytesDownloaded,
                 totalBytes = entry.totalBytes,
                 status = VodDownloadEntity.STATUS_PAUSED,
-                errorDetail = "",
+                errorDetail = if (userInitiated) VodDownloadManager.ERR_USER_PAUSED else "",
                 updatedAtEpochMs = nowMs(),
             )
         }
+    }
+
+    /**
+     * M154: Reconcile stale DOWNLOADING/QUEUED transcoded Plex rows left behind by process death.
+     */
+    suspend fun reconcileInterruptedDownloads(): Int = withContext(ioDispatcher) {
+        val normalizedDir = downloadsDir.normalized()
+        var reconciled = 0
+        for (row in dao.getAll()) {
+            if (row.status != VodDownloadEntity.STATUS_DOWNLOADING &&
+                row.status != VodDownloadEntity.STATUS_QUEUED
+            ) {
+                continue
+            }
+            if (row.sourceId != "plex" || row.downloadMode == PlexDownloadMode.ORIGINAL.name) continue
+            val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(row.downloadId) }.getOrNull() ?: continue
+            val key = "${normalizedDir}|${cleanId}"
+            val isLive = synchronized(lock) { activeJobs[cleanId]?.isActive == true } ||
+                ConcurrentDownloadCoordinator.hasActiveTransfer(key)
+            if (isLive) continue
+            ConcurrentDownloadCoordinator.withClaim(key) {
+                val stillLive = synchronized(lock) { activeJobs[cleanId]?.isActive == true } ||
+                    ConcurrentDownloadCoordinator.hasActiveTransfer(key)
+                if (stillLive) return@withClaim
+                val fresh = dao.getById(cleanId) ?: return@withClaim
+                if (fresh.status != VodDownloadEntity.STATUS_DOWNLOADING &&
+                    fresh.status != VodDownloadEntity.STATUS_QUEUED
+                ) {
+                    return@withClaim
+                }
+                val targetPath = OfflineSidecarFetcher.rebasePathIntoDir(
+                    rawPath = fresh.localPath,
+                    normalizedDir = normalizedDir,
+                    fileSystem = fileSystem,
+                    checkPartSuffix = true,
+                )
+                val partBytes = if (targetPath != null && targetPath.parent == normalizedDir) {
+                    fileSystem.metadataOrNull("${targetPath}.part".toPath())?.size?.coerceAtLeast(0L) ?: 0L
+                } else {
+                    0L
+                }
+                dao.updateProgress(
+                    downloadId = cleanId,
+                    bytesDownloaded = partBytes,
+                    totalBytes = fresh.totalBytes,
+                    status = VodDownloadEntity.STATUS_PAUSED,
+                    errorDetail = "",
+                    updatedAtEpochMs = nowMs(),
+                )
+                reconciled++
+            }
+        }
+        reconciled
     }
 
     suspend fun cancel(downloadId: String, deleteRecord: Boolean = false) {
@@ -1061,7 +1266,7 @@ class PlexTranscodeDownloader(
         }
     }
 
-    private fun resolveSafeTargetPath(downloadId: String, title: String, containerExt: String): Path {
+    internal fun resolveSafeTargetPath(downloadId: String, title: String, containerExt: String): Path {
         val safeBase = VodDownloadManager.sanitizeDownloadFileName(downloadId, title, containerExt)
         val normalizedDir = downloadsDir.normalized()
         val candidate = (normalizedDir / safeBase).normalized()
@@ -1229,9 +1434,10 @@ class PlexTranscodeDownloader(
         sink: BufferedSink,
         headers: Map<String, String>,
         allowPrivateLan: Boolean,
-        otherUsedBytes: Long,
+        otherUsedBytesProvider: () -> Long,
         currentDownloaded: Long,
         maxStorageBytes: Long,
+        onProgressBytes: (Long) -> Unit,
     ): Long {
         var totalWritten = currentDownloaded
         openStream(
@@ -1258,7 +1464,7 @@ class PlexTranscodeDownloader(
                 if (resp.code !in 200..299) {
                     throw IOException("Plex transcode segment HTTP ${resp.code}")
                 }
-                if (maxStorageBytes > 0L && resp.contentLength > 0L && otherUsedBytes + totalWritten + resp.contentLength > maxStorageBytes) {
+                if (maxStorageBytes > 0L && resp.contentLength > 0L && otherUsedBytesProvider() + totalWritten + resp.contentLength > maxStorageBytes) {
                     throw QuotaExceededException()
                 }
                 val scratch = Buffer()
@@ -1273,12 +1479,13 @@ class PlexTranscodeDownloader(
                     }
                     if (read < 0L) break
                     if (read > 0L) {
-                        if (maxStorageBytes > 0L && otherUsedBytes + totalWritten + read > maxStorageBytes) {
+                        if (maxStorageBytes > 0L && otherUsedBytesProvider() + totalWritten + read > maxStorageBytes) {
                             scratch.clear()
                             throw QuotaExceededException()
                         }
                         sink.write(scratch, read)
                         totalWritten += read
+                        onProgressBytes(totalWritten)
                     }
                 }
             } finally {
@@ -1543,6 +1750,83 @@ class PlexTranscodeDownloader(
             if ("://" in cleanRef) return ""
             val parsed = baseUrl.toParsedHttpUrlOrNull() ?: return ""
             return parsed.resolve(cleanRef)?.toString().orEmpty()
+        }
+
+        private const val DEFAULT_MAX_SEGMENT_RETRIES = 3
+        private const val FREE_SPACE_RECHECK_BYTES = 64L * 1024L * 1024L
+
+        /**
+         * M91: Rebuild or rebase remote subtitle sidecar URLs onto [cleanBase] so resuming a
+         * transcoded download on a different LAN/WAN route does not drop subtitles.
+         */
+        internal fun rebaseSubtitleSidecarsForRoute(
+            entry: VodDownloadEntity,
+            item: PlexMediaItem,
+            config: PlexConfig,
+            cleanBase: String,
+            normalizedDir: Path? = null,
+        ): String {
+            val existingSidecars = runCatching {
+                plexJson.decodeFromString<List<PlexExternalSubtitle>>(entry.subtitleSidecarsJson.ifBlank { "[]" })
+            }.getOrDefault(emptyList())
+            val localByStreamId = existingSidecars
+                .filter { sub ->
+                    val u = sub.url.trim()
+                    u.isNotEmpty() &&
+                        !u.startsWith("http://", ignoreCase = true) &&
+                        !u.startsWith("https://", ignoreCase = true) &&
+                        (normalizedDir == null || VodDownloadManager.isPathInsideDir(u, normalizedDir))
+                }
+                .associateBy { it.streamId }
+
+            val part = item.primaryPart
+            if (part != null && cleanBase.isNotBlank()) {
+                val streams = part.streams.filter { it.isSubtitle && it.key.isNotBlank() }
+                if (streams.isNotEmpty()) {
+                    val rebuilt = streams.map { st ->
+                        localByStreamId[st.id] ?: PlexExternalSubtitle(
+                            streamId = st.id,
+                            language = st.language,
+                            languageCode = st.languageCode,
+                            displayTitle = st.displayTitle.ifBlank { st.extendedDisplayTitle }
+                                .ifBlank { st.language.ifBlank { st.codec.uppercase() } },
+                            codec = st.codec,
+                            url = PlexClient.buildSubtitleStreamUrl(cleanBase, st.key, token = "", codec = st.codec),
+                            isDefault = st.default,
+                            isForced = st.forced,
+                        )
+                    }
+                    return runCatching { plexJson.encodeToString(rebuilt) }.getOrDefault(entry.subtitleSidecarsJson)
+                }
+            }
+            if (existingSidecars.isEmpty() || cleanBase.isBlank()) return entry.subtitleSidecarsJson
+            val targetOrigin = cleanBase.trim().trimEnd('/')
+            val targetParsed = targetOrigin.toParsedHttpUrlOrNull() ?: return entry.subtitleSidecarsJson
+            val rebased = existingSidecars.map { sub ->
+                val rawUrl = sub.url.trim()
+                if (!rawUrl.startsWith("http://", ignoreCase = true) && !rawUrl.startsWith("https://", ignoreCase = true)) {
+                    sub
+                } else {
+                    val parsed = rawUrl.toParsedHttpUrlOrNull()
+                    val configuredBases = config.lanBaseUrls + config.tailscaleBaseUrls + config.wanBaseUrls
+                    if (parsed != null && configuredBases.any { base -> base.isNotBlank() && isStrictSameOrigin(rawUrl, base) }) {
+                        val pathAndQuery = buildString {
+                            append(parsed.encodedPath.ifBlank { "/" })
+                            parsed.encodedQuery?.takeIf { it.isNotEmpty() }?.let { append('?').append(it) }
+                        }
+                        val originStr = buildString {
+                            append(targetParsed.scheme).append("://").append(targetParsed.host)
+                            val isDefaultPort = (targetParsed.scheme == "http" && targetParsed.port == 80) ||
+                                (targetParsed.scheme == "https" && targetParsed.port == 443)
+                            if (!isDefaultPort) append(':').append(targetParsed.port)
+                        }
+                        sub.copy(url = originStr + pathAndQuery)
+                    } else {
+                        sub
+                    }
+                }
+            }
+            return runCatching { plexJson.encodeToString(rebased) }.getOrDefault(entry.subtitleSidecarsJson)
         }
     }
 }

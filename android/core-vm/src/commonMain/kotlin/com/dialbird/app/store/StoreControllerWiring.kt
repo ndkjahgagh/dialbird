@@ -643,6 +643,43 @@ internal fun DialbirdStore.createVodDownloadController(): VodDownloadController 
         catalogProjection.rawVodDownloads = rows
         catalogProjection.hasLoadedVodDownloads = true
     },
+    iptvResumeRequestResolver = { entry ->
+        val cached = vod.repo?.findCachedItemOrEpisode(
+            sourceId = entry.sourceId,
+            itemKind = entry.itemKind,
+            itemId = entry.itemId,
+            seriesId = entry.seriesId,
+        )
+        if (cached != null) {
+            singlePlayback.mediaPipelines.iptvVodRequest(cached.first, cached.second)
+        } else {
+            val source = dbProvider().playlistSourceDao().getById(entry.sourceId)
+            val secrets = secretStore.getSecrets(entry.sourceId)
+            if (source != null &&
+                source.sourceType != com.dialbird.app.data.db.SourceType.STALKER.name &&
+                entry.streamRef.isNotBlank()
+            ) {
+                val url = StreamUrlResolver.resolveStreamRef(entry.streamRef, secrets, useBackupDns = false)
+                val allowLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(secrets)
+                val safe = if (allowLan) StreamUrlResolver.isSafeHttpUrl(url) else StreamUrlResolver.isPublicNonLanHttpUrl(url)
+                if (safe) {
+                    val globalUa = prefs.getString("default_user_agent").orEmpty().ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
+                    val ua = com.dialbird.app.vod.IptvVodRepository.effectiveUserAgent(source, globalUa)
+                    val headers = LinkedHashMap<String, String>(StreamUrlResolver.safeCustomHeadersForUrl(url, secrets))
+                    ResolvedPlaybackRequest(
+                        url = url,
+                        userAgent = ua,
+                        headers = headers,
+                        allowPrivateLan = allowLan,
+                    )
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+        }
+    },
 )
 
 

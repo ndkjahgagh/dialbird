@@ -569,6 +569,8 @@ internal fun DialbirdStore.bootstrap_startBackgroundInitialization(skipCustomSee
         if (effectiveModules.effectiveDvr && smbCfg.isConfigured && uiStateHolder.value.smbDvr.enabled) {
             dvr.syncSharedNasDvrLibrary(silent = true)
         }
+        // M154: Reconcile any offline downloads left DOWNLOADING/QUEUED by prior process death.
+        runSuspendCatching { vodDownloadController.reconcileInterruptedDownloadsOnce() }
         if (effectiveModules.plex) {
             plexController.initializeFromStore()
             vodDownloadController.refreshPlexSmartRules(uiStateHolder.value.activeProfile.id)

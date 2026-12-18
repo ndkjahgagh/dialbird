@@ -473,6 +473,10 @@ object ConcurrentDownloadCoordinator {
         }
     }
 
+    internal fun hasActiveTransfer(key: String): Boolean = synchronized(transferLock) {
+        activeTransfers[key]?.activeJob?.isActive == true
+    }
+
     internal fun registerActiveQuotaPaths(
         dirKey: String,
         transferKey: String,

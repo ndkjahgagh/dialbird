@@ -382,6 +382,7 @@ class V340Phase3OfflineDownloadsTest {
                 dao = db.vodDownloadDao(),
                 downloadsDir = downloadsDir.absolutePath.toPath(),
                 plexClient = plexClient,
+                maxSegmentRetries = 0,
             )
             val baseUrl = "https://192-168-0-50.abc.plex.direct:32400"
             val cfg = PlexConfig(

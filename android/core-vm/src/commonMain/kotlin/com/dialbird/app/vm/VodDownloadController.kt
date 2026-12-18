@@ -80,6 +80,7 @@ class VodDownloadController(
     private val filterAccessibleDownloads: (List<VodDownloadEntity>, MainUiState) -> List<VodDownloadEntity> = { rows, _ -> rows },
     private val onRawDownloadsRefreshed: (List<VodDownloadEntity>) -> Unit = {},
     private val strings: Strings = KeyTokenStrings,
+    private val iptvResumeRequestResolver: (suspend (VodDownloadEntity) -> ResolvedPlaybackRequest?)? = null,
 ) : DomainController(parent) {
     private val db: DialbirdDatabase get() = dbProvider()
     private val activeJobs = SynchronizedVmMap<String, Job>()
@@ -87,6 +88,8 @@ class VodDownloadController(
     private val activeSmartEvalTokens = SynchronizedVmMap<Long, Boolean>()
     private val nextSmartEvalToken = VmAtomicLong(0L)
     @Volatile private var smartSyncJob: Job? = null
+    private val reconcileLock = SynchronizedObject()
+    private var interruptedReconciled = false
     private val managerCacheLock = SynchronizedObject()
     private var cachedManagerPair: Pair<String, VodDownloadManager>? = null
     private var cachedTranscoderPair: Pair<String, PlexTranscodeDownloader>? = null
@@ -107,6 +110,7 @@ class VodDownloadController(
                 ioDispatcher = ioDispatcher,
                 isWifiConnected = platform::isWifiConnected,
                 defaultMaxStorageBytes = platform.maxOfflineStorageBytes(),
+                maxStorageBytesProvider = platform::maxOfflineStorageBytes,
             )
             cachedManagerPair = dirPath to created
             created
@@ -125,10 +129,35 @@ class VodDownloadController(
                 ioDispatcher = ioDispatcher,
                 isWifiConnected = platform::isWifiConnected,
                 defaultMaxStorageBytes = platform.maxOfflineStorageBytes(),
+                maxStorageBytesProvider = platform::maxOfflineStorageBytes,
             )
             cachedTranscoderPair = dirPath to created
             created
         }
+    }
+
+    /**
+     * M154: Reconciles any rows left DOWNLOADING/QUEUED by process death once per process lifetime,
+     * before UI actions or Plex smart-sync evaluations inspect them.
+     */
+    suspend fun reconcileInterruptedDownloadsOnce(): Int {
+        val shouldRun = synchronized(reconcileLock) {
+            if (interruptedReconciled) false else {
+                interruptedReconciled = true
+                true
+            }
+        }
+        if (!shouldRun) return 0
+        val count = withContext(ioDispatcher) {
+            var total = 0
+            runSuspendCatching { getOrCreateManager()?.reconcileInterruptedDownloads() ?: 0 }.onSuccess { total += it }
+            runSuspendCatching { getOrCreateTranscodeDownloader()?.reconcileInterruptedDownloads() ?: 0 }.onSuccess { total += it }
+            total
+        }
+        if (count > 0) {
+            refreshDownloadsSnapshotForProfile(ui.value.activeProfile.id)
+        }
+        return count
     }
 
     private fun createSmartDownloadManager(): PlexSmartDownloadManager? {
@@ -385,10 +414,20 @@ class VodDownloadController(
                     manager = manager,
                     row = enqueued,
                     onLimitReached = { pauseForCapacityLimit(enqueued) },
-                    block = { manager.download(enqueued.downloadId, resolvedRequest) },
+                    block = {
+                        manager.download(
+                            enqueued.downloadId,
+                            resolvedRequest,
+                            maxStorageBytes = platform.maxOfflineStorageBytes(),
+                        )
+                    },
                 )
             } else {
-                manager.download(enqueued.downloadId, resolvedRequest)
+                manager.download(
+                    enqueued.downloadId,
+                    resolvedRequest,
+                    maxStorageBytes = platform.maxOfflineStorageBytes(),
+                )
             }
             refreshDownloadsSnapshotForProfile(profileId)
             if (done.status == VodDownloadEntity.STATUS_COMPLETED) {
@@ -783,6 +822,7 @@ class VodDownloadController(
         baseUrl: String,
         routeTier: PlexRouteTier = PlexRouteTier.WAN,
     ): PlexSmartDownloadManager.SmartSyncResult {
+        reconcileInterruptedDownloadsOnce()
         if (!config.hasConfiguredBaseUrl(baseUrl) || !canEvaluatePlexSmartRules(ui.value, config)) {
             return PlexSmartDownloadManager.SmartSyncResult()
         }
@@ -941,7 +981,7 @@ class VodDownloadController(
         }
     }
 
-    fun pauseVodDownload(downloadId: String) {
+    fun pauseVodDownload(downloadId: String, userInitiated: Boolean = true) {
         val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(downloadId) }.getOrNull() ?: return
         val initiatingProfile = ui.value.activeProfile.id
         val cached = ui.value.vodDownloads.firstOrNull { it.downloadId == cleanId }
@@ -968,9 +1008,9 @@ class VodDownloadController(
                     existing.downloadMode != PlexDownloadMode.ORIGINAL.name &&
                     transcoder != null
                 ) {
-                    transcoder.pause(cleanId)
+                    transcoder.pause(cleanId, userInitiated = userInitiated)
                 } else {
-                    manager?.pause(cleanId)
+                    manager?.pause(cleanId, userInitiated = userInitiated)
                 }
                 true
             }
@@ -1088,15 +1128,47 @@ class VodDownloadController(
                                 it.wifiOnly
                         }
                     val effectiveWifiOnly = matchedRuleWifiOnly || existing.errorDetail == VodDownloadManager.ERR_WIFI_REQUIRED
+                    val liveMaxBytes = platform.maxOfflineStorageBytes()
                     if (existing.itemKind.startsWith("iptv_")) {
-                        withIptvCapacityLease(
-                            manager = manager,
-                            row = existing,
-                            onLimitReached = { pauseForCapacityLimit(existing) },
-                            block = { manager.resume(cleanId, resolvedRequest, wifiOnly = effectiveWifiOnly) },
-                        )
+                        // M77: Rebuild full IPTV VOD request (UA, Referer, per-entry headers, Stalker portal).
+                        val effectiveReq = resolvedRequest ?: withContext(ioDispatcher) {
+                            runSuspendCatching { iptvResumeRequestResolver?.invoke(existing) }.getOrNull()
+                        }
+                        if (effectiveReq == null && existing.streamRef.isBlank()) {
+                            val msg = "Open the title in On Demand to resume this download"
+                            withContext(ioDispatcher) {
+                                db.vodDownloadDao().updateProgress(
+                                    downloadId = cleanId,
+                                    bytesDownloaded = existing.bytesDownloaded,
+                                    totalBytes = existing.totalBytes,
+                                    status = VodDownloadEntity.STATUS_FAILED,
+                                    errorDetail = msg,
+                                    updatedAtEpochMs = kotlinx.datetime.Clock.System.now().toEpochMilliseconds(),
+                                )
+                            }
+                            existing.copy(status = VodDownloadEntity.STATUS_FAILED, errorDetail = msg)
+                        } else {
+                            withIptvCapacityLease(
+                                manager = manager,
+                                row = existing,
+                                onLimitReached = { pauseForCapacityLimit(existing) },
+                                block = {
+                                    manager.resume(
+                                        cleanId,
+                                        effectiveReq,
+                                        wifiOnly = effectiveWifiOnly,
+                                        maxStorageBytes = liveMaxBytes,
+                                    )
+                                },
+                            )
+                        }
                     } else {
-                        manager.resume(cleanId, resolvedRequest, wifiOnly = effectiveWifiOnly)
+                        manager.resume(
+                            cleanId,
+                            resolvedRequest,
+                            wifiOnly = effectiveWifiOnly,
+                            maxStorageBytes = liveMaxBytes,
+                        )
                     }
                 }
                 refreshDownloadsSnapshotForProfile(profileId)
@@ -1231,7 +1303,12 @@ class VodDownloadController(
 
     private fun scrubErrorDetail(raw: String?): String {
         val trimmed = raw?.trim().orEmpty()
-        if (trimmed.isEmpty()) return strings.str(VmStringKey.VOD_DOWNLOAD_FAILED)
+        if (trimmed.isEmpty() || trimmed == VodDownloadManager.ERR_USER_PAUSED) {
+            return strings.str(VmStringKey.VOD_DOWNLOAD_FAILED)
+        }
+        if (trimmed == VodDownloadManager.ERR_INSUFFICIENT_STORAGE) {
+            return "Not enough free storage space for offline download"
+        }
         return PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(trimmed)
             .take(240)
             .ifBlank { strings.str(VmStringKey.VOD_DOWNLOAD_FAILED) }

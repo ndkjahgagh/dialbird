@@ -14,6 +14,17 @@ internal actual val platformIoDispatcher: CoroutineDispatcher = Dispatchers.IO
 
 internal actual fun platformFileSystem(): FileSystem = FileSystem.SYSTEM
 
+internal actual fun platformUsableSpaceBytes(path: okio.Path): Long {
+    var cur: java.io.File? = java.io.File(path.toString())
+    while (cur != null && !cur.exists()) {
+        cur = cur.parentFile
+    }
+    val usable = runCatching { cur?.usableSpace ?: 0L }.getOrDefault(0L)
+    return if (usable > 0L) usable else -1L
+}
+
+internal actual fun platformFreeSpaceReserveBytes(): Long = 512L * 1024L * 1024L
+
 internal actual fun platformNormalizeNfkd(text: String): String =
     Normalizer.normalize(text, Normalizer.Form.NFKD)
 

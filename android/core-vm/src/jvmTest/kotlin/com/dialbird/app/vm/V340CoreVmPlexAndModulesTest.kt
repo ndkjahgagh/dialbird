@@ -315,12 +315,13 @@ class V340CoreVmPlexAndModulesTest {
                     "/download/file.mp4" in urlStr -> "FAKE_MP4_DATA"
                     else -> """{"MediaContainer":{}}"""
                 }
+                val mediaType = if ("/download/file.mp4" in urlStr) "video/mp4" else "application/json"
                 Response.Builder()
                     .request(req)
                     .protocol(Protocol.HTTP_1_1)
                     .code(200)
                     .message("OK")
-                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .body(body.toResponseBody(mediaType.toMediaType()))
                     .build()
             }
             .build()
@@ -1088,12 +1089,13 @@ class V340CoreVmPlexAndModulesTest {
                         }]}}"""
                     else -> """{"MediaContainer":{"size":0}}"""
                 }
+                val mediaType = if ("/download/file.mp4" in urlStr) "video/mp4" else "application/json"
                 Response.Builder()
                     .request(req)
                     .protocol(Protocol.HTTP_1_1)
                     .code(200)
                     .message("OK")
-                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .body(body.toResponseBody(mediaType.toMediaType()))
                     .build()
             }
             .build()

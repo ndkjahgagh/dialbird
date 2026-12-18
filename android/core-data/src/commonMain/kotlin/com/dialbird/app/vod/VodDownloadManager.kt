@@ -17,7 +17,9 @@ import com.dialbird.app.data.ingest.IptvHttpSecurity
 import com.dialbird.app.data.ingest.LanArtworkOriginPolicy
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.platformFileSystem
+import com.dialbird.app.data.platformFreeSpaceReserveBytes
 import com.dialbird.app.data.platformIoDispatcher
+import com.dialbird.app.data.platformUsableSpaceBytes
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.plex.PlexClient
@@ -61,6 +63,11 @@ class VodDownloadManager(
     private val baseRateLimitBackoffMs: Long = DEFAULT_BASE_BACKOFF_MS,
     private val maxRateLimitRetries: Int = DEFAULT_MAX_RATE_LIMIT_RETRIES,
     private val delayFn: suspend (Long) -> Unit = { delay(it) },
+    private val maxStorageBytesProvider: (() -> Long)? = null,
+    private val usableSpaceBytesProvider: (Path) -> Long = { path ->
+        if (fileSystem === FileSystem.SYSTEM) platformUsableSpaceBytes(path) else -1L
+    },
+    private val freeSpaceReserveBytes: Long = platformFreeSpaceReserveBytes(),
 ) {
     private val transferEngine = HttpRangeTransferEngine(
         dao = dao,
@@ -74,6 +81,8 @@ class VodDownloadManager(
         baseRateLimitBackoffMs = baseRateLimitBackoffMs,
         maxRateLimitRetries = maxRateLimitRetries,
         delayFn = delayFn,
+        usableSpaceBytesProvider = usableSpaceBytesProvider,
+        freeSpaceReserveBytes = freeSpaceReserveBytes,
     )
 
     private fun transferKey(cleanId: String): String = "${downloadsDir.normalized()}|$cleanId"
@@ -120,6 +129,7 @@ class VodDownloadManager(
         val key = transferKey(cleanId)
         return ConcurrentDownloadCoordinator.withClaim(key) {
             val existing = dao.getById(cleanId)
+            var reusableExistingPath: Path? = null
             if (existing != null) {
                 val (rebasedExisting, existingPath) = OfflineSidecarFetcher.rebaseEntryIfNeeded(
                     entry = existing,
@@ -130,14 +140,31 @@ class VodDownloadManager(
                     existingPath != null &&
                     existingPath.parent == normalizedDir &&
                     fileSystem.exists(existingPath)
-                if (existingCompletedValid || rebasedExisting.status == VodDownloadEntity.STATUS_DOWNLOADING) {
+                val liveDownloading = rebasedExisting.status == VodDownloadEntity.STATUS_DOWNLOADING &&
+                    ConcurrentDownloadCoordinator.hasActiveTransfer(key)
+                if (existingCompletedValid || liveDownloading) {
                     if (rebasedExisting != existing) {
                         dao.upsert(rebasedExisting)
                     }
                     return@withClaim rebasedExisting
                 }
+                if (existingPath != null && existingPath.parent == normalizedDir) {
+                    reusableExistingPath = existingPath
+                }
             }
-            val targetPath = resolveSafeTargetPath(cleanId, title, containerExt)
+            val desiredTargetPath = resolveSafeTargetPath(cleanId, title, containerExt)
+            val desiredExt = desiredTargetPath.name.substringAfterLast('.', "").lowercase()
+            val existingExt = reusableExistingPath?.name?.substringAfterLast('.', "")?.lowercase().orEmpty()
+            // M26: Reuse existing non-completed targetPath on title rename so .part/.ckpt are never orphaned.
+            val targetPath = if (reusableExistingPath != null && desiredExt == existingExt) {
+                reusableExistingPath
+            } else {
+                if (reusableExistingPath != null && reusableExistingPath != desiredTargetPath) {
+                    runCatching { fileSystem.delete(partPathFor(reusableExistingPath), mustExist = false) }
+                    runCatching { fileSystem.delete(checkpointPathFor(reusableExistingPath), mustExist = false) }
+                }
+                desiredTargetPath
+            }
             val partPath = partPathFor(targetPath)
             val partSize = if (fileSystem.exists(partPath)) (fileSystem.metadata(partPath).size ?: 0L) else 0L
             val safePoster = if (isPathInsideDir(posterUrl, normalizedDir)) {
@@ -186,7 +213,7 @@ class VodDownloadManager(
                 posterUrl = safePoster,
                 streamRef = safeStreamRef,
                 localPath = targetPath.toString(),
-                bytesDownloaded = existing?.bytesDownloaded ?: partSize,
+                bytesDownloaded = partSize,
                 totalBytes = existing?.totalBytes ?: -1L,
                 status = VodDownloadEntity.STATUS_QUEUED,
                 errorDetail = "",
@@ -347,7 +374,7 @@ class VodDownloadManager(
         downloadId: String,
         request: ResolvedPlaybackRequest? = null,
         wifiOnly: Boolean = false,
-        maxStorageBytes: Long = defaultMaxStorageBytes,
+        maxStorageBytes: Long = maxStorageBytesProvider?.invoke() ?: defaultMaxStorageBytes,
         posterDownloadUrl: String? = null,
         posterHeaders: Map<String, String> = emptyMap(),
         posterAllowPrivateLan: Boolean = false,
@@ -410,7 +437,7 @@ class VodDownloadManager(
         return { runCatching { response.close() }; Unit }
     }
 
-    suspend fun pause(downloadId: String) {
+    suspend fun pause(downloadId: String, userInitiated: Boolean = false) {
         val cleanId = sanitizeIdComponent(downloadId)
         val key = transferKey(cleanId)
         val signal = ConcurrentDownloadCoordinator.requestPause(key)
@@ -434,7 +461,7 @@ class VodDownloadManager(
                         bytesDownloaded = entry.bytesDownloaded,
                         totalBytes = entry.totalBytes,
                         status = VodDownloadEntity.STATUS_PAUSED,
-                        errorDetail = "",
+                        errorDetail = if (userInitiated) ERR_USER_PAUSED else "",
                         updatedAtEpochMs = nowMs(),
                     )
                 }
@@ -444,12 +471,62 @@ class VodDownloadManager(
         }
     }
 
+    /**
+     * M154: Reconcile stale DOWNLOADING/QUEUED rows left behind by process death (LMK, crash, force-stop).
+     */
+    suspend fun reconcileInterruptedDownloads(): Int = withContext(ioDispatcher) {
+        val normalizedDir = downloadsDir.normalized()
+        var reconciled = 0
+        for (row in dao.getAll()) {
+            if (row.status != VodDownloadEntity.STATUS_DOWNLOADING &&
+                row.status != VodDownloadEntity.STATUS_QUEUED
+            ) {
+                continue
+            }
+            if (row.sourceId == "plex" && row.downloadMode != PlexDownloadMode.ORIGINAL.name) continue
+            val cleanId = runCatching { sanitizeIdComponent(row.downloadId) }.getOrNull() ?: continue
+            val key = transferKey(cleanId)
+            if (ConcurrentDownloadCoordinator.hasActiveTransfer(key)) continue
+            ConcurrentDownloadCoordinator.withClaim(key) {
+                if (ConcurrentDownloadCoordinator.hasActiveTransfer(key)) return@withClaim
+                val fresh = dao.getById(cleanId) ?: return@withClaim
+                if (fresh.status != VodDownloadEntity.STATUS_DOWNLOADING &&
+                    fresh.status != VodDownloadEntity.STATUS_QUEUED
+                ) {
+                    return@withClaim
+                }
+                val targetPath = OfflineSidecarFetcher.rebasePathIntoDir(
+                    rawPath = fresh.localPath,
+                    normalizedDir = normalizedDir,
+                    fileSystem = fileSystem,
+                    checkPartSuffix = true,
+                )
+                val partBytes = if (targetPath != null && targetPath.parent == normalizedDir) {
+                    fileSystem.metadataOrNull(partPathFor(targetPath))?.size?.coerceAtLeast(0L) ?: 0L
+                } else {
+                    0L
+                }
+                dao.updateProgress(
+                    downloadId = cleanId,
+                    bytesDownloaded = partBytes,
+                    totalBytes = fresh.totalBytes,
+                    status = VodDownloadEntity.STATUS_PAUSED,
+                    errorDetail = "",
+                    updatedAtEpochMs = nowMs(),
+                )
+                reconciled++
+            }
+        }
+        reconciled
+    }
+
     suspend fun resume(
         downloadId: String,
         request: ResolvedPlaybackRequest? = null,
         wifiOnly: Boolean = false,
+        maxStorageBytes: Long = maxStorageBytesProvider?.invoke() ?: defaultMaxStorageBytes,
     ): VodDownloadEntity =
-        download(downloadId, request, wifiOnly = wifiOnly)
+        download(downloadId, request, wifiOnly = wifiOnly, maxStorageBytes = maxStorageBytes)
 
     suspend fun cancel(downloadId: String, deleteRecord: Boolean = false) {
         val cleanId = sanitizeIdComponent(downloadId)
@@ -634,6 +711,8 @@ class VodDownloadManager(
         const val DEFAULT_MAX_RATE_LIMIT_RETRIES = 3
         const val ERR_WIFI_REQUIRED = "Wi-Fi required for offline download"
         const val ERR_QUOTA_EXCEEDED = "Offline download storage quota exceeded"
+        const val ERR_INSUFFICIENT_STORAGE = "INSUFFICIENT_STORAGE"
+        const val ERR_USER_PAUSED = "USER_PAUSED"
 
         @Serializable
         internal data class VodDownloadCheckpoint(

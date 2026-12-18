@@ -107,6 +107,58 @@ class IptvVodRepository(
         StalkerPortal.invalidateSharedSession(sourceId)
     }
 
+    /**
+     * M77: Looks up a cached [VodCatalogItem] (and optional [VodEpisodeItem]) for [sourceId] so
+     * resuming an IPTV VOD download can rebuild the full request (UA, Referer, per-entry headers, Stalker portal).
+     */
+    fun findCachedItemOrEpisode(
+        sourceId: String,
+        itemKind: String,
+        itemId: String,
+        seriesId: String?,
+    ): Pair<VodCatalogItem, VodEpisodeItem?>? {
+        val wantEpisode = itemKind.equals("iptv_episode", ignoreCase = true)
+        val prefix = "$sourceId|"
+        synchronized(lock) {
+            if (wantEpisode) {
+                for ((k, detail) in detailCache.entriesSnapshot()) {
+                    if (!k.startsWith(prefix)) continue
+                    val ep = detail.seasons.values.asSequence().flatten().firstOrNull { it.id == itemId } ?: continue
+                    val parentItem = findItemLocked(prefix, seriesId ?: detail.item.id) ?: detail.item
+                    return parentItem to ep
+                }
+                val m3u = cachedM3uCatalog?.takeIf { cachedM3uKey?.sourceId == sourceId }
+                if (m3u != null) {
+                    for ((sId, seasonsMap) in m3u.seriesEpisodesById) {
+                        val ep = seasonsMap.values.asSequence().flatten().firstOrNull { it.id == itemId } ?: continue
+                        val parentItem = m3u.seriesByCategory.values.asSequence().flatten().firstOrNull { it.id == sId }
+                            ?: continue
+                        return parentItem to ep
+                    }
+                }
+                return null
+            }
+            val item = findItemLocked(prefix, itemId)
+            return if (item != null) item to null else null
+        }
+    }
+
+    private fun findItemLocked(prefix: String, itemId: String): VodCatalogItem? {
+        for ((k, detail) in detailCache.entriesSnapshot()) {
+            if (k.startsWith(prefix) && detail.item.id == itemId) return detail.item
+        }
+        for ((k, page) in itemsCache.entriesSnapshot()) {
+            if (!k.startsWith(prefix)) continue
+            page.items.firstOrNull { it.id == itemId }?.let { return it }
+        }
+        val m3u = cachedM3uCatalog?.takeIf { "${cachedM3uKey?.sourceId}|" == prefix }
+        if (m3u != null) {
+            m3u.moviesByCategory.values.asSequence().flatten().firstOrNull { it.id == itemId }?.let { return it }
+            m3u.seriesByCategory.values.asSequence().flatten().firstOrNull { it.id == itemId }?.let { return it }
+        }
+        return null
+    }
+
     suspend fun getCategoriesAsync(
         source: PlaylistSourceEntity,
         secrets: SourceSecrets,
@@ -445,11 +497,11 @@ class IptvVodRepository(
         throw lastError!!
     }
 
-    private fun effectiveUserAgent(source: PlaylistSourceEntity, globalDefault: String): String =
-        StreamUrlResolver.sanitizeHeaderValue(source.userAgent.ifBlank { globalDefault })
-            .ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
-
     companion object {
+        fun effectiveUserAgent(source: PlaylistSourceEntity, globalDefault: String): String =
+            StreamUrlResolver.sanitizeHeaderValue(source.userAgent.ifBlank { globalDefault })
+                .ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
+
         private const val MAX_CATEGORY_CACHE_ENTRIES = 16
         private const val MAX_ITEMS_CACHE_ENTRIES = 4
         private const val MAX_DETAIL_CACHE_ENTRIES = 64

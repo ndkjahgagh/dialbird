@@ -9,6 +9,12 @@ internal expect val platformIoDispatcher: CoroutineDispatcher
 
 internal expect fun platformFileSystem(): FileSystem
 
+/** M23: Returns usable free space in bytes on the volume containing [path], or -1L if unavailable. */
+internal expect fun platformUsableSpaceBytes(path: okio.Path): Long
+
+/** M23: Minimum headroom to preserve on the target volume during offline VOD downloads. */
+internal expect fun platformFreeSpaceReserveBytes(): Long
+
 internal expect fun platformNormalizeNfkd(text: String): String
 
 internal expect fun platformNormalizeNfc(text: String): String

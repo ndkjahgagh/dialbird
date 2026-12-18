@@ -142,6 +142,7 @@ class PlexSmartDownloadManager(
                         seriesRatingKey = rule.seriesRatingKey,
                         serverMachineId = serverMachineId,
                         plexUserUuid = ruleUserUuid,
+                        serverAuthoritative = true,
                     )
                 }
             }
@@ -159,7 +160,8 @@ class PlexSmartDownloadManager(
                 } else {
                     null
                 }
-                outbox?.markedWatched != true
+                // M38: Only pending unsynced offline completions override server viewCount == 0.
+                outbox?.takeIf { it.syncedAtEpochMs == null }?.markedWatched != true
             }
             val keepWindow = unwatched.take(rule.keepNextUnwatchedCount.coerceIn(1, 50))
             val mode = PlexDownloadMode.fromString(rule.downloadMode)
@@ -208,7 +210,11 @@ class PlexSmartDownloadManager(
                 var wifiBreak = false
                 ConcurrentDownloadCoordinator.withClaim("${normalizedDir}|${downloadId}") {
                     val existing = db.vodDownloadDao().getById(downloadId)
-                    if (existing != null && existing.status in ACTIVE_OR_DONE_STATUSES) {
+                    // M73: Respect explicit user-initiated pause so smart sync does not immediately restart it.
+                    val isUserPaused = existing != null &&
+                        existing.status == VodDownloadEntity.STATUS_PAUSED &&
+                        existing.errorDetail == VodDownloadManager.ERR_USER_PAUSED
+                    if ((existing != null && existing.status in ACTIVE_OR_DONE_STATUSES) || isUserPaused) {
                         return@withClaim
                     }
 
@@ -396,6 +402,7 @@ class PlexSmartDownloadManager(
         seriesRatingKey: String? = null,
         serverMachineId: String? = null,
         plexUserUuid: String? = null,
+        serverAuthoritative: Boolean = false,
     ): Int = syncMutex.withLock {
         pruneWatchedAndSyncedInternal(
             profileId = profileId,
@@ -403,6 +410,7 @@ class PlexSmartDownloadManager(
             seriesRatingKey = seriesRatingKey,
             serverMachineId = serverMachineId,
             plexUserUuid = plexUserUuid,
+            serverAuthoritative = serverAuthoritative,
         )
     }
 
@@ -412,6 +420,7 @@ class PlexSmartDownloadManager(
         seriesRatingKey: String? = null,
         serverMachineId: String? = null,
         plexUserUuid: String? = null,
+        serverAuthoritative: Boolean = false,
     ): Int {
         val allRules = if (profileId != null) {
             db.plexDownloadRuleDao().getForProfile(profileId)
@@ -483,7 +492,13 @@ class PlexSmartDownloadManager(
             }
             if (hasPending) continue
 
-            val isWatched = dl.itemId in watchedRatingKeys || exactOutbox?.markedWatched == true
+            // M38: When evaluating against a fresh server episode listing, trust server watchedRatingKeys
+            // rather than historical synced outbox rows (prevents download-then-delete loop on rewatch).
+            val isWatched = if (serverAuthoritative) {
+                dl.itemId in watchedRatingKeys
+            } else {
+                dl.itemId in watchedRatingKeys || exactOutbox?.markedWatched == true
+            }
             if (!isWatched) continue
 
             vodDownloadManager.cancel(dl.downloadId, deleteRecord = true)

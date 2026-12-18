@@ -2137,7 +2137,9 @@ class DialbirdStore(
     ): String = singlePlayback.mediaPipelines.enqueueJellyfinDownload(
         item, streamUrl, authHeaders, allowPrivateLan, posterUrl, containerExt,
     )
-    fun pauseVodDownload(downloadId: String) = vodDownloadController.pauseVodDownload(downloadId)
+    fun pauseVodDownload(downloadId: String) = vodDownloadController.pauseVodDownload(downloadId, userInitiated = true)
+
+    fun pauseVodDownloadForSystem(downloadId: String) = vodDownloadController.pauseVodDownload(downloadId, userInitiated = false)
     fun resumeVodDownload(downloadId: String) = vodDownloadController.resumeVodDownload(downloadId)
     fun deleteVodDownload(downloadId: String) = vodDownloadController.deleteVodDownload(downloadId)
     fun cancelSmartSyncDownloadsForServiceTimeout() = vodDownloadController.cancelSmartSyncForServiceTimeout()

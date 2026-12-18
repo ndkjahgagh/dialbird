@@ -165,14 +165,16 @@ class WindowsRecordingSchedulerTest {
                 RecordingRemoveResult.Removed,
                 scheduler.removeRecording(trimmed1, forceRemoveRowOnly = false),
             )
-            assertNull(db.recordingDao().find("rec_one"))
+            assertTrue(db.recordingDao().getAll().none { it.id == "rec_one" })
+            assertEquals(Recording.DISMISSED, db.recordingDao().find("rec_one")?.status)
             assertFalse(deletedMedia.exists())
 
             val kept = requireNotNull(stored2)
             val keepDir = WindowsRecordingStorage.resolveRecordingDir(kept, paths, prefs).apply { mkdirs() }
             val keptMedia = keepDir.resolve("part.ts").apply { writeText("retain this media") }
             assertEquals(RecordingRemoveResult.Removed, scheduler.removeRecording(kept, forceRemoveRowOnly = true))
-            assertNull(db.recordingDao().find(kept.id))
+            assertTrue(db.recordingDao().getAll().none { it.id == kept.id })
+            assertEquals(Recording.DISMISSED, db.recordingDao().find(kept.id)?.status)
             assertEquals("retain this media", keptMedia.readText())
             assertTrue(deletedTasks.contains("\\Dialbird\\DVR_rec_one"))
         } finally {

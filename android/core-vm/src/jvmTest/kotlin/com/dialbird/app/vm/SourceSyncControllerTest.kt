@@ -927,6 +927,33 @@ class SourceSyncControllerTest {
         }
     }
 
+    @Test
+    fun m25_persistSourceClearsVodCacheAndResetsSelectedSourceUiState() = runTest(dispatcher) {
+        val dir = Files.createTempDirectory("dialbird-m25-test").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
+        try {
+            val e = env(
+                initial = MainUiState(
+                    iptvVod = com.dialbird.app.IptvVodUiState(
+                        selectedSourceId = "src_xt",
+                        categories = listOf(com.dialbird.app.vod.VodCategory(id = "c1", name = "Old Cat", kind = com.dialbird.app.vod.VodKind.MOVIE)),
+                    ),
+                ),
+                database = db,
+            )
+            e.c.persistSource(
+                rawSource = source("src_xt", type = SourceType.XTREAM),
+                secrets = SourceSecrets(xtreamBaseUrl = "https://new-server.example.com", xtreamUsername = "u", xtreamPassword = "p"),
+            )
+            assertTrue(e.host.vodCleared.contains("src_xt"))
+            assertEquals(null, e.ui.value.iptvVod.selectedSourceId)
+            assertTrue(e.ui.value.iptvVod.categories.isEmpty())
+        } finally {
+            db.close()
+            dir.deleteRecursively()
+        }
+    }
+
     private companion object {
         const val NOW_SEC = 1_700_000_000L
     }

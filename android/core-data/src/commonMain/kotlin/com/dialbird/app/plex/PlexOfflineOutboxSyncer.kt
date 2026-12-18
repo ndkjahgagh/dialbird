@@ -40,6 +40,8 @@ object PlexOfflineOutboxSyncer {
         if (targetServerId.isEmpty()) return 0
 
         val dao = db.plexOfflineProgressOutboxDao()
+        // M38: Prune synced historical outbox rows older than 30 days even when no new rows are pending.
+        runSuspendCatching { dao.pruneSyncedOlderThan(nowEpochMs() - 30L * 86_400_000L) }
         val rawPending = runSuspendCatching {
             dao.getPendingForServerMachine(serverMachineId = targetServerId, limit = 200)
         }.getOrDefault(emptyList())

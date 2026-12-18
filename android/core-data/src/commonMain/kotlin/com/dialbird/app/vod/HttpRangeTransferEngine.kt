@@ -1,5 +1,7 @@
 package com.dialbird.app.vod
 
+import com.dialbird.app.data.platformFreeSpaceReserveBytes
+import com.dialbird.app.data.platformUsableSpaceBytes
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
@@ -49,6 +51,10 @@ internal class HttpRangeTransferEngine(
     private val baseRateLimitBackoffMs: Long,
     private val maxRateLimitRetries: Int,
     private val delayFn: suspend (Long) -> Unit,
+    private val usableSpaceBytesProvider: (Path) -> Long = { path ->
+        if (fileSystem === FileSystem.SYSTEM) platformUsableSpaceBytes(path) else -1L
+    },
+    private val freeSpaceReserveBytes: Long = platformFreeSpaceReserveBytes(),
 ) {
     private data class HostThrottleState(
         val semaphore: Semaphore,
@@ -378,12 +384,13 @@ internal class HttpRangeTransferEngine(
 
                                         if (entry.itemKind == VodDownloadManager.CATCHUP) {
                                             CatchupTransfer.checkResponse(resp, currentDownloaded, totalBytes, expectedChunkEndBytes)
-                                        }
-                                        // On HTTP 200 restart (or any non-partial overwrite), discard BOTH stale
-                                        // .part and stale .ckpt for ALL item kinds before writing new state.
-                                        if (!isPartial && effectiveExistingBytes > 0L) {
-                                            runCatching { fileSystem.delete(partPath, mustExist = false) }
-                                            runCatching { fileSystem.delete(ckptPath, mustExist = false) }
+                                        } else {
+                                            // M24: Reject obvious HTML/JSON/HLS error responses before touching any existing .part.
+                                            if (isSuspiciousNonMediaContentType(resp.contentType) &&
+                                                (totalBytes < 0L || totalBytes < NON_MEDIA_CT_MAX_BYTES)
+                                            ) {
+                                                throw IOException("Server returned a non-media response")
+                                            }
                                         }
                                         if (maxStorageBytes > 0L && totalBytes > 0L &&
                                             totalBytes > maxStorageBytes - currentOtherUsedBytes(forceRefreshDisk = true)
@@ -396,6 +403,63 @@ internal class HttpRangeTransferEngine(
                                                 status = VodDownloadEntity.STATUS_FAILED,
                                                 errorDetail = VodDownloadManager.ERR_QUOTA_EXCEEDED,
                                             )
+                                        }
+                                        // M23: Check usable free space + reserve before writing.
+                                        val initialFreeBytes = usableSpaceBytesProvider(normalizedDir)
+                                        if (initialFreeBytes >= 0L) {
+                                            val needed = if (totalBytes > 0L) {
+                                                (totalBytes - currentDownloaded).coerceAtLeast(0L) + freeSpaceReserveBytes
+                                            } else {
+                                                freeSpaceReserveBytes
+                                            }
+                                            if (needed > initialFreeBytes) {
+                                                return@use persistProgress(
+                                                    cleanId = cleanId,
+                                                    fallbackEntry = entry,
+                                                    bytesDownloaded = currentDownloaded,
+                                                    totalBytes = totalBytes,
+                                                    status = VodDownloadEntity.STATUS_FAILED,
+                                                    errorDetail = VodDownloadManager.ERR_INSUFFICIENT_STORAGE,
+                                                )
+                                            }
+                                        }
+
+                                        val scratch = Buffer()
+                                        var pendingFirstRead = -2L
+                                        if (!isPartial && entry.itemKind != VodDownloadManager.CATCHUP) {
+                                            // M24: Sniff the first non-empty chunk BEFORE deleting an existing .part on 200 restart.
+                                            var firstRead: Long
+                                            while (true) {
+                                                currentCoroutineContext().ensureActive()
+                                                if (ConcurrentDownloadCoordinator.isPauseOrCancelRequested(transferKey)) {
+                                                    firstRead = -2L
+                                                    break
+                                                }
+                                                val r = resp.source.read(scratch, CHUNK_BYTES)
+                                                if (r != 0L) {
+                                                    firstRead = r
+                                                    break
+                                                }
+                                            }
+                                            if (firstRead == -1L) {
+                                                throw IOException("Server returned an empty response")
+                                            }
+                                            if (firstRead > 0L) {
+                                                val sniffLen = minOf(scratch.size, 64L).toInt()
+                                                val prefix = scratch.clone().readByteArray(sniffLen.toLong())
+                                                if (isNonMediaPayloadPrefix(prefix, sniffLen)) {
+                                                    scratch.clear()
+                                                    throw IOException("Server returned a non-media response")
+                                                }
+                                                pendingFirstRead = firstRead
+                                            }
+                                        }
+
+                                        // On HTTP 200 restart (or any non-partial overwrite), discard BOTH stale
+                                        // .part and stale .ckpt for ALL item kinds only after first-chunk sniff passes.
+                                        if (!isPartial && effectiveExistingBytes > 0L) {
+                                            runCatching { fileSystem.delete(partPath, mustExist = false) }
+                                            runCatching { fileSystem.delete(ckptPath, mustExist = false) }
                                         }
 
                                         dao.updateProgress(
@@ -425,26 +489,37 @@ internal class HttpRangeTransferEngine(
                                         }
 
                                         val sink = (if (isPartial) fileSystem.appendingSink(partPath) else fileSystem.sink(partPath)).buffer()
-                                        val scratch = Buffer()
                                         var lastReportedBytes = currentDownloaded
                                         var lastReportMs = nowMs()
                                         var completed = false
                                         var quotaExceededDuringWrite = false
                                         var pausedForWifi = false
+                                        var pausedForStorage = false
                                         var midBodyIoError: IOException? = null
                                         val bytesBeforeChunk = currentDownloaded
+                                        var bytesSinceFreeSpaceCheck = 0L
+                                        var bytesSinceLoopMetrics = 0L
+                                        var readsSinceMetrics = 0
+                                        var firstChunkWritten = false
 
                                         try {
                                             while (true) {
                                                 currentCoroutineContext().ensureActive()
                                                 if (ConcurrentDownloadCoordinator.isPauseOrCancelRequested(transferKey)) break
-                                                if (wifiOnly && !isWifiConnected()) {
-                                                    pausedForWifi = true
-                                                    break
+                                                val read = if (pendingFirstRead > 0L) {
+                                                    val r = pendingFirstRead
+                                                    pendingFirstRead = -2L
+                                                    r
+                                                } else {
+                                                    resp.source.read(scratch, CHUNK_BYTES)
                                                 }
-                                                val read = resp.source.read(scratch, CHUNK_BYTES)
                                                 if (read < 0L) {
-                                                    completed = true
+                                                    // P21: Single Wi-Fi check at unknown-length EOF prevents false completion after Wi-Fi drop.
+                                                    if (totalBytes <= 0L && wifiOnly && !isWifiConnected()) {
+                                                        pausedForWifi = true
+                                                    } else {
+                                                        completed = true
+                                                    }
                                                     break
                                                 }
                                                 if (read > 0L) {
@@ -460,31 +535,52 @@ internal class HttpRangeTransferEngine(
                                                     }
                                                     sink.write(scratch, read)
                                                     currentDownloaded += read
-                                                    ConcurrentDownloadCoordinator.updateActiveQuotaBytes(dirKey, transferKey, currentDownloaded)
-                                                    val tNow = nowMs()
-                                                    val elapsedReportMs = tNow - lastReportMs
-                                                    if (elapsedReportMs >= PROGRESS_REPORT_INTERVAL_MS ||
-                                                        (currentDownloaded - lastReportedBytes >= PROGRESS_REPORT_FAST_STEP_BYTES &&
-                                                            elapsedReportMs >= PROGRESS_REPORT_MIN_INTERVAL_MS)
-                                                    ) {
-                                                        sink.flush()
-                                                        lastReportedBytes = currentDownloaded
-                                                        lastReportMs = tNow
-                                                        dao.updateProgress(
-                                                            downloadId = cleanId,
-                                                            bytesDownloaded = currentDownloaded,
-                                                            totalBytes = totalBytes,
-                                                            status = VodDownloadEntity.STATUS_DOWNLOADING,
-                                                            errorDetail = "",
-                                                            updatedAtEpochMs = tNow,
-                                                        )
-                                                        if (wifiOnly && !isWifiConnected()) {
-                                                            pausedForWifi = true
+                                                    bytesSinceFreeSpaceCheck += read
+                                                    bytesSinceLoopMetrics += read
+                                                    readsSinceMetrics++
+                                                    if (bytesSinceFreeSpaceCheck >= FREE_SPACE_RECHECK_BYTES) {
+                                                        bytesSinceFreeSpaceCheck = 0L
+                                                        val freeNow = usableSpaceBytesProvider(normalizedDir)
+                                                        if (freeNow in 0L until freeSpaceReserveBytes) {
+                                                            pausedForStorage = true
                                                             break
+                                                        }
+                                                    }
+                                                    val shouldSampleMetrics = !firstChunkWritten ||
+                                                        bytesSinceLoopMetrics >= CHUNK_BYTES ||
+                                                        readsSinceMetrics >= METRICS_READ_STRIDE ||
+                                                        maxStorageBytes in 1L..SMALL_QUOTA_EAGER_UPDATE_BYTES
+                                                    if (shouldSampleMetrics) {
+                                                        firstChunkWritten = true
+                                                        bytesSinceLoopMetrics = 0L
+                                                        readsSinceMetrics = 0
+                                                        ConcurrentDownloadCoordinator.updateActiveQuotaBytes(dirKey, transferKey, currentDownloaded)
+                                                        val tNow = nowMs()
+                                                        val elapsedReportMs = tNow - lastReportMs
+                                                        if (elapsedReportMs >= PROGRESS_REPORT_INTERVAL_MS ||
+                                                            (currentDownloaded - lastReportedBytes >= PROGRESS_REPORT_FAST_STEP_BYTES &&
+                                                                elapsedReportMs >= PROGRESS_REPORT_MIN_INTERVAL_MS)
+                                                        ) {
+                                                            sink.flush()
+                                                            lastReportedBytes = currentDownloaded
+                                                            lastReportMs = tNow
+                                                            dao.updateProgress(
+                                                                downloadId = cleanId,
+                                                                bytesDownloaded = currentDownloaded,
+                                                                totalBytes = totalBytes,
+                                                                status = VodDownloadEntity.STATUS_DOWNLOADING,
+                                                                errorDetail = "",
+                                                                updatedAtEpochMs = tNow,
+                                                            )
+                                                            if (wifiOnly && !isWifiConnected()) {
+                                                                pausedForWifi = true
+                                                                break
+                                                            }
                                                         }
                                                     }
                                                 }
                                             }
+                                            ConcurrentDownloadCoordinator.updateActiveQuotaBytes(dirKey, transferKey, currentDownloaded)
                                             sink.flush()
                                         } catch (io: IOException) {
                                             runCatching { sink.flush() }
@@ -496,6 +592,18 @@ internal class HttpRangeTransferEngine(
                                         if (midBodyIoError != null &&
                                             !ConcurrentDownloadCoordinator.isPauseOrCancelRequested(transferKey)
                                         ) {
+                                            if (isOutOfSpaceError(midBodyIoError)) {
+                                                return@use withContext(NonCancellable) {
+                                                    persistProgressSafe(
+                                                        cleanId = cleanId,
+                                                        fallbackEntry = entry,
+                                                        bytesDownloaded = currentDownloaded,
+                                                        totalBytes = totalBytes,
+                                                        status = VodDownloadEntity.STATUS_PAUSED,
+                                                        errorDetail = VodDownloadManager.ERR_INSUFFICIENT_STORAGE,
+                                                    )
+                                                }
+                                            }
                                             val canAutoResume = entry.itemKind != VodDownloadManager.CATCHUP &&
                                                 serverProvenRangeSupport &&
                                                 currentDownloaded > 0L
@@ -531,6 +639,19 @@ internal class HttpRangeTransferEngine(
                                                 }
                                             }
                                             throw midBodyIoError
+                                        }
+
+                                        if (pausedForStorage) {
+                                            return@use withContext(NonCancellable) {
+                                                persistProgressSafe(
+                                                    cleanId = cleanId,
+                                                    fallbackEntry = entry,
+                                                    bytesDownloaded = currentDownloaded,
+                                                    totalBytes = totalBytes,
+                                                    status = VodDownloadEntity.STATUS_PAUSED,
+                                                    errorDetail = VodDownloadManager.ERR_INSUFFICIENT_STORAGE,
+                                                )
+                                            }
                                         }
 
                                         if (pausedForWifi) {
@@ -626,6 +747,29 @@ internal class HttpRangeTransferEngine(
                                         ) {
                                             throw IOException("Incomplete catch-up archive")
                                         }
+                                        if (entry.itemKind != VodDownloadManager.CATCHUP) {
+                                            val actualPartBytes = fileSystem.metadataOrNull(partPath)?.size ?: 0L
+                                            if (currentDownloaded <= 0L || actualPartBytes <= 0L) {
+                                                return@use persistProgress(
+                                                    cleanId = cleanId,
+                                                    fallbackEntry = entry,
+                                                    bytesDownloaded = 0L,
+                                                    totalBytes = totalBytes,
+                                                    status = VodDownloadEntity.STATUS_FAILED,
+                                                    errorDetail = "Server returned an empty response",
+                                                )
+                                            }
+                                            if (totalBytes <= 0L && rangeSpec == null && currentDownloaded < MIN_UNKNOWN_LENGTH_MEDIA_BYTES) {
+                                                return@use persistProgress(
+                                                    cleanId = cleanId,
+                                                    fallbackEntry = entry,
+                                                    bytesDownloaded = currentDownloaded,
+                                                    totalBytes = totalBytes,
+                                                    status = VodDownloadEntity.STATUS_FAILED,
+                                                    errorDetail = "Incomplete or empty media response ($currentDownloaded bytes)",
+                                                )
+                                            }
+                                        }
 
                                         promoteCompletedDownload(
                                             cleanId = cleanId,
@@ -697,6 +841,18 @@ internal class HttpRangeTransferEngine(
                         )
                     }
                 }
+                if (isOutOfSpaceError(t)) {
+                    return withContext(NonCancellable) {
+                        persistProgressSafe(
+                            cleanId = cleanId,
+                            fallbackEntry = entry,
+                            bytesDownloaded = currentDownloaded,
+                            totalBytes = totalBytes,
+                            status = VodDownloadEntity.STATUS_PAUSED,
+                            errorDetail = VodDownloadManager.ERR_INSUFFICIENT_STORAGE,
+                        )
+                    }
+                }
                 val extraTokens = LinkedHashSet<String>(preResolutionExtraTokens).apply {
                     addAll(
                         OfflineSidecarFetcher.extractSensitiveTokensFromHeaders(
@@ -712,7 +868,7 @@ internal class HttpRangeTransferEngine(
                     extraTokens = extraTokens,
                 )
                 return withContext(NonCancellable) {
-                    persistProgress(
+                    persistProgressSafe(
                         cleanId = cleanId,
                         fallbackEntry = entry,
                         bytesDownloaded = currentDownloaded,
@@ -823,6 +979,32 @@ internal class HttpRangeTransferEngine(
                 )
             }
         }
+    }
+
+    private suspend fun persistProgressSafe(
+        cleanId: String,
+        fallbackEntry: VodDownloadEntity,
+        bytesDownloaded: Long,
+        totalBytes: Long,
+        status: String,
+        errorDetail: String,
+    ): VodDownloadEntity = runSuspendCatching {
+        persistProgress(
+            cleanId = cleanId,
+            fallbackEntry = fallbackEntry,
+            bytesDownloaded = bytesDownloaded,
+            totalBytes = totalBytes,
+            status = status,
+            errorDetail = errorDetail,
+        )
+    }.getOrElse {
+        fallbackEntry.copy(
+            bytesDownloaded = bytesDownloaded,
+            totalBytes = totalBytes,
+            status = status,
+            errorDetail = errorDetail,
+            updatedAtEpochMs = nowMs(),
+        )
     }
 
     private suspend fun persistProgress(
@@ -1420,6 +1602,66 @@ internal class HttpRangeTransferEngine(
             if (clean.isEmpty()) return null
             val m = CONTENT_RANGE_TOTAL_RE.find(clean) ?: return null
             return m.groupValues.getOrNull(1)?.toLongOrNull()?.takeIf { it >= 0L }
+        }
+
+        private const val FREE_SPACE_RECHECK_BYTES = 64L * 1024L * 1024L
+        private const val NON_MEDIA_CT_MAX_BYTES = 1024L * 1024L
+        internal const val MIN_UNKNOWN_LENGTH_MEDIA_BYTES = 64L * 1024L
+        private const val METRICS_READ_STRIDE = 8
+        private const val SMALL_QUOTA_EAGER_UPDATE_BYTES = 1024L * 1024L
+
+        internal fun isOutOfSpaceError(t: Throwable): Boolean {
+            var cur: Throwable? = t
+            var depth = 0
+            while (cur != null && depth < 8) {
+                val msg = cur.message?.lowercase().orEmpty()
+                if ("enospc" in msg ||
+                    "no space left" in msg ||
+                    "not enough space" in msg ||
+                    "disk full" in msg ||
+                    "sqlite_full" in msg
+                ) {
+                    return true
+                }
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
+
+        internal fun isSuspiciousNonMediaContentType(contentType: String?): Boolean {
+            val ct = contentType?.trim()?.lowercase().orEmpty()
+            if (ct.isEmpty()) return false
+            return "text/html" in ct ||
+                "application/xhtml" in ct ||
+                "application/json" in ct ||
+                "+json" in ct ||
+                "mpegurl" in ct
+        }
+
+        internal fun isNonMediaPayloadPrefix(bytes: ByteArray, length: Int): Boolean {
+            val n = minOf(bytes.size, length)
+            var i = 0
+            if (n >= 3 &&
+                bytes[0] == 0xEF.toByte() &&
+                bytes[1] == 0xBB.toByte() &&
+                bytes[2] == 0xBF.toByte()
+            ) {
+                i = 3
+            }
+            while (i < n && (bytes[i] == ' '.code.toByte() || bytes[i] == '\t'.code.toByte() ||
+                    bytes[i] == '\r'.code.toByte() || bytes[i] == '\n'.code.toByte())
+            ) {
+                i++
+            }
+            if (i >= n) return false
+            val first = bytes[i].toInt() and 0xFF
+            if (first == '<'.code || first == '{'.code || first == '['.code) return true
+            if (first == '#'.code && n - i >= 7) {
+                val hdr = bytes.copyOfRange(i, i + 7).decodeToString()
+                if (hdr.equals("#EXTM3U", ignoreCase = true)) return true
+            }
+            return false
         }
     }
 }

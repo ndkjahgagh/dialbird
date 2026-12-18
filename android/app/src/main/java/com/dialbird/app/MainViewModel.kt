@@ -348,7 +348,7 @@ class MainViewModel(
             .map { it.downloadId }
             .toList()
         for (id in activeIds) {
-            store.pauseVodDownload(id)
+            store.pauseVodDownloadForSystem(id)
         }
         store.cancelSmartSyncDownloadsForServiceTimeout()
     }
