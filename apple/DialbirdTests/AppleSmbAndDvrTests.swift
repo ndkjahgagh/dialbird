@@ -106,7 +106,8 @@ final class AppleSmbAndDvrTests: XCTestCase {
             smbDomain: "",
             smbAllowUnencryptedSmb2Fallback: false,
             smbPathMappings: [],
-            homeSessionLocked: false
+            homeSessionLocked: false,
+            verifiedSingleUnprotectedOwnerUuid: ""
         )
         XCTAssertEqual(
             ApplePlexSmbPathHelper.resolveLanHost(plexConfig: plexCfg, activeBaseUrl: "https://198.51.100.20:32400"),

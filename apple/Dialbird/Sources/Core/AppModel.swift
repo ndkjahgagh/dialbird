@@ -266,12 +266,6 @@ final class AppModel {
         engine.afrScopeProvider = { [weak weakContainerRef] in
             weakContainerRef?.uiState.value.afrScope ?? .all
         }
-        engine.onSlot0PipEnded = { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.isAppBackgrounded else { return }
-                self.container.onPictureInPictureStoppedWhileBackgrounded()
-            }
-        }
         downloadManager.setMaxOfflineStorageBytesProvider { [weak weakContainerRef] in
             weakContainerRef?.maxOfflineStorageBytes ?? 0
         }
@@ -285,6 +279,12 @@ final class AppModel {
         let initialTag = builtContainer.uiState.value.appLanguageTag
         self.lastAppliedLanguageTag = initialTag
         strings.setLanguageTag(initialTag)
+        engine.onSlot0PipEnded = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isAppBackgrounded else { return }
+                self.container.onPictureInPictureStoppedWhileBackgrounded()
+            }
+        }
         companion.setOnPairingChanged { [weak self] in
             Task { @MainActor [weak self] in
                 self?.companionPairingRevision &+= 1

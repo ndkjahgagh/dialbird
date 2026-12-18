@@ -318,7 +318,8 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
             smbDomain: "WORKGROUP",
             smbAllowUnencryptedSmb2Fallback: true,
             smbPathMappings: [mapping],
-            homeSessionLocked: false
+            homeSessionLocked: false,
+            verifiedSingleUnprotectedOwnerUuid: ""
         )
 
         secretStore.setPlexConfig(config: cfg)
@@ -374,7 +375,8 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
             smbDomain: "",
             smbAllowUnencryptedSmb2Fallback: false,
             smbPathMappings: [],
-            homeSessionLocked: true
+            homeSessionLocked: true,
+            verifiedSingleUnprotectedOwnerUuid: ""
         )
         let encoded = try XCTUnwrap(ApplePlexSecretStore.encodePlexConfig(locked))
         let decoded = try XCTUnwrap(ApplePlexSecretStore.decodePlexConfig(encoded))
