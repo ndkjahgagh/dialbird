@@ -410,14 +410,20 @@ class WindowsRecordingScheduler(
 
     override fun stopRecordingService(recordingId: String) {
         ioScope.launch {
-            if (registerWindowsTasks && WindowsTaskScheduler.isValidRecordingId(recordingId)) {
-                runCatching { scheduler.deleteRecordingTask(recordingId) }
-            }
             runSuspendCatching {
                 val dao = dbProvider().recordingDao()
-                val existing = dao.find(recordingId) ?: return@runSuspendCatching
+                val existing = dao.find(recordingId)
+                if (existing == null) {
+                    if (registerWindowsTasks && WindowsTaskScheduler.isValidRecordingId(recordingId)) {
+                        runCatching { scheduler.deleteRecordingTask(recordingId) }
+                    }
+                    return@runSuspendCatching
+                }
                 when (existing.status) {
                     Recording.SCHEDULED -> {
+                        if (registerWindowsTasks && WindowsTaskScheduler.isValidRecordingId(recordingId)) {
+                            runCatching { scheduler.deleteRecordingTask(recordingId) }
+                        }
                         dao.transitionWithCode(
                             id = recordingId,
                             expected = Recording.SCHEDULED,
@@ -427,8 +433,10 @@ class WindowsRecordingScheduler(
                         )
                     }
                     Recording.ACTIVE -> {
-                        if (WindowsRecordingStorage.isRecordingLockHeld(paths, recordingId)) {
-                            // Signal the active dvr-agent capture owner to stop and finalize status/NAS index cleanly.
+                        // M161: Signal STOPPED_BY_USER and wait for the capture worker to release its lock
+                        // BEFORE deleting the OS task (on Linux/macOS, task delete sends SIGTERM).
+                        val hadActiveLock = WindowsRecordingStorage.isRecordingLockHeld(paths, recordingId)
+                        if (hadActiveLock) {
                             dao.transitionWithCode(
                                 id = recordingId,
                                 expected = Recording.ACTIVE,
@@ -436,13 +444,24 @@ class WindowsRecordingScheduler(
                                 detail = "", // UI shows the localized STOPPED_BY_USER text (D-45)
                                 detailCode = RecordingDetailCodes.STOPPED_BY_USER,
                             )
-                        } else {
+                            val deadline = System.currentTimeMillis() + STOP_LOCK_WAIT_MS
+                            while (WindowsRecordingStorage.isRecordingLockHeld(paths, recordingId) &&
+                                System.currentTimeMillis() < deadline
+                            ) {
+                                kotlinx.coroutines.delay(150L)
+                            }
+                        }
+                        if (registerWindowsTasks && WindowsTaskScheduler.isValidRecordingId(recordingId)) {
+                            runCatching { scheduler.deleteRecordingTask(recordingId) }
+                        }
+                        val afterWait = dao.find(recordingId)
+                        if (afterWait != null && afterWait.status == Recording.ACTIVE) {
                             // M42: Finalize open EVENT HLS playlists when GUI takes over stopping an unlocked capture.
-                            for (dir in WindowsRecordingStorage.candidateRecordingDirs(existing, paths, prefs)) {
+                            for (dir in WindowsRecordingStorage.candidateRecordingDirs(afterWait, paths, prefs)) {
                                 runCatching { com.dialbird.app.recording.finalizeOpenHlsPlaylistsInDir(dir) }
                             }
-                            val hasMedia = WindowsRecordingStorage.hasLocalMediaParts(existing, paths, prefs) ||
-                                !existing.smbRelativePath.isNullOrBlank()
+                            val hasMedia = WindowsRecordingStorage.hasLocalMediaParts(afterWait, paths, prefs) ||
+                                !afterWait.smbRelativePath.isNullOrBlank()
                             val nextStatus = if (hasMedia) Recording.PARTIAL else Recording.FAILED
                             dao.transitionWithCode(
                                 id = recordingId,
@@ -451,6 +470,11 @@ class WindowsRecordingScheduler(
                                 detail = "",
                                 detailCode = RecordingDetailCodes.STOPPED_BY_USER,
                             )
+                        }
+                    }
+                    else -> {
+                        if (registerWindowsTasks && WindowsTaskScheduler.isValidRecordingId(recordingId)) {
+                            runCatching { scheduler.deleteRecordingTask(recordingId) }
                         }
                     }
                 }
@@ -664,6 +688,7 @@ class WindowsRecordingScheduler(
     }
 
     companion object {
+        private const val STOP_LOCK_WAIT_MS = 10_000L
         private inline fun rejectUnless(
             condition: Boolean,
             reason: DvrScheduleErrorReason,

@@ -294,7 +294,14 @@ object DvrAgentRunner {
                 }
                 val recId = parsed.recordId.orEmpty()
                 val executor = WindowsDvrExecutor(paths = paths, allowLoopbackStreams = parsed.allowLoopback)
-                val res = runBlocking { executor.executeRecording(recId, showToast = !parsed.noToasts) }
+                val finalizationLatch = CountDownLatch(1)
+                WindowsDvrExecutor.registerRecordFinalizationLatch(finalizationLatch)
+                val res = try {
+                    runBlocking { executor.executeRecording(recId, showToast = !parsed.noToasts) }
+                } finally {
+                    finalizationLatch.countDown()
+                    WindowsDvrExecutor.clearRecordFinalizationLatch(finalizationLatch)
+                }
                 if (!res.success) {
                     System.err.println("DVR recording $recId did not succeed (${res.finalStatus}): ${res.detail}")
                 }

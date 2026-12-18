@@ -139,9 +139,11 @@ class Wave6CDvrAgentHardeningTest {
             assertEquals(2, macCommands.count { it.getOrNull(1) == "bootstrap" })
 
             // Register recovery + create orphan plist, then reconcile.
+            val macScope = schedulerRootDigest(paths)
             assertTrue(macScheduler.registerLogonRecoveryTask().isSuccess)
-            val orphanPlist = File(macAgentsDir, "com.dialbird.dvr.orphan_99.plist").apply { writeText("<plist/>") }
-            loadedLabels.add("com.dialbird.dvr.orphan_99")
+            val orphanLabel = macScheduler.recordingTaskName("orphan_99")
+            val orphanPlist = File(macAgentsDir, "$orphanLabel.plist").apply { writeText("<plist/>") }
+            loadedLabels.add(orphanLabel)
 
             val macReconcile = macScheduler.reconcileRecordingTasksAsync(
                 desiredSchedules = mapOf("rec_mac_1" to start0 + 180_000L),
@@ -149,8 +151,8 @@ class Wave6CDvrAgentHardeningTest {
             assertEquals(listOf("orphan_99"), macReconcile.removedTaskIds)
             assertTrue(macReconcile.failedTaskIds.isEmpty())
             assertFalse("Orphan plist must be removed", orphanPlist.exists())
-            assertTrue("Logon recovery plist must be preserved", File(macAgentsDir, "com.dialbird.dvr.recovery.plist").isFile)
-            assertTrue("Active scheduled plist must remain", File(macAgentsDir, "com.dialbird.dvr.rec_mac_1.plist").isFile)
+            assertTrue("Logon recovery plist must be preserved", File(macAgentsDir, "com.dialbird.dvr.$macScope.recovery.plist").isFile)
+            assertTrue("Active scheduled plist must remain", File(macAgentsDir, "com.dialbird.dvr.$macScope.rec_mac_1.plist").isFile)
 
             // Idempotent delete of already-absent task returns true.
             assertTrue(macScheduler.deleteRecordingTaskAsync("already_absent_id"))
@@ -176,8 +178,14 @@ class Wave6CDvrAgentHardeningTest {
             )
 
             // --- 2. WindowsTaskScheduler parity: idempotent delete, padding update, reconcile, CSV parsing ---
+            val winScope = schedulerRootDigest(paths)
             val winCommands = ArrayList<List<String>>()
-            val winTasks = linkedSetOf("\\Dialbird\\DVR_rec_w1", "\\Dialbird\\DVR_orphan_w2", "\\Dialbird\\DVR_LogonRecovery", "\\Dialbird\\DVR_Test_keep")
+            val winTasks = linkedSetOf(
+                "\\Dialbird\\$winScope\\DVR_rec_w1",
+                "\\Dialbird\\$winScope\\DVR_orphan_w2",
+                "\\Dialbird\\DVR_LogonRecovery",
+                "\\Dialbird\\$winScope\\DVR_Test_keep",
+            )
             val winScheduler = WindowsTaskScheduler(
                 paths = paths,
                 agentExeOverride = fakeAgent,
@@ -223,8 +231,8 @@ class Wave6CDvrAgentHardeningTest {
             val winReconcile = winScheduler.reconcileRecordingTasks(mapOf("rec_w1" to start0 + 120_000L))
             assertEquals(listOf("orphan_w2"), winReconcile.removedTaskIds)
             assertTrue("\\Dialbird\\DVR_LogonRecovery" in winTasks)
-            assertTrue("\\Dialbird\\DVR_Test_keep" in winTasks)
-            assertFalse("\\Dialbird\\DVR_orphan_w2" in winTasks)
+            assertTrue("\\Dialbird\\$winScope\\DVR_Test_keep" in winTasks)
+            assertFalse("\\Dialbird\\$winScope\\DVR_orphan_w2" in winTasks)
 
             // --- 3. Bounded process timeout (no readText() deadlock when stdout stays open) ---
             val cp = System.getProperty("java.class.path")

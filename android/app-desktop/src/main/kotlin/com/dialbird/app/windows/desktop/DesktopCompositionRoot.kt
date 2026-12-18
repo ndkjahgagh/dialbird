@@ -41,6 +41,7 @@ import com.dialbird.app.vm.core.TvHomeHook
 import com.dialbird.app.windows.agent.DesktopDvrAgentLauncher
 import com.dialbird.app.windows.agent.DesktopDvrSchedulers
 import com.dialbird.app.windows.agent.WindowsRecordingStorage
+import com.dialbird.app.windows.agent.WindowsTaskScheduler
 import com.dialbird.app.windows.desktop.player.LibMpvNative
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
 import com.dialbird.app.windows.desktop.player.WindowsSavedRecordingPlayer
@@ -314,10 +315,23 @@ internal class DesktopAppServices(
                 }
             }
 
-            // WP-01: Register logon recovery / auto-start DVR daemon only after explicit DVR opt-in.
+            // WP-01 / M174 / M182: Register logon recovery / auto-start DVR daemon only after explicit DVR opt-in.
+            // Packaged MSIX installs rely on AppxManifest windows.startupTask (removed automatically on uninstall).
             if (ModuleGatingPolicy.isDvrExplicitlyEnabledInPrefs(prefs)) {
                 Thread {
-                    runCatching { taskScheduler.registerLogonRecoveryTask() }
+                    if (paths.isPackaged) {
+                        if (taskScheduler is WindowsTaskScheduler) {
+                            taskScheduler.cleanupLegacyLogonRecoveryTasks()
+                        }
+                    } else {
+                        val regRes = runCatching { taskScheduler.registerLogonRecoveryTask() }
+                            .getOrElse { Result.failure(it) }
+                        regRes.onFailure { err ->
+                            System.err.println(
+                                "DialbirdDesktop: failed to register logon recovery task (${err.javaClass.simpleName}): ${err.message}",
+                            )
+                        }
+                    }
                     startDvrDaemonIfNeeded(dvrEnabled = true)
                 }.apply {
                     isDaemon = true
@@ -389,7 +403,19 @@ internal class DesktopAppServices(
                         }
                     } else if (!wasDvrEnabled) {
                         appScope.launch(Dispatchers.IO) {
-                            runCatching { taskScheduler.registerLogonRecoveryTask() }
+                            if (paths.isPackaged) {
+                                if (taskScheduler is WindowsTaskScheduler) {
+                                    taskScheduler.cleanupLegacyLogonRecoveryTasks()
+                                }
+                            } else {
+                                val regRes = runCatching { taskScheduler.registerLogonRecoveryTask() }
+                                    .getOrElse { Result.failure(it) }
+                                regRes.onFailure { err ->
+                                    System.err.println(
+                                        "DialbirdDesktop: failed to register logon recovery task (${err.javaClass.simpleName}): ${err.message}",
+                                    )
+                                }
+                            }
                             runSuspendCatching { storePlatformRef?.reconcileAlarmsAndRecordings() }
                             startDvrDaemonIfNeeded(dvrEnabled = true)
                         }

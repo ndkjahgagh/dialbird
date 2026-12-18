@@ -96,7 +96,7 @@ class WindowsTaskSchedulerTest {
             assertTrue(res.isSuccess)
             val cmd = capturedCmd!!
             assertTrue(cmd.contains("/Create"))
-            assertTrue(cmd.contains("\\Dialbird\\DVR_rec_valid-123"))
+            assertTrue(cmd.contains(scheduler.recordingTaskName("rec_valid-123")))
 
             val xml = capturedXml!!
             assertFalse("Must never wrap commands in cmd.exe /C", xml.contains("cmd.exe", ignoreCase = true))

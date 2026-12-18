@@ -90,7 +90,7 @@ class WindowsRecordingSchedulerTest {
             assertEquals(5, stored1.postPaddingMinutes)
             assertEquals(rec1.startMs, stored1.startMs)
             assertEquals(rec1.endMs, stored1.endMs)
-            assertTrue(createdTasks.contains("\\Dialbird\\DVR_rec_one"))
+            assertTrue(createdTasks.contains(taskScheduler.recordingTaskName("rec_one")))
 
             // Overlapping same-channel recording without trim must be rejected.
             try {
@@ -176,7 +176,7 @@ class WindowsRecordingSchedulerTest {
             assertTrue(db.recordingDao().getAll().none { it.id == kept.id })
             assertEquals(Recording.DISMISSED, db.recordingDao().find(kept.id)?.status)
             assertEquals("retain this media", keptMedia.readText())
-            assertTrue(deletedTasks.contains("\\Dialbird\\DVR_rec_one"))
+            assertTrue(deletedTasks.contains(taskScheduler.recordingTaskName("rec_one")))
         } finally {
             db.close()
             tempDir.deleteRecursively()

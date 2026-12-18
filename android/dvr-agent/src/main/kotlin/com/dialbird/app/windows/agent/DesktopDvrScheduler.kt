@@ -23,6 +23,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal fun logonAgentModeArgument(paths: WindowsPlatformPaths): String =
     if (paths.isPackaged) "--recover" else "--daemon"
 
+/** M40: Canonical lowercase rootDir digest (8 hex chars) isolating per-install OS tasks/units/labels. */
+internal fun schedulerRootDigest(paths: WindowsPlatformPaths): String {
+    val canonical = runCatching { paths.rootDir.canonicalPath }.getOrDefault(paths.rootDir.absolutePath)
+        .lowercase(java.util.Locale.ROOT)
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(canonical.toByteArray(Charsets.UTF_8))
+    return digest.take(4).joinToString("") { "%02x".format(it) }
+}
+
+internal const val PACKAGED_TASK_HORIZON_MS: Long = 48L * 60L * 60L * 1_000L
+
 data class SchedulerReconcileResult(
     val removedTaskIds: List<String> = emptyList(),
     val updatedTaskIds: List<String> = emptyList(),
@@ -107,6 +118,30 @@ interface DesktopDvrScheduler {
     /** Lists recording IDs currently registered in the OS scheduler (excluding logon recovery). */
     fun listScheduledRecordingIds(): Set<String> = emptySet()
 
+    /** P58: Directory where per-recording schedule hashes are persisted to skip unchanged OS task updates. */
+    fun scheduleHashCacheDir(): File? = null
+
+    /** M182: True when running as a packaged MSIX install whose out-of-package tasks should be horizon-bounded. */
+    fun isPackagedInstall(): Boolean = false
+
+    /**
+     * P58: Optional batch install hook (used by [LinuxSystemdScheduler] to write all changed unit
+     * files first and issue a single `daemon-reload` + `enable`). Returns `null` to fall back to
+     * per-task scheduling.
+     */
+    fun scheduleRecordingBatch(
+        tasks: List<ScheduledTaskRequest>,
+        wakeToRun: Boolean,
+        allowLoopback: Boolean,
+    ): Pair<List<String>, List<String>>? = null
+
+    data class ScheduledTaskRequest(
+        val recordingId: String,
+        val startEpochMs: Long,
+        val endEpochMs: Long?,
+        val taskName: String,
+    )
+
     /**
      * Returns true when [recordingId] currently holds an active recording lock or running execution
      * unit and must not be stopped or deleted by orphan reconciliation.
@@ -147,57 +182,136 @@ interface DesktopDvrScheduler {
         val removed = ArrayList<String>()
         val updated = ArrayList<String>()
         val failed = ArrayList<String>()
+        // M182: Bound packaged MSIX WakeToRun tasks to a 48h horizon so uninstall leaves minimal future wakes.
+        val nowMs = System.currentTimeMillis()
+        val effectiveSchedules = if (isPackagedInstall()) {
+            desiredSchedules.filterValues { startMs -> startMs <= nowMs + PACKAGED_TASK_HORIZON_MS }
+        } else {
+            desiredSchedules
+        }
+        val hashFile = scheduleHashCacheDir()?.let { File(it, "schedule-hashes.properties") }
+        val prevHashes = loadScheduleHashes(hashFile)
+        val nextHashes = HashMap<String, String>(prevHashes.size)
+        var hashesDirty = false
 
         for (existingId in existingIds) {
-            if (existingId !in desiredSchedules) {
+            if (existingId !in effectiveSchedules) {
                 if (existingId in activeRecordingIds || isRecordingActiveOrLocked(existingId)) {
                     continue
                 }
                 if (runCatching { deleteOrphanedTrigger(existingId) }.getOrDefault(false)) {
                     removed.add(existingId)
+                    if (prevHashes.containsKey(existingId)) hashesDirty = true
                 } else {
                     failed.add(existingId)
                 }
             }
         }
-        for ((recId, startMs) in desiredSchedules) {
+
+        val toCreate = ArrayList<ScheduledTaskRequest>()
+        for ((recId, startMs) in effectiveSchedules) {
             if (!WindowsTaskScheduler.isValidRecordingId(recId)) {
                 failed.add(recId)
                 continue
             }
-            val taskName = recordingTaskName(recId)
             val endMs = desiredEnds[recId]
-            val res = runCatching {
-                if (endMs != null) {
-                    scheduleRecordingWindowTask(
-                        recordingId = recId,
-                        startEpochMs = startMs,
-                        endEpochMs = endMs,
-                        taskName = taskName,
-                        wakeToRun = wakeToRun,
-                        allowLoopback = allowLoopback,
-                    )
-                } else {
-                    scheduleRecordingTask(
-                        recordingId = recId,
-                        startEpochMs = startMs,
-                        taskName = taskName,
-                        wakeToRun = wakeToRun,
-                        allowLoopback = allowLoopback,
-                    )
-                }
-            }.getOrElse { Result.failure(it) }
-            if (res.isSuccess) {
-                updated.add(recId)
-            } else {
-                failed.add(recId)
+            val taskName = recordingTaskName(recId)
+            val hash = computeScheduleHash(taskName, startMs, endMs, wakeToRun, allowLoopback)
+            // P58: Skip re-registering OS tasks whose schedule/options hash matches and task still exists.
+            if (recId in existingIds && prevHashes[recId] == hash) {
+                nextHashes[recId] = hash
+                continue
             }
+            toCreate.add(ScheduledTaskRequest(recId, startMs, endMs, taskName))
+            nextHashes[recId] = hash
+            hashesDirty = true
+        }
+
+        if (toCreate.isNotEmpty()) {
+            val batchResult = scheduleRecordingBatch(toCreate, wakeToRun, allowLoopback)
+            if (batchResult != null) {
+                updated.addAll(batchResult.first)
+                failed.addAll(batchResult.second)
+                for (failedId in batchResult.second) nextHashes.remove(failedId)
+            } else {
+                for (req in toCreate) {
+                    val res = runCatching {
+                        if (req.endEpochMs != null) {
+                            scheduleRecordingWindowTask(
+                                recordingId = req.recordingId,
+                                startEpochMs = req.startEpochMs,
+                                endEpochMs = req.endEpochMs,
+                                taskName = req.taskName,
+                                wakeToRun = wakeToRun,
+                                allowLoopback = allowLoopback,
+                            )
+                        } else {
+                            scheduleRecordingTask(
+                                recordingId = req.recordingId,
+                                startEpochMs = req.startEpochMs,
+                                taskName = req.taskName,
+                                wakeToRun = wakeToRun,
+                                allowLoopback = allowLoopback,
+                            )
+                        }
+                    }.getOrElse { Result.failure(it) }
+                    if (res.isSuccess) {
+                        updated.add(req.recordingId)
+                    } else {
+                        failed.add(req.recordingId)
+                        nextHashes.remove(req.recordingId)
+                    }
+                }
+            }
+        }
+        if (hashesDirty || prevHashes.keys != nextHashes.keys) {
+            saveScheduleHashes(hashFile, nextHashes)
         }
         return SchedulerReconcileResult(
             removedTaskIds = removed,
             updatedTaskIds = updated,
             failedTaskIds = failed,
         )
+    }
+
+    private fun computeScheduleHash(
+        taskName: String,
+        startMs: Long,
+        endMs: Long?,
+        wakeToRun: Boolean,
+        allowLoopback: Boolean,
+    ): String {
+        val raw = "$taskName|$startMs|${endMs ?: -1L}|$wakeToRun|$allowLoopback"
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return digest.take(8).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun loadScheduleHashes(file: File?): Map<String, String> {
+        if (file == null || !file.isFile) return emptyMap()
+        return runCatching {
+            val map = HashMap<String, String>()
+            file.forEachLine(Charsets.UTF_8) { line ->
+                val idx = line.indexOf('=')
+                if (idx > 0 && idx < line.length - 1) {
+                    map[line.substring(0, idx).trim()] = line.substring(idx + 1).trim()
+                }
+            }
+            map
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun saveScheduleHashes(file: File?, hashes: Map<String, String>) {
+        if (file == null) return
+        runCatching {
+            file.parentFile?.mkdirs()
+            val text = hashes.entries.sortedBy { it.key }.joinToString("\n") { "${it.key}=${it.value}" }
+            DesktopSchedulerProcessRunner.writeBytesAtomic(
+                file.parentFile,
+                file,
+                file.name,
+                text.toByteArray(Charsets.UTF_8),
+            )
+        }
     }
 
     suspend fun scheduleRecordingTaskAsync(

@@ -58,7 +58,9 @@ class CrossOsDvrSchedulerTest {
             )
             assertTrue(res.isSuccess)
             val taskName = res.getOrThrow()
-            assertEquals("dialbird-dvr-DVR_rec_linux-42", taskName)
+            val expectedTask = scheduler.recordingTaskName("rec_linux-42")
+            assertEquals(expectedTask, taskName)
+            assertTrue(taskName.startsWith("dialbird-dvr-${schedulerRootDigest(paths)}-DVR_rec_linux-42"))
 
             val serviceFile = File(unitDir, "$taskName.service")
             val timerFile = File(unitDir, "$taskName.timer")
@@ -89,7 +91,7 @@ class CrossOsDvrSchedulerTest {
 
             val recovRes = scheduler.registerLogonRecoveryTask()
             assertTrue(recovRes.isSuccess)
-            val recovService = File(unitDir, "dialbird-dvr-recovery.service")
+            val recovService = File(unitDir, "${scheduler.logonRecoveryTaskName()}.service")
             assertTrue(recovService.isFile)
             assertTrue(recovService.readText(Charsets.UTF_8).contains("--daemon")) // D-22: unpackaged logon starts the daemon
             assertTrue(recovService.readText(Charsets.UTF_8).contains("Type=simple"))
@@ -179,9 +181,10 @@ class CrossOsDvrSchedulerTest {
             )
             assertTrue(res.isSuccess)
             val label = res.getOrThrow()
-            assertEquals("com.dialbird.dvr.rec_mac-99", label)
+            val expectedLabel = scheduler.recordingTaskName("rec_mac-99")
+            assertEquals(expectedLabel, label)
 
-            val plistFile = File(agentsDir, "com.dialbird.dvr.rec_mac-99.plist")
+            val plistFile = File(agentsDir, "$label.plist")
             assertTrue("Expected plist file written", plistFile.isFile)
             val plistXml = plistFile.readText(Charsets.UTF_8)
 
@@ -199,7 +202,7 @@ class CrossOsDvrSchedulerTest {
             val doc = factory.newDocumentBuilder().parse(InputSource(StringReader(plistXml)))
             val strings = doc.getElementsByTagName("string")
             val stringValues = (0 until strings.length).map { strings.item(it).textContent }
-            assertTrue(stringValues.contains("com.dialbird.dvr.rec_mac-99"))
+            assertTrue(stringValues.contains(label))
             assertTrue(stringValues.contains(fakeAgent.absolutePath))
             assertTrue(stringValues.contains(dataDir.absolutePath))
             assertTrue(stringValues.contains("rec_mac-99"))
@@ -220,8 +223,9 @@ class CrossOsDvrSchedulerTest {
 
             val recovRes = scheduler.registerLogonRecoveryTask()
             assertTrue(recovRes.isSuccess)
-            assertEquals("com.dialbird.dvr.recovery", recovRes.getOrThrow())
-            val recovFile = File(agentsDir, "com.dialbird.dvr.recovery.plist")
+            val expectedRecov = scheduler.logonRecoveryTaskName()
+            assertEquals(expectedRecov, recovRes.getOrThrow())
+            val recovFile = File(agentsDir, "$expectedRecov.plist")
             assertTrue(recovFile.isFile)
             assertTrue(recovFile.readText(Charsets.UTF_8).contains("--daemon")) // D-22: unpackaged logon starts the daemon
 

@@ -136,7 +136,8 @@ class V354DvrAgentHardeningAndOptTest {
             var logsExistedAtBootout = true
 
             val recId = "rec_mac_cleanup_1"
-            val label = "${MacOsLaunchdScheduler.LABEL_PREFIX}.$recId"
+            val scope = schedulerRootDigest(paths)
+            val label = "${MacOsLaunchdScheduler.LABEL_PREFIX}.$scope.$recId"
             val plistFile = File(agentsDir, "$label.plist").apply { writeText("<plist/>") }
             val outLog = File(paths.dvrLogsDir, "$label.out.log").apply { writeText("stdout") }
             val errLog = File(paths.dvrLogsDir, "$label.err.log").apply { writeText("stderr") }
@@ -371,12 +372,13 @@ class V354DvrAgentHardeningAndOptTest {
         val tempDir = Files.createTempDirectory("dialbird-dvr10-").toFile()
         try {
             val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+            val scope = schedulerRootDigest(paths)
             val capturedCmds = ArrayList<List<String>>()
             val scheduler = WindowsTaskScheduler(
                 paths = paths,
                 commandRunner = { cmd ->
                     capturedCmds.add(cmd)
-                    Result.success("\"\\Dialbird\\DVR_rec_42\",\"12/5/2026 10:00:00 AM\",\"Ready\"")
+                    Result.success("\"\\Dialbird\\$scope\\DVR_rec_42\",\"12/5/2026 10:00:00 AM\",\"Ready\"")
                 },
             )
             val ids = scheduler.listScheduledRecordingIds()
@@ -384,7 +386,7 @@ class V354DvrAgentHardeningAndOptTest {
             assertEquals(1, capturedCmds.size)
             val cmd = capturedCmds.single()
             assertTrue("Expected /TN flag in query command: $cmd", "/TN" in cmd)
-            assertEquals("\\Dialbird\\", cmd[cmd.indexOf("/TN") + 1])
+            assertEquals("\\Dialbird\\$scope\\", cmd[cmd.indexOf("/TN") + 1])
             assertTrue("Expected CSV format in query command: $cmd", "CSV" in cmd)
         } finally {
             tempDir.deleteRecursively()
@@ -453,10 +455,11 @@ class V354DvrAgentHardeningAndOptTest {
             assertNull(WindowsRecordingStorage.readCompanionStreamFallback(paths, "rec_old"))
 
             // 3. Stale vs active vs recovery launchd logs
-            val staleOut = File(paths.dvrLogsDir, "${MacOsLaunchdScheduler.LABEL_PREFIX}.rec_old.out.log").apply { writeText("old") }
-            val staleErr = File(paths.dvrLogsDir, "${MacOsLaunchdScheduler.LABEL_PREFIX}.rec_old.err.log").apply { writeText("old") }
-            val activeOut = File(paths.dvrLogsDir, "${MacOsLaunchdScheduler.LABEL_PREFIX}.rec_keep.out.log").apply { writeText("keep") }
-            val recovOut = File(paths.dvrLogsDir, "${MacOsLaunchdScheduler.RECOVERY_LABEL}.out.log").apply { writeText("recov") }
+            val macScope = schedulerRootDigest(paths)
+            val staleOut = File(paths.dvrLogsDir, "${MacOsLaunchdScheduler.LABEL_PREFIX}.$macScope.rec_old.out.log").apply { writeText("old") }
+            val staleErr = File(paths.dvrLogsDir, "${MacOsLaunchdScheduler.LABEL_PREFIX}.$macScope.rec_old.err.log").apply { writeText("old") }
+            val activeOut = File(paths.dvrLogsDir, "${MacOsLaunchdScheduler.LABEL_PREFIX}.$macScope.rec_keep.out.log").apply { writeText("keep") }
+            val recovOut = File(paths.dvrLogsDir, "${MacOsLaunchdScheduler.LABEL_PREFIX}.$macScope.recovery.out.log").apply { writeText("recov") }
             val macScheduler = MacOsLaunchdScheduler(
                 paths = paths,
                 launchAgentsDirOverride = File(tempDir, "LaunchAgents"),

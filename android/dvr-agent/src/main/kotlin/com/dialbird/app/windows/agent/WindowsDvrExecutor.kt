@@ -874,11 +874,16 @@ class WindowsDvrExecutor(
             return when {
                 !hasMedia -> {
                     val code = captureFailure?.detailCode ?: when {
+                        // M161: stoppedByUser takes precedence over daemonShutdownMidWindow so a user Stop
+                        // (SIGTERM on Linux/macOS) is never mislabeled as an interruption.
+                        stoppedByUser || wasCancelled -> RecordingDetailCodes.STOPPED_BY_USER
                         daemonShutdownMidWindow -> RecordingDetailCodes.INTERRUPTED
-                        wasCancelled -> RecordingDetailCodes.STOPPED_BY_USER
                         else -> RecordingDetailCodes.STREAM_ERROR
                     }
                     Triple(Recording.FAILED, code, captureDiagnostic.orEmpty())
+                }
+                stoppedByUser -> {
+                    Triple(Recording.PARTIAL, RecordingDetailCodes.STOPPED_BY_USER, captureDiagnostic ?: captureNote.ifBlank { storageFallback.orEmpty() })
                 }
                 daemonShutdownMidWindow -> {
                     // H02: graceful daemon shutdown while window is open must stay PARTIAL (INTERRUPTED)
@@ -886,9 +891,8 @@ class WindowsDvrExecutor(
                     val code = if (resumed) RecordingDetailCodes.INTERRUPTED_RESUMED else RecordingDetailCodes.INTERRUPTED
                     Triple(Recording.PARTIAL, code, captureDiagnostic ?: storageFallback.orEmpty())
                 }
-                captureError != null || stoppedByUser || captureNote.isNotBlank() -> {
+                captureError != null || captureNote.isNotBlank() -> {
                     val code = when {
-                        stoppedByUser -> RecordingDetailCodes.STOPPED_BY_USER
                         captureFailure != null -> captureFailure.detailCode ?: RecordingDetailCodes.STREAM_ERROR
                         captureNote.isNotBlank() -> RecordingDetailCodes.PARTIAL
                         storageFallback != null -> RecordingDetailCodes.STORAGE_FALLBACK
@@ -1009,12 +1013,34 @@ class WindowsDvrExecutor(
         private val globalLiveCaptures = ConcurrentHashMap<String, LiveCapture>()
         private val globalStopReasons = ConcurrentHashMap<String, CaptureStopReason>()
         private val shutdownHookRegistered = AtomicBoolean(false)
+        @Volatile
+        private var activeRecordFinalizationLatch: java.util.concurrent.CountDownLatch? = null
+
+        /** M161: Registers a finalization latch in `--record` mode so SIGTERM waits briefly for playlist/DB close. */
+        internal fun registerRecordFinalizationLatch(latch: java.util.concurrent.CountDownLatch) {
+            activeRecordFinalizationLatch = latch
+            ensureShutdownHookRegistered()
+        }
+
+        internal fun clearRecordFinalizationLatch(latch: java.util.concurrent.CountDownLatch) {
+            if (activeRecordFinalizationLatch === latch) {
+                activeRecordFinalizationLatch = null
+            }
+        }
 
         private fun ensureShutdownHookRegistered() {
             if (shutdownHookRegistered.compareAndSet(false, true)) {
                 runCatching {
                     Runtime.getRuntime().addShutdownHook(
-                        Thread({ shutdownAllActiveCaptures() }, "dialbird-dvr-process-cleanup"),
+                        Thread(
+                            {
+                                shutdownAllActiveCaptures()
+                                runCatching {
+                                    activeRecordFinalizationLatch?.await(5_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                                }
+                            },
+                            "dialbird-dvr-process-cleanup",
+                        ),
                     )
                 }
             }

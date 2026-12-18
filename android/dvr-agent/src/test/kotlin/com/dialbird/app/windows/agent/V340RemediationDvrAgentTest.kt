@@ -627,11 +627,12 @@ class V340RemediationDvrAgentTest {
             parentFile.mkdirs()
             writeText("stub")
         }
+        val scope = schedulerRootDigest(paths)
         val winTasks = linkedSetOf(
-            "\\Dialbird\\DVR_rec_future",
-            "\\Dialbird\\DVR_rec_missed",
-            "\\Dialbird\\DVR_orphan_1",
-            "\\Dialbird\\DVR_orphan_2",
+            "\\Dialbird\\$scope\\DVR_rec_future",
+            "\\Dialbird\\$scope\\DVR_rec_missed",
+            "\\Dialbird\\$scope\\DVR_orphan_1",
+            "\\Dialbird\\$scope\\DVR_orphan_2",
             "\\Dialbird\\DVR_LogonRecovery",
         )
         val commands = CopyOnWriteArrayList<List<String>>()
@@ -728,10 +729,10 @@ class V340RemediationDvrAgentTest {
             assertTrue("No recordings should be immediately due", due.isEmpty())
 
             // Reconcile must remove orphaned and missed tasks while preserving active/future/logon-recovery tasks.
-            assertFalse("\\Dialbird\\DVR_orphan_1" in winTasks)
-            assertFalse("\\Dialbird\\DVR_orphan_2" in winTasks)
-            assertFalse("\\Dialbird\\DVR_rec_missed" in winTasks)
-            assertTrue("\\Dialbird\\DVR_rec_future" in winTasks)
+            assertFalse("\\Dialbird\\$scope\\DVR_orphan_1" in winTasks)
+            assertFalse("\\Dialbird\\$scope\\DVR_orphan_2" in winTasks)
+            assertFalse("\\Dialbird\\$scope\\DVR_rec_missed" in winTasks)
+            assertTrue("\\Dialbird\\$scope\\DVR_rec_future" in winTasks)
             assertTrue("\\Dialbird\\DVR_LogonRecovery" in winTasks)
 
             // Verify reconcileRecordingTasks queried CSV task list via schtasks.

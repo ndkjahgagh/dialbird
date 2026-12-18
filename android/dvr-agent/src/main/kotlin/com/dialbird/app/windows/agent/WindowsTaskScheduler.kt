@@ -31,12 +31,20 @@ class WindowsTaskScheduler(
         val usesMsixAlias: Boolean,
     )
 
+    private val scopeDigest: String
+        get() = schedulerRootDigest(paths)
+
+    override fun scheduleHashCacheDir(): File = paths.dvrLogsDir
+
+    override fun isPackagedInstall(): Boolean = paths.isPackaged
+
     override fun recordingTaskName(recordingId: String, prefix: String): String {
         require(isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
         require(VALID_PREFIX_RE.matches(prefix)) { "Invalid task prefix: $prefix" }
         val normalizedPrefix = prefix.trimEnd('_', '-').lowercase(Locale.ROOT)
         require(normalizedPrefix !in RESERVED_RECORDING_IDS) { "Reserved task prefix: $prefix" }
-        val name = "${taskFolder.trimEnd('\\')}\\$prefix$recordingId"
+        // M40: Scope per-recording task under a root-digest subfolder so multiple installs never delete each other's tasks.
+        val name = "${taskFolder.trimEnd('\\')}\\$scopeDigest\\$prefix$recordingId"
         require(!name.equals(logonRecoveryTaskName(), ignoreCase = true)) {
             "Recording task name cannot collide with recovery task: $name"
         }
@@ -46,12 +54,12 @@ class WindowsTaskScheduler(
     override fun logonRecoveryTaskName(): String {
         // WP-01: Scope recovery task per normalized rootDir so independent portable/custom roots
         // cannot overwrite each other's Windows Task Scheduler logon recovery target.
-        val canonical = runCatching { paths.rootDir.canonicalPath }.getOrDefault(paths.rootDir.absolutePath)
-            .lowercase(Locale.ROOT)
-        val digest = java.security.MessageDigest.getInstance("SHA-256")
-            .digest(canonical.toByteArray(Charsets.UTF_8))
-        val suffix = digest.take(4).joinToString("") { "%02x".format(it) }
-        return "${taskFolder.trimEnd('\\')}\\DVR_LogonRecovery_$suffix"
+        return "${taskFolder.trimEnd('\\')}\\DVR_LogonRecovery_$scopeDigest"
+    }
+
+    /** M182: Removes out-of-package logon recovery tasks left over when running inside MSIX. */
+    fun cleanupLegacyLogonRecoveryTasks() {
+        runCatching { deleteTask(logonRecoveryTaskName()) }
     }
 
     private fun dataDirArgs(): List<String> {
@@ -164,10 +172,19 @@ class WindowsTaskScheduler(
         val boundaryMs = maxOf(startEpochMs, System.currentTimeMillis() + 1_000L)
         val boundaryTime = Instant.ofEpochMilli(boundaryMs).atOffset(ZoneOffset.UTC)
             .format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'"))
+        // M182: Set EndBoundary + DeleteExpiredTaskAfter=PT0S so expired recording tasks clean up automatically.
+        val expireMs = if (endEpochMs != null && endEpochMs > boundaryMs) {
+            endEpochMs + EXPIRED_TASK_GRACE_MS
+        } else {
+            boundaryMs + DEFAULT_TASK_END_WINDOW_MS
+        }
+        val endBoundaryTime = Instant.ofEpochMilli(expireMs).atOffset(ZoneOffset.UTC)
+            .format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'"))
 
         val triggerXml = """
             <TimeTrigger>
               <StartBoundary>${xmlEscape(boundaryTime)}</StartBoundary>
+              <EndBoundary>${xmlEscape(endBoundaryTime)}</EndBoundary>
               <Enabled>true</Enabled>
             </TimeTrigger>
         """.trimIndent()
@@ -178,14 +195,20 @@ class WindowsTaskScheduler(
             arguments = arguments,
             wakeToRun = wakeToRun,
             executionTimeLimit = recordingExecutionTimeLimit(boundaryMs, endEpochMs),
+            deleteExpiredAfter = "PT0S",
         ).map { taskName }
     }
 
     override fun registerLogonRecoveryTask(): Result<String> {
         val resolved = resolveAgentCommand()
         val cmdArgs = resolved.baseArguments + logonAgentModeArgument(paths)
+        // M174: Standard (non-elevated) Windows users cannot register a LogonTrigger without <UserId>.
+        val userIdXml = currentWindowsUserId()
+            ?.takeIf { it.isNotBlank() }
+            ?.let { "\n              <UserId>${xmlEscape(it)}</UserId>" }
+            .orEmpty()
         val triggerXml = """
-            <LogonTrigger>
+            <LogonTrigger>$userIdXml
               <Enabled>true</Enabled>
             </LogonTrigger>
         """.trimIndent()
@@ -237,7 +260,8 @@ class WindowsTaskScheduler(
     }
 
     override fun listScheduledRecordingIds(): Set<String> {
-        val folderQuery = "${taskFolder.trimEnd('\\')}\\"
+        val scopedPrefix = "${taskFolder.trimEnd('\\')}\\$scopeDigest\\DVR_"
+        val folderQuery = "${taskFolder.trimEnd('\\')}\\$scopeDigest\\"
         val res = runSchtasksWithLimit(
             maxBytes = maxOf(maxOutputBytes, LIST_MAX_OUTPUT_BYTES),
             "schtasks",
@@ -249,7 +273,6 @@ class WindowsTaskScheduler(
             "/NH",
         )
         if (res.isFailure) return emptySet()
-        val prefix = "${taskFolder.trimEnd('\\')}\\DVR_"
         val ids = LinkedHashSet<String>()
         for (line in res.getOrDefault("").lineSequence()) {
             val trimmed = line.trim()
@@ -261,8 +284,8 @@ class WindowsTaskScheduler(
                 trimmed.substringBefore(',').trim()
             }
             if (isLogonRecoveryTaskName(firstCol)) continue
-            if (!firstCol.startsWith(prefix, ignoreCase = true)) continue
-            val candidateId = firstCol.substring(prefix.length)
+            if (!firstCol.startsWith(scopedPrefix, ignoreCase = true)) continue
+            val candidateId = firstCol.substring(scopedPrefix.length)
             if (!candidateId.startsWith("Test_", ignoreCase = true) && isValidRecordingId(candidateId)) {
                 ids.add(candidateId)
             }
@@ -276,7 +299,12 @@ class WindowsTaskScheduler(
         arguments: String,
         wakeToRun: Boolean,
         executionTimeLimit: String = UNLIMITED_EXECUTION_TIME,
-    ): String = """<?xml version="1.0" encoding="UTF-16"?>
+        deleteExpiredAfter: String? = null,
+    ): String {
+        val deleteTag = deleteExpiredAfter?.let {
+            "\n    <DeleteExpiredTaskAfter>${xmlEscape(it)}</DeleteExpiredTaskAfter>"
+        }.orEmpty()
+        return """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>Dialbird Scheduled DVR Task</Description>
@@ -306,7 +334,7 @@ class WindowsTaskScheduler(
     <Hidden>false</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>${if (wakeToRun) "true" else "false"}</WakeToRun>
-    <ExecutionTimeLimit>${xmlEscape(executionTimeLimit)}</ExecutionTimeLimit>
+    <ExecutionTimeLimit>${xmlEscape(executionTimeLimit)}</ExecutionTimeLimit>$deleteTag
     <Priority>7</Priority>
   </Settings>
   <Actions Context="Author">
@@ -317,6 +345,7 @@ class WindowsTaskScheduler(
   </Actions>
 </Task>
 """.trimIndent()
+    }
 
     private fun createXmlTask(
         taskName: String,
@@ -325,6 +354,7 @@ class WindowsTaskScheduler(
         arguments: String,
         wakeToRun: Boolean,
         executionTimeLimit: String,
+        deleteExpiredAfter: String? = null,
     ): Result<Unit> {
         validateTaskName(taskName)
         paths.ensureDirectories()
@@ -334,6 +364,7 @@ class WindowsTaskScheduler(
             arguments = arguments,
             wakeToRun = wakeToRun,
             executionTimeLimit = executionTimeLimit,
+            deleteExpiredAfter = deleteExpiredAfter,
         )
         // Secure random temp file (`VP2-OPS-10`) rather than predictable System.nanoTime().
         val xmlFile = Files.createTempFile(paths.dvrLogsDir.toPath(), "task-", ".xml").toFile()
@@ -379,7 +410,18 @@ class WindowsTaskScheduler(
         const val UNLIMITED_EXECUTION_TIME = "PT0S"
         private const val MIN_EXECUTION_MARGIN_MIN = 60L
         private const val MAX_EXECUTION_WINDOW_MS = 7L * 24L * 60L * 60L * 1_000L
+        private const val EXPIRED_TASK_GRACE_MS = 10L * 60L * 1_000L
+        private const val DEFAULT_TASK_END_WINDOW_MS = 4L * 60L * 60L * 1_000L
         private const val LIST_MAX_OUTPUT_BYTES = 1024 * 1024
+
+        internal fun currentWindowsUserId(
+            userDomain: String? = System.getenv("USERDOMAIN"),
+            userName: String? = System.getenv("USERNAME"),
+        ): String? {
+            val user = userName?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val domain = userDomain?.trim()?.takeIf { it.isNotEmpty() }
+            return if (domain != null) "$domain\\$user" else user
+        }
 
         /**
          * D-52: size the hard-terminate limit to the padded window instead of a fixed PT12H, which killed long

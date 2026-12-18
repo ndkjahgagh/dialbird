@@ -43,23 +43,32 @@ class MacOsLaunchdScheduler(
     val launchAgentsDir: File
         get() = launchAgentsDirOverride ?: resolveDefaultLaunchAgentsDir()
 
+    private val scopeDigest: String
+        get() = schedulerRootDigest(paths)
+
+    private val scopedLabelPrefix: String
+        get() = "$LABEL_PREFIX.$scopeDigest"
+
+    override fun scheduleHashCacheDir(): File = paths.dvrLogsDir
+
     override fun recordingTaskName(recordingId: String, prefix: String): String {
         require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
         require(VALID_PREFIX_RE.matches(prefix)) { "Invalid task prefix: $prefix" }
+        // M40: Scope LaunchAgent labels to the canonical data root so separate installs never delete each other's plists.
         val label = if (prefix == "DVR_") {
-            "$LABEL_PREFIX.$recordingId"
+            "$scopedLabelPrefix.$recordingId"
         } else {
             val cleanPrefix = prefix.trimEnd('_').ifEmpty { "custom" }
             require(!cleanPrefix.equals("recovery", ignoreCase = true)) { "Reserved task prefix: $prefix" }
-            "$LABEL_PREFIX.$cleanPrefix.$recordingId"
+            "$scopedLabelPrefix.$cleanPrefix.$recordingId"
         }
-        require(!label.equals(RECOVERY_LABEL, ignoreCase = true)) {
+        require(!label.equals(logonRecoveryTaskName(), ignoreCase = true)) {
             "Recording label cannot collide with recovery label: $label"
         }
         return label
     }
 
-    override fun logonRecoveryTaskName(): String = RECOVERY_LABEL
+    override fun logonRecoveryTaskName(): String = "$scopedLabelPrefix.recovery"
 
     fun plistFile(label: String): File {
         validateLabel(label)
@@ -189,10 +198,11 @@ $argsXml
 
     internal fun buildLogonRecoveryPlist(
         programArguments: List<String>,
+        label: String = RECOVERY_LABEL,
     ): String {
         require(programArguments.isNotEmpty()) { "ProgramArguments must not be empty" }
-        val outLog = File(paths.dvrLogsDir, "$RECOVERY_LABEL.out.log").absolutePath
-        val errLog = File(paths.dvrLogsDir, "$RECOVERY_LABEL.err.log").absolutePath
+        val outLog = File(paths.dvrLogsDir, "$label.out.log").absolutePath
+        val errLog = File(paths.dvrLogsDir, "$label.err.log").absolutePath
         val argsXml = programArguments.joinToString("\n") { arg ->
             "        <string>${xmlEscape(validatePlistArg(arg))}</string>"
         }
@@ -201,7 +211,7 @@ $argsXml
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>${xmlEscape(RECOVERY_LABEL)}</string>
+    <string>${xmlEscape(label)}</string>
     <key>ProgramArguments</key>
     <array>
 $argsXml
@@ -246,8 +256,9 @@ $argsXml
             addAll(resolved.baseArguments)
             add(logonAgentModeArgument(paths))
         }
-        val plistXml = buildLogonRecoveryPlist(args)
-        return installAndLoadPlist(RECOVERY_LABEL, plistXml)
+        val recoveryLabel = logonRecoveryTaskName()
+        val plistXml = buildLogonRecoveryPlist(args, label = recoveryLabel)
+        return installAndLoadPlist(recoveryLabel, plistXml)
     }
 
     private fun installAndLoadPlist(label: String, plistXml: String): Result<String> = runCatching {
@@ -375,7 +386,8 @@ $argsXml
     fun pruneStaleLaunchdLogs(activeOrPendingIds: Set<String>): Int {
         val dir = paths.dvrLogsDir
         if (!dir.isDirectory) return 0
-        val prefix = "$LABEL_PREFIX."
+        val recoveryLabel = logonRecoveryTaskName()
+        val prefix = "$scopedLabelPrefix."
         var pruned = 0
         for (file in dir.listFiles().orEmpty()) {
             if (!file.isFile) continue
@@ -387,7 +399,7 @@ $argsXml
                 else -> continue
             }
             val label = name.removeSuffix(suffix)
-            if (label.equals(RECOVERY_LABEL, ignoreCase = true)) continue
+            if (label.equals(RECOVERY_LABEL, ignoreCase = true) || label.equals(recoveryLabel, ignoreCase = true)) continue
             val candidateId = label.removePrefix(prefix)
             if (!WindowsTaskScheduler.isValidRecordingId(candidateId)) continue
             if (candidateId in activeOrPendingIds || isRecordingActiveOrLocked(candidateId)) continue
@@ -414,13 +426,16 @@ $argsXml
     override fun listScheduledRecordingIds(): Set<String> {
         val dir = launchAgentsDir
         if (!dir.isDirectory) return emptySet()
-        val prefix = "$LABEL_PREFIX."
+        val prefix = "$scopedLabelPrefix."
+        val recoveryLabel = logonRecoveryTaskName()
         val suffix = ".plist"
         val ids = LinkedHashSet<String>()
         for (file in dir.listFiles().orEmpty()) {
             if (!file.isFile) continue
             val name = file.name
-            if (name.equals("$RECOVERY_LABEL$suffix", ignoreCase = true)) continue
+            if (name.equals("$RECOVERY_LABEL$suffix", ignoreCase = true) ||
+                name.equals("$recoveryLabel$suffix", ignoreCase = true)
+            ) continue
             if (!name.startsWith(prefix) || !name.endsWith(suffix)) continue
             val candidateId = name.removePrefix(prefix).removeSuffix(suffix)
             if (!candidateId.startsWith("Test_", ignoreCase = true) &&
