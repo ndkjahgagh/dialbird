@@ -54,6 +54,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okio.Path.Companion.toPath
+import kotlin.concurrent.Volatile
 
 /**
  * Offline VOD download queue controller backed by [VodDownloadManager], [PlexTranscodeDownloader],

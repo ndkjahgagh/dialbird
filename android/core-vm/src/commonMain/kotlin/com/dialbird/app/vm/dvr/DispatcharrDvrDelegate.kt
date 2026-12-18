@@ -30,6 +30,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.concurrent.Volatile
 
 /** Dispatcharr server DVR refresh, scheduling/mutation, and scoped playback bookmark management. */
 internal class DispatcharrDvrDelegate(

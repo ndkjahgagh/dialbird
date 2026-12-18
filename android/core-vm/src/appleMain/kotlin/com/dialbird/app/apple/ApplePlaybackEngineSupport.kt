@@ -15,7 +15,7 @@ import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackErrorCode
-import com.dialbird.app.player.PlayerSlotState
+import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.TextCue

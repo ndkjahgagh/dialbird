@@ -462,10 +462,15 @@ class VodDownloadControllerRemediationTest {
             assertFalse(StreamCapacity.device.watch(otherViewer, quota, { false }) {})
 
             // ...and a recorder preempts the IPTV VOD download cleanly!
+            val downloadJob = controller.activeJobForTest(downloadId)
             assertTrue(StreamCapacity.device.record(recorderOwner, quota))
             releaseStream.complete(Unit)
             withTimeout(5_000) {
-                while (controller.activeJobForTest(downloadId)?.isActive == true) delay(15)
+                if (downloadJob != null) {
+                    downloadJob.join()
+                } else {
+                    while (controller.activeJobForTest(downloadId) != null) delay(15)
+                }
             }
             val row = db.vodDownloadDao().getById(downloadId)
             assertEquals(com.dialbird.app.data.db.VodDownloadEntity.STATUS_PAUSED, row?.status)

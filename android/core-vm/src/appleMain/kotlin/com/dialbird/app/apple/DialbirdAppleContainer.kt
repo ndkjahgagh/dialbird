@@ -69,9 +69,9 @@ import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.recording.SmbSharedDvrIndex
 import com.dialbird.app.recording.SmbSizeResult
 import com.dialbird.app.recording.SmbTestResult
+import com.dialbird.app.ToastState
 import com.dialbird.app.vm.PeriodicRefreshOutcome
 import com.dialbird.app.vm.ProviderHealth
-import com.dialbird.app.vm.ToastState
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.dvrScheduleFailureForCode
 import com.dialbird.app.vm.core.InProcessPeriodicSyncScheduler
@@ -691,7 +691,7 @@ class AppleDvrPlatform(
                                         val manifestOk = runCatching {
                                             SmbSharedDvrIndex.removeRecording(cfg, item.id)
                                         }.getOrDefault(false)
-                                        if (!manifestOk) {
+                                        if (!manifestOk && !currentTarget.isNullOrBlank()) {
                                             recordPendingNasManifestRemoval(
                                                 PendingNasManifestRemoval(
                                                     targetId = currentTarget,
