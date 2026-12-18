@@ -307,9 +307,13 @@ object UrlSecurityPolicy {
             if (k.isEmpty() || !RFC7230_HEADER_NAME_RE.matches(k)) continue
             val v = sanitizeHeaderValue(rawValue)
             if (v.isEmpty()) continue
-            val field = "$k: $v"
-            val byteLen = field.encodeToByteArray().size
-            encoded.add("%$byteLen%$field")
+            // H25: http-header-fields is an mpv OPT_STRINGLIST (comma-separated, '\,' escapes literal commas).
+            // '%n%' framing is only for key/value lists (demuxer-lavf-o/stream-lavf-o) and corrupts header names here.
+            var escaped = "$k: $v".replace(",", "\\,")
+            if (escaped.endsWith("\\")) {
+                escaped = "$escaped "
+            }
+            encoded.add(escaped)
         }
         return encoded.joinToString(",")
     }

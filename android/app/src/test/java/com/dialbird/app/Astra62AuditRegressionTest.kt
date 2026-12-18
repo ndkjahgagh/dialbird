@@ -895,7 +895,8 @@ class Astra62AuditRegressionTest {
             backCapBytes = 24 * 1024 * 1024,
         )
         lc.updatePolicy(vodPolicy)
-        assertEquals(15_000_000L, lc.currentPolicy().backBufferDurationUs)
+        // H45: 56 MiB combined VOD cap (< 96 MiB) omits the 15s time-retained back buffer to prevent forward starvation
+        assertEquals(0L, lc.currentPolicy().backBufferDurationUs)
 
         // PlaybackActivityGate cooldown
         PlaybackActivityGate.resetForTests()

@@ -755,6 +755,36 @@ class Wave5BMedia3AndCapabilitiesTest {
         )
         assertTrue(tsFastLive.bufferForPlaybackUs < normalLive.bufferForPlaybackUs)
         assertTrue(tsFastLive.bufferForPlaybackUs <= 450_000L)
+
+        // H44: computeMemoryPressurePolicy preserves constructed back-buffer fields to match ExoPlayer's cached value
+        assertEquals(vodPolicy.backBufferDurationUs, criticalShed.backBufferDurationUs)
+        assertEquals(vodPolicy.retainBackBufferFromKeyframe, criticalShed.retainBackBufferFromKeyframe)
+        assertEquals(vodPolicy.backBufferDurationUs, uiHiddenShed.backBufferDurationUs)
+
+        // H44: DynamicAdaptiveLoadControl.clearMemoryPressure() restores full target bytes after trim
+        val loadControl = DynamicAdaptiveLoadControl(initialPolicy = vodPolicy)
+        loadControl.shedBuffersForMemoryPressure(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+        assertTrue(loadControl.currentPolicy().targetBufferBytes < vodPolicy.targetBufferBytes)
+        loadControl.clearMemoryPressure()
+        assertEquals(vodPolicy.targetBufferBytes, loadControl.currentPolicy().targetBufferBytes)
+
+        // H45: On devices with < 96 MiB VOD target budget (e.g., 2 GiB = 64 MiB, or STANDARD 72 MiB cap),
+        // VOD high-bitrate policy disables 15s back buffer and uses the 500ms readiness floor so playback
+        // isn't starved by back-buffer retention.
+        val lowRamVod = DynamicAdaptiveLoadControl.computeVodHighBitratePolicy(2L * 1024L * 1024L * 1024L)
+        assertEquals(DynamicAdaptiveLoadControl.VOD_RING_BUFFER_LOW_RAM_BYTES, lowRamVod.targetBufferBytes)
+        assertEquals(0L, lowRamVod.backBufferDurationUs)
+        assertFalse(lowRamVod.retainBackBufferFromKeyframe)
+        val cappedStdVod = DynamicAdaptiveLoadControl.computeVodHighBitratePolicy(
+            totalMemBytes = 4L * 1024L * 1024L * 1024L,
+            forwardCapBytes = 40 * 1024 * 1024,
+            backCapBytes = 32 * 1024 * 1024,
+        )
+        assertEquals(72 * 1024 * 1024, cappedStdVod.targetBufferBytes)
+        assertEquals(0L, cappedStdVod.backBufferDurationUs)
+        assertFalse(cappedStdVod.retainBackBufferFromKeyframe)
+        assertEquals(500_000L, DynamicAdaptiveLoadControl.VOD_READINESS_FLOOR_US)
+        assertTrue(vodPolicy.backBufferDurationUs > 0L)
     }
 
     @Test

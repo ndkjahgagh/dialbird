@@ -488,19 +488,14 @@ class V340RemediationAndroidTest {
             config = SlotPlaybackConfig(channelId = "vod-1", isLive = false),
         )
         val encoded = opts["http-header-fields"].orEmpty()
-        // RFC 9110 header sanitization strips non-ASCII characters while preserving comma-delimited values
-        // and exact %<byteLen>% framing (matching Desktop V340RemediationDesktopTest).
+        // H25: http-header-fields uses mpv OPT_STRINGLIST comma escaping ('\,'), not '%n%' framing.
         val expectedFirstHeader = "X-Emby-Authorization: ${StreamUrlResolver.sanitizeHeaderValue(embyValue)}"
         val expectedSecondHeader = "X-Plex-Token: ${StreamUrlResolver.sanitizeHeaderValue(plexValue)}"
-        val expectedFirstByteLen = expectedFirstHeader.toByteArray(Charsets.UTF_8).size
-        assertTrue(
-            "Expected byte-length prefix %$expectedFirstByteLen%, got: $encoded",
-            encoded.startsWith("%$expectedFirstByteLen%"),
-        )
-        assertEquals(
-            listOf(expectedFirstHeader, expectedSecondHeader),
-            parseMpvLengthPrefixedList(encoded),
-        )
+        val expectedEscaped = listOf(expectedFirstHeader, expectedSecondHeader).joinToString(",") {
+            it.replace(",", "\\,")
+        }
+        assertEquals(expectedEscaped, encoded)
+        assertFalse("http-header-fields must not use %n% length framing", encoded.startsWith("%"))
 
         // Genuine multi-byte UTF-8 value (UTF-8 byte count > String.length) in mpv key/value-list encoding
         val utf8Value = "sid=Café-客厅-東京,flag=1"

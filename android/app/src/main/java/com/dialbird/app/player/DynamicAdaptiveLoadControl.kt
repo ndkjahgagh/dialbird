@@ -56,6 +56,10 @@ class DynamicAdaptiveLoadControl(
 
     private val stateLock = Any()
 
+    // H44: Media3 reads backBufferDurationUs once at player construction into a private final field;
+    // retain it here so memory-pressure shedding never drops back-buffer accounting below what Media3 holds.
+    private val constructedBackBufferUs: Long = initialPolicy.backBufferDurationUs
+
     private var baselinePolicy: BufferPolicy = initialPolicy
     private var activeTrimLevel: Int = 0
 
@@ -99,6 +103,9 @@ class DynamicAdaptiveLoadControl(
             return activePolicy
         }
     }
+
+    /** H44: Restores the un-shed baseline buffer policy when memory pressure clears. */
+    fun clearMemoryPressure(): BufferPolicy = shedBuffersForMemoryPressure(0)
 
     override fun onPrepared(playerId: PlayerId) {
         synchronized(stateLock) {
@@ -177,8 +184,9 @@ class DynamicAdaptiveLoadControl(
             EMERGENCY_STARVATION_HEADROOM_BYTES,
             maxOf(2L * MIB, policy.targetBufferBytes.toLong() / 2L),
         )
-        val canLoadUnderStarvation = policy.backBufferDurationUs > 0L &&
-            bufferedUs < starvationFloorUs &&
+        val retainedBackUs = maxOf(policy.backBufferDurationUs, constructedBackBufferUs)
+        val canLoadUnderStarvation = ((retainedBackUs > 0L && bufferedUs < starvationFloorUs) ||
+            bufferedUs < VOD_READINESS_FLOOR_US) &&
             allocatedBytes < totalTargetBytes + starvationHeadroomBytes
         if (bufferedUs < effectiveMinBufferUs) {
             // Respect device RAM ceiling, while granting bounded emergency headroom when retained
@@ -228,7 +236,8 @@ class DynamicAdaptiveLoadControl(
         val bps = state.selectedBitrateBps
         if (bps <= 0L) return maxTarget.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         // Recompute dynamically from activePolicy so in-place updatePolicy() rescales target bytes immediately.
-        val windowSec = ((policy.maxBufferUs + policy.backBufferDurationUs) / 1_000_000.0).coerceIn(4.0, 180.0)
+        val effectiveBackUs = maxOf(policy.backBufferDurationUs, constructedBackBufferUs)
+        val windowSec = ((policy.maxBufferUs + effectiveBackUs) / 1_000_000.0).coerceIn(4.0, 180.0)
         val estimatedBytes = ((bps / 8.0) * windowSec * 1.35).roundToLong()
         val minFloor = minOf(4L * MIB, maxTarget)
         return estimatedBytes.coerceIn(minFloor, maxTarget).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
@@ -262,7 +271,9 @@ class DynamicAdaptiveLoadControl(
         const val VOD_HIGH_BITRATE_PLAYBACK_US: Long = 1_500_000L
         const val VOD_HIGH_BITRATE_REBUFFER_US: Long = 3_000_000L
         const val VOD_HIGH_BITRATE_BACK_BUFFER_US: Long = 15_000_000L
-        const val VOD_READINESS_FLOOR_US: Long = 1_000_000L
+        // H45: Match Media3's 500 ms PLAYBACK_BUFFER_EMPTY_THRESHOLD_US so full-allocator VOD never hangs between 0.5s and 1.0s.
+        const val VOD_READINESS_FLOOR_US: Long = 500_000L
+        const val VOD_BACK_BUFFER_MIN_TARGET_BYTES: Int = 96 * MIB
 
         @Volatile
         private var cachedDeviceTotalMemBytes: Long = -1L
@@ -315,14 +326,17 @@ class DynamicAdaptiveLoadControl(
             } else {
                 ramBudgetBytes
             }
+            // H45: On devices with < 96 MiB VOD target budget, omit the time-retained 15s back buffer so
+            // played high-bitrate samples never crowd out forward read-ahead into repeated <0.5s stalls.
+            val useBackBuffer = targetBytes >= VOD_BACK_BUFFER_MIN_TARGET_BYTES
             return BufferPolicy(
                 minBufferUs = VOD_HIGH_BITRATE_MIN_BUFFER_US,
                 maxBufferUs = VOD_HIGH_BITRATE_MAX_BUFFER_US,
                 bufferForPlaybackUs = VOD_HIGH_BITRATE_PLAYBACK_US,
                 bufferForPlaybackAfterRebufferUs = VOD_HIGH_BITRATE_REBUFFER_US,
                 targetBufferBytes = targetBytes,
-                backBufferDurationUs = VOD_HIGH_BITRATE_BACK_BUFFER_US,
-                retainBackBufferFromKeyframe = true,
+                backBufferDurationUs = if (useBackBuffer) VOD_HIGH_BITRATE_BACK_BUFFER_US else 0L,
+                retainBackBufferFromKeyframe = useBackBuffer,
                 tier = BufferTier.VOD_HIGH_BITRATE,
             )
         }
@@ -359,14 +373,14 @@ class DynamicAdaptiveLoadControl(
         /** Pure computation of memory-pressure-trimmed [BufferPolicy] for a `ComponentCallbacks2` trim level. */
         @Suppress("DEPRECATION")
         fun computeMemoryPressurePolicy(current: BufferPolicy, trimLevel: Int): BufferPolicy {
+            // H44: Preserve backBufferDurationUs and retainBackBufferFromKeyframe because Media3 freezes them
+            // at player construction; zeroing them here would break starvation headroom and deadlock VOD loading.
             return when (classifyTrimMemoryLevel(trimLevel)) {
                 MemoryPressureTier.CRITICAL -> {
                     current.copy(
                         minBufferUs = minOf(current.minBufferUs, 2_000_000L),
                         maxBufferUs = minOf(current.maxBufferUs, 6_000_000L),
                         targetBufferBytes = minOf(current.targetBufferBytes, maxOf(4 * MIB, current.targetBufferBytes / 3)),
-                        backBufferDurationUs = 0L,
-                        retainBackBufferFromKeyframe = false,
                     )
                 }
                 MemoryPressureTier.LOW_OR_UI_HIDDEN -> {
@@ -374,8 +388,6 @@ class DynamicAdaptiveLoadControl(
                         minBufferUs = minOf(current.minBufferUs, 3_000_000L),
                         maxBufferUs = minOf(current.maxBufferUs, 10_000_000L),
                         targetBufferBytes = minOf(current.targetBufferBytes, maxOf(6 * MIB, current.targetBufferBytes / 2)),
-                        backBufferDurationUs = 0L,
-                        retainBackBufferFromKeyframe = false,
                     )
                 }
                 MemoryPressureTier.MODERATE -> {

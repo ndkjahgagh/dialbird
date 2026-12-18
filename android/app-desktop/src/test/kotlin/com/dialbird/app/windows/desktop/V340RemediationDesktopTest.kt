@@ -220,18 +220,20 @@ class V340RemediationDesktopTest {
                 "Cookie" to cookieValue,
             ),
         )
-        val embyField = "X-Emby-Authorization: $embyAuthValue"
-        val embyUtf8Bytes = embyField.encodeToByteArray().size
-        val cookieField = "Cookie: $cookieValue"
-        val cookieUtf8Bytes = cookieField.encodeToByteArray().size
+        val embyField = "X-Emby-Authorization: $embyAuthValue".replace(",", "\\,")
+        val cookieField = "Cookie: $cookieValue".replace(",", "\\,")
         assertEquals(
-            "%$embyUtf8Bytes%$embyField,%$cookieUtf8Bytes%$cookieField",
+            "$embyField,$cookieField",
             formatted,
         )
-        // Non-ASCII characters in HTTP headers are safely sanitized before byte-length framing.
+        // Non-ASCII characters in HTTP headers are safely sanitized and trailing backslashes are guarded.
         assertEquals(
-            "%15%X-Test: hi-only",
+            "X-Test: hi-only",
             StreamUrlResolver.formatMpvHttpHeaderFields(listOf("X-Test" to "hi-é€only")),
+        )
+        assertEquals(
+            "X-Trail: abc\\ ,X-Next: 1",
+            StreamUrlResolver.formatMpvHttpHeaderFields(listOf("X-Trail" to "abc\\", "X-Next" to "1")),
         )
 
         // Empty header list produces empty string to clear runtime http-header-fields between loadfile calls.

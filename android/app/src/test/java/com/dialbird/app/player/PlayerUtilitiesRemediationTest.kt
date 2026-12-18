@@ -822,4 +822,46 @@ class PlayerUtilitiesRemediationTest {
         assertTrue(gpuConfirmed)
         assertEquals(0x1234L, gpuToken)
     }
+
+    @Test
+    fun assOverlayConvertsNativeVideoTimeMicrosToMillisAndIgnoresNegative() {
+        assertNull(AssOverlayController.nativeVideoTimeUsToMs(C.TIME_UNSET))
+        assertNull(AssOverlayController.nativeVideoTimeUsToMs(-1L))
+        assertEquals(0L, AssOverlayController.nativeVideoTimeUsToMs(0L))
+        assertEquals(0L, AssOverlayController.nativeVideoTimeUsToMs(999L))
+        assertEquals(1_234L, AssOverlayController.nativeVideoTimeUsToMs(1_234_567L))
+        assertEquals(3_600_000L, AssOverlayController.nativeVideoTimeUsToMs(3_600_000_000L))
+    }
+
+    @Test
+    fun mpvSessionStateClampsEmptyPlaylistToIdleOrEndedAndClearsLoading() {
+        val bufferingWithoutItem = MpvSessionSnapshot(
+            slotId = 0,
+            prepGen = 1L,
+            channelId = "ch_1",
+            isLive = true,
+            status = SlotPlaybackStatus.BUFFERING,
+            playWhenReady = true,
+            isBuffering = true,
+            hasMediaItem = false,
+        )
+        val (emptyBufState, emptyBufLoading) = resolveSafePlaybackStateAndLoading(bufferingWithoutItem)
+        assertEquals(Player.STATE_IDLE, emptyBufState)
+        assertFalse(emptyBufLoading)
+
+        val endedWithoutItem = bufferingWithoutItem.copy(status = SlotPlaybackStatus.ENDED)
+        val (emptyEndedState, emptyEndedLoading) = resolveSafePlaybackStateAndLoading(endedWithoutItem)
+        assertEquals(Player.STATE_ENDED, emptyEndedState)
+        assertFalse(emptyEndedLoading)
+
+        val bufferingWithItem = bufferingWithoutItem.copy(hasMediaItem = true)
+        val (validBufState, validBufLoading) = resolveSafePlaybackStateAndLoading(bufferingWithItem)
+        assertEquals(Player.STATE_BUFFERING, validBufState)
+        assertTrue(validBufLoading)
+
+        val endedWithItemAndStaleLoading = bufferingWithItem.copy(status = SlotPlaybackStatus.ENDED, isBuffering = true)
+        val (endedState, endedLoading) = resolveSafePlaybackStateAndLoading(endedWithItemAndStaleLoading)
+        assertEquals(Player.STATE_ENDED, endedState)
+        assertFalse(endedLoading)
+    }
 }

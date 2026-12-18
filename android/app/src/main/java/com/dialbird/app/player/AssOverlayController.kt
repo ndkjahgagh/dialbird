@@ -154,12 +154,17 @@ class AssOverlayController {
                     }
                     _renderRevision.update { it + 1 }
                 }
-                handler.videoTimeCallback = { timeMs ->
-                    if (!hasReceivedNativeVideoTimeCallback) {
-                        hasReceivedNativeVideoTimeCallback = true
-                    }
-                    if (timeMs >= 0L && surfaceReady) {
-                        renderAtTimeMs(timeMs)
+                // H23: ass-media:0.5.1 delivers videoTimeCallback in microseconds; convert to ms for libass
+                // and ignore negative sentinel timestamps (-1 from onMediaItemTransition) before latching callback mode.
+                handler.videoTimeCallback = { timeUs ->
+                    val timeMs = nativeVideoTimeUsToMs(timeUs)
+                    if (timeMs != null) {
+                        if (!hasReceivedNativeVideoTimeCallback) {
+                            hasReceivedNativeVideoTimeCallback = true
+                        }
+                        if (surfaceReady) {
+                            renderAtTimeMs(timeMs)
+                        }
                     }
                 }
                 applyRenderSizesLocked()
@@ -503,6 +508,10 @@ class AssOverlayController {
             }
             return PgsMergeSubtitleParserFactory(base, useDisplaySetReplacement = true)
         }
+
+        /** H23: Converts `ass-media` microsecond video-time callback to `libass` milliseconds, rejecting negative sentinels. */
+        internal fun nativeVideoTimeUsToMs(timeUs: Long): Long? =
+            if (timeUs < 0L) null else timeUs / 1_000L
 
         /** Best-effort probe returning `true` only when native `libass` / `libasskt` is loadable. */
         fun isNativeLibraryAvailable(): Boolean = nativeLibraryAvailable

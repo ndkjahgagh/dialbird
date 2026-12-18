@@ -8,6 +8,7 @@ param(
     [string]$ExpectedAarSha256 = "f5e44d6e4f6fb3db3785d088f4c2728e59d26b5642b8271a4717c19ebaa8a7ab",
     [string]$ExpectedFfmpegTarSha256 = "195d54bebe1a27f84d77f4b989d193466f305b355da92292766a69f16880b18a",
     [string]$ExpectedJniCcSha256 = "68e6919f91cf810a86ee44ca8d045e60df2e45b31a75ed2985b8100043e4ad4b",
+    [string]$ExpectedPatchedJniCcSha256 = "344ef8d34915039a806275989902e09315ff20fd8432bc41cb0d9a0cf464f898",
     [switch]$AllowUnpinnedUpstream
 )
 
@@ -144,6 +145,31 @@ try {
 
     [void](Assert-OptionalSha256 -Path $ffTar -Label "FFmpeg-$FfmpegTag.tar.gz" -Expected $ExpectedFfmpegTarSha256 -RequirePinned:(-not $AllowUnpinnedUpstream))
     [void](Assert-OptionalSha256 -Path $jniCc -Label "Media3-$Media3Version ffmpeg_jni.cc" -Expected $ExpectedJniCcSha256 -RequirePinned:(-not $AllowUnpinnedUpstream))
+
+    # Apply Dialbird's H22 SwrContext per-frame format/layout re-init & growBuffer offset patch
+    $patchScript = Join-Path $PSScriptRoot "patches\apply_ffmpeg_jni_swr_reinit.py"
+    if (-not (Test-Path -LiteralPath $patchScript -PathType Leaf)) {
+        throw "Missing ffmpeg_jni.cc patch script at $patchScript"
+    }
+    $pyExe = $null
+    if (Get-Command uv -ErrorAction SilentlyContinue) {
+        $uvPy = (& uv python find 2>$null)
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($uvPy)) {
+            $pyExe = $uvPy.Trim()
+        }
+    }
+    if (-not $pyExe) {
+        foreach ($cand in @("python3", "python")) {
+            $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+            if ($cmd) { $pyExe = $cmd.Source; break }
+        }
+    }
+    if (-not $pyExe) {
+        throw "Python 3 is required to apply $patchScript"
+    }
+    & $pyExe $patchScript $jniCc
+    if ($LASTEXITCODE -ne 0) { throw "Failed to apply $patchScript to $jniCc" }
+    [void](Assert-OptionalSha256 -Path $jniCc -Label "Media3-$Media3Version ffmpeg_jni.cc (patched)" -Expected $ExpectedPatchedJniCcSha256 -RequirePinned:(-not $AllowUnpinnedUpstream))
 
     $ffExtract = Join-Path $work "ff"
     New-Item -ItemType Directory -Force -Path $ffExtract | Out-Null

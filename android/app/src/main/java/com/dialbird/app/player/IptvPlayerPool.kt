@@ -963,7 +963,29 @@ class IptvPlayerPool(
                 runCatching { am.unregisterAudioDeviceCallback(devCb) }
             }
         }
+        mainHandler.removeCallbacks(clearTrimMemoryRunnable)
         unregisterActivePool(this)
+    }
+
+    private val clearTrimMemoryRunnable = Runnable {
+        clearMemoryPressureInternal()
+    }
+
+    private fun clearMemoryPressureInternal() {
+        if (poolReleased) return
+        mainHandler.removeCallbacks(clearTrimMemoryRunnable)
+        for (slot in slots.values) {
+            if (!slot.released) {
+                slot.loadControl.clearMemoryPressure()
+            }
+        }
+    }
+
+    /** H44: Restores normal buffer budgets across all active slots after memory pressure subsides. */
+    fun clearMemoryPressure() {
+        if (poolReleased) return
+        val dispatch = Runnable { clearMemoryPressureInternal() }
+        if (Looper.myLooper() == Looper.getMainLooper()) dispatch.run() else mainHandler.post(dispatch)
     }
 
     fun handleTrimMemory(level: Int) {
@@ -974,6 +996,11 @@ class IptvPlayerPool(
                 if (!slot.released) {
                     slot.loadControl.shedBuffersForMemoryPressure(level)
                 }
+            }
+            mainHandler.removeCallbacks(clearTrimMemoryRunnable)
+            if (level > 0) {
+                // H44: Never latch memory-pressure shedding permanently; auto-restore after 60s.
+                mainHandler.postDelayed(clearTrimMemoryRunnable, 60_000L)
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) dispatch.run() else mainHandler.post(dispatch)
@@ -2619,6 +2646,7 @@ class IptvPlayerPool(
             slot.audioStallRecovery = AudioStallRecovery()
         }
         if (isNewChannel) {
+            slot.loadControl.clearMemoryPressure()
             slot.videoOutputGuard = newVideoOutputGuard(slot.isMultiViewMode)
             slot.audioStallRecovery = AudioStallRecovery()
             slot.tileLivenessTracker.reset()
@@ -3359,6 +3387,13 @@ class IptvPlayerPool(
         fun notifyTrimMemory(level: Int) {
             for (pool in snapshotActivePools()) {
                 pool.handleTrimMemory(level)
+            }
+        }
+
+        /** H44: Restores baseline buffer policies across active pools when the host returns to the foreground. */
+        fun notifyHostForeground() {
+            for (pool in snapshotActivePools()) {
+                pool.clearMemoryPressure()
             }
         }
 

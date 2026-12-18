@@ -86,8 +86,11 @@ class V340Phase2Media3Test {
         assertEquals(45_000_000L, tclPolicy.maxBufferUs)
         assertEquals(1_500_000L, tclPolicy.bufferForPlaybackUs)
         assertEquals(3_000_000L, tclPolicy.bufferForPlaybackAfterRebufferUs)
-        assertEquals(15_000_000L, tclPolicy.backBufferDurationUs)
-        assertTrue(tclPolicy.retainBackBufferFromKeyframe)
+        // H45: Capped 72 MiB VOD budget (< 96 MiB) disables the 15s back buffer; 112 MiB uncapped retains it
+        assertEquals(0L, tclPolicy.backBufferDurationUs)
+        assertFalse(tclPolicy.retainBackBufferFromKeyframe)
+        assertEquals(15_000_000L, uncappedTclPolicy.backBufferDurationUs)
+        assertTrue(uncappedTclPolicy.retainBackBufferFromKeyframe)
     }
 
     // ── 2. DialbirdAudioCapabilities: codec filter, TrueHD eARC force, LPCM fallback, AAC >2ch ──

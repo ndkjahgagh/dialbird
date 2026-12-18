@@ -103,7 +103,7 @@ class V340Phase2MpvTest {
         assertEquals("192000", stage1["audio-samplerate"])
         assertFalse(stage1["user-agent"].orEmpty().contains('\r'))
         assertFalse(stage1["user-agent"].orEmpty().contains('\n'))
-        assertEquals("%20%X-Plex-Token: tok123", stage1["http-header-fields"])
+        assertEquals("X-Plex-Token: tok123", stage1["http-header-fields"])
         assertEquals("https://plex.example.com/", stage1["referrer"])
 
         // Stage 2: Raw direct bitstream format

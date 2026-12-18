@@ -101,7 +101,9 @@ internal class MpvSessionPlayer(
 
     override fun getState(): State {
         val snap = snapshot
-        val pbState = snap.toMedia3PlaybackState()
+        // H24: Enforce SimpleBasePlayer.State invariants — empty playlists are only legal in STATE_IDLE/STATE_ENDED,
+        // and isLoading must be false in IDLE/ENDED (otherwise MediaSession.Builder.build() throws IllegalArgumentException).
+        val (pbState, isLoading) = resolveSafePlaybackStateAndLoading(snap)
         val commands = Player.Commands.Builder()
             .addAll(
                 Player.COMMAND_PLAY_PAUSE,
@@ -125,7 +127,7 @@ internal class MpvSessionPlayer(
                 Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST,
             )
             .setPlaybackState(pbState)
-            .setIsLoading(snap.isBuffering)
+            .setIsLoading(isLoading)
             .setPlaybackParameters(PlaybackParameters(snap.playbackSpeed))
         if (snap.hasMediaItem) {
             val titleSnapshot = displayTitle
@@ -296,4 +298,21 @@ internal class MpvSessionAdapter(
             }
         }
     }
+}
+
+internal fun resolveSafePlaybackStateAndLoading(snap: MpvSessionSnapshot): Pair<Int, Boolean> {
+    val rawPbState = snap.toMedia3PlaybackState()
+    val pbState = if (snap.hasMediaItem) {
+        rawPbState
+    } else if (rawPbState == Player.STATE_ENDED) {
+        Player.STATE_ENDED
+    } else {
+        Player.STATE_IDLE
+    }
+    val isLoading = if (pbState == Player.STATE_IDLE || pbState == Player.STATE_ENDED) {
+        false
+    } else {
+        snap.isBuffering
+    }
+    return pbState to isLoading
 }
