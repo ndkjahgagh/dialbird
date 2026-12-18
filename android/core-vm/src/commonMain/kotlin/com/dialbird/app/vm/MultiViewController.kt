@@ -109,6 +109,7 @@ class MultiViewController(
     private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val nowMs: () -> Long = { vmCurrentTimeMs() },
+    private val tileSustainedPlayResetMs: Long = 8_000L,
 ) : DomainController(parent) {
     private companion object {
         const val RECORDING_HANDOFF_LEGACY = "Watching paused for recording. You can watch again when a connection is free."
@@ -144,6 +145,8 @@ class MultiViewController(
     }
 
     private val multiViewRecoveryJobs = HashMap<Int, TileRecovery>()
+    // M108: Keyed per-tile sustained-play reset jobs so recovered tiles regain their transport retry budget after 8 s.
+    private val tileSustainedPlayJobs = HashMap<Int, Job>()
     // Track by feed, not tile position. A layout change can move a standby or a refresh can promote it.
     private val originalIdByStandby = HashMap<String, String>()
     // One transport retry (mirror when present), then at most one independent standby per selection.
@@ -165,6 +168,8 @@ class MultiViewController(
         pendingStaggerSlots.clear()
         multiViewRecoveryJobs.values.forEach { it.cancel() }
         multiViewRecoveryJobs.clear()
+        tileSustainedPlayJobs.values.forEach { it.cancel() }
+        tileSustainedPlayJobs.clear()
         originalIdByStandby.clear()
         retriedChannels.clear()
         tileHydrateJobs.values.forEach { it.cancel() }
@@ -308,6 +313,28 @@ class MultiViewController(
         val nextAudio = ui.value.multiView.audioPlayingTileIndex
         if (nextAudio != prevAudio) {
             playerPool.setFocusedAudioSlot(nextAudio)
+        }
+        // M108: After 8 s of sustained playback on the same tile/prepGen, reset its one-shot transport retry budget.
+        tileSustainedPlayJobs.remove(slotIdx)?.cancel()
+        val slot = playerPool.getSlot(slotIdx)
+        val expectedGen = slot?.prepGen ?: -1L
+        val expectedChId = slot?.currentChannelId.orEmpty()
+        val streamUrl = slot?.currentStreamUrl.orEmpty()
+        if (slot != null && slot.isMultiViewMode && expectedChId.isNotEmpty()) {
+            tileSustainedPlayJobs[slotIdx] = scope.launch {
+                if (tileSustainedPlayResetMs > 0L) delay(tileSustainedPlayResetMs)
+                val curSlot = playerPool.getSlot(slotIdx)
+                if (curSlot != null && curSlot.isMultiViewMode &&
+                    curSlot.prepGen == expectedGen &&
+                    curSlot.currentChannelId == expectedChId
+                ) {
+                    retriedChannels.remove(expectedChId)
+                    flippedUrlsByTile.remove(slotIdx)
+                    if (streamUrl.isNotEmpty()) {
+                        circuitBreaker.resetChannelFailures(streamUrl)
+                    }
+                }
+            }
         }
     }
 
@@ -480,6 +507,7 @@ class MultiViewController(
     /** The terminal tile-error branch of handleSlotStreamEnded / handleSlotPlayerError. */
     fun markTileFailed(slot: TileSlot, slotIndex: Int, message: String, code: PlaybackErrorCode) {
         multiViewRecoveryJobs.remove(slotIndex)?.cancel()
+        tileSustainedPlayJobs.remove(slotIndex)?.cancel()
         playerPool.stopStream(slot, clearItems = false)
         val prevAudio = ui.value.multiView.audioPlayingTileIndex
         ui.update { cur ->
@@ -616,6 +644,7 @@ class MultiViewController(
             } else {
                 val retainedIndex = validAssigned.indexOfFirst { it.channelId == audibleId }
                 val nextFocus = if (retainedIndex >= 0) retainedIndex else curMv.focusedTileIndex.coerceIn(0, validAssigned.lastIndex)
+                val (nextPrimary, nextZoomed) = remapTileIndices(curMv, validAssigned, nextLayout, nextFocus)
                 ui.update { cur ->
                     cur.copy(
                         multiViewBudget = budget,
@@ -624,8 +653,8 @@ class MultiViewController(
                             tileChannels = validAssigned,
                             focusedTileIndex = nextFocus,
                             audioPlayingTileIndex = nextFocus,
-                            primaryTileIndex = curMv.primaryTileIndex.coerceIn(0, validAssigned.lastIndex),
-                            zoomedTileIndex = curMv.zoomedTileIndex?.takeIf { it in validAssigned.indices },
+                            primaryTileIndex = nextPrimary,
+                            zoomedTileIndex = nextZoomed,
                             tileErrors = emptyMap(),
                             tileErrorCodes = emptyMap(),
                         ),
@@ -643,6 +672,34 @@ class MultiViewController(
                 )
             }
         }
+    }
+
+    // M98: Remap primaryTileIndex and zoomedTileIndex by channel ID rather than stale numeric index,
+    // and keep PiP primary picture synchronized with the audible/focused tile.
+    private fun remapTileIndices(
+        previous: MultiViewUiState,
+        assigned: List<ChannelEntity>,
+        nextLayout: String,
+        focusedIdx: Int,
+    ): Pair<Int, Int?> {
+        if (assigned.isEmpty()) return 0 to null
+        val maxIdx = assigned.lastIndex
+        val safeFocus = focusedIdx.coerceIn(0, maxIdx)
+        val prevPrimaryId = previous.tileChannels.getOrNull(previous.primaryTileIndex)?.channelId
+        val prevZoomedId = previous.zoomedTileIndex?.let { previous.tileChannels.getOrNull(it)?.channelId }
+        val isEnteringPip = nextLayout.equals(MultiViewLayoutPreset.PIP.wireId, ignoreCase = true) &&
+            !previous.layout.equals(MultiViewLayoutPreset.PIP.wireId, ignoreCase = true)
+        val remappedPrimary = when {
+            isEnteringPip -> safeFocus
+            previous.tileChannels.isEmpty() -> previous.primaryTileIndex.coerceIn(0, maxIdx)
+            else -> prevPrimaryId?.let { id -> assigned.indexOfFirst { it.channelId == id }.takeIf { it >= 0 } } ?: safeFocus
+        }
+        val remappedZoomed = when {
+            !nextLayout.equals(previous.layout, ignoreCase = true) -> null
+            previous.tileChannels.isEmpty() -> previous.zoomedTileIndex?.coerceIn(0, maxIdx)
+            else -> prevZoomedId?.let { id -> assigned.indexOfFirst { it.channelId == id }.takeIf { it >= 0 } }
+        }
+        return remappedPrimary.coerceIn(0, maxIdx) to remappedZoomed
     }
 
     private fun normalizeRequestedLayout(rawLayout: String, budget: MultiViewBudget): String {
@@ -697,14 +754,23 @@ class MultiViewController(
                 cur.copy(multiView = mv.copy(layout = effective))
             } else {
                 val maxIdx = fitted.lastIndex.coerceAtLeast(0)
+                val audibleId = current.tileChannels.getOrNull(current.audioPlayingTileIndex)?.channelId
+                val nextAudio = audibleId?.let { id -> fitted.indexOfFirst { it.channelId == id }.takeIf { it >= 0 } }
+                    ?: mv.audioPlayingTileIndex.coerceIn(0, maxIdx)
+                val nextFocus = if (mv.focusedTileIndex == mv.audioPlayingTileIndex) {
+                    nextAudio
+                } else {
+                    mv.focusedTileIndex.coerceIn(0, maxIdx)
+                }
+                val (nextPrimary, nextZoomed) = remapTileIndices(current, fitted, effective, nextAudio)
                 cur.copy(
                     multiView = mv.copy(
                         layout = effective,
                         tileChannels = fitted,
-                        focusedTileIndex = mv.focusedTileIndex.coerceIn(0, maxIdx),
-                        audioPlayingTileIndex = mv.audioPlayingTileIndex.coerceIn(0, maxIdx),
-                        primaryTileIndex = mv.primaryTileIndex.coerceIn(0, maxIdx),
-                        zoomedTileIndex = mv.zoomedTileIndex?.takeIf { it in fitted.indices },
+                        focusedTileIndex = nextFocus,
+                        audioPlayingTileIndex = nextAudio,
+                        primaryTileIndex = nextPrimary,
+                        zoomedTileIndex = nextZoomed,
                         tileErrors = mv.tileErrors.filterKeys { it in fitted.indices },
                         tileErrorCodes = mv.tileErrorCodes.filterKeys { it in fitted.indices },
                     )
@@ -940,12 +1006,13 @@ class MultiViewController(
         val audibleId = previous.tileChannels.getOrNull(previous.audioPlayingTileIndex)?.channelId
         val retainedIndex = assigned.indexOfFirst { it.channelId == audibleId }
         val focusedIdx = if (retainedIndex >= 0) retainedIndex else previous.focusedTileIndex.coerceIn(0, assigned.lastIndex)
+        val (nextPrimaryIdx, nextZoomedIdx) = remapTileIndices(previous, assigned, previous.layout, focusedIdx)
         val updatedMulti = previous.copy(
             tileChannels = assigned,
             focusedTileIndex = focusedIdx,
             audioPlayingTileIndex = focusedIdx,
-            primaryTileIndex = previous.primaryTileIndex.coerceIn(assigned.indices),
-            zoomedTileIndex = previous.zoomedTileIndex?.takeIf { it in assigned.indices },
+            primaryTileIndex = nextPrimaryIdx,
+            zoomedTileIndex = nextZoomedIdx,
             tileErrors = preservedErrors,
             tileErrorCodes = preservedCodes,
             statusNotice = when {
@@ -1601,6 +1668,8 @@ class MultiViewController(
         tileDnsCursors.clear()
         multiViewRecoveryJobs.values.forEach { it.cancel() }
         multiViewRecoveryJobs.clear()
+        tileSustainedPlayJobs.values.forEach { it.cancel() }
+        tileSustainedPlayJobs.clear()
         // Backgrounding releases the players but retains the layout and its original selections.
         playerPool.releaseMultiViewSlots()
     }

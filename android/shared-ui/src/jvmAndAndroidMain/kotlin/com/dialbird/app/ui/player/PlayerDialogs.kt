@@ -355,6 +355,7 @@ internal fun PlayerQuickOptionsDialog(
     onCycleAspect: () -> Unit,
     onSleep: () -> Unit,
     onToggleStats: () -> Unit,
+    onRunChannelDiagnostics30s: (() -> Unit)? = null,
     onToggleFormatBadges: () -> Unit,
     onToggleSubUseMargins: () -> Unit,
     onOpenEdgeSyncBar: () -> Unit,
@@ -405,6 +406,13 @@ internal fun PlayerQuickOptionsDialog(
                         accentTint = DialbirdGold,
                         onClick = onToggleStats,
                     )
+                    if (onRunChannelDiagnostics30s != null) {
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.settings_channel_diag_30s_run),
+                            accentTint = DialbirdAccentText,
+                            onClick = onRunChannelDiagnostics30s,
+                        )
+                    }
                     DialbirdActionPill(
                         label = stringResource(Res.string.player_format_badges_title),
                         selected = showFormatBadges,

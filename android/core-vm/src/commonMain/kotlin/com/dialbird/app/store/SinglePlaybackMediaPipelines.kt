@@ -756,10 +756,26 @@ internal class SinglePlaybackMediaPipelines(
         val parsed = baseUrl.toParsedHttpUrlOrNull() ?: return null
         val authHeader = target.plan.authHeaderValue.trim()
         if (authHeader.isEmpty()) return null
-        val cleanUrl = parsed.newBuilder().removeAllQueryParameters("api_key").build().toString()
+        val isTranscodeHls = target.usingTranscode || baseUrl.contains(".m3u8", ignoreCase = true)
+        val castUrl = if (isTranscodeHls) {
+            // M147: Jellyfin DynamicHlsController requires auth on transcoded HLS manifests, and
+            // Chromecast Default Media Receiver cannot send custom headers. Attach api_key only when
+            // transport security permits (HTTPS, private LAN, or strict HTTPS disabled).
+            val canAttachQueryToken = parsed.scheme.equals("https", ignoreCase = true) ||
+                target.plan.allowPrivateLan ||
+                !store.uiStateHolder.value.strictHttpsCredentials
+            if (!canAttachQueryToken || cfg.accessToken.isBlank()) return null
+            parsed.newBuilder()
+                .removeAllQueryParameters("api_key")
+                .addQueryParameter("api_key", cfg.accessToken)
+                .build()
+                .toString()
+        } else {
+            parsed.newBuilder().removeAllQueryParameters("api_key").build().toString()
+        }
         val headers = mapOf("Authorization" to authHeader)
         return ResolvedPlaybackRequest(
-            url = cleanUrl,
+            url = castUrl,
             userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
             headers = headers,
             allowPrivateLan = target.plan.allowPrivateLan,
@@ -1035,6 +1051,12 @@ internal class SinglePlaybackMediaPipelines(
                     !curState.plex.activeHomeUserUuid.trim().equals(initialHomeUserUuid, ignoreCase = true) ||
                     !OfflineDownloadPolicy.allowsEnqueue(effectiveSection, effectiveRating, curState)
                 ) {
+                    return@launch
+                }
+                // M84: Refuse partial 1-of-N downloads for multi-part split Plex movies so they never replace full online playback.
+                val partCount = resolvedItem.primaryMedia?.parts?.size ?: item.primaryMedia?.parts?.size ?: 0
+                if (partCount > 1) {
+                    store.showToast(store.str(VmStringKey.VOD_ERR_LOAD_FAILED))
                     return@launch
                 }
                 val originalPart = resolvedItem.primaryPart

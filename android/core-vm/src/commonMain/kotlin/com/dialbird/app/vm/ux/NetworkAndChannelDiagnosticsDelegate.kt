@@ -449,14 +449,51 @@ internal class NetworkAndChannelDiagnosticsDelegate(
         var completed = false
         var finalReport: ChannelDiagnostics30sReport? = null
         try {
+            // M240: If 30 s diagnostics is started while the channel is not playing (e.g. from Settings),
+            // open the channel in single player first so slot 0 actually produces playback samples.
+            var openedForDiagnostics = false
+            var baselineChannelId = ""
             withContext(ctx.mainImmediate) {
                 if (diagnosticsGeneration.get() == generation) {
                     _channelDiagnostics30sFlow.value = startState
                     ctx.ui.update { cur -> cur.copy(channelDiagnostics30s = startState) }
+                    val curSp = ctx.ui.value.singlePlayer
+                    if (channel != null && (!curSp.isSinglePlayerOpen || curSp.activeChannelId != cleanId)) {
+                        ctx.host.openChannelForDiagnostics(channel)
+                        openedForDiagnostics = ctx.ui.value.singlePlayer.isSinglePlayerOpen &&
+                            ctx.ui.value.singlePlayer.activeChannelId == cleanId
+                    }
+                    baselineChannelId = ctx.ui.value.singlePlayer.activeChannelId
+                }
+            }
+            if (openedForDiagnostics && intervalMs >= 50L) {
+                val maxWaitMs = minOf(8_000L, intervalMs * 8L)
+                val pollMs = minOf(250L, intervalMs).coerceAtLeast(1L)
+                var waitedMs = 0L
+                while (waitedMs < maxWaitMs && diagnosticsGeneration.get() == generation) {
+                    val curSp = ctx.ui.value.singlePlayer
+                    if (!curSp.isSinglePlayerOpen || (curSp.activeChannelId.isNotBlank() && curSp.activeChannelId != cleanId)) {
+                        break
+                    }
+                    val probe = ctx.host.captureCurrentDiagnostics(0)
+                    if (probe != null && (probe.videoBitrateKbps > 0 || probe.frameRate > 0f || probe.bufferedDurationMs > 0L)) {
+                        break
+                    }
+                    delay(pollMs)
+                    waitedMs += pollMs
                 }
             }
             for (step in 1..boundedDuration) {
                 delay(intervalMs)
+                // M240: Stop early if the user switched to a different channel mid-run so samples aren't misattributed.
+                val liveSp = ctx.ui.value.singlePlayer
+                if (liveSp.isSinglePlayerOpen &&
+                    liveSp.activeChannelId.isNotBlank() &&
+                    liveSp.activeChannelId != cleanId &&
+                    liveSp.activeChannelId != baselineChannelId
+                ) {
+                    break
+                }
                 val snap = ctx.host.captureCurrentDiagnostics(0) ?: StreamDiagnosticsSnapshot.EMPTY
                 if (initialRebuffers == null) initialRebuffers = snap.rebufferCount
                 if (initialUnderruns == null) initialUnderruns = snap.audioUnderrunCount

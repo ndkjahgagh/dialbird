@@ -357,9 +357,12 @@ internal class JellyfinPlaybackSessionDelegate(
                     stopActiveJellyfinSessionIfNeeded(curTarget, posMs = endPosMs, isPaused = true)
                     break
                 }
-                if (ctx.ui.value.singlePlayer.upNextCountdownSec > 0 || ctx.ui.value.singlePlayer.isPaused) {
+                // M86: Keep sending progress heartbeats while paused (with isPaused=true) so Jellyfin
+                // does not kill paused HLS transcodes after 60 s or drop idle sessions after 5 min.
+                if (ctx.ui.value.singlePlayer.upNextCountdownSec > 0) {
                     continue
                 }
+                val pausedNow = ctx.ui.value.singlePlayer.isPaused
                 val rawPosMs = ctx.playback.slot0PositionMs()?.takeIf { it >= 0L }
                 val posMs = resolveSafeReportPositionMs(curTarget.plan.playSessionId, rawPosMs) ?: continue
                 val activePlan = curTarget.plan
@@ -367,7 +370,7 @@ internal class JellyfinPlaybackSessionDelegate(
                 reportJellyfinProgressAsync(
                     plan = activePlan,
                     positionMs = posMs,
-                    isPaused = false,
+                    isPaused = pausedNow,
                     isTranscoding = curTarget.usingTranscode,
                     stopped = false,
                     playMethod = method,

@@ -2022,6 +2022,14 @@ fun PlayerScreen(
                         showSleepTimerModal = true
                     },
                     onToggleStats = viewModel::toggleStatsForNerds,
+                    onRunChannelDiagnostics30s = if (sp.isLiveStream && sp.activeChannelId.isNotBlank()) {
+                        {
+                            showTuningModal = false
+                            viewModel.runChannelDiagnostics30s(sp.activeChannelId)
+                        }
+                    } else {
+                        null
+                    },
                     onToggleFormatBadges = { viewModel.setShowFormatBadges(!state.showFormatBadges) },
                     onToggleSubUseMargins = { viewModel.setSubUseMargins(!state.subUseMargins) },
                     onOpenEdgeSyncBar = {

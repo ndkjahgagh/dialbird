@@ -139,12 +139,16 @@ internal class PlexTimelineAndOutboxDelegate(
             var termMessage: String? = null
 
             ctx.plexReportMutex.withLock {
-                if (normalizedState == "stopped" && sessionIdentifier.isNotBlank()) {
+                // M88: Reject any timeline state (playing, paused, or stopped) for an already-stopped session
+                // so stale transitions after end-of-stream or backgrounding never leave ghost Plex sessions.
+                if (sessionIdentifier.isNotBlank()) {
                     if (sessionIdentifier in stoppedSessions) return@withLock
-                    if (stoppedSessions.size >= PlexControllerContext.MAX_STOPPED_SESSIONS) {
-                        stoppedSessions.iterator().let { it.next(); it.remove() }
+                    if (normalizedState == "stopped") {
+                        if (stoppedSessions.size >= PlexControllerContext.MAX_STOPPED_SESSIONS) {
+                            stoppedSessions.iterator().let { it.next(); it.remove() }
+                        }
+                        stoppedSessions.add(sessionIdentifier)
                     }
-                    stoppedSessions.add(sessionIdentifier)
                 }
                 val transcodeToStopOnStopped = if (normalizedState == "stopped") {
                     ctx.takeActiveTranscodeSession(sessionIdentifier.takeIf { it.isNotBlank() })

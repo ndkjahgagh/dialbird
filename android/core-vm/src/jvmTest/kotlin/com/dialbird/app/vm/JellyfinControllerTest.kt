@@ -589,7 +589,7 @@ class JellyfinControllerTest {
             runCurrent()
             if (predicate()) return
             if (System.nanoTime() >= deadline) break
-            withContext(Dispatchers.Default) { kotlinx.coroutines.delay(15L) }
+            Thread.sleep(15L)
         }
         runCurrent()
     }
@@ -679,6 +679,46 @@ class JellyfinControllerTest {
             val stopObj = jsonCodec.parseToJsonElement(stopEntry!!.second).jsonObject
             assertEquals(1_200_000_000L, stopObj["PositionTicks"]?.jsonPrimitive?.content?.toLong())
             assertTrue(e.c.jellyfinHomeStale)
+        } finally {
+            e.c.cancelProgressHeartbeat()
+        }
+    }
+
+    @Test fun m86_pausedHeartbeat_sendsPeriodicProgressWithIsPausedTrue() = runTest(dispatcher) {
+        val jsonCodec = Json { ignoreUnknownKeys = true }
+        val requests = CopyOnWriteArrayList<Pair<String, String>>()
+        val e = mockEnv(
+            initial = configuredUi().copy(
+                singlePlayer = ActivePlaybackState(
+                    isSinglePlayerOpen = true,
+                    isJellyfinPlayback = true,
+                    isPaused = true,
+                ),
+            ),
+        ) { req, body ->
+            requests.add(req.url.encodedPath to body)
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(204)
+                .message("No Content")
+                .body(ByteArray(0).toResponseBody(null))
+                .build()
+        }
+        try {
+            e.c.getOrCreateJellyfinClient()
+            val t = target("ps-paused-hb")
+            e.playback.activeTarget = t
+            e.playback.position = 42_000L
+            e.host.playbackStatus = SlotPlaybackStatus.READY
+
+            e.c.startJellyfinProgressHeartbeat(t)
+            advanceTimeBy(15_000L)
+            awaitCondition { requests.any { it.first.endsWith("/Sessions/Playing/Progress") } }
+            val progressEntry = requests.firstOrNull { it.first.endsWith("/Sessions/Playing/Progress") }
+            assertNotNull(progressEntry)
+            val obj = jsonCodec.parseToJsonElement(progressEntry!!.second).jsonObject
+            assertEquals(true, obj["IsPaused"]?.jsonPrimitive?.booleanOrNull)
         } finally {
             e.c.cancelProgressHeartbeat()
         }

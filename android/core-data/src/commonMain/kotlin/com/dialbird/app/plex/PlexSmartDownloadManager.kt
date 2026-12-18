@@ -218,6 +218,8 @@ class PlexSmartDownloadManager(
                         return@withClaim
                     }
 
+                    // M84: Skip multi-part split Plex items rather than downloading only part 1.
+                    if ((fullEp.primaryMedia?.parts?.size ?: 0) > 1) return@withClaim
                     val playablePart = fullEp.primaryPart ?: return@withClaim
 
                     if (maxStorageBytes > 0L) {

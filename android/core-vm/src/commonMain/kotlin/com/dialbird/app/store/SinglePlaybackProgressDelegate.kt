@@ -434,10 +434,13 @@ internal class SinglePlaybackProgressDelegate(
     }
 
     fun persistActiveNonLiveProgress(includeJellyfin: Boolean = true) {
-        if (store.castBridge.activeCastTarget != null) {
+        val isCastingTarget = store.castBridge.activeCastTarget != null
+        if (isCastingTarget) {
             store.castBridge.persistNonLiveProgress(includeJellyfin = includeJellyfin)
         }
-        if (store.activeTarget != null || playback.activeOfflineDownload != null || store.castBridge.activeCastTarget == null) {
+        // M58: Do not report torn-down local slot 0 (pos=0) to Plex/Jellyfin while casting remotely.
+        val hasLocalSlot0 = store.playbackEngine.hasSlot(0)
+        if (!isCastingTarget || hasLocalSlot0 || playback.activeOfflineDownload != null) {
             persistCurrentNonLiveProgress(includeJellyfin = includeJellyfin)
         }
     }
@@ -464,7 +467,17 @@ internal class SinglePlaybackProgressDelegate(
                 saveWatchProgressInternal("offline_vod", offline.downloadId, offline.title, null, posMs, durMs, profileId = offline.profileId)
             }
             if (offline.sourceId == "plex") {
-                val reachedThreshold = markCompleted || hasReachedWatchedThreshold(posMs, durMs)
+                // M84: Do not mark a multi-part Plex title watched if the downloaded file is shorter than the full item.
+                val plexState = store.uiStateHolder.value.plex
+                val residentTotalMs = (sequenceOf(plexState.detailItem).filterNotNull() +
+                    plexState.detailChildren.asSequence() +
+                    plexState.sectionItems.asSequence() +
+                    plexState.searchResults.asSequence() +
+                    plexState.hubs.asSequence().flatMap { it.items.asSequence() })
+                    .firstOrNull { it.ratingKey == offline.itemId }
+                    ?.durationMs ?: 0L
+                val isPartialOfflineFile = durMs > 0L && residentTotalMs > durMs + 60_000L
+                val reachedThreshold = !isPartialOfflineFile && (markCompleted || hasReachedWatchedThreshold(posMs, durMs))
                 val pinnedProfileId = offline.profileId
                 val pinnedMachineId = offline.plexServerMachineId
                 val pinnedUserUuid = offline.plexUserUuid
@@ -534,7 +547,9 @@ internal class SinglePlaybackProgressDelegate(
                 }
             }
             is ActivePlaybackTarget.PlexItemTarget -> {
-                if (!markCompleted) {
+                // M88: Skip online timeline transitions if the session was already stopped (keep offline outbox writes).
+                val canReport = target.plan.isOffline || playback.activePlexSessionId == target.plan.sessionIdentifier
+                if (!markCompleted && canReport) {
                     playback.mediaPipelines.reportPlexTimelineTransition(
                         target = target,
                         state = if (store.uiStateHolder.value.singlePlayer.isPaused) "paused" else "playing",

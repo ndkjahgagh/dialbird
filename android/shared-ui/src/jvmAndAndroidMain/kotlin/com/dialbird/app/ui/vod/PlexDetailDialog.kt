@@ -393,9 +393,11 @@ internal fun PlexDetailDialog(
                 }
             }
 
-            // Offline Download Actions & Smart Rule
+            // Offline Download Actions & Smart Rule (M84: hide downloads for multi-part split Plex items)
             val downloadTarget = playableTarget?.takeIf {
-                !state.isMutationRestricted && OfflineDownloadPolicy.allowsEnqueue(it.librarySectionTitle, it.contentRating, state)
+                !state.isMutationRestricted &&
+                    (it.primaryMedia?.parts?.size ?: 1) <= 1 &&
+                    OfflineDownloadPolicy.allowsEnqueue(it.librarySectionTitle, it.contentRating, state)
             }
             val canManageRule = !state.isMutationRestricted && seriesKey.isNotBlank() &&
                 OfflineDownloadPolicy.allowsEnqueue(item.librarySectionTitle, item.contentRating, state)

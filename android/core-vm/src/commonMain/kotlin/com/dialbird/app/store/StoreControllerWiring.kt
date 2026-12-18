@@ -288,6 +288,9 @@ internal fun DialbirdStore.createUxPersonalization(): UxPersonalizationAndDiagno
             this@createUxPersonalization.openContinueWatchingItem(item, startOver = startOver)
         override fun captureCurrentDiagnostics(slotIndex: Int): StreamDiagnosticsSnapshot? =
             this@createUxPersonalization.captureCurrentDiagnostics(slotIndex)
+        override fun openChannelForDiagnostics(channel: ChannelEntity) {
+            this@createUxPersonalization.openChannelInSinglePlayer(channel)
+        }
         override fun getVodCaptionOffsetMs(scopeKey: String): Int? =
             storePlatform.getVodCaptionOffsetMs(scopeKey)
         override fun saveVodCaptionOffsetMs(scopeKey: String, offsetMs: Int) =
@@ -1113,6 +1116,7 @@ internal fun DialbirdStore.createCastStoreOps(): CastStoreOps = object : CastSto
         singlePlayback.mediaPipelines.buildJellyfinCastRequest(target)
     override fun persistActiveNonLiveProgress(includeJellyfin: Boolean) =
         singlePlayback.persistActiveNonLiveProgress(includeJellyfin)
+    override fun stopPlexTimelineHeartbeat() = plexController.stopTimelineHeartbeat()
     override fun stopActiveJellyfinSessionIfNeeded(target: ActivePlaybackTarget?, posMs: Long?, isPaused: Boolean) =
         singlePlayback.stopActiveJellyfinSessionIfNeeded(target, posMs, isPaused)
     override fun reportJellyfinProgressAsync(

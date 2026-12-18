@@ -212,6 +212,9 @@ internal class SinglePlaybackCoordinator(
         stateUpdate: (MainUiState) -> MainUiState,
     ) {
         prepareLocalPlaybackTargetChange(preservePromotedMultiView = preservePromotedMultiView)
+        // M146: Clear any stale pending cast target once a local playback transition starts.
+        store.castBridge.pendingCastTarget = null
+        store.castBridge.pendingCastStartPosMs = 0L
         rememberedNonLivePosition = null
         backgroundLiveAudioReloadCount = 0
         waitingForConnectivitySlot0 = false
@@ -2571,6 +2574,9 @@ internal class SinglePlaybackCoordinator(
             }
         }
         slot0.play()
+        if (store.activeTarget is ActivePlaybackTarget.JellyfinItemTarget) {
+            store.jellyfin.onPlaybackPauseChanged(isPaused = false)
+        }
         if (!state.singlePlayer.isLiveStream) startWatchProgressTracker()
     }
 
@@ -2587,9 +2593,10 @@ internal class SinglePlaybackCoordinator(
         val state0 = store.slotState0Internal() ?: return
         if (!store.playbackEngine.hasSlot(0)) return
         if (state0.playWhenReady || wasAfrPaused) {
-            persistCurrentNonLiveProgress()
+            // M86: Pause slot 0 and set isPaused=true BEFORE persisting so Jellyfin/Plex reports carry isPaused=true.
             store.slot0HandleInternal().pause()
             store.uiStateHolder.update { cur -> cur.copy(singlePlayer = cur.singlePlayer.copy(isPaused = true)) }
+            persistCurrentNonLiveProgress()
             store.catalogProjection.flushDeferredTvHomeWatchNextSync()
         }
     }

@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
@@ -877,6 +878,46 @@ class CastSessionControllerTest {
         e.device.onSessionDisconnected!!.invoke(0L, 0L)
         assertEquals(listOf<Pair<ActivePlaybackTarget?, Long?>>(target to null), e.host.jellyfinStops)
         assertEquals(0, e.playback.closes) // no player open, nothing to close
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun m57_periodicCastProgressTickerPersistsNonLiveWhileConnectedAndStopsOnTeardown() = runTest(dispatcher) {
+        val e = env()
+        e.cast.wireCastControllerIfNeeded()
+        e.device.connect()
+        val rep = replay()
+        e.cast.updateActiveCastTarget(rep, null)
+
+        advanceTimeBy(10_500L)
+        assertTrue(
+            "Periodic cast progress ticker must persist non-live progress every 10 s",
+            e.host.progressCalls.contains("false:null:null:true"),
+        )
+        val countAfterFirstTick = e.host.progressCalls.size
+
+        // Disconnecting tears down remote playback and cancels the ticker
+        e.device.onSessionDisconnected!!.invoke(0L, 0L)
+        val countAfterTeardown = e.host.progressCalls.size
+        advanceTimeBy(30_000L)
+        assertEquals("Ticker must stop after teardown", countAfterTeardown, e.host.progressCalls.size)
+        assertTrue(countAfterFirstTick >= 1)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun m146_sessionStartFailedClearsPendingTargetAndResumesLocalPlayback() = runTest(dispatcher) {
+        val e = env(MainUiState(singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true)))
+        e.cast.wireCastControllerIfNeeded()
+        val tappedChannel = live()
+        e.cast.pendingCastTarget = tappedChannel
+        e.cast.pendingCastStartPosMs = 5_000L
+        e.host.slot0 = true
+
+        e.device.onMediaError!!.invoke(CastErrorReason.SESSION_START_FAILED)
+        assertNull("SESSION_START_FAILED must clear pendingCastTarget", e.cast.pendingCastTarget)
+        assertEquals(0L, e.cast.pendingCastStartPosMs)
+        assertTrue("Local slot 0 must resume after SESSION_START_FAILED", e.host.events.contains("resume"))
         e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
     }
 }

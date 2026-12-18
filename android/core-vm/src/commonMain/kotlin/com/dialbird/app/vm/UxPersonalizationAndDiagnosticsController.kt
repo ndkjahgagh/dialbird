@@ -81,6 +81,8 @@ interface UxPersonalizationHost {
     fun openJellyfinPlayback(item: JellyfinItem, startOver: Boolean)
     fun openContinueWatchingItem(item: PlaybackProgressEntity, startOver: Boolean)
     fun captureCurrentDiagnostics(slotIndex: Int = 0): StreamDiagnosticsSnapshot?
+    // M240: Open the requested channel in single player when 30 s diagnostics is launched from Settings.
+    fun openChannelForDiagnostics(channel: ChannelEntity) {}
     fun getVodCaptionOffsetMs(scopeKey: String): Int?
     fun saveVodCaptionOffsetMs(scopeKey: String, offsetMs: Int)
     fun updateCaptionOffsetMs(offsetMs: Long)

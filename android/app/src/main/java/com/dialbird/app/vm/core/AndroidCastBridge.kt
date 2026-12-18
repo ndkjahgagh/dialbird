@@ -1008,6 +1008,8 @@ class AndroidCastBridge(
                     val prevCastPosMs = castDevice.progress.value.positionMs.takeIf { it > 0L }
                     ops.persistActiveNonLiveProgress(false)
                     ops.jellyfin.cancelProgressHeartbeat()
+                    // M58: Stop any active local Plex timeline heartbeat before tearing down slot 0.
+                    ops.stopPlexTimelineHeartbeat()
                     val prevLocalJf = ops.activeTarget as? ActivePlaybackTarget.JellyfinItemTarget
                     val prevCast = controller.activeCastTarget
                     val prevCastJf = prevCast as? ActivePlaybackTarget.JellyfinItemTarget

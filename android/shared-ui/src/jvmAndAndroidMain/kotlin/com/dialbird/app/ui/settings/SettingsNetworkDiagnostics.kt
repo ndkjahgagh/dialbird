@@ -206,6 +206,7 @@ internal fun NetworkDiagnosticsSettingsCard(
             activeLocale = activeLocale,
             onRunDiagnostics = viewModel::runChannelDiagnostics30s,
             onCancelDiagnostics = viewModel::cancelChannelDiagnostics30s,
+            onClearError = viewModel::dismissChannelDiagnostics30s,
         )
     }
 }
@@ -221,8 +222,18 @@ private fun ChannelDiagnostics30sCard(
     activeLocale: Locale,
     onRunDiagnostics: (String) -> Unit,
     onCancelDiagnostics: () -> Unit,
+    onClearError: () -> Unit = {},
 ) {
     val diag by diagnosticsFlow.collectAsStateMultiplatform()
+    // M240: Clear stale non-running diagnostics error when leaving Settings so it never pops over the next video.
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            val cur = diagnosticsFlow.value
+            if (!cur.isRunning && cur.error != null) {
+                onClearError()
+            }
+        }
+    }
     val isTv = LocalIsTvDevice.current
     val numberLocale = remember(activeLocale) { LocaleFormatters.westernDigitLocale(activeLocale) }
     val diagActionFocus = remember { FocusRequester() }

@@ -79,6 +79,7 @@ interface CastStoreOps {
     fun iptvVodRequest(item: VodCatalogItem, episode: VodEpisodeItem?): ResolvedPlaybackRequest?
     fun buildJellyfinCastRequest(target: ActivePlaybackTarget.JellyfinItemTarget): ResolvedPlaybackRequest?
     fun persistActiveNonLiveProgress(includeJellyfin: Boolean)
+    fun stopPlexTimelineHeartbeat() {}
     fun stopActiveJellyfinSessionIfNeeded(target: ActivePlaybackTarget?, posMs: Long?, isPaused: Boolean)
     fun reportJellyfinProgressAsync(
         plan: JellyfinPlaybackPlan,

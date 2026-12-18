@@ -38,6 +38,8 @@ import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.decodeFromString
@@ -112,11 +114,13 @@ class CastSessionController(
     private val prefs: CastPrefs,
     private val toasts: ToastController,
     private val strings: Strings,
+    private val castProgressIntervalMs: Long = 10_000L,
 ) : DomainController(parent) {
     private val prefJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     val castProgress: StateFlow<CastPlaybackProgress> = castController.progress
     private var castControllerWired = false
+    private var castProgressTickerJob: Job? = null
     var activeCastTarget: ActivePlaybackTarget? = null
     var pendingCastTarget: ActivePlaybackTarget? = null
     var pendingCastStartPosMs: Long = 0L
@@ -134,6 +138,32 @@ class CastSessionController(
         activeCastTarget = target
         host.bindCastProgressOwner(ref?.localOwnerProfileId)
         persistActiveCastRef(ref)
+        syncCastProgressTicker(target)
+    }
+
+    // M57: Periodically persist non-live cast progress (Continue Watching + Jellyfin/Plex timelines)
+    // every 10 s while connected and playing so process death during a cast never loses the whole movie.
+    private fun syncCastProgressTicker(target: ActivePlaybackTarget?) {
+        castProgressTickerJob?.cancel()
+        castProgressTickerJob = null
+        if (target == null || target is ActivePlaybackTarget.LiveChannel || castProgressIntervalMs <= 0L) return
+        castProgressTickerJob = scope.launch {
+            while (isActive) {
+                delay(castProgressIntervalMs)
+                val curTarget = activeCastTarget
+                if (curTarget == null || curTarget is ActivePlaybackTarget.LiveChannel) break
+                val st = castController.state.value
+                if (!st.isConnected) break
+                if (!st.isPaused && !st.isBuffering && st.errorReason == CastErrorReason.NONE) {
+                    host.persistCastNonLiveProgress(
+                        markCompleted = false,
+                        overridePosMs = null,
+                        overrideDurMs = null,
+                        includeJellyfin = true,
+                    )
+                }
+            }
+        }
     }
 
     fun persistActiveCastRef(ref: CastTargetRef?) {
@@ -567,10 +597,14 @@ class CastSessionController(
         castController.onMediaError = { reason ->
             val prevTarget = activeCastTarget
             val castPosMs = castController.progress.value.positionMs.takeIf { it > 0L }
+            // M146: On SESSION_START_FAILED, clear pendingCastTarget and reopen it locally instead of
+            // leaving a stale target parked for the next Cast connect.
+            val isSessionStartFailed = reason == CastErrorReason.SESSION_START_FAILED
             teardownRemotePlayback(
                 target = prevTarget,
                 jellyfinPosMs = castPosMs,
                 plexStopped = true,
+                clearPendingTarget = isSessionStartFailed,
             )
             val msg = when (reason) {
                 CastErrorReason.NETWORK_UNREACHABLE -> strings.str(VmStringKey.CAST_ERR_NETWORK)
@@ -579,6 +613,9 @@ class CastSessionController(
                 CastErrorReason.LOAD_FAILED, CastErrorReason.NONE -> strings.str(VmStringKey.CAST_ERR_LOAD_FAILED)
             }
             toasts.showToast(msg)
+            if (isSessionStartFailed && prevTarget == null) {
+                restoreLocalPlaybackAfterCastDisconnect(null)
+            }
         }
         castController.onMediaCanceled = { lastPosMs, lastDurMs ->
             teardownRemotePlayback(
@@ -840,6 +877,8 @@ class CastSessionController(
     /** The cast half of the VM's onCleared: release the capacity lease, then the Cast SDK. */
     override fun onCleared() {
         super.onCleared()
+        castProgressTickerJob?.cancel()
+        castProgressTickerJob = null
         StreamCapacity.device.release(castCapacityOwner)
         castController.release()
     }
