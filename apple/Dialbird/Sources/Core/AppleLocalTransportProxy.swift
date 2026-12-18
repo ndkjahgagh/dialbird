@@ -1349,7 +1349,8 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
     func registerRoute(
         targetUrl: URL,
         headers: [String: String],
-        customAuthHeaderNames: Set<String> = []
+        customAuthHeaderNames: Set<String> = [],
+        allowPrivateLan: Bool = false
     ) -> RegisteredRoute? {
         guard let origin = AppleStreamSecurity.NormalizedOrigin(url: targetUrl) else { return nil }
         ensureStarted()
@@ -1374,7 +1375,9 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
             targetUrl: targetUrl,
             initialTail: tail,
             initialOrigin: origin,
-            initialTargetIsLan: AppleStreamSecurity.isPrivateOrLanUrl(targetUrl),
+            // H27: Honor ResolvedPlaybackRequest.allowPrivateLan so *.plex.direct, *.ts.net, and split-DNS
+            // LAN hosts are allowed through the pinned hop instead of failing with HTTP 403.
+            initialTargetIsLan: AppleStreamSecurity.isPrivateOrLanUrl(targetUrl) || allowPrivateLan,
             headers: headers,
             customAuthHeaderNames: customAuthHeaderNames
         )
@@ -1391,14 +1394,16 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
     func registerRouteAsync(
         targetUrl: URL,
         headers: [String: String],
-        customAuthHeaderNames: Set<String> = []
+        customAuthHeaderNames: Set<String> = [],
+        allowPrivateLan: Bool = false
     ) async -> RegisteredRoute? {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let route = self.registerRoute(
                     targetUrl: targetUrl,
                     headers: headers,
-                    customAuthHeaderNames: customAuthHeaderNames
+                    customAuthHeaderNames: customAuthHeaderNames,
+                    allowPrivateLan: allowPrivateLan
                 )
                 continuation.resume(returning: route)
             }
@@ -2091,13 +2096,27 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
                 return
             }
             guard !self.delegate.isStreamCancelled(state) else { return }
-            guard let approvedIps = AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(
+            guard let resolvedIps = AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(
                 host: origin.host,
                 allowPrivateLan: allowPrivateForHop
             ) else {
                 self.delegate.cancelStream(state)
                 self.sendSimpleErrorAndClose(conn: state.connection, status: "403 Forbidden")
                 return
+            }
+            // H27: For *.plex.direct hosts, intersect resolved IPs with the IP encoded in the first label
+            // so DNS-rebinding protection remains intact even when allowPrivateLan is enabled.
+            let approvedIps: [String]
+            if let expectedPlexIp = ApplePlexSmbPathHelper.extractPlexDirectIpv4(fromHost: origin.host) {
+                let matched = resolvedIps.filter { $0 == expectedPlexIp }
+                guard !matched.isEmpty else {
+                    self.delegate.cancelStream(state)
+                    self.sendSimpleErrorAndClose(conn: state.connection, status: "403 Forbidden")
+                    return
+                }
+                approvedIps = matched
+            } else {
+                approvedIps = resolvedIps
             }
 
             if let pinnedRoute = ApplePinnedHttpProvider.shared.createRoute(

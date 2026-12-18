@@ -64,7 +64,9 @@ enum AppleMpvOptionBuilder {
             "gpu-api": "vulkan",
             "gpu-context": "moltenvk",
             "hwdec": effectiveSoftware ? "no" : "videotoolbox",
-            "keep-open": "yes",
+            // H30: Match Android/Desktop keep-open=no + idle=yes so END_FILE(EOF) triggers live reconnect & auto-advance.
+            "keep-open": "no",
+            "idle": "yes",
             "tls-verify": "yes",
             "volume-max": "200",
             "sub-ass": engineConfig.useLibassForAss ? "yes" : "no",

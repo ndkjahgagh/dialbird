@@ -359,7 +359,12 @@ extension ApplePlayerSlotHandle {
         var createdRouteId: String? = nil
 
         if needsAuthProxy {
-            guard let registered = AppleOriginBoundAuthProxy.shared.registerRoute(targetUrl: url, headers: headers) else {
+            let allowLan = currentAllowPrivateLanSnapshot()
+            guard let registered = AppleOriginBoundAuthProxy.shared.registerRoute(
+                targetUrl: url,
+                headers: headers,
+                allowPrivateLan: allowLan
+            ) else {
                 engine?.emitSlotError(
                     slotId: slotId,
                     errorCode: .unavailable,
@@ -505,9 +510,7 @@ extension ApplePlayerSlotHandle {
         activeProxyRouteId = createdRouteId
         let aspectSnapshot = currentAspectMode
         let loudnessSnapshot = currentLoudnessMode
-        if config.isMultiView {
-            currentVolume = 0.0
-        }
+        // H31: Keep currentVolume set by openResolvedStream (focused audio slot = 1.0, others = 0.0).
         stateLock.unlock()
 
         if let displaced {
@@ -745,7 +748,8 @@ extension ApplePlayerSlotHandle {
                                     errorCode: .unavailable,
                                     localizedMessage: msg,
                                     httpStatusCode: httpStatus.map { KotlinInt(value: $0) },
-                                    transportErrorMessage: msg,
+                                    // H20: Generic END_FILE errors are not transport blocks; allow core retry/failover.
+                                    transportErrorMessage: nil,
                                     isBehindLiveWindow: false,
                                     isUnrecognizedFormat: false,
                                     isAudioDecoderError: false,
@@ -781,6 +785,7 @@ extension ApplePlayerSlotHandle {
         }
         let subs = currentConfig?.activeSubtitles ?? []
         let headersSnapshot = currentHeaders
+        let allowLanSnapshot = currentAllowPrivateLan
         stateLock.unlock()
         guard !subs.isEmpty else { return }
 
@@ -795,7 +800,8 @@ extension ApplePlayerSlotHandle {
             if !headersSnapshot.isEmpty && AppleOriginBoundAuthProxy.shouldProxy(url: subUrl, headers: headersSnapshot) {
                 guard let registered = AppleOriginBoundAuthProxy.shared.registerRoute(
                     targetUrl: subUrl,
-                    headers: headersSnapshot
+                    headers: headersSnapshot,
+                    allowPrivateLan: allowLanSnapshot
                 ) else {
                     continue
                 }

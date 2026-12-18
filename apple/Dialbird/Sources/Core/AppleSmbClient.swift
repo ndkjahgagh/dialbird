@@ -873,7 +873,9 @@ struct SmbProxyChunkBuffer {
                 try await flush(toSend)
                 continue
             }
-            let end = min(chunk.endIndex, chunk.index(offset, offsetBy: room))
+            // H28: Avoid RandomAccessCollection.index(_:offsetBy:) trapping when room > remaining bytes in chunk.
+            let take = min(room, chunk.endIndex - offset)
+            let end = offset + take
             buffer.append(chunk[offset..<end])
             offset = end
             if buffer.count >= flushThresholdBytes {

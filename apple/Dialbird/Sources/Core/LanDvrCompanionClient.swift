@@ -1239,7 +1239,8 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
             expectedFingerprintHex: server.serverFingerprint,
             recordingId: recordingId,
             localRoutePrefix: localRoutePrefix,
-            isLikelyPlaylistPath: nestedRelPath?.lowercased().hasSuffix(".m3u8") == true
+            isLikelyPlaylistPath: nestedRelPath?.lowercased().hasSuffix(".m3u8") == true,
+            originalRequest: req
         )
         condition.lock()
         if isStopped {
@@ -1264,12 +1265,14 @@ private final class CompanionStreamingRelayDelegate: NSObject, URLSessionDataDel
     private let recordingId: String
     private let localRoutePrefix: String
     private let isLikelyPlaylistPath: Bool
+    private let originalRequest: URLRequest
     private let stateLock = NSLock()
     private weak var session: URLSession?
     private weak var task: URLSessionDataTask?
     private let sendQueue = DispatchQueue(label: "com.dialbird.companion.relay.send")
     private var headersSent = false
     private var bufferingPlaylist = false
+    private var didRetryUnrangedPlaylist = false
     private var bufferedStatusCode = 200
     private var bufferedContentType = "application/vnd.apple.mpegurl; charset=utf-8"
     private var playlistBuffer = Data()
@@ -1281,17 +1284,47 @@ private final class CompanionStreamingRelayDelegate: NSObject, URLSessionDataDel
         expectedFingerprintHex: String,
         recordingId: String,
         localRoutePrefix: String,
-        isLikelyPlaylistPath: Bool
+        isLikelyPlaylistPath: Bool,
+        originalRequest: URLRequest
     ) {
         self.conn = conn
         self.recordingId = recordingId
         self.localRoutePrefix = localRoutePrefix
         self.isLikelyPlaylistPath = isLikelyPlaylistPath
+        self.originalRequest = originalRequest
         self.pinDelegate = CompanionPinnedSessionDelegate(
             expectedFingerprintHex: expectedFingerprintHex,
             allowTrustOnFirstUseProbe: false
         )
         super.init()
+    }
+
+    private static func isFullContentRange(_ header: String?) -> Bool {
+        guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.lowercased().hasPrefix("bytes ") else { return false }
+        let spec = raw.dropFirst(6).trimmingCharacters(in: .whitespaces)
+        let parts = spec.split(separator: "/", maxSplits: 1)
+        guard parts.count == 2,
+              let total = Int64(parts[1]),
+              total > 0 else { return false }
+        let bounds = parts[0].split(separator: "-", maxSplits: 1)
+        guard bounds.count == 2,
+              let start = Int64(bounds[0]),
+              let end = Int64(bounds[1]) else { return false }
+        return start == 0 && end == total - 1
+    }
+
+    private func makeUnrangedPlaylistRetryRequest() -> URLRequest? {
+        stateLock.lock()
+        if didRetryUnrangedPlaylist || isCancelled {
+            stateLock.unlock()
+            return nil
+        }
+        didRetryUnrangedPlaylist = true
+        stateLock.unlock()
+        var retryReq = originalRequest
+        retryReq.setValue(nil, forHTTPHeaderField: "Range")
+        return retryReq
     }
 
     func attach(session: URLSession, task: URLSessionDataTask) {
@@ -1358,12 +1391,31 @@ private final class CompanionStreamingRelayDelegate: NSObject, URLSessionDataDel
             return
         }
         let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? "video/mp2t"
-        let isPlaylist = http.statusCode == 200 &&
-            (contentType.lowercased().contains("mpegurl") || isLikelyPlaylistPath)
-        if isPlaylist {
+        let looksLikePlaylist = contentType.lowercased().contains("mpegurl") || isLikelyPlaylistPath
+        // H29: CompanionStreamHandler answers HTTP 206 to libavformat's default `Range: bytes=0-`.
+        // Treat 200 or full-body 206 playlists as rewriteable playlists (always replying 200 OK);
+        // if a partial 206 playlist slice arrives, re-request upstream without Range.
+        let isPlaylist200 = http.statusCode == 200 && looksLikePlaylist
+        let isPlaylist206 = http.statusCode == 206 && looksLikePlaylist
+        if isPlaylist200 || isPlaylist206 {
+            let isFull206 = isPlaylist206 && Self.isFullContentRange(http.value(forHTTPHeaderField: "Content-Range"))
+            if isPlaylist206 && !isFull206, let retryReq = makeUnrangedPlaylistRetryRequest() {
+                let retryTask = session.dataTask(with: retryReq)
+                stateLock.lock()
+                let cancelled = isCancelled
+                if !cancelled {
+                    self.task = retryTask
+                }
+                stateLock.unlock()
+                completionHandler(.cancel)
+                if !cancelled {
+                    retryTask.resume()
+                }
+                return
+            }
             stateLock.lock()
             bufferingPlaylist = true
-            bufferedStatusCode = http.statusCode
+            bufferedStatusCode = 200
             bufferedContentType = contentType
             let cancelled = isCancelled
             stateLock.unlock()
@@ -1461,6 +1513,11 @@ private final class CompanionStreamingRelayDelegate: NSObject, URLSessionDataDel
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         stateLock.lock()
+        // Ignore completion of a superseded task (e.g., partial 206 playlist cancelled in favor of unranged retry).
+        if let activeTask = self.task, activeTask !== task {
+            stateLock.unlock()
+            return
+        }
         let sentHeaders = headersSent
         let wasBuffering = bufferingPlaylist
         let statusCode = bufferedStatusCode

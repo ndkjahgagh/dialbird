@@ -55,7 +55,7 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         return _subUseMargins
     }
 
-    private var focusedAudioSlotId: Int32 {
+    internal var focusedAudioSlotId: Int32 {
         get {
             telemetryLock.lock()
             defer { telemetryLock.unlock() }
@@ -513,6 +513,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     private var currentAudioDelayMs: Int64 = 0
     private var currentSubtitleDelayMs: Int64 = 0
     var currentAspectMode: VideoAspectMode = .fit
+    var currentAllowPrivateLan: Bool = false
     private var currentDecoderOverride: VideoDecoderMode?
     var currentLoudnessMode: BroadcastLoudnessMode = .off
     private var activeSmbFallbackUrl: String?
@@ -614,6 +615,12 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         return boundRenderView
     }
 
+    func currentAllowPrivateLanSnapshot() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return currentAllowPrivateLan
+    }
+
     func isMpvBackendActive() -> Bool {
         currentBackend() == .mpv
     }
@@ -664,9 +671,11 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         currentConfig = config
         currentUrl = resolved.url
         currentHeaders = headers
+        currentAllowPrivateLan = resolved.allowPrivateLan
         activeSmbFallbackUrl = ApplePlexSmbPlaybackPlanner.isSmbUrl(resolved.url) ? fallbackCandidate : nil
         smbFallbackAttempted = false
-        currentVolume = config.isMultiView ? 0.0 : 1.0
+        // H31: Respect the engine's focused audio slot at Multi-View open instead of muting all tiles.
+        currentVolume = config.isMultiView ? (engine?.focusedAudioSlotId == slotId ? 1.0 : 0.0) : 1.0
         currentAudioGainPercent = config.engineConfig.clampedAudioGainPercent
         currentAspectMode = config.aspectMode
         currentDecoderOverride = config.videoDecoderOverride

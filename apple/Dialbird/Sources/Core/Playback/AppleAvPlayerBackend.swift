@@ -144,7 +144,12 @@ extension ApplePlayerSlotHandle {
         var createdRouteId: String? = nil
 
         if needsProxy {
-            guard let registered = AppleOriginBoundAuthProxy.shared.registerRoute(targetUrl: url, headers: headers) else {
+            let allowLan = currentAllowPrivateLanSnapshot()
+            guard let registered = AppleOriginBoundAuthProxy.shared.registerRoute(
+                targetUrl: url,
+                headers: headers,
+                allowPrivateLan: allowLan
+            ) else {
                 engine?.emitSlotError(
                     slotId: slotId,
                     errorCode: .unavailable,
@@ -184,9 +189,8 @@ extension ApplePlayerSlotHandle {
         let asset = AVURLAsset(url: loadUrl)
         let item = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: item)
-        let effectiveVolume = config.isMultiView
-            ? Float(0.0)
-            : Self.computeAvPlayerVolume(baseVolume: volSnapshot, audioGainPercent: gainSnapshot)
+        // H31: Respect focused audio slot volume in Multi-View instead of unconditionally muting at open.
+        let effectiveVolume = Self.computeAvPlayerVolume(baseVolume: volSnapshot, audioGainPercent: gainSnapshot)
         player.volume = effectiveVolume
         player.allowsExternalPlayback = !config.isMultiView
 
@@ -476,16 +480,22 @@ extension ApplePlayerSlotHandle {
         let httpStatus = Self.extractAvHttpStatus(error: error, item: item)
         let isAtsBlock = Self.isAppTransportSecurityError(error)
         let msg = error?.localizedDescription ?? "Stream playback failed"
+        // H20: Only populate transportErrorMessage for actual transport/ATS blocks so transient playback
+        // errors reach FailoverCircuitBreaker, backup DNS, format flip, 429 cooldown, and peer failover.
+        let isUnrecognizedFmt = (error?.domain == AVFoundationErrorDomain &&
+            error?.code == AVError.Code.fileFormatNotRecognized.rawValue) ||
+            (error?.domain == NSOSStatusErrorDomain && (error?.code == -12847 || error?.code == -16170))
         engine?.emitSlotError(
             slotId: slotId,
             errorCode: isAtsBlock ? .transportBlocked : .unavailable,
             localizedMessage: msg,
             httpStatusCode: httpStatus.map { KotlinInt(value: $0) },
-            transportErrorMessage: msg,
+            transportErrorMessage: isAtsBlock ? msg : nil,
             isBehindLiveWindow: false,
-            isUnrecognizedFormat: (error?.domain == AVFoundationErrorDomain),
+            isUnrecognizedFormat: isUnrecognizedFmt,
             isAudioDecoderError: false,
-            isDecoderFailure: false,
+            isDecoderFailure: (error?.domain == AVFoundationErrorDomain &&
+                (error?.code == AVError.Code.decoderNotFound.rawValue || error?.code == AVError.Code.decodeFailed.rawValue)),
             isCodecResourceExhausted: false,
             retryAfterHeader: nil
         )

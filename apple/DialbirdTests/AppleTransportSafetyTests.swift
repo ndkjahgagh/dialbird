@@ -356,6 +356,21 @@ final class AppleTransportSafetyTests: XCTestCase {
         XCTAssertEqual(events, ["suspend", "resume", "suspend"])
     }
 
+    func testRegisterRouteHonorsAllowPrivateLanFlagForPlexDirectAndTailscaleHosts() throws {
+        let proxy = AppleOriginBoundAuthProxy(configuration: .ephemeral)
+        let plexUrl = try XCTUnwrap(URL(string: "https://192-168-1-50.abc123.plex.direct:32400/library/parts/1/file.mkv"))
+        let tsUrl = try XCTUnwrap(URL(string: "https://nas.tail1234.ts.net:8096/Videos/1/stream"))
+        XCTAssertFalse(AppleStreamSecurity.isPrivateOrLanUrl(plexUrl))
+        XCTAssertFalse(AppleStreamSecurity.isPrivateOrLanUrl(tsUrl))
+
+        let routeDefault = try XCTUnwrap(proxy.registerRoute(targetUrl: plexUrl, headers: ["X-Plex-Token": "tok"]))
+        proxy.revokeRoute(routeDefault.routeId)
+        let routeLan = try XCTUnwrap(proxy.registerRoute(targetUrl: plexUrl, headers: ["X-Plex-Token": "tok"], allowPrivateLan: true))
+        proxy.revokeRoute(routeLan.routeId)
+        let routeTs = try XCTUnwrap(proxy.registerRoute(targetUrl: tsUrl, headers: ["Authorization": "MediaBrowser Token=\"t\""], allowPrivateLan: true))
+        proxy.revokeRoute(routeTs.routeId)
+    }
+
     func testProxySendCompletionCannotResumeAheadOfPendingSuspension() {
         let budget = AppleProxySendBudget(lowWater: 0, highWater: 2, capacity: 4)
         let suspendEntered = DispatchSemaphore(value: 0)
