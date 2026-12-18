@@ -166,6 +166,10 @@ internal class HostLifecycleCoordinator(
         }
         val wasBgAudio = backgroundLiveAudioActive
         backgroundLiveAudioActive = false
+        store.singlePlayback.backgroundLiveAudioReloadCount = 0
+        if (store.singlePlayback.waitingForConnectivitySlot0 && store.sync.isNetworkOnline()) {
+            store.singlePlayback.recovery.onConnectivityRestored()
+        }
         if (shouldRefreshLangSyncStatus && !store.uiStateHolder.value.isSyncing) {
             val cur = store.uiStateHolder.value
             store.sync.publishSyncStatusText(store.sync.computeIdleSyncStatusText(cur.sources, cur.visibleChannels.size))
@@ -248,6 +252,7 @@ internal class HostLifecycleCoordinator(
         store.sync.stopDispatcharrWatcher()
         store.reminders.syncForegroundReminderHandler()
         store.singlePlayback.persistActiveNonLiveProgress(includeJellyfin = store.uiStateHolder.value.cast.isConnected)
+        store.catalogProjection.flushDeferredTvHomeWatchNextSync()
         val bgPosMs = if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs()?.takeIf { it >= 0L } else null
         if (store.activeTarget is ActivePlaybackTarget.JellyfinItemTarget && bgPosMs != null && bgPosMs > 0L) {
             store.jellyfin.jellyfinBackgroundResumePosMs = bgPosMs

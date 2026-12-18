@@ -499,14 +499,29 @@ internal class EpgGuideCoordinator(
         )
     }
 
-    suspend fun loadChannelCatchupPrograms(channel: ChannelEntity): List<EpgProgramEntity> =
+    suspend fun loadChannelCatchupPrograms(
+        channel: ChannelEntity,
+        targetStartSec: Long? = null,
+    ): List<EpgProgramEntity> =
         withContext(store.ioDispatcher) {
             val nowSec = store.storePlatform.currentTimeMs() / 1000L
-            val days = channel.catchupDays.coerceIn(1, 14)
+            // M82: Match M3uStreamParser's 0..30 day catch-up window (0 means provider-managed / up to 30 days).
+            val days = if (channel.catchupDays <= 0) 30 else channel.catchupDays.coerceIn(1, 30)
+            val defaultStart = nowSec - (days * 86_400L) - 3600L
+            val windowStart = if (targetStartSec != null && targetStartSec > 0L) {
+                minOf(defaultStart, targetStartSec - 7200L)
+            } else {
+                defaultStart
+            }
+            val windowEnd = if (targetStartSec != null && targetStartSec > 0L) {
+                maxOf(nowSec + 3600L, targetStartSec + 86_400L)
+            } else {
+                nowSec + 3600L
+            }
             queryChannelPrograms(
                 channels = listOf(channel),
-                windowStartSec = nowSec - (days * 86_400L) - 3600L,
-                windowEndSec = nowSec + 3600L,
+                windowStartSec = windowStart,
+                windowEndSec = windowEnd,
             )[channel.channelId].orEmpty()
         }
 

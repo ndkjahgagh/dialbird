@@ -1471,6 +1471,7 @@ class DialbirdStore(
     fun switchSinglePlayerDecoder(mode: VideoDecoderMode) = singlePlayback.switchSinglePlayerDecoder(mode)
     fun retryCurrentStream(forceSoftwareDecoder: Boolean = false, resumePlayback: Boolean = true) =
         singlePlayback.retryCurrentStream(forceSoftwareDecoder, resumePlayback)
+    fun onConnectivityRestored() = singlePlayback.recovery.onConnectivityRestored()
     fun tryNextBackupFeed() = singlePlayback.tryNextBackupFeed()
     fun resolveCurrentPlaybackRequestCandidates(
         target: ActivePlaybackTarget?,

@@ -346,6 +346,8 @@ class SourceSyncController(
         }
     }
 
+    internal fun isNetworkOnline(): Boolean = platform.hasInternetCapability()
+
     fun maybeSyncOnLaunch() {
         val st = ui.value
         if (!st.enabledModules.iptvLive) return

@@ -1,0 +1,701 @@
+package com.dialbird.app
+
+import androidx.room.Room
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import com.dialbird.app.data.config.InMemoryPreferencesStore
+import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.data.config.ResolvedPlaybackRequest
+import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ChannelPrefEntity
+import com.dialbird.app.data.db.ClassificationMode
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.db.SportsReplayEntity
+import com.dialbird.app.player.BroadcastLoudnessMode
+import com.dialbird.app.player.PlaybackConstants
+import com.dialbird.app.player.PlaybackErrorCode
+import com.dialbird.app.player.StreamDiagnosticsSnapshot
+import com.dialbird.app.player.StreamFormat
+import com.dialbird.app.player.TrackType
+import com.dialbird.app.player.VideoDecoderMode
+import com.dialbird.app.player.api.PlaybackEngine
+import com.dialbird.app.player.api.PlaybackEngineListener
+import com.dialbird.app.player.api.PlayerSlotHandle
+import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.api.SlotErrorEvent
+import com.dialbird.app.player.api.SlotPlaybackConfig
+import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.recording.Recording
+import com.dialbird.app.sports.GameEventItem
+import com.dialbird.app.vm.core.JvmSourceSyncPlatform
+import com.dialbird.app.vm.core.JvmStorePlatformHost
+import com.dialbird.app.vm.core.SourceSyncPlatform
+import com.dialbird.app.vm.core.StorePlatformHost
+import com.dialbird.app.vm.core.TvHomeHook
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+
+class WaveP32B1CoreVmTest {
+
+    private fun newInMemoryDb(): DialbirdDatabase =
+        Room.inMemoryDatabaseBuilder<DialbirdDatabase>()
+            .setDriver(BundledSQLiteDriver())
+            .build()
+
+    private class RecordingEngine : PlaybackEngine {
+        data class OpenCall(val url: String, val startPositionMs: Long, val isLive: Boolean, val channelId: String)
+
+        val opens = CopyOnWriteArrayList<OpenCall>()
+        val seeks = CopyOnWriteArrayList<Long>()
+        val stops = AtomicInteger(0)
+        private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
+        private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
+        override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots
+
+        var simulatedPositionMs: Long = 0L
+        var simulatedDurationMs: Long = 0L
+        var zeroPositionOnStop: Boolean = true
+        var ownsLease: Boolean = true
+        var prepGenCounter: Long = 0L
+
+        override fun hasSlot(slotId: Int): Boolean = _slots.value.containsKey(slotId)
+
+        override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
+            override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
+                prepGenCounter += 1L
+                opens += OpenCall(request.url, config.startPositionMs ?: PlaybackConstants.TIME_UNSET, config.isLive, config.channelId)
+                _slots.update { cur ->
+                    cur + (slotId to PlayerSlotState(
+                        slotId = slotId,
+                        channelId = config.channelId,
+                        currentStreamUrl = request.url,
+                        isLive = config.isLive,
+                        isMultiView = config.isMultiView,
+                        format = config.forcedFormat,
+                        playWhenReady = config.playWhenReady,
+                        hasMediaItem = true,
+                        status = SlotPlaybackStatus.READY,
+                        isPlaying = config.playWhenReady,
+                        prepGen = prepGenCounter,
+                        isSeekable = !config.isLive,
+                        preferExtensionAudio = config.preferExtensionAudio,
+                        backupDnsAttempted = config.backupDnsAttempted,
+                    ))
+                }
+            }
+            override fun play() = Unit
+            override fun pause() = Unit
+            override fun stop() {
+                stops.incrementAndGet()
+                if (zeroPositionOnStop) simulatedPositionMs = 0L
+            }
+            override fun stop(clearItems: Boolean) = stop()
+            override fun seekTo(positionMs: Long) {
+                seeks += positionMs
+                simulatedPositionMs = positionMs
+            }
+            override fun setVolume(volume: Float) = Unit
+            override fun setPlaybackSpeed(speed: Float) = Unit
+            override fun setAudioDelayMs(delayMs: Long) = Unit
+            override fun setLoudnessMode(mode: BroadcastLoudnessMode) = Unit
+            override fun selectTrack(type: TrackType, trackId: String?) = Unit
+            override fun setVideoDecoderOverride(mode: VideoDecoderMode?) = Unit
+            override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot.EMPTY
+            override fun currentPositionMs(): Long? = simulatedPositionMs
+            override fun durationMs(): Long? = simulatedDurationMs
+            override fun ownsCapacityLease(): Boolean = ownsLease
+        }
+
+        fun setSlot0State(transform: (PlayerSlotState) -> PlayerSlotState) {
+            _slots.update { cur ->
+                val existing = cur[0] ?: return@update cur
+                cur + (0 to transform(existing))
+            }
+        }
+
+        fun emitFirstVideoFrame(slotId: Int = 0) {
+            setSlot0State { it.copy(firstFrameRendered = true, isPlaying = true, status = SlotPlaybackStatus.READY) }
+            val url = _slots.value[slotId]?.currentStreamUrl.orEmpty()
+            listeners.forEach { it.onFirstVideoFrame(slotId, url) }
+        }
+
+        override fun releaseSlot(slotId: Int) {
+            _slots.update { it - slotId }
+        }
+        override fun releaseAll() {
+            _slots.value = emptyMap()
+        }
+        override fun setFocusedAudioSlot(slotId: Int) = Unit
+        override fun supportsSoftwareVideoDecoder(): Boolean = true
+        override fun recommendedMaxMultiViewSlots(): Int = 4
+        override fun addListener(listener: PlaybackEngineListener) { listeners += listener }
+        override fun removeListener(listener: PlaybackEngineListener) { listeners -= listener }
+    }
+
+    private fun source(
+        id: String,
+        name: String = id,
+        type: SourceType = SourceType.XTREAM,
+        enabled: Boolean = true,
+    ) = PlaylistSourceEntity(
+        id = id,
+        name = name,
+        sourceType = type.name,
+        classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
+        enabled = enabled,
+    )
+
+    private fun createStore(
+        db: DialbirdDatabase,
+        scope: CoroutineScope,
+        engine: RecordingEngine = RecordingEngine(),
+        prefs: InMemoryPreferencesStore = InMemoryPreferencesStore(),
+        secrets: InMemorySecretStore = InMemorySecretStore(),
+        storePlatform: StorePlatformHost = JvmStorePlatformHost(),
+        tvHomeHook: TvHomeHook? = null,
+        sourceSyncPlatform: SourceSyncPlatform? = null,
+    ): DialbirdStore = DialbirdStore(
+        parentScope = scope,
+        prefs = prefs,
+        parental = ParentalControls(prefs),
+        secretStore = secrets,
+        smbSecretStore = secrets,
+        jellyfinSecretStore = secrets,
+        plexSecretStore = secrets,
+        dbProvider = { db },
+        playbackEngine = engine,
+        storePlatform = storePlatform,
+        tvHomeHook = tvHomeHook ?: object : TvHomeHook {
+            override val isSupported: Boolean = false
+            override fun invalidateCache() = Unit
+            override suspend fun syncHomeChannel(
+                favoriteChannels: List<ChannelEntity>,
+                liveGames: List<GameEventItem>,
+                allEnabledChannels: List<ChannelEntity>,
+                channelPrefs: Map<String, ChannelPrefEntity>,
+            ) = Unit
+            override suspend fun publishWatchNext(
+                progressItems: List<PlaybackProgressEntity>,
+                recordings: List<Recording>,
+                allEnabledChannels: List<ChannelEntity>,
+                liveReplayIds: Set<String>,
+                channelPrefs: Map<String, ChannelPrefEntity>,
+                channelsByIdOverride: Map<String, ChannelEntity>?,
+                channelsByFeedKey: Map<String, List<ChannelEntity>>?,
+                channelsByNormTitle: Map<String, List<ChannelEntity>>?,
+            ) = Unit
+        },
+        sourceSyncPlatform = sourceSyncPlatform,
+        ioDispatcher = Dispatchers.Default,
+        mainImmediate = Dispatchers.Unconfined,
+        autoStartStartupLoads = false,
+    )
+
+    // -------------------------------------------------------------------------
+    // M31: Short-EPG fallback skips overlapping rows without duplicating XMLTV
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun m31_insertNonOverlappingBatch_skipsOverlappingRowsAndInsertsGaps() = runBlocking {
+        val db = newInMemoryDb()
+        try {
+            val dao = db.epgProgramDao()
+            val xmltvRow = EpgProgramEntity(
+                sourceId = "s1",
+                tvgIdLower = "espn.us",
+                startEpochSec = 10_000L,
+                endEpochSec = 13_600L,
+                title = "XMLTV Live Game",
+                feedKey = 42L,
+            )
+            dao.insertBatch(listOf(xmltvRow))
+
+            val overlappingShortEpg = EpgProgramEntity(
+                sourceId = "s1",
+                tvgIdLower = "espn.us",
+                startEpochSec = 10_060L, // slightly shifted start, overlaps xmltvRow
+                endEpochSec = 13_660L,
+                title = "Short EPG Duplicate",
+                feedKey = 0L,
+            )
+            val nonOverlappingGap = EpgProgramEntity(
+                sourceId = "s1",
+                tvgIdLower = "espn.us",
+                startEpochSec = 13_600L, // starts right when xmltvRow ends
+                endEpochSec = 17_200L,
+                title = "Next Show",
+                feedKey = 0L,
+            )
+            dao.insertNonOverlappingBatch(listOf(overlappingShortEpg, nonOverlappingGap))
+            // Second call with the same batch must still insert nothing
+            dao.insertNonOverlappingBatch(listOf(overlappingShortEpg, nonOverlappingGap))
+
+            val all = dao.getOverlappingForChannel("s1", "espn.us", 0L, 20_000L)
+            assertEquals(2, all.size)
+            assertEquals(setOf("XMLTV Live Game", "Next Show"), all.map { it.title }.toSet())
+        } finally {
+            db.close()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // M32 + M46: Remembered non-live position survives desktop-style stop(0) & retry
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun m32_m46_rememberedNonLivePosition_preservedAcrossErrorStopAndRetry() = runBlocking {
+        val db = newInMemoryDb()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val now = System.currentTimeMillis() / 1000L
+            val engine = RecordingEngine().apply { zeroPositionOnStop = true }
+            val secrets = InMemorySecretStore()
+            val src = source(id = "s1", type = SourceType.XTREAM)
+            secrets.setSecrets(
+                src.id,
+                SourceSecrets(
+                    xtreamBaseUrl = "https://provider.example.com",
+                    xtreamUsername = "u",
+                    xtreamPassword = "p",
+                ),
+            )
+            val ch = ChannelEntity(
+                channelId = "ch-m32",
+                sourceId = src.id,
+                streamRef = "https://provider.example.com/live/u/p/202.ts",
+                tvgId = "sports.epg",
+                tvgIdLower = "sports.epg",
+                title = "Sports HD",
+                rawGroup = "Sports",
+                hasCatchup = true,
+                catchupDays = 3,
+                catchupType = "xc",
+            )
+            val prog = EpgProgramEntity(
+                sourceId = src.id,
+                tvgIdLower = "sports.epg",
+                startEpochSec = now - 7200L,
+                endEpochSec = now - 3600L,
+                title = "Big Game Replay",
+                feedKey = 202L,
+            )
+            db.playlistSourceDao().upsert(src)
+            db.channelDao().insertBatch(listOf(ch))
+            db.epgProgramDao().insertBatch(listOf(prog))
+
+            val store = createStore(db, scope, engine = engine, secrets = secrets)
+            store.hostLifecycle.isHostForeground = true
+            store.catalogProjection.reloadCatalogFromDb(force = true)
+            withTimeout(5_000L) { while (store.uiState.value.visibleChannels.isEmpty()) delay(15L) }
+
+            store.openCatchupProgram(ch, prog, startOver = true)
+            withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
+
+            // Advance to 50:00 (3,000,000 ms), render first frame, then simulate error stop that zeroes engine pos
+            engine.simulatedPositionMs = 3_000_000L
+            engine.simulatedDurationMs = 7_200_000L
+            engine.emitFirstVideoFrame(0)
+            store.singlePlayback.captureSlot0NonLivePositionBeforeStop()
+            engine.acquireSlot(0).stop(clearItems = false)
+            assertEquals(0L, engine.simulatedPositionMs)
+
+            // Retry must reopen at 3,000,000 ms instead of 0:00 (M32/M46)
+            store.retryCurrentStream()
+            withTimeout(3_000L) { while (engine.opens.size < 2) delay(10L) }
+            assertEquals(3_000_000L, engine.opens.last().startPositionMs)
+
+            // Decoder switch after zeroed position must also preserve 3,000,000 ms (M46)
+            engine.acquireSlot(0).stop(clearItems = false)
+            assertEquals(0L, engine.simulatedPositionMs)
+            store.switchSinglePlayerDecoder(VideoDecoderMode.SOFTWARE)
+            withTimeout(3_000L) { while (engine.opens.size < 3) delay(10L) }
+            assertEquals(3_000_000L, engine.opens.last().startPositionMs)
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // M33 + M34 + M103: Truncated unknown-duration catchup -> interrupted -> Play reopens at interrupted pos
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun m33_m34_m103_truncatedUnknownDurationCatchup_preservesProgressAndPlayReopensAtInterruptedPos() = runBlocking {
+        val db = newInMemoryDb()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val now = System.currentTimeMillis() / 1000L
+            val engine = RecordingEngine()
+            val secrets = InMemorySecretStore()
+            val src = source(id = "s1", type = SourceType.XTREAM)
+            secrets.setSecrets(
+                src.id,
+                SourceSecrets(
+                    xtreamBaseUrl = "https://provider.example.com",
+                    xtreamUsername = "u",
+                    xtreamPassword = "p",
+                ),
+            )
+            val ch = ChannelEntity(
+                channelId = "ch-cu",
+                sourceId = src.id,
+                streamRef = "https://provider.example.com/live/u/p/101.ts",
+                tvgId = "news.epg",
+                tvgIdLower = "news.epg",
+                title = "News HD",
+                rawGroup = "News",
+                hasCatchup = true,
+                catchupDays = 3,
+                catchupType = "xc",
+            )
+            val prog = EpgProgramEntity(
+                sourceId = src.id,
+                tvgIdLower = "news.epg",
+                startEpochSec = now - 7200L,
+                endEpochSec = now - 3600L, // 60 min (3,600,000 ms) expected length
+                title = "Hour News",
+                feedKey = 101L,
+            )
+            db.playlistSourceDao().upsert(src)
+            db.channelDao().insertBatch(listOf(ch))
+            db.epgProgramDao().insertBatch(listOf(prog))
+
+            val store = createStore(db, scope, engine = engine, secrets = secrets)
+            store.hostLifecycle.isHostForeground = true
+            store.catalogProjection.reloadCatalogFromDb(force = true)
+            withTimeout(5_000L) { while (store.uiState.value.visibleChannels.isEmpty()) delay(15L) }
+
+            store.openCatchupProgram(ch, prog, startOver = true)
+            withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
+
+            // Simulate libmpv unknown duration (0) ending early at 20:00 (1,200,000 ms < 90% of 3,600,000 ms)
+            engine.simulatedDurationMs = 0L
+            engine.simulatedPositionMs = 1_200_000L
+            engine.emitFirstVideoFrame(0)
+            engine.setSlot0State { it.copy(status = SlotPlaybackStatus.ENDED, playWhenReady = true, isPlaying = false) }
+
+            store.singlePlayback.handleSlotStreamEnded(0)
+            assertNotNull("Interrupted position must be recorded for non-Plex catch-up (M33)", store.singlePlayback.interruptedPosition)
+            assertEquals(1_200_000L, store.singlePlayback.interruptedPosition!!.second)
+            assertEquals("Up Next countdown must NOT start on truncated catch-up (M34)", 0, store.uiState.value.singlePlayer.upNextCountdownSec)
+
+            // Now simulate pressing Play from ENDED (M103): must reopen target at 1,200,000 ms instead of seekTo(0)
+            engine.setSlot0State { it.copy(status = SlotPlaybackStatus.ENDED, playWhenReady = false) }
+            val opensBefore = engine.opens.size
+            store.resumeSinglePlayerIfPaused()
+            withTimeout(3_000L) { while (engine.opens.size <= opensBefore) delay(10L) }
+            assertEquals(1_200_000L, engine.opens.last().startPositionMs)
+            assertTrue("Should reopen via starter instead of seeking unloaded libmpv handle to 0", engine.seeks.isEmpty())
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // M81: Resume index covers >30 items while Continue Watching rail stays capped at 30
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun m81_resumeIndexCoversBeyond30ItemsWhileContinueWatchingStaysCappedAt30() = runBlocking {
+        val db = newInMemoryDb()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val nowMs = System.currentTimeMillis()
+            val rows = (1..35).map { idx ->
+                PlaybackProgressEntity(
+                    profileId = "default",
+                    itemKey = PlaybackProgressEntity.buildKey("iptv_vod", "vod-$idx"),
+                    itemType = "iptv_vod",
+                    itemId = "vod-$idx",
+                    title = "Movie $idx",
+                    positionMs = 600_000L + idx * 1_000L,
+                    durationMs = 3_600_000L,
+                    updatedAtEpochMs = nowMs - (idx * 60_000L),
+                )
+            }
+            db.playbackProgressDao().upsertAll(rows)
+
+            val store = createStore(db, scope)
+            store.catalogProjection.reloadProfileScopedState("default")
+            assertEquals(30, store.catalogProjection.rawContinueWatching.size)
+            assertEquals(35, store.catalogProjection.allProgressByKey.size)
+
+            // Item #35 is outside the 30 most recent, yet resolveResumablePositionMs & getSavedWatchProgress find it!
+            val oldestKey = PlaybackProgressEntity.buildKey("iptv_vod", "vod-35")
+            val pos = store.singlePlayback.resolveResumablePositionMs(oldestKey)
+            assertTrue("Expected positive resume position for 35th item, got $pos", pos > 0L)
+            val saved = store.getSavedWatchProgress("iptv_vod", "vod-35")
+            assertNotNull(saved)
+            assertEquals("vod-35", saved!!.itemId)
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // M83: Play or seek cancels active Up Next countdown
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun m83_playAndSeekCancelActiveUpNextCountdown() = runBlocking {
+        val db = newInMemoryDb()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val engine = RecordingEngine()
+            val store = createStore(db, scope, engine = engine)
+            store.hostLifecycle.isHostForeground = true
+            engine.acquireSlot(0).open(
+                ResolvedPlaybackRequest(url = "https://example.com/ep1.mp4", userAgent = ""),
+                SlotPlaybackConfig(channelId = "ep-1", isLive = false, playWhenReady = false),
+            )
+            engine.simulatedDurationMs = 1_800_000L
+            engine.simulatedPositionMs = 1_790_000L
+
+            store.mutableUiState.update { cur ->
+                cur.copy(
+                    singlePlayer = cur.singlePlayer.copy(
+                        isSinglePlayerOpen = true,
+                        isLiveStream = false,
+                        activeChannelId = "ep-1",
+                        isPaused = true,
+                        upNextCountdownSec = 8,
+                        nextEpisodeTitle = "Episode 2",
+                    ),
+                )
+            }
+            store.seekRelativeSinglePlayer(-15_000L)
+            assertEquals(0, store.uiState.value.singlePlayer.upNextCountdownSec)
+
+            // Restore countdown and verify seekToSinglePlayer cancels it too
+            store.mutableUiState.update { cur ->
+                cur.copy(singlePlayer = cur.singlePlayer.copy(upNextCountdownSec = 7))
+            }
+            store.seekToSinglePlayer(1_500_000L)
+            assertEquals(0, store.uiState.value.singlePlayer.upNextCountdownSec)
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // M157: Background live audio reloads on clean EOF instead of stopping immediately
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun m157_backgroundLiveAudio_reloadsOnCleanEofAndStopsAfterBudgetExhausted() = runBlocking {
+        val db = newInMemoryDb()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val engine = RecordingEngine()
+            val src = source(id = "s1", type = SourceType.M3U_PLAYLIST)
+            val ch = ChannelEntity(
+                channelId = "ch-bg",
+                sourceId = src.id,
+                streamRef = "https://example.com/live.ts",
+                title = "Live Radio",
+                rawGroup = "News",
+            )
+            db.playlistSourceDao().upsert(src)
+            db.channelDao().insertBatch(listOf(ch))
+
+            val store = createStore(db, scope, engine = engine)
+            store.hostLifecycle.isHostForeground = true
+            store.catalogProjection.reloadCatalogFromDb(force = true)
+            withTimeout(5_000L) { while (store.uiState.value.visibleChannels.isEmpty()) delay(15L) }
+
+            store.openChannelInSinglePlayer(ch)
+            withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
+
+            // Move to background with live audio active
+            store.hostLifecycle.isHostForeground = false
+            store.hostLifecycle.backgroundLiveAudioActive = true
+
+            // First clean EOF -> must stay active and schedule a reload (not stop background audio)
+            val opensBefore = engine.opens.size
+            store.singlePlayback.handleSlotStreamEnded(0)
+            assertTrue("Background live audio should stay active after first clean EOF", store.hostLifecycle.backgroundLiveAudioActive)
+            assertEquals(1, store.singlePlayback.backgroundLiveAudioReloadCount)
+            withTimeout(3_000L) { while (engine.opens.size <= opensBefore) delay(15L) }
+
+            // Once reload budget is exhausted, clean EOF stops background live audio cleanly
+            store.singlePlayback.backgroundLiveAudioReloadCount = com.dialbird.app.store.SinglePlaybackRecoveryDelegate.MAX_BG_LIVE_RELOADS
+            store.singlePlayback.handleSlotStreamEnded(0)
+            assertFalse("Background live audio should stop once reload budget is exhausted", store.hostLifecycle.backgroundLiveAudioActive)
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // M186: Offline connectivity gate avoids failover & feed poisoning, resumes on restore
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun m186_offlineNetworkError_waitsWithoutPoisoningFeedHealthAndReopensOnConnectivityRestore() = runBlocking {
+        val db = newInMemoryDb()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            var online = true
+            val syncPlatform = object : SourceSyncPlatform by JvmSourceSyncPlatform() {
+                override fun hasInternetCapability(): Boolean = online
+            }
+            val engine = RecordingEngine()
+            val src = source(id = "s1", type = SourceType.M3U_PLAYLIST)
+            val ch = ChannelEntity(
+                channelId = "ch-net",
+                sourceId = src.id,
+                streamRef = "https://example.com/live.ts",
+                title = "News 1",
+                rawGroup = "News",
+            )
+            db.playlistSourceDao().upsert(src)
+            db.channelDao().insertBatch(listOf(ch))
+
+            val store = createStore(db, scope, engine = engine, sourceSyncPlatform = syncPlatform)
+            store.hostLifecycle.isHostForeground = true
+            store.catalogProjection.reloadCatalogFromDb(force = true)
+            withTimeout(5_000L) { while (store.uiState.value.visibleChannels.isEmpty()) delay(15L) }
+
+            store.openChannelInSinglePlayer(ch)
+            withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
+
+            // Device goes offline and slot 0 reports a NETWORK error
+            online = false
+            store.singlePlayback.handleSlotPlayerError(
+                0,
+                SlotErrorEvent(errorCode = PlaybackErrorCode.UNAVAILABLE),
+            )
+            assertTrue("Should enter waitingForConnectivitySlot0 while offline", store.singlePlayback.waitingForConnectivitySlot0)
+            assertTrue("Feed health must NOT be poisoned while device is offline", store.uiState.value.unhealthyChannelIds.isEmpty())
+            assertTrue(store.uiState.value.singlePlayer.isBuffering)
+
+            // Connectivity returns -> reopens exact same channel automatically
+            online = true
+            val opensBefore = engine.opens.size
+            store.onConnectivityRestored()
+            withTimeout(3_000L) { while (engine.opens.size <= opensBefore) delay(15L) }
+            assertFalse(store.singlePlayback.waitingForConnectivitySlot0)
+            assertEquals("ch-net", engine.opens.last().channelId)
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // P14: Watch Next sync throttled during active non-live playback & flushed on pause
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun p14_watchNextSync_throttledDuringActiveNonLivePlaybackAndFlushedOnPause() = runBlocking {
+        val db = newInMemoryDb()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val publishCalls = AtomicInteger(0)
+            var fakeElapsedMs = 10_000L
+            val platform = object : StorePlatformHost by JvmStorePlatformHost() {
+                override fun elapsedRealtimeMs(): Long = fakeElapsedMs
+            }
+            val tvHook = object : TvHomeHook {
+                override val isSupported: Boolean = true
+                override fun invalidateCache() = Unit
+                override suspend fun syncHomeChannel(
+                    favoriteChannels: List<ChannelEntity>,
+                    liveGames: List<GameEventItem>,
+                    allEnabledChannels: List<ChannelEntity>,
+                    channelPrefs: Map<String, ChannelPrefEntity>,
+                ) = Unit
+                override suspend fun publishWatchNext(
+                    progressItems: List<PlaybackProgressEntity>,
+                    recordings: List<Recording>,
+                    allEnabledChannels: List<ChannelEntity>,
+                    liveReplayIds: Set<String>,
+                    channelPrefs: Map<String, ChannelPrefEntity>,
+                    channelsByIdOverride: Map<String, ChannelEntity>?,
+                    channelsByFeedKey: Map<String, List<ChannelEntity>>?,
+                    channelsByNormTitle: Map<String, List<ChannelEntity>>?,
+                ) {
+                    publishCalls.incrementAndGet()
+                }
+            }
+            val engine = RecordingEngine()
+            val store = createStore(db, scope, engine = engine, storePlatform = platform, tvHomeHook = tvHook)
+            store.catalogProjection.hasLoadedRecordings = true
+            store.catalogProjection.hasLoadedReplays = true
+            store.mutableUiState.update { it.copy(hasLoadedCatalog = true) }
+
+            val item = PlaybackProgressEntity(
+                profileId = "default",
+                itemKey = "replay:r1",
+                itemType = "replay",
+                itemId = "r1",
+                title = "Replay 1",
+                positionMs = 60_000L,
+                durationMs = 3_600_000L,
+                updatedAtEpochMs = 1_700_000_000_000L,
+            )
+            store.catalogProjection.rawContinueWatching = listOf(item)
+
+            // Initial publish succeeds
+            store.catalogProjection.scheduleTvHomeWatchNextSync(listOf(item))
+            withTimeout(2_000L) { while (publishCalls.get() < 1) delay(20L) }
+            assertEquals(1, publishCalls.get())
+
+            // Simulate active non-live playback on slot 0
+            engine.acquireSlot(0).open(
+                ResolvedPlaybackRequest(url = "https://example.com/replay.mp4", userAgent = ""),
+                SlotPlaybackConfig(channelId = "r1", isLive = false, playWhenReady = true),
+            )
+            store.mutableUiState.update { cur ->
+                cur.copy(
+                    singlePlayer = cur.singlePlayer.copy(
+                        isSinglePlayerOpen = true,
+                        isLiveStream = false,
+                        isPaused = false,
+                    ),
+                )
+            }
+
+            // 10 s later: throttled!
+            fakeElapsedMs += 10_000L
+            store.catalogProjection.scheduleTvHomeWatchNextSync(listOf(item.copy(positionMs = 70_000L)))
+            assertTrue(store.catalogProjection.pendingWatchNextDeferred)
+            delay(500L)
+            assertEquals("Watch Next should NOT publish every 10 s during active non-live playback", 1, publishCalls.get())
+
+            // Flushing on pause publishes immediately
+            store.catalogProjection.flushDeferredTvHomeWatchNextSync()
+            withTimeout(2_000L) { while (publishCalls.get() < 2) delay(20L) }
+            assertEquals(2, publishCalls.get())
+            assertFalse(store.catalogProjection.pendingWatchNextDeferred)
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+}

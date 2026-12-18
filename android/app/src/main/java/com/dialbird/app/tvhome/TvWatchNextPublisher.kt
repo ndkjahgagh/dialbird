@@ -46,10 +46,15 @@ internal object TvWatchNextPublisher {
 
     @Volatile private var lastWatchNextHash: String = ""
     @Volatile private var lastPlexWatchNextHash: String = ""
+    // P14: Track per-item hashes so only rows whose values actually changed trigger TvProvider binder updates.
+    private val lastWatchNextItemHashes = LinkedHashMap<String, String>()
 
     fun invalidateWatchNextHashes() {
         lastWatchNextHash = ""
         lastPlexWatchNextHash = ""
+        synchronized(lastWatchNextItemHashes) {
+            lastWatchNextItemHashes.clear()
+        }
     }
 
     fun isWatchNextItemModuleEnabled(
@@ -378,12 +383,19 @@ internal object TvWatchNextPublisher {
                         }
                     }
                 }
+                val prevItemHashes = synchronized(lastWatchNextItemHashes) { HashMap(lastWatchNextItemHashes) }
+                val nextItemHashes = LinkedHashMap<String, String>(desired.size)
                 for ((providerId, values) in desired) {
                     ensureActive()
+                    val itemHash = TvHomeChannelPublisher.hashDesiredContent(mapOf(providerId to values))
                     val existingRowId = existing[providerId]?.firstOrNull()
                     if (existingRowId != null) {
-                        if (!TvHomeChannelPublisher.safeProviderUpdate(resolver, TvContractCompat.buildWatchNextProgramUri(existingRowId), values)) {
+                        if (prevItemHashes[providerId] == itemHash) {
+                            nextItemHashes[providerId] = itemHash
+                        } else if (!TvHomeChannelPublisher.safeProviderUpdate(resolver, TvContractCompat.buildWatchNextProgramUri(existingRowId), values)) {
                             allSucceeded = false
+                        } else {
+                            nextItemHashes[providerId] = itemHash
                         }
                     } else {
                         val insertedId = TvHomeChannelPublisher.safeProviderInsertAndParseId(
@@ -393,8 +405,11 @@ internal object TvWatchNextPublisher {
                         )
                         if (insertedId == null) {
                             allSucceeded = false
-                        } else if (insertedId > 0L) {
-                            watchNextIdUpdates[insertedId.toString()] = providerId
+                        } else {
+                            nextItemHashes[providerId] = itemHash
+                            if (insertedId > 0L) {
+                                watchNextIdUpdates[insertedId.toString()] = providerId
+                            }
                         }
                     }
                 }
@@ -404,6 +419,10 @@ internal object TvWatchNextPublisher {
                         TvHomeDismissalStore.PREF_WATCH_NEXT_ID_MAP,
                         watchNextIdUpdates,
                     )
+                }
+                synchronized(lastWatchNextItemHashes) {
+                    lastWatchNextItemHashes.clear()
+                    if (allSucceeded) lastWatchNextItemHashes.putAll(nextItemHashes)
                 }
                 lastWatchNextHash = if (allSucceeded) contentHash else ""
             }

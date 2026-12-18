@@ -64,6 +64,7 @@ import com.dialbird.app.player.FailoverCircuitBreaker
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.PlaybackEventDisposition
+import com.dialbird.app.player.PlaybackFailureCategory
 import com.dialbird.app.player.PlaybackRecoveryHint
 import com.dialbird.app.player.PlaybackRecoveryPolicy
 import com.dialbird.app.player.PlayerEngineConfig
@@ -132,7 +133,10 @@ internal class SinglePlaybackRecoveryDelegate(
         }
         val preferExt = mode == VideoDecoderMode.SOFTWARE
         val currentPlayWhenReady = store.slotState0Internal()?.playWhenReady ?: true
-        val currentPos = (if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs() else null)?.takeIf { it > 0L }
+        val currentPos = (if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs() else null)
+            ?.takeIf { it > 0L }
+            ?.let(playback::playerTitlePosition)
+            ?: playback.rememberedNonLivePositionMs()
             ?: PlaybackConstants.TIME_UNSET
         if (target == null && offlineDl != null) {
             playback.mediaPipelines.openOfflineDownloadInPlayer(
@@ -159,12 +163,14 @@ internal class SinglePlaybackRecoveryDelegate(
                 preferExtAudio = preferExt,
                 forcedFormat = StreamFormat.AUTO,
                 useBackupDns = false,
+                initialStartPositionMs = currentPos,
             )
             is ActivePlaybackTarget.ReplayVod -> playback.startReplayPlayback(
                 replay = target.replay,
                 preferExtAudio = preferExt,
                 forcedFormat = StreamFormat.AUTO,
                 useBackupDns = false,
+                initialStartPositionMs = currentPos,
             )
             is ActivePlaybackTarget.IptvVodItem -> playback.mediaPipelines.startIptvVodPlayback(
                 target = target,
@@ -172,6 +178,7 @@ internal class SinglePlaybackRecoveryDelegate(
                 forcedFormat = StreamFormat.AUTO,
                 useBackupDns = false,
                 resumePlayback = !store.uiStateHolder.value.singlePlayer.isPaused,
+                initialStartPositionMs = currentPos,
             )
             is ActivePlaybackTarget.JellyfinItemTarget -> playback.mediaPipelines.startJellyfinSlotPlayback(
                 target = target,
@@ -193,10 +200,14 @@ internal class SinglePlaybackRecoveryDelegate(
         val target = store.activeTarget
         val offlineDl = playback.activeOfflineDownload
         if (target == null && offlineDl == null) return
+        playback.waitingForConnectivitySlot0 = false
+        val rememberedPos = playback.rememberedNonLivePositionMs()
         val curOfflinePos = if (target == null && offlineDl != null && store.playbackEngine.hasSlot(0)) {
-            store.slot0HandleInternal().currentPositionMs()?.takeIf { it > 0L } ?: PlaybackConstants.TIME_UNSET
+            store.slot0HandleInternal().currentPositionMs()?.takeIf { it > 0L }
+                ?: rememberedPos
+                ?: PlaybackConstants.TIME_UNSET
         } else {
-            PlaybackConstants.TIME_UNSET
+            rememberedPos ?: PlaybackConstants.TIME_UNSET
         }
         val nextDecoderOverride = if (forceSoftwareDecoder) {
             VideoDecoderMode.SOFTWARE
@@ -244,7 +255,8 @@ internal class SinglePlaybackRecoveryDelegate(
                 forcedFormat = StreamFormat.AUTO,
                 useBackupDns = false,
                 resumePlayback = resumePlayback,
-                initialStartPositionMs = playback.resolveResumablePositionMs(playback.catchupProgressKey(target.channel.channelId, target.program)),
+                initialStartPositionMs = rememberedPos
+                    ?: playback.resolveResumablePositionMs(playback.catchupProgressKey(target.channel.channelId, target.program)),
             )
             is ActivePlaybackTarget.ReplayVod -> playback.startReplayPlayback(
                 replay = target.replay,
@@ -252,12 +264,14 @@ internal class SinglePlaybackRecoveryDelegate(
                 forcedFormat = StreamFormat.AUTO,
                 useBackupDns = false,
                 resumePlayback = resumePlayback,
-                initialStartPositionMs = playback.resolveResumablePositionMs(PlaybackProgressEntity.buildKey("replay", target.replay.replayId)),
+                initialStartPositionMs = rememberedPos
+                    ?: playback.resolveResumablePositionMs(PlaybackProgressEntity.buildKey("replay", target.replay.replayId)),
             )
             is ActivePlaybackTarget.IptvVodItem -> {
                 val itemId = target.episode?.id ?: target.item.id
-                val resumePos = playback.resolveResumablePositionMs(PlaybackProgressEntity.buildKey("iptv_vod", itemId))
-                    .takeIf { it != PlaybackConstants.TIME_UNSET }
+                val resumePos = rememberedPos
+                    ?: playback.resolveResumablePositionMs(PlaybackProgressEntity.buildKey("iptv_vod", itemId))
+                        .takeIf { it != PlaybackConstants.TIME_UNSET }
                     ?: playback.resolveResumablePositionMs(PlaybackProgressEntity.buildKey("vod", itemId))
                 playback.mediaPipelines.startIptvVodPlayback(
                     target = target,
@@ -269,7 +283,7 @@ internal class SinglePlaybackRecoveryDelegate(
                     initialStartPositionMs = resumePos,
                 )
             }
-            // P1-14: Preserve videoDecoderOverride, preferExtAudio, and resumePlayback across Jellyfin & Plex retries.
+            // P1-14 + M46: Preserve videoDecoderOverride, preferExtAudio, resumePlayback, and remembered position across retries.
             is ActivePlaybackTarget.JellyfinItemTarget -> {
                 val bgResumePos = store.jellyfin.jellyfinBackgroundResumePosMs
                 store.jellyfin.jellyfinBackgroundResumePosMs = PlaybackConstants.TIME_UNSET
@@ -281,6 +295,7 @@ internal class SinglePlaybackRecoveryDelegate(
                     startOver = false,
                     forceTranscode = forceSoftwareDecoder || target.usingTranscode,
                     overrideStartPositionMs = curPos
+                        ?: rememberedPos
                         ?: bgResumePos.takeIf { it > 0L }
                         ?: target.item.resumePositionMs.takeIf { it > 0L }
                         ?: PlaybackConstants.TIME_UNSET,
@@ -302,6 +317,7 @@ internal class SinglePlaybackRecoveryDelegate(
                     startOver = false,
                     modeOverride = if (forceSoftwareDecoder) PlexPlaybackMode.CONTROLLED_TRANSCODE else target.plan.playbackMode,
                     overrideStartPositionMs = curPos
+                        ?: rememberedPos
                         ?: bgResumePos.takeIf { it > 0L }
                         ?: target.item.viewOffsetMs.takeIf { it > 0L }
                         ?: PlaybackConstants.TIME_UNSET,
@@ -569,6 +585,10 @@ internal class SinglePlaybackRecoveryDelegate(
         overrideUrl: String? = null,
     ) {
         val handle = if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal() else null
+        // M32: Preserve intended/last-good non-live position when non-Media3 engines report 0 after a failed open.
+        val fallbackNonLivePos = handle?.currentPositionMs()?.takeIf { it > 0L }?.let(playback::playerTitlePosition)
+            ?: playback.rememberedNonLivePositionMs()
+            ?: PlaybackConstants.TIME_UNSET
         when (target) {
             is ActivePlaybackTarget.LiveChannel ->
                 playback.startChannelPlaybackAtDnsIndex(
@@ -586,6 +606,7 @@ internal class SinglePlaybackRecoveryDelegate(
                     preferExtAudio = preferExtAudio,
                     forcedFormat = forcedFormat,
                     backupDnsIndex = backupDnsIndex,
+                    initialStartPositionMs = fallbackNonLivePos,
                     preserveTrackOverrides = preserveTrackOverrides,
                 )
             is ActivePlaybackTarget.ReplayVod ->
@@ -594,6 +615,7 @@ internal class SinglePlaybackRecoveryDelegate(
                     preferExtAudio = preferExtAudio,
                     forcedFormat = forcedFormat,
                     backupDnsIndex = backupDnsIndex,
+                    initialStartPositionMs = fallbackNonLivePos,
                     preserveTrackOverrides = preserveTrackOverrides,
                 )
             is ActivePlaybackTarget.IptvVodItem ->
@@ -602,31 +624,31 @@ internal class SinglePlaybackRecoveryDelegate(
                     preferExtAudio = preferExtAudio,
                     forcedFormat = forcedFormat,
                     backupDnsIndex = backupDnsIndex,
+                    initialStartPositionMs = fallbackNonLivePos,
                     preserveTrackOverrides = preserveTrackOverrides,
                 )
             is ActivePlaybackTarget.JellyfinItemTarget ->
                 playback.mediaPipelines.startJellyfinSlotPlayback(
                     target = target,
                     preferExtAudio = preferExtAudio,
-                    initialStartPositionMs = handle?.currentPositionMs()?.takeIf { it > 0L } ?: PlaybackConstants.TIME_UNSET,
+                    initialStartPositionMs = fallbackNonLivePos,
                     preserveTrackOverrides = preserveTrackOverrides,
                 )
             is ActivePlaybackTarget.PlexItemTarget ->
                 playback.mediaPipelines.startPlexSlotPlayback(
                     target = target,
                     preferExtAudio = preferExtAudio,
-                    initialStartPositionMs = handle?.currentPositionMs()?.takeIf { it > 0L } ?: PlaybackConstants.TIME_UNSET,
+                    initialStartPositionMs = fallbackNonLivePos,
                     preserveTrackOverrides = preserveTrackOverrides,
                 )
             null -> {
                 val offlineDl = playback.activeOfflineDownload
                 if (offlineDl != null) {
-                    val curPos = handle?.currentPositionMs()?.takeIf { it > 0L } ?: PlaybackConstants.TIME_UNSET
                     playback.mediaPipelines.openOfflineDownloadInPlayer(
                         download = offlineDl,
                         preferExtAudio = preferExtAudio,
                         playWhenReady = true,
-                        overrideStartPositionMs = curPos,
+                        overrideStartPositionMs = fallbackNonLivePos,
                         preserveDecoderOverride = if (preferExtAudio) {
                             VideoDecoderMode.SOFTWARE
                         } else {
@@ -638,18 +660,56 @@ internal class SinglePlaybackRecoveryDelegate(
         }
     }
 
+    // M186: Reopen slot 0 at the same DNS index when device connectivity returns after an offline pause.
+    internal fun onConnectivityRestored() {
+        if (!playback.waitingForConnectivitySlot0) return
+        val st = store.uiStateHolder.value
+        if (!st.singlePlayer.isSinglePlayerOpen) {
+            playback.waitingForConnectivitySlot0 = false
+            return
+        }
+        if (!store.hostLifecycle.isHostForeground && !store.hostLifecycle.backgroundLiveAudioActive) return
+        val dnsIdx = playback.waitingForConnectivityDnsIndex
+        playback.waitingForConnectivitySlot0 = false
+        val prefExt = store.slotState0Internal()?.preferExtensionAudio == true ||
+            st.singlePlayer.videoDecoderOverride == VideoDecoderMode.SOFTWARE
+        store.jobs.launchTracked(store.parentScope, store.mainImmediate) {
+            if (!store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen) return@launchTracked
+            startTargetPlaybackAtDnsIndex(
+                target = store.activeTarget,
+                preferExtAudio = prefExt,
+                forcedFormat = StreamFormat.AUTO,
+                backupDnsIndex = dnsIdx,
+                preserveTrackOverrides = true,
+            )
+        }
+    }
+
+    private fun stopBackgroundLiveAudio(hasSlot0: Boolean) {
+        store.hostLifecycle.backgroundLiveAudioActive = false
+        store.hostLifecycle.pausedByBackgroundStop = true
+        if (hasSlot0) store.slot0HandleInternal().stop(clearItems = false)
+        store.playbackServiceHook.stop()
+    }
+
     fun handleSlotStreamEnded(slotIndex: Int) {
         val state = store.playbackEngine.slots.value[slotIndex]
         val tileSlot = store.resolvedTilePlaybackInternal.getSlot(slotIndex)?.takeIf { it.isMultiViewMode }
         if (state == null && tileSlot == null) return
         val hasSlot0 = slotIndex == 0 && store.playbackEngine.hasSlot(0)
-        if (!store.hostLifecycle.isHostForeground) {
+        // M157: Allow background live audio to run bounded circuit-breaker zero-penalty reload on clean EOF.
+        val isBgLiveAudio = !store.hostLifecycle.isHostForeground &&
+            slotIndex == 0 &&
+            store.hostLifecycle.backgroundLiveAudioActive &&
+            state?.isLive == true
+        if (!store.hostLifecycle.isHostForeground && !isBgLiveAudio) {
             if (slotIndex == 0 && store.hostLifecycle.backgroundLiveAudioActive) {
-                store.hostLifecycle.backgroundLiveAudioActive = false
-                store.hostLifecycle.pausedByBackgroundStop = true
-                if (hasSlot0) store.slot0HandleInternal().stop(clearItems = false)
-                store.playbackServiceHook.stop()
+                stopBackgroundLiveAudio(hasSlot0)
             }
+            return
+        }
+        if (isBgLiveAudio && playback.backgroundLiveAudioReloadCount >= MAX_BG_LIVE_RELOADS) {
+            stopBackgroundLiveAudio(hasSlot0)
             return
         }
         val playWhenReady = state?.playWhenReady ?: true
@@ -686,7 +746,13 @@ internal class SinglePlaybackRecoveryDelegate(
                 return
             }
             if (slotIndex != 0 || playback.isSlot0CallbackStale()) return
-            val ch = store.uiStateHolder.value.allEnabledChannels.firstOrNull { it.channelId == expectedChId } ?: return
+            val ch = store.uiStateHolder.value.allEnabledChannels.firstOrNull { it.channelId == expectedChId } ?: run {
+                if (isBgLiveAudio) stopBackgroundLiveAudio(hasSlot0)
+                return
+            }
+            if (isBgLiveAudio) {
+                playback.backgroundLiveAudioReloadCount += 1
+            }
             val prefExt = state?.preferExtensionAudio ?: false
             val curFmt = state?.format ?: StreamFormat.AUTO
             val curBackupDnsIdx = playback.singlePlayerBackupDnsIndex.takeIf { it > 0 }
@@ -694,7 +760,7 @@ internal class SinglePlaybackRecoveryDelegate(
             store.jobs.launchKeyed(store.parentScope, SettingsCoordinator.JOB_ERROR_RECOVERY) {
                 if (delayMs > 0L) delay(delayMs)
                 val liveState = store.slotState0Internal() ?: return@launchKeyed
-                if (store.hostLifecycle.isHostForeground &&
+                if ((store.hostLifecycle.isHostForeground || store.hostLifecycle.backgroundLiveAudioActive) &&
                     store.playbackEngine.hasSlot(0) &&
                     (liveState.playWhenReady || store.hostLifecycle.pausedByAfrResync || (wasAfrPaused && !store.uiStateHolder.value.singlePlayer.isPaused)) &&
                     liveState.prepGen == expectedGen &&
@@ -707,6 +773,9 @@ internal class SinglePlaybackRecoveryDelegate(
                     playback.startChannelPlaybackAtDnsIndex(ch, prefExt, curFmt, curBackupDnsIdx, overrideUrl = preservedUrl, preserveTrackOverrides = true)
                 }
             }
+        } else if (isBgLiveAudio) {
+            stopBackgroundLiveAudio(hasSlot0)
+            return
         } else if (isMultiView && store.uiStateHolder.value.activeSection == NavSection.MULTI_VIEW) {
             tileSlot?.let {
                 store.multiView.handleTerminalTileError(
@@ -793,11 +862,32 @@ internal class SinglePlaybackRecoveryDelegate(
                     complete = decision == PlexEndDecision.FINISH
                 } else {
                     val slotDuration = slot.durationMs()?.takeIf { it > 0L } ?: 0L
-                    val interruptedMidStream = slotDuration > 0L &&
-                        endPosMs != null &&
-                        endPosMs < (slotDuration - 10_000L).coerceAtLeast(0L) &&
-                        (state?.isBuffering == true || slot.snapshotDiagnostics().rebufferCount > 0)
+                    // M34: For CatchupProgram with unknown container duration (e.g. .ts under libmpv),
+                    // compare against expected programme length so truncated streams are not marked completed.
+                    val catchupTarget = store.activeTarget as? ActivePlaybackTarget.CatchupProgram
+                    val expectedCatchupDurationMs = if (slotDuration <= 0L && catchupTarget != null) {
+                        val manualMins = catchupTarget.manualDurationMinutes
+                        if (manualMins > 0) {
+                            manualMins * 60_000L
+                        } else {
+                            ((catchupTarget.program.endEpochSec - catchupTarget.program.startEpochSec).coerceAtLeast(0L)) * 1_000L
+                        }
+                    } else 0L
+                    val interruptedMidStream = when {
+                        slotDuration > 0L -> endPosMs != null &&
+                            endPosMs < (slotDuration - 10_000L).coerceAtLeast(0L) &&
+                            (state?.isBuffering == true || slot.snapshotDiagnostics().rebufferCount > 0)
+                        expectedCatchupDurationMs > 0L -> endPosMs != null &&
+                            endPosMs < (expectedCatchupDurationMs * 9L) / 10L
+                        else -> false
+                    }
                     complete = !interruptedMidStream
+                    // M33: Record interrupted position for all non-live targets so Play resumes instead of restarting at 0:00.
+                    if (!complete && endPosMs != null && endPosMs > 0L) {
+                        val titlePos = playback.playerTitlePosition(endPosMs)
+                        playback.interruptedPosition = playback.singlePlayerTargetSeq to titlePos
+                        playback.recordNonLivePosition(titlePos)
+                    }
                 }
 
                 slot.pause()
@@ -807,6 +897,7 @@ internal class SinglePlaybackRecoveryDelegate(
                 if (endPosMs != null || complete) {
                     playback.persistCurrentNonLiveProgress(markCompleted = complete, includeJellyfin = false)
                 }
+                store.catalogProjection.flushDeferredTvHomeWatchNextSync()
                 playback.mediaPipelines.stopActiveJellyfinSessionIfNeeded(target = store.activeTarget, posMs = endPosMs, isPaused = true)
                 playback.mediaPipelines.stopActivePlexSessionIfNeeded(target = store.activeTarget, posMs = endPosMs)
                 if (!complete) {
@@ -882,13 +973,19 @@ internal class SinglePlaybackRecoveryDelegate(
         val tileSlot = store.resolvedTilePlaybackInternal.getSlot(slotIndex)?.takeIf { it.isMultiViewMode }
         if (state == null && tileSlot == null) return
         val hasSlot0 = slotIndex == 0 && store.playbackEngine.hasSlot(0)
-        if (!store.hostLifecycle.isHostForeground) {
+        // M157: Allow background live audio to run bounded reload on transient errors.
+        val isBgLiveAudio = !store.hostLifecycle.isHostForeground &&
+            slotIndex == 0 &&
+            store.hostLifecycle.backgroundLiveAudioActive &&
+            state?.isLive == true
+        if (!store.hostLifecycle.isHostForeground && !isBgLiveAudio) {
             if (slotIndex == 0 && store.hostLifecycle.backgroundLiveAudioActive) {
-                store.hostLifecycle.backgroundLiveAudioActive = false
-                store.hostLifecycle.pausedByBackgroundStop = true
-                if (hasSlot0) store.slot0HandleInternal().stop(clearItems = false)
-                store.playbackServiceHook.stop()
+                stopBackgroundLiveAudio(hasSlot0)
             }
+            return
+        }
+        if (isBgLiveAudio && playback.backgroundLiveAudioReloadCount >= MAX_BG_LIVE_RELOADS) {
+            stopBackgroundLiveAudio(hasSlot0)
             return
         }
         if (event.isDrmUnsupported || event.isEngineUnavailable) {
@@ -979,6 +1076,32 @@ internal class SinglePlaybackRecoveryDelegate(
             state?.firstFrameRendered == true || state?.isRadio == true,
             store.playbackEngine.mediaBytesRead(slotIndex, expectedGen),
         )
+
+        // M186: When the device itself is offline, hold slot 0 in a waiting state without triggering
+        // circuit-breaker failover or poisoning FeedHealthStore. Reopen on connectivity restore.
+        if (slotIndex == 0 &&
+            !isMultiView &&
+            hasSlot0 &&
+            store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen &&
+            !store.uiStateHolder.value.singlePlayer.isOfflinePlayback &&
+            failureCategory == PlaybackFailureCategory.NETWORK &&
+            !store.sync.isNetworkOnline()
+        ) {
+            playback.captureSlot0NonLivePositionBeforeStop()
+            playback.waitingForConnectivitySlot0 = true
+            playback.waitingForConnectivityDnsIndex = playback.singlePlayerBackupDnsIndex
+            store.slot0HandleInternal().stop(clearItems = false)
+            store.uiStateHolder.update { cur ->
+                cur.copy(
+                    singlePlayer = cur.singlePlayer.copy(
+                        isBuffering = true,
+                        errorMessage = null,
+                        errorCode = PlaybackErrorCode.NONE,
+                    ),
+                )
+            }
+            return
+        }
 
         val (disp, delayMs) = store.circuitBreakerInternal.classifyPlaybackEndingOrError(
             streamUrl = streamUrl,
@@ -1161,7 +1284,7 @@ internal class SinglePlaybackRecoveryDelegate(
             store.jobs.launchKeyed(store.parentScope, SettingsCoordinator.JOB_ERROR_RECOVERY) {
                 if (waitMs > 0L) delay(waitMs)
                 val liveState = store.slotState0Internal() ?: return@launchKeyed
-                if (store.hostLifecycle.isHostForeground &&
+                if ((store.hostLifecycle.isHostForeground || store.hostLifecycle.backgroundLiveAudioActive) &&
                     store.playbackEngine.hasSlot(0) &&
                     (liveState.playWhenReady || store.hostLifecycle.pausedByAfrResync || (wasAfrPaused && !store.uiStateHolder.value.singlePlayer.isPaused)) &&
                     liveState.prepGen == expectedGen &&
@@ -1169,6 +1292,19 @@ internal class SinglePlaybackRecoveryDelegate(
                     store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen
                 ) {
                     block(liveState)
+                }
+            }
+        }
+
+        if (isBgLiveAudio) {
+            when (disp) {
+                PlaybackEventDisposition.RELOAD_SAME_URL_ZERO_PENALTY,
+                PlaybackEventDisposition.RETRY_ALTERNATE_FORMAT_ZERO_PENALTY,
+                PlaybackEventDisposition.CIRCUIT_OPEN_HOLD_CURRENT,
+                -> playback.backgroundLiveAudioReloadCount += 1
+                else -> {
+                    stopBackgroundLiveAudio(hasSlot0)
+                    return
                 }
             }
         }
@@ -1231,6 +1367,7 @@ internal class SinglePlaybackRecoveryDelegate(
                     }
                     // RC-03: Terminal client/not-found HTTP errors on VOD should surface immediately once DNS candidates are exhausted.
                     if (httpCode in setOf(401, 403, 404, 410)) {
+                        playback.captureSlot0NonLivePositionBeforeStop()
                         slot0.stop(clearItems = false)
                         store.uiStateHolder.update {
                             it.copy(
@@ -1344,6 +1481,7 @@ internal class SinglePlaybackRecoveryDelegate(
                 }
                 // RC-03: Non-live VOD/offline items must surface an actionable error instead of waiting silently on a black screen.
                 if (!isLive || curTarget == null) {
+                    playback.captureSlot0NonLivePositionBeforeStop()
                     slot0.stop(clearItems = false)
                     store.uiStateHolder.update {
                         it.copy(
@@ -1373,6 +1511,7 @@ internal class SinglePlaybackRecoveryDelegate(
             PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE,
             PlaybackEventDisposition.FALLBACK_SINGLE_VIEW,
             -> {
+                playback.captureSlot0NonLivePositionBeforeStop()
                 slot0.stop(clearItems = false)
                 val ch = (curTarget as? ActivePlaybackTarget.LiveChannel)?.channel
                 if (ch != null && httpCode != 429) {
@@ -1435,5 +1574,9 @@ internal class SinglePlaybackRecoveryDelegate(
                 store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs) &&
                 !DispatcharrFailoverPolicy.isRedundantHop(current, it, sourceTypeById)
         }
+    }
+
+    companion object {
+        internal const val MAX_BG_LIVE_RELOADS = 6
     }
 }

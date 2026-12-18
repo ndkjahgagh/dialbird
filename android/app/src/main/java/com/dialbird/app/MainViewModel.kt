@@ -280,6 +280,7 @@ class MainViewModel(
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 if (!networkCallbacksActive.get()) return
+                store.onConnectivityRestored()
                 val decision = networkTracker.onAvailable(network.networkHandle)
                 if (decision == NetworkTransitionDecision.REFRESH_PLEX) {
                     val currentState = runCatching { uiState.value }.getOrNull() ?: return
@@ -291,11 +292,16 @@ class MainViewModel(
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                 if (!networkCallbacksActive.get()) return
+                val hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                val validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (hasInternet && validated) {
+                    store.onConnectivityRestored()
+                }
                 val decision = networkTracker.onCapabilitiesChanged(
                     networkHandle = network.networkHandle,
                     transportMask = DialbirdApplication.extractTransportMask(networkCapabilities),
-                    hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
-                    validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                    hasInternet = hasInternet,
+                    validated = validated,
                 )
                 when (decision) {
                     NetworkTransitionDecision.REFRESH_PLEX -> {

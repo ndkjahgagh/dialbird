@@ -553,7 +553,8 @@ fun PlayerScreen(
         val osdCaptionsFocus = remember { FocusRequester() }
         val osdOptionsFocus = remember { FocusRequester() }
         val upNextPlayFocus = remember { FocusRequester() }
-        val showUpNextCard = sp.upNextCountdownSec > 0 && !sp.isPaused &&
+        // M242: Do not gate Up Next on !sp.isPaused — handleSlotStreamEnded pauses slot 0 before starting the countdown.
+        val showUpNextCard = sp.upNextCountdownSec > 0 &&
             !state.isInPictureInPictureMode && !touchLocked && !hasModalOpen && !effectiveRecoveryVisible
         val localOsdInteractive = !isCasting && showOsd && !osdOpenedByZap
         val requestExternalPlayer = {

@@ -1053,6 +1053,41 @@ interface EpgProgramDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBatch(programs: List<EpgProgramEntity>)
 
+    @Query(
+        "SELECT * FROM epg_programs " +
+            "WHERE sourceId = :sourceId AND tvgIdLower = :tvgIdLower " +
+            "AND endEpochSec > :windowStart AND startEpochSec < :windowEnd"
+    )
+    suspend fun getOverlappingForChannel(
+        sourceId: String,
+        tvgIdLower: String,
+        windowStart: Long,
+        windowEnd: Long,
+    ): List<EpgProgramEntity>
+
+    // M31: Guard short-EPG fallback inserts against overlapping XMLTV or prior short-EPG rows.
+    @Transaction
+    suspend fun insertNonOverlappingBatch(programs: List<EpgProgramEntity>) {
+        if (programs.isEmpty()) return
+        val toInsert = ArrayList<EpgProgramEntity>(programs.size)
+        for ((key, group) in programs.groupBy { it.sourceId to it.tvgIdLower }) {
+            val minStart = group.minOf { it.startEpochSec }
+            val maxEnd = group.maxOf { it.endEpochSec }
+            val existing = getOverlappingForChannel(key.first, key.second, minStart, maxEnd)
+            for (cand in group) {
+                val overlaps = existing.any { it.startEpochSec < cand.endEpochSec && it.endEpochSec > cand.startEpochSec } ||
+                    toInsert.any {
+                        it.sourceId == cand.sourceId &&
+                            it.tvgIdLower == cand.tvgIdLower &&
+                            it.startEpochSec < cand.endEpochSec &&
+                            it.endEpochSec > cand.startEpochSec
+                    }
+                if (!overlaps) toInsert.add(cand)
+            }
+        }
+        if (toInsert.isNotEmpty()) insertBatch(toInsert)
+    }
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertStagingBatch(programs: List<EpgProgramStagingEntity>)
 
@@ -1707,6 +1742,10 @@ interface PlaybackProgressDao {
     // Server DVR bookmarks are device-local and only surfaced after checking recording access.
     @Query("SELECT * FROM playback_progress WHERE profileId = :profileId AND itemType != 'dispatcharr_dvr' ORDER BY updatedAtEpochMs DESC LIMIT :limit")
     fun observeRecent(limit: Int = 30, profileId: String = UserProfileEntity.DEFAULT_ID): Flow<List<PlaybackProgressEntity>>
+
+    // M81: Observe all progress rows for a profile (bounded by 30-day startup prune) for resume lookups beyond the 30-row CW rail.
+    @Query("SELECT * FROM playback_progress WHERE profileId = :profileId AND itemType != 'dispatcharr_dvr' ORDER BY updatedAtEpochMs DESC")
+    fun observeAll(profileId: String = UserProfileEntity.DEFAULT_ID): Flow<List<PlaybackProgressEntity>>
 
     @Query("SELECT * FROM playback_progress WHERE profileId = :profileId AND itemType != 'dispatcharr_dvr' ORDER BY updatedAtEpochMs DESC")
     suspend fun getAll(profileId: String = UserProfileEntity.DEFAULT_ID): List<PlaybackProgressEntity>

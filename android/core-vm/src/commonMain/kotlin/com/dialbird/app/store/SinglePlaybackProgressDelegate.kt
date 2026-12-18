@@ -145,7 +145,9 @@ internal class SinglePlaybackProgressDelegate(
     }
 
     fun resolveResumablePositionMs(itemKey: String): Long {
-        val saved = store.uiStateHolder.value.progressByKey[itemKey] ?: return PlaybackConstants.TIME_UNSET
+        val saved = store.uiStateHolder.value.progressByKey[itemKey]
+            ?: store.catalogProjection.allProgressByKey[itemKey]
+            ?: return PlaybackConstants.TIME_UNSET
         if (saved.positionMs < 5_000L) return PlaybackConstants.TIME_UNSET
         if (hasReachedWatchedThreshold(saved.positionMs, saved.durationMs)) return PlaybackConstants.TIME_UNSET
         return applyRewindOnResume(saved.positionMs)
@@ -153,7 +155,9 @@ internal class SinglePlaybackProgressDelegate(
 
     fun getSavedWatchProgress(itemType: String, itemId: String): PlaybackProgressEntity? {
         val key = PlaybackProgressEntity.buildKey(itemType, itemId)
-        val saved = store.uiStateHolder.value.progressByKey[key] ?: return null
+        val saved = store.uiStateHolder.value.progressByKey[key]
+            ?: store.catalogProjection.allProgressByKey[key]
+            ?: return null
         if (saved.partIndex <= 0 && saved.positionMs < 5_000L) return null
         if (hasReachedWatchedThreshold(saved.positionMs, saved.durationMs)) return null
         val rewoundPos = applyRewindOnResume(saved.positionMs)
@@ -331,14 +335,38 @@ internal class SinglePlaybackProgressDelegate(
                     store.showToast(store.str(VmStringKey.ERR_CHANNEL_NO_LONGER_AVAILABLE))
                     return
                 }
-                // P1-20: Track catchup continue-watching lookup in store.jobs.
+                // P1-20 + M82: Support direct catch-up, synthetic catch-up, manual archives, and 0..30 day catch-up windows.
                 store.jobs.launchTracked(store.parentScope) {
-                    val progs = store.epgGuide.loadChannelCatchupPrograms(ch)
+                    val progs = store.epgGuide.loadChannelCatchupPrograms(ch, targetStartSec = targetStartSec)
+                    val nowSec = store.storePlatform.currentTimeMs() / 1000L
                     val matched = targetStartSec?.let { ts ->
                         progs.firstOrNull { it.providerStartEpochSec() == ts || it.startEpochSec == ts }
                     }
-                    if (matched != null && StreamUrlResolver.isCatchupAvailable(ch, matched, store.storePlatform.currentTimeMs() / 1000L)) {
+                    val isEligible = { prog: EpgProgramEntity ->
+                        StreamUrlResolver.isCatchupAvailable(ch, prog, nowSec) ||
+                            playback.isSyntheticCatchupEligible(ch, prog, nowSec)
+                    }
+                    if (matched != null && isEligible(matched)) {
                         playback.openCatchupProgram(ch, matched, startOver = startOver)
+                    } else if (targetStartSec != null && targetStartSec > 0L && targetStartSec < nowSec) {
+                        val estDurSec = (item.durationMs / 1_000L).takeIf { it > 0L }?.coerceIn(300L, 6L * 3600L) ?: 3600L
+                        val syntheticProg = EpgProgramEntity(
+                            sourceId = ch.sourceId,
+                            tvgIdLower = ch.tvgIdLower.ifBlank { "__manual_archive__" },
+                            startEpochSec = targetStartSec,
+                            endEpochSec = minOf(nowSec, targetStartSec + estDurSec),
+                            title = item.title.ifBlank { ch.title },
+                        )
+                        if (isEligible(syntheticProg)) {
+                            playback.openCatchupProgram(
+                                channel = ch,
+                                program = syntheticProg,
+                                startOver = startOver,
+                                overrideStartPositionMs = if (startOver) PlaybackConstants.TIME_UNSET else item.positionMs,
+                            )
+                        } else {
+                            store.showToast(store.str(VmStringKey.ERR_CATCHUP_EXPIRED))
+                        }
                     } else {
                         store.showToast(store.str(VmStringKey.ERR_CATCHUP_EXPIRED))
                     }
@@ -424,6 +452,10 @@ internal class SinglePlaybackProgressDelegate(
         val slot = if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal() else null
         val posMs = slot?.currentPositionMs()?.takeIf { it >= 0L } ?: 0L
         val durMs = slot?.durationMs()?.takeIf { it > 0L } ?: 0L
+        // M32: Refresh remembered non-live title position once playback has actually rendered a frame.
+        if (posMs > 0L && store.slotState0Internal()?.firstFrameRendered == true) {
+            playback.recordNonLivePosition(playback.playerTitlePosition(posMs))
+        }
         if (offline != null && store.activeTarget == null) {
             val offlineKey = PlaybackProgressEntity.buildKey("offline_vod", offline.downloadId)
             if (markCompleted) {
