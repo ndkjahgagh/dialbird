@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [3.6.1] - 2026-12-19 (`versionCode 361`)
+
+Cinema Glass UI overhaul, Arctic Teal brand refresh, Live TV guide polish, legacy theme cleanup, and Apple iOS/tvOS CI & stability fixes across Android, Android TV, Windows Desktop (MSIX `3.6.1.0`), Linux/macOS Desktop (`3.6.1`), DVR Agent, and Apple (`3.6.1` / `361`).
+
+### UI & Design System (Cinema Glass)
+- **Unified Cinema Glass Design Language (`CinemaTokens.kt`, `DialbirdPaletteTokens.kt`, `Theme.swift`):** Consolidated all legacy appearance palettes (`ClubhouseLight`, `BroadcastOledDark`, `HybridTvOled`, `HybridTvDaylight`, `CharcoalDark`, `HybridTvCharcoal`, and `LocalReimagined`/`ReimaginedTheme.kt`) into two canonical appearances — **Cinema OLED Dark** (`#000000` canvas) and **Cinema OLED Light** (`#E2E8EE` cool mist canvas) — with Arctic Teal accents (`#52D1E8` dark / `#0B6285` light), `IBM Plex Sans` typography, dark playback overlays in both modes, and simplified Light/Dark + Auto (System/Scheduled) appearance settings. Preserves backward-compatible migration for legacy `DARK_CHARCOAL` saved preferences.
+- **Arctic Teal PlayBird Brand Assets:** Regenerated all 20 icon and artwork assets across Android (XML/WebP), Desktop (PNG/ICO), Windows MSIX, and Apple (`AppIcon-1024.png`, `DialbirdMark.png`, and `TVAppIcon.brandassets` / Top Shelf layers).
+- **Live TV Guide Polish (`GuideTimelineGrid.kt`, `GuideSpotlightBanner.kt`, `TvGuideScreen.kt`):** Suppressed redundant generic `"HD"` badges (keeping `verifiedBadge`, `4K`, `4K60`, `FHD`, `FHD60`, `HD60`, and `SD`), quieted the filter bar, fixed the truncated `"9:30 PM"` header slot, tightened TV row spacing/wrapping so 5 rows fit cleanly with row 6 peeking, and updated 6 `1920×1080` screenshots in `docs/screenshots/`.
+- **Cleanup:** Replaced remaining legacy forest-green-black color literals with Cinema Glass slate-black tokens and removed obsolete appearance keys across all 7 Android locales and unused keys from `Localizable.xcstrings`.
+
+### Fixed (Apple iOS & tvOS)
+- **Playback Finalizer Crash (`ApplePlaybackEngine.swift`, `AppleAvPlayerBackend.swift`):** Fixed a `SIGSEGV` at `0x8` when Kotlin/Native's `RunLoopFinalizerProcessor` invoked `ApplePlayerSlotHandle.deinit` after clearing the associated-object backref by mirroring `slotId` into a pure-Swift `cachedSlotId` and skipping `removeSlotState(...)` inside `ApplePlaybackEngine.deinit`.
+- **Security & Proxy Hardening (`AppleLocalTransportProxy.swift`, `AppleNetworkSecurity.swift`):** Checked `unicodeScalars` for CR/LF/NUL to close a Swift grapheme-cluster CRLF bypass, rejected control characters in LAN hosts before trimming whitespace, and raised loopback proxy bind wait timeout from `1s` to `5s`.
+- **Build & tvOS Compatibility (`SettingsView.swift`, `RecordingsView.swift`, `AppModel.swift`, `project.yml`, `apple-ci.yml`):** Marked `settingsCard` content closure `@escaping`, read tvOS `afrSwitchDelayMs` via `engine.afrSwitchDelayMsProvider` instead of `PlayerEngineConfig`, replaced unavailable tvOS `Stepper` controls with `-`/`+` buttons in `EditAutoDvrRuleSheet`, enabled ad-hoc simulator signing with `GENERATE_INFOPLIST_FILE: YES` on test targets, and updated 3 stale XCTest assertions.
+
+---
+
 ## [3.6.0] - 2026-12-18 (`versionCode 360`)
 
 Feature, schema, performance, reliability, and roadmap rollout across Android, Android TV, Windows Desktop (MSIX `3.6.0.0`), Linux/macOS Desktop (`3.6.0`), DVR Agent, and Apple (`3.6.0` / `360`).
