@@ -210,9 +210,10 @@ jobs:
             -sdk iphonesimulator \
             -destination "platform=iOS Simulator,id=${{ steps.sims.outputs.ios_id }}" \
             -resultBundlePath build/Dialbird-iOS.xcresult \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGNING_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            DIALBIRD_IOS_ENTITLEMENTS=Dialbird/Dialbird-NoMulticast.entitlements
 
       - name: Build and Test Dialbird-tvOS (with Top Shelf) on Simulator
         working-directory: apple
@@ -223,9 +224,10 @@ jobs:
             -sdk appletvsimulator \
             -destination "platform=tvOS Simulator,id=${{ steps.sims.outputs.tvos_id }}" \
             -resultBundlePath build/Dialbird-tvOS.xcresult \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGNING_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            DIALBIRD_TVOS_ENTITLEMENTS=Dialbird/DialbirdTV-NoMulticast.entitlements
 
       - name: Upload Xcode Test Results
         if: always()
