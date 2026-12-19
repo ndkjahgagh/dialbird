@@ -474,7 +474,7 @@ struct RecordingsView: View {
                             guard !Task.isCancelled else { return }
                             if let resolved = try? await model.store.resolveDispatcharrRecordingPlayback(rec: rec) {
                                 guard !Task.isCancelled else { return }
-                                let url = resolved.first ?? ""
+                                let url = (resolved.first as String?) ?? ""
                                 let hdrs = (resolved.second as? [String: String]) ?? [:]
                                 let title = rec.title.isEmpty ? rec.channelName : rec.title
                                 let currentState = model.uiState
@@ -949,7 +949,7 @@ private struct SavedRecordingPlayerSheet: View {
             )
         } else {
             // M139: Persist Companion and Dispatcharr recording progress so resume & Continue Watching work.
-            let channelId = target.companionItem?.channelId ?? target.dispatcharrRecording?.channelId
+            let channelId = target.companionItem?.channelId ?? target.dispatcharrRecording.map { String($0.channelId) }
             let completed = dur > 0 && pos >= Int64(Double(dur) * 0.92)
             model.store.recordExternalWatchProgress(
                 profileId: target.ownerProfileId,

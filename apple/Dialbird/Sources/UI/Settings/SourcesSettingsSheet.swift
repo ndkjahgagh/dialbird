@@ -561,7 +561,6 @@ struct SourcesManagerSheet: View {
                     saveError = model.loc("source_err_save_failed")
                 }
             }
-            return KotlinUnit()
         }
     }
 }

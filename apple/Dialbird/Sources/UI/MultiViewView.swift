@@ -655,7 +655,7 @@ struct MultiViewView: View {
         switch preset {
         case .twoSideBySide: return model.loc("multiview_layout_side_by_side")
         case .pip: return model.loc("multiview_layout_pip")
-        case .grid2x2: return model.loc("multiview_layout_2x2")
+        case .grid2X2: return model.loc("multiview_layout_2x2")
         case .focus1Plus3: return model.loc("multiview_layout_1plus3")
         default: return preset.wireId
         }

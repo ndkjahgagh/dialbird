@@ -722,7 +722,6 @@ struct OnboardingView: View {
                     sourceValidationError = model.loc("source_err_save_failed")
                 }
             }
-            return KotlinUnit()
         }
     }
 
