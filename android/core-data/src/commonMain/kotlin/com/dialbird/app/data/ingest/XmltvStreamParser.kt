@@ -688,9 +688,16 @@ class XmltvChannelAliasIndex(
     private val xmltvDeclaredCountryById = HashMap<String, String?>()
     private val tier2GrantByTarget = HashMap<String, String>()
     private val negativeProgrammeCache = HashSet<String>()
+    private val positiveProgrammeCache = HashMap<String, List<String>>()
 
     private companion object {
         const val MAX_NEGATIVE_CACHE_ENTRIES = 32_768
+        const val MAX_POSITIVE_CACHE_ENTRIES = 32_768
+    }
+
+    private fun clearProgrammeCaches() {
+        negativeProgrammeCache.clear()
+        positiveProgrammeCache.clear()
     }
 
     val hasAliasesOrFallbacks: Boolean
@@ -770,7 +777,7 @@ class XmltvChannelAliasIndex(
         if (idLower.isEmpty()) return
         val newlyDeclared = declaredChannelIds.add(idLower)
         if (newlyDeclared) {
-            negativeProgrammeCache.clear()
+            clearProgrammeCaches()
         }
         if (isFinalized && newlyDeclared) {
             revokeTarget(idLower)
@@ -804,7 +811,7 @@ class XmltvChannelAliasIndex(
             val normDisp = SmartChannelMapper.normalizeSearchBlob(displayName)
             val mappedId = displayNameToTvgIdLower[normDisp]
             if (mappedId != null && mappedId != channelIdLower && channelIdLower !in activeTvgIdsLower) {
-                negativeProgrammeCache.clear()
+                clearProgrammeCaches()
                 candidateAliasesByXmltvId.getOrPut(channelIdLower) { LinkedHashSet() }.add(mappedId)
                 val claimants = claimantsByTarget.getOrPut(mappedId) { HashSet() }
                 claimants.add(channelIdLower)
@@ -828,7 +835,7 @@ class XmltvChannelAliasIndex(
             if (dispNorm != null) {
                 val affected = LinkedHashSet<String>()
                 recordXmltvFallbackIdentity(channelIdLower, dispNorm, affected)
-                if (affected.isNotEmpty()) negativeProgrammeCache.clear()
+                if (affected.isNotEmpty()) clearProgrammeCaches()
                 if (isFinalized && affected.isNotEmpty()) {
                     for (t in affected) reconcileFallbackTarget(t)
                 }
@@ -863,7 +870,7 @@ class XmltvChannelAliasIndex(
     fun finalizeAliases() {
         if (isFinalized) return
         isFinalized = true
-        negativeProgrammeCache.clear()
+        clearProgrammeCaches()
         for ((xmltvId, targets) in candidateAliasesByXmltvId) {
             for (target in targets) {
                 if (target !in declaredChannelIds && claimantsByTarget[target]?.size == 1) {
@@ -934,6 +941,7 @@ class XmltvChannelAliasIndex(
     fun targetsForProgramme(chAttrLower: String): List<String>? {
         aliasTargets(chAttrLower)?.let { return it }
         if (chAttrLower.isEmpty() || chAttrLower in declaredChannelIds || chAttrLower in negativeProgrammeCache) return null
+        positiveProgrammeCache[chAttrLower]?.let { return it }
         val candTarget = displayNameToTvgIdLower[chAttrLower]
             ?: displayNameToTvgIdLower[SmartChannelMapper.normalizeSearchBlob(chAttrLower)]
         if (candTarget != null) {
@@ -945,17 +953,17 @@ class XmltvChannelAliasIndex(
             if (ownNames != null &&
                 (chAttrLower in ownNames || SmartChannelMapper.normalizeSearchBlob(chAttrLower) in ownNames)
             ) {
-                return listOf(candTarget)
+                return recordPositiveProgramme(chAttrLower, listOf(candTarget))
             }
             if (candTarget in declaredChannelIds || candTarget in tier1GrantedTargets) {
                 return recordNegativeProgramme(chAttrLower)
             }
             val owner = fallbackOwnerByTarget[candTarget]
-            if (owner == chAttrLower) return listOf(candTarget)
+            if (owner == chAttrLower) return recordPositiveProgramme(chAttrLower, listOf(candTarget))
             if (owner == null && claimantsByTarget[candTarget].isNullOrEmpty()) {
                 revokeTier2Target(candTarget)
                 fallbackOwnerByTarget[candTarget] = chAttrLower
-                return listOf(candTarget)
+                return recordPositiveProgramme(chAttrLower, listOf(candTarget))
             }
             return recordNegativeProgramme(chAttrLower)
         }
@@ -981,7 +989,8 @@ class XmltvChannelAliasIndex(
             }
             if (matched.isNotEmpty()) break
         }
-        return matched.takeIf { it.isNotEmpty() } ?: recordNegativeProgramme(chAttrLower)
+        return matched.takeIf { it.isNotEmpty() }?.let { recordPositiveProgramme(chAttrLower, it) }
+            ?: recordNegativeProgramme(chAttrLower)
     }
 
     /** True when an unresolved programme channel id could still gain an alias from a later `<channel>`. */
@@ -996,13 +1005,20 @@ class XmltvChannelAliasIndex(
         if (target !in list) list.add(target)
     }
 
+    private fun recordPositiveProgramme(chAttrLower: String, targets: List<String>): List<String> {
+        if (positiveProgrammeCache.size >= MAX_POSITIVE_CACHE_ENTRIES) positiveProgrammeCache.clear()
+        positiveProgrammeCache[chAttrLower] = targets
+        return targets
+    }
+
     private fun revokeTier2Target(target: String) {
         val prevXmltvId = tier2GrantByTarget.remove(target) ?: return
+        positiveProgrammeCache.clear()
         aliasMap[prevXmltvId]?.remove(target)
     }
 
     private fun revokeTarget(target: String) {
-        negativeProgrammeCache.clear()
+        clearProgrammeCaches()
         tier1GrantedTargets.remove(target)
         fallbackOwnerByTarget.remove(target)
         val claimants = claimantsByTarget[target]

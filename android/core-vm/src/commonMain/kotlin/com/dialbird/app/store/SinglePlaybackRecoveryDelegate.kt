@@ -383,7 +383,7 @@ internal class SinglePlaybackRecoveryDelegate(
             retryCurrentStream(forceSoftwareDecoder = false)
             return
         }
-        val current = store.uiStateHolder.value.allEnabledChannels.firstOrNull { it.channelId == sp.activeChannelId } ?: return
+        val current = sp.activeChannelId?.let(playback::lookupEnabledChannelById) ?: return
         playback.singleSessionTriedChannelIds.add(current.channelId)
         val peer = findNextPeer(current)
         if (peer == null) {
@@ -564,7 +564,7 @@ internal class SinglePlaybackRecoveryDelegate(
                 listOf(playback.mediaPipelines.buildPlexPlaybackRequest(target.plan, target.item.ratingKey)) to target.item.title
             null -> {
                 val state = store.uiStateHolder.value
-                val ch = state.allEnabledChannels.firstOrNull { it.channelId == state.singlePlayer.activeChannelId } ?: return null
+                val ch = state.singlePlayer.activeChannelId?.let(playback::lookupEnabledChannelById) ?: return null
                 playback.liveRequestCandidates(ch, preferredDnsIndex = preferredDns)
                     .takeIf { it.isNotEmpty() }
                     ?.let { it to ch.title }
@@ -747,7 +747,7 @@ internal class SinglePlaybackRecoveryDelegate(
                 return
             }
             if (slotIndex != 0 || playback.isSlot0CallbackStale()) return
-            val ch = store.uiStateHolder.value.allEnabledChannels.firstOrNull { it.channelId == expectedChId } ?: run {
+            val ch = expectedChId?.let(playback::lookupEnabledChannelById) ?: run {
                 if (isBgLiveAudio) stopBackgroundLiveAudio(hasSlot0)
                 return
             }

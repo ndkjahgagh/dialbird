@@ -43,6 +43,21 @@ internal actual fun platformDefaultLocaleTag(): String = Locale.getDefault().toL
 internal actual fun unicodeIgnoreCaseRegex(pattern: String): Regex =
     Pattern.compile(pattern, Pattern.CASE_INSENSITIVE or Pattern.UNICODE_CASE).toRegex()
 
+private data class SportsDateFormatKey(
+    val localeTag: String,
+    val skeleton: String,
+    val fallbackPattern: String,
+    val timeZoneId: String,
+)
+
+private val sportsDateFormatCache: ThreadLocal<LinkedHashMap<SportsDateFormatKey, SimpleDateFormat>> =
+    ThreadLocal.withInitial {
+        object : LinkedHashMap<SportsDateFormatKey, SimpleDateFormat>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<SportsDateFormatKey, SimpleDateFormat>?): Boolean =
+                size > 32
+        }
+    }
+
 internal actual fun platformFormatSportsDateTime(
     epochMs: Long,
     skeleton: String,
@@ -50,14 +65,19 @@ internal actual fun platformFormatSportsDateTime(
     timeZoneId: String,
     localeTag: String,
 ): String {
-    val rawLocale = localeTag.trim().takeIf { it.isNotEmpty() }?.let(Locale::forLanguageTag) ?: Locale.getDefault()
-    val latnLocale = runCatching {
-        Locale.Builder().setLocale(rawLocale).setUnicodeLocaleKeyword("nu", "latn").build()
-    }.getOrDefault(rawLocale)
-    val best = runCatching { platformBestDateTimePattern(latnLocale, skeleton) }.getOrNull()
-    val pattern = if (!best.isNullOrBlank()) best else fallbackPattern
-    val tz = TimeZone.getTimeZone(timeZoneId.ifBlank { TimeZone.getDefault().id })
-    return SimpleDateFormat(pattern, latnLocale).apply {
-        timeZone = tz
-    }.format(Date(epochMs))
+    val effectiveTz = timeZoneId.ifBlank { TimeZone.getDefault().id }
+    val effectiveLocaleTag = localeTag.trim().ifEmpty { Locale.getDefault().toLanguageTag() }
+    val key = SportsDateFormatKey(effectiveLocaleTag, skeleton, fallbackPattern, effectiveTz)
+    val cache = sportsDateFormatCache.get()
+    val formatter = cache[key] ?: run {
+        val rawLocale = Locale.forLanguageTag(effectiveLocaleTag)
+        val latnLocale = runCatching {
+            Locale.Builder().setLocale(rawLocale).setUnicodeLocaleKeyword("nu", "latn").build()
+        }.getOrDefault(rawLocale)
+        val best = runCatching { platformBestDateTimePattern(latnLocale, skeleton) }.getOrNull()
+        val pattern = if (!best.isNullOrBlank()) best else fallbackPattern
+        val tz = TimeZone.getTimeZone(effectiveTz)
+        SimpleDateFormat(pattern, latnLocale).apply { timeZone = tz }.also { cache[key] = it }
+    }
+    return formatter.format(Date(epochMs))
 }

@@ -50,6 +50,7 @@ object CatalogSortPolicy {
         val countryActive = countryFilter.isActive
         val compiledTitleOptimizer = if (titleOptimizer.enabled) TitleOptimizer.compile(titleOptimizer) else null
         val foldedBucketCache = HashMap<String, String>(64)
+        val groupCountryCache = if (countryActive) HashMap<String, String?>(64) else null
         fun foldBucket(raw: String): String = foldedBucketCache.getOrPut(raw) {
             SmartChannelMapper.normalizeProviderText(raw).uppercase()
         }
@@ -79,9 +80,16 @@ object CatalogSortPolicy {
                 if (ch.visibility == "visible" && ch.canonicalKey.isNotEmpty()) fallbackCanonKeys.add(ch.canonicalKey)
                 return null
             }
-            if (countryActive && !CountryChannelFilter.matches(ch, countryFilter, sourceTypeBySourceId[ch.sourceId])) {
-                if (ch.visibility == "visible" && ch.canonicalKey.isNotEmpty()) fallbackCanonKeys.add(ch.canonicalKey)
-                return null
+            if (countryActive) {
+                val grpCountry = if (groupCountryCache!!.containsKey(ch.rawGroup)) {
+                    groupCountryCache[ch.rawGroup]
+                } else {
+                    CountryChannelFilter.detectFromGroup(ch.rawGroup).also { groupCountryCache[ch.rawGroup] = it }
+                }
+                if (!CountryChannelFilter.matches(ch, countryFilter, sourceTypeBySourceId[ch.sourceId], grpCountry, hasGroupCountry = true)) {
+                    if (ch.visibility == "visible" && ch.canonicalKey.isNotEmpty()) fallbackCanonKeys.add(ch.canonicalKey)
+                    return null
+                }
             }
             val customTitle = pref?.customTitle?.trim()?.takeIf { it.isNotEmpty() }
             val effectiveTitle = when {

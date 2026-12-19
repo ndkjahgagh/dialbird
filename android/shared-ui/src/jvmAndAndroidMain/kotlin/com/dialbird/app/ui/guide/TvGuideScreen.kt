@@ -1156,8 +1156,19 @@ fun TvGuideScreen(
         val allowCatchup = !(state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays)
         val canMutate = !state.isMutationRestricted
         val archiveCandidate = canDirectArchive && allowCatchup && canMutate && prog.endEpochSec <= nowSecState.value
+        val hasMatchingDownload by remember(state.activeProfile.id, ch.sourceId, ch.channelId, prog.startEpochSec) {
+            androidx.compose.runtime.derivedStateOf {
+                state.vodDownloads.any {
+                    it.profileId == state.activeProfile.id &&
+                        it.sourceId == ch.sourceId &&
+                        it.itemKind == com.dialbird.app.vod.VodDownloadManager.CATCHUP &&
+                        it.itemId.startsWith("${ch.channelId}:") &&
+                        it.itemId.endsWith(":${prog.startEpochSec}")
+                }
+            }
+        }
         var canSaveArchive by remember(ch, prog, state.activeProfile.id, archiveCandidate) { mutableStateOf(false) }
-        LaunchedEffect(ch, prog, state.activeProfile.id, archiveCandidate, state.isMutationRestricted, state.vodDownloads) {
+        LaunchedEffect(ch, prog, state.activeProfile.id, archiveCandidate, state.isMutationRestricted, hasMatchingDownload) {
             canSaveArchive = archiveCandidate && viewModel.canSaveCatchup(ch, prog)
         }
         val syntheticCatchupEligible = allowCatchup &&

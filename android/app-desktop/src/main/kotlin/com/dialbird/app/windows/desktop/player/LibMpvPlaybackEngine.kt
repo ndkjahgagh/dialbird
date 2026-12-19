@@ -109,8 +109,11 @@ class LibMpvPlaybackEngine(
     private val slotPlayers = ConcurrentHashMap<Int, MpvSlotPlayer>()
     private val focusedSurfaces = ConcurrentHashMap<Int, Int>()
     private val frameFlows = ConcurrentHashMap<Int, MutableStateFlow<SlotRenderFrame?>>()
+    private val frameFlowViews = ConcurrentHashMap<Int, StateFlow<SlotRenderFrame?>>()
     private val nativeWidPreferredFlows = ConcurrentHashMap<Int, MutableStateFlow<Boolean>>()
+    private val nativeWidPreferredFlowViews = ConcurrentHashMap<Int, StateFlow<Boolean>>()
     private val hdrWhiteLevelFlows = ConcurrentHashMap<Int, MutableStateFlow<Bt2408WhiteLevelMetadata>>()
+    private val hdrWhiteLevelFlowViews = ConcurrentHashMap<Int, StateFlow<Bt2408WhiteLevelMetadata>>()
 
     @Volatile
     private var focusedAudioSlotId: Int = 0
@@ -193,14 +196,22 @@ class LibMpvPlaybackEngine(
         }
     }
 
-    fun frameFlow(slotId: Int): StateFlow<SlotRenderFrame?> =
-        frameFlows.getOrPut(slotId) { MutableStateFlow(null) }.asStateFlow()
+    fun frameFlow(slotId: Int): StateFlow<SlotRenderFrame?> {
+        val current = frameFlows.getOrPut(slotId) { MutableStateFlow(null) }
+        return frameFlowViews.compute(slotId) { _, existing ->
+            existing?.takeIf { frameFlows[slotId] === current } ?: current.asStateFlow()
+        }!!
+    }
 
     fun nativeWidPreferredFlow(slotId: Int): StateFlow<Boolean> =
-        nativeWidPreferredFlows.getOrPut(slotId) { MutableStateFlow(false) }.asStateFlow()
+        nativeWidPreferredFlowViews.getOrPut(slotId) {
+            nativeWidPreferredFlows.getOrPut(slotId) { MutableStateFlow(false) }.asStateFlow()
+        }
 
     fun hdrWhiteLevelMetadataFlow(slotId: Int): StateFlow<Bt2408WhiteLevelMetadata> =
-        hdrWhiteLevelFlows.getOrPut(slotId) { MutableStateFlow(Bt2408WhiteLevelMetadata.SDR_DEFAULT) }.asStateFlow()
+        hdrWhiteLevelFlowViews.getOrPut(slotId) {
+            hdrWhiteLevelFlows.getOrPut(slotId) { MutableStateFlow(Bt2408WhiteLevelMetadata.SDR_DEFAULT) }.asStateFlow()
+        }
 
     fun setNativeWidPreferred(slotId: Int, enabled: Boolean) {
         nativeWidPreferredFlows.getOrPut(slotId) { MutableStateFlow(false) }.value = enabled
@@ -334,11 +345,13 @@ class LibMpvPlaybackEngine(
     override fun releaseSlot(slotId: Int) {
         slotPlayers.remove(slotId)?.releaseInternal()
         hotplugMonitor.updateActiveSlots(!engineReleased.get() && slotPlayers.isNotEmpty())
+        frameFlowViews.remove(slotId)
         frameFlows.remove(slotId)?.let { flow ->
             val leftover = flow.value
             flow.value = null
             leftover?.release()
         }
+        hdrWhiteLevelFlowViews.remove(slotId)
         hdrWhiteLevelFlows.remove(slotId)
         displayHdrController.onSlotStoppedOrReleasedAsync(slotId)
         _slots.update { it - slotId }
@@ -452,11 +465,13 @@ class LibMpvPlaybackEngine(
             player.releaseInternal(teardownTimeoutMs = budgetMs)
         }
         for ((id, _) in removedPlayers) {
+            frameFlowViews.remove(id)
             frameFlows.remove(id)?.let { flow ->
                 val leftover = flow.value
                 flow.value = null
                 leftover?.release()
             }
+            hdrWhiteLevelFlowViews.remove(id)
             hdrWhiteLevelFlows.remove(id)
         }
         _slots.value = emptyMap()

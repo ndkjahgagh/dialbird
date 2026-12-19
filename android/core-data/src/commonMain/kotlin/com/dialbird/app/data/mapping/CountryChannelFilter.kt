@@ -294,13 +294,19 @@ object CountryChannelFilter {
         channel: ChannelEntity,
         config: CountryFilterConfig,
         sourceType: String? = null,
+        groupCountry: String? = null,
+        hasGroupCountry: Boolean = false,
     ): Boolean {
         if (!config.isActive) return true
         // Local OTA antenna channels (HDHomeRun) always belong to the user's own country.
         if (sourceType == SourceType.HDHOMERUN.name) return true
         // Dispatcharr is the single source of truth for its lineup; never country-filter it.
         if (sourceType == SourceType.DISPATCHARR.name) return true
-        val detected = detectCountry(channel)
+        val detected = if (hasGroupCountry) {
+            groupCountry ?: detectFromTitle(channel.title) ?: detectFromTvgId(channel.tvgIdLower)
+        } else {
+            detectCountry(channel)
+        }
         return when (config.mode) {
             CountryFilterMode.INCLUDE_ONLY -> {
                 if (detected != null) {

@@ -416,7 +416,12 @@ internal class GlFboPboPipeline internal constructor(
     }
 
     fun ensureSize(w: Int, h: Int): Boolean {
-        if (!isReady || !makeCurrentFn() || w <= 0 || h <= 0) return false
+        if (!isReady || !makeCurrentFn()) return false
+        return ensureSizeCurrent(w, h)
+    }
+
+    private fun ensureSizeCurrent(w: Int, h: Int): Boolean {
+        if (w <= 0 || h <= 0) return false
         val byteSize = w.toLong() * h.toLong() * 4L
         if (byteSize <= 0L || byteSize > Int.MAX_VALUE.toLong()) return false
         if (w == width && h == height && fboId != 0) return true
@@ -508,7 +513,7 @@ internal class GlFboPboPipeline internal constructor(
         renderIntoFbo: (fbo: Int) -> Boolean,
     ): Boolean {
         if (!isReady || !makeCurrentFn()) return false
-        if (!ensureSize(w, h)) return false
+        if (!ensureSizeCurrent(w, h)) return false
 
         gl.bindFramebuffer(DesktopGlContext.GL_FRAMEBUFFER, fboId)
         val rendered = renderIntoFbo(fboId)

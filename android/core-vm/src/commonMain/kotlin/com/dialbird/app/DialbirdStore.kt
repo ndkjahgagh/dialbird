@@ -1654,6 +1654,11 @@ class DialbirdStore(
     fun swapFocusBetweenTilesZeroRebuffer(targetTileIndex: Int) =
         multiView.swapFocusBetweenTilesZeroRebuffer(targetTileIndex)
     fun clearTileZoomZeroRebuffer() = multiView.clearTileZoomZeroRebuffer()
+    fun lookupEnabledChannelById(channelId: String): ChannelEntity? =
+        catalogProjection.rawEnabledChannelsById[channelId]
+            ?: catalogProjection.enabledChannelsById[channelId]
+            ?: uiStateHolder.value.allEnabledChannels.firstOrNull { it.channelId == channelId }
+
     fun liveMatchOptionsForTilePicker(): List<GameEventItem> = multiView.liveMatchOptionsForTilePicker()
     fun assignLiveMatchToTile(slotIndex: Int, game: GameEventItem, feedIndex: Int = 0): Boolean =
         multiView.assignLiveMatchToTile(slotIndex, game, feedIndex)

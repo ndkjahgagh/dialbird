@@ -463,7 +463,11 @@ class PeriodicSyncWorker(
             val profileCacheDisallowed = activeProfile == null || (
                 activeProfile.isKidsProfile ||
                     !activeProfile.allowedGroupsJson.isNullOrBlank() ||
-                    !activeProfile.countryFilterJson.isNullOrBlank()
+                    !activeProfile.countryFilterJson.isNullOrBlank() ||
+                    !com.dialbird.app.data.mapping.ChannelGrouping.read(
+                        com.dialbird.app.data.config.AndroidSharedPreferencesStore(prefs),
+                        activeProfile.id,
+                    ).isEmpty
                 )
             if (sharedParentRules.enabled || profileCacheDisallowed || !StartupCatalogCache.isEnabled(applicationContext)) {
                 StartupCatalogCache.clear(applicationContext)

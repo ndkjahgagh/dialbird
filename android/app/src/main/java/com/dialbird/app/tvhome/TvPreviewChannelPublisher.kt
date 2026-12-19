@@ -98,13 +98,17 @@ internal object TvPreviewChannelPublisher {
         allEnabledChannels: List<ChannelEntity> = favoriteChannels,
         channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
         preserveExistingLiveCards: Boolean = false,
+        channelsByIdOverride: Map<String, ChannelEntity>? = null,
     ) = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
         if (!TvHomeChannelPublisher.isTvHomeSupported(appContext)) return@withContext
         val prefs = appContext.getSharedPreferences(TvHomeChannelPublisher.PREFS_NAME, Context.MODE_PRIVATE)
         val iptvLiveEnabled = PeriodicSyncWorker.readModuleFlags(prefs).iptvLive
+        val sharedAllById by lazy(LazyThreadSafetyMode.NONE) {
+            channelsByIdOverride ?: allEnabledChannels.associateBy { it.channelId }
+        }
         val preResolvedPosters = if (iptvLiveEnabled) {
-            val allByIdPre = allEnabledChannels.associateBy { it.channelId }
+            val allByIdPre = sharedAllById
             val fallbackPosterPre = TvPosterCache.defaultBannerUri(appContext)
             val candidatePosterUrls = buildList {
                 for (game in liveGames) {
@@ -146,7 +150,7 @@ internal object TvPreviewChannelPublisher {
                 val channelId = getOrCreateHomeChannelId(appContext) ?: return@runSuspendCatching
                 val fallbackPoster = TvPosterCache.defaultBannerUri(appContext)
 
-                val allById = allEnabledChannels.associateBy { it.channelId }
+                val allById = sharedAllById
                 val allowedFavorites = favoriteChannels.filter { ch ->
                     val canonical = allById[ch.channelId] ?: ch
                     val pref = channelPrefs[ch.channelId]

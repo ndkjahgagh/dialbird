@@ -156,27 +156,35 @@ fun SportsScreen(
     val nowSecState = rememberEpgNowBucketSecState()
     val replaysLocked = state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays
     // UI-PB-P2-1: Offload O(20k) channel & provider-event filtering off the main thread.
-    val filteredCatalog by produceState(
-        initialValue = SportsFilteredChannelsAndEvents(emptyMap(), emptyList()),
+    val availableChannels by produceState(
+        initialValue = emptyMap<String, ChannelEntity>(),
         state.visibleChannels,
         state.sources,
         state.effectiveParentRules,
-        state.providerEvents,
     ) {
         value = withContext(Dispatchers.Default) {
             val enabledSourceIds = state.sources.filter { it.enabled }.mapTo(HashSet()) { it.id }
-            val channels = state.visibleChannels
+            state.visibleChannels
                 .filter { it.sourceId in enabledSourceIds && state.effectiveParentRules.allows(it) }
                 .associateBy { it.channelId }
-            val events = state.providerEvents.mapNotNull { event ->
-                val feeds = event.feeds.filter { it.channelId in channels }
-                if (feeds.isEmpty()) null else event.copy(feeds = feeds, primaryChannelId = feeds.first().channelId)
-            }
-            SportsFilteredChannelsAndEvents(availableChannels = channels, providerEvents = events)
         }
     }
-    val availableChannels = filteredCatalog.availableChannels
-    val providerEvents = filteredCatalog.providerEvents
+    val providerEvents by produceState(
+        initialValue = emptyList<GameEventItem>(),
+        state.providerEvents,
+        availableChannels,
+    ) {
+        value = if (state.providerEvents.isEmpty() || availableChannels.isEmpty()) {
+            emptyList()
+        } else {
+            withContext(Dispatchers.Default) {
+                state.providerEvents.mapNotNull { event ->
+                    val feeds = event.feeds.filter { it.channelId in availableChannels }
+                    if (feeds.isEmpty()) null else event.copy(feeds = feeds, primaryChannelId = feeds.first().channelId)
+                }
+            }
+        }
+    }
     val catchup by remember(providerEvents, state.myTeams, state.games, availableChannels, replaysLocked, nowSecState) {
         derivedStateOf {
             if (replaysLocked) {

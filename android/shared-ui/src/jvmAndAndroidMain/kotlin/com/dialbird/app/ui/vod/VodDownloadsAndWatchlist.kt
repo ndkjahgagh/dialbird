@@ -98,8 +98,11 @@ internal fun formatDownloadBytes(bytes: Long): String {
     }
 }
 
-internal fun canMutateOfflineDownload(dl: VodDownloadEntity, state: MainUiState?): Boolean =
-    state != null && !state.isMutationRestricted && OfflineDownloadPolicy.canMutate(dl, state)
+internal fun canMutateOfflineDownload(
+    dl: VodDownloadEntity,
+    state: MainUiState?,
+    channelById: Map<String, com.dialbird.app.data.db.ChannelEntity>? = null,
+): Boolean = state != null && !state.isMutationRestricted && OfflineDownloadPolicy.canMutate(dl, state, channelById)
 
 internal fun canDeleteOrPauseOfflineDownload(dl: VodDownloadEntity, state: MainUiState?): Boolean =
     state != null && !state.isMutationRestricted && OfflineDownloadPolicy.canDeleteOrPause(dl, state)
@@ -120,6 +123,13 @@ internal fun VodDownloadsBody(
     onDelete: (String) -> Unit,
 ) {
     val uniqueDownloads = remember(downloads) { downloads.distinctBy { it.downloadId } }
+    val catchupChannelById = remember(uniqueDownloads, state?.allEnabledChannels) {
+        if (state != null && uniqueDownloads.any { it.itemKind == com.dialbird.app.vod.VodDownloadManager.CATCHUP }) {
+            state.allEnabledChannels.associateBy { it.channelId }
+        } else {
+            null
+        }
+    }
     var pendingDelete by remember { mutableStateOf<VodDownloadEntity?>(null) }
 
     LaunchedEffect(uniqueDownloads, state?.isMutationRestricted, state == null) {
@@ -294,7 +304,7 @@ internal fun VodDownloadsBody(
                         } else {
                             Modifier
                         }
-                        val canMutateDl = canMutateOfflineDownload(dl, state)
+                        val canMutateDl = canMutateOfflineDownload(dl, state, catchupChannelById)
                         val canDeleteOrPauseDl = canDeleteOrPauseOfflineDownload(dl, state)
                         if (dl.status == VodDownloadEntity.STATUS_COMPLETED) {
                             DialbirdActionPill(

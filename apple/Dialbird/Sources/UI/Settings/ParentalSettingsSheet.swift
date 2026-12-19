@@ -8,6 +8,9 @@ struct ParentalSheet: View {
     @State private var errorMsg = ""
     @State private var filterText = ""
     @State private var showDisablePinConfirm = false
+    @State private var cachedSearchRevision: Int64 = -1
+    @State private var cachedSearchCount: Int = -1
+    @State private var cachedSearchEntries: [(channel: ChannelEntity, lowerTitle: String, lowerBucket: String)] = []
 
     var body: some View {
         let st = model.uiState
@@ -141,12 +144,12 @@ struct ParentalSheet: View {
                     if !st.allEnabledChannels.isEmpty {
                         Section(model.loc("nav_all_channels")) {
                             TextField(model.loc("parental_filter_list"), text: $filterText)
-                            let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                             let list: [ChannelEntity] = q.isEmpty
                                 ? Array(st.allEnabledChannels.prefix(60))
-                                : Array(st.allEnabledChannels.lazy.filter {
-                                    $0.title.localizedCaseInsensitiveContains(q) || $0.bucket.localizedCaseInsensitiveContains(q)
-                                }.prefix(60))
+                                : Array(cachedSearchEntries.lazy.filter {
+                                    $0.lowerTitle.contains(q) || $0.lowerBucket.contains(q)
+                                }.prefix(60).map(\.channel))
                             ForEach(list, id: \.channelId) { ch in
                                 let locked = p.channels.contains(ch.channelId)
                                 Button {
@@ -192,7 +195,24 @@ struct ParentalSheet: View {
             } message: {
                 Text(model.loc("parental_disable_pin_confirm_body"))
             }
+            .onAppear {
+                ensureSearchIndex(st)
+            }
+            .onChange(of: "\(st.catalogRevision)|\(st.allEnabledChannels.count)") { _, _ in
+                ensureSearchIndex(model.uiState)
+            }
         }
+    }
+
+    private func ensureSearchIndex(_ st: MainUiState) {
+        let rev = st.catalogRevision
+        let cnt = st.allEnabledChannels.count
+        if cachedSearchRevision == rev && cachedSearchCount == cnt {
+            return
+        }
+        cachedSearchEntries = st.allEnabledChannels.map { ($0, $0.title.lowercased(), $0.bucket.lowercased()) }
+        cachedSearchRevision = rev
+        cachedSearchCount = cnt
     }
 
     private func submitPin(create: Bool) {

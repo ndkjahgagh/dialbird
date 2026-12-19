@@ -236,6 +236,13 @@ interface ChannelDao {
     suspend fun getFirstEnabledByCanonicalKey(canonicalKey: String): ChannelEntity?
 
     @Query(
+        "SELECT c.* FROM channels c INNER JOIN playlist_sources s ON c.sourceId = s.id " +
+            "WHERE s.enabled = 1 AND c.tvgIdLower = :tvgIdLower " +
+            "ORDER BY s.priority ASC, c.sortOrder ASC LIMIT 1"
+    )
+    suspend fun getFirstEnabledByTvgIdLower(tvgIdLower: String): ChannelEntity?
+
+    @Query(
         "SELECT c.channelId FROM channels c INNER JOIN playlist_sources s ON c.sourceId = s.id " +
             "WHERE s.enabled = 1 AND c.canonicalKey = :canonicalKey AND c.sourceId != :excludeSourceId " +
             "ORDER BY s.priority ASC, c.sortOrder ASC LIMIT :limit"
@@ -776,6 +783,51 @@ interface EpgProgramDao {
         return distinct.chunked(900)
             .flatMap { chunk ->
                 searchWinningProgramsFtsPageRaw(safe, sourceId, chunk, minEndSec, afterId, pageSize)
+            }
+            .sortedBy { it.id }
+            .take(pageSize)
+    }
+
+    @Query(
+        "SELECT e.* FROM epg_programs_fts " +
+            "JOIN epg_programs e ON e.id = epg_programs_fts.docid " +
+            "WHERE epg_programs_fts MATCH :ftsQuery AND epg_programs_fts.docid > :afterId " +
+            "AND e.sourceId = :sourceId AND e.tvgIdLower IN (:tvgIdsLower) " +
+            "AND e.endEpochSec > :windowStartSec AND e.startEpochSec <= :windowEndSec " +
+            "ORDER BY epg_programs_fts.docid LIMIT :pageSize"
+    )
+    suspend fun searchWinningProgramsFtsPageInWindowRaw(
+        ftsQuery: String,
+        sourceId: String,
+        tvgIdsLower: List<String>,
+        windowStartSec: Long,
+        windowEndSec: Long,
+        afterId: Long,
+        pageSize: Int,
+    ): List<EpgProgramEntity>
+
+    suspend fun searchWinningProgramsFtsPageInWindow(
+        ftsQuery: String,
+        sourceId: String,
+        tvgIdsLower: List<String>,
+        windowStartSec: Long,
+        windowEndSec: Long,
+        afterId: Long,
+        pageSize: Int,
+    ): List<EpgProgramEntity> {
+        if (tvgIdsLower.isEmpty() || pageSize <= 0) return emptyList()
+        val safe = FtsQuerySanitizer.sanitize(ftsQuery) ?: return emptyList()
+        val distinct = tvgIdsLower.distinct()
+        if (distinct.size <= 900) {
+            return searchWinningProgramsFtsPageInWindowRaw(
+                safe, sourceId, distinct, windowStartSec, windowEndSec, afterId, pageSize,
+            )
+        }
+        return distinct.chunked(900)
+            .flatMap { chunk ->
+                searchWinningProgramsFtsPageInWindowRaw(
+                    safe, sourceId, chunk, windowStartSec, windowEndSec, afterId, pageSize,
+                )
             }
             .sortedBy { it.id }
             .take(pageSize)

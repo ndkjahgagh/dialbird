@@ -431,17 +431,23 @@ class AppleSecretStore(
         keychain.setString(JELLYFIN_KEY, null)
     }
 
+    private var cachedPlexConfig: PlexConfig? = null
+
     override fun getPlexConfig(): PlexConfig = synchronized(lock) {
-        val raw = keychain.getString(PLEX_KEY) ?: return@synchronized PlexConfig()
+        cachedPlexConfig?.let { return@synchronized it }
+        val raw = keychain.getString(PLEX_KEY) ?: return@synchronized PlexConfig().also { cachedPlexConfig = it }
         runCatching { json.decodeFromString(PlexConfig.serializer(), raw) }.getOrDefault(PlexConfig())
+            .also { cachedPlexConfig = it }
     }
 
     override fun setPlexConfig(config: PlexConfig) = synchronized(lock) {
         keychain.setString(PLEX_KEY, json.encodeToString(PlexConfig.serializer(), config))
+        cachedPlexConfig = config
     }
 
     override fun clearPlexConfig() = synchronized(lock) {
         keychain.setString(PLEX_KEY, null)
+        cachedPlexConfig = null
     }
 
     override fun getTmdbConfig(): TmdbConfig = synchronized(lock) {

@@ -36,6 +36,7 @@ object ProviderEvents {
         now: Long,
     ): List<GameEventItem> {
         val result = linkedMapOf<Pair<String, Long>, GameEventItem>()
+        val scheduledKeysByNormName = HashMap<String, MutableList<Pair<String, Long>>>()
         val feedComparator = compareBy<GameFeedOption> { it.rankTier }
             .thenByDescending { it.fpsTier }
             .thenByDescending { it.heightPx }
@@ -94,10 +95,9 @@ object ProviderEvents {
             )
             // Non-EPG channel listing: fold into an existing live/upcoming EPG card for the same event instead of duplicating.
             if (guide == null) {
-                val epgKey = result.entries
-                    .filter { (k, item) -> k.first == normName && k.second > 0L && !item.isCompleted }
-                    .minWithOrNull(compareByDescending<Map.Entry<Pair<String, Long>, GameEventItem>> { it.value.isLive }.thenBy { it.key.second })
-                    ?.key
+                val epgKey = scheduledKeysByNormName[normName]
+                    ?.filter { k -> result[k]?.isCompleted == false }
+                    ?.minWithOrNull(compareByDescending<Pair<String, Long>> { result[it]?.isLive == true }.thenBy { it.second })
                 if (epgKey != null) {
                     val target = result.getValue(epgKey)
                     result[epgKey] = mergeInto(target, feed, channel, null, false, false, false)
@@ -131,6 +131,10 @@ object ProviderEvents {
                 }
             }
             result[key] = created
+            if (key.second > 0L) {
+                val bucket = scheduledKeysByNormName.getOrPut(normName) { ArrayList(2) }
+                if (key !in bucket) bucket.add(key)
+            }
         }
         channels.filter(::candidate).forEach { channel ->
             val guide = programs[channel.channelId].orEmpty().filter { it.endEpochSec > it.startEpochSec }

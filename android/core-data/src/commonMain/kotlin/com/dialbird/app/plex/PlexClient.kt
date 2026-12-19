@@ -45,14 +45,12 @@ class PlexClient(
     private val startMark = TimeSource.Monotonic.markNow()
     internal var monotonicNowMs: () -> Long = { startMark.elapsedNow().inWholeMilliseconds }
     private val cacheLock = SynchronizedObject()
-    private val summaryCache = BoundedLruCache<String, PlexMediaItem>(64, MAX_CACHED_ITEMS)
     private val detailCache = BoundedLruCache<String, CachedDetailItem>(64, MAX_CACHED_ITEMS)
     private val hubsCache = BoundedLruCache<String, List<PlexHub>>(16, 32)
     private val sectionsCache = BoundedLruCache<String, List<PlexLibrarySection>>(16, 32)
 
     fun clearCache() {
         synchronized(cacheLock) {
-            summaryCache.clear()
             detailCache.clear()
             hubsCache.clear()
             sectionsCache.clear()
@@ -260,11 +258,6 @@ class PlexClient(
         val hubs = decodeHubContainer(raw) ?: throw IOException("Invalid Plex home response")
         synchronized(cacheLock) {
             hubsCache[cacheKey] = hubs
-            for (hub in hubs) {
-                for (item in hub.items) {
-                    summaryCache["${cleanBase}|$tokFp|${item.ratingKey}"] = item
-                }
-            }
         }
         return hubs
     }
@@ -319,7 +312,6 @@ class PlexClient(
         }
         require(!sectionKey.startsWith("@")) { "Invalid library section" }
         val items = fetchSectionPage(cleanBase, token, clientIdentifier, sectionKey, start, size, sort, typeFilter)
-        cacheItems(cleanBase, token, items)
         return items
     }
 
@@ -399,7 +391,6 @@ class PlexClient(
             clientIdentifier = clientIdentifier,
         )
         val items = parseMetadataListResponse(raw)
-        cacheItems(cleanBase, token, items)
         return items
     }
 
@@ -481,7 +472,6 @@ class PlexClient(
             clientIdentifier = clientIdentifier,
         )
         val items = parseSearchResponse(raw)
-        cacheItems(cleanBase, token, items)
         return items
     }
 
@@ -764,16 +754,6 @@ class PlexClient(
     }.getOrElse { err ->
         if (err is CancellationException) throw err
         null
-    }
-
-    private fun cacheItems(baseUrl: String, token: String, items: List<PlexMediaItem>) {
-        if (items.isEmpty()) return
-        val prefix = "${baseUrl}|${tokenFingerprint(token)}|"
-        synchronized(cacheLock) {
-            for (item in items) {
-                summaryCache["$prefix${item.ratingKey}"] = item
-            }
-        }
     }
 
     private fun invalidateDetailItem(cleanBase: String, token: String, ratingKey: String) {

@@ -13,6 +13,7 @@ import javax.crypto.spec.SecretKeySpec
 
 internal actual object PlatformAesGcm {
     private val random = SecureRandom()
+    private val cipherLocal = ThreadLocal.withInitial { Cipher.getInstance("AES/GCM/NoPadding") }
 
     actual fun randomBytes(count: Int): ByteArray {
         require(count >= 0) { "count must be non-negative, got $count" }
@@ -22,7 +23,7 @@ internal actual object PlatformAesGcm {
     actual fun seal(keyBytes: ByteArray, iv: ByteArray, plaintext: ByteArray, aad: ByteArray): ByteArray {
         require(keyBytes.size == 32) { "Expected 32-byte AES-256 key, got ${keyBytes.size}" }
         require(iv.size == 12) { "Expected 12-byte GCM IV, got ${iv.size}" }
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        val cipher = cipherLocal.get()
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
         if (aad.isNotEmpty()) cipher.updateAAD(aad)
         return cipher.doFinal(plaintext)
@@ -32,7 +33,7 @@ internal actual object PlatformAesGcm {
         require(keyBytes.size == 32) { "Expected 32-byte AES-256 key, got ${keyBytes.size}" }
         require(iv.size == 12) { "Expected 12-byte GCM IV, got ${iv.size}" }
         return try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            val cipher = cipherLocal.get()
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
             if (aad.isNotEmpty()) cipher.updateAAD(aad)
             cipher.doFinal(ciphertextWithTag)

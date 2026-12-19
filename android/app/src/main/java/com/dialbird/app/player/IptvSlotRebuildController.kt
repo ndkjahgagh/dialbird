@@ -598,7 +598,6 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
                 )
             ) {
                 onSeekableChanged?.invoke(slotIndex, player.isCurrentMediaItemSeekable)
-                notifySlotUpdated(slotIndex)
             }
         }
 
@@ -646,7 +645,6 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
                         brightnessPercent = managed.pgsHdrBrightnessPercent,
                     )
                 }
-                notifySlotUpdated(slotIndex)
             }
         }
 
@@ -660,7 +658,6 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
                 scheduleBlackScreenWatchdog(managed)
             }
             onPlayWhenReadyChanged?.invoke(slotIndex, playWhenReady)
-            notifySlotUpdated(slotIndex)
         }
 
         override fun onTracksChanged(tracks: Tracks) {
@@ -670,7 +667,6 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
             maybeRestorePendingTrackHints(managed, tracks)
             checkStation(managed)
             onTracksChanged?.invoke(slotIndex)
-            notifySlotUpdated(slotIndex)
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -682,7 +678,6 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
                 }
             }
             onPlaybackStateChanged?.invoke(slotIndex, playbackState)
-            notifySlotUpdated(slotIndex)
             if (playbackState == Player.STATE_ENDED) {
                 cancelBlackScreenWatchdog(managed)
                 // RC-05: If non-live VOD ends at position ~0 without rendering a single frame

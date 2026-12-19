@@ -253,9 +253,16 @@ internal fun FollowedProgrammesCard(
             fontSize = 16.sp,
             fontWeight = FontWeight.Bold,
         )
+        val nextMatchByRule = remember(upcomingMatches) {
+            buildMap {
+                for (match in upcomingMatches) {
+                    putIfAbsent(match.ruleId, match)
+                }
+            }
+        }
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             rules.forEach { rule ->
-                val matchesForRule = upcomingMatches.filter { it.ruleId == rule.id }
+                val nextMatch = nextMatchByRule[rule.id]
                 val notifyTag = if (rule.notifyEnabled) {
                     stringResource(Res.string.recordings_pre_pad_tag, rule.notifyBeforeMinutes)
                 } else {
@@ -265,8 +272,7 @@ internal fun FollowedProgrammesCard(
                     rule.channelName?.takeIf { it.isNotBlank() }?.let { add(it) }
                     if (notifyTag != null) add(notifyTag)
                     if (rule.autoRecord) add(autoRecordLabel)
-                    if (matchesForRule.isNotEmpty()) {
-                        val nextMatch = matchesForRule.first()
+                    if (nextMatch != null) {
                         add(readableDateTimeLabel(nextMatch.startEpochSec * 1000L, zone, use24HourTime, locale))
                     }
                 }

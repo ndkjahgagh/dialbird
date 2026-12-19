@@ -330,7 +330,7 @@ internal class SinglePlaybackProgressDelegate(
             "catchup" -> {
                 val chId = item.channelId ?: item.itemId.substringBefore(':')
                 val targetStartSec = item.itemId.substringAfter(':', "").toLongOrNull()
-                val ch = st.allEnabledChannels.firstOrNull { it.channelId == chId }
+                val ch = playback.lookupEnabledChannelById(chId)
                 if (ch == null) {
                     store.showToast(store.str(VmStringKey.ERR_CHANNEL_NO_LONGER_AVAILABLE))
                     return
@@ -383,7 +383,7 @@ internal class SinglePlaybackProgressDelegate(
             }
             else -> {
                 val chId = item.channelId?.takeIf { it.isNotBlank() } ?: item.itemId
-                val ch = st.allEnabledChannels.firstOrNull { it.channelId == chId }
+                val ch = playback.lookupEnabledChannelById(chId)
                 if (ch != null) playback.openChannelInSinglePlayer(ch)
                 else store.showToast(store.str(VmStringKey.ERR_CHANNEL_UNAVAILABLE))
             }

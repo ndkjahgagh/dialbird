@@ -300,10 +300,23 @@ object ChannelDirectoryPolicy {
     fun resolveFavoriteChannels(
         channels: List<ChannelEntity>,
         favoriteIds: Set<String>,
+        limit: Int = Int.MAX_VALUE,
     ): List<ChannelEntity> {
-        if (favoriteIds.isEmpty()) return emptyList()
-        val byId = channels.associateBy { it.channelId }
-        return favoriteIds.mapNotNull { byId[it] }
+        if (favoriteIds.isEmpty() || limit <= 0) return emptyList()
+        val found = HashMap<String, ChannelEntity>(minOf(favoriteIds.size, 64))
+        for (ch in channels) {
+            if (ch.channelId in favoriteIds && ch.channelId !in found) {
+                found[ch.channelId] = ch
+                if (found.size == favoriteIds.size) break
+            }
+        }
+        val out = ArrayList<ChannelEntity>(minOf(found.size, limit))
+        for (id in favoriteIds) {
+            val ch = found[id] ?: continue
+            out.add(ch)
+            if (out.size >= limit) break
+        }
+        return out
     }
 }
 

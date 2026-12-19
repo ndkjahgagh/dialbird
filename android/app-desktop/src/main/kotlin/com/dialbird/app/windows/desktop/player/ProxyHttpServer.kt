@@ -494,10 +494,18 @@ internal class ProxyHttpServer(
 
         internal fun writeChunk(output: OutputStream, buf: ByteArray, offset: Int, length: Int) {
             if (length <= 0) return
-            val sizeLine = (length.toString(16) + "\r\n").toByteArray(StandardCharsets.ISO_8859_1)
-            output.write(sizeLine)
-            output.write(buf, offset, length)
-            output.write(CRLF_BYTES)
+            val hex = length.toString(16)
+            val headerLen = hex.length + 2
+            val frame = ByteArray(headerLen + length + 2)
+            for (i in 0 until hex.length) {
+                frame[i] = hex[i].code.toByte()
+            }
+            frame[hex.length] = '\r'.code.toByte()
+            frame[hex.length + 1] = '\n'.code.toByte()
+            System.arraycopy(buf, offset, frame, headerLen, length)
+            frame[headerLen + length] = '\r'.code.toByte()
+            frame[headerLen + length + 1] = '\n'.code.toByte()
+            output.write(frame)
         }
 
         internal fun writeFinalChunk(output: OutputStream) {

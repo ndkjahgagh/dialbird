@@ -320,7 +320,10 @@ actual class IptvHttpClient private constructor(
                 ByteArray(0)
             } else {
                 val src = rawBody.source()
-                val out = java.io.ByteArrayOutputStream()
+                val contentLength = rawBody.contentLength()
+                val limit = spec.maxResponseBytes.coerceAtLeast(0L)
+                val initialCap = if (contentLength in 1..limit) contentLength.toInt().coerceAtMost(1_048_576) else 16_384
+                val out = java.io.ByteArrayOutputStream(initialCap)
                 val buf = ByteArray(16_384)
                 var total = 0L
                 while (true) {
@@ -454,10 +457,12 @@ actual class IptvHttpClient private constructor(
     private fun readResponseTextBounded(resp: Response, maxBytes: Int): String {
         val body = resp.body ?: throw IOException("Empty response body")
         val source = body.source()
-        val out = java.io.ByteArrayOutputStream()
+        val limit = maxBytes.toLong().coerceAtLeast(0L)
+        val contentLength = body.contentLength()
+        val initialCap = if (contentLength in 1..limit) contentLength.toInt().coerceAtMost(1_048_576) else 16_384
+        val out = java.io.ByteArrayOutputStream(initialCap)
         val buf = ByteArray(16_384)
         var total = 0L
-        val limit = maxBytes.toLong().coerceAtLeast(0L)
         while (true) {
             val n = source.read(buf)
             if (n < 0) break

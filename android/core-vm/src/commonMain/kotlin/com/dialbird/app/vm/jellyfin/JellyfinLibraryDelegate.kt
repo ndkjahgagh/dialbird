@@ -11,9 +11,14 @@ import com.dialbird.app.vm.core.VmAtomicLong
 import com.dialbird.app.vm.core.VmStringKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 /**
@@ -405,18 +410,25 @@ internal class JellyfinLibraryDelegate(
                                         else -> {
                                             val scopedViews = allowedViews.take(8)
                                             val perViewLimit = (60 / scopedViews.size).coerceIn(10, 40)
-                                            val combined = scopedViews.flatMap { view ->
-                                                runSuspendCatching {
-                                                    client.fetchLibraryItemsAsync(
-                                                        config = cfg,
-                                                        parentId = view.id,
-                                                        startIndex = 0,
-                                                        limit = perViewLimit,
-                                                        searchTerm = searchTerm,
-                                                        deviceName = ctx.jellyfinDeviceName(),
-                                                        collectionType = view.collectionType,
-                                                    ).items.map { it.copy(libraryViewName = view.name) }
-                                                }.getOrDefault(emptyList())
+                                            val sem = Semaphore(4)
+                                            val combined = coroutineScope {
+                                                scopedViews.map { view ->
+                                                    async {
+                                                        sem.withPermit {
+                                                            runSuspendCatching {
+                                                                client.fetchLibraryItemsAsync(
+                                                                    config = cfg,
+                                                                    parentId = view.id,
+                                                                    startIndex = 0,
+                                                                    limit = perViewLimit,
+                                                                    searchTerm = searchTerm,
+                                                                    deviceName = ctx.jellyfinDeviceName(),
+                                                                    collectionType = view.collectionType,
+                                                                ).items.map { it.copy(libraryViewName = view.name) }
+                                                            }.getOrDefault(emptyList())
+                                                        }
+                                                    }
+                                                }.awaitAll().flatten()
                                             }.distinctBy { it.id }.sortedBy { it.name.lowercase() }
                                             JellyfinItemsPage(
                                                 items = combined,

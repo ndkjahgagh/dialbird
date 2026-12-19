@@ -8,6 +8,8 @@ struct MultiViewView: View {
     @State private var swapTileIndex: Int32?
     @State private var swapSearch = ""
     @State private var pickerShowLiveMatches = false
+    @State private var cachedSwapChannels: [ChannelEntity] = []
+    @State private var cachedSwapMatches: [GameEventItem] = []
     @State private var presetName = ""
     @State private var showSavePreset = false
     @State private var showPresetsSheet = false
@@ -476,17 +478,31 @@ struct MultiViewView: View {
         )
     }
 
+    private func recomputeSwapPickerLists(_ st: MainUiState) {
+        let q = swapSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sportsAllowed = st.enabledModules.effectiveSports && !st.effectiveParentRules.restricted
+        if pickerShowLiveMatches && sportsAllowed {
+            let liveMatches = model.store.liveMatchOptionsForTilePicker()
+            cachedSwapMatches = q.isEmpty ? liveMatches : liveMatches.filter {
+                $0.title.localizedCaseInsensitiveContains(q) || $0.leagueLabel.localizedCaseInsensitiveContains(q)
+            }
+            cachedSwapChannels = []
+        } else {
+            cachedSwapMatches = []
+            cachedSwapChannels = q.isEmpty
+                ? st.visibleChannels
+                : st.visibleChannels.filter {
+                    $0.title.localizedCaseInsensitiveContains(q) || $0.bucket.localizedCaseInsensitiveContains(q)
+                }
+        }
+    }
+
     @ViewBuilder
     private func swapTileSheet(_ st: MainUiState) -> some View {
-        let q = swapSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filtered = q.isEmpty ? st.visibleChannels : st.visibleChannels.filter {
-            $0.title.lowercased().contains(q) || $0.bucket.lowercased().contains(q)
-        }
         let sportsAllowed = st.enabledModules.effectiveSports && !st.effectiveParentRules.restricted
-        let liveMatches = sportsAllowed ? model.store.liveMatchOptionsForTilePicker() : []
-        let filteredMatches = q.isEmpty ? liveMatches : liveMatches.filter {
-            $0.title.lowercased().contains(q) || $0.leagueLabel.lowercased().contains(q)
-        }
+        let filtered = cachedSwapChannels
+        let filteredMatches = cachedSwapMatches
+        let taskKey = "\(st.catalogRevision)|\(swapSearch)|\(pickerShowLiveMatches)|\(sportsAllowed)"
 
         NavigationStack {
             VStack(spacing: 10) {
@@ -563,6 +579,13 @@ struct MultiViewView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(model.loc("common_close")) { swapTileIndex = nil }
                 }
+            }
+            .task(id: taskKey) {
+                if !swapSearch.isEmpty {
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    guard !Task.isCancelled else { return }
+                }
+                recomputeSwapPickerLists(model.uiState)
             }
         }
     }

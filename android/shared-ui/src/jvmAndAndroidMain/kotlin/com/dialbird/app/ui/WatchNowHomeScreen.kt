@@ -233,7 +233,7 @@ fun WatchNowHomeScreen(
         else state.visibleChannels.filterNot { it.channelId in state.unhealthyChannelIds }
     }
     val favorites = remember(available, state.favoriteChannelIds) {
-        ChannelDirectoryPolicy.resolveFavoriteChannels(available, state.favoriteChannelIds).take(12)
+        ChannelDirectoryPolicy.resolveFavoriteChannels(available, state.favoriteChannelIds, limit = 12)
     }
     val live = favorites.ifEmpty { available.take(12) }
 

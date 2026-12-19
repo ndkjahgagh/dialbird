@@ -293,8 +293,11 @@ fun ChannelListPreviewSection(
         isCastActive = state.cast.isConnectingOrConnected,
     )
 
-    val activePreview = remember(state.guidePreviewChannelId, previewableChannels) {
-        state.guidePreviewChannelId?.let { id -> previewableChannels.firstOrNull { it.channelId == id } }
+    val previewableById = remember(previewableChannels) {
+        previewableChannels.associateBy { it.channelId }
+    }
+    val activePreview = remember(state.guidePreviewChannelId, previewableById) {
+        state.guidePreviewChannelId?.let { id -> previewableById[id] }
     }
 
     LaunchedEffect(canShowPreview, state.guidePreviewChannelId, activePreview?.channelId) {
@@ -303,14 +306,12 @@ fun ChannelListPreviewSection(
         }
     }
 
-    LaunchedEffect(previewableChannels, defaultBannerChannels, targetChannelId, state.guidePreviewChannelId) {
+    LaunchedEffect(previewableChannels, previewableById, defaultBannerChannels, targetChannelId, state.guidePreviewChannelId) {
         val currentId = controller.focusedChannelId
-        if (currentId == null || previewableChannels.none { it.channelId == currentId }) {
-            controller.focusedChannelId = state.guidePreviewChannelId?.takeIf { id ->
-                previewableChannels.any { it.channelId == id }
-            } ?: targetChannelId?.takeIf { id ->
-                previewableChannels.any { it.channelId == id }
-            } ?: defaultBannerChannels.firstOrNull()?.channelId
+        if (currentId == null || currentId !in previewableById) {
+            controller.focusedChannelId = state.guidePreviewChannelId?.takeIf { it in previewableById }
+                ?: targetChannelId?.takeIf { it in previewableById }
+                ?: defaultBannerChannels.firstOrNull()?.channelId
                 ?: previewableChannels.firstOrNull()?.channelId
         }
     }
@@ -329,10 +330,10 @@ fun ChannelListPreviewSection(
         isCompactKeyboardOpen = isCompactKeyboardOpen,
         isReorderMode = isReorderMode,
     )
-    LaunchedEffect(dwellTargetChannelId, previewableChannels) {
+    LaunchedEffect(dwellTargetChannelId, previewableById) {
         val id = dwellTargetChannelId ?: return@LaunchedEffect
         delay(GuideAutoPreviewPolicy.DWELL_DELAY_MS)
-        val ch = previewableChannels.firstOrNull { it.channelId == id } ?: return@LaunchedEffect
+        val ch = previewableById[id] ?: return@LaunchedEffect
         viewModel.previewChannelInGuide(ch)
     }
 
@@ -366,11 +367,12 @@ fun ChannelListPreviewSection(
     val bannerChannel = remember(
         controller.focusedChannelId,
         activePreview?.channelId,
+        previewableById,
         previewableChannels,
         defaultBannerChannels,
     ) {
         val fId = controller.focusedChannelId
-        previewableChannels.firstOrNull { it.channelId == fId }
+        (fId?.let { previewableById[it] })
             ?: activePreview
             ?: defaultBannerChannels.firstOrNull()
             ?: previewableChannels.firstOrNull()

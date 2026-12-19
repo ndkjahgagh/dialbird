@@ -369,14 +369,16 @@ class EspnClient(
                 }
             }
 
+            val sbLeagueKeys = sbToFetch.mapTo(HashSet(sbToFetch.size)) { it.key }
             val schedJobs = myTeams.flatMap { mt ->
                 mt.leagues.map { lg ->
                     async {
                         val key = "${mt.key}:${lg.leagueKey}:${lg.espnId}"
                         val cached = synchronized(cacheLock) { teamScheduleCache[key] }
+                        val coveredByScoreboard = lg.leagueKey in sbLeagueKeys
                         val ttlMs = when {
                             forceRefresh -> 0L
-                            cached?.events?.let { hasImminentOrLiveEvent(it, nowMs) } == true -> 60_000L
+                            !coveredByScoreboard && cached?.events?.let { hasImminentOrLiveEvent(it, nowMs) } == true -> 60_000L
                             else -> 900_000L
                         }
                         val events = if (cached != null && (nowMs - cached.fetchedAtMs) < ttlMs) {

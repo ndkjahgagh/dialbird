@@ -1320,11 +1320,10 @@ class MultiViewController(
         val requested = curTiles + newChannel
         if (curTiles.isNotEmpty()) {
             val sourcesById = state.sources.filter { it.enabled }.associateBy { it.id }
+            val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
             val assigned = MultiViewBudgetPolicy.assignChannelsRespectingSourceLimits(
                 requestedChannels = requested,
-                allEnabledChannels = state.allEnabledChannels.filter {
-                    host.allowsChannelWithPrefs(it, state.effectiveParentRules, state.channelPrefs)
-                },
+                allEnabledChannels = state.allEnabledChannels.filter(allows),
                 sourcesById = sourcesById,
                 maxTiles = maxTiles,
                 accountBySource = budget.accountBySource,
@@ -1425,9 +1424,13 @@ class MultiViewController(
         }
 
         // Automatic recovery must never expand an exact match into a secondary network match.
-        val eligiblePeers = if (!allowSubstitution) emptyList() else state.allEnabledChannels.filter { cand ->
-            host.allowsChannelWithPrefs(cand, state.effectiveParentRules, state.channelPrefs) &&
-                others.none { other -> isSameMultiViewFeed(other, cand) }
+        val eligiblePeers = if (!allowSubstitution) {
+            emptyList()
+        } else {
+            val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
+            state.allEnabledChannels.filter { cand ->
+                allows(cand) && others.none { other -> isSameMultiViewFeed(other, cand) }
+            }
         }
         // Check alternatives lazily against one reservation snapshot. Only the first usable URL is played.
         return requested.asSequence().mapNotNull { candidate ->
@@ -1580,16 +1583,34 @@ class MultiViewController(
     fun liveMatchOptionsForTilePicker(): List<GameEventItem> {
         val state = ui.value
         if (!state.enabledModules.effectiveSports || state.effectiveParentRules.restricted) return emptyList()
-        val enabledById = state.allEnabledChannels.associateBy { it.channelId }
-        val candidates = buildList {
-            addAll(state.games)
+        val liveCandidates = buildList {
+            for (game in state.games) {
+                if (game.isLive && !game.isCompleted) add(game)
+            }
             for (team in state.myTeams) {
-                team.liveGame?.let(::add)
+                val live = team.liveGame
+                if (live != null && live.isLive && !live.isCompleted) add(live)
             }
         }.distinctBy { it.gameId }
+        if (liveCandidates.isEmpty()) return emptyList()
+        val wantedFeedIds = HashSet<String>()
+        for (game in liveCandidates) {
+            for (feed in game.feeds) {
+                if (feed.channelId !in state.unhealthyChannelIds) wantedFeedIds.add(feed.channelId)
+            }
+        }
+        if (wantedFeedIds.isEmpty()) return emptyList()
+        val enabledById = HashMap<String, ChannelEntity>(wantedFeedIds.size)
+        for (ch in state.allEnabledChannels) {
+            if (ch.channelId in wantedFeedIds && ch.channelId !in enabledById) {
+                enabledById[ch.channelId] = ch
+                if (enabledById.size == wantedFeedIds.size) break
+            }
+        }
+        if (enabledById.isEmpty()) return emptyList()
         val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
-        return candidates.filter { game ->
-            game.isLive && !game.isCompleted && game.feeds.any { feed ->
+        return liveCandidates.filter { game ->
+            game.feeds.any { feed ->
                 val ch = enabledById[feed.channelId] ?: return@any false
                 feed.channelId !in state.unhealthyChannelIds && allows(ch)
             }

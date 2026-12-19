@@ -17,6 +17,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -130,11 +131,22 @@ internal fun BackupRestoreDialog(
         }
     }
 
+    val secretFlags by produceState<Pair<Boolean, Boolean>?>(initialValue = null, jsonText) {
+        value = if (jsonText.isBlank()) {
+            false to false
+        } else {
+            withContext(Dispatchers.Default) {
+                val plain = ConfigBackupCodec.containsSensitiveSecrets(jsonText)
+                plain to (plain || ConfigBackupCodec.isEncryptedEnvelope(jsonText))
+            }
+        }
+    }
+
     fun jsonHasPlaintextSecrets(raw: String): Boolean =
-        ConfigBackupCodec.containsSensitiveSecrets(raw)
+        secretFlags?.first ?: ConfigBackupCodec.containsSensitiveSecrets(raw)
 
     fun jsonHasSensitiveSecrets(raw: String): Boolean =
-        jsonHasPlaintextSecrets(raw) || ConfigBackupCodec.isEncryptedEnvelope(raw)
+        secretFlags?.second ?: (ConfigBackupCodec.containsSensitiveSecrets(raw) || ConfigBackupCodec.isEncryptedEnvelope(raw))
 
     val saveFileLauncher = rememberSaveLauncher { outcome ->
         when (outcome) {

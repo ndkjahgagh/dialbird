@@ -2,6 +2,7 @@ package com.dialbird.app.vm
 
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.ParentalGate
+import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.vod.VodKind
@@ -11,13 +12,21 @@ import com.dialbird.app.vod.VodKind
  * core-vm and shared-ui (`A01`, `A02`, `A05`, `B055`).
  */
 object OfflineDownloadPolicy {
-    fun canAccess(entry: VodDownloadEntity, state: MainUiState): Boolean {
+    fun canAccess(
+        entry: VodDownloadEntity,
+        state: MainUiState,
+        channelById: Map<String, ChannelEntity>? = null,
+    ): Boolean {
         if (state.isProfileSelectionRequired) return false
         if (entry.profileId != state.activeProfile.id) return false
         if (entry.itemKind == com.dialbird.app.vod.VodDownloadManager.CATCHUP) {
             val ref = CatchupRef.decode(entry.itemId) ?: return false
-            val channel = state.allEnabledChannels.firstOrNull {
-                it.sourceId == entry.sourceId && it.channelId == ref.channelId
+            val channel = if (channelById != null) {
+                channelById[ref.channelId]?.takeIf { it.sourceId == entry.sourceId }
+            } else {
+                state.allEnabledChannels.firstOrNull {
+                    it.sourceId == entry.sourceId && it.channelId == ref.channelId
+                }
             } ?: return false
             if (!CatchupDownload.allowed(channel, state)) return false
         }
@@ -80,8 +89,11 @@ object OfflineDownloadPolicy {
         return true
     }
 
-    fun canMutate(entry: VodDownloadEntity, state: MainUiState): Boolean =
-        canAccess(entry, state)
+    fun canMutate(
+        entry: VodDownloadEntity,
+        state: MainUiState,
+        channelById: Map<String, ChannelEntity>? = null,
+    ): Boolean = canAccess(entry, state, channelById)
 
     fun canDeleteOrPause(entry: VodDownloadEntity, state: MainUiState): Boolean =
         entry.profileId == state.activeProfile.id && !ControllerAccessPolicy.isMutationBlocked(state)

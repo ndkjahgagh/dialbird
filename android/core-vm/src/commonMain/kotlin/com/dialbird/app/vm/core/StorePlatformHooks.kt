@@ -55,6 +55,13 @@ interface TvHomeHook {
         allEnabledChannels: List<ChannelEntity>,
         channelPrefs: Map<String, ChannelPrefEntity>,
     )
+    suspend fun syncHomeChannel(
+        favoriteChannels: List<ChannelEntity>,
+        liveGames: List<GameEventItem>,
+        allEnabledChannels: List<ChannelEntity>,
+        channelPrefs: Map<String, ChannelPrefEntity>,
+        channelsByIdOverride: Map<String, ChannelEntity>?,
+    ) = syncHomeChannel(favoriteChannels, liveGames, allEnabledChannels, channelPrefs)
     suspend fun publishWatchNext(
         progressItems: List<PlaybackProgressEntity>,
         recordings: List<Recording>,

@@ -83,16 +83,22 @@ object WindowsRecordingStorage {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TerminalBytesCacheKey, Long>?): Boolean =
             size > MAX_TERMINAL_BYTES_CACHE_ENTRIES
     }
+    private val terminalPartCountCache = object : LinkedHashMap<TerminalBytesCacheKey, Int>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TerminalBytesCacheKey, Int>?): Boolean =
+            size > MAX_TERMINAL_BYTES_CACHE_ENTRIES
+    }
 
     internal fun invalidateCachedLocalMediaBytes(recordingId: String) {
         synchronized(terminalBytesCacheLock) {
             terminalBytesCache.keys.removeIf { it.recordingId == recordingId }
+            terminalPartCountCache.keys.removeIf { it.recordingId == recordingId }
         }
     }
 
     internal fun clearCachedLocalMediaBytesForTest() {
         synchronized(terminalBytesCacheLock) {
             terminalBytesCache.clear()
+            terminalPartCountCache.clear()
         }
     }
 
@@ -756,8 +762,13 @@ object WindowsRecordingStorage {
         recording: Recording,
         paths: WindowsPlatformPaths,
         prefs: PreferencesStore,
+    ): List<File> = resolveLocalPlayableFiles(recording, paths, computeStorageRootPaths(paths, prefs))
+
+    internal fun resolveLocalPlayableFiles(
+        recording: Recording,
+        paths: WindowsPlatformPaths,
+        roots: StorageRootPaths,
     ): List<File> {
-        val roots = computeStorageRootPaths(paths, prefs)
         parseLocalDirectoryPath(recording.safDocumentUri)?.let { direct ->
             if (direct.isFile) {
                 return if (isVerifiedPlayableDirectFile(direct, recording, roots) && isPlayableMediaFile(direct)) {
@@ -773,6 +784,36 @@ object WindowsRecordingStorage {
             if (found.isNotEmpty()) return found
         }
         return emptyList()
+    }
+
+    internal fun localPlayablePartCount(
+        recording: Recording,
+        paths: WindowsPlatformPaths,
+        roots: StorageRootPaths,
+    ): Int {
+        val cacheKey = if (recording.status in TERMINAL_MEDIA_CACHE_STATUSES) {
+            TerminalBytesCacheKey(
+                rootDir = paths.rootDir.absolutePath,
+                configuredRoot = roots.configuredRoot.absolutePath,
+                recordingId = recording.id,
+                status = recording.status,
+                safDocumentUri = recording.safDocumentUri,
+            )
+        } else {
+            null
+        }
+        if (cacheKey != null) {
+            synchronized(terminalBytesCacheLock) {
+                terminalPartCountCache[cacheKey]?.let { return it }
+            }
+        }
+        val count = resolveLocalPlayableFiles(recording, paths, roots).size
+        if (cacheKey != null) {
+            synchronized(terminalBytesCacheLock) {
+                terminalPartCountCache[cacheKey] = count
+            }
+        }
+        return count
     }
 
     fun collectPlayableFilesInDir(dir: File): List<File> {

@@ -1408,7 +1408,7 @@ internal class SinglePlaybackCoordinator(
             openGameReplayIfAvailable(game, originTeamKey)
             return
         }
-        val channel = store.uiStateHolder.value.allEnabledChannels.firstOrNull { it.channelId == chosen.channelId }
+        val channel = lookupEnabledChannelById(chosen.channelId)
         if (channel == null) {
             store.showToast(store.str(VmStringKey.ERR_CHANNEL_UNAVAILABLE_REFRESH))
             return
@@ -1431,7 +1431,7 @@ internal class SinglePlaybackCoordinator(
         val cId = game.catchupChannelId
         val cProg = game.catchupProgram
         if (cId != null && cProg != null) {
-            val ch = store.uiStateHolder.value.allEnabledChannels.firstOrNull { it.channelId == cId }
+            val ch = lookupEnabledChannelById(cId)
             if (ch != null) {
                 openCatchupProgram(ch, cProg, game.gameId, originTeamKey)
                 return
@@ -1812,7 +1812,7 @@ internal class SinglePlaybackCoordinator(
             return
         }
         val channel = liveTarget?.channel
-            ?: state.allEnabledChannels.firstOrNull { it.channelId == sp.activeChannelId }
+            ?: sp.activeChannelId?.let(::lookupEnabledChannelById)
             ?: return
         if (state.effectiveParentRules.run { restricted && lockReplays }) {
             store.showToast(store.str(VmStringKey.ERR_START_OVER_PARENTAL))
@@ -2380,21 +2380,30 @@ internal class SinglePlaybackCoordinator(
         return match
     }
 
+    private var cachedNavBaseVisibleRef: List<ChannelEntity>? = null
+    private var cachedNavBaseBucket: String? = null
+    private var cachedNavBaseSlice: List<ChannelEntity> = emptyList()
+
     fun channelNumberMatches(numberStr: String): List<ChannelEntity> {
         val digits = numberStr.trim()
         if (digits.length !in 1..6 || digits.any { it !in '0'..'9' }) return emptyList()
         val targetNum = digits.toInt()
         val st = store.uiStateHolder.value
         if (st.isProfileSelectionRequired) return emptyList()
-        val pool = st.visibleChannels.filter {
-            st.channelPrefs[it.channelId]?.hidden != true && store.parentalSession.allowsChannelWithPrefs(it, st.parent, st.channelPrefs)
+        fun allowed(ch: ChannelEntity): Boolean =
+            st.channelPrefs[ch.channelId]?.hidden != true &&
+                store.parentalSession.allowsChannelWithPrefs(ch, st.parent, st.channelPrefs)
+        val exact = st.visibleChannels.filter { it.channelNumber == targetNum && allowed(it) }
+        if (exact.isNotEmpty()) return exact
+        val prefix = st.visibleChannels.filter {
+            it.channelNumber?.toString()?.startsWith(digits) == true && allowed(it)
         }
-        pool.filter { it.channelNumber == targetNum }.takeIf { it.isNotEmpty() }?.let { return it }
-        pool.filter { it.channelNumber?.toString()?.startsWith(digits) == true }
-            .takeIf { it.isNotEmpty() }?.let { return it.sortedBy { ch -> ch.channelNumber } }
-        return pool.filter { ch ->
+        if (prefix.isNotEmpty()) return prefix.sortedBy { ch -> ch.channelNumber }
+        return st.visibleChannels.filter { ch ->
             val leadingDigits = ch.title.trimStart().takeWhile { it.isDigit() }
-            leadingDigits.isNotEmpty() && (leadingDigits.toIntOrNull() == targetNum || leadingDigits.startsWith(digits))
+            leadingDigits.isNotEmpty() &&
+                (leadingDigits.toIntOrNull() == targetNum || leadingDigits.startsWith(digits)) &&
+                allowed(ch)
         }
     }
 
@@ -2404,9 +2413,19 @@ internal class SinglePlaybackCoordinator(
             store.catalogProjection.favoriteNavigationChannelsFor(st)
         } else {
             val bucket = st.selectedBucket
-            if (bucket != null) st.visibleChannels.filter { it.bucket == bucket } else st.visibleChannels
+            if (bucket == null) {
+                st.visibleChannels
+            } else if (cachedNavBaseVisibleRef === st.visibleChannels && cachedNavBaseBucket == bucket) {
+                cachedNavBaseSlice
+            } else {
+                st.visibleChannels.filter { it.bucket == bucket }.also {
+                    cachedNavBaseVisibleRef = st.visibleChannels
+                    cachedNavBaseBucket = bucket
+                    cachedNavBaseSlice = it
+                }
+            }
         }
-        return if (st.showUnhealthyFeeds) base
+        return if (st.showUnhealthyFeeds || st.unhealthyChannelIds.isEmpty()) base
         else base.filterNot { it.channelId != st.singlePlayer.activeChannelId && it.channelId in st.unhealthyChannelIds }
     }
 

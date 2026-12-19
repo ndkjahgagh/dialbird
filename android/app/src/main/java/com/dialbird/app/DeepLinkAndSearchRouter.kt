@@ -378,7 +378,9 @@ internal class DeepLinkAndSearchRouter(
             }
 
             if (!request.preferVod) {
-                val matchedChannel = findBestSearchChannelMatch(readyState.visibleChannels, q)
+                val matchedChannel = withContext(Dispatchers.Default) {
+                    findBestSearchChannelMatch(readyState.visibleChannels, q)
+                }
                 if (matchedChannel != null) {
                     vm.handleDeepLinkChannel(matchedChannel.channelId)
                     return@launch
@@ -672,8 +674,8 @@ internal class DeepLinkAndSearchRouter(
             } ?: queryNumber?.let { num ->
                 channels.firstOrNull { it.channelNumber == num }
             } ?: channels.firstOrNull {
-                it.title.lowercase(Locale.ROOT).startsWith(cleanLower) ||
-                    it.callSign.lowercase(Locale.ROOT).startsWith(cleanLower)
+                it.title.startsWith(clean, ignoreCase = true) ||
+                    it.callSign.startsWith(clean, ignoreCase = true)
             } ?: channels.filter {
                 it.title.contains(clean, ignoreCase = true) ||
                     it.network.contains(clean, ignoreCase = true)

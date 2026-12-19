@@ -249,15 +249,17 @@ object UrlSecurityPolicy {
         return true
     }
 
-    fun isSafeHttpUrl(url: String): Boolean {
+    private fun parseSafeHttpUrl(url: String): ParsedHttpUrl? {
         val trimmed = url.trim()
         val low = trimmed.lowercase()
-        if (!low.startsWith("http://") && !low.startsWith("https://")) return false
+        if (!low.startsWith("http://") && !low.startsWith("https://")) return null
         val authorityAndPath = trimmed.substringBefore('?').substringBefore('#')
-        if ('\\' in authorityAndPath) return false
-        val parsed = trimmed.toParsedHttpUrlOrNull() ?: return false
-        return isSafeHostString(parsed.host)
+        if ('\\' in authorityAndPath) return null
+        val parsed = trimmed.toParsedHttpUrlOrNull() ?: return null
+        return if (isSafeHostString(parsed.host)) parsed else null
     }
+
+    fun isSafeHttpUrl(url: String): Boolean = parseSafeHttpUrl(url) != null
 
     fun isLoopbackHttpUrl(parsed: ParsedHttpUrl): Boolean {
         val scheme = parsed.scheme.lowercase()
@@ -342,9 +344,7 @@ object UrlSecurityPolicy {
     }
 
     fun isPublicNonLanHttpUrl(url: String): Boolean {
-        val trimmed = url.trim()
-        if (!isSafeHttpUrl(trimmed)) return false
-        val parsed = trimmed.toParsedHttpUrlOrNull() ?: return false
+        val parsed = parseSafeHttpUrl(url) ?: return false
         return !isPrivateLanHostString(parsed.host)
     }
 

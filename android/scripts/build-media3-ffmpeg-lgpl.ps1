@@ -20,56 +20,14 @@ function Assert-NoForbiddenGplMarkers {
         [Parameter(Mandatory = $true)][string]$Label,
         [Parameter(Mandatory = $true)][string[]]$Markers
     )
-    $markerBytes = @()
-    $maxLen = 0
+    $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $text = $latin1.GetString($bytes)
+    $found = New-Object System.Collections.Generic.List[string]
     foreach ($m in $Markers) {
-        $b = [System.Text.Encoding]::ASCII.GetBytes($m.ToLowerInvariant())
-        $markerBytes += ,@{ Label = $m; Bytes = $b }
-        if ($b.Length -gt $maxLen) { $maxLen = $b.Length }
-    }
-    $found = New-Object System.Collections.Generic.HashSet[string]
-    $chunkSize = 64 * 1024
-    $buf = New-Object byte[] ($chunkSize + $maxLen)
-    $carry = 0
-    $fs = [System.IO.File]::OpenRead($Path)
-    try {
-        while ($true) {
-            $read = $fs.Read($buf, $carry, $chunkSize)
-            if ($read -le 0) { break }
-            $total = $carry + $read
-            foreach ($entry in $markerBytes) {
-                $label = $entry.Label
-                if ($found.Contains($label)) { continue }
-                $needle = $entry.Bytes
-                if ($total -lt $needle.Length) { continue }
-                $limit = $total - $needle.Length
-                for ($i = 0; $i -le $limit; $i++) {
-                    $matched = $true
-                    for ($j = 0; $j -lt $needle.Length; $j++) {
-                        $rawByte = $buf[$i + $j]
-                        if ($rawByte -ge 65 -and $rawByte -le 90) {
-                            $rawByte = $rawByte + 32
-                        }
-                        if ($rawByte -ne $needle[$j]) {
-                            $matched = $false
-                            break
-                        }
-                    }
-                    if ($matched) {
-                        [void]$found.Add($label)
-                        break
-                    }
-                }
-            }
-            if ($found.Count -eq $markerBytes.Count) { break }
-            $nextCarry = [Math]::Min($maxLen - 1, $total)
-            if ($nextCarry -gt 0) {
-                [Array]::Copy($buf, $total - $nextCarry, $buf, 0, $nextCarry)
-            }
-            $carry = $nextCarry
+        if ($text.IndexOf($m, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            [void]$found.Add($m)
         }
-    } finally {
-        $fs.Dispose()
     }
     if ($found.Count -gt 0) {
         throw "LGPL compliance violation: forbidden GPL/nonfree marker(s) '$($found -join ', ')' found in $Label ($Path)"

@@ -71,6 +71,10 @@ internal class EpgGuideCoordinator(
     private var cachedPastEventsSourcesSig: Int = 0
     private var cachedPastEventsReady: Boolean = false
     private val cachedPastEventsByChannelId = HashMap<String, List<EpgProgramEntity>>()
+    private var cachedFutureEventsReady: Boolean = false
+    private var cachedFutureEventsFetchedAtSec: Long = Long.MIN_VALUE
+    private var cachedFutureEventsWindowEndSec: Long = Long.MIN_VALUE
+    private val cachedFutureEventsByChannelId = HashMap<String, List<EpgProgramEntity>>()
 
     // P50: Skip heavy CatalogIndex + sports + full EPG scan on foreground return when nothing changed.
     private data class EpgRebuildKey(
@@ -398,14 +402,22 @@ internal class EpgGuideCoordinator(
                 }
                 var sportsWaitMs: Long? = null
                 if (now >= nextEventRefresh) {
-                    val usePastCache = synchronized(pastEventsCacheLock) {
+                    val (usePastCache, useFutureCache) = synchronized(pastEventsCacheLock) {
                         if (cachedPastEventsEpgRev != revision || cachedPastEventsSourcesSig != sourcesSig) {
                             cachedPastEventsByChannelId.clear()
+                            cachedFutureEventsByChannelId.clear()
                             cachedPastEventsEpgRev = revision
                             cachedPastEventsSourcesSig = sourcesSig
                             cachedPastEventsReady = false
+                            cachedFutureEventsReady = false
+                            cachedFutureEventsFetchedAtSec = Long.MIN_VALUE
+                            cachedFutureEventsWindowEndSec = Long.MIN_VALUE
                         }
-                        cachedPastEventsReady
+                        val futureFresh = cachedFutureEventsReady &&
+                            now >= cachedFutureEventsFetchedAtSec &&
+                            (now - cachedFutureEventsFetchedAtSec) < 3_600L &&
+                            now + 21_600L <= cachedFutureEventsWindowEndSec
+                        cachedPastEventsReady to futureFresh
                     }
                     // A4: Defer the cold 14-day past + 1-day future full-row sports sweep until after
                     // initial guide hydration + a short grace period (cancelled on shutdown/profile change).
@@ -421,59 +433,95 @@ internal class EpgGuideCoordinator(
                     }
                     if (sportsWaitMs == null) {
                         val programs = mutableMapOf<String, List<EpgProgramEntity>>()
-                        for ((days, members) in sportsChannels.groupBy { if (it.hasCatchup) it.catchupDays.coerceIn(0, 14) else 0 }) {
-                            val pastCutoffSec = now - days * 86_400L
-                            val queryStartSec = if (usePastCache || days == 0) now else pastCutoffSec
-                            for (chunk in members.chunked(160)) {
-                                ensureActive()
-                                pauseWhileZapping()
-                                val queried = queryChannelPrograms(
-                                    chunk,
-                                    queryStartSec,
-                                    now + 86_400L,
-                                    sourcesByIdOverride = allSourcesById,
-                                    maxSrcOffOverride = maxSrcOff,
-                                )
-                                for (ch in chunk) {
+                        if (usePastCache && useFutureCache) {
+                            for ((days, members) in sportsChannels.groupBy { if (it.hasCatchup) it.catchupDays.coerceIn(0, 14) else 0 }) {
+                                val pastCutoffSec = now - days * 86_400L
+                                for (ch in members) {
                                     val channelId = ch.channelId
-                                    val freshRelevant = queried[channelId].orEmpty().filter {
-                                        now in it.startEpochSec until it.endEpochSec ||
-                                            SmartChannelMapper.isNamedProviderEvent(it.title) ||
-                                            SmartChannelMapper.isNamedProviderEvent(it.subtitle)
-                                    }
-                                    if (days == 0) {
-                                        if (freshRelevant.isNotEmpty()) programs[channelId] = freshRelevant
-                                    } else {
-                                        val mergedForChannel = synchronized(pastEventsCacheLock) {
-                                            val prevCached = if (usePastCache) {
-                                                cachedPastEventsByChannelId[channelId].orEmpty()
-                                                    .filter { it.endEpochSec >= pastCutoffSec }
-                                            } else {
-                                                emptyList()
-                                            }
-                                            val byKey = LinkedHashMap<Pair<Long, Long>, EpgProgramEntity>(prevCached.size + freshRelevant.size)
-                                            for (p in prevCached) byKey[p.startEpochSec to p.endEpochSec] = p
-                                            for (p in freshRelevant) byKey[p.startEpochSec to p.endEpochSec] = p
-                                            val combined = byKey.values.toList()
-                                            val toCache = combined.filter {
-                                                SmartChannelMapper.isNamedProviderEvent(it.title) ||
-                                                    SmartChannelMapper.isNamedProviderEvent(it.subtitle)
-                                            }
-                                            if (toCache.isEmpty()) {
-                                                cachedPastEventsByChannelId.remove(channelId)
-                                            } else {
-                                                cachedPastEventsByChannelId[channelId] = toCache
-                                            }
-                                            combined
+                                    val mergedForChannel = synchronized(pastEventsCacheLock) {
+                                        val pastList = if (days > 0) {
+                                            cachedPastEventsByChannelId[channelId].orEmpty().filter { it.endEpochSec >= pastCutoffSec }
+                                        } else {
+                                            emptyList()
                                         }
-                                        if (mergedForChannel.isNotEmpty()) programs[channelId] = mergedForChannel
+                                        val futureList = cachedFutureEventsByChannelId[channelId].orEmpty().filter { it.endEpochSec >= now }
+                                        if (pastList.isEmpty() && futureList.isEmpty()) {
+                                            emptyList()
+                                        } else {
+                                            val byKey = LinkedHashMap<Pair<Long, Long>, EpgProgramEntity>(pastList.size + futureList.size)
+                                            for (p in pastList) byKey[p.startEpochSec to p.endEpochSec] = p
+                                            for (p in futureList) byKey[p.startEpochSec to p.endEpochSec] = p
+                                            byKey.values.toList()
+                                        }
+                                    }
+                                    if (mergedForChannel.isNotEmpty()) programs[channelId] = mergedForChannel
+                                }
+                            }
+                        } else {
+                            val futureWindowEndSec = now + 86_400L
+                            val nextFutureMap = HashMap<String, List<EpgProgramEntity>>()
+                            for ((days, members) in sportsChannels.groupBy { if (it.hasCatchup) it.catchupDays.coerceIn(0, 14) else 0 }) {
+                                val pastCutoffSec = now - days * 86_400L
+                                val queryStartSec = if (usePastCache || days == 0) now else pastCutoffSec
+                                for (chunk in members.chunked(160)) {
+                                    ensureActive()
+                                    pauseWhileZapping()
+                                    val queried = queryChannelPrograms(
+                                        chunk,
+                                        queryStartSec,
+                                        futureWindowEndSec,
+                                        sourcesByIdOverride = allSourcesById,
+                                        maxSrcOffOverride = maxSrcOff,
+                                    )
+                                    for (ch in chunk) {
+                                        val channelId = ch.channelId
+                                        val freshRelevant = queried[channelId].orEmpty().filter {
+                                            now in it.startEpochSec until it.endEpochSec ||
+                                                SmartChannelMapper.isNamedProviderEvent(it.title) ||
+                                                SmartChannelMapper.isNamedProviderEvent(it.subtitle)
+                                        }
+                                        if (freshRelevant.isNotEmpty()) {
+                                            nextFutureMap[channelId] = freshRelevant.filter { it.endEpochSec >= now }
+                                        }
+                                        if (days == 0) {
+                                            if (freshRelevant.isNotEmpty()) programs[channelId] = freshRelevant
+                                        } else {
+                                            val mergedForChannel = synchronized(pastEventsCacheLock) {
+                                                val prevCached = if (usePastCache) {
+                                                    cachedPastEventsByChannelId[channelId].orEmpty()
+                                                        .filter { it.endEpochSec >= pastCutoffSec }
+                                                } else {
+                                                    emptyList()
+                                                }
+                                                val byKey = LinkedHashMap<Pair<Long, Long>, EpgProgramEntity>(prevCached.size + freshRelevant.size)
+                                                for (p in prevCached) byKey[p.startEpochSec to p.endEpochSec] = p
+                                                for (p in freshRelevant) byKey[p.startEpochSec to p.endEpochSec] = p
+                                                val combined = byKey.values.toList()
+                                                val toCache = combined.filter {
+                                                    SmartChannelMapper.isNamedProviderEvent(it.title) ||
+                                                        SmartChannelMapper.isNamedProviderEvent(it.subtitle)
+                                                }
+                                                if (toCache.isEmpty()) {
+                                                    cachedPastEventsByChannelId.remove(channelId)
+                                                } else {
+                                                    cachedPastEventsByChannelId[channelId] = toCache
+                                                }
+                                                combined
+                                            }
+                                            if (mergedForChannel.isNotEmpty()) programs[channelId] = mergedForChannel
+                                        }
                                     }
                                 }
                             }
-                        }
-                        synchronized(pastEventsCacheLock) {
-                            if (cachedPastEventsEpgRev == revision && cachedPastEventsSourcesSig == sourcesSig) {
-                                cachedPastEventsReady = true
+                            synchronized(pastEventsCacheLock) {
+                                if (cachedPastEventsEpgRev == revision && cachedPastEventsSourcesSig == sourcesSig) {
+                                    cachedPastEventsReady = true
+                                    cachedFutureEventsByChannelId.clear()
+                                    cachedFutureEventsByChannelId.putAll(nextFutureMap)
+                                    cachedFutureEventsFetchedAtSec = now
+                                    cachedFutureEventsWindowEndSec = futureWindowEndSec
+                                    cachedFutureEventsReady = true
+                                }
                             }
                         }
                         val listings = ProviderEvents.discover(sportsChannels, programs, now)
@@ -980,7 +1028,7 @@ internal class EpgGuideCoordinator(
         val byChannelId = LinkedHashMap<String, LiveNowSearchHit>()
 
         // 1. Live EPG matches (every distinct HD/SD/alternate feed stays its own row).
-        val epgHits = precomputedEpg ?: collectEligibleGuideMatches(state, trimmed, includeCatchupDays = 0, limit = limit)
+        val epgHits = precomputedEpg ?: collectEligibleGuideMatches(state, trimmed, includeCatchupDays = 0, limit = limit, liveNowAtSec = nowSec)
         for (hit in epgHits) {
             if (nowSec !in hit.program.startEpochSec until hit.program.endEpochSec) continue
             val ch = visibleById[hit.channel.channelId] ?: continue
@@ -1120,6 +1168,7 @@ internal class EpgGuideCoordinator(
         includeCatchupDays: Int,
         limit: Int,
         savedFilter: GuideProgramFilter? = null,
+        liveNowAtSec: Long? = null,
     ): List<EpgSearchResult> {
         if (savedFilter == null && query.trim().length < 2) return emptyList()
         val nowSec = store.storePlatform.currentTimeMs() / 1000L
@@ -1186,7 +1235,19 @@ internal class EpgGuideCoordinator(
                         while (true) {
                             currentCoroutineContext().ensureActive()
                             val page = runSuspendCatching {
-                                epgDao.searchWinningProgramsFtsPage(ftsQuery, sourceId, tvgsChunk, minDatabaseEnd, afterId, pageSize)
+                                if (liveNowAtSec != null) {
+                                    epgDao.searchWinningProgramsFtsPageInWindow(
+                                        ftsQuery = ftsQuery,
+                                        sourceId = sourceId,
+                                        tvgIdsLower = tvgsChunk,
+                                        windowStartSec = liveNowAtSec - offsetPaddingSec,
+                                        windowEndSec = liveNowAtSec + offsetPaddingSec,
+                                        afterId = afterId,
+                                        pageSize = pageSize,
+                                    )
+                                } else {
+                                    epgDao.searchWinningProgramsFtsPage(ftsQuery, sourceId, tvgsChunk, minDatabaseEnd, afterId, pageSize)
+                                }
                             }.getOrDefault(emptyList())
                             // P2-03: expand all eligible sibling channels sharing tvgIdLower instead of dropping after the first.
                             val matches = page.flatMap { rawProgram ->

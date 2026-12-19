@@ -128,11 +128,10 @@ object ReminderScheduler {
 
     private fun recordExactAlarmDegraded(context: Context, degraded: Boolean) {
         runCatching {
-            context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(PREF_EXACT_ALARM_DEGRADED, degraded)
-                .apply()
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (prefs.getBoolean(PREF_EXACT_ALARM_DEGRADED, false) != degraded) {
+                prefs.edit().putBoolean(PREF_EXACT_ALARM_DEGRADED, degraded).apply()
+            }
         }
     }
 

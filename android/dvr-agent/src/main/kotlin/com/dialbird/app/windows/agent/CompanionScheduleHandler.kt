@@ -124,7 +124,8 @@ internal class CompanionScheduleHandler(
         val resolvedPartCount = if (rec.status == Recording.SCHEDULED) {
             1
         } else {
-            val localParts = WindowsRecordingStorage.resolveLocalPlayableFiles(rec, paths, prefs).size
+            val effectiveRoots = precomputedRoots ?: WindowsRecordingStorage.computeStorageRootPaths(paths, prefs)
+            val localParts = WindowsRecordingStorage.localPlayablePartCount(rec, paths, effectiveRoots)
             val smbPart = if (!rec.smbRelativePath.isNullOrBlank()) 1 else 0
             (localParts + smbPart).coerceAtLeast(1)
         }
@@ -1117,27 +1118,27 @@ internal class CompanionScheduleHandler(
         db: DialbirdDatabase,
         body: CompanionScheduleRequest,
     ): ChannelEntity? {
-        db.channelDao().getById(body.channelId)?.let { return it }
-        val enabled = db.channelDao().getAllEnabledChannels()
-        if (enabled.isEmpty()) return null
+        val channelDao = db.channelDao()
+        channelDao.getById(body.channelId)?.let { return it }
         val feed = body.feedKey.trim()
         if (feed.isNotEmpty()) {
-            enabled.firstOrNull { it.canonicalKey == feed }?.let { return it }
+            channelDao.getFirstEnabledByCanonicalKey(feed)?.let { return it }
         }
         val tvg = body.tvgId.trim().lowercase(Locale.ROOT)
         if (tvg.isNotEmpty()) {
-            enabled.firstOrNull { it.tvgIdLower == tvg }?.let { return it }
+            channelDao.getFirstEnabledByTvgIdLower(tvg)?.let { return it }
         }
         val title = body.channelTitle.trim()
-        if (title.isNotEmpty()) {
-            enabled.firstOrNull { it.title.trim().equals(title, ignoreCase = true) }?.let { return it }
-            val norm = normalizeTitle(title)
-            if (norm.isNotEmpty()) {
-                val fuzzy = enabled.filter { normalizeTitle(it.title) == norm }
-                // M99: Reject ambiguous fuzzy matches so a schedule never silently binds to the wrong channel.
-                if (fuzzy.isNotEmpty() && fuzzy.distinctBy { it.canonicalKey.ifBlank { it.channelId } }.size == 1) {
-                    return fuzzy.first()
-                }
+        if (title.isEmpty()) return null
+        val enabled = channelDao.getAllEnabledChannels()
+        if (enabled.isEmpty()) return null
+        enabled.firstOrNull { it.title.trim().equals(title, ignoreCase = true) }?.let { return it }
+        val norm = normalizeTitle(title)
+        if (norm.isNotEmpty()) {
+            val fuzzy = enabled.filter { normalizeTitle(it.title) == norm }
+            // M99: Reject ambiguous fuzzy matches so a schedule never silently binds to the wrong channel.
+            if (fuzzy.isNotEmpty() && fuzzy.distinctBy { it.canonicalKey.ifBlank { it.channelId } }.size == 1) {
+                return fuzzy.first()
             }
         }
         return null

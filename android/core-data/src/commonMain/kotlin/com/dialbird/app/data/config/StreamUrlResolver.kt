@@ -116,6 +116,12 @@ object StreamUrlResolver : StreamUrlResolverBase() {
     private val QUERY_USER_RE = Regex("""([?&](?:username|user|u)=)([^&#]+)""", RegexOption.IGNORE_CASE)
     private val QUERY_PASS_RE = Regex("""([?&](?:password|pass|p)=)([^&#]+)""", RegexOption.IGNORE_CASE)
     private val QUERY_PARAM_PAIR_RE = Regex("""([?&])([^=&#]+)=([^&#]+)""")
+    private val TOKEN_QUERY_PARAM_KEYS = setOf(
+        "token", "x-plex-token", "x-emby-token", "apikey", "api_key", "pass", "password",
+        "passkey", "pwd", "auth", "key", "tok", "access_token", "secret", "sid",
+    )
+    private val PASSWORD_QUERY_PARAM_KEYS = setOf("password", "pass", "p")
+    private val USERNAME_QUERY_PARAM_KEYS = setOf("username", "user", "u")
     private val BASIC_AUTH_PREFIX_RE = Regex("""^(https?://)([^/\s]+)@(.+)$""", RegexOption.IGNORE_CASE)
     private val XTREAM_PREFIXED_PATH_RE = Regex(
         """^(https?://[^/]+(?:/[^/]+)*)/(live|movie|series|timeshift)/([^/]+)/([^/]+)/([A-Za-z0-9_.%:/-]+(?:\?[^#\s]*)?)$""",
@@ -349,13 +355,13 @@ object StreamUrlResolver : StreamUrlResolverBase() {
             val decVal = decodePercentPreservingPlus(rawVal)
             val replaced = when {
                 ctx.playlistToken.isNotEmpty() &&
-                    keyLow in setOf("token", "x-plex-token", "x-emby-token", "apikey", "api_key", "pass", "password", "passkey", "pwd", "auth", "key", "tok", "access_token", "secret", "sid") &&
+                    keyLow in TOKEN_QUERY_PARAM_KEYS &&
                     (rawVal == ctx.playlistToken || decVal == ctx.playlistToken) -> PLACEHOLDER_TOKEN
                 ctx.xtreamPassword.isNotEmpty() &&
-                    keyLow in setOf("password", "pass", "p") &&
+                    keyLow in PASSWORD_QUERY_PARAM_KEYS &&
                     (rawVal == ctx.xtreamPassword || decVal == ctx.xtreamPassword) -> PLACEHOLDER_XTREAM_PASS
                 ctx.xtreamUsername.isNotEmpty() &&
-                    keyLow in setOf("username", "user", "u") &&
+                    keyLow in USERNAME_QUERY_PARAM_KEYS &&
                     (rawVal == ctx.xtreamUsername || decVal == ctx.xtreamUsername) -> PLACEHOLDER_XTREAM_USER
                 else -> rawVal
             }

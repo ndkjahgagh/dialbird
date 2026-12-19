@@ -281,6 +281,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
         val activeIds = activeRecordings.mapTo(HashSet(activeRecordings.size)) { it.id }
         val knownReady = HashSet(chasePlayReadyIds.filter { it in activeIds })
         chasePlayReadyIds = knownReady.toSet()
+        var pollDelayMs = 2_000L
         while (true) {
             val pending = activeRecordings.filter { it.id !in knownReady }
             if (pending.isEmpty()) break
@@ -290,10 +291,12 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
             if (newlyReady.isNotEmpty()) {
                 knownReady.addAll(newlyReady)
                 chasePlayReadyIds = knownReady.toSet()
+                pollDelayMs = 2_000L
             }
             if (pending.size == newlyReady.size) break
             val allNasOnly = pending.all { it.id in newlyReady || it.sourceId == Recording.NAS_SHARED_SOURCE_ID }
-            delay(if (allNasOnly) 15_000L else 2_000L)
+            delay(if (allNasOnly) 15_000L else pollDelayMs)
+            pollDelayMs = (pollDelayMs * 2L).coerceAtMost(15_000L)
         }
     }
     val focusRestore = rememberTvFocusRestoreScope()
@@ -368,6 +371,13 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
         }
         if (!state.isMutationRestricted) {
             item(key = "auto_dvr_rules_card", contentType = "auto_dvr_rules") {
+                val latestRules by rememberUpdatedState(state.autoDvrRules)
+                val onDeleteRuleStable = remember {
+                    { id: String ->
+                        focusRestore.mark("add_rule")
+                        removeRule = latestRules.firstOrNull { it.id == id }
+                    }
+                }
                 AutoDvrRulesCard(
                     rules = state.autoDvrRules,
                     channelsById = channelsById,
@@ -383,10 +393,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                         editingRule = rule
                     },
                     onToggleRule = { id, enabled -> viewModel.toggleAutoDvrRule(id, enabled) },
-                    onDeleteRule = { id ->
-                        focusRestore.mark("add_rule")
-                        removeRule = state.autoDvrRules.firstOrNull { it.id == id }
-                    },
+                    onDeleteRule = onDeleteRuleStable,
                 )
             }
             val activeFollowedProgrammes = state.followedProgrammes.filterNot { it.deleted }

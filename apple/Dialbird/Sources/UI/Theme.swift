@@ -574,18 +574,31 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
             if http.expectedContentLength > Int64(Self.maxArtworkBytes) {
                 return
             }
-            var data = Data()
-            if http.expectedContentLength > 0 {
-                data.reserveCapacity(min(Int(http.expectedContentLength), 262_144))
-            }
-            for try await byte in asyncBytes {
-                if Task.isCancelled { return }
-                data.append(byte)
-                if data.count > Self.maxArtworkBytes {
-                    return
+            let dataOpt: Data? = try await Task.detached(priority: .utility) {
+                var buf = Data()
+                if http.expectedContentLength > 0 {
+                    buf.reserveCapacity(min(Int(http.expectedContentLength), 262_144))
                 }
-            }
-            guard !Task.isCancelled, !data.isEmpty else {
+                var chunk = [UInt8]()
+                chunk.reserveCapacity(16_384)
+                for try await byte in asyncBytes {
+                    if Task.isCancelled { return nil }
+                    chunk.append(byte)
+                    if chunk.count >= 16_384 {
+                        buf.append(contentsOf: chunk)
+                        chunk.removeAll(keepingCapacity: true)
+                        if buf.count > Self.maxArtworkBytes { return nil }
+                    }
+                }
+                if !chunk.isEmpty {
+                    buf.append(contentsOf: chunk)
+                }
+                if Task.isCancelled || buf.isEmpty || buf.count > Self.maxArtworkBytes {
+                    return nil
+                }
+                return buf
+            }.value
+            guard let data = dataOpt, !Task.isCancelled else {
                 return
             }
             // P63: Downsample oversized provider posters via ImageIO instead of decoding full-res bitmaps into memory.

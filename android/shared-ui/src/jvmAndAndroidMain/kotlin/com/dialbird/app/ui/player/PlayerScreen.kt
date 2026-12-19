@@ -471,7 +471,7 @@ fun PlayerScreen(
         val effectiveRecoveryVisible = recoveryVisible && !touchLocked
         var showRecord by remember(playbackSessionKey) { mutableStateOf(false) }
         val activeChannel = remember(state.allEnabledChannels, sp.activeChannelId) {
-            state.allEnabledChannels.firstOrNull { it.channelId == sp.activeChannelId }
+            sp.activeChannelId?.let { viewModel.lookupEnabledChannelById(it) }
         }
         val adjacentEpisodes = remember(sp.adjacentEpisodes, sp.activeEpisodeId, state.parent, state.activeProfile) {
             viewModel.getAdjacentSeriesEpisodes()

@@ -518,25 +518,42 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
         systemMediaControls.update(primaryWindow, mediaSessionState)
     }
 
-    // M12: track window monitor moves and display-configuration changes so steady-rate AFR re-evaluates on the new display.
+    // M12 / P106 / P123: track monitor moves and display-configuration changes without recomposing on every drag frame.
     var displayTopologyRevision by remember { mutableIntStateOf(0) }
     DisposableEffect(primaryWindow) {
         val w = primaryWindow ?: return@DisposableEffect onDispose {}
-        val compListener = object : java.awt.event.ComponentAdapter() {
-            override fun componentMoved(e: java.awt.event.ComponentEvent?) {
-                displayTopologyRevision++
-            }
-            override fun componentResized(e: java.awt.event.ComponentEvent?) {
+        var lastDisplaySig = runCatching {
+            val gc = w.graphicsConfiguration
+            val dev = gc?.device
+            val dm = dev?.displayMode
+            "${dev?.iDstring.orEmpty()}|${dm?.width}x${dm?.height}@${dm?.refreshRate}"
+        }.getOrDefault("")
+        fun maybeBumpTopology() {
+            val nextSig = runCatching {
+                val gc = w.graphicsConfiguration
+                val dev = gc?.device
+                val dm = dev?.displayMode
+                "${dev?.iDstring.orEmpty()}|${dm?.width}x${dm?.height}@${dm?.refreshRate}"
+            }.getOrDefault("")
+            if (nextSig != lastDisplaySig) {
+                lastDisplaySig = nextSig
                 displayTopologyRevision++
             }
         }
-        val gcListener = java.beans.PropertyChangeListener {
-            displayTopologyRevision++
+        val isWindows = com.sun.jna.Platform.isWindows()
+        val compListener = if (isWindows) {
+            object : java.awt.event.ComponentAdapter() {
+                override fun componentMoved(e: java.awt.event.ComponentEvent?) = maybeBumpTopology()
+                override fun componentResized(e: java.awt.event.ComponentEvent?) = maybeBumpTopology()
+            }
+        } else {
+            null
         }
-        w.addComponentListener(compListener)
+        val gcListener = java.beans.PropertyChangeListener { maybeBumpTopology() }
+        if (compListener != null) w.addComponentListener(compListener)
         w.addPropertyChangeListener("graphicsConfiguration", gcListener)
         onDispose {
-            w.removeComponentListener(compListener)
+            if (compListener != null) w.removeComponentListener(compListener)
             w.removePropertyChangeListener("graphicsConfiguration", gcListener)
         }
     }

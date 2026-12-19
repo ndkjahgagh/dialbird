@@ -48,6 +48,7 @@ private class AppleGzipSource(
     private val lock = SynchronizedObject()
     private var streamPtr: z_stream? = null
     private val inBuf = ByteArray(16_384)
+    private val readScratch = ByteArray(16_384)
     private var inPos = 0
     private var inLen = 0
     private val outBuf = ByteArray(32_768)
@@ -121,8 +122,7 @@ private class AppleGzipSource(
 
             if (needMoreInput) {
                 val readLimit = if (compactSingleByte) inBuf.size - 1 else inBuf.size
-                val readTmp = ByteArray(readLimit)
-                val n = upstream.read(readTmp, 0, readLimit)
+                val n = upstream.read(readScratch, 0, readLimit)
                 synchronized(lock) {
                     if (closed) throw IOException("Gzip stream closed")
                     if (n < 0) {
@@ -134,11 +134,11 @@ private class AppleGzipSource(
                     if (n > 0) {
                         if (compactSingleByte && inLen - inPos == 1) {
                             inBuf[0] = inBuf[inPos]
-                            readTmp.copyInto(inBuf, destinationOffset = 1, startIndex = 0, endIndex = n)
+                            readScratch.copyInto(inBuf, destinationOffset = 1, startIndex = 0, endIndex = n)
                             inPos = 0
                             inLen = 1 + n
                         } else {
-                            readTmp.copyInto(inBuf, destinationOffset = 0, startIndex = 0, endIndex = n)
+                            readScratch.copyInto(inBuf, destinationOffset = 0, startIndex = 0, endIndex = n)
                             inPos = 0
                             inLen = n
                         }

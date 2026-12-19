@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -95,9 +96,9 @@ fun WindowsLiveVideoSurface(
         return
     }
 
-    val frame by engine.frameFlow(slotId).collectAsState()
+    val frameState = engine.frameFlow(slotId).collectAsState()
     WindowsFrameCanvas(
-        frame = frame,
+        frameState = frameState,
         aspectMode = aspectMode,
         onViewportSize = { w, h -> engine.setSurfaceViewportSize(slotId, w, h) },
         onDrawn = { if (focused) engine.onVideoFrameDrawn(slotId, it) },
@@ -117,9 +118,9 @@ fun WindowsSavedVideoSurface(
         Box(modifier = modifier.background(Color.Black))
         return
     }
-    val frame by winPlayer.frameFlow.collectAsState()
+    val frameState = winPlayer.frameFlow.collectAsState()
     WindowsFrameCanvas(
-        frame = frame,
+        frameState = frameState,
         aspectMode = aspectMode,
         onViewportSize = { w, h -> winPlayer.updateViewportSize(w, h) },
         onBoundsChanged = null,
@@ -237,7 +238,7 @@ fun WindowsNativeWidCanvas(
 
 @Composable
 private fun WindowsFrameCanvas(
-    frame: SlotRenderFrame?,
+    frameState: State<SlotRenderFrame?>,
     aspectMode: VideoAspectMode,
     onViewportSize: (Int, Int) -> Unit,
     onBoundsChanged: ((VideoBoundsPx?) -> Unit)?,
@@ -268,7 +269,7 @@ private fun WindowsFrameCanvas(
             },
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val activeFrame = frame ?: return@Canvas
+            val activeFrame = frameState.value ?: return@Canvas
             val imgW = activeFrame.width.toFloat()
             val imgH = activeFrame.height.toFloat()
             if (imgW <= 0f || imgH <= 0f || size.width <= 0f || size.height <= 0f) return@Canvas

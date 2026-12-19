@@ -98,7 +98,9 @@ internal fun rememberChannelNumberInput(
         if (matches.size < 2) {
             LaunchedEffect(input, choice) {
                 input.cancel()
-                store.jumpToChannelNumber(choice)
+                val single = matches.singleOrNull()
+                if (single != null) store.openChannelInSinglePlayer(single)
+                else store.jumpToChannelNumber(choice)
             }
         } else {
             ChannelPickerDialog(
@@ -107,8 +109,7 @@ internal fun rememberChannelNumberInput(
                 sources = state.sources,
                 onSelect = { ch ->
                     input.cancel()
-                    store.channelNumberMatches(choice).firstOrNull { it.channelId == ch.channelId }
-                        ?.let { store.openChannelInSinglePlayer(it) }
+                    store.openChannelInSinglePlayer(ch)
                 },
                 onDismiss = input::cancel,
             )

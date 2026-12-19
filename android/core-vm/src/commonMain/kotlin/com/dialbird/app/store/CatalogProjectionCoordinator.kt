@@ -400,7 +400,7 @@ internal class CatalogProjectionCoordinator(
             if (st.isProfileSelectionRequired) return@launchKeyed
             val latestRaw = latestRawEnabledChannels.get().ifEmpty { st.allEnabledChannels }
             if (!st.hasLoadedCatalog || (latestRaw.isEmpty() && st.sources.any { it.enabled })) return@launchKeyed
-            val byId = st.visibleChannels.associateBy { it.channelId }
+            val byId = enabledChannelsById
             val orderedFavs = st.favoriteOrderIds.mapNotNull { byId[it] }
             val favSeen = orderedFavs.map { it.channelId }.toSet()
             val extraFavs = st.visibleChannels.filter { it.channelId in st.favoriteChannelIds && it.channelId !in favSeen }
@@ -412,6 +412,7 @@ internal class CatalogProjectionCoordinator(
                 liveGames = liveGames,
                 allEnabledChannels = latestRaw,
                 channelPrefs = st.channelPrefs,
+                channelsByIdOverride = rawEnabledChannelsById.takeIf { it.isNotEmpty() },
             )
         }
     }

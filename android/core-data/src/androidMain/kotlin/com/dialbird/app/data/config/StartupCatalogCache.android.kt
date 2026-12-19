@@ -38,7 +38,8 @@ actual open class StartupCatalogCacheBase {
         }
         val restricted = profile.isKidsProfile ||
             !profile.allowedGroupsJson.isNullOrBlank() ||
-            !profile.countryFilterJson.isNullOrBlank()
+            !profile.countryFilterJson.isNullOrBlank() ||
+            !com.dialbird.app.data.mapping.ChannelGrouping.read(prefs, profile.id).isEmpty
         prefs.edit(commit = false) {
             putBoolean(StartupCatalogCache.PREF_ACTIVE_PROFILE_RESTRICTED, restricted)
             putString(StartupCatalogCache.PREF_ACTIVE_PROFILE_RESTRICTION_ID, profile.id)

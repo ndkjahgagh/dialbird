@@ -261,6 +261,7 @@ fun SourceEditorDialog(
     var showDispatcharrPass by remember(existingId, presetType) { mutableStateOf(false) }
     var testingDispatcharr by remember(existingId, presetType) { mutableStateOf(false) }
     var dispatcharrTestSeq by remember(existingId, presetType) { mutableIntStateOf(0) }
+    var dispatcharrTestJob by remember(existingId, presetType) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var dispatcharrTestMessage by remember(existingId, presetType) { mutableStateOf<String?>(null) }
     var dispatcharrTestOk by remember(existingId, presetType) { mutableStateOf(false) }
     var findingDispatcharr by remember(existingId, presetType) { mutableStateOf(false) }
@@ -439,6 +440,7 @@ fun SourceEditorDialog(
                         ) {
                             sourceType = st
                             validationError = null
+                            dispatcharrTestJob?.cancel()
                             dispatcharrTestSeq++
                             if (existing == null && !nameEditedByUser) {
                                 name = defaultNamesByType.getValue(st)
@@ -664,6 +666,7 @@ fun SourceEditorDialog(
                             value = dispatcharrUrl,
                             onValueChange = {
                                 dispatcharrUrl = it
+                                dispatcharrTestJob?.cancel()
                                 dispatcharrTestSeq++
                                 testingDispatcharr = false
                                 dispatcharrTestMessage = null
@@ -684,6 +687,7 @@ fun SourceEditorDialog(
                             value = dispatcharrProfile,
                             onValueChange = {
                                 dispatcharrProfile = it
+                                dispatcharrTestJob?.cancel()
                                 dispatcharrTestSeq++
                                 testingDispatcharr = false
                                 dispatcharrTestMessage = null
@@ -700,6 +704,7 @@ fun SourceEditorDialog(
                                 value = dispatcharrUser,
                                 onValueChange = {
                                     dispatcharrUser = it
+                                    dispatcharrTestJob?.cancel()
                                     dispatcharrTestSeq++
                                     testingDispatcharr = false
                                     dispatcharrTestMessage = null
@@ -716,6 +721,7 @@ fun SourceEditorDialog(
                                 value = dispatcharrPass,
                                 onValueChange = {
                                     dispatcharrPass = it
+                                    dispatcharrTestJob?.cancel()
                                     dispatcharrTestSeq++
                                     testingDispatcharr = false
                                     dispatcharrTestMessage = null
@@ -744,6 +750,7 @@ fun SourceEditorDialog(
                                 value = dispatcharrApiUser,
                                 onValueChange = {
                                     dispatcharrApiUser = it
+                                    dispatcharrTestJob?.cancel()
                                     dispatcharrTestSeq++
                                     testingDispatcharr = false
                                     dispatcharrTestMessage = null
@@ -760,6 +767,7 @@ fun SourceEditorDialog(
                                 value = dispatcharrApiPass,
                                 onValueChange = {
                                     dispatcharrApiPass = it
+                                    dispatcharrTestJob?.cancel()
                                     dispatcharrTestSeq++
                                     testingDispatcharr = false
                                     dispatcharrTestMessage = null
@@ -779,6 +787,7 @@ fun SourceEditorDialog(
                             value = dispatcharrApiToken,
                             onValueChange = {
                                 dispatcharrApiToken = it
+                                dispatcharrTestJob?.cancel()
                                 dispatcharrTestSeq++
                                 testingDispatcharr = false
                                 dispatcharrTestMessage = null
@@ -812,7 +821,8 @@ fun SourceEditorDialog(
                                     accentTint = DialbirdGold,
                                     enabled = !testingDispatcharr && fieldsEnabled,
                                 ) {
-                                    editorScope.launch {
+                                    dispatcharrTestJob?.cancel()
+                                    dispatcharrTestJob = editorScope.launch {
                                         val inputError = DispatcharrEditorValidation.validate(
                                             dispatcharrUrl,
                                             dispatcharrUser,
@@ -894,7 +904,8 @@ fun SourceEditorDialog(
                                 ) {
                                     findingDispatcharr = true
                                     dispatcharrFindNotice = null
-                                    editorScope.launch {
+                                    dispatcharrTestJob?.cancel()
+                                    dispatcharrTestJob = editorScope.launch {
                                         val found = try {
                                             onDiscoverDispatcharr()
                                         } catch (c: CancellationException) {
@@ -924,6 +935,7 @@ fun SourceEditorDialog(
                                         enabled = fieldsEnabled,
                                     ) {
                                         dispatcharrUrl = server.baseUrl
+                                        dispatcharrTestJob?.cancel()
                                         dispatcharrTestSeq++
                                         testingDispatcharr = false
                                         dispatcharrTestMessage = null
@@ -962,7 +974,8 @@ fun SourceEditorDialog(
                                 ) {
                                     scanningHdhr = true
                                     hdhrScanNotice = null
-                                    editorScope.launch {
+                                    dispatcharrTestJob?.cancel()
+                                    dispatcharrTestJob = editorScope.launch {
                                         val found = runSuspendCatching { onDiscoverHdHomeRun() }.getOrDefault(emptyList())
                                         discoveredTuners = found
                                         scanningHdhr = false

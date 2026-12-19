@@ -153,17 +153,20 @@ class PlexSmartDownloadManager(
             }
 
             val outboxDao = db.plexOfflineProgressOutboxDao()
-            val unwatched = episodes.filter { ep ->
-                if (ep.viewCount > 0 || ep.isWatched) return@filter false
+            val maxKeep = rule.keepNextUnwatchedCount.coerceIn(1, 50)
+            val keepWindow = ArrayList<PlexMediaItem>(maxKeep)
+            for (ep in episodes) {
+                if (ep.viewCount > 0 || ep.isWatched) continue
                 val outbox = if (serverMachineId.isNotBlank()) {
                     outboxDao.getByKey(rule.profileId, ruleUserUuid, serverMachineId, ep.ratingKey)
                 } else {
                     null
                 }
                 // M38: Only pending unsynced offline completions override server viewCount == 0.
-                outbox?.takeIf { it.syncedAtEpochMs == null }?.markedWatched != true
+                if (outbox?.takeIf { it.syncedAtEpochMs == null }?.markedWatched == true) continue
+                keepWindow.add(ep)
+                if (keepWindow.size >= maxKeep) break
             }
-            val keepWindow = unwatched.take(rule.keepNextUnwatchedCount.coerceIn(1, 50))
             val mode = PlexDownloadMode.fromString(rule.downloadMode)
             val ruleKey = ruleOwnershipKey(rule, serverMachineId)
 
@@ -176,6 +179,13 @@ class PlexSmartDownloadManager(
                     itemKind = "plex_episode",
                     ratingKey = ep.ratingKey,
                 )
+                val existingPrecheck = db.vodDownloadDao().getById(downloadId)
+                val userPausedPrecheck = existingPrecheck != null &&
+                    existingPrecheck.status == VodDownloadEntity.STATUS_PAUSED &&
+                    existingPrecheck.errorDetail == VodDownloadManager.ERR_USER_PAUSED
+                if ((existingPrecheck != null && existingPrecheck.status in ACTIVE_OR_DONE_STATUSES) || userPausedPrecheck) {
+                    continue
+                }
                 val fullEp = if (ep.primaryPart == null || ep.primaryPart?.streams.isNullOrEmpty()) {
                     runSuspendCatching {
                         plexClient.fetchMetadataDetail(

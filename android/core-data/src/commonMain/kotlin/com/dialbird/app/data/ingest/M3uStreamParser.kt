@@ -1034,14 +1034,24 @@ object M3uStreamParser : M3uStreamParserBase() {
                     val valEnd = attrSection.indexOf(q, valStart)
                     val key = attrSection.substring(keyStart, keyEnd).lowercase()
                     if (valEnd >= 0) {
-                        val value = IngestRegexes.CR_LF_RE.replace(attrSection.substring(valStart, valEnd), " ").trim()
+                        val rawValue = attrSection.substring(valStart, valEnd)
+                        val value = if (rawValue.indexOf('\n') >= 0 || rawValue.indexOf('\r') >= 0) {
+                            IngestRegexes.CR_LF_RE.replace(rawValue, " ").trim()
+                        } else {
+                            rawValue.trim()
+                        }
                         if (key.isNotEmpty()) attrs[key] = value
                         i = valEnd + 1
                         continue
                     } else {
                         // Unclosed quote: capture rest safely up to comma/end without re-parsing inside value
                         val commaFallback = attrSection.indexOf(',', valStart).let { if (it >= 0) it else len }
-                        val value = IngestRegexes.CR_LF_RE.replace(attrSection.substring(valStart, commaFallback), " ").trim()
+                        val rawValue = attrSection.substring(valStart, commaFallback)
+                        val value = if (rawValue.indexOf('\n') >= 0 || rawValue.indexOf('\r') >= 0) {
+                            IngestRegexes.CR_LF_RE.replace(rawValue, " ").trim()
+                        } else {
+                            rawValue.trim()
+                        }
                         if (key.isNotEmpty() && value.isNotEmpty()) attrs[key] = value
                         i = commaFallback + 1
                         continue

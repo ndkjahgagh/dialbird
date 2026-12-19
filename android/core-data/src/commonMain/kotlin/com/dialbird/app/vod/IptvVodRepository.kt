@@ -62,8 +62,7 @@ class IptvVodRepository(
     private val itemsCache = BoundedLruCache<String, VodCategoryPageResult>(MAX_ITEMS_CACHE_ENTRIES, MAX_ITEMS_CACHE_ENTRIES)
     private val detailCache = BoundedLruCache<String, VodDetailInfo>(32, MAX_DETAIL_CACHE_ENTRIES)
 
-    private var cachedM3uKey: M3uCacheKey? = null
-    private var cachedM3uCatalog: M3uVodCatalog? = null
+    private val m3uCatalogCache = BoundedLruCache<M3uCacheKey, M3uVodCatalog>(3, MAX_M3U_CATALOG_CACHE_ENTRIES)
     private val m3uInFlightLocks = HashMap<String, RefCountedMutex>()
 
     internal suspend fun stalkerSessionAsync(
@@ -87,8 +86,7 @@ class IptvVodRepository(
             categoriesCache.clear()
             itemsCache.clear()
             detailCache.clear()
-            cachedM3uKey = null
-            cachedM3uCatalog = null
+            m3uCatalogCache.clear()
         }
         StalkerPortal.clearSharedSessions()
     }
@@ -99,10 +97,7 @@ class IptvVodRepository(
             categoriesCache.keys.removeAll { it.startsWith(prefix) }
             itemsCache.keys.removeAll { it.startsWith(prefix) }
             detailCache.keys.removeAll { it.startsWith(prefix) }
-            if (cachedM3uKey?.sourceId == sourceId) {
-                cachedM3uKey = null
-                cachedM3uCatalog = null
-            }
+            m3uCatalogCache.keys.removeAll { it.sourceId == sourceId }
         }
         StalkerPortal.invalidateSharedSession(sourceId)
     }
@@ -127,8 +122,8 @@ class IptvVodRepository(
                     val parentItem = findItemLocked(prefix, seriesId ?: detail.item.id) ?: detail.item
                     return parentItem to ep
                 }
-                val m3u = cachedM3uCatalog?.takeIf { cachedM3uKey?.sourceId == sourceId }
-                if (m3u != null) {
+                for ((k, m3u) in m3uCatalogCache.entriesSnapshot()) {
+                    if (k.sourceId != sourceId) continue
                     for ((sId, seasonsMap) in m3u.seriesEpisodesById) {
                         val ep = seasonsMap.values.asSequence().flatten().firstOrNull { it.id == itemId } ?: continue
                         val parentItem = m3u.seriesByCategory.values.asSequence().flatten().firstOrNull { it.id == sId }
@@ -151,8 +146,8 @@ class IptvVodRepository(
             if (!k.startsWith(prefix)) continue
             page.items.firstOrNull { it.id == itemId }?.let { return it }
         }
-        val m3u = cachedM3uCatalog?.takeIf { "${cachedM3uKey?.sourceId}|" == prefix }
-        if (m3u != null) {
+        for ((k, m3u) in m3uCatalogCache.entriesSnapshot()) {
+            if ("${k.sourceId}|" != prefix) continue
             m3u.moviesByCategory.values.asSequence().flatten().firstOrNull { it.id == itemId }?.let { return it }
             m3u.seriesByCategory.values.asSequence().flatten().firstOrNull { it.id == itemId }?.let { return it }
         }
@@ -435,17 +430,13 @@ class IptvVodRepository(
         )
         if (!forceRefresh) {
             synchronized(lock) {
-                if (cachedM3uKey == cacheKey) {
-                    cachedM3uCatalog?.let { return it }
-                }
+                m3uCatalogCache[cacheKey]?.let { return it }
             }
         }
         return withM3uSourceLock(source.id) {
             if (!forceRefresh) {
                 synchronized(lock) {
-                    if (cachedM3uKey == cacheKey) {
-                        cachedM3uCatalog?.let { return@withM3uSourceLock it }
-                    }
+                    m3uCatalogCache[cacheKey]?.let { return@withM3uSourceLock it }
                 }
             }
             val redactionCtx = StreamUrlResolver.buildRedactionContext(source.id, secrets)
@@ -470,14 +461,14 @@ class IptvVodRepository(
             }
             val parsed = sealM3uVodCatalog(parsedRaw, secrets.streamStorageKey.trim())
             synchronized(lock) {
-                if (forceRefresh || (cachedM3uKey?.sourceId == source.id && cachedM3uKey != cacheKey)) {
+                if (forceRefresh || m3uCatalogCache.keys.any { it.sourceId == source.id && it != cacheKey }) {
                     val prefix = "${source.id}|"
                     categoriesCache.keys.removeAll { it.startsWith(prefix) }
                     itemsCache.keys.removeAll { it.startsWith(prefix) }
                     detailCache.keys.removeAll { it.startsWith(prefix) }
+                    if (forceRefresh) m3uCatalogCache.keys.removeAll { it.sourceId == source.id && it != cacheKey }
                 }
-                cachedM3uKey = cacheKey
-                cachedM3uCatalog = parsed
+                m3uCatalogCache[cacheKey] = parsed
             }
             parsed
         }
@@ -505,6 +496,7 @@ class IptvVodRepository(
         private const val MAX_CATEGORY_CACHE_ENTRIES = 16
         private const val MAX_ITEMS_CACHE_ENTRIES = 4
         private const val MAX_DETAIL_CACHE_ENTRIES = 64
+        private const val MAX_M3U_CATALOG_CACHE_ENTRIES = 3
         private val HEX_CHARS = "0123456789abcdef".toCharArray()
 
         private fun sha256Hex(raw: String): String {

@@ -121,6 +121,7 @@ class LiveCapture(
     private var safAttempted = false
     private var safDisabled = false
     private var fallbackNotified = false
+    private var safSegmentBuffer: DirectByteArrayOutputStream? = null
     private var totalBytesWritten = 0L
     private var hasOutageStart = false
     private var outageStartedAtMs = 0L
@@ -1089,8 +1090,18 @@ class LiveCapture(
             var directSinceFlush = 0L
             val tsCarry = ByteArray(188)
             var tsCarryLen = 0
-            val initialCap = if (expected in 1..MAX_SAF_HLS_SEGMENT_BYTES) expected.toInt() else STREAM_BUFFER_BYTES
-            val staged = if (expected > MAX_SAF_HLS_SEGMENT_BYTES) null else DirectByteArrayOutputStream(initialCap)
+            val staged = if (expected > MAX_SAF_HLS_SEGMENT_BYTES) {
+                null
+            } else {
+                val existing = safSegmentBuffer
+                if (existing != null) {
+                    existing.reset()
+                    existing
+                } else {
+                    val initialCap = if (expected in 1..MAX_SAF_HLS_SEGMENT_BYTES) expected.toInt() else STREAM_BUFFER_BYTES
+                    DirectByteArrayOutputStream(initialCap).also { safSegmentBuffer = it }
+                }
+            }
             var written = 0L
 
             fun emitTsAlignedDirect(src: ByteArray, off: Int, len: Int) {

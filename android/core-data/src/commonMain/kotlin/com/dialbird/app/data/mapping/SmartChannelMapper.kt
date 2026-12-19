@@ -607,6 +607,26 @@ object SmartChannelMapper {
 
     fun normalizeProviderText(text: String?): String {
         if (text.isNullOrEmpty()) return ""
+        var needsSlowPath = false
+        var hasDoubleSpace = false
+        var prevSpace = false
+        for (i in 0 until text.length) {
+            val ch = text[i]
+            if (ch < ' ' || ch > '~') {
+                needsSlowPath = true
+                break
+            }
+            val isSpace = ch == ' '
+            if (isSpace && prevSpace) hasDoubleSpace = true
+            prevSpace = isSpace
+        }
+        if (!needsSlowPath) {
+            return if (!hasDoubleSpace && text[0] != ' ' && text[text.length - 1] != ' ') {
+                text
+            } else {
+                MULTI_SPACE_RE.replace(text, " ").trim()
+            }
+        }
         val sb = StringBuilder(text.length)
         for (ch in text) {
             sb.append(SUPERSCRIPT_MAP[ch] ?: ch)
