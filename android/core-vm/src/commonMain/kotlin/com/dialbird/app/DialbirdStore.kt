@@ -69,6 +69,7 @@ import com.dialbird.app.data.ingest.HdHomeRunDiscoverInfo
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.SourceGroupSummary
 import com.dialbird.app.data.ingest.SyncRepository
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.ingest.XtreamClient
 import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.data.mapping.CountryChannelFilter
@@ -1125,6 +1126,74 @@ class DialbirdStore(
         catalogProjection.editChannelGrouping(profileId, edit)
     fun setChannelBackupChannelId(channelId: String, backupChannelId: String?) =
         catalogProjection.setChannelBackupChannelId(channelId, backupChannelId)
+    fun suggestBackupChannels(
+        channelId: String,
+        limit: Int = 5,
+    ): List<com.dialbird.app.data.mapping.BackupSuggestionEngine.BackupSuggestion> =
+        catalogProjection.suggestBackupChannels(channelId, limit)
+    suspend fun previewFuzzyEpgRemap(
+        sourceId: String? = null,
+        minScore: Double = 0.7,
+    ): List<com.dialbird.app.data.mapping.FuzzyEpgRemapper.ProposedMapping> =
+        epgGuide.previewFuzzyEpgRemap(sourceId, minScore)
+    fun updateSourceFilterDsl(sourceId: String, expression: String) =
+        sync.updateSourceFilterDsl(sourceId, expression)
+    fun getUdpxyBaseUrl(): String = prefs.getString(SyncRepository.PREF_UDPXY_BASE_URL).orEmpty()
+    fun setUdpxyBaseUrl(rawUrl: String): Boolean {
+        if (uiStateHolder.value.isMutationRestricted || uiStateHolder.value.isProfileSelectionRequired) return false
+        val clean = rawUrl.trim().trimEnd('/')
+        if (clean.isEmpty()) {
+            prefs.edit(commit = false) { remove(SyncRepository.PREF_UDPXY_BASE_URL) }
+            return true
+        }
+        val parsed = clean.toParsedHttpUrlOrNull() ?: return false
+        if ((parsed.scheme.lowercase() != "http" && parsed.scheme.lowercase() != "https") ||
+            !com.dialbird.app.data.config.UrlSecurityPolicy.isPrivateLanHostString(parsed.host) ||
+            '@' in clean.substringAfter("://").substringBefore('/')
+        ) return false
+        prefs.edit(commit = false) { putString(SyncRepository.PREF_UDPXY_BASE_URL, clean) }
+        return true
+    }
+    fun isDummyEpgFallbackEnabled(): Boolean =
+        prefs.getBoolean(EpgGuideCoordinator.PREF_DUMMY_EPG_FALLBACK, false)
+    fun setDummyEpgFallbackEnabled(enabled: Boolean) {
+        if (uiStateHolder.value.isMutationRestricted || uiStateHolder.value.isProfileSelectionRequired) return
+        prefs.edit(commit = false) { putBoolean(EpgGuideCoordinator.PREF_DUMMY_EPG_FALLBACK, enabled) }
+    }
+    fun loadFreshLiveHandoff(): com.dialbird.app.data.config.LiveHandoffBookmark? =
+        singlePlayback.loadFreshLiveHandoff()
+    fun resumeLiveHandoff(): Boolean = singlePlayback.resumeLiveHandoff()
+    fun dismissLiveHandoff() = singlePlayback.dismissLiveHandoff()
+    suspend fun measureStorageBreakdown(): com.dialbird.app.data.db.StorageMaintenancePolicy.StorageBreakdown {
+        val (dbBytes, freeBytes) = DialbirdDatabase.measureSqlitePageStats(db)
+        val dirs = storePlatform.measureStorageDirSizes()
+        return com.dialbird.app.data.db.StorageMaintenancePolicy.StorageBreakdown(
+            databaseBytes = dbBytes,
+            walBytes = dirs.walBytes,
+            freelistBytes = freeBytes,
+            artworkCacheBytes = dirs.artworkCacheBytes,
+            offlineDownloadsBytes = dirs.offlineDownloadsBytes,
+            recordingsBytes = dirs.recordingsBytes,
+            usableDiskBytes = dirs.usableDiskBytes,
+        )
+    }
+    fun quickCleanCaches() {
+        if (uiStateHolder.value.isMutationRestricted || uiStateHolder.value.isProfileSelectionRequired) return
+        storePlatform.clearStartupCatalogCache()
+        storePlatform.clearArtworkCache()
+        storePlatform.clearLiveTimeshiftCache()
+    }
+    suspend fun runSafeVacuum(force: Boolean = false): com.dialbird.app.data.db.StorageMaintenancePolicy.VacuumEligibility? {
+        if (uiStateHolder.value.isMutationRestricted || uiStateHolder.value.isProfileSelectionRequired) return null
+        if (SyncRepository.hasRunningRecordingsHook()) return null
+        if (!SyncRepository.globalSyncMutex.tryLock()) return null
+        return try {
+            val dirs = storePlatform.measureStorageDirSizes()
+            DialbirdDatabase.runSafeVacuum(db, usableDiskBytes = dirs.usableDiskBytes, force = force)
+        } finally {
+            SyncRepository.globalSyncMutex.unlock()
+        }
+    }
     fun moveChannelOrder(channelId: String, delta: Int) = catalogProjection.moveChannelOrder(channelId, delta)
 
     // ==================== SOURCES, SYNC & SPORTS ====================

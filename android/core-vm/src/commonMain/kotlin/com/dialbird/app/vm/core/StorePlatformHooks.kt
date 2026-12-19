@@ -194,6 +194,16 @@ interface StorePlatformHost {
     fun syncStrictHttpsPref(enabled: Boolean) {}
     fun clearLiveTimeshiftCache() {}
     fun shutdownJellyfinImageLoader() {}
+    fun clearArtworkCache() {}
+    fun measureStorageDirSizes(): StorageDirSizes = StorageDirSizes()
+
+    data class StorageDirSizes(
+        val walBytes: Long = 0L,
+        val artworkCacheBytes: Long = 0L,
+        val offlineDownloadsBytes: Long = 0L,
+        val recordingsBytes: Long = 0L,
+        val usableDiskBytes: Long = -1L,
+    )
 
     fun enrollBiometricKey(): Boolean = false
     fun deleteBiometricKey() {}

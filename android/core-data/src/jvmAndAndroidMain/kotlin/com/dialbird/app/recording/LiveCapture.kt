@@ -85,6 +85,11 @@ class LiveCapture(
      * for up to this long without new media before giving up. `0` restores the old give-up-immediately behaviour.
      */
     private val reconnectOutageBudgetMs: Long = DEFAULT_RECONNECT_OUTAGE_BUDGET_MS,
+    private val onTsChunk: ((ByteArray, Int, Int) -> Unit)? = null,
+    private val warnThresholdBytes: Long = RecordingDiskSpacePolicy.DEFAULT_WARN_THRESHOLD_BYTES,
+    private val stopThresholdBytes: Long = DEFAULT_STOP_THRESHOLD_BYTES,
+    private val diskSpaceCheckIntervalMs: Long = RecordingDiskSpacePolicy.POLL_INTERVAL_MS,
+    private val onDiskSpaceWarning: (() -> Unit)? = null,
 ) {
     private fun msg(key: CaptureMessageKey, fallback: String, vararg args: Any): String =
         messageResolver?.resolve(key, fallback, *args) ?: fallback
@@ -118,6 +123,8 @@ class LiveCapture(
     internal var wallClock: () -> Long = System::currentTimeMillis
     internal var sleepFn: (Long) -> Unit = Thread::sleep
     private var safOutput: OutputStream? = null
+    private var lastDiskCheckElapsedMs: Long = Long.MIN_VALUE
+    private var diskWarningSent: Boolean = false
     private var safAttempted = false
     private var safDisabled = false
     private var fallbackNotified = false
@@ -382,7 +389,7 @@ class LiveCapture(
                                 activeSessionMode = "TS"
                                 rotatedOnFailover = false
                                 try {
-                                    copy(body.byteStream(), extOut, checkInternalSpace = false, alignTs188 = true)
+                                    copy(body.byteStream(), extOut, checkInternalSpace = false, alignTs188 = true, emitTsToFanOut = true)
                                 } catch (sinkErr: StorageSinkException) {
                                     if (!running()) throw sinkErr
                                     closeSafOutput()
@@ -401,7 +408,7 @@ class LiveCapture(
                                 partIndex++
                                 val writtenPartBytes = try {
                                     BufferedOutputStream(part.outputStream(), STREAM_BUFFER_BYTES).use {
-                                        copy(body.byteStream(), it, checkInternalSpace = true)
+                                        copy(body.byteStream(), it, checkInternalSpace = true, alignTs188 = onTsChunk != null, emitTsToFanOut = true)
                                     }
                                 } catch (t: Throwable) {
                                     if (part.exists() && part.length() == 0L) {
@@ -965,8 +972,24 @@ class LiveCapture(
 
     private fun running() = !stopped && wallClock() < endMs
     private fun checkSpace() {
-        if (activeDir.usableSpace < 64L * 1024 * 1024) {
-            throw CaptureError(msg(CaptureMessageKey.LOW_STORAGE, "Recording stopped because device storage is low."), RecordingDetailCodes.NO_SPACE)
+        lastDiskCheckElapsedMs = elapsedRealtimeClock()
+        when (
+            RecordingDiskSpacePolicy.evaluate(
+                usableBytes = activeDir.usableSpace,
+                warnThresholdBytes = warnThresholdBytes,
+                stopThresholdBytes = stopThresholdBytes,
+            )
+        ) {
+            RecordingDiskSpacePolicy.Status.OK -> Unit
+            RecordingDiskSpacePolicy.Status.WARN -> {
+                if (!diskWarningSent) {
+                    diskWarningSent = true
+                    onDiskSpaceWarning?.invoke()
+                }
+            }
+            RecordingDiskSpacePolicy.Status.STOP_PARTIAL -> {
+                throw CaptureError(msg(CaptureMessageKey.LOW_STORAGE, "Recording stopped because device storage is low."), RecordingDetailCodes.NO_SPACE)
+            }
         }
     }
 
@@ -1302,6 +1325,7 @@ class LiveCapture(
         reportProgress: Boolean = true,
         alignTs188: Boolean = false,
         feedScte35: Boolean = true,
+        emitTsToFanOut: Boolean = false,
     ): Long {
         var sinceCheck = 0
         var sinceFlush = 0
@@ -1328,6 +1352,7 @@ class LiveCapture(
                     if (tsCarryLen == 188) {
                         output.write(tsCarry, 0, 188)
                         if (feedScte35) scte35Scanner.feed(tsCarry, 0, 188, nowElapsed)
+                        if (emitTsToFanOut) onTsChunk?.invoke(tsCarry, 0, 188)
                         chunkEmitted += 188
                         tsCarryLen = 0
                     }
@@ -1336,6 +1361,7 @@ class LiveCapture(
                 if (alignedLen > 0) {
                     output.write(buffer, pos, alignedLen)
                     if (feedScte35) scte35Scanner.feed(buffer, pos, alignedLen, nowElapsed)
+                    if (emitTsToFanOut) onTsChunk?.invoke(buffer, pos, alignedLen)
                     chunkEmitted += alignedLen
                     pos += alignedLen
                     rem -= alignedLen
@@ -1348,6 +1374,7 @@ class LiveCapture(
             } else {
                 output.write(buffer, 0, n)
                 if (feedScte35) scte35Scanner.feed(buffer, 0, n, nowElapsed)
+                if (emitTsToFanOut) onTsChunk?.invoke(buffer, 0, n)
                 emitted = n
             }
             written += emitted
@@ -1363,7 +1390,9 @@ class LiveCapture(
                 sinceFlush = 0
                 lastFlushMs = nowElapsed
             }
-            if (checkInternalSpace && sinceCheck >= 1024 * 1024) {
+            if (checkInternalSpace &&
+                (sinceCheck >= 1024 * 1024 || lastDiskCheckElapsedMs == Long.MIN_VALUE || nowElapsed - lastDiskCheckElapsedMs >= diskSpaceCheckIntervalMs)
+            ) {
                 checkSpace()
                 sinceCheck = 0
             }
@@ -1593,6 +1622,7 @@ class LiveCapture(
         private const val MAX_SAF_HLS_SEGMENT_BYTES = 16 * 1024 * 1024
         private const val MAX_RECONNECT_BACKOFF_MS = 5_000L
         private const val MAX_UNCHANGED_ENDLIST_REOPENS = 3
+        const val DEFAULT_STOP_THRESHOLD_BYTES = 64L * 1024L * 1024L
         /**
          * Default outage (no new media) tolerated on the last available feed before a recording gives up.
          * Unbounded: reconnect attempts (capped backoff) continue until the scheduled end, because [running]

@@ -113,6 +113,9 @@ class DaemonAutoDvrEvaluator(
             parentAllows = { ch ->
                 policy.allowsChannelSnapshot(ch, channelPrefs[ch.channelId], allSourcesById[ch.sourceId]?.sourceType)
             },
+            parentAllowsProgram = { _, prog ->
+                com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(prog.contentRating, policy.rules)
+            },
             teamAliasesByQuery = teamAliases,
             winningSourceByChannelId = winningSourceByChannelId,
             scheduleWithTrimsFn = scheduleFn,

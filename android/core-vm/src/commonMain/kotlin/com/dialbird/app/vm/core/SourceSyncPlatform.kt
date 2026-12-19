@@ -39,6 +39,7 @@ interface SourceSyncPlatform {
 
 /** Persistent sync preference writes used by [com.dialbird.app.vm.SourceSyncController]. */
 interface SyncPrefs {
+    fun getString(key: String): String? = null
     fun remove(key: String)
     fun putString(key: String, value: String)
     fun putBoolean(key: String, value: Boolean)

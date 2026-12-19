@@ -593,6 +593,48 @@ abstract class DialbirdDatabase : RoomDatabase() {
             }
         }
 
+        /** Measures `(databaseBytes, freelistBytes)` from SQLite PRAGMAs safely on all KMP drivers. */
+        suspend fun measureSqlitePageStats(db: DialbirdDatabase): Pair<Long, Long> =
+            runSuspendCatching {
+                var pageCount = 0L
+                var pageSize = 4096L
+                var freelistCount = 0L
+                db.useReaderConnection { transactor ->
+                    transactor.usePrepared("PRAGMA page_count") { stmt ->
+                        if (stmt.step()) pageCount = stmt.getLong(0).coerceAtLeast(0L)
+                    }
+                    transactor.usePrepared("PRAGMA page_size") { stmt ->
+                        if (stmt.step()) pageSize = stmt.getLong(0).coerceAtLeast(0L)
+                    }
+                    transactor.usePrepared("PRAGMA freelist_count") { stmt ->
+                        if (stmt.step()) freelistCount = stmt.getLong(0).coerceAtLeast(0L)
+                    }
+                }
+                (pageCount * pageSize) to (freelistCount * pageSize)
+            }.getOrDefault(0L to 0L)
+
+        /** Runs guarded `wal_checkpoint(TRUNCATE)` + `VACUUM` + `wal_checkpoint(TRUNCATE)` outside any transaction. */
+        suspend fun runSafeVacuum(
+            db: DialbirdDatabase,
+            usableDiskBytes: Long,
+            force: Boolean = false,
+        ): StorageMaintenancePolicy.VacuumEligibility {
+            val (dbBytes, freeBytes) = measureSqlitePageStats(db)
+            val eligibility = StorageMaintenancePolicy.evaluateVacuumEligibility(
+                databaseBytes = dbBytes,
+                freelistBytes = freeBytes,
+                usableDiskBytes = usableDiskBytes,
+                force = force,
+            )
+            if (eligibility != StorageMaintenancePolicy.VacuumEligibility.ELIGIBLE) return eligibility
+            db.useWriterConnection { transactor ->
+                transactor.usePrepared("PRAGMA wal_checkpoint(TRUNCATE)") { it.step() }
+                transactor.usePrepared("VACUUM") { it.step() }
+                transactor.usePrepared("PRAGMA wal_checkpoint(TRUNCATE)") { it.step() }
+            }
+            return StorageMaintenancePolicy.VacuumEligibility.ELIGIBLE
+        }
+
         /**
          * Runs SQLite `PRAGMA quick_check` safely without throwing on corruption so callers can
          * surface diagnostics or fall back cleanly rather than silently crash-looping.

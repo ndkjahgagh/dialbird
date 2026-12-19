@@ -23,6 +23,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -641,6 +643,76 @@ internal object MpvSlotSecurity {
                 }
             }
         }
+    }
+
+    /**
+     * D-26: Safe W3C ClearKey JSON license-URL fetch over the origin-fenced Desktop OkHttp client.
+     * Note: Widevine CDM is proprietary and unsupported inside LGPL libmpv/FFmpeg.
+     * Caller must supply [kidHexList] extracted from manifest/init segment when required by server;
+     * response body is capped at 64 KiB, redirects are blocked, and errors never echo key material.
+     */
+    fun fetchRemoteClearKeyPairs(
+        licenseUrl: String,
+        headers: Map<String, String> = emptyMap(),
+        kidHexList: List<String> = emptyList(),
+        allowPrivateLan: Boolean = false,
+    ): Map<String, String>? {
+        val parsed = licenseUrl.trim().toParsedHttpUrlOrNull() ?: return null
+        val scheme = parsed.scheme.lowercase(Locale.ROOT)
+        if (scheme != "https" && scheme != "http") return null
+        val isLan = com.dialbird.app.data.config.UrlSecurityPolicy.isPrivateLanHostString(parsed.host)
+        if (isLan && !allowPrivateLan) return null
+        if (scheme == "http" && (!isLan || StreamUrlResolver.isStrictHttpsCredentialsEnabled())) return null
+        val encodedKids = kidHexList.mapNotNull { normalizeClearKeyHex(it) }.map { hex ->
+            val bytes = ByteArray(16) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+            Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+        }
+        val payload = if (encodedKids.isEmpty()) {
+            """{"kids":[],"type":"temporary"}"""
+        } else {
+            val kidsJson = encodedKids.joinToString(",") { "\"$it\"" }
+            """{"kids":[$kidsJson],"type":"temporary"}"""
+        }
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+        val reqBuilder = okhttp3.Request.Builder()
+            .url(licenseUrl.trim())
+            .post(payload.toRequestBody(mediaType))
+            .tag(
+                com.dialbird.app.data.ingest.IptvHttpClient.OriginZonePolicy::class.java,
+                com.dialbird.app.data.ingest.IptvHttpClient.OriginZonePolicy(
+                    allowPrivateLan = allowPrivateLan,
+                    rootOriginHost = StreamUrlResolver.normalizeHost(parsed.host),
+                ),
+            )
+            .tag(
+                ProxySsrfPolicy.PinnedOriginPolicy::class.java,
+                ProxySsrfPolicy.PinnedOriginPolicy(
+                    allowPrivateLan = allowPrivateLan,
+                    pinnedPrivateIps = emptySet(),
+                ),
+            )
+        for ((k, v) in headers) {
+            if (k.isNotBlank() && '\r' !in k && '\n' !in k && '\r' !in v && '\n' !in v) {
+                reqBuilder.header(k.trim(), v.trim())
+            }
+        }
+        val client = ProxyTrustStore.defaultClient().newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(5L, TimeUnit.SECONDS)
+            .readTimeout(10L, TimeUnit.SECONDS)
+            .build()
+        return runCatching {
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body ?: return@use null
+                val src = body.source()
+                if (src.request(64L * 1024L + 1L)) return@use null
+                val text = src.readUtf8()
+                com.dialbird.app.data.config.DrmConfigResolver.parseClearKeyMap(text)
+                    .takeIf { it.isNotEmpty() }
+            }
+        }.getOrNull()
     }
 
     fun buildClearKeyDemuxerLavfOptions(kidKeyHexPairs: List<Pair<String, String>>): String {

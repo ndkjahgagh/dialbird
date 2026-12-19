@@ -32,6 +32,8 @@ import com.dialbird.app.recording.SmbTestResult
 import kotlin.concurrent.Volatile
 
 class PreferencesSyncPrefs(private val prefs: PreferencesStore) : SyncPrefs {
+    override fun getString(key: String): String? = prefs.getString(key, null)
+
     override fun remove(key: String) {
         prefs.edit { remove(key) }
     }

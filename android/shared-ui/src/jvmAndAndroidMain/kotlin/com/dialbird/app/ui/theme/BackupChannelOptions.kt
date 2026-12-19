@@ -42,6 +42,7 @@ internal fun rankedBackupChannels(
     channels: List<ChannelEntity>,
     providers: Map<String, String>,
     query: String,
+    sourceTypeById: Map<String, String> = emptyMap(),
     include: (ChannelEntity) -> Boolean = { true },
 ): List<ChannelEntity> {
     val words = query.trim().split(querySeparator).filter { it.isNotEmpty() }
@@ -53,13 +54,28 @@ internal fun rankedBackupChannels(
         .thenBy { it.title }
     // Keep only the best twelve. Insert after ties to retain the original catalogue order.
     val best = ArrayList<ChannelEntity>(BACKUP_RESULT_LIMIT)
+    if (words.isEmpty()) {
+        val allowed = channels.filter { it.channelId != primary.channelId && include(it) }
+        val suggested = com.dialbird.app.data.mapping.BackupSuggestionEngine.suggestBackups(
+            target = primary,
+            candidates = allowed,
+            sourceTypeById = sourceTypeById,
+            minScore = 0.5,
+            limit = 5,
+        )
+        for (s in suggested) {
+            if (best.none { it.channelId == s.channel.channelId }) best.add(s.channel)
+        }
+    }
     for (candidate in channels) {
         if (candidate.channelId == primary.channelId) continue
+        if (best.any { it.channelId == candidate.channelId }) continue
         val terms = remaining[candidate.sourceId] ?: words
         if (terms.any { !candidate.title.contains(it, true) && !candidate.callSign.contains(it, true) }) continue
         if (!include(candidate)) continue
         var index = best.size
-        while (index > 0 && order.compare(candidate, best[index - 1]) < 0) index--
+        val floor = if (words.isEmpty()) minOf(best.size, 5) else 0
+        while (index > floor && order.compare(candidate, best[index - 1]) < 0) index--
         if (index == BACKUP_RESULT_LIMIT) continue
         if (best.size == BACKUP_RESULT_LIMIT) best.removeAt(best.lastIndex)
         best.add(index, candidate)

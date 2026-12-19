@@ -95,8 +95,8 @@ object RecordingScheduler {
     const val STOP = "com.dialbird.app.STOP_RECORDING"
     const val ANDROID_LIMIT = "Android did not allow background recording. Open Dialbird before starting another recording."
     const val AFTER_BOOT = RecordingDetailCodes.AFTER_BOOT_LEGACY_MESSAGE
-    private const val RESUME_HINT = 2802
-    private const val RESUME_CHANNEL = "dialbird_recording_resume"
+    internal const val RESUME_HINT = 2802
+    internal const val RESUME_CHANNEL = "dialbird_recording_resume"
     private const val MISSED_RESTART = "The device restarted and the recording window ended before capture could resume."
     private const val PREF_PENDING_NAS_REMOVALS = "pending_nas_manifest_removals"
     private val moduleJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }

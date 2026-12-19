@@ -770,6 +770,36 @@ class RecordingService : Service() {
                     latestAdMarkersJson.set(encoded)
                     metadataUpdates.trySend(Unit)
                 },
+                stopThresholdBytes = RecordingDiskSpacePolicy.DEFAULT_STOP_THRESHOLD_BYTES,
+                onDiskSpaceWarning = {
+                    runCatching {
+                        val mgr = getSystemService(NotificationManager::class.java)
+                        if (mgr != null && mgr.areNotificationsEnabled()) {
+                            mgr.createNotificationChannel(
+                                NotificationChannel(
+                                    RecordingScheduler.RESUME_CHANNEL,
+                                    locStr(R.string.notif_interrupted_recordings_channel),
+                                    NotificationManager.IMPORTANCE_DEFAULT,
+                                ),
+                            )
+                            val titleText = if (cachedParentalRestricted) {
+                                locStr(R.string.app_name)
+                            } else {
+                                item.title.ifBlank { item.channelTitle }
+                            }
+                            mgr.notify(
+                                "low_storage_${item.id}",
+                                RecordingScheduler.RESUME_HINT + 2,
+                                NotificationCompat.Builder(this@RecordingService, RecordingScheduler.RESUME_CHANNEL)
+                                    .setSmallIcon(R.drawable.ic_stat_dialbird)
+                                    .setContentTitle(titleText)
+                                    .setContentText(locStr(R.string.recordings_capture_low_storage))
+                                    .setAutoCancel(true)
+                                    .build(),
+                            )
+                        }
+                    }
+                },
             )
             task.capture = capture
             try {

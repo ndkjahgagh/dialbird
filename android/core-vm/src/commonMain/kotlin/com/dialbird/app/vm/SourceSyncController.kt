@@ -586,6 +586,44 @@ class SourceSyncController(
         syncRepository.fetchAvailableGroupsForSource(src, sec, ui.value.defaultUserAgent)
     }
 
+    fun updateSourceFilterDsl(sourceId: String, expression: String) {
+        if (ui.value.isMutationRestricted) {
+            host.openSettings()
+            return
+        }
+        val clean = expression.trim()
+        scope.launch {
+            val interrupted = cancelActiveSyncAndCaptureScope()
+            var blockedByParental = false
+            withContext(ioDispatcher) {
+                configMutex.withLock {
+                    if (ui.value.isMutationRestricted) {
+                        blockedByParental = true
+                        return@withLock
+                    }
+                    val current = prefs.getString(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON)?.takeIf { it.isNotBlank() }?.let { raw ->
+                        runCatching { prefJson.decodeFromString<Map<String, String>>(raw) }.getOrNull()
+                    }.orEmpty().toMutableMap()
+                    if (clean.isEmpty()) current.remove(sourceId) else current[sourceId] = clean
+                    if (current.isEmpty()) {
+                        prefs.remove(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON)
+                    } else {
+                        prefs.putString(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON, prefJson.encodeToString(current))
+                    }
+                    SyncRepository.globalSyncMutex.withLock {
+                        val existing = db.playlistSourceDao().getById(sourceId) ?: return@withLock
+                        db.playlistSourceDao().upsert(existing.copy(playlistEtag = "", playlistLastModified = ""))
+                    }
+                }
+            }
+            if (blockedByParental) {
+                showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+                return@launch
+            }
+            resumeInterruptedSyncScope(interrupted, includeSourceId = sourceId)
+        }
+    }
+
     fun updateSourceIncludedGroups(sourceId: String, selectedGroups: Collection<String>) {
         if (ui.value.isMutationRestricted) {
             host.openSettings()
@@ -1378,6 +1416,17 @@ class SourceSyncController(
                         prefs.remove(CatchupTemplateEngine.PREF_XTREAM_TIMESHIFT_FORMATS_JSON)
                     } else {
                         prefs.putString(CatchupTemplateEngine.PREF_XTREAM_TIMESHIFT_FORMATS_JSON, encoded)
+                    }
+                }
+                val filterMap = prefs.getString(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON)?.takeIf { it.isNotBlank() }?.let { raw ->
+                    runCatching { prefJson.decodeFromString<Map<String, String>>(raw) }.getOrNull()
+                }.orEmpty()
+                if (sourceId in filterMap) {
+                    val remainingFilters = filterMap - sourceId
+                    if (remainingFilters.isEmpty()) {
+                        prefs.remove(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON)
+                    } else {
+                        prefs.putString(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON, prefJson.encodeToString(remainingFilters))
                     }
                 }
                 HeadUnsupportedCache.shared.invalidateSource(sourceId)

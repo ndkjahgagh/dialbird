@@ -752,6 +752,7 @@ class ProfileController(
             runCatching {
                 prefs.edit(commit = true) {
                     remove(lastChannelPrefKey(cleanId))
+                    remove("live_handoff_$cleanId")
                     remove(DvrController.localTrashPrefKey(cleanId))
                     remove("vod_watchlist_$cleanId")
                     remove("followed_programmes_$cleanId")

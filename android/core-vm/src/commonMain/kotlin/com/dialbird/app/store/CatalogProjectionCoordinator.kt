@@ -85,7 +85,25 @@ internal class CatalogProjectionCoordinator(
     var rawChannelsByFeedKey: Map<String, List<ChannelEntity>> = emptyMap()
 
     @Volatile
-    var rawChannelsByNormTitle: Map<String, List<ChannelEntity>> = emptyMap()
+    private var rawChannelsForNormTitle: List<ChannelEntity> = emptyList()
+
+    @Volatile
+    private var rawChannelsByNormTitleCache: Map<String, List<ChannelEntity>>? = null
+
+    /** A3 lazy normTitle index: avoids normalizing 50k+ channel titles on every catalog reload until queried. */
+    val rawChannelsByNormTitle: Map<String, List<ChannelEntity>>
+        get() {
+            rawChannelsByNormTitleCache?.let { return it }
+            val snapshot = rawChannelsForNormTitle
+            if (snapshot.isEmpty()) return emptyMap()
+            val byTitle = HashMap<String, MutableList<ChannelEntity>>()
+            for (ch in snapshot) {
+                val nt = ParentalGate.normalizeTitleForMatch(ch.title)
+                if (nt.isNotEmpty()) byTitle.getOrPut(nt) { ArrayList(2) }.add(ch)
+            }
+            rawChannelsByNormTitleCache = byTitle
+            return byTitle
+        }
 
     @Volatile
     var rawChannelsByTvgIdLower: Map<String, List<ChannelEntity>> = emptyMap()
@@ -205,18 +223,41 @@ internal class CatalogProjectionCoordinator(
     fun updateRawEnabledIndexes(channels: List<ChannelEntity>) {
         rawEnabledChannelsById = channels.associateBy { it.channelId }
         val byFeed = HashMap<String, MutableList<ChannelEntity>>()
-        val byTitle = HashMap<String, MutableList<ChannelEntity>>()
         val byTvg = HashMap<String, MutableList<ChannelEntity>>()
         for (ch in channels) {
             val fk = ch.canonicalKey.trim()
             if (fk.isNotEmpty()) byFeed.getOrPut(fk) { ArrayList(2) }.add(ch)
-            val nt = ParentalGate.normalizeTitleForMatch(ch.title)
-            if (nt.isNotEmpty()) byTitle.getOrPut(nt) { ArrayList(2) }.add(ch)
             if (ch.tvgIdLower.isNotEmpty()) byTvg.getOrPut(ch.tvgIdLower) { ArrayList(2) }.add(ch)
         }
         rawChannelsByFeedKey = byFeed
-        rawChannelsByNormTitle = byTitle
+        rawChannelsForNormTitle = channels
+        rawChannelsByNormTitleCache = null
         rawChannelsByTvgIdLower = byTvg
+    }
+
+    /** Fail-closed, read-only Jaccard backup suggestions (excludes Dispatcharr and restricted channels). */
+    fun suggestBackupChannels(
+        channelId: String,
+        limit: Int = 5,
+    ): List<com.dialbird.app.data.mapping.BackupSuggestionEngine.BackupSuggestion> {
+        val st = store.uiStateHolder.value
+        if (st.isProfileSelectionRequired) return emptyList()
+        val target = rawEnabledChannelsById[channelId] ?: return emptyList()
+        if (!store.parentalSession.allowsChannelWithPrefs(target, st.parent, st.channelPrefs, st.activeProfile)) {
+            return emptyList()
+        }
+        val sourceTypeById = st.sources.associate { it.id to it.sourceType }
+        val candidates = st.visibleChannels.filter {
+            it.channelId != channelId &&
+                store.parentalSession.allowsChannelWithPrefs(it, st.parent, st.channelPrefs, st.activeProfile)
+        }
+        return com.dialbird.app.data.mapping.BackupSuggestionEngine.suggestBackups(
+            target = target,
+            candidates = candidates,
+            sourceTypeById = sourceTypeById,
+            minScore = 0.5,
+            limit = limit,
+        )
     }
 
     fun visibleIndexFor(state: MainUiState): Map<String, Int> {

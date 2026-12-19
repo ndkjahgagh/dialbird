@@ -447,7 +447,7 @@ internal class HttpRangeTransferEngine(
                                             }
                                             if (firstRead > 0L) {
                                                 val sniffLen = minOf(scratch.size, 64L).toInt()
-                                                val prefix = scratch.clone().readByteArray(sniffLen.toLong())
+                                                val prefix = ByteArray(sniffLen) { idx -> scratch[idx.toLong()] }
                                                 if (isNonMediaPayloadPrefix(prefix, sniffLen)) {
                                                     scratch.clear()
                                                     throw IOException("Server returned a non-media response")

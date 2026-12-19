@@ -447,6 +447,9 @@ class PeriodicSyncWorker(
                                 ParentalGate.allowsChannel(ch, autoDvrParentRules, customGrp) &&
                                 ProfileController.allowsChannel(ch, autoDvrOwnerProfile, customGrp, source.sourceType)
                         },
+                        parentAllowsProgram = { _, prog ->
+                            ParentalGate.allowsEpgProgramRating(prog.contentRating, autoDvrParentRules)
+                        },
                         teamAliasesByQuery = teamAliases,
                         winningSourceByChannelId = winningSourceByCh,
                         // Worker context: never start a foreground service directly (Android 12+ FGS limits).

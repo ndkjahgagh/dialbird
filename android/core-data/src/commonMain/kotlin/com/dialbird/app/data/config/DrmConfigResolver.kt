@@ -133,7 +133,7 @@ object DrmConfigResolver {
         )
     }
 
-    internal fun parseClearKeyMap(rawLicense: String): Map<String, String> {
+    fun parseClearKeyMap(rawLicense: String): Map<String, String> {
         val out = LinkedHashMap<String, String>()
         val trimmed = rawLicense.trim()
         if (trimmed.startsWith("{")) {

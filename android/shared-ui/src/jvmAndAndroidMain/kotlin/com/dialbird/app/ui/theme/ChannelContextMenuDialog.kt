@@ -389,7 +389,13 @@ fun ChannelContextMenuDialog(
                         val q = backupSearchQuery.trim()
                         if (q.isNotEmpty()) delay(120L)
                         value = withContext(Dispatchers.Default) {
-                            rankedBackupChannels(channel, backupCandidates, providers, q)
+                            rankedBackupChannels(
+                                primary = channel,
+                                channels = backupCandidates,
+                                providers = providers,
+                                query = q,
+                                sourceTypeById = backupSources.associate { it.id to it.sourceType },
+                            )
                         }
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {

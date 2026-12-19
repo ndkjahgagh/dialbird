@@ -1086,17 +1086,21 @@ class SyncRepository(
                     val url = secrets.playlistUrl.trim()
                     val tokenCtx = StreamUrlResolver.buildRedactionContext(source.id, secrets)
                     val allowLanM3u = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.M3U_PLAYLIST, secrets)
+                    val udpxyBase = extraEpgScopePrefs?.getString(PREF_UDPXY_BASE_URL)?.trim()?.takeIf { it.isNotEmpty() }
+                    val udpxyRewrite: ((String) -> String)? = if (udpxyBase != null && allowLanM3u) {
+                        { raw -> com.dialbird.app.data.config.UdpxyRewritePolicy.rewriteIfEligible(raw, udpxyBase, allowPrivateLan = true) ?: raw }
+                    } else null
                     if (isLocalPlaylistDocument(url)) {
                         val opener = localDocumentOpener?.takeIf { it.handles(url) }
                             ?: throw IOException(msg(SyncStringKey.ERR_LOCAL_DOC_UNAVAILABLE, "Local document access unavailable"))
                         opener.openBufferedSource(url)?.use { stream ->
-                            M3uStreamParser.parseStreaming(stream, tokenCtx, includeSportsReplayVod = false, allowPrivateLan = allowLanM3u) { cand ->
+                            M3uStreamParser.parseStreaming(stream, tokenCtx, includeSportsReplayVod = false, allowPrivateLan = allowLanM3u, rewriteStreamUrl = udpxyRewrite) { cand ->
                                 tally(cand.rawGroup)
                             }
                         } ?: throw IOException(msg(SyncStringKey.ERR_PLAYLIST_DOC_UNAVAILABLE, "Playlist document unavailable"))
                     } else if (url.isNotEmpty()) {
                         httpClient.openStreamBufferedAsync(url, ua, StreamUrlResolver.safeCustomHeadersForUrl(url, secrets), allowPrivateLan = allowLanM3u).use { resp ->
-                            M3uStreamParser.parseStreaming(resp.source, tokenCtx, includeSportsReplayVod = false, allowPrivateLan = allowLanM3u) { cand ->
+                            M3uStreamParser.parseStreaming(resp.source, tokenCtx, includeSportsReplayVod = false, allowPrivateLan = allowLanM3u, rewriteStreamUrl = udpxyRewrite) { cand ->
                                 tally(cand.rawGroup)
                             }
                         }
@@ -1184,6 +1188,13 @@ class SyncRepository(
             )
             val resolvedPrevSourceCount = previousSourceCount ?: db.channelDao().countForSource(source.id)
             val allowedGroupKeys = SourceGroupFilter.parseAllowedKeys(source.includedGroupsJson)
+            val rawFilterMap = extraEpgScopePrefs?.getString(PREF_SOURCE_FILTER_DSL_JSON)?.takeIf { it.isNotBlank() }?.let { raw ->
+                runCatching { kotlinx.serialization.json.Json.decodeFromString<Map<String, String>>(raw) }.getOrNull()
+            }.orEmpty()
+            val compiledFilterDsl = rawFilterMap[source.id]?.takeIf { it.isNotBlank() }?.let {
+                com.dialbird.app.data.mapping.SourceFilterDsl.compile(it)
+            }
+            val udpxyBaseUrl = extraEpgScopePrefs?.getString(PREF_UDPXY_BASE_URL)?.trim()?.takeIf { it.isNotEmpty() }
             val ingestCtx = PlaylistIngestContext(
                 source = source,
                 secrets = secrets,
@@ -1198,6 +1209,8 @@ class SyncRepository(
                 db = db,
                 msg = { key, fallback -> msg(key, fallback) },
                 pluralMsg = { key, count, fallback -> pluralMsg(key, count, fallback) },
+                filterDsl = compiledFilterDsl,
+                udpxyBaseUrl = udpxyBaseUrl,
             )
             val outcome = when (sType) {
                 SourceType.XTREAM -> playlistIngest.syncXtream(ingestCtx)
@@ -1600,6 +1613,8 @@ class SyncRepository(
     }
 
     companion object {
+        const val PREF_SOURCE_FILTER_DSL_JSON = "source_filter_dsl_json"
+        const val PREF_UDPXY_BASE_URL = "network_udpxy_base_url"
         private val WHITESPACE_RE = Regex("""\s+""")
         private val extraEpgScopesFallback = SynchronizedHashMap<String, String>()
         val globalSyncMutex = Mutex()

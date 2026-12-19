@@ -357,6 +357,7 @@ object AutoDvrRuleEvaluator {
         channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
         parentAllows: (ChannelEntity) -> Boolean = { true },
         teamAliasesByQuery: Map<String, List<String>> = emptyMap(),
+        parentAllowsProgram: (ChannelEntity, EpgProgramEntity) -> Boolean = { _, _ -> true },
     ): List<AutoDvrProgramCandidate> = planNewProgramsToSchedule(
         rules = rules,
         upcomingPrograms = upcomingPrograms,
@@ -368,6 +369,7 @@ object AutoDvrRuleEvaluator {
         channelPrefs = channelPrefs,
         parentAllows = parentAllows,
         teamAliasesByQuery = teamAliasesByQuery,
+        parentAllowsProgram = parentAllowsProgram,
     ).candidates
 
     fun planNewProgramsToSchedule(
@@ -382,6 +384,7 @@ object AutoDvrRuleEvaluator {
         parentAllows: (ChannelEntity) -> Boolean = { true },
         teamAliasesByQuery: Map<String, List<String>> = emptyMap(),
         winningSourceByChannelId: Map<String, String> = emptyMap(),
+        parentAllowsProgram: (ChannelEntity, EpgProgramEntity) -> Boolean = { _, _ -> true },
     ): AutoDvrSchedulePlan {
         val safeMaxPerRule = maxPerRule.coerceAtLeast(1)
         val activeRules = rules.filter { it.enabled && it.matchQuery.isNotBlank() }
@@ -475,6 +478,7 @@ object AutoDvrRuleEvaluator {
                         val ch = resolveChannelForProgram(prog, rule.channelId, channelById, channelsByTvg, effectiveTvgByChannelId, winningSourceByChannelId)
                             ?: continue
                         val effProg = applyChannelEpgOffset(prog, ch, channelPrefs, nowSec) ?: continue
+                        if (!parentAllowsProgram(ch, effProg)) continue
                         ruleCandidates.add(
                             AutoDvrProgramCandidate(
                                 rule = rule,
@@ -537,6 +541,7 @@ object AutoDvrRuleEvaluator {
                         val ch = resolveChannelForProgram(prog, rule.channelId, channelById, channelsByTvg, effectiveTvgByChannelId, winningSourceByChannelId)
                             ?: continue
                         val effProg = applyChannelEpgOffset(prog, ch, channelPrefs, nowSec) ?: continue
+                        if (!parentAllowsProgram(ch, effProg)) continue
                         ruleCandidates.add(
                             AutoDvrProgramCandidate(
                                 rule = rule,
@@ -572,6 +577,7 @@ object AutoDvrRuleEvaluator {
 
                     for (prog in sourcePreferred) {
                         val effProg = applyChannelEpgOffset(prog, targetCh, channelPrefs, nowSec) ?: continue
+                        if (!parentAllowsProgram(targetCh, effProg)) continue
                         ruleCandidates.add(
                             AutoDvrProgramCandidate(
                                 rule = rule,
@@ -867,6 +873,7 @@ object AutoDvrRuleEvaluator {
         scheduleFn: (suspend (Recording, Int, Int) -> Unit)? = null,
         trimFn: (suspend (ScheduledWindowTrim) -> Unit)? = null,
         scheduleWithTrimsFn: (suspend (Recording, Int, Int, List<ScheduledWindowTrim>) -> Unit)? = null,
+        parentAllowsProgram: (ChannelEntity, EpgProgramEntity) -> Boolean = { _, _ -> true },
     ): AutoDvrEvaluationResult {
         val plan = planNewProgramsToSchedule(
             rules = rules,
@@ -878,6 +885,7 @@ object AutoDvrRuleEvaluator {
             matchedGames = matchedGames,
             channelPrefs = channelPrefs,
             parentAllows = parentAllows,
+            parentAllowsProgram = parentAllowsProgram,
             teamAliasesByQuery = teamAliasesByQuery,
             winningSourceByChannelId = winningSourceByChannelId,
         )

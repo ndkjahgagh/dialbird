@@ -53,9 +53,9 @@ object FuzzyEpgRemapper {
         val byCallsign = HashMap<String, Pair<String, String>>()
         for ((id, label) in epgCandidates) {
             val clean = normalizeForMatch(label)
-            if (clean.isNotEmpty()) byExact.putIfAbsent(clean, id to label)
+            if (clean.isNotEmpty() && clean !in byExact) byExact[clean] = id to label
             FCC_CALLSIGN_RE.find(clean)?.groupValues?.get(1)?.lowercase()?.let { cs ->
-                byCallsign.putIfAbsent(cs, id to label)
+                if (cs !in byCallsign) byCallsign[cs] = id to label
             }
         }
         val out = ArrayList<ProposedMapping>()

@@ -310,6 +310,7 @@ internal class HostLifecycleCoordinator(
                     store.slot0HandleInternal().play()
                 }
             } else {
+                store.singlePlayback.recordLiveHandoffIfEligible(state, (store.activeTarget as? ActivePlaybackTarget.LiveChannel)?.channel)
                 activeBgHandoffAttemptId = 0L
                 suspendSlot0ForBackgroundStop(state, wasRecovering = wasRecovering, wasAfrPaused = wasAfrPaused)
             }
@@ -386,6 +387,7 @@ internal class HostLifecycleCoordinator(
                 val wasAfrPaused = pausedByAfrResync
                 pausedByAfrResync = false
                 store.jobs.cancel(JOB_AFR_RESYNC)
+                store.singlePlayback.recordLiveHandoffIfEligible(st, (store.activeTarget as? ActivePlaybackTarget.LiveChannel)?.channel)
                 suspendSlot0ForBackgroundStop(st, wasRecovering = wasRecovering, wasAfrPaused = wasAfrPaused)
             } else {
                 val state0 = store.slotState0Internal()

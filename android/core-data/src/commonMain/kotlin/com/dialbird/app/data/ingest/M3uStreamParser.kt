@@ -3,6 +3,7 @@ package com.dialbird.app.data.ingest
 import com.dialbird.app.data.config.StoredStreamHeaders
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.UrlRedactionContext
+import com.dialbird.app.data.config.UrlSecurityPolicy
 import com.dialbird.app.data.db.SportsReplayEntity
 import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.data.mapping.SmartChannelMapper
@@ -499,6 +500,102 @@ object M3uStreamParser : M3uStreamParserBase() {
         detectVodEntries = detectVodEntries,
         onCandidate = onCandidate,
     )
+
+    private const val MAX_COMMUNITY_PLAYLIST_BYTES = 8L * 1024L * 1024L
+
+    /**
+     * Streaming M3U parser with bounded clean-room fallback for community `TXT #genre#` and JSON
+     * channel-array playlists (`CommunityPlaylistAdapter`). Starts with `#EXTM3U` / `#EXTINF`
+     * always stay on the zero-buffer streaming M3U path.
+     */
+    suspend fun parseStreamingWithCommunityFallbackAsync(
+        source: BufferedSource,
+        redactionCtx: UrlRedactionContext,
+        maxEntries: Int = DEFAULT_MAX_ENTRIES,
+        includeSportsReplayVod: Boolean = false,
+        allowPrivateLan: Boolean = false,
+        rewriteStreamUrl: ((String) -> String)? = null,
+        onCandidate: suspend (MappedChannelCandidate) -> Unit,
+    ): M3uStreamStats {
+        val isGzip = source.request(2) &&
+            (source.buffer[0].toInt() and 0xFF) == 0x1F &&
+            (source.buffer[1].toInt() and 0xFF) == 0x8B
+        val peekSource: BufferedSource = if (isGzip) {
+            BoundedBufferedSource(wrapGzipBufferedSource(source), MAX_DECOMPRESSED_BYTES).buffer()
+        } else {
+            BoundedBufferedSource(source, MAX_DECOMPRESSED_BYTES).buffer()
+        }
+        val probe = peekSource.peek().use { p ->
+            p.request(4096L)
+            val count = minOf(4096L, p.buffer.size)
+            if (count > 0L) p.readUtf8(count) else ""
+        }
+        val trimmedProbe = probe.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        val looksLikeCommunity = !trimmedProbe.startsWith("#EXTM3U", ignoreCase = true) &&
+            !trimmedProbe.startsWith("#EXTINF", ignoreCase = true) &&
+            (trimmedProbe.startsWith("[") || trimmedProbe.contains(",#genre#", ignoreCase = true) || trimmedProbe.contains(", #genre#", ignoreCase = true))
+        if (!looksLikeCommunity) {
+            return parseStreamingAsync(
+                source = peekSource,
+                redactionCtx = redactionCtx,
+                maxEntries = maxEntries,
+                includeSportsReplayVod = includeSportsReplayVod,
+                allowPrivateLan = allowPrivateLan,
+                rewriteStreamUrl = rewriteStreamUrl,
+                onCandidate = onCandidate,
+            )
+        }
+        if (peekSource.request(MAX_COMMUNITY_PLAYLIST_BYTES + 1L)) {
+            return M3uStreamStats(parsedCount = 0, validHeader = false, truncated = true)
+        }
+        val rawText = peekSource.readUtf8()
+        val entries = CommunityPlaylistAdapter.parseAuto(rawText, allowPrivateLan = allowPrivateLan)
+        var parsed = 0
+        var insecure = 0
+        var truncated = false
+        for ((idx, entry) in entries.withIndex()) {
+            if (parsed >= maxEntries) {
+                truncated = true
+                break
+            }
+            val rawUri = entry.uris.firstOrNull() ?: continue
+            val candidateUrl = rewriteStreamUrl?.invoke(rawUri) ?: rawUri
+            val (cleanUrl, pipeHeaders) = StreamUrlResolver.splitUrlAndPipeHeaders(candidateUrl)
+            if (StreamUrlResolver.containsCredentialPlaceholder(cleanUrl)) continue
+            val allowed = if (allowPrivateLan) {
+                UrlSecurityPolicy.isSafeHttpUrl(cleanUrl)
+            } else {
+                UrlSecurityPolicy.isPublicNonLanHttpUrl(cleanUrl)
+            }
+            if (!allowed) continue
+            if (!StreamUrlResolver.isCredentialSafeTransport(cleanUrl, credentialed = pipeHeaders.isNotBlank())) {
+                insecure++
+                if (StreamUrlResolver.isStrictHttpsCredentialsEnabled()) continue
+            }
+            val tokenized = StreamUrlResolver.tokenizeUrlForStorage(cleanUrl, redactionCtx)
+            val safeTitle = SmartChannelMapper.sanitizeMetadataField(entry.name)
+            val safeGroup = SmartChannelMapper.sanitizeMetadataField(entry.group)
+            onCandidate(
+                MappedChannelCandidate(
+                    streamRef = tokenized,
+                    tvgId = "",
+                    tvgName = safeTitle.ifBlank { "Channel ${idx + 1}" },
+                    title = safeTitle.ifBlank { "Channel ${idx + 1}" },
+                    rawGroup = safeGroup,
+                    channelNumber = null,
+                    logoUrl = "",
+                    sortOrder = idx,
+                ),
+            )
+            parsed++
+        }
+        return M3uStreamStats(
+            parsedCount = parsed,
+            validHeader = parsed > 0,
+            truncated = truncated,
+            insecureLiveEntries = insecure,
+        )
+    }
 
     private fun openStreamSession(
         source: BufferedSource,

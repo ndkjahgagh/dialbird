@@ -21,6 +21,7 @@ suspend fun AutoDvrRuleEvaluator.evaluateAndSchedule(
     teamAliasesByQuery: Map<String, List<String>> = emptyMap(),
     winningSourceByChannelId: Map<String, String> = emptyMap(),
     startMode: RecordingStartMode = RecordingStartMode.FOREGROUND,
+    parentAllowsProgram: (ChannelEntity, EpgProgramEntity) -> Boolean = { _, _ -> true },
     scheduleFn: (suspend (Recording, Int, Int) -> Unit)? = null,
     trimFn: (suspend (ScheduledWindowTrim) -> Unit)? = null,
     scheduleWithTrimsFn: suspend (Recording, Int, Int, List<ScheduledWindowTrim>) -> Unit = { item, pre, post, trims ->
@@ -62,4 +63,5 @@ suspend fun AutoDvrRuleEvaluator.evaluateAndSchedule(
     scheduleFn = scheduleFn,
     trimFn = trimFn,
     scheduleWithTrimsFn = scheduleWithTrimsFn,
+    parentAllowsProgram = parentAllowsProgram,
 )

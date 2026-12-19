@@ -43,6 +43,8 @@ internal class PlaylistIngestContext(
     private val db: DialbirdDatabase,
     private val msg: (SyncStringKey, String) -> String,
     private val pluralMsg: (SyncStringKey, Int, String) -> String,
+    val filterDsl: com.dialbird.app.data.mapping.SourceFilterDsl.CompiledFilter? = null,
+    val udpxyBaseUrl: String? = null,
 ) {
     var sawVisible: Boolean = false
     var rawCount: Int = 0
@@ -57,6 +59,10 @@ internal class PlaylistIngestContext(
 
     fun mapChannel(candidate: MappedChannelCandidate): ChannelEntity? {
         if (!SourceGroupFilter.shouldInclude(candidate.rawGroup, allowedGroupKeys)) return null
+        if (source.sourceType != SourceType.DISPATCHARR.name &&
+            filterDsl != null &&
+            !filterDsl.matches(candidate.rawGroup, candidate.title)
+        ) return null
         rawCount++
         val row = primaryMapper(candidate)
         return row ?: if (!sawVisible && source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name) {
@@ -435,11 +441,20 @@ internal class SourcePlaylistIngest(
             ctx.fallbackNotice = ""
             try {
                 db.channelDao().deleteStagingBySource(stagingId)
-                val stats = M3uStreamParser.parseStreamingAsync(
+                val udpxyBase = ctx.udpxyBaseUrl?.trim()?.takeIf { it.isNotEmpty() }
+                val udpxyRewrite: ((String) -> String)? = if (udpxyBase != null && allowLanM3u) {
+                    { raw ->
+                        com.dialbird.app.data.config.UdpxyRewritePolicy.rewriteIfEligible(raw, udpxyBase, allowPrivateLan = true) ?: raw
+                    }
+                } else {
+                    null
+                }
+                val stats = M3uStreamParser.parseStreamingWithCommunityFallbackAsync(
                     stream,
                     tokenContext,
                     includeSportsReplayVod = source.includeSportsReplayVod,
                     allowPrivateLan = allowLanM3u,
+                    rewriteStreamUrl = udpxyRewrite,
                 ) { candidate ->
                     tryCaptureXtreamProbe(candidate.streamRef)
                     val mapped = ctx.mapChannel(candidate)

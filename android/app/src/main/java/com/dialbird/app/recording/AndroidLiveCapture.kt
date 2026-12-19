@@ -21,6 +21,11 @@ fun LiveCapture(
     backupRequestProvider: (() -> ResolvedPlaybackRequest?)? = null,
     onBackupFailover: ((Int) -> Unit)? = null,
     onAdMarkersUpdated: ((List<AdBreakMarker>) -> Unit)? = null,
+    onTsChunk: ((ByteArray, Int, Int) -> Unit)? = null,
+    warnThresholdBytes: Long = RecordingDiskSpacePolicy.DEFAULT_WARN_THRESHOLD_BYTES,
+    stopThresholdBytes: Long = 64L * 1024L * 1024L,
+    diskSpaceCheckIntervalMs: Long = RecordingDiskSpacePolicy.POLL_INTERVAL_MS,
+    onDiskSpaceWarning: (() -> Unit)? = null,
 ): LiveCapture = LiveCapture(
     dir = dir,
     request = request,
@@ -33,6 +38,11 @@ fun LiveCapture(
     backupRequestProvider = backupRequestProvider,
     onBackupFailover = onBackupFailover,
     onAdMarkersUpdated = onAdMarkersUpdated,
+    onTsChunk = onTsChunk,
+    warnThresholdBytes = warnThresholdBytes,
+    stopThresholdBytes = stopThresholdBytes,
+    diskSpaceCheckIntervalMs = diskSpaceCheckIntervalMs,
+    onDiskSpaceWarning = onDiskSpaceWarning,
 )
 
 private class AndroidCaptureMessageResolver(context: Context) : CaptureMessageResolver {

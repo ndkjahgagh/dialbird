@@ -312,6 +312,29 @@ class WindowsStorePlatformHost(
         startupCatalogStore.clear()
     }
 
+    override fun clearArtworkCache() {
+        runCatching {
+            File(paths.cacheDir, "image_cache").takeIf { it.exists() }?.deleteRecursively()
+        }
+    }
+
+    override fun measureStorageDirSizes(): StorePlatformHost.StorageDirSizes {
+        fun dirBytes(dir: File): Long = runCatching {
+            if (!dir.exists()) return@runCatching 0L
+            dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        }.getOrDefault(0L)
+        val walFile = File("${paths.databaseFile.absolutePath}-wal")
+        val walBytes = runCatching { if (walFile.isFile) walFile.length() else 0L }.getOrDefault(0L)
+        val usable = runCatching { paths.databaseFile.parentFile?.usableSpace ?: -1L }.getOrDefault(-1L)
+        return StorePlatformHost.StorageDirSizes(
+            walBytes = walBytes,
+            artworkCacheBytes = dirBytes(File(paths.cacheDir, "image_cache")),
+            offlineDownloadsBytes = dirBytes(paths.downloadsDir),
+            recordingsBytes = dirBytes(paths.recordingsDir),
+            usableDiskBytes = usable,
+        )
+    }
+
     /** D-40: feed sync outcomes into the feedback diagnostics ring buffer (parity with Android). */
     override fun recordSyncFeedbackEvent(completed: Boolean) {
         FeedbackEvents.record(

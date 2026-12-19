@@ -290,6 +290,12 @@ internal class AutoDvrDelegate(
                     val latest = ctx.ui.value
                     ControllerAccessPolicy.allowsDvrMutation(latest) && ctx.channelAllowedForState(ch, latest)
                 },
+                parentAllowsProgram = { _, prog ->
+                    com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(
+                        prog.contentRating,
+                        ctx.ui.value.effectiveParentRules,
+                    )
+                },
                 teamAliasesByQuery = teamAliases,
                 winningSourceByChannelId = winningSourceByChannelId,
                 scheduleWithTrimsFn = ctx.platform::scheduleAutoDvrRecording,

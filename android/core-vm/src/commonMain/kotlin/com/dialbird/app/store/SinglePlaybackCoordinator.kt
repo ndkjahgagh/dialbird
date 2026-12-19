@@ -412,10 +412,14 @@ internal class SinglePlaybackCoordinator(
             backend = slot.activeEngineBackend,
             bytesRead = store.playbackEngine.mediaBytesRead(slot.slotId, slot.prepGen),
         )
-        if ((outcome == StreamOutcome.PICTURE || outcome == StreamOutcome.AUDIO) && !slot.isMultiView && store.hostLifecycle.isHostForeground &&
-            liveHistory.confirm(singlePlayerTargetSeq, slot.channelId, activePlaybackOwnerProfileId, state.activeProfile.id)
-        ) {
-            recordConfirmedChannel(state.activeProfile.id, slot.channelId)
+        if ((outcome == StreamOutcome.PICTURE || outcome == StreamOutcome.AUDIO) && !slot.isMultiView && store.hostLifecycle.isHostForeground) {
+            if (liveWatchChannelId != slot.channelId || liveWatchStartedEpochSec <= 0L) {
+                liveWatchChannelId = slot.channelId
+                liveWatchStartedEpochSec = store.storePlatform.currentTimeMs() / 1000L
+            }
+            if (liveHistory.confirm(singlePlayerTargetSeq, slot.channelId, activePlaybackOwnerProfileId, state.activeProfile.id)) {
+                recordConfirmedChannel(state.activeProfile.id, slot.channelId)
+            }
         }
     }
 
@@ -1296,10 +1300,14 @@ internal class SinglePlaybackCoordinator(
         val nowSec = store.storePlatform.currentTimeMs() / 1000L
         val currentProgs = store.uiStateHolder.value.epgByChannelId[channel.channelId].orEmpty()
         val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(currentProgs, nowSec)
+        val effRulesForOpen = store.uiStateHolder.value.effectiveParentRules
+        if (nowProg != null && !com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(nowProg.contentRating, effRulesForOpen)) {
+            return store.selectSection(NavSection.SETTINGS)
+        }
         val displayTitle = store.catalogProjection.resolveDisplayChannelTitle(rawChannel, store.uiStateHolder.value)
         val canStartOver = rawChannel.hasCatchup && nowProg != null &&
             StreamUrlResolver.isCatchupAvailable(rawChannel, nowProg, nowSec) &&
-            !(store.uiStateHolder.value.effectiveParentRules.restricted && store.uiStateHolder.value.effectiveParentRules.lockReplays)
+            !(effRulesForOpen.restricted && effRulesForOpen.lockReplays)
 
         beginLocalTargetTransition(
             target = liveTarget,
@@ -1452,9 +1460,11 @@ internal class SinglePlaybackCoordinator(
             return store.showToast(store.str(VmStringKey.ERR_SOURCE_DISABLED))
         }
         val rawChannel = store.resolveAuthoritativeChannel(channel)
+        val catchupRules = store.uiStateHolder.value.effectiveParentRules
         if (!store.parentalSession.allowsChannelWithPrefs(rawChannel) ||
             !store.parentalSession.allowsChannelWithPrefs(channel) ||
-            store.uiStateHolder.value.effectiveParentRules.run { restricted && lockReplays }
+            catchupRules.run { restricted && lockReplays } ||
+            !com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(program.contentRating, catchupRules)
         ) return store.selectSection(NavSection.SETTINGS)
         val nowCatchupEpochSec = store.storePlatform.currentTimeMs() / 1000L
         val directAvailable = StreamUrlResolver.isCatchupAvailable(rawChannel, program, nowCatchupEpochSec)
@@ -1827,7 +1837,10 @@ internal class SinglePlaybackCoordinator(
             state.epgByChannelId[channel.channelId].orEmpty(),
             nowSec,
         ).first
-        if (cached != null && StreamUrlResolver.isCatchupAvailable(channel, cached, nowSec)) {
+        if (cached != null &&
+            StreamUrlResolver.isCatchupAvailable(channel, cached, nowSec) &&
+            com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(cached.contentRating, state.effectiveParentRules)
+        ) {
             openCatchupProgram(
                 channel = channel,
                 program = cached,
@@ -1850,7 +1863,10 @@ internal class SinglePlaybackCoordinator(
             }
             val now = store.storePlatform.currentTimeMs() / 1000L
             val currentProg = EpgSelectionPolicy.selectCurrentAndNext(programs, now).first
-            if (currentProg != null && StreamUrlResolver.isCatchupAvailable(channel, currentProg, now)) {
+            if (currentProg != null &&
+                StreamUrlResolver.isCatchupAvailable(channel, currentProg, now) &&
+                com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(currentProg.contentRating, store.uiStateHolder.value.effectiveParentRules)
+            ) {
                 openCatchupProgram(
                     channel = channel,
                     program = currentProg,
@@ -2454,6 +2470,9 @@ internal class SinglePlaybackCoordinator(
         val closedCleanly = snapBeforeClose.singlePlayer.errorMessage == null &&
             snapBeforeClose.singlePlayer.errorCode == PlaybackErrorCode.NONE
         val closingPosMs: Long? = if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs() else null
+        recordLiveHandoffIfEligible(snapBeforeClose, closedLiveChannel)
+        liveWatchChannelId = ""
+        liveWatchStartedEpochSec = 0L
         store.jellyfin.jellyfinBackgroundResumePosMs = PlaybackConstants.TIME_UNSET
         store.plexController.plexBackgroundResumePosMs = PlaybackConstants.TIME_UNSET
         persistActiveNonLiveProgress(includeJellyfin = isCasting)
@@ -2867,6 +2886,89 @@ internal class SinglePlaybackCoordinator(
             slot0.play()
             store.uiStateHolder.update { cur -> cur.copy(singlePlayer = cur.singlePlayer.copy(isPaused = false)) }
         }
+    }
+
+    internal var liveWatchChannelId: String = ""
+    internal var liveWatchStartedEpochSec: Long = 0L
+    private val liveHandoffStore = com.dialbird.app.data.config.LiveHandoffStore(store.prefs)
+
+    internal fun recordLiveHandoffIfEligible(state: MainUiState, liveChannel: ChannelEntity?) {
+        val ch = liveChannel ?: return
+        if (state.isProfileSelectionRequired) return
+        val profileId = state.activeProfile.id
+        if (profileId == ProfileController.LOCKED_PROFILE_ID) return
+        val effRules = state.effectiveParentRules
+        if (effRules.restricted && effRules.lockReplays) return
+        if (!store.parentalSession.allowsChannelWithPrefs(ch, state.parent, state.channelPrefs, state.activeProfile)) return
+        val startedSec = liveWatchStartedEpochSec
+        if (liveWatchChannelId != ch.channelId || startedSec <= 0L) return
+        val nowSec = store.storePlatform.currentTimeMs() / 1000L
+        val sp = state.singlePlayer
+        val progStart = sp.currentProgramStartSec
+        val progEnd = sp.currentProgramEndSec
+        val watchedSec = (nowSec - startedSec).coerceAtLeast(0L)
+        if (!com.dialbird.app.data.config.LiveHandoffPolicy.shouldRecord(
+                hasCatchup = ch.hasCatchup,
+                watchedSec = watchedSec,
+                programStartEpochSec = progStart,
+                programEndEpochSec = progEnd,
+                stoppedAtEpochSec = nowSec,
+            )
+        ) return
+        val resumeMs = ((nowSec - progStart) * 1_000L - getLiveBehindOffsetMs()).coerceAtLeast(0L)
+        liveHandoffStore.save(
+            com.dialbird.app.data.config.LiveHandoffBookmark(
+                profileId = profileId,
+                channelId = ch.channelId,
+                sourceId = ch.sourceId,
+                programTitle = sp.currentProgramTitle.ifBlank { ch.title },
+                programStartEpochSec = progStart,
+                programEndEpochSec = progEnd,
+                resumePositionMs = resumeMs,
+                savedAtEpochSec = nowSec,
+            ),
+        )
+    }
+
+    fun loadFreshLiveHandoff(): com.dialbird.app.data.config.LiveHandoffBookmark? {
+        val st = store.uiStateHolder.value
+        if (st.isProfileSelectionRequired) return null
+        val profileId = st.activeProfile.id
+        if (profileId == ProfileController.LOCKED_PROFILE_ID) return null
+        val effRules = st.effectiveParentRules
+        if (effRules.restricted && effRules.lockReplays) return null
+        val nowSec = store.storePlatform.currentTimeMs() / 1000L
+        val bookmark = liveHandoffStore.loadFresh(profileId, nowSec) ?: return null
+        val ch = store.catalogProjection.rawEnabledChannelsById[bookmark.channelId] ?: return null
+        if (!ch.hasCatchup || st.sources.none { it.enabled && it.id == ch.sourceId }) return null
+        if (!store.parentalSession.allowsChannelWithPrefs(ch, st.parent, st.channelPrefs, st.activeProfile)) return null
+        val prog = st.epgByChannelId[ch.channelId]?.firstOrNull { it.startEpochSec == bookmark.programStartEpochSec }
+        if (effRules.restricted && !com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(prog?.contentRating, effRules, failClosedUnrated = prog == null)) {
+            return null
+        }
+        return bookmark
+    }
+
+    fun resumeLiveHandoff(): Boolean {
+        val bookmark = loadFreshLiveHandoff() ?: return false
+        val st = store.uiStateHolder.value
+        val ch = store.catalogProjection.rawEnabledChannelsById[bookmark.channelId] ?: return false
+        val prog = st.epgByChannelId[ch.channelId]?.firstOrNull { it.startEpochSec == bookmark.programStartEpochSec }
+            ?: EpgProgramEntity(
+                sourceId = bookmark.sourceId,
+                tvgIdLower = ch.tvgIdLower,
+                startEpochSec = bookmark.programStartEpochSec,
+                endEpochSec = bookmark.programEndEpochSec,
+                title = bookmark.programTitle,
+            )
+        liveHandoffStore.clear(st.activeProfile.id)
+        openCatchupProgram(ch, prog, startOver = false, overrideStartPositionMs = bookmark.resumePositionMs)
+        return true
+    }
+
+    fun dismissLiveHandoff() {
+        val profileId = store.uiStateHolder.value.activeProfile.id
+        if (profileId.isNotBlank()) liveHandoffStore.clear(profileId)
     }
 
     fun getLiveBehindOffsetMs(): Long {
