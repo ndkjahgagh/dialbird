@@ -689,7 +689,7 @@
     <string name="settings_language_subtitle">Choisissez la langue de l’application ou utilisez celle de l’appareil.</string>
     <string name="settings_theme_mode">Mode de thème</string>
     <string name="settings_light_mode_start">Début du mode clair (%1$s)</string>
-    <string name="settings_light_mode_subtitle">Passe en Clair Clubhouse pour un visionnage en journée</string>
+    <string name="settings_light_mode_subtitle">Passe en Clair OLED pour un visionnage en journée</string>
     <string name="settings_oled_dark_start">Début du mode sombre OLED (%1$s)</string>
     <string name="settings_oled_dark_subtitle">Passe en Sombre OLED noir pur pour le soir et les pièces sombres</string>
     <string name="settings_step_minus_1h">-1h</string>
@@ -2318,4 +2318,17 @@
     <string name="user_sync_smb_path_required">Le chemin de synchronisation SMB est requis</string>
     <string name="settings_offline_max_storage_title">Limite de stockage des téléchargements hors ligne</string>
     <string name="settings_offline_max_storage_unlimited">Illimité</string>
+    <string name="guide_show_preview">Afficher l'aperçu</string>
+    <string name="guide_hide_preview">Masquer l'aperçu</string>
+    <string name="guide_tune_live">Regarder en direct</string>
+    <string name="guide_search_failed">Impossible de rechercher dans le guide. Vérifiez votre connexion et réessayez.</string>
+    <string name="plex_connect_code_prompt">Obtenez un code pour connecter Plex.</string>
+    <string name="plex_sign_in_pin_only_title">Connexion par PIN Plex</string>
+    <string name="recordings_delete_permanent_title">Supprimer définitivement ?</string>
+    <string name="recordings_delete_permanent_body">« %1$s » sera supprimé définitivement et ne pourra pas être récupéré.</string>
+    <string name="settings_theme_oled_light">Clair OLED</string>
+    <string name="settings_theme_oled_dark">Sombre OLED</string>
+    <string name="settings_schedule_start_time">Heure de début</string>
+    <string name="settings_schedule_end_time">Heure de fin</string>
+    <string name="settings_schedule_equal_time_hint">Les heures de début et de fin ne peuvent pas être identiques.</string>
 </resources>

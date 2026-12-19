@@ -81,33 +81,103 @@ struct DialbirdTheme {
 
     private static let fontStore = FontCacheStore()
 
+    var darkOverlayTheme: DialbirdTheme {
+        isDark ? self : DialbirdTheme(tokens: DialbirdPaletteTokens.shared.CinemaGlassDark, isTv: isTv)
+    }
+
+    static func darkOverlay(isTv: Bool) -> DialbirdTheme {
+        DialbirdTheme(tokens: DialbirdPaletteTokens.shared.CinemaGlassDark, isTv: isTv)
+    }
+
+    static func resolveIsDark(
+        mode: AppThemeMode,
+        systemScheme: ColorScheme,
+        lightStartMin: Int32,
+        darkStartMin: Int32,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> Bool {
+        switch mode {
+        case .light:
+            return false
+        case .darkOled:
+            return true
+        case .scheduled:
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = timeZone
+            let comps = cal.dateComponents([.hour, .minute], from: now)
+            let nowMin = Int32((comps.hour ?? 12) * 60 + (comps.minute ?? 0))
+            let lightStart = max(0, min(1439, lightStartMin))
+            let darkStart = max(0, min(1439, darkStartMin))
+            let isDaytime: Bool
+            if lightStart == darkStart {
+                isDaytime = false
+            } else if lightStart < darkStart {
+                isDaytime = nowMin >= lightStart && nowMin < darkStart
+            } else {
+                isDaytime = nowMin >= lightStart || nowMin < darkStart
+            }
+            return !isDaytime
+        default:
+            return systemScheme == .dark
+        }
+    }
+
+    static func adjustedScheduleMinute(candidate: Int, delta: Int, otherBoundary: Int) -> Int {
+        let normalized = ((candidate % 1440) + 1440) % 1440
+        let other = ((otherBoundary % 1440) + 1440) % 1440
+        if normalized != other {
+            return normalized
+        }
+        let nudge = delta >= 0 ? 30 : -30
+        return ((normalized + nudge) % 1440 + 1440) % 1440
+    }
+
+    static func nextScheduleBoundaryDate(
+        after now: Date,
+        timeZone: TimeZone,
+        lightStartMin: Int32,
+        darkStartMin: Int32
+    ) -> Date? {
+        let lightStart = max(0, min(1439, Int(lightStartMin)))
+        let darkStart = max(0, min(1439, Int(darkStartMin)))
+        guard lightStart != darkStart else { return nil }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        var candidates: [Date] = []
+        for minute in [lightStart, darkStart] {
+            var comps = DateComponents()
+            comps.hour = minute / 60
+            comps.minute = minute % 60
+            comps.second = 0
+            if let next = cal.nextDate(
+                after: now,
+                matching: comps,
+                matchingPolicy: .nextTimePreservingSmallerComponents
+            ) {
+                candidates.append(next)
+            }
+        }
+        return candidates.min()
+    }
+
     static func resolve(
         mode: AppThemeMode,
         systemScheme: ColorScheme,
         lightStartMin: Int32,
         darkStartMin: Int32,
-        isTv: Bool
+        isTv: Bool,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
     ) -> DialbirdTheme {
-        let resolvedDark: Bool
-        switch mode {
-        case .light:
-            resolvedDark = false
-        case .darkOled:
-            resolvedDark = true
-        case .scheduled:
-            let comps = Calendar.current.dateComponents([.hour, .minute], from: Date())
-            let nowMin = Int32((comps.hour ?? 12) * 60 + (comps.minute ?? 0))
-            let isDaytime: Bool
-            if lightStartMin <= darkStartMin {
-                isDaytime = nowMin >= lightStartMin && nowMin < darkStartMin
-            } else {
-                isDaytime = nowMin >= lightStartMin || nowMin < darkStartMin
-            }
-            resolvedDark = !isDaytime
-        default:
-            resolvedDark = (systemScheme == .dark)
-        }
-
+        let resolvedDark = resolveIsDark(
+            mode: mode,
+            systemScheme: systemScheme,
+            lightStartMin: lightStartMin,
+            darkStartMin: darkStartMin,
+            now: now,
+            timeZone: timeZone
+        )
         let palette = DialbirdPaletteTokens.shared
         let tokens: DialbirdPaletteTokenSet = resolvedDark ? palette.CinemaGlassDark : palette.CinemaGlassLight
         return DialbirdTheme(tokens: tokens, isTv: isTv)
@@ -163,10 +233,19 @@ private struct DialbirdThemeEnvironmentKey: EnvironmentKey {
     static let defaultValue = DialbirdTheme(tokens: DialbirdPaletteTokens.shared.CinemaGlassDark, isTv: false)
 }
 
+private struct DialbirdExpandedRailShowsStatusKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
     var dialbirdTheme: DialbirdTheme {
         get { self[DialbirdThemeEnvironmentKey.self] }
         set { self[DialbirdThemeEnvironmentKey.self] = newValue }
+    }
+
+    var dialbirdExpandedRailShowsStatus: Bool {
+        get { self[DialbirdExpandedRailShowsStatusKey.self] }
+        set { self[DialbirdExpandedRailShowsStatusKey.self] = newValue }
     }
 }
 
@@ -200,6 +279,7 @@ struct DialbirdFocusButtonStyle: ButtonStyle {
     private struct FocusButtonBody: View {
         @Environment(\.dialbirdTheme) private var theme
         @Environment(\.isFocused) private var isFocused
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
         let configuration: Configuration
         let cornerRadius: CGFloat
         let focusedScale: CGFloat
@@ -211,31 +291,45 @@ struct DialbirdFocusButtonStyle: ButtonStyle {
                 .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 .overlay {
                     if showFocusRing && isFocused {
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .strokeBorder(theme.focusRing, lineWidth: 3)
+                        ZStack {
+                            RoundedRectangle(cornerRadius: cornerRadius + 2, style: .continuous)
+                                .strokeBorder(theme.canvas, lineWidth: 2)
+                                .padding(-2)
+                            RoundedRectangle(cornerRadius: cornerRadius + 5, style: .continuous)
+                                .strokeBorder(theme.focusRing, lineWidth: 3)
+                                .padding(-5)
+                        }
+                        .allowsHitTesting(false)
                     }
                 }
-                .scaleEffect(configuration.isPressed ? 0.98 : (isFocused ? focusedScale : 1.0))
+                .scaleEffect(reduceMotion ? 1.0 : (configuration.isPressed ? 0.98 : (isFocused ? focusedScale : 1.0)))
                 .shadow(
-                    color: isFocused ? theme.focusRing.opacity(0.45) : .clear,
-                    radius: isFocused ? 12 : 0,
+                    color: (!reduceMotion && isFocused) ? theme.focusRing.opacity(0.45) : .clear,
+                    radius: (!reduceMotion && isFocused) ? 12 : 0,
                     x: 0,
-                    y: isFocused ? 4 : 0
+                    y: (!reduceMotion && isFocused) ? 4 : 0
                 )
-                .animation(.easeOut(duration: 0.14), value: isFocused)
-                .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isFocused)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: configuration.isPressed)
             #else
             configuration.label
                 .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 .overlay {
                     if showFocusRing && isFocused {
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .strokeBorder(theme.focusRing, lineWidth: 2)
+                        ZStack {
+                            RoundedRectangle(cornerRadius: cornerRadius + 2, style: .continuous)
+                                .strokeBorder(theme.canvas, lineWidth: 2)
+                                .padding(-2)
+                            RoundedRectangle(cornerRadius: cornerRadius + 4, style: .continuous)
+                                .strokeBorder(theme.focusRing, lineWidth: 2)
+                                .padding(-4)
+                        }
+                        .allowsHitTesting(false)
                     }
                 }
-                .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
+                .scaleEffect(reduceMotion ? 1.0 : (configuration.isPressed ? 0.98 : 1.0))
                 .opacity(configuration.isPressed ? 0.88 : 1.0)
-                .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: configuration.isPressed)
             #endif
         }
     }

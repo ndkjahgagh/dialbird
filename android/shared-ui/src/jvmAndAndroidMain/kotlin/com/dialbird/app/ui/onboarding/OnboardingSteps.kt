@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,9 +49,14 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -61,17 +67,18 @@ import com.dialbird.app.ui.DialbirdCheckGlyph
 import com.dialbird.app.ui.dialbirdIsCanceled
 import com.dialbird.app.ui.dialbirdRepeatCount
 import com.dialbird.app.ui.isConfirmKeyPress
+import com.dialbird.app.ui.theme.CinemaTokens
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdBorderSubtle
 import com.dialbird.app.ui.theme.DialbirdCardDivider
 import com.dialbird.app.ui.theme.DialbirdCardSurface
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
-import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.LocalDialbirdColors
+import com.dialbird.app.ui.theme.rememberMotionEnabled
 import com.dialbird.app.ui.vod.PlexQuickSignInCard
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
@@ -132,9 +139,9 @@ internal fun WelcomeStep(
                         Text(
                             stringResource(Res.string.onboarding_welcome_heading),
                             color = DialbirdWhite,
-                            fontSize = 21.sp,
-                            lineHeight = 26.sp,
-                            fontWeight = FontWeight.Bold,
+                            fontSize = 17.sp,
+                            lineHeight = 22.sp,
+                            fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -143,6 +150,7 @@ internal fun WelcomeStep(
                         color = DialbirdTextMuted,
                         fontSize = 14.sp,
                         lineHeight = 20.sp,
+                        style = TextStyle(lineBreak = LineBreak.Paragraph),
                     )
                     Text(
                         stringResource(Res.string.onboarding_welcome_body_2),
@@ -202,12 +210,20 @@ internal fun ModulesStep(
     firstFocus: FocusRequester,
     modules: EnabledAppModules,
     showValidationError: Boolean,
+    validationErrorSeq: Int = 0,
     onUpdateModules: (EnabledAppModules) -> Unit,
 ) {
+    val scrollState = rememberScrollState()
+    val motionEnabled = rememberMotionEnabled()
+    LaunchedEffect(showValidationError, validationErrorSeq) {
+        if (showValidationError) {
+            if (motionEnabled) scrollState.animateScrollTo(0) else scrollState.scrollTo(0)
+        }
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState()),
+            .verticalScroll(scrollState),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(
@@ -216,17 +232,19 @@ internal fun ModulesStep(
             fontSize = 13.sp,
         )
         if (showValidationError) {
+            val palette = LocalDialbirdColors.current
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(OnboardingChoiceTileShape)
-                    .background(DialbirdRose.copy(alpha = 0.16f))
-                    .border(1.dp, DialbirdRose, OnboardingChoiceTileShape)
+                    .background(palette.card)
+                    .border(CinemaTokens.BorderWidthSemantic, palette.error, OnboardingChoiceTileShape)
+                    .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Assertive }
                     .padding(horizontal = 12.dp, vertical = 10.dp),
             ) {
                 Text(
                     text = stringResource(Res.string.modules_at_least_one_required),
-                    color = DialbirdRose,
+                    color = palette.textPrimary,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                 )

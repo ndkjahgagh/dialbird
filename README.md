@@ -23,9 +23,9 @@
   </p>
   <p>
     <a href="#screenshots">Screenshots</a> ·
-    <a href="#downloads-v361">Downloads</a> ·
+    <a href="#downloads-v362">Downloads</a> ·
     <a href="#platform-parity">Platforms</a> ·
-    <a href="#key-features-v361">Features</a> ·
+    <a href="#key-features-v362">Features</a> ·
     <a href="#recording-auto-dvr-commercial-skip--whole-home-nas-library">DVR &amp; NAS</a> ·
     <a href="#build--release-output">Build from Source</a>
   </p>
@@ -61,24 +61,31 @@ All screenshots below were captured in **Built-In Demo Mode** (zero external acc
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/screenshots/tv-guide.png" alt="TV Guide with Live Preview" /><br />
-      <strong>TV Guide with Live Preview</strong><br />
-      <sub>Preview-in-Guide player card, category filters, date jump &amp; virtualized EPG timeline</sub>
+      <img src="docs/screenshots/tv-guide.png" alt="TV Guide with Live Preview (OLED Dark)" /><br />
+      <strong>TV Guide — OLED Dark</strong><br />
+      <sub>Preview-in-Guide card, dedicated playhead track, whole-row TV fit &amp; virtualized EPG</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/screenshots/tv-guide-compact.png" alt="Compact TV Guide Grid" /><br />
-      <strong>Compact TV Guide Grid</strong><br />
-      <sub>Dense 8-row timeline view with edge-to-edge D-pad &amp; keyboard navigation</sub>
+      <img src="docs/screenshots/tv-guide-light.png" alt="TV Guide with Live Preview (OLED Light)" /><br />
+      <strong>TV Guide — OLED Light</strong><br />
+      <sub>Cool mist <code>#E2E8EE</code> surface with scoped video overlays &amp; full WCAG AA readability</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/screenshots/library.png" alt="On-Demand Library — Plex, Jellyfin, Downloads" /><br />
-      <strong>On-Demand &amp; Library</strong><br />
-      <sub>Plex PIN/QR sign-in, Jellyfin &amp; SMB server setup, IPTV VOD &amp; offline downloads</sub>
+      <img src="docs/screenshots/tv-guide-compact.png" alt="Compact TV Guide Grid" /><br />
+      <strong>Compact TV Guide Grid</strong><br />
+      <sub>Dense timeline view with focused summary bar &amp; edge-to-edge D-pad navigation</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/screenshots/onboarding.png" alt="7-Language First-Run Onboarding & Demo Mode" /><br />
+      <img src="docs/screenshots/library.png" alt="On-Demand Library — Plex, Jellyfin, Downloads" /><br />
+      <strong>On-Demand &amp; Library</strong><br />
+      <sub>Themed Plex PIN/QR sign-in, Jellyfin &amp; SMB setup, IPTV VOD &amp; offline downloads</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="docs/screenshots/onboarding.png" alt="7-Language First-Run Onboarding & Demo Mode" width="50%" /><br />
       <strong>7-Language Onboarding &amp; Demo Mode</strong><br />
       <sub>Instant language switching (incl. Arabic RTL), guided DMA/sports setup &amp; one-tap demo</sub>
     </td>
@@ -87,23 +94,23 @@ All screenshots below were captured in **Built-In Demo Mode** (zero external acc
 
 ---
 
-## Downloads (`v3.6.1`)
+## Downloads (`v3.6.2`)
 
 Pre-built signed Android APKs and verified Windows & Linux Desktop packages are published on **[GitHub Releases](https://github.com/ndkjahgagh/dialbird/releases/latest)**:
 
 | Platform | Package | Notes / Quick Install |
 | :--- | :--- | :--- |
-| **Android TV / Google TV / Android (64-bit)** | [`dialbird-release-arm64-v8a.apk`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.1/dialbird-release-arm64-v8a.apk) | **Recommended** for modern phones, tablets, Nvidia Shield, Chromecast w/ Google TV & Android 10+ devices |
-| **Android TV / Fire TV (32-bit)** | [`dialbird-release-armeabi-v7a.apk`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.1/dialbird-release-armeabi-v7a.apk) | Smaller 32-bit ARM build for older TV sticks and set-top boxes |
-| **Android Universal** | [`dialbird-release.apk`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.1/dialbird-release.apk) | Combined `arm64-v8a` + `armeabi-v7a` APK if unsure of device ABI |
-| **Windows x64 (Portable)** | [`DialbirdDesktop-3.6.1-windows-x86_64-portable.zip`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.1/DialbirdDesktop-3.6.1-windows-x86_64-portable.zip) | **Recommended** for Windows 10/11 — extract anywhere and launch `DialbirdDesktop.exe` (includes bundled JDK 17 runtime, DVR agent & LGPL `libmpv-2.dll`) |
-| **Linux x64 (Debian / Ubuntu)** | [`dialbird-desktop_3.6.1-1_amd64.deb`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.1/dialbird-desktop_3.6.1-1_amd64.deb) | Ubuntu 22.04+ / Debian 12+ (`GLIBC <= 2.35`): `sudo apt install ./dialbird-desktop_3.6.1-1_amd64.deb` |
-| **Linux x64 (Fedora / RHEL / openSUSE)** | [`dialbird-desktop-3.6.1-1.x86_64.rpm`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.1/dialbird-desktop-3.6.1-1.x86_64.rpm) | `sudo dnf install ./dialbird-desktop-3.6.1-1.x86_64.rpm` |
-| **Linux x64 (Portable)** | [`DialbirdDesktop-3.6.1-linux-x86_64-portable.tar.gz`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.1/DialbirdDesktop-3.6.1-linux-x86_64-portable.tar.gz) | Extract & run `./DialbirdDesktop/bin/DialbirdDesktop` |
+| **Android TV / Google TV / Android (64-bit)** | [`dialbird-release-arm64-v8a.apk`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.2/dialbird-release-arm64-v8a.apk) | **Recommended** for modern phones, tablets, Nvidia Shield, Chromecast w/ Google TV & Android 10+ devices |
+| **Android TV / Fire TV (32-bit)** | [`dialbird-release-armeabi-v7a.apk`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.2/dialbird-release-armeabi-v7a.apk) | Smaller 32-bit ARM build for older TV sticks and set-top boxes |
+| **Android Universal** | [`dialbird-release.apk`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.2/dialbird-release.apk) | Combined `arm64-v8a` + `armeabi-v7a` APK if unsure of device ABI |
+| **Windows x64 (Portable)** | [`DialbirdDesktop-3.6.2-windows-x86_64-portable.zip`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.2/DialbirdDesktop-3.6.2-windows-x86_64-portable.zip) | **Recommended** for Windows 10/11 — extract anywhere and launch `DialbirdDesktop.exe` (includes bundled JDK 17 runtime, DVR agent & LGPL `libmpv-2.dll`) |
+| **Linux x64 (Debian / Ubuntu)** | [`dialbird-desktop_3.6.2-1_amd64.deb`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.2/dialbird-desktop_3.6.2-1_amd64.deb) | Ubuntu 22.04+ / Debian 12+ (`GLIBC <= 2.35`): `sudo apt install ./dialbird-desktop_3.6.2-1_amd64.deb` |
+| **Linux x64 (Fedora / RHEL / openSUSE)** | [`dialbird-desktop-3.6.2-1.x86_64.rpm`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.2/dialbird-desktop-3.6.2-1.x86_64.rpm) | `sudo dnf install ./dialbird-desktop-3.6.2-1.x86_64.rpm` |
+| **Linux x64 (Portable)** | [`DialbirdDesktop-3.6.2-linux-x86_64-portable.tar.gz`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.2/DialbirdDesktop-3.6.2-linux-x86_64-portable.tar.gz) | Extract & run `./DialbirdDesktop/bin/DialbirdDesktop` |
 | **macOS Desktop** | Source-only build (`:app-desktop`) | No pre-built macOS binary is currently distributed. Build on macOS with JDK 17 + an **LGPL-only** `libmpv`/`FFmpeg` prefix (`-Dgpl=false`, staged in `macos/.tools/mpv-lgpl` or passed via `-Pdialbird.mpv.dir=<dir>` / `DIALBIRD_MPV_DIR`), then run `./gradlew :app-desktop:packageDmg`. *(Stock Homebrew `mpv` links GPL FFmpeg/x264/x265 and is refused by Dialbird's LGPL preflight.)* |
 | **Apple (`iOS`, `iPadOS`, `tvOS`)** | Native SwiftUI (`apple/`) | Build via `xcodegen generate` in `apple/` or GitHub Actions TestFlight workflow (see [docs/APPLE_CLOUD_CI_SETUP.md](docs/APPLE_CLOUD_CI_SETUP.md)) |
 
-> **LGPL Corresponding Sources:** Companion LGPL source & relink archives (`DialbirdDesktop-3.6.1-windows-x86_64-lgpl-sources.zip` and `DialbirdDesktop-3.6.1-linux-x86_64-lgpl-sources.zip`) are published alongside every Windows and Linux binary release, with SHA-256 checksums listed in the [v3.6.1 release notes](https://github.com/ndkjahgagh/dialbird/releases/tag/v3.6.1). Android packages embed `ANDROID-NATIVE-INVENTORY.json` and `ANDROID-NATIVE-SOURCE-OFFER.txt` pinning `kunai974/libmpv-android-lgpl` (`aar-0.41.0-3`).
+> **LGPL Corresponding Sources:** Companion LGPL source & relink archives (`DialbirdDesktop-3.6.2-windows-x86_64-lgpl-sources.zip` and `DialbirdDesktop-3.6.2-linux-x86_64-lgpl-sources.zip`) are published alongside every Windows and Linux binary release, with SHA-256 checksums listed in the [v3.6.2 release notes](https://github.com/ndkjahgagh/dialbird/releases/tag/v3.6.2). Android packages embed `ANDROID-NATIVE-INVENTORY.json` and `ANDROID-NATIVE-SOURCE-OFFER.txt` pinning `kunai974/libmpv-android-lgpl` (`aar-0.41.0-3`).
 
 ---
 
@@ -121,7 +128,7 @@ Pre-built signed Android APKs and verified Windows & Linux Desktop packages are 
 
 ---
 
-## Key Features (`v3.6.1`)
+## Key Features (`v3.6.2`)
 
 - **100% Standalone Multi-Source Ingestion**
   - **M3U / M3U8** from a remote URL or local file, with **Extra XMLTV EPG** feeds.
@@ -194,7 +201,7 @@ Start a recording four ways: **Record** in the live player, schedule from the TV
 
 ## Build & Release Output
 
-Dialbird `v3.6.1` builds as `com.dialbird.app` with `versionCode = 361`, `minSdk = 29`, `targetSdk = 36`, and Room schema `v16` (Windows Desktop MSIX `3.6.1.0`, Linux/macOS Desktop `3.6.1`, Apple `3.6.1` / `361`).
+Dialbird `v3.6.2` builds as `com.dialbird.app` with `versionCode = 362`, `minSdk = 29`, `targetSdk = 36`, and Room schema `v16` (Windows Desktop MSIX `3.6.2.0`, Linux/macOS Desktop `3.6.2`, Apple `3.6.2` / `362`).
 
 - **Toolchain:** Checked-in Gradle wrapper (`8.11.1`, JDK 17), Python 3, Android SDK 36 + build-tools + cmdline-tools, and NDK `30.0.16248370`.
 - **Android Local Build:** [`android/build-local.ps1`](android/build-local.ps1) builds, tests, lints, R8-minifies, and verifies signed APKs/AAB locally on Windows.
@@ -209,9 +216,9 @@ Dialbird `v3.6.1` builds as `com.dialbird.app` with `versionCode = 361`, `minSdk
 | **Play Store App Bundle** | `dist/dialbird-release.aab` | Signed upload bundle for Google Play Console (with native debug symbols & all 7 locales) |
 | **Universal Release APK** | `dist/dialbird-release.apk` | Signed, 16 KiB page-aligned universal APK (`arm64-v8a` + `armeabi-v7a`) |
 | **Per-ABI Sideload APKs** | `dist/dialbird-release-arm64-v8a.apk`, `dist/dialbird-release-armeabi-v7a.apk` | Smaller signed single-ABI APKs |
-| **Windows Portable ZIP** | `windows/dist/DialbirdDesktop-3.6.1-windows-x86_64-portable.zip` | Self-contained unpack-and-run Windows x64 Desktop bundle |
+| **Windows Portable ZIP** | `windows/dist/DialbirdDesktop-3.6.2-windows-x86_64-portable.zip` | Self-contained unpack-and-run Windows x64 Desktop bundle |
 | **Windows MSIX** | `windows/dist/DialbirdDesktop.msix` | Store-ready / code-signable Windows MSIX installer |
-| **Linux Packages** | `dist/linux/dialbird-desktop_3.6.1-1_amd64.deb`, `.rpm`, `-portable.tar.gz` | Ubuntu 22.04+ / Debian, Fedora / RHEL, and portable Linux x64 packages |
+| **Linux Packages** | `dist/linux/dialbird-desktop_3.6.2-1_amd64.deb`, `.rpm`, `-portable.tar.gz` | Ubuntu 22.04+ / Debian, Fedora / RHEL, and portable Linux x64 packages |
 
 ---
 
@@ -224,7 +231,7 @@ Dialbird `v3.6.1` builds as `com.dialbird.app` with `versionCode = 361`, `minSdk
 
 - [LICENSE](LICENSE) — Apache License 2.0
 - [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) — Windows code signing & provenance policy (SignPath Foundation)
-- [CHANGELOG.md](CHANGELOG.md) — full version history & `v3.6.1` release notes
+- [CHANGELOG.md](CHANGELOG.md) — full version history & `v3.6.2` release notes
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module map and system architecture
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — local builds, signing, and verification steps
 - [docs/DISPATCHARR.md](docs/DISPATCHARR.md) — Dispatcharr setup and troubleshooting

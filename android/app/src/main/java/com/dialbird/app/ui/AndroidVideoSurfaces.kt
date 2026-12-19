@@ -1074,6 +1074,10 @@ class AndroidSavedRecordingPlayer(
             }
         }
 
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            publishState()
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
             publishState()
         }
@@ -1113,6 +1117,7 @@ class AndroidSavedRecordingPlayer(
             currentPositionMs = curPos,
             durationMs = curDur,
             partDurationsMs = partDurations,
+            playWhenReady = exoPlayer.playWhenReady,
         )
     }
 

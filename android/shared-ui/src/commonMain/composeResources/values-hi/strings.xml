@@ -689,7 +689,7 @@
     <string name="settings_language_subtitle">ऐप की भाषा चुनें या डिवाइस की भाषा इस्तेमाल करें।</string>
     <string name="settings_theme_mode">थीम मोड</string>
     <string name="settings_light_mode_start">लाइट मोड प्रारंभ (%1$s)</string>
-    <string name="settings_light_mode_subtitle">दिन में तेज़ रोशनी में देखने के लिए क्लबहाउस लाइट पर स्विच करें</string>
+    <string name="settings_light_mode_subtitle">दिन में तेज़ रोशनी में देखने के लिए OLED लाइट पर स्विच करें</string>
     <string name="settings_oled_dark_start">OLED डार्क प्रारंभ (%1$s)</string>
     <string name="settings_oled_dark_subtitle">शाम और कम रोशनी में देखने के लिए ट्रू-ब्लैक OLED डार्क पर स्विच करें</string>
     <string name="settings_step_minus_1h">-1 घंटा</string>
@@ -2318,4 +2318,17 @@
     <string name="user_sync_smb_path_required">SMB सिंक पथ आवश्यक है</string>
     <string name="settings_offline_max_storage_title">ऑफ़लाइन डाउनलोड संग्रहण सीमा</string>
     <string name="settings_offline_max_storage_unlimited">असीमित</string>
+    <string name="guide_show_preview">पूर्वावलोकन दिखाएँ</string>
+    <string name="guide_hide_preview">पूर्वावलोकन छिपाएँ</string>
+    <string name="guide_tune_live">लाइव ट्यून करें</string>
+    <string name="guide_search_failed">गाइड में खोज नहीं हो सकी। अपना कनेक्शन जाँचें और फिर कोशिश करें।</string>
+    <string name="plex_connect_code_prompt">Plex कनेक्ट करने के लिए कोड प्राप्त करें।</string>
+    <string name="plex_sign_in_pin_only_title">Plex PIN से कनेक्ट करें</string>
+    <string name="recordings_delete_permanent_title">स्थायी रूप से हटाएँ?</string>
+    <string name="recordings_delete_permanent_body">"%1$s" स्थायी रूप से हटा दिया जाएगा और इसे वापस नहीं लाया जा सकता।</string>
+    <string name="settings_theme_oled_light">OLED लाइट</string>
+    <string name="settings_theme_oled_dark">OLED डार्क</string>
+    <string name="settings_schedule_start_time">प्रारंभ समय</string>
+    <string name="settings_schedule_end_time">समाप्ति समय</string>
+    <string name="settings_schedule_equal_time_hint">प्रारंभ और समाप्ति समय एक समान नहीं हो सकते।</string>
 </resources>

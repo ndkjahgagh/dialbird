@@ -129,6 +129,9 @@ object DialbirdNavPolicy {
         }
     }
 
+    fun headerTabSectionsFor(sections: List<NavSection>): List<NavSection> =
+        sections.filter { it != NavSection.SETTINGS }
+
     fun tvRailLabelRes(section: NavSection, modules: EnabledAppModules): StringResource = when (section) {
         NavSection.TV_GUIDE -> Res.string.nav_guide_short
         NavSection.VOD_LIBRARY -> if (usePlexLabelForVod(modules)) Res.string.plex_label else Res.string.nav_movies_shows

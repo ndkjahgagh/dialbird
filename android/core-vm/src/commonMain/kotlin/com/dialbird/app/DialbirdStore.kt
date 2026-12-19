@@ -794,6 +794,7 @@ class DialbirdStore(
     fun handleDeepLinkChannel(channelId: String) = deepLinks.handleDeepLinkChannel(channelId)
     fun handleDeepLinkReplay(replayId: String) = deepLinks.handleDeepLinkReplay(replayId)
     fun handleDeepLinkRecording(recordingId: String) = deepLinks.handleDeepLinkRecording(recordingId)
+    fun openRecording(recordingId: String) = deepLinks.openRecording(recordingId)
     fun handleDeepLinkCatchup(channelId: String, startEpochSec: Long) = deepLinks.handleDeepLinkCatchup(channelId, startEpochSec)
     fun openPlexDeepLink(serverMachineId: String, ratingKey: String) = deepLinks.openPlexDeepLink(serverMachineId, ratingKey)
     fun handleDeepLinkOfflineVod(downloadId: String) = deepLinks.handleDeepLinkOfflineVod(downloadId)

@@ -23,10 +23,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -47,9 +50,13 @@ import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.recording.Recording
 import com.dialbird.app.sports.EpgSelectionPolicy
+import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
+import com.dialbird.app.ui.theme.CinemaTokens
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.LocalTopNavigation
@@ -76,9 +83,14 @@ internal data class HomeTile(
     val plex: PlexMediaItem? = null,
     val jellyfin: JellyfinItem? = null,
     val channel: ChannelEntity? = null,
+    val recording: Recording? = null,
     val details: (() -> Unit)? = null,
     val activate: () -> Unit,
 )
+
+/** Home recording cards only surface items that can open directly by ID without falling back to the full list. */
+internal fun isDirectlyOpenableHomeRecording(rec: Recording): Boolean =
+    rec.status == Recording.COMPLETE || rec.status == Recording.PARTIAL
 
 internal data class HomeFeed(
     val hero: HomeTile?,
@@ -179,9 +191,15 @@ internal fun LazyListScope.reimaginedHomeItems(
     onEntryAttachedChanged: (Boolean) -> Unit = {},
 ) {
     val recordings = if (state.enabledModules.effectiveDvr) {
-        state.recordings.filterNot { it.id in state.trashedRecordingIds }.take(8).map {
-            HomeTile("rec:${it.id}", it.title, it.channelTitle) { store.selectSection(NavSection.RECORDINGS) }
-        }
+        state.recordings
+            .filterNot { it.id in state.trashedRecordingIds }
+            .filter(::isDirectlyOpenableHomeRecording)
+            .take(8)
+            .map { rec ->
+                HomeTile("rec:${rec.id}", rec.title, rec.channelTitle, recording = rec) {
+                    store.openRecording(rec.id)
+                }
+            }
     } else emptyList()
     var first = true
     feed.hero?.let { hero ->
@@ -298,6 +316,38 @@ internal fun LazyListScope.reimaginedHomeItems(
     row("recordings", Res.string.home_recordings_heading, recordings, Res.string.nav_recordings) { store.selectSection(NavSection.RECORDINGS) }
 }
 
+private fun HomeTile.resolveArtworkUrlAndCache(
+    state: MainUiState,
+    program: EpgProgramEntity?,
+    jfLoader: ImageLoader?,
+    w: Int,
+    h: Int,
+): Pair<String, String?> = when {
+    plex != null -> {
+        val path = plex.art.ifBlank { plex.grandparentArt }.ifBlank { plex.thumb }
+        PlexClient.buildImageUrl(state.plex.activeBaseUrl, path, "", w, h) to
+            PlexOwnership.artwork(state.plex, plex, path, "home:${w}x$h")
+    }
+    jellyfin != null && jfLoader != null -> {
+        val server = state.jellyfin.serverUrl
+        val art = if (jellyfin.backdropImageTag.isNotBlank()) {
+            JellyfinClient.buildItemImageUrl(
+                serverUrl = server, itemId = jellyfin.id, imageType = "Backdrop",
+                tag = jellyfin.backdropImageTag, maxWidth = w,
+            )
+        } else jellyfinWatchlistPosterUrl(server, jellyfin)
+        art to "jf4:home:${server.hashCode()}:${state.jellyfin.username.hashCode()}:${state.jellyfin.sessionRevision}:${art.hashCode()}:$w"
+    }
+    else -> program?.iconUrl?.takeIf {
+        it.isNotBlank() && '@' !in it.substringBefore('?') && StreamUrlResolver.isSafeHttpUrl(it)
+    }.orEmpty() to null
+}
+
+private fun HomeTile.hasHeroVisual(state: MainUiState, program: EpgProgramEntity?, jfLoader: ImageLoader?): Boolean {
+    if (channel != null) return true
+    return resolveArtworkUrlAndCache(state, program, jfLoader, 320, 180).first.isNotBlank()
+}
+
 @Composable
 private fun HomeTile.program(state: MainUiState, now: State<Long>): EpgProgramEntity? {
     val programs = channel?.let { state.epgByChannelId[it.channelId] } ?: return null
@@ -314,6 +364,7 @@ private fun HomeTile.artwork(
     hero: Boolean,
     targetWidthDp: Dp,
     modifier: Modifier,
+    protectBottomEdge: Boolean = false,
 ) {
     // P29: Bucket decode/transcode size to measured card/hero width (64-px steps) to cut bitmap memory on TV boxes.
     val w = with(LocalDensity.current) {
@@ -324,26 +375,7 @@ private fun HomeTile.artwork(
         state.plex.artworkProfileId, state.plex.activeHomeUserUuid, state.plex.sessionRevision, state.plex.serverMachineId,
         state.jellyfin.serverUrl, state.jellyfin.sessionRevision, state.jellyfin.username, hero, w, h,
     ) {
-        when {
-            plex != null -> {
-                val path = plex.art.ifBlank { plex.grandparentArt }.ifBlank { plex.thumb }
-                PlexClient.buildImageUrl(state.plex.activeBaseUrl, path, "", w, h) to
-                    PlexOwnership.artwork(state.plex, plex, path, "home:${w}x$h")
-            }
-            jellyfin != null && jfLoader != null -> {
-                val server = state.jellyfin.serverUrl
-                val art = if (jellyfin.backdropImageTag.isNotBlank()) {
-                    JellyfinClient.buildItemImageUrl(
-                        serverUrl = server, itemId = jellyfin.id, imageType = "Backdrop",
-                        tag = jellyfin.backdropImageTag, maxWidth = w,
-                    )
-                } else jellyfinWatchlistPosterUrl(server, jellyfin)
-                art to "jf4:home:${server.hashCode()}:${state.jellyfin.username.hashCode()}:${state.jellyfin.sessionRevision}:${art.hashCode()}:$w"
-            }
-            else -> program?.iconUrl?.takeIf {
-                it.isNotBlank() && '@' !in it.substringBefore('?') && StreamUrlResolver.isSafeHttpUrl(it)
-            }.orEmpty() to null
-        }
+        resolveArtworkUrlAndCache(state, program, jfLoader, w, h)
     }
     Box(modifier.clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
         if (url.isNotBlank()) {
@@ -351,7 +383,9 @@ private fun HomeTile.artwork(
                 title, url, if (jellyfin != null) jfLoader else loader, w, h, cache, Modifier.fillMaxSize(),
             )
         } else if (channel != null) {
-            ChannelBadgeOrLogo(channel, size = if (hero) 96.dp else 50.dp)
+            Box(Modifier.padding(bottom = if (protectBottomEdge) 8.dp else 0.dp)) {
+                ChannelBadgeOrLogo(channel, size = if (hero) 96.dp else 50.dp)
+            }
         } else if (!hero) {
             Text(title.take(1), color = LocalDialbirdColors.current.textMuted, fontSize = 32.sp, fontWeight = FontWeight.Bold)
         }
@@ -392,37 +426,43 @@ private fun HomeFeature(
         tile.position > 0 -> Res.string.common_resume
         else -> Res.string.common_play
     })
+    val hasHeroVisual = remember(tile, state.plex, state.jellyfin, program?.iconUrl, jfLoader) {
+        tile.hasHeroVisual(state, program, jfLoader)
+    }
     BoxWithConstraints(Modifier.fillMaxWidth().background(palette.canvas), contentAlignment = Alignment.CenterStart) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val compact = maxWidth.value < 700 * scale
         val inset = (maxWidth * .028f - 16.dp).coerceIn(5.dp, 46.dp)
-        val artHeight = if (compact) (maxWidth * .47f).coerceAtMost(265.dp) else 0.dp
+        val artHeight = if (compact && hasHeroVisual) (maxWidth * .47f).coerceAtMost(265.dp) else 0.dp
         val tv = state.isTvDevice
         val minHeight = when {
-            compact -> 0.dp
+            compact || !hasHeroVisual -> 0.dp
             tv -> (maxWidth * .242f).coerceIn(196.dp, 465.dp)
             else -> (maxWidth * .29f).coerceIn(245.dp, 508.dp)
         }
         val typeSize = (maxWidth.value * if (tv) .049f else .055f).coerceIn(32f, 92f)
         val synopsisSize = (maxWidth.value * .014f).coerceIn(15f, 23f).sp
         val scrim = listOf(palette.canvas, palette.canvas.copy(alpha = .95f), palette.canvas.copy(alpha = .76f), Color.Transparent, Color.Transparent)
-        val media = if (compact) Modifier.fillMaxWidth().height(artHeight).align(Alignment.TopCenter)
-            else Modifier.matchParentSize()
-        val heroArtWidthDp = (if (compact) maxWidth else maxWidth * .66f).coerceAtLeast(128.dp)
-        Box(media) {
-            tile.artwork(
-                state, program, loader, jfLoader, true,
-                targetWidthDp = heroArtWidthDp,
-                modifier = Modifier.align(Alignment.CenterEnd)
-                    .fillMaxHeight().fillMaxWidth(if (compact) 1f else .66f).background(palette.card),
-            )
-            if (!compact) Box(Modifier.matchParentSize().background(Brush.horizontalGradient(if (rtl) scrim.reversed() else scrim)))
-            Box(Modifier.matchParentSize().background(Brush.verticalGradient(
-                0f to Color.Transparent, .65f to Color.Transparent, 1f to palette.canvas,
-            )))
+        if (hasHeroVisual) {
+            val media = if (compact) Modifier.fillMaxWidth().height(artHeight).align(Alignment.TopCenter)
+                else Modifier.matchParentSize()
+            val heroArtWidthDp = (if (compact) maxWidth else maxWidth * .66f).coerceAtLeast(128.dp)
+            Box(media) {
+                tile.artwork(
+                    state, program, loader, jfLoader, true,
+                    targetWidthDp = heroArtWidthDp,
+                    modifier = Modifier.align(Alignment.CenterEnd)
+                        .fillMaxHeight().fillMaxWidth(if (compact) 1f else .66f).background(palette.card),
+                    protectBottomEdge = tile.channel != null,
+                )
+                if (!compact) Box(Modifier.matchParentSize().background(Brush.horizontalGradient(if (rtl) scrim.reversed() else scrim)))
+                Box(Modifier.matchParentSize().background(Brush.verticalGradient(
+                    0f to Color.Transparent, .65f to Color.Transparent, 1f to palette.canvas,
+                )))
+            }
         }
         Column(
-            Modifier.fillMaxWidth(if (compact) 1f else .51f).heightIn(min = minHeight)
+            Modifier.fillMaxWidth(if (compact || !hasHeroVisual) 1f else .51f).heightIn(min = minHeight)
                 .padding(start = inset, top = artHeight + if (compact) 0.dp else 16.dp, end = inset, bottom = 14.dp),
             verticalArrangement = Arrangement.spacedBy(if (tv) 5.dp else 8.dp, Alignment.CenterVertically),
         ) {
@@ -478,7 +518,7 @@ private fun HomeFeature(
 private fun HomeButton(text: String, primary: Boolean, modifier: Modifier, onClick: () -> Unit) {
     val palette = LocalDialbirdColors.current
     val isDark = palette.isDark
-    val shape = RoundedCornerShape(10.dp)
+    val shape = RoundedCornerShape(CinemaTokens.RadiusControl)
     val innerShape = RoundedCornerShape(7.dp)
     var focused by remember { mutableStateOf(false) }
     val ink = if (primary) palette.onAccent else palette.textPrimary
@@ -486,7 +526,7 @@ private fun HomeButton(text: String, primary: Boolean, modifier: Modifier, onCli
     // VP1-04: Never draw a detached outer focus ring on unfocused buttons (prevents dual-focus illusion).
     Row(
         modifier.heightIn(min = 48.dp).onFocusChanged { focused = it.isFocused }
-            .border(if (focused) 3.dp else 1.dp, if (focused) palette.focusRing else Color.Transparent, shape).padding(4.dp)
+            .border(if (focused) CinemaTokens.FocusWidthHero else CinemaTokens.BorderWidthHairline, if (focused) palette.focusRing else Color.Transparent, shape).padding(CinemaTokens.FocusGapHome)
             .clip(innerShape)
             .background(if (primary) palette.accent else palette.card)
             .then(
@@ -533,47 +573,69 @@ private fun HomeMediaCard(
     val duration = if (program != null) program.endEpochSec - program.startEpochSec else tile.duration
     val offset = if (program != null) now.value - program.startEpochSec else tile.position
     val progress = if (duration > 0) (offset.toFloat() / duration).coerceIn(0f, 1f) else 0f
+    val hasProgress = progress > 0f && progress < 1f
+    val minutesLeftText = if (hasProgress) {
+        val unit = if (program != null) 60L else 60_000L
+        val minutes = (1L + (duration - offset - 1L) / unit).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        stringResource(Res.string.library_minutes_left, minutes)
+    } else null
     val title = program?.title?.takeIf { it.isNotBlank() } ?: tile.title
     val source = when {
+        tile.recording != null -> stringResource(DialbirdStringMappers.recordingStatusLabelRes(tile.recording))
         tile.plex != null -> stringResource(Res.string.plex_label)
         tile.jellyfin != null -> stringResource(Res.string.jellyfin_label)
         tile.channel != null -> if (tile.title != title) tile.title else stringResource(Res.string.bucket_live_tv)
         else -> ""
     }
-    val subtitle = listOf(source, tile.subtitle).filter(String::isNotBlank).joinToString(" · ")
+    val subtitle = listOfNotNull(source, tile.subtitle, minutesLeftText)
+        .filter(String::isNotBlank)
+        .joinToString(" · ")
     val isDark = palette.isDark
-    val cardShape = RoundedCornerShape(9.dp)
+    val cardShape = RoundedCornerShape(CinemaTokens.RadiusHeaderTab)
     Column(
         modifier.width(width).onFocusChanged { focused = it.isFocused }
+            .semantics {
+                if (hasProgress) {
+                    progressBarRangeInfo = ProgressBarRangeInfo(progress, 0f..1f)
+                    if (minutesLeftText != null) stateDescription = minutesLeftText
+                }
+            }
             .clickable(role = Role.Button, onClick = tile.activate),
         verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         // VP1-04: Transparent unfocused outer moat + crisp inner card border in Light mode.
         Box(
             Modifier.fillMaxWidth().aspectRatio(16f / 9f)
-                .border(if (focused) 3.dp else 1.dp, if (focused) palette.focusRing else Color.Transparent, RoundedCornerShape(12.dp))
-                .padding(4.dp)
+                .border(if (focused) CinemaTokens.FocusWidthHero else CinemaTokens.BorderWidthHairline, if (focused) palette.focusRing else Color.Transparent, RoundedCornerShape(CinemaTokens.RadiusCard))
+                .padding(CinemaTokens.FocusGapHome)
                 .clip(cardShape)
                 .background(palette.card)
-                .then(if (!isDark) Modifier.border(1.dp, palette.cardDivider, cardShape) else Modifier),
+                .then(if (!isDark) Modifier.border(CinemaTokens.BorderWidthHairline, palette.cardDivider, cardShape) else Modifier),
         ) {
             tile.artwork(
                 state, program, loader, jfLoader, false,
                 targetWidthDp = (width - 8.dp).coerceAtLeast(64.dp),
                 modifier = Modifier.matchParentSize(),
+                protectBottomEdge = hasProgress && tile.channel != null,
             )
-            if (progress > 0f && progress < 1f) {
-                val unit = if (program != null) 60L else 60_000L
-                val minutes = (1L + (duration - offset - 1L) / unit).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                Text(
-                    stringResource(Res.string.library_minutes_left, minutes),
-                    Modifier.align(Alignment.BottomEnd).padding(7.dp)
-                        .background(Color.Black.copy(alpha = .78f), RoundedCornerShape(5.dp))
-                        .padding(horizontal = 6.dp, vertical = 3.dp),
-                    color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp,
-                )
-                Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(4.dp).background(Color.Black.copy(alpha = .58f))) {
-                    Box(Modifier.fillMaxHeight().fillMaxWidth(progress).background(if (isDark) palette.accent else palette.focusRing))
+            // H02 / H04: Fixed dark track + overlay teal in both modes (10.43:1+ on dark art plate),
+            // LTR direction matching VOD progress bars, and minutes-left shown once in the subtitle instead of over the logo.
+            if (hasProgress) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .background(CinemaGlassDarkPalette.overlayCard),
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(progress)
+                                .background(CinemaGlassDarkPalette.accent),
+                        )
+                    }
                 }
             }
         }

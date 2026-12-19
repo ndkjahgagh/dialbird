@@ -460,9 +460,9 @@ class WindowsSavedRecordingPlayer(
         override fun onPlaybackStatusChanged(slotId: Int, status: SlotPlaybackStatus) {
             if (slotId != SAVED_SLOT_ID || released.get()) return
             when (status) {
-                SlotPlaybackStatus.BUFFERING -> _state.update { it.copy(isBuffering = true, hasError = false) }
+                SlotPlaybackStatus.BUFFERING -> _state.update { it.copy(isBuffering = true, playWhenReady = wantPlay, hasError = false) }
                 SlotPlaybackStatus.READY -> {
-                    _state.update { it.copy(isBuffering = false, isPlaying = wantPlay, isEnded = false, hasError = false) }
+                    _state.update { it.copy(isBuffering = false, isPlaying = wantPlay, playWhenReady = wantPlay, isEnded = false, hasError = false) }
                 }
                 SlotPlaybackStatus.ENDED -> {
                     val isOpening = synchronized(jobLock) { openJob?.isActive == true }
@@ -470,14 +470,14 @@ class WindowsSavedRecordingPlayer(
                         handlePartEnded()
                     }
                 }
-                SlotPlaybackStatus.ERROR -> _state.update { it.copy(isPlaying = false, isBuffering = false, hasError = true) }
+                SlotPlaybackStatus.ERROR -> _state.update { it.copy(isPlaying = false, playWhenReady = false, isBuffering = false, hasError = true) }
                 SlotPlaybackStatus.IDLE -> Unit
             }
         }
 
         override fun onSlotError(slotId: Int, event: SlotErrorEvent) {
             if (slotId != SAVED_SLOT_ID) return
-            _state.update { it.copy(isPlaying = false, isBuffering = false, hasError = true) }
+            _state.update { it.copy(isPlaying = false, playWhenReady = false, isBuffering = false, hasError = true) }
         }
     }
 
@@ -574,6 +574,7 @@ class WindowsSavedRecordingPlayer(
             wantPlay = true
             currentPartIdx to (pendingSeekMs ?: 0L)
         }
+        _state.update { it.copy(playWhenReady = true, isEnded = false, hasError = false) }
         openPart(partIdx, startPos, autoPlay = true)
     }
 
@@ -594,13 +595,13 @@ class WindowsSavedRecordingPlayer(
         } else {
             slot.play()
         }
-        _state.update { it.copy(isPlaying = true, isEnded = false) }
+        _state.update { it.copy(isPlaying = true, playWhenReady = true, isEnded = false) }
     }
 
     override fun pause() {
         wantPlay = false
         slot.pause()
-        _state.update { it.copy(isPlaying = false) }
+        _state.update { it.copy(isPlaying = false, playWhenReady = false) }
     }
 
     override fun setPlayWhenReady(playWhenReady: Boolean) {
@@ -610,7 +611,7 @@ class WindowsSavedRecordingPlayer(
         }
         wantPlay = false
         slot.setPlayWhenReady(false)
-        _state.update { it.copy(isPlaying = false) }
+        _state.update { it.copy(isPlaying = false, playWhenReady = false) }
     }
 
     override fun seekTo(partIndex: Int, positionMs: Long) {
@@ -730,6 +731,7 @@ class WindowsSavedRecordingPlayer(
                 _state.update {
                     it.copy(
                         isPlaying = false,
+                        playWhenReady = false,
                         isBuffering = false,
                         isEnded = false,
                         hasError = true,
@@ -755,14 +757,14 @@ class WindowsSavedRecordingPlayer(
                 if (!isGrowingProvider()) {
                     val stillCurrent = synchronized(jobLock) { !released.get() && openSeq == expectedSeq }
                     if (stillCurrent) {
-                        _state.update { it.copy(isPlaying = false, isBuffering = false, isEnded = true) }
+                        _state.update { it.copy(isPlaying = false, playWhenReady = false, isBuffering = false, isEnded = true) }
                     }
                     return@launch
                 }
                 // Baseline byte measurement executes strictly on Dispatchers.IO, never the event thread.
                 val baselineBytes = measurePartBytes(currentUri)
                 val waitStartedAtMs = System.nanoTime() / 1_000_000L
-                _state.update { it.copy(isBuffering = true, isEnded = false) }
+                _state.update { it.copy(isBuffering = true, playWhenReady = wantPlay, isEnded = false) }
                 var pollAttempt = 0
                 // M06: wait with bounded backoff for as long as the recording is actively growing
                 // instead of prematurely finalizing after 20x500ms (10s) during a transient NAS pause.
@@ -819,7 +821,7 @@ class WindowsSavedRecordingPlayer(
                         }
                         val stillCurrent = synchronized(jobLock) { !released.get() && openSeq == expectedSeq }
                         if (stillCurrent) {
-                            _state.update { it.copy(isPlaying = false, isBuffering = false, isEnded = true) }
+                            _state.update { it.copy(isPlaying = false, playWhenReady = false, isBuffering = false, isEnded = true) }
                         }
                         return@launch
                     }
@@ -847,6 +849,7 @@ class WindowsSavedRecordingPlayer(
         currentPartIdx = partIndex
         pendingSeekMs = startPosMs.takeIf { it > 0L }
         wantPlay = autoPlay
+        _state.update { it.copy(playWhenReady = autoPlay) }
         openJob = scope.launch {
             // Wait for any cancelled prior openPart to unwind so rapid seeks/appends never overlap slot.open().
             previousOpenJob?.join()

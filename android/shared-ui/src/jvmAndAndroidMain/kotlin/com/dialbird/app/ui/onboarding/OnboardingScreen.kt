@@ -35,7 +35,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -43,7 +42,6 @@ import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.db.SourceType
-import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.ui.PlatformBackHandler
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
@@ -61,6 +59,7 @@ import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.SystemTimeZoneRevision
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
+import com.dialbird.app.ui.theme.rememberDialbirdDisplayFontFamily
 import com.dialbird.app.ui.theme.resolveDisplayTimeZone
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.launch
@@ -115,6 +114,7 @@ fun OnboardingScreen(
         )
     }
     var modulesValidationError by remember { mutableStateOf(false) }
+    var modulesValidationSeq by remember { mutableIntStateOf(0) }
     val steps = remember(draftModules) { resolveOnboardingSteps(draftModules) }
 
     // UI-P1-17: Persist onboarding step across Activity recreation / process death.
@@ -170,7 +170,7 @@ fun OnboardingScreen(
         val safeX = if (state.isTvDevice) maxWidth * 0.05f else 14.dp
         val safeY = if (state.isTvDevice) maxHeight * 0.05f else if (shortWindow) 2.dp else 12.dp
         val activeLocale = rememberActiveDialbirdLocale()
-        val displayTitleFont = if (DialbirdLocales.needsSystemFont(activeLocale)) FontFamily.Default else FontFamily.Serif
+        val displayTitleFont = rememberDialbirdDisplayFontFamily(activeLocale)
 
         Column(
             modifier = Modifier
@@ -257,6 +257,7 @@ fun OnboardingScreen(
                         firstFocus = stepContentFocus,
                         modules = draftModules,
                         showValidationError = modulesValidationError,
+                        validationErrorSeq = modulesValidationSeq,
                         onUpdateModules = { updated ->
                             draftModules = updated
                             if (updated.iptvLive || updated.hasAnyVod) {
@@ -350,14 +351,19 @@ fun OnboardingScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (safeStepIndex > 0) {
-                    DialbirdActionPill(stringResource(Res.string.common_back), selected = false, maxLines = 1) {
+                    DialbirdActionPill(
+                        stringResource(Res.string.common_back),
+                        selected = false,
+                        modifier = Modifier.weight(1f, fill = false).padding(end = 8.dp),
+                        maxLines = 2,
+                    ) {
                         step = safeStepIndex - 1
                     }
                 } else if (canDemo) {
                     DialbirdActionPill(
                         stringResource(Res.string.demo_try),
-                        modifier = Modifier.weight(1f, fill = false),
-                        maxLines = 1,
+                        modifier = Modifier.weight(1f, fill = false).padding(end = 8.dp),
+                        maxLines = 2,
                     ) { showDemo = true }
                 } else {
                     Spacer(Modifier.width(8.dp))
@@ -372,12 +378,14 @@ fun OnboardingScreen(
                     label = nextLabel,
                     selected = true,
                     accentTint = DialbirdGold,
-                    maxLines = 1,
+                    modifier = Modifier.weight(1f, fill = false),
+                    maxLines = 2,
                     focusRequester = primaryFocus,
                 ) {
                     if (currentStepKind == OnboardingStepKind.MODULES) {
                         if (!draftModules.iptvLive && !draftModules.hasAnyVod) {
                             modulesValidationError = true
+                            modulesValidationSeq++
                             return@DialbirdActionPill
                         }
                         viewModel.setEnabledAppModules(draftModules)

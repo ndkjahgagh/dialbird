@@ -71,6 +71,8 @@ import java.util.Locale
 import java.util.TimeZone
 
 // Semantic theme accessors backed by LocalDialbirdColors (Cinema Glass Dark / Cinema Glass Light).
+// Legacy aliases (DialbirdWhite -> textPrimary, DialbirdGold -> accent, ClubhouseFocus -> focusRing,
+// DialbirdRose -> error, DialbirdInk -> onAccent) remain available for incremental Wave 2 migration.
 val DialbirdObsidian: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.canvas
 val DialbirdSurfaceDrawer: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.drawer
 val DialbirdDrawerBlack: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.drawer
@@ -98,35 +100,45 @@ val DialbirdShapeTag = RoundedCornerShape(CinemaTokens.RadiusTag)
 val DialbirdShapeBadge = RoundedCornerShape(CinemaTokens.RadiusBadge)
 val DialbirdShapeGuideCell = RoundedCornerShape(CinemaTokens.RadiusGuideCell)
 val DialbirdShapeControl = RoundedCornerShape(CinemaTokens.RadiusControl)
-val DialbirdShapeCardOuter = RoundedCornerShape(10.5.dp)
+val DialbirdShapeCardOuter = RoundedCornerShape(CinemaTokens.RadiusCardOuter)
 val DialbirdShapeCard = RoundedCornerShape(CinemaTokens.RadiusCard)
 val DialbirdShapeDialog = RoundedCornerShape(CinemaTokens.RadiusDialog)
 
 @Composable
 fun rememberMotionEnabled(): Boolean = LocalMotionEnabled.current
 
-/** Share the state across a group of placeholders. Only their draw passes read the animated value. */
+/** Optional shared shimmer phase scoped to a loading group via [ProvideSharedShimmerPhase]. */
+val LocalShimmerProgress = compositionLocalOf<State<Float>?> { null }
+
+/** Share one infinite shimmer animation phase across a group of placeholders. Returns null under reduced motion. */
 @Composable
-internal fun rememberShimmerProgress(): State<Float>? {
+fun rememberShimmerProgress(): State<Float>? {
     if (!rememberMotionEnabled()) return null
     val transition = rememberInfiniteTransition(label = "shimmer")
     return transition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1250, easing = LinearEasing),
+            animation = tween(durationMillis = CinemaTokens.SHIMMER_CYCLE_MS, easing = LinearEasing),
             repeatMode = RepeatMode.Restart,
         ),
         label = "shimmerProgress",
     )
 }
 
+/** Provides a single shared shimmer animation phase to all descendant [DialbirdShimmerBox] placeholders. */
+@Composable
+fun ProvideSharedShimmerPhase(content: @Composable () -> Unit) {
+    val progress = rememberShimmerProgress()
+    CompositionLocalProvider(LocalShimmerProgress provides progress, content = content)
+}
+
 /** Layout-matched subtle directional shimmer placeholder honoring RTL and reduced motion (0 per-frame shader allocs). */
 @Composable
 fun DialbirdShimmerBox(
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 8.dp,
-    progress: State<Float>? = rememberShimmerProgress(),
+    cornerRadius: Dp = CinemaTokens.RadiusGuideCell,
+    progress: State<Float>? = LocalShimmerProgress.current ?: rememberShimmerProgress(),
 ) {
     val palette = LocalDialbirdColors.current
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
@@ -135,17 +147,18 @@ fun DialbirdShimmerBox(
     val borderColor = palette.cardDivider.copy(alpha = 0.65f)
     val shape = remember(cornerRadius) {
         when (cornerRadius) {
-            8.dp -> DialbirdShapeControl
-            12.dp -> DialbirdShapeCard
-            6.dp -> DialbirdShapeBadge
-            4.dp -> DialbirdShapeTag
+            CinemaTokens.RadiusGuideCell -> DialbirdShapeGuideCell
+            CinemaTokens.RadiusControl -> DialbirdShapeControl
+            CinemaTokens.RadiusCard -> DialbirdShapeCard
+            CinemaTokens.RadiusBadge -> DialbirdShapeBadge
+            CinemaTokens.RadiusTag -> DialbirdShapeTag
             else -> RoundedCornerShape(cornerRadius)
         }
     }
     if (progress == null) {
         Box(
             modifier.drawWithCache {
-                val sw = 1.dp.toPx()
+                val sw = CinemaTokens.BorderWidthHairline.toPx()
                 val half = sw / 2f
                 val r = cornerRadius.toPx()
                 val cr = CornerRadius(r, r)
@@ -171,7 +184,7 @@ fun DialbirdShimmerBox(
                     start = Offset.Zero,
                     end = Offset(bandWidth, bandSlope),
                 )
-                val sw = 1.dp.toPx()
+                val sw = CinemaTokens.BorderWidthHairline.toPx()
                 val half = sw / 2f
                 val r = cornerRadius.toPx()
                 val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
@@ -191,8 +204,18 @@ fun DialbirdShimmerBox(
     )
 }
 
-/** Brand wordmark ("Dialbird") stays explicitly Serif across all locales. */
-val DialbirdWordmarkFontFamily: FontFamily = FontFamily.Serif
+/** Legacy wordmark fallback aligned with Cinema Glass IBM Plex Sans display typography. */
+val DialbirdWordmarkFontFamily: FontFamily = FontFamily.SansSerif
+
+/** Shared display font family: IBM Plex Sans with system-script fallbacks for Arabic, Hindi, and CJK. */
+@Composable
+fun rememberDialbirdDisplayFontFamily(
+    locale: Locale = rememberActiveDialbirdLocale(),
+): FontFamily = if (DialbirdLocales.needsSystemFont(locale)) {
+    FontFamily.Default
+} else {
+    LocalDialbirdSansFontFamily.current ?: rememberPlexSansFontFamily()
+}
 
 internal val TALL_SCRIPT_LANGS = setOf("hi", "ar")
 private val defaultType = Typography()
@@ -391,13 +414,11 @@ fun rememberEpgNowBucketSecState(summaryEpochSec: Long = 0L): State<Long> {
 fun rememberEpgNowBucketSec(summaryEpochSec: Long = 0L): Long =
     rememberEpgNowBucketSecState(summaryEpochSec).value
 
-private val ChannelLogoPlateColor = Color(0xFF101923)
-
 internal fun resolveChannelLogoPlateColor(
     colors: DialbirdPalette,
     onVideoOverlay: Boolean,
 ): Color = if (onVideoOverlay) {
-    ChannelLogoPlateColor
+    colors.overlayLogoPlate
 } else {
     colors.pillIdle
 }

@@ -13,10 +13,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
@@ -40,11 +40,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -63,6 +66,7 @@ import com.dialbird.app.ui.configureSoftwareArgb8888
 import com.dialbird.app.ui.extractBadgeCode
 import com.dialbird.app.ui.rememberPlatformArtworkHost
 import com.dialbird.app.ui.settings.FeedbackEvents
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
 import com.dialbird.app.ui.theme.DialbirdRose
@@ -454,6 +458,29 @@ internal fun VodPosterArtwork(
 }
 
 @Composable
+private fun BookmarkRibbonGlyph(tint: Color, size: Dp = 12.dp) {
+    Spacer(
+        modifier = Modifier
+            .size(size)
+            .drawWithCache {
+                val w = this.size.width
+                val h = this.size.height
+                val path = Path().apply {
+                    moveTo(w * 0.22f, h * 0.10f)
+                    lineTo(w * 0.78f, h * 0.10f)
+                    lineTo(w * 0.78f, h * 0.90f)
+                    lineTo(w * 0.50f, h * 0.68f)
+                    lineTo(w * 0.22f, h * 0.90f)
+                    close()
+                }
+                onDrawBehind {
+                    drawPath(path, color = tint)
+                }
+            },
+    )
+}
+
+@Composable
 internal fun VodPosterCardBase(
     title: String,
     subtitle: String,
@@ -480,9 +507,36 @@ internal fun VodPosterCardBase(
     val isTv = LocalIsTvDevice.current
     val palette = LocalDialbirdColors.current
     val wide = landscape
+    val showProgressBar = progressFraction > 0.01f || (wide && progressFraction > 0f)
+    val remainingMinutesText = if (remainingMs != null && remainingMs > 0L) {
+        stringResource(Res.string.library_minutes_left, ((remainingMs - 1L) / 60_000L + 1L).toInt())
+    } else {
+        null
+    }
+    val watchlistActionLabel = if (onToggleWatchlist != null) {
+        stringResource(if (isInWatchlist) Res.string.vod_watchlist_remove else Res.string.vod_watchlist_add)
+    } else {
+        null
+    }
+    val watchlistStateLabel = if (isInWatchlist) stringResource(Res.string.vod_watchlist_title) else null
+    val progressPercentLabel = if (showProgressBar && remainingMinutesText == null) {
+        stringResource(Res.string.common_percent_value, (progressFraction.coerceIn(0f, 1f) * 100f).toInt())
+    } else {
+        null
+    }
+    val cardStateDescription = listOfNotNull(
+        watchlistStateLabel,
+        remainingMinutesText ?: progressPercentLabel,
+    ).joinToString(", ")
+    val cardModifier = if (cardStateDescription.isNotEmpty()) {
+        modifier.semantics { stateDescription = cardStateDescription }
+    } else {
+        modifier
+    }
     DialbirdDoubleRingCard(
-        modifier = modifier,
+        modifier = cardModifier,
         onLongClick = onToggleWatchlist,
+        longClickLabel = watchlistActionLabel,
         onClick = onClick,
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -514,13 +568,12 @@ internal fun VodPosterCardBase(
                             .padding(6.dp)
                             .clip(VodRatingBadgeShape)
                             .background(VodScrimBadgeFill)
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                            .padding(horizontal = 5.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Text(
-                            text = "★",
-                            color = VodScrimRatingGold,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
+                        BookmarkRibbonGlyph(
+                            tint = CinemaGlassDarkPalette.accent,
+                            size = 12.dp,
                         )
                     }
                 }
@@ -542,10 +595,10 @@ internal fun VodPosterCardBase(
                         )
                     }
                 }
-                if (wide && remainingMs != null && remainingMs > 0L) {
+                if (wide && remainingMinutesText != null) {
                     Text(
-                        text = stringResource(Res.string.library_minutes_left, ((remainingMs - 1L) / 60_000L + 1L).toInt()),
-                        color = Color.White,
+                        text = remainingMinutesText,
+                        color = CinemaGlassDarkPalette.overlayText,
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
                         maxLines = 1,
@@ -554,22 +607,25 @@ internal fun VodPosterCardBase(
                             .padding(horizontal = 6.dp, vertical = 3.dp),
                     )
                 }
-                if (progressFraction > 0.01f || (wide && progressFraction > 0f)) {
-                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .fillMaxWidth()
-                                .height(4.dp)
-                                .drawBehind {
-                                    drawRect(VodScrimTrack)
-                                    val w = (size.width * progressFraction.coerceIn(0f, 1f)).coerceAtLeast(0f)
-                                    if (w > 0f) {
-                                        drawRect(palette.accent, size = Size(w, size.height))
-                                    }
-                                },
-                        )
-                    }
+                if (showProgressBar) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .drawBehind {
+                                drawRect(VodScrimTrack)
+                                val w = (size.width * progressFraction.coerceIn(0f, 1f)).coerceAtLeast(0f)
+                                if (w > 0f) {
+                                    // Playback progress fills left-to-right to match Home and PlayerTimeline across locales.
+                                    drawRect(
+                                        color = CinemaGlassDarkPalette.accent,
+                                        topLeft = Offset.Zero,
+                                        size = Size(w, size.height),
+                                    )
+                                }
+                            },
+                    )
                 }
             }
             // Transparent over DialbirdDoubleRingCard's own surface so TV cardFocused elevation shines through with zero overdraw.

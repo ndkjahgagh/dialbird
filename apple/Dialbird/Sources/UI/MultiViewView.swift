@@ -361,6 +361,7 @@ struct MultiViewView: View {
             && Int32(index) != mv.primaryTileIndex
         let errMsg = mv.tileErrors[KotlinInt(value: Int32(index))]
         let displayTitle = model.store.resolveDisplayChannelTitle(channel: channel, state: st)
+        let dark = theme.darkOverlayTheme
 
         ZStack(alignment: .bottomLeading) {
             Button {
@@ -387,20 +388,25 @@ struct MultiViewView: View {
                 VStack(spacing: 8) {
                     Text(errMsg)
                         .font(DialbirdTheme.font(12, weight: .semibold))
-                        .foregroundStyle(theme.overlayText)
-                    Button(model.loc("common_retry")) {
+                        .foregroundStyle(dark.overlayText)
+                    Button {
                         model.store.retryMultiViewTile(
                             tileIndex: Int32(index),
                             resetRecovery: true,
                             forcedFormat: .auto,
                             preferExtAudio: false
                         )
+                    } label: {
+                        Text(model.loc("common_retry"))
+                            .foregroundStyle(dark.onAccent)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(theme.accent)
+                    .tint(dark.accent)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(theme.overlayCard.opacity(0.85))
+                .background(dark.overlayCard)
+                .environment(\.dialbirdTheme, dark)
+                .environment(\.colorScheme, .dark)
             }
 
             HStack(spacing: 8) {
@@ -408,7 +414,7 @@ struct MultiViewView: View {
                     model.store.focusMultiViewTile(tileIndex: Int32(index))
                 } label: {
                     Image(systemName: hasAudio ? "speaker.wave.2.fill" : "speaker.slash.fill")
-                        .foregroundStyle(hasAudio ? theme.liveGreen : theme.overlayTextMuted)
+                        .foregroundStyle(hasAudio ? dark.liveGreen : dark.overlayTextMuted)
                         .padding(4)
                 }
                 .buttonStyle(.dialbirdFocus(cornerRadius: 8))
@@ -416,7 +422,7 @@ struct MultiViewView: View {
 
                 Text(displayTitle)
                     .font(DialbirdTheme.font(12, weight: .semibold))
-                    .foregroundStyle(theme.overlayText)
+                    .foregroundStyle(dark.overlayText)
                     .lineLimit(1)
 
                 Spacer()
@@ -426,7 +432,7 @@ struct MultiViewView: View {
                         model.store.swapFocusBetweenTilesZeroRebuffer(targetTileIndex: Int32(index))
                     } label: {
                         Image(systemName: "arrow.left.arrow.right")
-                            .foregroundStyle(theme.accentText)
+                            .foregroundStyle(dark.accentText)
                             .padding(4)
                     }
                     .buttonStyle(.dialbirdFocus(cornerRadius: 8))
@@ -441,7 +447,7 @@ struct MultiViewView: View {
                     }
                 } label: {
                     Image(systemName: isZoomed ? "arrow.down.right.and.arrow.up.left" : "viewfinder")
-                        .foregroundStyle(isZoomed ? theme.accentText : theme.overlayText)
+                        .foregroundStyle(isZoomed ? dark.accentText : dark.overlayText)
                         .padding(4)
                 }
                 .buttonStyle(.dialbirdFocus(cornerRadius: 8))
@@ -452,7 +458,7 @@ struct MultiViewView: View {
                     swapTileIndex = Int32(index)
                 } label: {
                     Image(systemName: "arrow.triangle.2.circlepath")
-                        .foregroundStyle(theme.overlayText)
+                        .foregroundStyle(dark.overlayText)
                         .padding(4)
                 }
                 .buttonStyle(.dialbirdFocus(cornerRadius: 8))
@@ -462,14 +468,16 @@ struct MultiViewView: View {
                     model.store.promoteMultiViewTileToFullscreen(tileIndex: Int32(index))
                 } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .foregroundStyle(theme.overlayText)
+                        .foregroundStyle(dark.overlayText)
                         .padding(4)
                 }
                 .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                 .accessibilityLabel(model.loc("multiview_fullscreen"))
             }
             .padding(isPipSecondary ? 6 : 10)
-            .background(theme.overlayCard.opacity(0.82))
+            .background(dark.overlayCard)
+            .environment(\.dialbirdTheme, dark)
+            .environment(\.colorScheme, .dark)
         }
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(

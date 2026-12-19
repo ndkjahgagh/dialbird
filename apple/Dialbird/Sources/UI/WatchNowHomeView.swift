@@ -4,6 +4,7 @@ import DialbirdCore
 struct WatchNowHomeView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
+    @Environment(\.dialbirdExpandedRailShowsStatus) private var railShowsPassiveStatus
 
     var body: some View {
         let st = model.uiState
@@ -308,14 +309,16 @@ struct WatchNowHomeView: View {
                 Text(model.loc("nav_home"))
                     .font(DialbirdTheme.font(26, weight: .bold))
                     .foregroundStyle(theme.textPrimary)
-                if st.enabledModules.iptvLive {
-                    Text(model.syncStatusText)
-                        .font(DialbirdTheme.font(13))
-                        .foregroundStyle(theme.textMuted)
-                } else if st.enabledModules.plex {
-                    Text(st.plex.isConfigured ? st.plex.serverName : model.loc("plex_not_connected"))
-                        .font(DialbirdTheme.font(13))
-                        .foregroundStyle(theme.textMuted)
+                if !railShowsPassiveStatus {
+                    if st.enabledModules.iptvLive {
+                        Text(model.syncStatusText)
+                            .font(DialbirdTheme.font(13))
+                            .foregroundStyle(theme.textMuted)
+                    } else if st.enabledModules.plex {
+                        Text(st.plex.isConfigured ? st.plex.serverName : model.loc("plex_not_connected"))
+                            .font(DialbirdTheme.font(13))
+                            .foregroundStyle(theme.textMuted)
+                    }
                 }
             }
             Spacer()
@@ -517,9 +520,11 @@ struct WatchNowHomeView: View {
                     Text(model.loc("home_simple_tv_title"))
                         .font(DialbirdTheme.font(28, weight: .bold))
                         .foregroundStyle(theme.textPrimary)
-                    Text(model.syncStatusText)
-                        .font(DialbirdTheme.font(13))
-                        .foregroundStyle(theme.textMuted)
+                    if !railShowsPassiveStatus {
+                        Text(model.syncStatusText)
+                            .font(DialbirdTheme.font(13))
+                            .foregroundStyle(theme.textMuted)
+                    }
                 }
                 Spacer()
                 if !st.isKidsModeRestricted {

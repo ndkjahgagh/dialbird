@@ -88,6 +88,7 @@ fun ChannelGuideRow(
     cardFocusRequester: FocusRequester? = null,
     onFocused: () -> Unit = {},
     onPointerEnter: (() -> Unit)? = null,
+    onPointerExit: (() -> Unit)? = null,
     onToggleFavorite: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
@@ -124,7 +125,8 @@ fun ChannelGuideRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val currentOnPointerEnter by rememberUpdatedState(onPointerEnter)
-        val hasPointerEnter = onPointerEnter != null
+        val currentOnPointerExit by rememberUpdatedState(onPointerExit)
+        val hasPointerEnter = onPointerEnter != null || onPointerExit != null
         val cardMod = Modifier.weight(1f)
             .let {
                 if (cardFocusRequester != null) it.focusRequester(cardFocusRequester) else it
@@ -135,7 +137,11 @@ fun ChannelGuideRow(
                         awaitPointerEventScope {
                             while (true) {
                                 val ev = awaitPointerEvent()
-                                if (ev.type == PointerEventType.Enter) currentOnPointerEnter?.invoke()
+                                when (ev.type) {
+                                    PointerEventType.Enter -> currentOnPointerEnter?.invoke()
+                                    PointerEventType.Exit -> currentOnPointerExit?.invoke()
+                                    else -> Unit
+                                }
                             }
                         }
                     }
@@ -144,7 +150,14 @@ fun ChannelGuideRow(
                 }
             }
         val previewRailColor = palette.liveGreen
-        DialbirdDoubleRingCard(modifier = cardMod, onFocused = onFocused, onLongClick = onLongClick, onClick = onClick) {
+        val channelOptionsLabel = stringResource(Res.string.guide_channel_options)
+        DialbirdDoubleRingCard(
+            modifier = cardMod,
+            onFocused = onFocused,
+            onLongClick = onLongClick,
+            longClickLabel = channelOptionsLabel,
+            onClick = onClick,
+        ) {
             if (isPhoneCompact) {
                 Column(
                     modifier = Modifier
@@ -399,11 +412,10 @@ fun ChannelGuideRow(
 internal fun restoreChannelOrFallbackFocus(
     targetFocusRequester: FocusRequester,
     fallbackFocusRequester: FocusRequester,
-) {
+): Boolean {
     val restored = runCatching { targetFocusRequester.requestFocus() }.getOrDefault(false)
-    if (!restored) {
-        runCatching { fallbackFocusRequester.requestFocus() }
-    }
+    if (restored) return true
+    return runCatching { fallbackFocusRequester.requestFocus() }.getOrDefault(false)
 }
 
 @Composable
@@ -425,13 +437,21 @@ fun RestoreChannelFocusEffect(
         if (!pendingRestore || focusSeq <= 0 || deferRestore) return@LaunchedEffect
         delay(24L)
         val idx = currentListItemIndex
-        if (idx >= 0) {
+        val resolved = if (idx >= 0) {
             currentScrollToItem(idx)
             delay(24L)
-            restoreChannelOrFallbackFocus(targetFocusRequester, fallbackFocusRequester)
+            val firstTry = runCatching { targetFocusRequester.requestFocus() }.getOrDefault(false)
+            if (firstTry) {
+                true
+            } else {
+                delay(24L)
+                restoreChannelOrFallbackFocus(targetFocusRequester, fallbackFocusRequester)
+            }
         } else {
-            runCatching { fallbackFocusRequester.requestFocus() }
+            runCatching { fallbackFocusRequester.requestFocus() }.getOrDefault(false) || true
         }
-        currentOnConsumed()
+        if (resolved) {
+            currentOnConsumed()
+        }
     }
 }

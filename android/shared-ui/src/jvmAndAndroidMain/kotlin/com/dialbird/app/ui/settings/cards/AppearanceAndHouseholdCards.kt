@@ -12,11 +12,17 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -42,7 +48,10 @@ import com.dialbird.app.ui.settings.SettingsCardId
 import com.dialbird.app.ui.settings.SettingsInsetShape
 import com.dialbird.app.ui.settings.settingTargetAnchor
 import com.dialbird.app.ui.theme.AppThemeMode
+import com.dialbird.app.ui.theme.CinemaTokens
 import com.dialbird.app.ui.theme.LocalDialbirdColors
+import com.dialbird.app.ui.theme.SystemTimeZoneRevision
+import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdBorderSubtle
@@ -53,10 +62,12 @@ import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.formatMinuteOfDay
+import com.dialbird.app.ui.theme.resolveDisplayTimeZone
 import com.dialbird.app.vm.ParentalIdleRelockPolicy
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
+import java.util.TimeZone
 
 private val SETTINGS_COMMERCIAL_SKIP_MODES = listOf(
     CommercialSkipMode.OFF to Res.string.common_off,
@@ -102,74 +113,186 @@ internal fun AppearanceSettingsCard(
         }
         val palette = LocalDialbirdColors.current
         val isAutoMode = state.themeMode == AppThemeMode.SYSTEM || state.themeMode == AppThemeMode.SCHEDULED
+        var showEqualTimeHint by remember(state.themeLightStartMin, state.themeDarkStartMin, state.themeMode) {
+            mutableStateOf(false)
+        }
         OptionChipGroup(
             focusRequester = LocalSettingRequesters.current[SettingTarget.Theme],
             modifier = Modifier.settingTargetAnchor(SettingTarget.Theme),
             title = stringResource(Res.string.settings_theme_mode),
         ) {
             DialbirdActionPill(
-                label = stringResource(Res.string.re_ui_dark),
-                selected = !isAutoMode && palette.isDark,
+                label = stringResource(Res.string.settings_theme_oled_light),
+                selected = state.themeMode == AppThemeMode.LIGHT,
+                accentTint = DialbirdGold,
+                selectable = true,
+                onClick = { viewModel.setThemeMode(AppThemeMode.LIGHT) },
+            )
+            DialbirdActionPill(
+                label = stringResource(Res.string.settings_theme_oled_dark),
+                selected = state.themeMode == AppThemeMode.DARK_OLED,
                 accentTint = DialbirdGold,
                 selectable = true,
                 onClick = { viewModel.setThemeMode(AppThemeMode.DARK_OLED) },
             )
             DialbirdActionPill(
-                label = stringResource(Res.string.re_ui_light),
-                selected = !isAutoMode && !palette.isDark,
-                accentTint = DialbirdGold,
-                selectable = true,
-                onClick = { viewModel.setThemeMode(AppThemeMode.LIGHT) },
-            )
-        }
-        OptionChipGroup(
-            title = stringResource(Res.string.common_auto),
-        ) {
-            DialbirdActionPill(
-                label = stringResource(Res.string.common_off),
-                selected = !isAutoMode,
+                label = stringResource(Res.string.common_auto),
+                selected = isAutoMode,
                 accentTint = DialbirdGold,
                 selectable = true,
                 onClick = {
-                    viewModel.setThemeMode(if (palette.isDark) AppThemeMode.DARK_OLED else AppThemeMode.LIGHT)
+                    if (!isAutoMode) viewModel.setThemeMode(AppThemeMode.SYSTEM)
                 },
             )
-            DialbirdActionPill(
-                label = stringResource(Res.string.theme_follow_system),
-                selected = state.themeMode == AppThemeMode.SYSTEM,
-                accentTint = DialbirdGold,
-                selectable = true,
-                onClick = { viewModel.setThemeMode(AppThemeMode.SYSTEM) },
-            )
-            DialbirdActionPill(
-                label = stringResource(Res.string.theme_scheduled),
-                selected = state.themeMode == AppThemeMode.SCHEDULED,
-                accentTint = DialbirdGold,
-                selectable = true,
-                onClick = { viewModel.setThemeMode(AppThemeMode.SCHEDULED) },
-            )
+        }
+        if (isAutoMode) {
+            OptionChipGroup(
+                title = stringResource(Res.string.common_auto),
+            ) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.theme_follow_system),
+                    selected = state.themeMode == AppThemeMode.SYSTEM,
+                    accentTint = DialbirdGold,
+                    selectable = true,
+                    onClick = { viewModel.setThemeMode(AppThemeMode.SYSTEM) },
+                )
+                DialbirdActionPill(
+                    label = stringResource(Res.string.theme_scheduled),
+                    selected = state.themeMode == AppThemeMode.SCHEDULED,
+                    accentTint = DialbirdGold,
+                    selectable = true,
+                    onClick = { viewModel.setThemeMode(AppThemeMode.SCHEDULED) },
+                )
+            }
         }
         if (state.themeMode == AppThemeMode.SCHEDULED) {
-            OptionChipGroup(
-                title = stringResource(Res.string.settings_light_mode_start, formatMinuteOfDay(state.themeLightStartMin, state.use24HourTime, activeLocale)),
-                subtitle = stringResource(Res.string.settings_light_mode_subtitle),
-                isRadioGroup = false,
-            ) {
-                DialbirdActionPill(stringResource(Res.string.settings_step_minus_1h)) { viewModel.setThemeLightStartMin(state.themeLightStartMin - 60) }
-                DialbirdActionPill(stringResource(Res.string.settings_step_minus_30m)) { viewModel.setThemeLightStartMin(state.themeLightStartMin - 30) }
-                DialbirdActionPill(stringResource(Res.string.settings_step_plus_30m)) { viewModel.setThemeLightStartMin(state.themeLightStartMin + 30) }
-                DialbirdActionPill(stringResource(Res.string.settings_step_plus_1h)) { viewModel.setThemeLightStartMin(state.themeLightStartMin + 60) }
+            val activeZone = remember(state.useDeviceLocalTimezone, state.manualTimezoneId, SystemTimeZoneRevision.current) {
+                resolveDisplayTimeZone(state.useDeviceLocalTimezone, state.manualTimezoneId)
             }
-            OptionChipGroup(
-                title = stringResource(Res.string.settings_oled_dark_start, formatMinuteOfDay(state.themeDarkStartMin, state.use24HourTime, activeLocale)),
-                subtitle = stringResource(Res.string.settings_oled_dark_subtitle),
-                isRadioGroup = false,
-            ) {
-                DialbirdActionPill(stringResource(Res.string.settings_step_minus_1h)) { viewModel.setThemeDarkStartMin(state.themeDarkStartMin - 60) }
-                DialbirdActionPill(stringResource(Res.string.settings_step_minus_30m)) { viewModel.setThemeDarkStartMin(state.themeDarkStartMin - 30) }
-                DialbirdActionPill(stringResource(Res.string.settings_step_plus_30m)) { viewModel.setThemeDarkStartMin(state.themeDarkStartMin + 30) }
-                DialbirdActionPill(stringResource(Res.string.settings_step_plus_1h)) { viewModel.setThemeDarkStartMin(state.themeDarkStartMin + 60) }
+            val zoneLabel = remember(activeZone, activeLocale) {
+                activeZone.getDisplayName(false, TimeZone.SHORT, activeLocale).ifBlank { activeZone.id }
             }
+            val normalizedLight = ((state.themeLightStartMin % 1440) + 1440) % 1440
+            val normalizedDark = ((state.themeDarkStartMin % 1440) + 1440) % 1440
+            val timesEqual = normalizedLight == normalizedDark
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ScheduleTimeRow(
+                    label = "${stringResource(Res.string.settings_schedule_start_time)} · ${stringResource(Res.string.settings_theme_oled_light)}",
+                    subtitle = "${stringResource(Res.string.settings_light_mode_subtitle)} · $zoneLabel",
+                    minuteOfDay = normalizedLight,
+                    otherMinuteOfDay = normalizedDark,
+                    use24Hour = state.use24HourTime,
+                    locale = activeLocale,
+                    onChange = { next ->
+                        showEqualTimeHint = false
+                        viewModel.setThemeLightStartMin(next)
+                    },
+                    onEqualRejected = { showEqualTimeHint = true },
+                )
+                ScheduleTimeRow(
+                    label = "${stringResource(Res.string.settings_schedule_end_time)} · ${stringResource(Res.string.settings_theme_oled_dark)}",
+                    subtitle = "${stringResource(Res.string.settings_oled_dark_subtitle)} · $zoneLabel",
+                    minuteOfDay = normalizedDark,
+                    otherMinuteOfDay = normalizedLight,
+                    use24Hour = state.use24HourTime,
+                    locale = activeLocale,
+                    onChange = { next ->
+                        showEqualTimeHint = false
+                        viewModel.setThemeDarkStartMin(next)
+                    },
+                    onEqualRejected = { showEqualTimeHint = true },
+                )
+                if (showEqualTimeHint || timesEqual) {
+                    Text(
+                        text = stringResource(Res.string.settings_schedule_equal_time_hint),
+                        color = palette.textPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(SettingsInsetShape)
+                            .background(palette.card)
+                            .border(CinemaTokens.BorderWidthSemantic, palette.warning, SettingsInsetShape)
+                            .semantics { liveRegion = LiveRegionMode.Polite }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ScheduleTimeRow(
+    label: String,
+    subtitle: String,
+    minuteOfDay: Int,
+    otherMinuteOfDay: Int,
+    use24Hour: Boolean,
+    locale: Locale,
+    onChange: (Int) -> Unit,
+    onEqualRejected: () -> Unit,
+) {
+    val palette = LocalDialbirdColors.current
+    val formatted = remember(minuteOfDay, use24Hour, locale) {
+        formatMinuteOfDay(minuteOfDay, use24Hour, locale)
+    }
+    fun step(deltaMin: Int) {
+        val next = ((minuteOfDay + deltaMin) % 1440 + 1440) % 1440
+        if (next == otherMinuteOfDay) onEqualRejected() else onChange(next)
+    }
+    FlowRow(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(SettingsInsetShape)
+            .background(palette.drawer)
+            .border(CinemaTokens.BorderWidthHairline, palette.cardDivider, SettingsInsetShape)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(
+            modifier = Modifier.padding(end = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = label,
+                color = palette.textPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = subtitle,
+                color = palette.textMuted,
+                fontSize = 12.sp,
+            )
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            DialbirdActionPill(
+                label = stringResource(Res.string.settings_step_minus_30m),
+                contentDescription = stringResource(Res.string.settings_picker_decrease_a11y, label),
+                onClick = { step(-30) },
+            )
+            Text(
+                text = formatted,
+                color = palette.textPrimary,
+                style = TabularTextStyle,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            DialbirdActionPill(
+                label = stringResource(Res.string.settings_step_plus_30m),
+                contentDescription = stringResource(Res.string.settings_picker_increase_a11y, label),
+                onClick = { step(30) },
+            )
         }
     }
 }

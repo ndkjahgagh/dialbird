@@ -70,12 +70,12 @@ import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdShapeCard
 import com.dialbird.app.ui.theme.DialbirdShapeControl
 import com.dialbird.app.ui.theme.DialbirdWhite
-import com.dialbird.app.ui.theme.DialbirdWordmarkFontFamily
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalMinuteClockEpoch
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.formatEpochClock
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
+import com.dialbird.app.ui.theme.rememberDialbirdDisplayFontFamily
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
 import java.util.TimeZone
@@ -288,7 +288,7 @@ internal fun DialbirdNavigationRail(
                 Text(
                     text = brandName,
                     color = palette.accentText,
-                    fontFamily = DialbirdWordmarkFontFamily,
+                    fontFamily = rememberDialbirdDisplayFontFamily(),
                     fontSize = 19.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = (-0.2).sp,

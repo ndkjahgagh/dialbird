@@ -40,7 +40,9 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -49,7 +51,6 @@ import androidx.compose.ui.unit.sp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.db.ChannelEntity
-import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.player.VideoAspectMode
@@ -58,13 +59,16 @@ import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.sports.EpgSelectionPolicy
 import com.dialbird.app.ui.PlatformVideoSurface
 import com.dialbird.app.ui.collectAsStateMultiplatform
+import com.dialbird.app.ui.guide.GUIDE_PREVIEW_PENDING_DELAY_MS
 import com.dialbird.app.ui.guide.GuideAutoPreviewPolicy
 import com.dialbird.app.ui.guide.GuideAutoPreviewPolicy.PreviewSurfaceMode
+import com.dialbird.app.ui.guide.GuidePreviewVisualState
+import com.dialbird.app.ui.guide.resolveGuidePreviewVisualState
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdBorderSubtle
-import com.dialbird.app.ui.theme.DialbirdDrawerBlack
 import com.dialbird.app.ui.theme.DialbirdFavoritePill
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdMetadataTag
@@ -75,11 +79,15 @@ import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.formatEpochClock
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
+import com.dialbird.app.ui.theme.rememberDialbirdDisplayFontFamily
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.a11y_stop_preview
 import com.dialbird.shared.ui.generated.resources.common_live
+import com.dialbird.shared.ui.generated.resources.common_loading
+import com.dialbird.shared.ui.generated.resources.common_retry
 import com.dialbird.shared.ui.generated.resources.guide_live_broadcast_title
 import com.dialbird.shared.ui.generated.resources.guide_watch_live
+import com.dialbird.shared.ui.generated.resources.provider_health_unavailable
 import org.jetbrains.compose.resources.stringResource
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -91,16 +99,22 @@ private val ChannelPreviewVideoShape = RoundedCornerShape(8.dp)
 
 private data class PreviewSlotProjection(
     val hasSlot: Boolean,
+    val slotChannelId: String?,
+    val status: SlotPlaybackStatus,
+    val firstFrameRendered: Boolean,
     val renderedChannelId: String?,
 )
 
 private fun extractPreviewSlotProjection(slots: Map<Int, PlayerSlotState>): PreviewSlotProjection {
     val slot0 = slots[0]
     val renderedChannelId = slot0?.channelId?.takeIf {
-        slot0.status != SlotPlaybackStatus.ERROR && slot0.firstFrameRendered
+        it.isNotBlank() && slot0.status != SlotPlaybackStatus.ERROR && slot0.firstFrameRendered
     }
     return PreviewSlotProjection(
         hasSlot = slot0 != null,
+        slotChannelId = slot0?.channelId?.takeIf { it.isNotBlank() },
+        status = slot0?.status ?: SlotPlaybackStatus.IDLE,
+        firstFrameRendered = slot0?.firstFrameRendered == true,
         renderedChannelId = renderedChannelId,
     )
 }
@@ -316,6 +330,26 @@ fun ChannelListPreviewSection(
         }
     }
 
+    var failedPreviewChannelId by remember { mutableStateOf<String?>(null) }
+    var userStoppedPreviewChannelId by remember { mutableStateOf<String?>(null) }
+    var lastObservedPreviewChannelId by remember { mutableStateOf(state.guidePreviewChannelId) }
+    LaunchedEffect(controller.focusedChannelId) {
+        val focusedId = controller.focusedChannelId
+        if (focusedId != failedPreviewChannelId) failedPreviewChannelId = null
+        if (focusedId != userStoppedPreviewChannelId) userStoppedPreviewChannelId = null
+    }
+    LaunchedEffect(state.guidePreviewChannelId, canShowPreview, state.singlePlayer.isSinglePlayerOpen, state.isHostForeground, previewableById) {
+        val prev = lastObservedPreviewChannelId
+        val curr = state.guidePreviewChannelId
+        lastObservedPreviewChannelId = curr
+        if (prev != null && curr == null && prev != userStoppedPreviewChannelId &&
+            prev == controller.focusedChannelId && canShowPreview &&
+            !state.singlePlayer.isSinglePlayerOpen && state.isHostForeground && prev in previewableById
+        ) {
+            failedPreviewChannelId = prev
+        }
+    }
+
     val dwellTargetChannelId = GuideAutoPreviewPolicy.dwellTargetChannelId(
         focusedChannelId = controller.focusedChannelId,
         currentPreviewChannelId = state.guidePreviewChannelId,
@@ -329,7 +363,7 @@ fun ChannelListPreviewSection(
         isHostForeground = state.isHostForeground,
         isCompactKeyboardOpen = isCompactKeyboardOpen,
         isReorderMode = isReorderMode,
-    )
+    )?.takeIf { it != failedPreviewChannelId && it != userStoppedPreviewChannelId }
     LaunchedEffect(dwellTargetChannelId, previewableById) {
         val id = dwellTargetChannelId ?: return@LaunchedEffect
         delay(GuideAutoPreviewPolicy.DWELL_DELAY_MS)
@@ -347,7 +381,7 @@ fun ChannelListPreviewSection(
         isCastActive = state.cast.isConnectingOrConnected,
     )
     // UI-SH-P2-03: Avoid subscribing to playbackEngine.slots when preview banner is inactive/hidden.
-    if (!canShowPreview || previewableChannels.isEmpty() || (!pinPermanently && state.guidePreviewChannelId == null)) {
+    if (!canShowPreview || previewableChannels.isEmpty() || (!pinPermanently && state.guidePreviewChannelId == null && failedPreviewChannelId == null)) {
         return
     }
     val initialSlotProjection = remember(viewModel.playbackEngine) {
@@ -358,10 +392,18 @@ fun ChannelListPreviewSection(
             .map(::extractPreviewSlotProjection)
             .distinctUntilChanged()
     }.collectAsStateMultiplatform(initial = initialSlotProjection)
+    LaunchedEffect(slotProjection.slotChannelId, slotProjection.status, state.guidePreviewChannelId) {
+        if (state.guidePreviewChannelId != null &&
+            slotProjection.slotChannelId == state.guidePreviewChannelId &&
+            slotProjection.status == SlotPlaybackStatus.ERROR
+        ) {
+            failedPreviewChannelId = state.guidePreviewChannelId
+        }
+    }
     val previewHasSlot = state.guidePreviewChannelId != null && slotProjection.hasSlot
     val previewRenderedChannelId = slotProjection.renderedChannelId
 
-    val shouldShowBanner = pinPermanently || previewHasSlot || state.guidePreviewChannelId != null
+    val shouldShowBanner = pinPermanently || previewHasSlot || state.guidePreviewChannelId != null || failedPreviewChannelId != null
     if (!shouldShowBanner) return
 
     val bannerChannel = remember(
@@ -378,6 +420,36 @@ fun ChannelListPreviewSection(
             ?: previewableChannels.firstOrNull()
     } ?: return
 
+    val activeTargetId = when {
+        state.guidePreviewChannelId != null && state.guidePreviewChannelId == bannerChannel.channelId -> state.guidePreviewChannelId
+        failedPreviewChannelId != null && failedPreviewChannelId == bannerChannel.channelId -> failedPreviewChannelId
+        else -> null
+    }
+    var pendingDelayElapsed by remember(activeTargetId) { mutableStateOf(false) }
+    val slotMatchesTarget = activeTargetId != null && slotProjection.slotChannelId == activeTargetId
+    val visualState = remember(activeTargetId, slotMatchesTarget, slotProjection, failedPreviewChannelId, pendingDelayElapsed) {
+        val slotState = if (slotMatchesTarget) {
+            PlayerSlotState(
+                slotId = 0,
+                channelId = slotProjection.slotChannelId.orEmpty(),
+                status = slotProjection.status,
+                firstFrameRendered = slotProjection.firstFrameRendered,
+            )
+        } else null
+        resolveGuidePreviewVisualState(
+            targetChannelId = activeTargetId,
+            slot0 = slotState,
+            failedChannelId = failedPreviewChannelId,
+            pendingDelayElapsed = pendingDelayElapsed,
+        )
+    }
+    LaunchedEffect(activeTargetId, visualState) {
+        if (activeTargetId != null && visualState == GuidePreviewVisualState.STARTING) {
+            delay(GUIDE_PREVIEW_PENDING_DELAY_MS)
+            pendingDelayElapsed = true
+        }
+    }
+
     ChannelListPreviewBanner(
         channel = bannerChannel,
         channelTitle = viewModel.resolveDisplayChannelTitle(bannerChannel, state),
@@ -386,6 +458,7 @@ fun ChannelListPreviewSection(
         guidePreviewChannelId = state.guidePreviewChannelId,
         previewHasSlot = previewHasSlot,
         previewRenderedChannelId = previewRenderedChannelId,
+        visualState = visualState,
         autoPreviewEnabled = state.autoPreviewInGuide,
         nowSecState = nowSecState,
         activeTimeZone = activeTimeZone,
@@ -394,8 +467,15 @@ fun ChannelListPreviewSection(
         onWatchLive = { progStartSec ->
             viewModel.openChannelInSinglePlayer(bannerChannel, guideProgramStartSec = progStartSec)
         },
+        onRetryPreview = {
+            failedPreviewChannelId = null
+            userStoppedPreviewChannelId = null
+            viewModel.previewChannelInGuide(bannerChannel)
+        },
         onToggleFavorite = { onToggleFavorite(bannerChannel) },
         onStopPreview = {
+            userStoppedPreviewChannelId = state.guidePreviewChannelId
+            failedPreviewChannelId = null
             if (!state.isTvDevice && isTv) {
                 onRestoreFocusAfterStop?.invoke()
             }
@@ -414,12 +494,14 @@ private fun ChannelListPreviewBanner(
     guidePreviewChannelId: String?,
     previewHasSlot: Boolean,
     previewRenderedChannelId: String?,
+    visualState: GuidePreviewVisualState = GuidePreviewVisualState.IDLE,
     autoPreviewEnabled: Boolean,
     nowSecState: State<Long>,
     activeTimeZone: TimeZone,
     use24HourTime: Boolean,
     isPhoneCompact: Boolean,
     onWatchLive: (Long?) -> Unit,
+    onRetryPreview: () -> Unit = {},
     onToggleFavorite: () -> Unit,
     onStopPreview: () -> Unit,
     modifier: Modifier = Modifier,
@@ -446,8 +528,9 @@ private fun ChannelListPreviewBanner(
             isRtl,
         )
     }
-    val titleFontFamily = if (isTv || DialbirdLocales.needsSystemFont(activeLocale)) FontFamily.Default else FontFamily.Serif
-    val matchingPreview = previewHasSlot && guidePreviewChannelId == channel.channelId
+    val titleFontFamily = rememberDialbirdDisplayFontFamily(activeLocale)
+    val matchingPreview = previewHasSlot && guidePreviewChannelId == channel.channelId && visualState != GuidePreviewVisualState.UNAVAILABLE
+    val overlayColors = CinemaGlassDarkPalette
     val previewW = if (isTv || isPhoneCompact) 112.dp else 132.dp
     val previewH = if (isTv || isPhoneCompact) 63.dp else 74.dp
 
@@ -459,7 +542,11 @@ private fun ChannelListPreviewBanner(
                 .clip(ChannelPreviewVideoShape)
                 .border(
                     1.5.dp,
-                    if (matchingPreview) DialbirdAccentText else DialbirdBorderSubtle,
+                    when {
+                        visualState == GuidePreviewVisualState.UNAVAILABLE -> palette.error.copy(alpha = 0.72f)
+                        matchingPreview -> DialbirdAccentText
+                        else -> DialbirdBorderSubtle
+                    },
                     ChannelPreviewVideoShape,
                 ),
             contentAlignment = Alignment.Center,
@@ -472,12 +559,53 @@ private fun ChannelListPreviewBanner(
                     modifier = Modifier.fillMaxSize(),
                 )
             }
-            if (!matchingPreview || previewRenderedChannelId != guidePreviewChannelId) {
+            if (visualState != GuidePreviewVisualState.PLAYING) {
                 Box(
-                    modifier = Modifier.matchParentSize().background(DialbirdDrawerBlack),
+                    modifier = Modifier.matchParentSize().background(overlayColors.overlayCard),
                     contentAlignment = Alignment.Center,
                 ) {
                     ChannelBadgeOrLogo(channel = channel, size = if (isPhoneCompact) 34.dp else 40.dp)
+                    when (visualState) {
+                        GuidePreviewVisualState.PENDING -> {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(4.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(overlayColors.overlayPanel)
+                                    .padding(horizontal = 6.dp, vertical = 1.dp)
+                                    .semantics { liveRegion = LiveRegionMode.Polite },
+                            ) {
+                                Text(
+                                    text = stringResource(Res.string.common_loading),
+                                    color = overlayColors.overlayText,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        GuidePreviewVisualState.UNAVAILABLE -> {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(3.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(overlayColors.overlayPanel)
+                                    .padding(horizontal = 6.dp, vertical = 1.dp)
+                                    .semantics { liveRegion = LiveRegionMode.Polite },
+                            ) {
+                                Text(
+                                    text = stringResource(Res.string.provider_health_unavailable),
+                                    color = overlayColors.overlayErrorText,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        else -> Unit
+                    }
                 }
             }
         }
@@ -603,6 +731,13 @@ private fun ChannelListPreviewBanner(
                 DialbirdFavoritePill(
                     isFavorite = isFavorite,
                     onClick = onToggleFavorite,
+                )
+            }
+            if (visualState == GuidePreviewVisualState.UNAVAILABLE) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.common_retry),
+                    maxLines = 1,
+                    onClick = onRetryPreview,
                 )
             }
             if (guidePreviewChannelId != null) {

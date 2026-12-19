@@ -666,7 +666,7 @@
     <string name="settings_language_subtitle">选择应用语言，或使用设备语言。</string>
     <string name="settings_theme_mode">主题模式</string>
     <string name="settings_light_mode_start">浅色模式开始时间 (%1$s)</string>
-    <string name="settings_light_mode_subtitle">白天明亮环境下自动切换至俱乐部浅色</string>
+    <string name="settings_light_mode_subtitle">白天明亮环境下自动切换至 OLED 浅色</string>
     <string name="settings_oled_dark_start">OLED 纯黑开始时间 (%1$s)</string>
     <string name="settings_oled_dark_subtitle">夜间及暗室观看时自动切换至真纯黑 OLED 暗色</string>
     <string name="settings_step_minus_1h">-1小时</string>
@@ -2280,4 +2280,17 @@
     <string name="user_sync_smb_path_required">需要 SMB 同步路径</string>
     <string name="settings_offline_max_storage_title">离线下载存储上限</string>
     <string name="settings_offline_max_storage_unlimited">无限制</string>
+    <string name="guide_show_preview">显示预览</string>
+    <string name="guide_hide_preview">隐藏预览</string>
+    <string name="guide_tune_live">切换至直播</string>
+    <string name="guide_search_failed">无法搜索节目指南。请检查网络连接后重试。</string>
+    <string name="plex_connect_code_prompt">获取代码以连接 Plex。</string>
+    <string name="plex_sign_in_pin_only_title">使用 Plex PIN 码连接</string>
+    <string name="recordings_delete_permanent_title">永久删除？</string>
+    <string name="recordings_delete_permanent_body">“%1$s”将被永久删除，且无法恢复。</string>
+    <string name="settings_theme_oled_light">OLED 浅色</string>
+    <string name="settings_theme_oled_dark">OLED 暗色</string>
+    <string name="settings_schedule_start_time">开始时间</string>
+    <string name="settings_schedule_end_time">结束时间</string>
+    <string name="settings_schedule_equal_time_hint">开始时间和结束时间不能相同。</string>
 </resources>

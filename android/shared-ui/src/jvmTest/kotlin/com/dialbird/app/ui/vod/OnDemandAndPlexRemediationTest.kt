@@ -836,9 +836,9 @@ class OnDemandAndPlexRemediationTest {
 
             val autoNodes = onAllNodesWithText(autoLabel)
             val autoCount = autoNodes.fetchSemanticsNodes().size
-            assertTrue(autoCount >= 2)
-            // First "Auto" is PlexPlaybackMode.AUTO; last "Auto" is the subtitle selector pill.
-            autoNodes[autoCount - 1].performClick()
+            // L06: PlexPlaybackMode.AUTO lives inside collapsible Playback Options, so only the subtitle selector pill is visible by default.
+            assertEquals(1, autoCount)
+            autoNodes[0].performClick()
             waitForIdle()
             onNodeWithText(playLabel).performClick()
             waitForIdle()

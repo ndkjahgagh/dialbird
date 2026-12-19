@@ -73,6 +73,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
     var lastPlayedId by remember { mutableStateOf<String?>(null) }
     var playFromStart by remember { mutableStateOf(false) }
     var remove by remember { mutableStateOf<Recording?>(null) }
+    var moreItem by remember { mutableStateOf<Recording?>(null) }
     val owner = state.activeProfile.id
     var removeServer by remember(owner) { mutableStateOf<DispatcharrServerRecording?>(null) }
     var playingServer by remember(owner) { mutableStateOf<DispatcharrPlayback?>(null) }
@@ -300,7 +301,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
         }
     }
     val focusRestore = rememberTvFocusRestoreScope()
-    val anyModalOpen = picker || target != null || showAddRuleDialog || editingRule != null || remove != null || showTrash ||
+    val anyModalOpen = picker || target != null || showAddRuleDialog || editingRule != null || remove != null || moreItem != null || showTrash ||
         removeServer != null || removeRule != null || state.pendingForceRemoveRecording != null
     RestoreFocusOnOverlayDismiss(
         overlayOpen = current != null || playingServer != null,
@@ -507,6 +508,10 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                     focusRestore.mark(rmKey)
                     remove = item
                 },
+                onOpenMore = { moreKey ->
+                    focusRestore.mark(moreKey)
+                    moreItem = item
+                },
             )
         }
     }
@@ -587,13 +592,41 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
     }
     target?.takeIf { !state.isMutationRestricted }
         ?.let { ch -> RecordDialog(ch, ch.title, null, null, zone, viewModel) { target = null } }
-    // UI-P2-05: DialbirdConfirmDialog with explicit destructive labels and safe initial TV focus.
+    moreItem?.let { candidate ->
+        allowed.firstOrNull { it.id == candidate.id }
+    }?.let { item ->
+        val isActiveNonStale = item.status == Recording.ACTIVE && !isStaleSharedNasRecording(item, LocalMinuteClockEpoch.current)
+        val canDeletePermanently = !mutationRestricted && !isActiveNonStale && item.status != Recording.SCHEDULED
+        RecordingDetailsAndActionsDialog(
+            item = item,
+            canDeletePermanently = canDeletePermanently,
+            zone = zone,
+            use24HourTime = state.use24HourTime,
+            activeLocale = activeLocale,
+            onDeletePermanently = {
+                moreItem = null
+                remove = item
+            },
+            onDismiss = { moreItem = null },
+        )
+    }
+    // UI-P2-05 / D02: DialbirdConfirmDialog with explicit irreversible copy and safe initial TV focus on Keep.
     remove?.let { item ->
         val isScheduled = item.status == Recording.SCHEDULED
         DialbirdConfirmDialog(
-            title = stringResource(if (isScheduled) Res.string.recordings_cancel_dialog_title else Res.string.recordings_delete_dialog_title),
-            body = item.title,
-            confirmLabel = stringResource(if (isScheduled) Res.string.recordings_cancel_schedule else Res.string.common_delete),
+            title = stringResource(
+                if (isScheduled) Res.string.recordings_cancel_dialog_title
+                else Res.string.recordings_delete_permanent_title,
+            ),
+            body = if (isScheduled) {
+                item.title
+            } else {
+                stringResource(Res.string.recordings_delete_permanent_body, item.title)
+            },
+            confirmLabel = stringResource(
+                if (isScheduled) Res.string.recordings_cancel_schedule
+                else Res.string.recordings_permanent_delete,
+            ),
             cancelLabel = stringResource(Res.string.recordings_keep),
             destructive = true,
             onConfirm = {

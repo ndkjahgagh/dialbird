@@ -23,6 +23,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.requestFocus
@@ -1015,6 +1016,11 @@ class OnDemandTvFocusTest {
             }
             compose.waitForIdle()
             compose.onNodeWithText("Try software decoding").assertIsDisplayed()
+            compose.onNodeWithText("Copy playback details").assertDoesNotExist()
+            compose.onAllNodes(
+                androidx.compose.ui.test.hasText("Options") and androidx.compose.ui.test.hasClickAction(),
+            ).onFirst().assertIsDisplayed().performClick()
+            compose.waitForIdle()
             compose.onNodeWithText("Copy playback details").assertIsDisplayed()
             compose.onNodeWithText("Copy playback details").performClick()
             compose.waitForIdle()

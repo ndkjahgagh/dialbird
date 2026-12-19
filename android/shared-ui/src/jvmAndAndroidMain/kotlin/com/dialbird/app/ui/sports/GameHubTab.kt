@@ -56,6 +56,7 @@ import com.dialbird.app.OnboardingStepKind
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.sports.GameEventItem
+import com.dialbird.app.sports.GameFeedOption
 import com.dialbird.app.sports.GameScorecardPolicy
 import com.dialbird.app.sports.GameStatusCategory
 import com.dialbird.app.sports.PrimaryActionKind
@@ -79,6 +80,8 @@ import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.theme.LocalMinuteClockEpoch
+import com.dialbird.app.ui.theme.ProvideSharedShimmerPhase
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.shared.ui.generated.resources.*
@@ -91,6 +94,64 @@ private val SPORTS_CFB_FILTERS = listOf(
     "live" to Res.string.sports_cfb_live,
     "all" to Res.string.sports_cfb_all,
 )
+
+internal enum class GameLongActionKind {
+    OPTIONS,
+    SET_REMINDER,
+    REMOVE_REMINDER,
+    WATCH_REPLAY,
+}
+
+internal data class GameCardActionResolution(
+    val bestFeedIndex: Int,
+    val topFeed: GameFeedOption?,
+    val allOffline: Boolean,
+    val primaryActionKind: PrimaryActionKind,
+    val longActionKind: GameLongActionKind?,
+)
+
+internal fun resolveGameCardActions(
+    game: GameEventItem,
+    unhealthyIds: Set<String>,
+    hasReminder: Boolean,
+    nowEpochSec: Long,
+    replaysLocked: Boolean,
+    canMutateReminders: Boolean,
+    hasTvMultiViewAction: Boolean,
+    preferBroadcastPickerWhenMultiple: Boolean = true,
+): GameCardActionResolution {
+    val bestIdx = selectHealthyFeedIndex(game.feeds, unhealthyIds)
+    val topFeed = game.feeds.getOrNull(bestIdx)
+    val allOffline = game.feeds.isNotEmpty() && game.feeds.all { it.channelId in unhealthyIds }
+    val rawPrimary = GameScorecardPolicy.resolvePrimaryActionKind(
+        game = game,
+        topFeed = topFeed,
+        allFeedsOffline = allOffline,
+        hasReminder = if (canMutateReminders) hasReminder else null,
+        nowEpochSec = nowEpochSec,
+        preferBroadcastPickerWhenMultiple = preferBroadcastPickerWhenMultiple,
+    )
+    val primaryKind = if (rawPrimary == PrimaryActionKind.WATCH_REPLAY && replaysLocked) {
+        PrimaryActionKind.NONE
+    } else {
+        rawPrimary
+    }
+    val hasReplay = !replaysLocked && (game.matchedReplay != null || (game.catchupChannelId != null && game.catchupProgram != null))
+    val longKind = when {
+        hasTvMultiViewAction || game.feeds.size > 1 -> GameLongActionKind.OPTIONS
+        !game.isLive && !game.isCompleted && game.startTs > nowEpochSec && canMutateReminders ->
+            if (hasReminder) GameLongActionKind.REMOVE_REMINDER else GameLongActionKind.SET_REMINDER
+        game.isCompleted && hasReplay -> GameLongActionKind.WATCH_REPLAY
+        else -> null
+    }
+    return GameCardActionResolution(
+        bestFeedIndex = bestIdx,
+        topFeed = topFeed,
+        allOffline = allOffline,
+        primaryActionKind = primaryKind,
+        longActionKind = longKind,
+    )
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -247,13 +308,15 @@ internal fun GameHubTab(
             )
         } else if (events.isEmpty()) {
             if (!state.hasLoadedScoresOnce && !state.scoresStale) {
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = if (isPhoneCompact) 300.dp else 260.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    items(6, key = { "shimmer_$it" }, contentType = { "shimmer" }) {
-                        DialbirdShimmerBox(Modifier.fillMaxWidth().height(128.dp), cornerRadius = 10.dp)
+                ProvideSharedShimmerPhase {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = if (isPhoneCompact) 300.dp else 260.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        items(6, key = { "shimmer_$it" }, contentType = { "shimmer" }) {
+                            DialbirdShimmerBox(Modifier.fillMaxWidth().height(128.dp), cornerRadius = 10.dp)
+                        }
                     }
                 }
             } else DialbirdInfoCard(
@@ -283,6 +346,42 @@ internal fun GameHubTab(
                     itemsIndexed(events, key = { _, g -> g.gameId }, contentType = { _, _ -> "sports_scorecard" }) { _, g ->
                         val cardFocus = remember(g.gameId) { FocusRequester() }
                         val boxScorePillFocus = remember("bs_${g.gameId}") { FocusRequester() }
+                        val nowEpochSec = LocalMinuteClockEpoch.current / 1000L
+                        val existingReminder = remember(state.reminders, g.gameId) {
+                            state.reminders.firstOrNull { it.gameId == g.gameId }
+                        }
+                        val canMutateReminders = !state.isMutationRestricted
+                        val hasTvMultiView = g.hasTvMultiViewAction(state)
+                        val resolvedActions = remember(
+                            g,
+                            state.unhealthyChannelIds,
+                            existingReminder,
+                            nowEpochSec,
+                            replaysLocked,
+                            canMutateReminders,
+                            hasTvMultiView,
+                        ) {
+                            resolveGameCardActions(
+                                game = g,
+                                unhealthyIds = state.unhealthyChannelIds,
+                                hasReminder = existingReminder != null,
+                                nowEpochSec = nowEpochSec,
+                                replaysLocked = replaysLocked,
+                                canMutateReminders = canMutateReminders,
+                                hasTvMultiViewAction = hasTvMultiView,
+                                preferBroadcastPickerWhenMultiple = true,
+                            )
+                        }
+                        val longActionLabel = resolvedActions.longActionKind?.let { kind ->
+                            stringResource(
+                                when (kind) {
+                                    GameLongActionKind.OPTIONS -> Res.string.sports_card_options
+                                    GameLongActionKind.SET_REMINDER -> Res.string.sports_action_set_reminder
+                                    GameLongActionKind.REMOVE_REMINDER -> Res.string.sports_action_remove_reminder
+                                    GameLongActionKind.WATCH_REPLAY -> Res.string.sports_action_watch_replay
+                                },
+                            )
+                        }
                         val canShowBoxScore = (g.isLive || g.isCompleted) &&
                             g.league.isNotBlank() &&
                             (g.espnEventId.isNotBlank() || g.gameId.isNotBlank())
@@ -296,37 +395,47 @@ internal fun GameHubTab(
                                 includeDateForScheduled = true,
                                 activeTimeZone = activeTimeZone,
                                 use24Hour = state.use24HourTime,
+                                primaryActionKindOverride = resolvedActions.primaryActionKind,
+                                longClickLabel = longActionLabel,
                                 onFocused = {
                                     focusRestore.record(cardFocus)
                                     onRecordFocusForBoxScore(cardFocus)
                                 },
-                                onLongClick = {
-                                    focusRestore.record(cardFocus)
-                                    onRecordFocusForBoxScore(cardFocus)
-                                    val clickNowSec = System.currentTimeMillis() / 1000L
-                                    when {
-                                        g.hasTvMultiViewAction(state) || g.feeds.size > 1 -> broadcastPickerGame = g
-                                        !g.isLive && !g.isCompleted && g.startTs > clickNowSec && !state.isMutationRestricted -> {
-                                            val rem = state.reminders.firstOrNull { it.gameId == g.gameId }
-                                            val topId = g.feeds.getOrNull(selectHealthyFeedIndex(g.feeds, state.unhealthyChannelIds))?.channelId.orEmpty()
-                                            toggleSportsGameReminder(viewModel, state, g, topId, rem, requestNotifyPermission)
+                                onLongClick = resolvedActions.longActionKind?.let { kind ->
+                                    {
+                                        focusRestore.record(cardFocus)
+                                        onRecordFocusForBoxScore(cardFocus)
+                                        when (kind) {
+                                            GameLongActionKind.OPTIONS -> broadcastPickerGame = g
+                                            GameLongActionKind.SET_REMINDER,
+                                            GameLongActionKind.REMOVE_REMINDER,
+                                            -> {
+                                                val topId = resolvedActions.topFeed?.channelId.orEmpty()
+                                                toggleSportsGameReminder(viewModel, state, g, topId, existingReminder, requestNotifyPermission)
+                                            }
+                                            GameLongActionKind.WATCH_REPLAY -> viewModel.openGameReplayIfAvailable(g)
                                         }
-                                        g.isCompleted && !replaysLocked -> viewModel.openGameReplayIfAvailable(g)
                                     }
                                 },
                                 onClick = {
                                     focusRestore.record(cardFocus)
                                     onRecordFocusForBoxScore(cardFocus)
-                                    val bestIdx = selectHealthyFeedIndex(g.feeds, state.unhealthyChannelIds)
-                                    val topFeed = g.feeds.getOrNull(bestIdx)
-                                    val allOffline = g.feeds.isNotEmpty() && g.feeds.all { it.channelId in state.unhealthyChannelIds }
-                                    val actionKind = GameScorecardPolicy.resolvePrimaryActionKind(g, topFeed, allOffline)
-                                    when {
-                                        actionKind == PrimaryActionKind.WATCH_REPLAY && !replaysLocked -> viewModel.openGameReplayIfAvailable(g)
-                                        g.feeds.size > 1 -> broadcastPickerGame = g
-                                        actionKind != PrimaryActionKind.NONE && g.feeds.isNotEmpty() -> viewModel.openGameInSinglePlayer(g, bestIdx)
-                                        canShowBoxScore -> onOpenBoxScore(g)
-                                        else -> viewModel.showToast(noChannelMatchedToast)
+                                    when (resolvedActions.primaryActionKind) {
+                                        PrimaryActionKind.WATCH_REPLAY -> viewModel.openGameReplayIfAvailable(g)
+                                        PrimaryActionKind.VIEW_BROADCASTS -> broadcastPickerGame = g
+                                        PrimaryActionKind.WATCH_LIVE,
+                                        PrimaryActionKind.TUNE_PREGAME,
+                                        -> viewModel.openGameInSinglePlayer(g, resolvedActions.bestFeedIndex)
+                                        PrimaryActionKind.SET_REMINDER,
+                                        PrimaryActionKind.REMOVE_REMINDER,
+                                        -> {
+                                            val topId = resolvedActions.topFeed?.channelId.orEmpty()
+                                            toggleSportsGameReminder(viewModel, state, g, topId, existingReminder, requestNotifyPermission)
+                                        }
+                                        PrimaryActionKind.NONE -> {
+                                            if (canShowBoxScore) onOpenBoxScore(g)
+                                            else viewModel.showToast(noChannelMatchedToast)
+                                        }
                                     }
                                 },
                             )
@@ -397,6 +506,8 @@ internal fun GameScorecard(
     modifier: Modifier = Modifier,
     onFocused: () -> Unit = {},
     onLongClick: (() -> Unit)? = null,
+    longClickLabel: String? = null,
+    primaryActionKindOverride: PrimaryActionKind? = null,
     onClick: () -> Unit,
 ) {
     val activeLocale = rememberActiveDialbirdLocale()
@@ -420,8 +531,19 @@ internal fun GameScorecard(
     val hasNumericDiff = awayNum != null && homeNum != null && awayNum != homeNum
     val awayLeading = hasNumericDiff && awayNum!! > homeNum!!
     val homeLeading = hasNumericDiff && homeNum!! > awayNum!!
-    val actionKind = remember(game, topFeed, allOffline) { GameScorecardPolicy.resolvePrimaryActionKind(game, topFeed, allOffline) }
-    val actionLabel = primaryActionDisplayLabel(actionKind)
+    val actionKind = primaryActionKindOverride ?: remember(game, topFeed, allOffline) {
+        GameScorecardPolicy.resolvePrimaryActionKind(game, topFeed, allOffline)
+    }
+    val actionLabel = if (actionKind == PrimaryActionKind.VIEW_BROADCASTS && game.feeds.size > 1) {
+        stringResource(Res.string.sports_action_broadcasts_count, game.feeds.size)
+    } else {
+        primaryActionDisplayLabel(actionKind)
+    }
+    val resolvedLongClickLabel = if (onLongClick != null) {
+        longClickLabel ?: stringResource(Res.string.sports_card_options)
+    } else {
+        null
+    }
 
     val liveRailMod = if (statusCategory == GameStatusCategory.LIVE) {
         Modifier.drawWithCache {
@@ -441,7 +563,7 @@ internal fun GameScorecard(
         modifier = modifier.heightIn(min = 128.dp),
         onFocused = onFocused,
         onLongClick = onLongClick,
-        longClickLabel = stringResource(Res.string.sports_card_options),
+        longClickLabel = resolvedLongClickLabel,
         onClick = onClick,
     ) {
         Column(
@@ -552,7 +674,10 @@ internal fun GameScorecard(
                         PrimaryActionKind.WATCH_LIVE -> DialbirdLiveGreen
                         PrimaryActionKind.TUNE_PREGAME,
                         PrimaryActionKind.WATCH_REPLAY,
-                        PrimaryActionKind.VIEW_BROADCASTS -> DialbirdAccentText
+                        PrimaryActionKind.VIEW_BROADCASTS,
+                        PrimaryActionKind.SET_REMINDER,
+                        PrimaryActionKind.REMOVE_REMINDER,
+                        -> DialbirdAccentText
                         else -> DialbirdTextSubtle
                     },
                     fontSize = 11.sp,
@@ -561,6 +686,7 @@ internal fun GameScorecard(
                 )
                 val detail = when {
                     allOffline -> stringResource(Res.string.sports_feed_offline)
+                    actionKind == PrimaryActionKind.VIEW_BROADCASTS -> ""
                     game.feeds.size > 1 -> stringResource(Res.string.sports_action_broadcasts_count, game.feeds.size)
                     topFeed != null -> {
                         val cand = topFeed.callSign.ifBlank { topFeed.network.ifBlank { topFeed.title } }.trim()

@@ -13,12 +13,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -70,7 +76,9 @@ import com.dialbird.app.ui.SavedRecordingPlayerFactory
 import com.dialbird.app.ui.resetJvmKeyRepeatState
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassLightPalette
 import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.EspnFetcher
 import com.dialbird.app.vm.core.StorePlatformHost
@@ -202,21 +210,21 @@ class RecordingsRemediationTest {
 
         override fun prepareAndPlay() {
             if (autoPlayOnPrepare) {
-                _state.update { it.copy(isPlaying = true, isBuffering = false) }
+                _state.update { it.copy(isPlaying = true, playWhenReady = true, isBuffering = false) }
             }
         }
 
         override fun play() {
             playCalls++
-            _state.update { it.copy(isPlaying = true, isEnded = false) }
+            _state.update { it.copy(isPlaying = true, playWhenReady = true, isEnded = false) }
         }
 
         override fun pause() {
-            _state.update { it.copy(isPlaying = false) }
+            _state.update { it.copy(isPlaying = false, playWhenReady = false) }
         }
 
         override fun setPlayWhenReady(playWhenReady: Boolean) {
-            _state.update { it.copy(isPlaying = playWhenReady) }
+            _state.update { it.copy(isPlaying = playWhenReady, playWhenReady = playWhenReady) }
         }
 
         override fun seekTo(partIndex: Int, positionMs: Long) {
@@ -1042,5 +1050,279 @@ class RecordingsRemediationTest {
         } finally {
             harness.cleanup()
         }
+    }
+
+    // ==================== D01 & D03: Buffering Spinner Play Intent & Dark Palette in Light Mode ====================
+
+    @Test
+    fun savedPlayerShowsDebouncedBufferingSpinnerUnderMedia3StallAndClearsOnPauseInLightMode() = runComposeUiTest {
+        val harness = createStoreHarness(isTv = true)
+        try {
+            // autoPlayOnPrepare = false lets us simulate Media3 STATE_BUFFERING where isPlaying is FALSE
+            // while playWhenReady is TRUE.
+            val fakePlayer = FakeSavedRecordingPlayer(
+                initialState = SavedRecordingPlaybackState(
+                    isPlaying = false,
+                    isBuffering = true,
+                    hasError = false,
+                    playWhenReady = true,
+                ),
+                autoPlayOnPrepare = false,
+            )
+            val rec = Recording(
+                id = "rec-d01-stall",
+                channelId = "ch-1",
+                sourceId = "src-1",
+                channelTitle = "Cinema HD",
+                groupKey = "movies",
+                feedKey = "movies",
+                title = "Stalled Recording",
+                startMs = 0L,
+                endMs = 600_000L,
+                status = Recording.COMPLETE,
+            )
+            setContent {
+                val bridge = remember { object : PlatformUiBridge {} }
+                val factory = remember { SavedRecordingPlayerFactory { _, _, _, _, _, _ -> fakePlayer } }
+                val keyboardModeManager = remember {
+                    object : InputModeManager {
+                        override val inputMode: InputMode = InputMode.Keyboard
+                        override fun requestInputMode(inputMode: InputMode): Boolean = true
+                    }
+                }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalInputModeManager provides keyboardModeManager,
+                    LocalDialbirdPlatformUi provides bridge,
+                    LocalSavedRecordingPlayerFactory provides factory,
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.size(1280.dp, 720.dp)) {
+                            SavedPlayer(
+                                item = rec,
+                                viewModel = harness.store,
+                                profileId = UserProfileEntity.DEFAULT_ID,
+                                overrideUris = listOf("file:///stalled.ts"),
+                                onClose = {},
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Before 250ms delay expires, buffering spinner must stay hidden.
+            mainClock.advanceTimeBy(100L)
+            waitForIdle()
+            assertTrue(
+                "Spinner must not flash before 250ms buffering delay",
+                onAllNodesWithContentDescription("Buffering\u2026").fetchSemanticsNodes().isEmpty(),
+            )
+
+            // Past 250ms with playWhenReady = true && isBuffering = true && isPlaying = false:
+            // spinner appears with polite live-region semantics and Pause reflects active play intent.
+            mainClock.advanceTimeBy(250L)
+            waitForIdle()
+            onNodeWithContentDescription("Buffering\u2026")
+                .assertIsDisplayed()
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+            onNodeWithText("Pause").assertIsDisplayed()
+
+            // Pausing during a stall clears playWhenReady and hides the buffering spinner immediately.
+            onNodeWithText("Pause").performClick()
+            waitForIdle()
+            assertFalse("Pausing during stall must clear playWhenReady", fakePlayer.state.value.playWhenReady)
+            assertTrue(
+                "Spinner must clear immediately when paused",
+                onAllNodesWithContentDescription("Buffering\u2026").fetchSemanticsNodes().isEmpty(),
+            )
+            onNodeWithText("Play").assertIsDisplayed()
+        } finally {
+            harness.cleanup()
+        }
+    }
+
+    @Test
+    fun savedPlayerBindsDarkPaletteForUnavailableAndDecodeErrorStatesInLightMode() = runComposeUiTest {
+        val harness = createStoreHarness(isTv = true)
+        try {
+            val rec = Recording(
+                id = "rec-d03-dark",
+                channelId = "ch-1",
+                sourceId = "src-1",
+                channelTitle = "News HD",
+                groupKey = "news",
+                feedKey = "news",
+                title = "Missing Recording",
+                startMs = 0L,
+                endMs = 600_000L,
+                status = Recording.COMPLETE,
+            )
+            val fakePlayer = FakeSavedRecordingPlayer(
+                initialState = SavedRecordingPlaybackState(isPlaying = false, hasError = true, playWhenReady = false),
+                autoPlayOnPrepare = false,
+            )
+            var showErrorBranch by mutableStateOf(false)
+            setContent {
+                val bridge = remember { object : PlatformUiBridge {} }
+                val factory = remember { SavedRecordingPlayerFactory { _, _, _, _, _, _ -> fakePlayer } }
+                val keyboardModeManager = remember {
+                    object : InputModeManager {
+                        override val inputMode: InputMode = InputMode.Keyboard
+                        override fun requestInputMode(inputMode: InputMode): Boolean = true
+                    }
+                }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalInputModeManager provides keyboardModeManager,
+                    LocalDialbirdPlatformUi provides bridge,
+                    LocalSavedRecordingPlayerFactory provides factory,
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.size(1280.dp, 720.dp)) {
+                            SavedPlayer(
+                                item = rec,
+                                viewModel = harness.store,
+                                profileId = UserProfileEntity.DEFAULT_ID,
+                                overrideUris = if (showErrorBranch) listOf("file:///corrupt.ts") else emptyList(),
+                                onClose = {},
+                            )
+                        }
+                    }
+                }
+            }
+
+            mainClock.advanceTimeBy(100L)
+            waitForIdle()
+            onNodeWithText("Recording unavailable").assertIsDisplayed()
+            onNodeWithText("Back").assertIsDisplayed().assertIsFocused()
+
+            showErrorBranch = true
+            mainClock.advanceTimeBy(100L)
+            waitForIdle()
+            onNodeWithText("Unable to play recording").assertIsDisplayed()
+            onNodeWithText("Back").assertIsDisplayed().assertIsFocused()
+        } finally {
+            harness.cleanup()
+        }
+    }
+
+    // ==================== D02: LocalRecordingCard Secondary Menu & Details Hierarchy ====================
+
+    @Test
+    fun localRecordingCardTucksTechnicalBadgesAndPermanentDeleteBehindMoreMenu() = runComposeUiTest {
+        val rec = Recording(
+            id = "rec-d02-card",
+            channelId = "ch-1",
+            sourceId = "src-1",
+            channelTitle = "Sports HD",
+            groupKey = "sports",
+            feedKey = "sports",
+            title = "Championship Final",
+            startMs = 1_700_000_000_000L,
+            endMs = 1_700_003_600_000L,
+            status = Recording.COMPLETE,
+            originDevice = "LivingRoomTV",
+            adMarkersJson = CommercialSkipMarkers.encode(listOf(AdBreakMarker(startMs = 10_000L, endMs = 40_000L))),
+        )
+        var moreOpened = false
+        setContent {
+            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                val focusRestore = rememberTvFocusRestoreScope()
+                Box(Modifier.size(800.dp, 300.dp)) {
+                    LocalRecordingCard(
+                        item = rec,
+                        isChasePlayReady = false,
+                        progress = null,
+                        replaysLocked = false,
+                        mutationRestricted = false,
+                        canMoveToTrash = true,
+                        zone = TimeZone.getTimeZone("UTC"),
+                        use24HourTime = false,
+                        activeLocale = Locale.ENGLISH,
+                        isRtl = false,
+                        restoreRequester = null,
+                        focusRestore = focusRestore,
+                        onPlay = {},
+                        onStop = {},
+                        onMoveToTrash = {},
+                        onDelete = {},
+                        onOpenMore = { moreOpened = true },
+                    )
+                }
+            }
+        }
+
+        waitForIdle()
+        onNodeWithText("Championship Final").assertIsDisplayed()
+        onNodeWithText("Move to Trash").assertIsDisplayed()
+        assertTrue(
+            "Permanent delete must not sit directly beside Move to Trash on the card",
+            onAllNodesWithText("Delete permanently").fetchSemanticsNodes().isEmpty(),
+        )
+        assertTrue(
+            "Internal storage badge must be hidden behind More",
+            onAllNodesWithText("Internal").fetchSemanticsNodes().isEmpty(),
+        )
+        assertTrue(
+            "Origin device badge must be hidden behind More",
+            onAllNodesWithText("From LivingRoomTV").fetchSemanticsNodes().isEmpty(),
+        )
+        onNodeWithText("More").assertIsDisplayed().performClick()
+        assertTrue(moreOpened)
+    }
+
+    @Test
+    fun recordingDetailsDialogShowsTechnicalDetailsAndPermanentDelete() = runComposeUiTest {
+        val rec = Recording(
+            id = "rec-d02-dialog",
+            channelId = "ch-1",
+            sourceId = "src-1",
+            channelTitle = "Sports HD",
+            groupKey = "sports",
+            feedKey = "sports",
+            title = "Championship Final",
+            startMs = 1_700_000_000_000L,
+            endMs = 1_700_003_600_000L,
+            status = Recording.COMPLETE,
+            originDevice = "LivingRoomTV",
+            prePaddingMinutes = 5,
+            adMarkersJson = CommercialSkipMarkers.encode(listOf(AdBreakMarker(startMs = 10_000L, endMs = 40_000L))),
+        )
+        var deleteRequested = false
+        setContent {
+            val keyboardModeManager = remember {
+                object : InputModeManager {
+                    override val inputMode: InputMode = InputMode.Keyboard
+                    override fun requestInputMode(inputMode: InputMode): Boolean = true
+                }
+            }
+            CompositionLocalProvider(
+                LocalIsTvDevice provides true,
+                LocalInputModeManager provides keyboardModeManager,
+            ) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    Box(Modifier.size(900.dp, 700.dp)) {
+                        RecordingDetailsAndActionsDialog(
+                            item = rec,
+                            canDeletePermanently = true,
+                            zone = TimeZone.getTimeZone("UTC"),
+                            use24HourTime = false,
+                            activeLocale = Locale.ENGLISH,
+                            onDeletePermanently = { deleteRequested = true },
+                            onDismiss = {},
+                        )
+                    }
+                }
+            }
+        }
+
+        mainClock.advanceTimeBy(100L)
+        waitForIdle()
+        onNodeWithText("Close").assertIsDisplayed().assertIsFocused()
+        onNodeWithText("Internal").assertIsDisplayed()
+        onNodeWithText("From LivingRoomTV").assertIsDisplayed()
+        onNodeWithText("1 Ad Breaks").assertIsDisplayed()
+        onNodeWithText("Delete permanently").assertIsDisplayed().performClick()
+        assertTrue(deleteRequested)
     }
 }

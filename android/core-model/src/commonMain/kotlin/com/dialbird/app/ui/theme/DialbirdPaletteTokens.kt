@@ -31,6 +31,13 @@ data class DialbirdPaletteTokenSet(
     val overlayText: Long,
     val overlayTextMuted: Long,
     val overlayBorder: Long,
+    val overlayPanel: Long = 0xF00A1016L,
+    val overlayScrim: Long = 0xD90A1016L,
+    val overlayScrimStrong: Long = 0xF5080B10L,
+    val overlayErrorText: Long = 0xFFFFB09AL,
+    val overlayWarningText: Long = 0xFFFDE68AL,
+    val overlayDivider: Long = 0x4D5E7790L,
+    val overlayLogoPlate: Long = 0xFF101923L,
 )
 
 object DialbirdPaletteTokens {
@@ -62,6 +69,13 @@ object DialbirdPaletteTokens {
         overlayText = 0xFFE7EFF7L,
         overlayTextMuted = 0xFF94A8BEL,
         overlayBorder = 0xFF5E7790L,
+        overlayPanel = 0xF00A1016L,
+        overlayScrim = 0xD90A1016L,
+        overlayScrimStrong = 0xF5080B10L,
+        overlayErrorText = 0xFFFFB09AL,
+        overlayWarningText = 0xFFFDE68AL,
+        overlayDivider = 0x4D5E7790L,
+        overlayLogoPlate = 0xFF101923L,
     )
 
     /** Canonical Cinema Glass light palette: glare-tamed cool mist (#E2E8EE, ~80% luminance) with dark video overlays. */
@@ -92,5 +106,12 @@ object DialbirdPaletteTokens {
         overlayText = CinemaGlassDark.overlayText,
         overlayTextMuted = CinemaGlassDark.overlayTextMuted,
         overlayBorder = CinemaGlassDark.overlayBorder,
+        overlayPanel = CinemaGlassDark.overlayPanel,
+        overlayScrim = CinemaGlassDark.overlayScrim,
+        overlayScrimStrong = CinemaGlassDark.overlayScrimStrong,
+        overlayErrorText = CinemaGlassDark.overlayErrorText,
+        overlayWarningText = CinemaGlassDark.overlayWarningText,
+        overlayDivider = CinemaGlassDark.overlayDivider,
+        overlayLogoPlate = CinemaGlassDark.overlayLogoPlate,
     )
 }

@@ -1,6 +1,9 @@
 package com.dialbird.app.ui.guide
 
 import com.dialbird.app.DialbirdStore
+import com.dialbird.app.EpgSearchResult
+import com.dialbird.app.LiveNowSearchHit
+import com.dialbird.app.LiveSearchMatchKind
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.ParentalGate
@@ -12,6 +15,53 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 internal enum class GuideSearchTab { CHANNELS, PROGRAMS, LIBRARY }
+
+/** Explicit search lifecycle state so provider/DB errors never masquerade as loading or empty results (S01). */
+internal sealed interface GuideSearchOutcome<out T> {
+    data object Loading : GuideSearchOutcome<Nothing>
+    data class Success<T>(val items: List<T>) : GuideSearchOutcome<T>
+    data class Error(val message: String? = null) : GuideSearchOutcome<Nothing>
+}
+
+internal val <T> GuideSearchOutcome<T>.itemsOrNull: List<T>?
+    get() = (this as? GuideSearchOutcome.Success<T>)?.items
+
+/** Single filtered, deduplicated program result set driving tab counts, auto-tab selection, and rows (S02). */
+internal data class FilteredGuideProgramSearch(
+    val liveNowResults: List<LiveNowSearchHit>,
+    val upcomingResults: List<EpgSearchResult>,
+) {
+    val totalCount: Int get() = liveNowResults.size + upcomingResults.size
+    val isEmpty: Boolean get() = totalCount == 0
+}
+
+internal fun buildFilteredGuideProgramSearch(
+    isSavedPreset: Boolean,
+    programHits: List<EpgSearchResult>,
+    liveNowHits: List<LiveNowSearchHit>,
+): FilteredGuideProgramSearch {
+    val liveFiltered = if (isSavedPreset) {
+        emptyList()
+    } else {
+        liveNowHits
+            .asSequence()
+            .filter { it.matchKind != LiveSearchMatchKind.CHANNEL_NAME }
+            .distinctBy { hit -> hit.channel.channelId to hit.program?.startEpochSec }
+            .toList()
+    }
+    val liveAirings = liveFiltered
+        .mapNotNull { hit -> hit.program?.let { hit.channel.channelId to it.startEpochSec } }
+        .toHashSet()
+    val upcomingFiltered = programHits
+        .asSequence()
+        .distinctBy { hit -> hit.channel.channelId to hit.program.startEpochSec }
+        .filterNot { hit -> (hit.channel.channelId to hit.program.startEpochSec) in liveAirings }
+        .toList()
+    return FilteredGuideProgramSearch(
+        liveNowResults = liveFiltered,
+        upcomingResults = upcomingFiltered,
+    )
+}
 
 /** Stable IDs survive a reorder. Missing items fall back to the nearest surviving row. */
 internal class GuideSearchPositions {
@@ -31,17 +81,24 @@ internal class GuideSearchPositions {
     }
 }
 
-internal suspend fun <T> guideSearchHits(search: suspend () -> List<T>): List<T> {
-    val hits = try {
-        search()
+internal suspend fun <T> guideSearchOutcome(search: suspend () -> List<T>): GuideSearchOutcome<T> {
+    val outcome = try {
+        GuideSearchOutcome.Success(search())
     } catch (e: CancellationException) {
         throw e
-    } catch (_: Exception) {
-        emptyList()
+    } catch (e: Exception) {
+        GuideSearchOutcome.Error(e.message)
     }
     currentCoroutineContext().ensureActive()
-    return hits
+    return outcome
 }
+
+internal suspend fun <T> guideSearchHits(search: suspend () -> List<T>): List<T> =
+    when (val outcome = guideSearchOutcome(search)) {
+        is GuideSearchOutcome.Success -> outcome.items
+        is GuideSearchOutcome.Error -> emptyList()
+        GuideSearchOutcome.Loading -> emptyList()
+    }
 
 internal class GuideLibraryHit(
     val key: String,

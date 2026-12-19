@@ -7,6 +7,16 @@ struct AppleNavItem: Equatable {
     let icon: String
 }
 
+struct AppleCompactNavLayout: Equatable {
+    let primaryTabs: [AppleNavItem]
+    let overflowItems: [AppleNavItem]
+    let showMoreButton: Bool
+
+    var visibleSlotCount: Int {
+        primaryTabs.count + (showMoreButton ? 1 : 0)
+    }
+}
+
 enum AppleNavPolicy {
     static func visibleSections(for st: MainUiState) -> [AppleNavItem] {
         visibleSections(
@@ -53,15 +63,26 @@ enum AppleNavPolicy {
         return list
     }
 
-    static func compactTabItems(for st: MainUiState) -> [AppleNavItem] {
-        let mods = st.enabledModules
+    static func compactNavLayout(for st: MainUiState) -> AppleCompactNavLayout {
+        compactNavLayout(
+            modules: st.enabledModules,
+            showOnDemandTab: st.showOnDemandTab,
+            isMultiViewSupported: st.multiViewBudget.isMultiViewSupported
+        )
+    }
+
+    static func compactNavLayout(
+        modules mods: EnabledAppModules,
+        showOnDemandTab: Bool,
+        isMultiViewSupported: Bool = true
+    ) -> AppleCompactNavLayout {
         var list: [AppleNavItem] = []
         if mods.iptvLive || mods.hasAnyVod {
             list.append(AppleNavItem(section: .home, titleKey: "nav_home", icon: "house.fill"))
         }
         if mods.iptvLive {
             list.append(AppleNavItem(section: .tvGuide, titleKey: "nav_tv_guide", icon: "tv.fill"))
-            if st.multiViewBudget.isMultiViewSupported {
+            if isMultiViewSupported {
                 list.append(AppleNavItem(section: .multiView, titleKey: "nav_multi_view", icon: "square.grid.2x2.fill"))
             }
         }
@@ -71,7 +92,7 @@ enum AppleNavPolicy {
         if mods.effectiveDvr {
             list.append(AppleNavItem(section: .recordings, titleKey: "nav_recordings", icon: "record.circle"))
         }
-        if st.showOnDemandTab && mods.hasAnyVod {
+        if showOnDemandTab && mods.hasAnyVod {
             let promotePlex = mods.isPlexOnly || (mods.pinPlexRail && mods.plex)
             list.append(
                 AppleNavItem(
@@ -82,7 +103,20 @@ enum AppleNavPolicy {
             )
         }
         list.append(AppleNavItem(section: .settings, titleKey: "nav_settings", icon: "gearshape.fill"))
-        return list
+
+        // Mirror DialbirdNavPolicy.phoneBottomLayoutFor: cap visible slots at 5 (4 primary + More).
+        if list.count <= 5 {
+            return AppleCompactNavLayout(primaryTabs: list, overflowItems: [], showMoreButton: false)
+        }
+        let primaryCandidates = list.filter { $0.section != .settings }
+        let visibleTabs = Array(primaryCandidates.prefix(4))
+        let visibleSet = Set(visibleTabs.map(\.section))
+        let overflow = list.filter { !visibleSet.contains($0.section) }
+        return AppleCompactNavLayout(primaryTabs: visibleTabs, overflowItems: overflow, showMoreButton: true)
+    }
+
+    static func compactTabItems(for st: MainUiState) -> [AppleNavItem] {
+        compactNavLayout(for: st).primaryTabs
     }
 }
 
@@ -90,7 +124,17 @@ struct HybridRootView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var systemScheme
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    @Environment(\.scenePhase) private var scenePhase
     @State private var railCollapsed = false
+    @State private var showMoreNavSheet = false
+    @State private var themeScheduleTick = Date()
+
+    private func resolvedTimeZone(for st: MainUiState) -> TimeZone {
+        DialbirdTimeFormatter.resolvedTimeZone(
+            useDeviceLocal: st.useDeviceLocalTimezone,
+            manualId: st.manualTimezoneId
+        )
+    }
 
     private var theme: DialbirdTheme {
         let st = model.uiState
@@ -99,8 +143,14 @@ struct HybridRootView: View {
             systemScheme: systemScheme,
             lightStartMin: st.themeLightStartMin,
             darkStartMin: st.themeDarkStartMin,
-            isTv: st.isTvDevice
+            isTv: st.isTvDevice,
+            now: themeScheduleTick,
+            timeZone: resolvedTimeZone(for: st)
         )
+    }
+
+    private var overlayTheme: DialbirdTheme {
+        theme.darkOverlayTheme
     }
 
     private var useCompactBottomTabs: Bool {
@@ -113,6 +163,9 @@ struct HybridRootView: View {
 
     var body: some View {
         let st = model.uiState
+        let activeTz = resolvedTimeZone(for: st)
+        let scheduleTaskKey = "\(st.themeMode.name)|\(st.themeLightStartMin)|\(st.themeDarkStartMin)|\(activeTz.identifier)|\(Int64(themeScheduleTick.timeIntervalSince1970))"
+
         ZStack(alignment: .bottom) {
             theme.canvas.ignoresSafeArea()
 
@@ -138,6 +191,8 @@ struct HybridRootView: View {
                     toastView(toast)
                 }
             }
+            .environment(\.dialbirdTheme, overlayTheme)
+            .environment(\.colorScheme, .dark)
             .padding(.horizontal, 20)
             .padding(.bottom, useCompactBottomTabs && !st.singlePlayer.isSinglePlayerOpen && !st.showOnboardingOverlay ? 68 : 24)
         }
@@ -145,6 +200,31 @@ struct HybridRootView: View {
         .environment(\.locale, model.activeLocale)
         .environment(\.layoutDirection, model.activeLayoutDirection)
         .preferredColorScheme(st.themeMode == .system ? nil : (theme.isDark ? .dark : .light))
+        .task(id: scheduleTaskKey) {
+            guard st.themeMode == .scheduled else { return }
+            let now = Date()
+            guard let nextBoundary = DialbirdTheme.nextScheduleBoundaryDate(
+                after: now,
+                timeZone: activeTz,
+                lightStartMin: st.themeLightStartMin,
+                darkStartMin: st.themeDarkStartMin
+            ) else {
+                return
+            }
+            let delaySec = max(1.0, min(nextBoundary.timeIntervalSince(now) + 0.25, 86_400.0))
+            do {
+                try await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000.0))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            themeScheduleTick = Date()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active && model.uiState.themeMode == .scheduled {
+                themeScheduleTick = Date()
+            }
+        }
         .sheet(isPresented: Binding(
             get: { st.showProfilePicker },
             set: { if !$0 { model.dismissProfilePicker() } }
@@ -154,14 +234,23 @@ struct HybridRootView: View {
                 .environment(\.locale, model.activeLocale)
                 .environment(\.layoutDirection, model.activeLayoutDirection)
         }
+        .sheet(isPresented: $showMoreNavSheet) {
+            compactMoreSheet(st)
+                .environment(model)
+                .environment(\.dialbirdTheme, theme)
+                .environment(\.locale, model.activeLocale)
+                .environment(\.layoutDirection, model.activeLayoutDirection)
+        }
     }
 
     @ViewBuilder
     private func railDesktopTvShell(_ st: MainUiState) -> some View {
+        let railShowsStatus = !railCollapsed && (st.enabledModules.iptvLive || st.enabledModules.plex)
         HStack(spacing: 0) {
             navigationRail(st)
             Divider().overlay(theme.cardDivider)
             activeSectionContent(st)
+                .environment(\.dialbirdExpandedRailShowsStatus, railShowsStatus)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
@@ -220,9 +309,11 @@ struct HybridRootView: View {
                             )
                         }
                         .buttonStyle(.dialbirdFocus(cornerRadius: 10))
+                        .accessibilityAddTraits(st.activeSection == item.section ? [.isSelected] : [])
                     }
                 }
                 .padding(.horizontal, 8)
+                .padding(.vertical, 6)
             }
 
             Spacer(minLength: 8)
@@ -287,12 +378,16 @@ struct HybridRootView: View {
 
     @ViewBuilder
     private func compactPhoneShell(_ st: MainUiState) -> some View {
+        let navLayout = AppleNavPolicy.compactNavLayout(for: st)
+        let moreSelected = navLayout.overflowItems.contains { isTabHighlighted($0.section, active: st.activeSection) }
+
         VStack(spacing: 0) {
             activeSectionContent(st)
+                .environment(\.dialbirdExpandedRailShowsStatus, false)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             HStack(spacing: 2) {
-                ForEach(compactTabItems(st), id: \.section) { item in
+                ForEach(navLayout.primaryTabs, id: \.section) { item in
                     let selected = isTabHighlighted(item.section, active: st.activeSection)
                     Button {
                         model.store.selectSection(section: item.section)
@@ -303,15 +398,77 @@ struct HybridRootView: View {
                             Text(model.loc(item.titleKey))
                                 .font(DialbirdTheme.font(10, weight: selected ? .semibold : .medium))
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .padding(.vertical, 4)
                         .foregroundStyle(selected ? theme.accentText : theme.textMuted)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(model.loc(item.titleKey))
+                    .accessibilityAddTraits(selected ? [.isSelected] : [])
+                }
+
+                if navLayout.showMoreButton {
+                    Button {
+                        showMoreNavSheet = true
+                    } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: moreSelected ? "ellipsis.circle.fill" : "ellipsis.circle")
+                                .font(.system(size: 17, weight: moreSelected ? .semibold : .regular))
+                            Text(model.loc("common_more"))
+                                .font(DialbirdTheme.font(10, weight: moreSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .padding(.vertical, 4)
+                        .foregroundStyle(moreSelected ? theme.accentText : theme.textMuted)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(model.loc("common_more"))
+                    .accessibilityAddTraits(moreSelected ? [.isSelected] : [])
                 }
             }
             .background(theme.drawer.overlay(alignment: .top) { Divider().overlay(theme.cardDivider) })
+        }
+    }
+
+    @ViewBuilder
+    private func compactMoreSheet(_ st: MainUiState) -> some View {
+        let navLayout = AppleNavPolicy.compactNavLayout(for: st)
+        NavigationStack {
+            List {
+                ForEach(navLayout.overflowItems, id: \.section) { item in
+                    let selected = isTabHighlighted(item.section, active: st.activeSection)
+                    Button {
+                        showMoreNavSheet = false
+                        model.store.selectSection(section: item.section)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: item.icon)
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(selected ? theme.accentText : theme.textMuted)
+                                .frame(width: 24)
+                            Text(model.loc(item.titleKey))
+                                .font(DialbirdTheme.font(15, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(theme.textPrimary)
+                            Spacer()
+                            if selected {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(theme.accentText)
+                            }
+                        }
+                    }
+                    .accessibilityAddTraits(selected ? [.isSelected] : [])
+                }
+            }
+            .navigationTitle(model.loc("common_more"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.loc("common_close")) { showMoreNavSheet = false }
+                }
+            }
         }
     }
 
@@ -363,78 +520,86 @@ struct HybridRootView: View {
 
     @ViewBuilder
     private func reminderBannerView(_ banner: ReminderBannerState) -> some View {
+        let dark = overlayTheme
         HStack(spacing: 12) {
             Image(systemName: "bell.badge.fill")
-                .foregroundStyle(theme.accentText)
+                .foregroundStyle(dark.accentText)
             VStack(alignment: .leading, spacing: 2) {
                 Text(banner.reminder.title)
                     .font(DialbirdTheme.font(14, weight: .semibold))
-                    .foregroundStyle(theme.overlayText)
+                    .foregroundStyle(dark.overlayText)
                     .lineLimit(1)
                 Text(banner.channelTitle)
                     .font(DialbirdTheme.font(12))
-                    .foregroundStyle(theme.overlayTextMuted)
+                    .foregroundStyle(dark.overlayTextMuted)
             }
             Spacer()
-            Button(model.loc("nav_reminder_tune_now")) {
+            Button {
                 model.store.tuneActiveReminderBanner()
+            } label: {
+                Text(model.loc("nav_reminder_tune_now"))
+                    .foregroundStyle(dark.onAccent)
             }
             .buttonStyle(.borderedProminent)
-            .tint(theme.accent)
+            .tint(dark.accent)
 
             Button(model.loc("common_dismiss")) {
                 model.store.dismissReminderBanner(acknowledge: true)
             }
             .buttonStyle(.bordered)
+            .foregroundStyle(dark.overlayText)
         }
         .padding(14)
-        .background(RoundedRectangle(cornerRadius: 14).fill(theme.overlayCard))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(theme.overlayBorder, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 14).fill(dark.overlayCard))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(dark.overlayBorder, lineWidth: 1))
     }
 
     @ViewBuilder
     private func scoreAlertBannerView(_ alert: LiveScoreAlert) -> some View {
+        let dark = overlayTheme
         HStack(spacing: 12) {
             Image(systemName: "sportscourt.fill")
-                .foregroundStyle(theme.liveGreen)
+                .foregroundStyle(dark.liveGreen)
             VStack(alignment: .leading, spacing: 2) {
                 Text(alert.headline)
                     .font(DialbirdTheme.font(14, weight: .semibold))
-                    .foregroundStyle(theme.overlayText)
+                    .foregroundStyle(dark.overlayText)
                 Text(alert.isSpoilerSafe ? alert.leagueLabel : "\(alert.leagueLabel) · \(alert.detail)")
                     .font(DialbirdTheme.font(12))
-                    .foregroundStyle(theme.overlayTextMuted)
+                    .foregroundStyle(dark.overlayTextMuted)
             }
             Spacer()
             Button(model.loc("common_dismiss")) {
                 model.store.dismissScoreAlert()
             }
             .buttonStyle(.bordered)
+            .foregroundStyle(dark.overlayText)
         }
         .padding(12)
-        .background(RoundedRectangle(cornerRadius: 14).fill(theme.overlayCard))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(theme.overlayBorder, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 14).fill(dark.overlayCard))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(dark.overlayBorder, lineWidth: 1))
     }
 
     @ViewBuilder
     private func toastView(_ toast: ToastState) -> some View {
+        let dark = overlayTheme
         HStack(spacing: 12) {
             Text(toast.message)
                 .font(DialbirdTheme.font(13, weight: .medium))
-                .foregroundStyle(theme.overlayText)
+                .foregroundStyle(dark.overlayText)
             if let action = toast.action {
                 Button(action.label) {
                     model.store.invokeToastAction()
                 }
                 .font(DialbirdTheme.font(13, weight: .bold))
-                .foregroundStyle(theme.accentText)
+                .foregroundStyle(dark.accentText)
                 .buttonStyle(.dialbirdPillFocus)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(Capsule().fill(theme.overlayCard))
-        .overlay(Capsule().strokeBorder(theme.overlayBorder, lineWidth: 1))
+        .background(Capsule().fill(dark.overlayCard))
+        .overlay(Capsule().strokeBorder(dark.overlayBorder, lineWidth: 1))
     }
 
     private func isTabHighlighted(_ tab: NavSection, active: NavSection) -> Bool {

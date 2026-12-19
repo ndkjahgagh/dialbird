@@ -442,15 +442,25 @@ internal class SettingsCoordinator(
     }
 
     fun setThemeLightStartMin(minuteOfDay: Int) {
-        val clamped = ((minuteOfDay % 1440) + 1440) % 1440
-        store.prefs.edit { putInt("theme_light_start_min", clamped) }
-        store.uiStateHolder.update { it.copy(themeLightStartMin = clamped) }
+        val cur = store.uiStateHolder.value
+        val next = resolveNonEqualThemeScheduleMinute(
+            currentMin = cur.themeLightStartMin,
+            requestedMin = minuteOfDay,
+            otherMin = cur.themeDarkStartMin,
+        )
+        store.prefs.edit { putInt("theme_light_start_min", next) }
+        store.uiStateHolder.update { it.copy(themeLightStartMin = next) }
     }
 
     fun setThemeDarkStartMin(minuteOfDay: Int) {
-        val clamped = ((minuteOfDay % 1440) + 1440) % 1440
-        store.prefs.edit { putInt("theme_dark_start_min", clamped) }
-        store.uiStateHolder.update { it.copy(themeDarkStartMin = clamped) }
+        val cur = store.uiStateHolder.value
+        val next = resolveNonEqualThemeScheduleMinute(
+            currentMin = cur.themeDarkStartMin,
+            requestedMin = minuteOfDay,
+            otherMin = cur.themeLightStartMin,
+        )
+        store.prefs.edit { putInt("theme_dark_start_min", next) }
+        store.uiStateHolder.update { it.copy(themeDarkStartMin = next) }
     }
 
     fun setAppLanguage(tag: String) {
@@ -703,5 +713,17 @@ internal class SettingsCoordinator(
         internal const val JOB_ZAP_DEBOUNCE = "zap_debounce"
         internal const val JOB_ERROR_RECOVERY = "error_recovery"
         internal const val JOB_STALL_WATCHDOG = "stall_watchdog"
+
+        internal fun resolveNonEqualThemeScheduleMinute(
+            currentMin: Int,
+            requestedMin: Int,
+            otherMin: Int,
+        ): Int {
+            val clamped = ((requestedMin % 1440) + 1440) % 1440
+            val other = ((otherMin % 1440) + 1440) % 1440
+            if (clamped != other) return clamped
+            val cur = ((currentMin % 1440) + 1440) % 1440
+            return if (cur != other) cur else (other + 30) % 1440
+        }
     }
 }

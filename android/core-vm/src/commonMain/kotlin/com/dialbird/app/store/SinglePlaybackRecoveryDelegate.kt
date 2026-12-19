@@ -724,7 +724,7 @@ internal class SinglePlaybackRecoveryDelegate(
             }
         }
         if (slotIndex == 0 && !store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen && store.uiStateHolder.value.guidePreviewChannelId != null) {
-            playback.stopGuidePreview()
+            playback.handleGuidePreviewFailure(store.uiStateHolder.value.guidePreviewChannelId)
             return
         }
         val streamUrl = state?.currentStreamUrl ?: tileSlot?.currentStreamUrl.orEmpty()
@@ -1034,7 +1034,7 @@ internal class SinglePlaybackRecoveryDelegate(
             return
         }
         if (slotIndex == 0 && !store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen && store.uiStateHolder.value.guidePreviewChannelId != null) {
-            playback.stopGuidePreview()
+            playback.handleGuidePreviewFailure(store.uiStateHolder.value.guidePreviewChannelId)
             return
         }
         val httpCode = event.httpStatusCode

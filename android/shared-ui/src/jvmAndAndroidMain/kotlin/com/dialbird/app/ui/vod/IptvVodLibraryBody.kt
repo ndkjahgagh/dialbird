@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -43,6 +44,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
@@ -133,36 +135,46 @@ internal fun IptvVodLibraryBody(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                DialbirdActionPill(
-                    label = stringResource(Res.string.vod_movies),
-                    selected = vod.selectedKind == VodKind.MOVIE,
-                    accentTint = DialbirdGold,
-                    focusRequester = resolvedKindRequester,
-                    modifier = Modifier.focusProperties {
-                        start = navigationFocusRequester ?: FocusRequester.Cancel
-                        up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
-                        down = when {
-                            hasCategories -> categoryRowFocusRequester
-                            vod.errorMessage == null && hasGridItems -> gridEntryFocusRequester
-                            else -> FocusRequester.Default
-                        }
-                    },
-                    onClick = { viewModel.selectIptvVodKind(VodKind.MOVIE) },
-                )
-                DialbirdActionPill(
-                    label = stringResource(Res.string.vod_series),
-                    selected = vod.selectedKind == VodKind.SERIES,
-                    accentTint = DialbirdGold,
-                    modifier = Modifier.focusProperties {
-                        up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
-                        down = when {
-                            hasCategories -> categoryRowFocusRequester
-                            vod.errorMessage == null && hasGridItems -> gridEntryFocusRequester
-                            else -> FocusRequester.Default
-                        }
-                    },
-                    onClick = { viewModel.selectIptvVodKind(VodKind.SERIES) },
-                )
+                Row(
+                    modifier = Modifier.selectableGroup(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.vod_movies),
+                        selected = vod.selectedKind == VodKind.MOVIE,
+                        selectable = true,
+                        role = Role.Tab,
+                        accentTint = DialbirdGold,
+                        focusRequester = resolvedKindRequester,
+                        modifier = Modifier.focusProperties {
+                            start = navigationFocusRequester ?: FocusRequester.Cancel
+                            up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
+                            down = when {
+                                hasCategories -> categoryRowFocusRequester
+                                vod.errorMessage == null && hasGridItems -> gridEntryFocusRequester
+                                else -> FocusRequester.Default
+                            }
+                        },
+                        onClick = { viewModel.selectIptvVodKind(VodKind.MOVIE) },
+                    )
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.vod_series),
+                        selected = vod.selectedKind == VodKind.SERIES,
+                        selectable = true,
+                        role = Role.Tab,
+                        accentTint = DialbirdGold,
+                        modifier = Modifier.focusProperties {
+                            up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
+                            down = when {
+                                hasCategories -> categoryRowFocusRequester
+                                vod.errorMessage == null && hasGridItems -> gridEntryFocusRequester
+                                else -> FocusRequester.Default
+                            }
+                        },
+                        onClick = { viewModel.selectIptvVodKind(VodKind.SERIES) },
+                    )
+                }
                 ClubhouseTextField(
                     value = searchDraft,
                     onValueChange = { searchDraft = it },
@@ -209,6 +221,7 @@ internal fun IptvVodLibraryBody(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .selectableGroup()
                 .focusGroup(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -216,6 +229,8 @@ internal fun IptvVodLibraryBody(
             DialbirdActionPill(
                 label = stringResource(Res.string.vod_movies),
                 selected = vod.selectedKind == VodKind.MOVIE,
+                selectable = true,
+                role = Role.Tab,
                 accentTint = DialbirdGold,
                 focusRequester = resolvedKindRequester,
                 modifier = Modifier.focusProperties {
@@ -228,6 +243,8 @@ internal fun IptvVodLibraryBody(
             DialbirdActionPill(
                 label = stringResource(Res.string.vod_series),
                 selected = vod.selectedKind == VodKind.SERIES,
+                selectable = true,
+                role = Role.Tab,
                 accentTint = DialbirdGold,
                 modifier = Modifier.focusProperties {
                     end = FocusRequester.Cancel
@@ -297,6 +314,7 @@ internal fun IptvVodLibraryBody(
         } else if (hasCategories) {
             LazyRow(
                 modifier = Modifier
+                    .selectableGroup()
                     .focusRequester(categoryRowFocusRequester)
                     .focusGroup(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -307,6 +325,8 @@ internal fun IptvVodLibraryBody(
                     DialbirdActionPill(
                         label = cat.name,
                         selected = vod.selectedCategoryId == cat.id,
+                        selectable = true,
+                        role = Role.Tab,
                         accentTint = DialbirdGold,
                         modifier = Modifier.focusProperties {
                             start = if (isFirstCat) FocusRequester.Cancel else FocusRequester.Default
@@ -449,6 +469,7 @@ internal fun IptvVodLibraryBody(
                             imageLoader = defaultImageLoader,
                             retryGeneration = retryGeneration,
                             progressFraction = frac,
+                            remainingMs = prog?.let { remainingPlaybackMs(it.durationMs, it.positionMs) },
                             isInWatchlist = inWatchlist,
                             onToggleWatchlist = {
                                 viewModel.toggleVodWatchlist(

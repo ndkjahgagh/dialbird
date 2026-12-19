@@ -738,7 +738,7 @@ internal class SinglePlaybackCoordinator(
     fun handleStreamUnavailable(index: Int, code: PlaybackErrorCode, message: String) {
         val stNow = store.uiStateHolder.value
         if (index == 0 && !stNow.singlePlayer.isSinglePlayerOpen && stNow.guidePreviewChannelId != null) {
-            stopGuidePreview()
+            handleGuidePreviewFailure(stNow.guidePreviewChannelId)
             if (code != PlaybackErrorCode.RECORDING_HANDOFF) store.showToast(message)
         } else {
             val previousAudio = stNow.multiView.audioPlayingTileIndex
@@ -1119,6 +1119,15 @@ internal class SinglePlaybackCoordinator(
         startGuidePreviewPlayback(rawChannel)
     }
 
+    internal var lastFailedGuidePreviewChannelId: String? = null
+
+    internal fun handleGuidePreviewFailure(channelId: String? = store.uiStateHolder.value.guidePreviewChannelId) {
+        if (!channelId.isNullOrBlank()) {
+            lastFailedGuidePreviewChannelId = channelId
+        }
+        stopGuidePreview()
+    }
+
     fun startGuidePreviewPlayback(channel: ChannelEntity) {
         val stNow = store.uiStateHolder.value
         if (!canRunGuidePreview(stNow) ||
@@ -1126,7 +1135,12 @@ internal class SinglePlaybackCoordinator(
         ) {
             return
         }
-        val req = liveRequest(channel) ?: return
+        val req = liveRequest(channel) ?: run {
+            lastFailedGuidePreviewChannelId = channel.channelId
+            stopGuidePreview()
+            return
+        }
+        lastFailedGuidePreviewChannelId = null
         store.uiStateHolder.update { it.copy(guidePreviewChannelId = channel.channelId) }
         val cfg = store.currentEngineConfig(channel.channelId).copy(
             liveBufferProfile = LiveBufferProfile.FAST_ZAP,

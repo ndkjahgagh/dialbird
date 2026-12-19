@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,6 +38,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -49,12 +51,12 @@ import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.rememberPlatformArtworkHost
 import com.dialbird.app.ui.rememberSaveableTvFocusRestoreScope
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdDrawerBlack
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdInfoCard
-import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.vm.OfflineDownloadPolicy
@@ -68,10 +70,10 @@ import org.jetbrains.compose.resources.stringResource
 internal val VodBannerShape = RoundedCornerShape(10.dp)
 internal val VodRatingBadgeShape = RoundedCornerShape(6.dp)
 internal val VodHeroPosterShape = RoundedCornerShape(10.dp)
-internal val VodScrimBadgeFill = Color(0xD40A1016)
+internal val VodScrimBadgeFill = CinemaGlassDarkPalette.overlayScrim
 internal val VodScrimRatingGold = Color(0xFFF3C969)
 internal val VodScrimProgressGreen = Color(0xFF4ADE80)
-internal val VodScrimTrack = Color(0x88000000)
+internal val VodScrimTrack = CinemaGlassDarkPalette.overlayCard
 
 internal class RowFocusReturnTarget {
     var lastFocusedKey: String? = null
@@ -131,6 +133,21 @@ fun OnDemandScreen(
     val showJellyfin = mods.jellyfin && state.jellyfin.isConfigured
     val totalSources = (if (showPlex) 1 else 0) + (if (showJellyfin) 1 else 0) + vodSources.size
     val activeWatchlist = remember(state.vodWatchlist) { state.vodWatchlist.filter { !it.deleted } }
+    val accessibleDownloads = remember(
+        state.vodDownloads,
+        state.parent,
+        state.activeProfile,
+        state.plex,
+        state.jellyfin,
+        state.sources,
+        state.unifiedContinueWatching,
+        state.allEnabledChannels,
+        state.isProfileSelectionRequired,
+    ) {
+        state.vodDownloads
+            .filter { dl -> OfflineDownloadPolicy.canAccess(dl, state) }
+            .distinctBy { it.downloadId }
+    }
     val showWatchlistTab = !mods.isPlexOnly && (activeWatchlist.isNotEmpty() || state.unifiedContinueWatching.isNotEmpty())
     var downloadsTabSelected by rememberSaveable { mutableStateOf(false) }
     var watchlistTabSelected by rememberSaveable { mutableStateOf(false) }
@@ -168,12 +185,14 @@ fun OnDemandScreen(
         (activeKey.isNotEmpty() && mods.iptvVod && state.iptvVodEnabled)
     val hasFocusableBody = when {
         watchlistTabSelected -> state.unifiedContinueWatching.isNotEmpty() || activeWatchlist.isNotEmpty()
-        downloadsTabSelected -> state.vodDownloads.isNotEmpty()
+        downloadsTabSelected -> accessibleDownloads.isNotEmpty()
         activeKey == "plex" && showPlex -> true
         activeKey == "jellyfin" && showJellyfin -> true
         activeKey.isNotEmpty() && mods.iptvVod && state.iptvVodEnabled -> true
         else -> false
     }
+    val hideRefreshForDisconnectedPlex =
+        activeKey == "plex" && showPlex && !downloadsTabSelected && !watchlistTabSelected && !state.plex.isConfigured
 
     var artworkRetryGen by remember { mutableIntStateOf(0) }
     var lastSeenSessionRevision by remember { mutableIntStateOf(state.jellyfin.sessionRevision) }
@@ -281,6 +300,7 @@ fun OnDemandScreen(
                     state = sourceRowState,
                     modifier = Modifier
                         .weight(1f)
+                        .selectableGroup()
                         .focusRequester(primarySourceFocus)
                         .focusGroup(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -293,6 +313,8 @@ fun OnDemandScreen(
                             DialbirdActionPill(
                                 label = if (!server.contains(service, true)) "$service · $server" else server,
                                 selected = !downloadsTabSelected && !watchlistTabSelected && activeKey == "plex",
+                                selectable = true,
+                                role = Role.Tab,
                                 accentTint = DialbirdGold,
                                 focusRequester = pillReq,
                                 onPillFocusChanged = { focused -> if (focused) headerFocusReturn.lastFocusedKey = "plex" },
@@ -317,6 +339,8 @@ fun OnDemandScreen(
                             DialbirdActionPill(
                                 label = if (!server.contains(service, true)) "$service · $server" else server,
                                 selected = !downloadsTabSelected && !watchlistTabSelected && activeKey == "jellyfin",
+                                selectable = true,
+                                role = Role.Tab,
                                 accentTint = DialbirdGold,
                                 focusRequester = pillReq,
                                 onPillFocusChanged = { focused -> if (focused) headerFocusReturn.lastFocusedKey = "jellyfin" },
@@ -339,6 +363,8 @@ fun OnDemandScreen(
                         DialbirdActionPill(
                             label = src.name,
                             selected = !downloadsTabSelected && !watchlistTabSelected && activeKey == src.id,
+                            selectable = true,
+                            role = Role.Tab,
                             accentTint = DialbirdGold,
                             focusRequester = pillReq,
                             onPillFocusChanged = { focused -> if (focused) headerFocusReturn.lastFocusedKey = src.id },
@@ -357,19 +383,25 @@ fun OnDemandScreen(
                     item(key = "src_downloads") {
                         val pillReq = rememberRowItemFocusRequester(headerFocusReturn, "downloads")
                         DialbirdActionPill(
-                            label = if (state.vodDownloads.isNotEmpty()) {
-                                stringResource(Res.string.vod_downloads_tab_count, state.vodDownloads.size)
+                            label = if (accessibleDownloads.isNotEmpty()) {
+                                stringResource(Res.string.vod_downloads_tab_count, accessibleDownloads.size)
                             } else {
                                 stringResource(Res.string.vod_downloads_tab)
                             },
                             selected = downloadsTabSelected && !watchlistTabSelected,
-                            accentTint = DialbirdLiveGreen,
+                            selectable = true,
+                            role = Role.Tab,
+                            accentTint = DialbirdGold,
                             focusRequester = pillReq,
                             onPillFocusChanged = { focused -> if (focused) headerFocusReturn.lastFocusedKey = "downloads" },
                             modifier = Modifier.focusProperties {
                                 start = if (totalSources == 0) (navigationFocusRequester ?: FocusRequester.Cancel) else FocusRequester.Default
                                 if (topNav != null) up = topNav
-                                end = if (showWatchlistTab) FocusRequester.Default else refreshRequester
+                                end = when {
+                                    showWatchlistTab -> FocusRequester.Default
+                                    !hideRefreshForDisconnectedPlex -> refreshRequester
+                                    else -> FocusRequester.Cancel
+                                }
                                 down = if (hasFocusableBody) bodyEntryRequester else FocusRequester.Default
                             },
                             onClick = {
@@ -385,12 +417,14 @@ fun OnDemandScreen(
                             DialbirdActionPill(
                                 label = if (activeWatchlist.isNotEmpty()) "$wlTitle (${activeWatchlist.size})" else wlTitle,
                                 selected = watchlistTabSelected,
+                                selectable = true,
+                                role = Role.Tab,
                                 accentTint = DialbirdGold,
                                 focusRequester = pillReq,
                                 onPillFocusChanged = { focused -> if (focused) headerFocusReturn.lastFocusedKey = "watchlist" },
                                 modifier = Modifier.focusProperties {
                                     if (topNav != null) up = topNav
-                                    end = refreshRequester
+                                    end = if (!hideRefreshForDisconnectedPlex) refreshRequester else FocusRequester.Cancel
                                     down = if (hasFocusableBody) bodyEntryRequester else FocusRequester.Default
                                 },
                                 onClick = {
@@ -416,34 +450,36 @@ fun OnDemandScreen(
                     modifier = Modifier.weight(1f),
                 )
             }
-            Spacer(Modifier.width(8.dp))
-            DialbirdActionPill(
-                label = stringResource(Res.string.common_refresh),
-                focusRequester = refreshRequester,
-                modifier = Modifier.focusProperties {
-                    start = if (headerTakesEntry) FocusRequester.Default else (navigationFocusRequester ?: FocusRequester.Cancel)
-                    end = FocusRequester.Cancel
-                    down = if (headerTakesEntry && hasFocusableBody) {
-                        bodyEntryRequester
-                    } else if (!headerTakesEntry && hasActiveBody && hasFocusableBody) {
-                        contentEntryFocusRequester ?: bodyEntryRequester
-                    } else {
-                        refreshRequester
-                    }
-                },
-                onClick = {
-                    artworkRetryGen++
-                    val plex = state.plex
-                    val section = plex.selectedSectionKey
-                    val refreshPlex = activeKey == "plex" && !downloadsTabSelected && !watchlistTabSelected &&
-                        plex.isConfigured && !plex.homeSessionLocked
-                    when {
-                        refreshPlex && plex.searchQuery.isNotBlank() -> viewModel.searchPlex(plex.searchQuery)
-                        refreshPlex && section != null -> viewModel.loadPlexSectionItems(section, offset = 0)
-                        else -> viewModel.refreshActiveOnDemand()
-                    }
-                },
-            )
+            if (!hideRefreshForDisconnectedPlex) {
+                Spacer(Modifier.width(8.dp))
+                DialbirdActionPill(
+                    label = stringResource(Res.string.common_refresh),
+                    focusRequester = refreshRequester,
+                    modifier = Modifier.focusProperties {
+                        start = if (headerTakesEntry) FocusRequester.Default else (navigationFocusRequester ?: FocusRequester.Cancel)
+                        end = FocusRequester.Cancel
+                        down = if (headerTakesEntry && hasFocusableBody) {
+                            bodyEntryRequester
+                        } else if (!headerTakesEntry && hasActiveBody && hasFocusableBody) {
+                            contentEntryFocusRequester ?: bodyEntryRequester
+                        } else {
+                            refreshRequester
+                        }
+                    },
+                    onClick = {
+                        artworkRetryGen++
+                        val plex = state.plex
+                        val section = plex.selectedSectionKey
+                        val refreshPlex = activeKey == "plex" && !downloadsTabSelected && !watchlistTabSelected &&
+                            plex.isConfigured && !plex.homeSessionLocked
+                        when {
+                            refreshPlex && plex.searchQuery.isNotBlank() -> viewModel.searchPlex(plex.searchQuery)
+                            refreshPlex && section != null -> viewModel.loadPlexSectionItems(section, offset = 0)
+                            else -> viewModel.refreshActiveOnDemand()
+                        }
+                    },
+                )
+            }
         }
 
         if (!downloadsTabSelected && !watchlistTabSelected && state.personFilterQuery.isNotBlank()) {
@@ -480,7 +516,7 @@ fun OnDemandScreen(
             )
         } else if (downloadsTabSelected) {
             VodDownloadsBody(
-                downloads = state.vodDownloads,
+                downloads = accessibleDownloads,
                 state = state,
                 imageLoader = defaultImageLoader,
                 jfImageLoader = jfImageLoader,

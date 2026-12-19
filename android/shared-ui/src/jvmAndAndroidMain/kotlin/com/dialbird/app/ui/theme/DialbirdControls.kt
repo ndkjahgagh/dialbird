@@ -71,6 +71,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.MainUiState
@@ -136,7 +137,7 @@ private fun SyncStatusSubtitle(
     val canTapError = hasError && !isSyncing && onOpenSources != null
     val clickModifier = if (canTapError) {
         modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(DialbirdShapeBadge)
             .clickable(onClick = onOpenSources!!)
             .padding(horizontal = 4.dp, vertical = 2.dp)
     } else {
@@ -319,15 +320,17 @@ private fun Modifier.controlSurface(
     outline: Color,
     focused: Boolean,
     innerGapColor: Color? = null,
+    innerBorderColor: Color? = null,
+    strokeWidth: Dp = if (focused) CinemaTokens.FocusWidthTv else CinemaTokens.BorderWidthHairline,
 ): Modifier = drawWithCache {
-    val sw = if (focused) 2.5.dp.toPx() else 1.dp.toPx()
+    val sw = strokeWidth.toPx()
     val stroke = Stroke(width = sw)
     val half = sw / 2f
     val origin = Offset(half, half)
     val bounds = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
     val baseRadiusPx = CinemaTokens.RadiusControl.toPx()
     val radius = CornerRadius((baseRadiusPx - half).coerceAtLeast(0f))
-    val gapStrokeWidth = 1.dp.toPx()
+    val gapStrokeWidth = CinemaTokens.FocusGap.toPx()
     val gapInset = sw + gapStrokeWidth / 2f
     val gapOrigin = Offset(gapInset, gapInset)
     val gapBounds = Size(
@@ -336,10 +339,22 @@ private fun Modifier.controlSurface(
     )
     val gapRadius = CornerRadius((baseRadiusPx - gapInset).coerceAtLeast(0f))
     val gapStroke = Stroke(width = gapStrokeWidth)
+    val innerBorderSw = CinemaTokens.BorderWidthHairline.toPx()
+    val innerBorderInset = sw + gapStrokeWidth + innerBorderSw / 2f
+    val innerBorderOrigin = Offset(innerBorderInset, innerBorderInset)
+    val innerBorderBounds = Size(
+        (size.width - innerBorderInset * 2f).coerceAtLeast(0f),
+        (size.height - innerBorderInset * 2f).coerceAtLeast(0f),
+    )
+    val innerBorderRadius = CornerRadius((baseRadiusPx - innerBorderInset).coerceAtLeast(0f))
+    val innerBorderStroke = Stroke(width = innerBorderSw)
     onDrawBehind {
         drawRoundRect(fill, origin, bounds, radius)
         if (innerGapColor != null && focused) {
             drawRoundRect(innerGapColor, gapOrigin, gapBounds, gapRadius, style = gapStroke)
+        }
+        if (innerBorderColor != null && focused) {
+            drawRoundRect(innerBorderColor, innerBorderOrigin, innerBorderBounds, innerBorderRadius, style = innerBorderStroke)
         }
         drawRoundRect(outline, origin, bounds, radius, style = stroke)
     }
@@ -397,29 +412,40 @@ fun DialbirdActionPill(
         !enabled -> if (onDarkVideo) effectivePalette.overlayBorder.copy(alpha = 0.6f) else palette.cardDivider.copy(alpha = 0.75f)
         isFocused -> effectivePalette.focusRing
         selected -> accent.copy(alpha = 0.9f)
-        hasSemanticTint -> accent.copy(alpha = 0.72f)
+        hasSemanticTint -> accent.copy(alpha = 0.85f)
         else -> if (onDarkVideo) effectivePalette.overlayBorder else palette.borderSubtle
+    }
+    val strokeWidth = when {
+        isFocused -> CinemaTokens.FocusWidthTv
+        enabled && hasSemanticTint && !selected -> CinemaTokens.BorderWidthSemantic
+        else -> CinemaTokens.BorderWidthHairline
     }
     // VP1-02 / UX-01: Dark semantic fills (luminance <= 0.177f) require white ink for WCAG AA contrast.
     val selectedFg = if (accent.luminance() > 0.177f) {
-        if (accent == effectivePalette.accent && effectivePalette.onAccent.luminance() <= 0.177f) effectivePalette.onAccent else Color(0xFF061820)
+        if (accent == effectivePalette.accent && effectivePalette.onAccent.luminance() <= 0.177f) effectivePalette.onAccent else CinemaGlassDarkPalette.onAccent
     } else {
         Color.White
     }
+    // C01: Non-selected semantic pills (e.g. Delete/error, warning, liveGreen) always use high-contrast
+    // primary ink over subtle tints with a strong semantic border so focused/pressed states stay well above 4.5:1.
     val textColor = when {
         !enabled -> if (onDarkVideo) effectivePalette.overlayTextMuted.copy(alpha = 0.72f) else palette.textSubtle
         selected -> selectedFg
-        hasSemanticTint -> accent
+        hasSemanticTint -> if (onDarkVideo) effectivePalette.overlayText else palette.textPrimary
         isFocused -> if (onDarkVideo) effectivePalette.overlayText else palette.textPrimary
         else -> if (onDarkVideo) effectivePalette.overlayText else palette.pillTextIdle
     }
-    val innerGapColor = if (enabled && selected && isFocused) {
+    val innerGapColor = if (enabled && isFocused && (selected || hasSemanticTint)) {
         if (onDarkVideo) effectivePalette.overlayCard else palette.canvas
     } else null
+    val innerSemanticBorder = if (enabled && isFocused && hasSemanticTint && !selected) {
+        accent.copy(alpha = 0.9f)
+    } else null
     val baseMod = if (focusRequester != null) modifier.focusRequester(focusRequester) else modifier
-    val resolvedRole = role ?: if (selectable) Role.RadioButton else Role.Button
+    val isSelectable = selectable || role == Role.Tab || role == Role.RadioButton
+    val resolvedRole = role ?: if (isSelectable) Role.RadioButton else Role.Button
     val interactionSource = remember { MutableInteractionSource() }
-    val interactionMod = if (selectable) {
+    val interactionMod = if (isSelectable) {
         Modifier.selectable(
             selected = selected,
             interactionSource = interactionSource,
@@ -452,9 +478,9 @@ fun DialbirdActionPill(
             .then(interactionMod)
             .padding(vertical = 3.dp)
             .clip(DialbirdShapeControl)
-            .controlSurface(bg, borderColor, isFocused, innerGapColor)
+            .controlSurface(bg, borderColor, isFocused, innerGapColor, innerSemanticBorder, strokeWidth)
             .indication(interactionSource, LocalIndication.current)
-            .padding(horizontal = 14.dp, vertical = 5.dp),
+            .padding(horizontal = 14.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
         Row(
@@ -462,7 +488,7 @@ fun DialbirdActionPill(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (selectable && selected) {
+            if (isSelectable && selected) {
                 DialbirdCheckGlyph(tint = textColor, size = 12.dp)
             }
             if (leadingIcon != null) {
@@ -491,9 +517,9 @@ fun DialbirdMetadataTag(text: String, tint: Color = DialbirdTextMuted) {
     Box(
         modifier = Modifier
             .drawWithCache {
-                val sw = 1.dp.toPx()
+                val sw = CinemaTokens.BorderWidthHairline.toPx()
                 val half = sw / 2f
-                val r = 4.dp.toPx()
+                val r = CinemaTokens.RadiusTag.toPx()
                 val cr = CornerRadius(r, r)
                 val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
                 val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
@@ -564,10 +590,12 @@ fun DialbirdDoubleRingCard(
     val isTv = LocalIsTvDevice.current
     val scaleAnim = remember(hasEverFocused) { if (hasEverFocused) Animatable(1f) else null }
     if (scaleAnim != null) {
-        val targetScale = if (focused && motionEnabled && !onDarkVideo) (if (isTv) 1.03f else 1.015f) else 1f
+        val targetScale = if (focused && motionEnabled && !onDarkVideo) {
+            if (isTv) CinemaTokens.FOCUS_SCALE_ARTWORK else CinemaTokens.FOCUS_SCALE_COMPACT
+        } else 1f
         LaunchedEffect(targetScale) {
             if (scaleAnim.value != targetScale) {
-                scaleAnim.animateTo(targetScale, tween(durationMillis = 120, easing = FastOutSlowInEasing))
+                scaleAnim.animateTo(targetScale, tween(durationMillis = CinemaTokens.FOCUS_TRANSITION_MS, easing = FastOutSlowInEasing))
             }
         }
     }
@@ -585,8 +613,8 @@ fun DialbirdDoubleRingCard(
         if (focused) palette.accentText.copy(alpha = 0.50f) else palette.cardDivider
     }
 
-    val channelOptionsLabel = if (onLongClick != null) {
-        longClickLabel ?: stringResource(Res.string.guide_channel_options)
+    val resolvedLongClickLabel = if (onLongClick != null) {
+        longClickLabel?.takeIf { it.isNotBlank() }
     } else null
 
     // Keep the modifier chain structurally invariant across focus transitions so Compose never
@@ -599,10 +627,10 @@ fun DialbirdDoubleRingCard(
                 scaleY = s
             }
             .then(
-                if (onLongClick != null && channelOptionsLabel != null) {
+                if (onLongClick != null && resolvedLongClickLabel != null) {
                     Modifier.semantics {
                         customActions = listOf(
-                            CustomAccessibilityAction(channelOptionsLabel) {
+                            CustomAccessibilityAction(resolvedLongClickLabel) {
                                 currentOnLongClick?.invoke()
                                 true
                             },
@@ -613,9 +641,9 @@ fun DialbirdDoubleRingCard(
                 }
             )
             .drawWithCache {
-                val outerSw = if (isTv) 2.5.dp.toPx() else 2.dp.toPx()
+                val outerSw = if (isTv) CinemaTokens.FocusWidthTv.toPx() else CinemaTokens.FocusWidthCompact.toPx()
                 val outerHalf = outerSw / 2f
-                val outerR = 10.5.dp.toPx()
+                val outerR = CinemaTokens.RadiusCardOuter.toPx()
                 val outerCr = CornerRadius((outerR - outerHalf).coerceAtLeast(0f))
                 val outerSize = Size((size.width - outerSw).coerceAtLeast(0f), (size.height - outerSw).coerceAtLeast(0f))
                 val outerStroke = Stroke(width = outerSw)
@@ -626,11 +654,11 @@ fun DialbirdDoubleRingCard(
                     }
                 }
             }
-            .padding(2.5.dp)
+            .padding(CinemaTokens.CardRingPadding)
             .drawWithCache {
-                val sw = 1.dp.toPx()
+                val sw = CinemaTokens.BorderWidthHairline.toPx()
                 val half = sw / 2f
-                val r = 8.dp.toPx()
+                val r = CinemaTokens.RadiusGuideCell.toPx()
                 val cr = CornerRadius(r, r)
                 val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
                 val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
@@ -640,7 +668,7 @@ fun DialbirdDoubleRingCard(
                     drawRoundRect(innerBorder, Offset(half, half), insetSize, insetCr, style = stroke)
                 }
             }
-            .clip(DialbirdShapeControl)
+            .clip(DialbirdShapeGuideCell)
             .onFocusChanged {
                 focused = it.hasFocus
                 selfFocused = it.isFocused
@@ -680,7 +708,7 @@ fun DialbirdDoubleRingCard(
                             keyHold.longPressJob?.cancel()
                             keyHold.longPressJob = if (currentOnLongClick != null) {
                                 scope.launch {
-                                    delay(560L)
+                                    delay(CinemaTokens.LONG_PRESS_MS)
                                     if (keyHold.okDownArmed && !keyHold.longPressConsumed) {
                                         keyHold.longPressConsumed = true
                                         keyHold.okDownArmed = false
@@ -782,6 +810,8 @@ fun DialbirdInfoCard(
     }
 }
 
+private val OverlayFavoriteStar = Color(0xFFF3C969)
+
 @Composable
 fun DialbirdFavoritePill(
     isFavorite: Boolean,
@@ -791,7 +821,7 @@ fun DialbirdFavoritePill(
     val palette = LocalDialbirdColors.current
     val onDarkVideo = LocalVideoOverlaySurface.current
     val effectivePalette = if (onDarkVideo && !palette.isDark) CinemaGlassDarkPalette else palette
-    val starAccent = if (onDarkVideo) Color(0xFFF3C969) else palette.accentText
+    val starAccent = if (onDarkVideo) OverlayFavoriteStar else palette.accentText
     val fill = when {
         focused -> if (onDarkVideo) effectivePalette.overlayCardFocused else palette.cardFocused
         isFavorite -> starAccent.copy(alpha = if (onDarkVideo) 0.22f else 0.17f)
@@ -854,7 +884,7 @@ fun ExternalPlayerWarningContent(
                 .fillMaxWidth()
                 .clip(DialbirdShapeDialog)
                 .background(DialbirdCardSurface)
-                .border(1.dp, DialbirdBorderSubtle.copy(alpha = 0.78f), DialbirdShapeDialog)
+                .border(CinemaTokens.BorderWidthHairline, DialbirdBorderSubtle.copy(alpha = 0.78f), DialbirdShapeDialog)
                 .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {

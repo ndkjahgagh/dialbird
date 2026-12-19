@@ -184588,109 +184588,109 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Switch to Clubhouse Light during bright daytime viewing"
+            "value": "Switch to OLED Light during bright daytime viewing"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cambia a Claro Clubhouse durante el día"
+            "value": "Cambia a Claro OLED durante el día"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "白天明亮环境下自动切换至俱乐部浅色"
+            "value": "白天明亮环境下自动切换至 OLED 浅色"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "दिन में तेज़ रोशनी में देखने के लिए क्लबहाउस लाइट पर स्विच करें"
+            "value": "दिन में तेज़ रोशनी में देखने के लिए OLED लाइट पर स्विच करें"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "التبديل إلى فاتح Clubhouse أثناء المشاهدة النهارية الساطعة"
+            "value": "التبديل إلى فاتح OLED أثناء المشاهدة النهارية الساطعة"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Alternar para Claro Clubhouse em ambientes iluminados durante o dia"
+            "value": "Alternar para Claro OLED em ambientes iluminados durante o dia"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Passe en Clair Clubhouse pour un visionnage en journée"
+            "value": "Passe en Clair OLED pour un visionnage en journée"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Für helles Tageslicht auf Clubhouse Light umschalten"
+            "value": "Für helles Tageslicht auf OLED Light umschalten"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Passa a Clubhouse Light per la visione diurna in ambienti luminosi"
+            "value": "Passa a OLED Light per la visione diurna in ambienti luminosi"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Schakel over naar Clubhouse Light voor helder daglicht"
+            "value": "Schakel over naar OLED Light voor helder daglicht"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Przełącz na Clubhouse Light do oglądania w jasnym świetle dziennym"
+            "value": "Przełącz na OLED Light do oglądania w jasnym świetle dziennym"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aydınlık gündüz izleme için Clubhouse Light temasına geçin"
+            "value": "Aydınlık gündüz izleme için OLED Light temasına geçin"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "明るい日中の視聴向けにClubhouse Lightに切り替えます"
+            "value": "明るい日中の視聴向けにOLED Lightに切り替えます"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "밝은 주간 시청을 위해 Clubhouse Light로 전환합니다"
+            "value": "밝은 주간 시청을 위해 OLED Light로 전환합니다"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Перемкнутися на світлу тему Clubhouse Light для перегляду вдень"
+            "value": "Перемкнутися на світлу тему OLED Light для перегляду вдень"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Växla till Clubhouse Light för ljus dagtidsvisning"
+            "value": "Växla till OLED Light för ljus dagtidsvisning"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Εναλλαγή σε Clubhouse Light για προβολή σε φωτεινό περιβάλλον"
+            "value": "Εναλλαγή σε OLED Light για προβολή σε φωτεινό περιβάλλον"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Переключиться на светлую тему Clubhouse Light для просмотра днём"
+            "value": "Переключиться на светлую тему OLED Light для просмотра днём"
           }
         }
       }

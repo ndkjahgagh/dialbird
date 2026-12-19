@@ -195,16 +195,16 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 // Cinema Glass dark-only video overlay tokens (remain dark even when the app uses Light mode).
-internal val PlayerWhite = Color(0xFFE7EFF7)
-internal val PlayerInk = Color(0xFF061820)
-internal val PlayerTextMuted = Color(0xFF94A8BE)
-internal val PlayerTextSubtle = Color(0xFF7E95AE)
-internal val PlayerAccent = Color(0xFF52D1E8)
-internal val PlayerFocusRing = Color(0xFF7CE0F4)
-internal val PlayerLiveGreen = Color(0xFF4ADE80)
-internal val PlayerRose = Color(0xFFF87171)
-internal val PlayerBorderSubtle = Color(0xFF5E7790)
-internal val PlayerSheetBackdrop = Color(0xEC0A1016)
+internal val PlayerWhite = CinemaGlassDarkPalette.overlayText
+internal val PlayerInk = CinemaGlassDarkPalette.onAccent
+internal val PlayerTextMuted = CinemaGlassDarkPalette.overlayTextMuted
+internal val PlayerTextSubtle = CinemaGlassDarkPalette.textSubtle
+internal val PlayerAccent = CinemaGlassDarkPalette.accent
+internal val PlayerFocusRing = CinemaGlassDarkPalette.focusRing
+internal val PlayerLiveGreen = CinemaGlassDarkPalette.liveGreen
+internal val PlayerRose = CinemaGlassDarkPalette.error
+internal val PlayerBorderSubtle = CinemaGlassDarkPalette.overlayBorder
+internal val PlayerSheetBackdrop = CinemaGlassDarkPalette.overlayCard
 // The video overlay stays dark (Cinema Glass Dark) even when the surrounding library uses Light mode.
 @Composable
 internal fun rememberVideoPalette(base: DialbirdPalette): DialbirdPalette = CinemaGlassDarkPalette
@@ -213,23 +213,23 @@ internal val playerControlAccent: Color
     @Composable get() = CinemaGlassDarkPalette.accent
 
 private val ModernOsdScrim = Brush.verticalGradient(
-    0f to Color(0xF5080B10),
-    .22f to Color(0xD0080B10),
+    0f to CinemaGlassDarkPalette.overlayScrimStrong,
+    .22f to CinemaGlassDarkPalette.overlayScrimStrong.copy(alpha = 0.82f),
     .43f to Color.Transparent,
     .58f to Color.Transparent,
-    .83f to Color(0xDF080B10),
-    1f to Color(0xFA080B10),
+    .83f to CinemaGlassDarkPalette.overlayScrimStrong.copy(alpha = 0.87f),
+    1f to CinemaGlassDarkPalette.overlayScrimStrong.copy(alpha = 0.98f),
 )
 internal val PlayerOsdScrimBrush = Brush.verticalGradient(
-    0f to Color(0xF00A1016),
-    0.24f to Color(0xCE0A1016),
+    0f to CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.94f),
+    0.24f to CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.81f),
     0.42f to Color.Transparent,
     0.62f to Color.Transparent,
-    0.84f to Color(0xD40A1016),
-    1f to Color(0xF50A1016),
+    0.84f to CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.83f),
+    1f to CinemaGlassDarkPalette.overlayScrimStrong,
 )
-internal val PlayerOsdFadeLeft = Brush.horizontalGradient(listOf(Color(0xDE0A1016), Color.Transparent))
-internal val PlayerOsdFadeRight = Brush.horizontalGradient(listOf(Color.Transparent, Color(0xDE0A1016)))
+internal val PlayerOsdFadeLeft = Brush.horizontalGradient(listOf(CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.87f), Color.Transparent))
+internal val PlayerOsdFadeRight = Brush.horizontalGradient(listOf(Color.Transparent, CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.87f)))
 internal val PlayerClockPillShape = RoundedCornerShape(8.dp)
 internal val PlayerHudCardShape = RoundedCornerShape(10.dp)
 internal val PlayerRecoveryCardShape = RoundedCornerShape(14.dp)
@@ -237,7 +237,7 @@ internal val PlayerScrubBadgeShape = RoundedCornerShape(6.dp)
 internal val PlayerDrawerShape = RoundedCornerShape(16.dp)
 internal val PlayerCapsuleShape = RoundedCornerShape(HybridTvPlaybackCapsuleRadius)
 internal val PlayerRecentSheetShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
-internal val PlayerDividerHairline = Color(0x475E7790)
+internal val PlayerDividerHairline = CinemaGlassDarkPalette.overlayDivider
 
 @Stable
 internal class PlayerProgressState {
@@ -388,6 +388,7 @@ fun PlayerScreen(
         var showBroadcastPicker by remember { mutableStateOf(false) }
         var showSleepTimerModal by remember { mutableStateOf(false) }
         var showTuningModal by remember { mutableStateOf(false) }
+        var showRecoveryOptions by remember { mutableStateOf(false) }
         var showGoBackToModal by remember { mutableStateOf(false) }
         var showExternalWarningDialog by remember { mutableStateOf(false) }
         var showEpisodeSwitcher by remember { mutableStateOf(false) }
@@ -459,6 +460,9 @@ fun PlayerScreen(
         if (feedbackOpen) FeedbackDialog { feedbackOpen = false }
         val recoveryVisible = sp.errorMessage != null || sp.stallDetected
         val effectiveRecoveryVisible = recoveryVisible && !touchLocked
+        LaunchedEffect(effectiveRecoveryVisible) {
+            if (!effectiveRecoveryVisible) showRecoveryOptions = false
+        }
         var showRecord by remember(playbackSessionKey) { mutableStateOf(false) }
         val activeChannel = remember(state.allEnabledChannels, sp.activeChannelId) {
             sp.activeChannelId?.let { viewModel.lookupEnabledChannelById(it) }
@@ -533,7 +537,7 @@ fun PlayerScreen(
             state.catchupDiagnostics.channelId.isNotBlank()
         val hasDialogModalOpen = feedbackOpen || canShowRecordDialog ||
             (showBroadcastPicker && sp.feedOptions.size > 1) || trackPickerMode != null ||
-            showSleepTimerModal || showTuningModal || showGoBackToModal || showCatchupDiagnosticsModal ||
+            showSleepTimerModal || showTuningModal || showRecoveryOptions || showGoBackToModal || showCatchupDiagnosticsModal ||
             showChannelDiag30sModal || showExternalWarningDialog || showEpisodeSwitcher || showStreamVariants || showChaptersSheet
         val hasModalOpen = hasDialogModalOpen || showMiniGuide || showRecentStrip
         val tvTimelineFocusRequester = remember { FocusRequester() }
@@ -632,6 +636,7 @@ fun PlayerScreen(
                 showBroadcastPicker = false
                 showSleepTimerModal = false
                 showTuningModal = false
+                showRecoveryOptions = false
                 showGoBackToModal = false
                 if (showCatchupDiagnosticsModal) viewModel.dismissCatchupDiagnostics()
                 if (showChannelDiag30sModal) viewModel.dismissChannelDiagnostics30s()
@@ -651,6 +656,7 @@ fun PlayerScreen(
                 touchLocked = false
                 trackPickerMode = null
                 showTuningModal = false
+                showRecoveryOptions = false
                 showGoBackToModal = false
                 showExternalWarningDialog = false
                 showEpisodeSwitcher = false
@@ -872,6 +878,7 @@ fun PlayerScreen(
                 showEdgeSubtitleSyncBar -> showEdgeSubtitleSyncBar = false
                 trackPickerMode != null -> trackPickerMode = null
                 showTuningModal -> showTuningModal = false
+                showRecoveryOptions -> showRecoveryOptions = false
                 showSleepTimerModal -> showSleepTimerModal = false
                 showBroadcastPicker -> showBroadcastPicker = false
                 showRecentStrip -> showRecentStrip = false
@@ -1539,7 +1546,7 @@ fun PlayerScreen(
                             modifier = Modifier
                                 .align(Alignment.Center)
                                 .clip(PlayerHudCardShape)
-                                .background(Color(0xE6070C0A))
+                                .background(CinemaGlassDarkPalette.overlayPanel)
                                 .border(1.dp, PlayerAccent, PlayerHudCardShape)
                                 .padding(10.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -1666,11 +1673,8 @@ fun PlayerScreen(
                             viewModel = viewModel,
                             state = state,
                             sp = sp,
-                            platformUi = platformUi,
                             retryFocusRequester = retryFocusRequester,
-                            onOpenOptions = { showTuningModal = true },
-                            onOpenFeedback = { feedbackOpen = true },
-                            onRequestExternalPlayer = requestExternalPlayer,
+                            onOpenRecoveryOptions = { showRecoveryOptions = true },
                             modifier = Modifier.align(Alignment.Center),
                         )
                     } else if (showBufferingPill && sp.isBuffering && !sp.isPaused) {
@@ -1678,7 +1682,7 @@ fun PlayerScreen(
                             modifier = Modifier
                                 .align(Alignment.Center)
                                 .clip(PlayerHudCardShape)
-                                .background(Color(0xD9070C0A))
+                                .background(CinemaGlassDarkPalette.overlayScrim)
                                 .border(1.dp, PlayerBorderSubtle, PlayerHudCardShape)
                                 .padding(horizontal = 16.dp, vertical = 10.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1692,7 +1696,7 @@ fun PlayerScreen(
                             modifier = Modifier
                                 .align(Alignment.Center)
                                 .clip(PlayerHudCardShape)
-                                .background(Color(0xE0070C0A))
+                                .background(CinemaGlassDarkPalette.overlayPanel)
                                 .border(1.dp, PlayerAccent, PlayerHudCardShape)
                                 .padding(horizontal = 20.dp, vertical = 10.dp),
                         ) {
@@ -1707,7 +1711,7 @@ fun PlayerScreen(
                                 .align(Alignment.TopEnd)
                                 .padding(24.dp)
                                 .clip(PlayerHudCardShape)
-                                .background(Color(0xEB070C0A))
+                                .background(CinemaGlassDarkPalette.overlayPanel)
                                 .border(2.dp, PlayerAccent, PlayerHudCardShape)
                                 .padding(horizontal = 20.dp, vertical = 12.dp),
                         ) {
@@ -2107,6 +2111,19 @@ fun PlayerScreen(
                 )
             }
 
+            if (showRecoveryOptions && effectiveRecoveryVisible) {
+                PlayerRecoveryOptionsDialog(
+                    viewModel = viewModel,
+                    state = state,
+                    sp = sp,
+                    platformUi = platformUi,
+                    onOpenPlaybackOptions = { showTuningModal = true },
+                    onOpenFeedback = { feedbackOpen = true },
+                    onRequestExternalPlayer = requestExternalPlayer,
+                    onDismiss = { showRecoveryOptions = false },
+                )
+            }
+
             if (showGoBackToModal && activeChannel != null && activeChannel.hasCatchup && !(state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays)) {
                 GoBackToCatchupDialog(
                     channelTitle = sp.title,
@@ -2419,7 +2436,7 @@ internal fun PlaybackFrame(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .background(Color(0xFF0A1016))
+                        .background(CinemaGlassDarkPalette.overlayPanel.copy(alpha = 1f))
                         .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)),
                     content = content,
                 )

@@ -73,6 +73,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
+import com.dialbird.app.ui.theme.CinemaTokens
 import com.dialbird.app.ui.theme.DialbirdShapeDialog
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
@@ -206,9 +207,9 @@ fun AdaptiveDialogScaffold(
                     .then(if (alignEnd && isTv) Modifier.fillMaxHeight() else Modifier)
                     .clip(DialbirdShapeDialog)
                     .drawWithCache {
-                        val sw = 1.dp.toPx()
+                        val sw = CinemaTokens.BorderWidthHairline.toPx()
                         val half = sw / 2f
-                        val r = 16.dp.toPx()
+                        val r = CinemaTokens.RadiusDialog.toPx()
                         val cr = CornerRadius(r, r)
                         val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
                         val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
@@ -465,6 +466,7 @@ fun DialbirdConfirmDialog(
     onDismiss: () -> Unit,
 ) {
     val cancelFocus = remember { FocusRequester() }
+    val palette = LocalDialbirdColors.current
     AdaptiveDialogScaffold(
         title = title,
         onDismissRequest = onDismiss,
@@ -485,7 +487,7 @@ fun DialbirdConfirmDialog(
                 DialbirdActionPill(
                     label = confirmLabel,
                     selected = !destructive,
-                    accentTint = if (destructive) DialbirdRose else DialbirdGold,
+                    accentTint = if (destructive) palette.error else palette.accent,
                     onClick = onConfirm,
                 )
             }

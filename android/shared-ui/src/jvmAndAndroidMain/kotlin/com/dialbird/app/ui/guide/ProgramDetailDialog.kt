@@ -20,18 +20,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.ReminderEntity
+import com.dialbird.app.data.ingest.DispatcharrServerRecording
 import com.dialbird.app.i18n.LocaleFormatters
+import com.dialbird.app.recording.Recording
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
-import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.formatEpochClock
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.shared.ui.generated.resources.*
@@ -64,26 +65,38 @@ fun ProgramDetailDialog(
     onSaveCatchup: (() -> Unit)? = null,
     canFollowProgramme: Boolean = true,
     canManageReminders: Boolean = true,
+    recordings: List<Recording> = emptyList(),
+    dispatcharrRecordings: List<DispatcharrServerRecording> = emptyList(),
+    onStartOver: () -> Unit = onPlayCatchup,
 ) {
+    val palette = LocalDialbirdColors.current
     val activeLocale = rememberActiveDialbirdLocale()
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val isTallScript = activeLocale.language.lowercase(Locale.ROOT) in GUIDE_TALL_SCRIPT_LANGS
-    val isLive = nowSec in program.startEpochSec until program.endEpochSec
     val primaryFocus = remember { FocusRequester() }
-    val isPast = program.endEpochSec <= nowSec
-    val isFuture = program.startEpochSec > nowSec
-    val canArchive = allowCatchup && StreamUrlResolver.isCatchupAvailable(channel, program, nowSec)
-    val canSyntheticArchive = allowCatchup && !canArchive && isSyntheticCatchupEligible
-    val existingReminder = reminders.firstOrNull {
-        it.channelId == channel.channelId && it.triggerEpochSec == program.startEpochSec
+    val actionPlan = remember(
+        channel, program, nowSec, reminders, recordings, dispatcharrRecordings,
+        allowCatchup, isSyntheticCatchupEligible, onSaveCatchup != null,
+        canRecord, canManageReminders, canFollowProgramme, isFollowedProgramme,
+    ) {
+        resolveGuideProgramActionPlan(
+            channel = channel,
+            program = program,
+            nowSec = nowSec,
+            reminders = reminders,
+            recordings = recordings,
+            dispatcharrRecordings = dispatcharrRecordings,
+            allowCatchup = allowCatchup,
+            isSyntheticCatchupEligible = isSyntheticCatchupEligible,
+            canSaveCatchup = onSaveCatchup != null,
+            canRecord = canRecord,
+            canManageReminders = canManageReminders,
+            canFollowProgramme = canFollowProgramme,
+            isFollowedProgramme = isFollowedProgramme,
+            includeSecondaryDialogActions = true,
+        )
     }
-    // UI-P0-13: Guarantee initial TV focus across ALL program states (Live, Catch-Up, Future, Past),
-    // including restricted profiles where Reminder scheduling is hidden.
-    val focusOnWatchLive = isLive
-    val focusOnCatchup = !isLive && canArchive
-    val focusOnSyntheticCatchup = !isLive && !canArchive && canSyntheticArchive
-    val focusOnReminder = !isLive && !canArchive && !canSyntheticArchive && isFuture && canManageReminders
-    val focusOnTuneFallback = !focusOnWatchLive && !focusOnCatchup && !focusOnSyntheticCatchup && !focusOnReminder
+    val initialFocusKind = actionPlan.initialFocusAction?.kind
 
     val timeRange = LocaleFormatters.bidiWrap(
         "${formatEpochClock(program.startEpochSec, activeTimeZone, use24Hour, activeLocale)} – ${formatEpochClock(program.endEpochSec, activeTimeZone, use24Hour, activeLocale)}",
@@ -125,7 +138,7 @@ fun ProgramDetailDialog(
                     )
                 }
             }
-            if (isPast && allowCatchup && channel.hasCatchup && !canArchive && !canSyntheticArchive) {
+            if (actionPlan.replayEligibility == GuideProgramReplayEligibility.EXPIRED) {
                 Text(stringResource(Res.string.guide_outside_catchup_window), color = DialbirdTextMuted)
             }
             if (program.description.isNotBlank()) {
@@ -135,67 +148,133 @@ fun ProgramDetailDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (isLive) {
-                    DialbirdActionPill(
-                        stringResource(Res.string.guide_watch_live_title),
-                        focusRequester = if (focusOnWatchLive) primaryFocus else null,
-                        selected = true,
-                        accentTint = DialbirdLiveGreen,
-                        onClick = onWatchLive,
-                    )
-                } else {
-                    DialbirdActionPill(
-                        stringResource(Res.string.guide_tune_channel),
-                        focusRequester = if (focusOnTuneFallback) primaryFocus else null,
-                        selected = !isPast && !canArchive && (!isFuture || !canManageReminders),
-                        accentTint = DialbirdLiveGreen,
-                        onClick = onWatchLive,
-                    )
-                }
-                if (canArchive) {
-                    DialbirdActionPill(
-                        label = stringResource(if (isLive) Res.string.guide_start_over_catchup else Res.string.guide_play_catchup_replay),
-                        focusRequester = if (focusOnCatchup) primaryFocus else null,
-                        selected = true,
-                        accentTint = DialbirdGold,
-                        onClick = onPlayCatchup,
-                    )
-                    if (isPast && onSaveCatchup != null) {
-                        DialbirdActionPill(label = stringResource(Res.string.vod_download), onClick = onSaveCatchup)
+                for (action in actionPlan.actions) {
+                    val req = if (action.kind == initialFocusKind) primaryFocus else null
+                    when (action.kind) {
+                        GuideProgramActionKind.WATCH_LIVE -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_watch_live_title),
+                                focusRequester = req,
+                                selected = action.isPrimary,
+                                accentTint = DialbirdLiveGreen,
+                                onClick = onWatchLive,
+                            )
+                        }
+                        GuideProgramActionKind.TUNE_CHANNEL -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_tune_channel),
+                                focusRequester = req,
+                                selected = action.isPrimary,
+                                accentTint = if (action.isPrimary) DialbirdLiveGreen else null,
+                                onClick = onWatchLive,
+                            )
+                        }
+                        GuideProgramActionKind.START_OVER -> {
+                            // G03: Start Over on a live program is secondary to Watch Live and passes startOver = true.
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_start_over_catchup),
+                                focusRequester = req,
+                                selected = false,
+                                accentTint = palette.accent,
+                                onClick = onStartOver,
+                            )
+                        }
+                        GuideProgramActionKind.PLAY_CATCHUP -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_play_catchup_replay),
+                                focusRequester = req,
+                                selected = action.isPrimary,
+                                accentTint = palette.accent,
+                                onClick = onPlayCatchup,
+                            )
+                        }
+                        GuideProgramActionKind.SAVE_CATCHUP -> {
+                            onSaveCatchup?.let { save ->
+                                DialbirdActionPill(label = stringResource(Res.string.vod_download), onClick = save)
+                            }
+                        }
+                        GuideProgramActionKind.PLAY_SYNTHETIC_CATCHUP -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_synthetic_catchup),
+                                focusRequester = req,
+                                selected = action.isPrimary,
+                                accentTint = palette.accent,
+                                onClick = onPlaySyntheticCatchup,
+                            )
+                        }
+                        GuideProgramActionKind.VIEW_RECORDING_STATUS -> {
+                            val labelRes = if (actionPlan.recordingStatus == GuideProgramRecordingStatus.RECORDING) {
+                                Res.string.recordings_status_recording
+                            } else {
+                                Res.string.recordings_status_scheduled
+                            }
+                            DialbirdActionPill(
+                                label = stringResource(labelRes),
+                                focusRequester = req,
+                                selected = action.isPrimary,
+                                accentTint = if (actionPlan.recordingStatus == GuideProgramRecordingStatus.RECORDING) palette.error else palette.accent,
+                                onClick = onRecord,
+                            )
+                        }
+                        GuideProgramActionKind.SCHEDULE_RECORDING -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_schedule_recording),
+                                focusRequester = req,
+                                selected = action.isPrimary,
+                                accentTint = if (action.isPrimary) palette.accent else null,
+                                onClick = onRecord,
+                            )
+                        }
+                        GuideProgramActionKind.RECORD_PROGRAM -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_record_program),
+                                focusRequester = req,
+                                selected = action.isPrimary,
+                                onClick = onRecord,
+                            )
+                        }
+                        GuideProgramActionKind.SET_REMINDER -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_set_reminder),
+                                focusRequester = req,
+                                selected = action.isPrimary,
+                                accentTint = if (action.isPrimary) palette.accent else null,
+                                onClick = { onToggleReminder(null) },
+                            )
+                        }
+                        GuideProgramActionKind.CANCEL_REMINDER -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_cancel_reminder),
+                                focusRequester = req,
+                                selected = true,
+                                accentTint = palette.accent,
+                                onClick = { onToggleReminder(actionPlan.existingReminder) },
+                            )
+                        }
+                        GuideProgramActionKind.FOLLOW_PROGRAMME -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_follow_programme),
+                                selected = false,
+                                accentTint = DialbirdAccentText,
+                                onClick = onToggleFollowProgramme,
+                            )
+                        }
+                        GuideProgramActionKind.UNFOLLOW_PROGRAMME -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_following_programme),
+                                selected = true,
+                                accentTint = DialbirdAccentText,
+                                onClick = onToggleFollowProgramme,
+                            )
+                        }
+                        GuideProgramActionKind.CHANNEL_OPTIONS -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_channel_options),
+                                onClick = onOpenChannelOptions,
+                            )
+                        }
                     }
-                } else if (canSyntheticArchive) {
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.guide_synthetic_catchup),
-                        focusRequester = if (focusOnSyntheticCatchup) primaryFocus else null,
-                        selected = true,
-                        accentTint = DialbirdGold,
-                        onClick = onPlaySyntheticCatchup,
-                    )
                 }
-                if (isFuture && canManageReminders) {
-                    DialbirdActionPill(
-                        label = stringResource(if (existingReminder != null) Res.string.guide_cancel_reminder else Res.string.guide_set_reminder),
-                        focusRequester = if (focusOnReminder) primaryFocus else null,
-                        selected = existingReminder != null || focusOnReminder,
-                        accentTint = DialbirdGold,
-                        onClick = { onToggleReminder(existingReminder) },
-                    )
-                }
-                if (!isPast && canRecord) {
-                    DialbirdActionPill(
-                        stringResource(if (isFuture) Res.string.guide_schedule_recording else Res.string.guide_record_program),
-                        onClick = onRecord,
-                    )
-                }
-                if (program.title.isNotBlank() && canFollowProgramme) {
-                    DialbirdActionPill(
-                        label = stringResource(if (isFollowedProgramme) Res.string.guide_following_programme else Res.string.guide_follow_programme),
-                        selected = isFollowedProgramme,
-                        accentTint = DialbirdAccentText,
-                        onClick = onToggleFollowProgramme,
-                    )
-                }
-                DialbirdActionPill(stringResource(Res.string.guide_channel_options), onClick = onOpenChannelOptions)
             }
         }
     }

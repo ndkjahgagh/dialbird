@@ -50,6 +50,14 @@ struct SettingsView: View {
         ("Asia/Shanghai", "settings_tz_china_cst"),
     ]
 
+    private enum AppleAppearanceChoice: String, CaseIterable, Identifiable {
+        case light
+        case dark
+        case auto
+
+        var id: String { rawValue }
+    }
+
     private static func formatMinuteOfDay(_ rawMinute: Int, use24Hour: Bool) -> String {
         let normalized = ((rawMinute % 1440) + 1440) % 1440
         let hour24 = normalized / 60
@@ -692,74 +700,83 @@ struct SettingsView: View {
                     .disabled(st.isMutationRestricted)
                 }
 
-                // Appearance, Language & Theme Schedule (Cinema Glass Light / Dark + Auto/Scheduled)
+                // Appearance, Language & Theme Schedule (Light / Dark / Auto with System or Scheduled)
                 settingsCard(model.loc("settings_theme_mode")) {
+                    let appearanceChoice: AppleAppearanceChoice = {
+                        switch st.themeMode {
+                        case .light: return .light
+                        case .darkOled: return .dark
+                        case .system, .scheduled: return .auto
+                        default: return .auto
+                        }
+                    }()
                     Picker(model.loc("settings_theme_mode"), selection: Binding(
-                        get: { theme.isDark ? AppThemeMode.darkOled : AppThemeMode.light },
-                        set: { model.setThemeMode($0) }
-                    )) {
-                        Text(model.loc("theme_dark_oled")).tag(AppThemeMode.darkOled)
-                        Text(model.loc("theme_clubhouse_light")).tag(AppThemeMode.light)
-                    }
-                    .pickerStyle(.segmented)
-
-                    Picker(model.loc("common_auto"), selection: Binding(
-                        get: {
-                            switch st.themeMode {
-                            case .system: return AppThemeMode.system
-                            case .scheduled: return AppThemeMode.scheduled
-                            default: return theme.isDark ? AppThemeMode.darkOled : AppThemeMode.light
-                            }
-                        },
-                        set: { model.setThemeMode($0) }
-                    )) {
-                        Text(model.loc("common_off")).tag(theme.isDark ? AppThemeMode.darkOled : AppThemeMode.light)
-                        Text(model.loc("theme_follow_system")).tag(AppThemeMode.system)
-                        Text(model.loc("theme_scheduled")).tag(AppThemeMode.scheduled)
-                    }
-                    .pickerStyle(.segmented)
-
-                    if st.themeMode == .scheduled {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(model.loc("settings_light_mode_start", Self.formatMinuteOfDay(Int(st.themeLightStartMin), use24Hour: st.use24HourTime)))
-                                .font(DialbirdTheme.font(13, weight: .semibold))
-                                .foregroundStyle(theme.textPrimary)
-                            Text(model.loc("settings_light_mode_subtitle"))
-                                .font(DialbirdTheme.font(11))
-                                .foregroundStyle(theme.textMuted)
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach([(-60, "settings_step_minus_1h"), (-30, "settings_step_minus_30m"), (30, "settings_step_plus_30m"), (60, "settings_step_plus_1h")], id: \.0) { step in
-                                        Button {
-                                            model.setThemeLightStartMin(Int(st.themeLightStartMin) + step.0)
-                                        } label: {
-                                            DialbirdPill(title: model.loc(step.1), isSelected: false)
-                                        }
-                                        .buttonStyle(.dialbirdPillFocus)
-                                    }
+                        get: { appearanceChoice },
+                        set: { choice in
+                            switch choice {
+                            case .light:
+                                model.setThemeMode(.light)
+                            case .dark:
+                                model.setThemeMode(.darkOled)
+                            case .auto:
+                                if st.themeMode != .system && st.themeMode != .scheduled {
+                                    model.setThemeMode(.system)
                                 }
                             }
                         }
+                    )) {
+                        Text(model.loc("theme_clubhouse_light")).tag(AppleAppearanceChoice.light)
+                        Text(model.loc("theme_dark_oled")).tag(AppleAppearanceChoice.dark)
+                        Text(model.loc("common_auto")).tag(AppleAppearanceChoice.auto)
+                    }
+                    .pickerStyle(.segmented)
 
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(model.loc("settings_oled_dark_start", Self.formatMinuteOfDay(Int(st.themeDarkStartMin), use24Hour: st.use24HourTime)))
-                                .font(DialbirdTheme.font(13, weight: .semibold))
-                                .foregroundStyle(theme.textPrimary)
-                            Text(model.loc("settings_oled_dark_subtitle"))
-                                .font(DialbirdTheme.font(11))
-                                .foregroundStyle(theme.textMuted)
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach([(-60, "settings_step_minus_1h"), (-30, "settings_step_minus_30m"), (30, "settings_step_plus_30m"), (60, "settings_step_plus_1h")], id: \.0) { step in
-                                        Button {
-                                            model.setThemeDarkStartMin(Int(st.themeDarkStartMin) + step.0)
-                                        } label: {
-                                            DialbirdPill(title: model.loc(step.1), isSelected: false)
-                                        }
-                                        .buttonStyle(.dialbirdPillFocus)
-                                    }
+                    if appearanceChoice == .auto {
+                        Picker(model.loc("common_auto"), selection: Binding(
+                            get: { st.themeMode == .scheduled ? AppThemeMode.scheduled : AppThemeMode.system },
+                            set: { model.setThemeMode($0) }
+                        )) {
+                            Text(model.loc("theme_follow_system")).tag(AppThemeMode.system)
+                            Text(model.loc("theme_scheduled")).tag(AppThemeMode.scheduled)
+                        }
+                        .pickerStyle(.segmented)
+
+                        if st.themeMode == .scheduled {
+                            let activeTz = DialbirdTimeFormatter.resolvedTimeZone(
+                                useDeviceLocal: st.useDeviceLocalTimezone,
+                                manualId: st.manualTimezoneId
+                            )
+                            Text(
+                                st.useDeviceLocalTimezone
+                                    ? model.loc("settings_using_device_tz", activeTz.identifier)
+                                    : model.loc("settings_using_manual_tz", st.manualTimezoneId.isEmpty ? activeTz.identifier : st.manualTimezoneId)
+                            )
+                            .font(DialbirdTheme.font(11))
+                            .foregroundStyle(theme.textMuted)
+
+                            scheduleTimeControlRow(
+                                label: model.loc("settings_light_mode_start", Self.formatMinuteOfDay(Int(st.themeLightStartMin), use24Hour: st.use24HourTime)),
+                                onStep: { delta in
+                                    let next = DialbirdTheme.adjustedScheduleMinute(
+                                        candidate: Int(st.themeLightStartMin) + delta,
+                                        delta: delta,
+                                        otherBoundary: Int(st.themeDarkStartMin)
+                                    )
+                                    model.setThemeLightStartMin(next)
                                 }
-                            }
+                            )
+
+                            scheduleTimeControlRow(
+                                label: model.loc("settings_oled_dark_start", Self.formatMinuteOfDay(Int(st.themeDarkStartMin), use24Hour: st.use24HourTime)),
+                                onStep: { delta in
+                                    let next = DialbirdTheme.adjustedScheduleMinute(
+                                        candidate: Int(st.themeDarkStartMin) + delta,
+                                        delta: delta,
+                                        otherBoundary: Int(st.themeLightStartMin)
+                                    )
+                                    model.setThemeDarkStartMin(next)
+                                }
+                            )
                         }
                     }
 
@@ -1438,7 +1455,7 @@ struct SettingsView: View {
 
                     actionRow(
                         title: model.loc("settings_licenses_title"),
-                        subtitle: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.1") · MPVKit (LGPL), AMSMB2 (MIT/LGPL), KMP",
+                        subtitle: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.2") · MPVKit (LGPL), AMSMB2 (MIT/LGPL), KMP",
                         button: model.loc("settings_licenses_view_text")
                     ) { showLicensesSheet = true }
                 }
@@ -1519,6 +1536,34 @@ struct SettingsView: View {
                 content()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private func scheduleTimeControlRow(
+        label: String,
+        onStep: @escaping (Int) -> Void
+    ) -> some View {
+        HStack(spacing: 12) {
+            Text(label)
+                .font(DialbirdTheme.font(13, weight: .semibold).monospacedDigit())
+                .foregroundStyle(theme.textPrimary)
+                .lineLimit(2)
+            Spacer(minLength: 8)
+            HStack(spacing: 8) {
+                Button {
+                    onStep(-30)
+                } label: {
+                    DialbirdPill(title: model.loc("settings_step_minus_30m"), isSelected: false)
+                }
+                .buttonStyle(.dialbirdPillFocus)
+                Button {
+                    onStep(30)
+                } label: {
+                    DialbirdPill(title: model.loc("settings_step_plus_30m"), isSelected: false)
+                }
+                .buttonStyle(.dialbirdPillFocus)
+            }
         }
     }
 

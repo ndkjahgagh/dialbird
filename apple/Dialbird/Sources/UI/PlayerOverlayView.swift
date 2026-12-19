@@ -49,6 +49,7 @@ struct PlayerOverlayView: View {
     var body: some View {
         let st = model.uiState
         let sp = st.singlePlayer
+        let dark = theme.darkOverlayTheme
         let activeCues = model.subtitleCues.isEmpty
             ? (model.playbackEngine.slotState(slotId: 0)?.cues ?? [])
             : model.subtitleCues
@@ -119,17 +120,28 @@ struct PlayerOverlayView: View {
 
             if let err = sp.errorMessage {
                 errorRecoveryOverlay(sp, state: st, message: err)
+                    .environment(\.dialbirdTheme, dark)
+                    .environment(\.colorScheme, .dark)
             } else if sp.stallDetected {
                 // M252: Surface the shared 14s stall recovery panel instead of spinning indefinitely.
                 errorRecoveryOverlay(sp, state: st, message: model.loc("player_stall_prompt"))
+                    .environment(\.dialbirdTheme, dark)
+                    .environment(\.colorScheme, .dark)
             } else if sp.isBuffering {
                 ProgressView(model.loc("player_buffering_stream"))
+                    .tint(dark.accent)
+                    .foregroundStyle(dark.overlayText)
                     .padding(18)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                    .background(dark.overlayCard, in: RoundedRectangle(cornerRadius: 14))
+                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(dark.overlayBorder, lineWidth: 1))
+                    .environment(\.dialbirdTheme, dark)
+                    .environment(\.colorScheme, .dark)
             }
 
             if showControls {
                 controlsChrome(sp, state: st)
+                    .environment(\.dialbirdTheme, dark)
+                    .environment(\.colorScheme, .dark)
                     #if os(tvOS)
                     // M261: Reset the 5s auto-hide timer whenever Siri Remote focus moves between OSD controls.
                     .onChange(of: tvChromeFocus) { _, _ in
@@ -144,6 +156,8 @@ struct PlayerOverlayView: View {
                     HStack {
                         Spacer()
                         streamLockBadgePopup(pills: formatTelemetry.badgePills)
+                            .environment(\.dialbirdTheme, dark)
+                            .environment(\.colorScheme, .dark)
                             .padding(.top, showControls ? 76 : 20)
                             .padding(.trailing, 20)
                     }
@@ -160,6 +174,8 @@ struct PlayerOverlayView: View {
                     HStack {
                         Spacer()
                         edgeSubtitleSyncBar(state: st)
+                            .environment(\.dialbirdTheme, dark)
+                            .environment(\.colorScheme, .dark)
                             .padding(.trailing, 18)
                             .padding(.bottom, showControls ? 136 : 24)
                     }
@@ -170,11 +186,11 @@ struct PlayerOverlayView: View {
             if let hudText = gestureHudText {
                 Text(hudText)
                     .font(DialbirdTheme.font(14, weight: .bold))
-                    .foregroundStyle(theme.overlayText)
+                    .foregroundStyle(dark.overlayText)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(Capsule().fill(theme.overlayCard.opacity(0.92)))
-                    .overlay(Capsule().strokeBorder(theme.overlayBorder, lineWidth: 1))
+                    .background(Capsule().fill(dark.overlayCard))
+                    .overlay(Capsule().strokeBorder(dark.overlayBorder, lineWidth: 1))
                     .allowsHitTesting(false)
             }
 
@@ -182,10 +198,10 @@ struct PlayerOverlayView: View {
                 VStack {
                     HStack(spacing: 10) {
                         Image(systemName: "forward.end.fill")
-                            .foregroundStyle(theme.accentText)
+                            .foregroundStyle(dark.accentText)
                         Text(skipBanner)
                             .font(DialbirdTheme.font(13, weight: .semibold))
-                            .foregroundStyle(theme.overlayText)
+                            .foregroundStyle(dark.overlayText)
                         if let undoPos = autoSkippedUndoPosMs {
                             Button(model.loc("common_undo", fallback: "Undo")) {
                                 currentPosMs = undoPos
@@ -193,12 +209,15 @@ struct PlayerOverlayView: View {
                                 withAnimation { autoSkippedBannerText = nil }
                             }
                             .buttonStyle(.bordered)
+                            .foregroundStyle(dark.overlayText)
                         }
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(Capsule().fill(theme.overlayCard.opacity(0.94)))
-                    .overlay(Capsule().strokeBorder(theme.overlayBorder, lineWidth: 1))
+                    .background(Capsule().fill(dark.overlayCard))
+                    .overlay(Capsule().strokeBorder(dark.overlayBorder, lineWidth: 1))
+                    .environment(\.dialbirdTheme, dark)
+                    .environment(\.colorScheme, .dark)
                     .padding(.top, showControls ? 74 : 20)
                     Spacer()
                 }
@@ -209,6 +228,8 @@ struct PlayerOverlayView: View {
                 HStack {
                     Spacer()
                     sideMiniGuide(state: st)
+                        .environment(\.dialbirdTheme, dark)
+                        .environment(\.colorScheme, .dark)
                 }
                 .transition(.move(edge: .trailing))
             }
@@ -231,11 +252,11 @@ struct PlayerOverlayView: View {
                                 )
                             )
                             .font(DialbirdTheme.font(13, weight: .semibold))
-                            .foregroundStyle(theme.overlayText)
+                            .foregroundStyle(dark.overlayText)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
-                            .background(Capsule().fill(theme.overlayCard.opacity(0.78)))
-                            .overlay(Capsule().strokeBorder(theme.overlayBorder.opacity(0.6), lineWidth: 1))
+                            .background(Capsule().fill(dark.overlayCard.opacity(0.9)))
+                            .overlay(Capsule().strokeBorder(dark.overlayBorder.opacity(0.75), lineWidth: 1))
                         }
                         Spacer()
                     }
@@ -248,6 +269,8 @@ struct PlayerOverlayView: View {
                 VStack {
                     HStack {
                         statsOverlay(snap, state: st, sp: sp)
+                            .environment(\.dialbirdTheme, dark)
+                            .environment(\.colorScheme, .dark)
                         Spacer()
                     }
                     Spacer()
@@ -289,6 +312,11 @@ struct PlayerOverlayView: View {
                             )
                         }
                         .buttonStyle(.dialbirdPillFocus)
+                        .environment(\.dialbirdTheme, dark)
+                        .environment(\.colorScheme, .dark)
+                        #if os(tvOS)
+                        .focused($tvChromeFocus, equals: "skip_segment")
+                        #endif
                     }
                     .padding(.horizontal, 24)
                     .padding(.bottom, showControls ? 116 : 36)
@@ -301,22 +329,35 @@ struct PlayerOverlayView: View {
                     HStack(spacing: 12) {
                         Text(model.loc("vod_up_next_in", Int64(sp.upNextCountdownSec)))
                             .font(DialbirdTheme.font(14, weight: .bold))
-                            .foregroundStyle(theme.overlayText)
+                            .foregroundStyle(dark.overlayText)
                         Text(sp.nextEpisodeTitle)
                             .font(DialbirdTheme.font(13))
-                            .foregroundStyle(theme.overlayTextMuted)
-                        Button(model.loc("vod_play_now")) {
+                            .foregroundStyle(dark.overlayTextMuted)
+                        Button {
                             model.store.confirmUpNextNow()
+                        } label: {
+                            Text(model.loc("vod_play_now"))
+                                .foregroundStyle(dark.onAccent)
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(theme.accent)
+                        .tint(dark.accent)
+                        #if os(tvOS)
+                        .focused($tvChromeFocus, equals: "up_next_play")
+                        #endif
                         Button(model.loc("common_cancel")) {
                             model.store.cancelUpNextCountdown()
                         }
                         .buttonStyle(.bordered)
+                        .foregroundStyle(dark.overlayText)
+                        #if os(tvOS)
+                        .focused($tvChromeFocus, equals: "up_next_cancel")
+                        #endif
                     }
                     .padding(14)
-                    .background(RoundedRectangle(cornerRadius: 14).fill(theme.overlayCard))
+                    .background(RoundedRectangle(cornerRadius: 14).fill(dark.overlayCard))
+                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(dark.overlayBorder, lineWidth: 1))
+                    .environment(\.dialbirdTheme, dark)
+                    .environment(\.colorScheme, .dark)
                     .padding(.bottom, 90)
                 }
             }
@@ -431,6 +472,7 @@ struct PlayerOverlayView: View {
 
     @ViewBuilder
     private func controlsChrome(_ sp: ActivePlaybackState, state st: MainUiState) -> some View {
+        let dark = theme.darkOverlayTheme
         VStack(spacing: 0) {
             // Top Bar
             HStack(spacing: 12) {
@@ -443,51 +485,56 @@ struct PlayerOverlayView: View {
                 } label: {
                     Image(systemName: "chevron.left.circle.fill")
                         .font(.system(size: 26))
-                        .foregroundStyle(theme.overlayText)
+                        .foregroundStyle(dark.overlayText)
                 }
                 .buttonStyle(.dialbirdFocus(cornerRadius: 16))
+                #if os(tvOS)
+                .focused($tvChromeFocus, equals: "back")
+                #endif
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(sp.title)
                         .font(DialbirdTheme.font(18, weight: .bold))
-                        .foregroundStyle(theme.overlayText)
+                        .foregroundStyle(dark.overlayText)
                         .lineLimit(1)
                     Text(sp.currentProgramTitle.isEmpty ? sp.subtitle : sp.currentProgramTitle)
                         .font(DialbirdTheme.font(13))
-                        .foregroundStyle(theme.overlayTextMuted)
+                        .foregroundStyle(dark.overlayTextMuted)
                         .lineLimit(1)
                 }
 
                 Spacer()
 
-                let engineBadge = sp.activeEngineBackend.isEmpty
-                    ? (model.playbackEngine.slotState(slotId: 0)?.activeEngineBackend ?? "")
-                    : sp.activeEngineBackend
-                if !engineBadge.isEmpty {
-                    Text(engineBadge)
-                        .font(DialbirdTheme.font(11, weight: .bold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(theme.overlayPillIdle))
-                        .foregroundStyle(theme.accentText)
-                }
-
-                if sp.isPlexPlayback {
-                    if !sp.activePlexPlayMethod.isEmpty {
-                        Text(sp.activePlexPlayMethod)
+                if st.showStatsForNerds {
+                    let engineBadge = sp.activeEngineBackend.isEmpty
+                        ? (model.playbackEngine.slotState(slotId: 0)?.activeEngineBackend ?? "")
+                        : sp.activeEngineBackend
+                    if !engineBadge.isEmpty {
+                        Text(engineBadge)
                             .font(DialbirdTheme.font(11, weight: .bold))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
-                            .background(Capsule().fill(theme.overlayPillIdle))
-                            .foregroundStyle(theme.liveGreen)
+                            .background(Capsule().fill(dark.overlayPillIdle))
+                            .foregroundStyle(dark.accentText)
                     }
-                    if !sp.activePlexRouteTier.isEmpty {
-                        Text(sp.activePlexRouteTier)
-                            .font(DialbirdTheme.font(11, weight: .bold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(theme.overlayPillIdle))
-                            .foregroundStyle(theme.overlayText)
+
+                    if sp.isPlexPlayback {
+                        if !sp.activePlexPlayMethod.isEmpty {
+                            Text(sp.activePlexPlayMethod)
+                                .font(DialbirdTheme.font(11, weight: .bold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(dark.overlayPillIdle))
+                                .foregroundStyle(dark.liveGreen)
+                        }
+                        if !sp.activePlexRouteTier.isEmpty {
+                            Text(sp.activePlexRouteTier)
+                                .font(DialbirdTheme.font(11, weight: .bold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(dark.overlayPillIdle))
+                                .foregroundStyle(dark.overlayText)
+                        }
                     }
                 }
 
@@ -496,8 +543,8 @@ struct PlayerOverlayView: View {
                         .font(DialbirdTheme.font(11, weight: .bold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(Capsule().fill(theme.overlayPillIdle))
-                        .foregroundStyle(theme.overlayText)
+                        .background(Capsule().fill(dark.overlayPillIdle))
+                        .foregroundStyle(dark.overlayText)
                 }
 
                 if st.showFormatBadges && !formatTelemetry.badgePills.isEmpty {
@@ -507,9 +554,9 @@ struct PlayerOverlayView: View {
                                 .font(DialbirdTheme.font(10, weight: .bold))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
-                                .background(Capsule().fill(theme.accent.opacity(0.24)))
-                                .overlay(Capsule().strokeBorder(theme.accent.opacity(0.65), lineWidth: 1))
-                                .foregroundStyle(theme.overlayText)
+                                .background(Capsule().fill(dark.accent.opacity(0.24)))
+                                .overlay(Capsule().strokeBorder(dark.accent.opacity(0.65), lineWidth: 1))
+                                .foregroundStyle(dark.overlayText)
                         }
                     }
                 } else if sp.decodedHeight > 0 {
@@ -517,8 +564,8 @@ struct PlayerOverlayView: View {
                         .font(DialbirdTheme.font(11, weight: .bold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(Capsule().fill(theme.overlayPillIdle))
-                        .foregroundStyle(theme.overlayText)
+                        .background(Capsule().fill(dark.overlayPillIdle))
+                        .foregroundStyle(dark.overlayText)
                 }
 
                 #if !os(tvOS)
@@ -542,10 +589,13 @@ struct PlayerOverlayView: View {
                         DialbirdPill(title: model.loc("nav_tv_guide"), isSelected: showSideGuide, icon: "sidebar.right")
                     }
                     .buttonStyle(.dialbirdPillFocus)
+                    #if os(tvOS)
+                    .focused($tvChromeFocus, equals: "side_guide")
+                    #endif
                 }
             }
             .padding(18)
-            .background(theme.overlayCard.opacity(0.88))
+            .background(dark.overlayCard)
 
             Spacer()
 
@@ -665,6 +715,7 @@ struct PlayerOverlayView: View {
                                     currentPosMs = target
                                     model.store.seekToSinglePlayer(positionMs: target)
                                 }
+                                scheduleOsdAutoHide(for: model.uiState.singlePlayer)
                             }
                             .onDisappear {
                                 tvScrubCommitTask?.cancel()
@@ -831,6 +882,9 @@ struct PlayerOverlayView: View {
                             }()
                             DialbirdPill(title: model.loc("player_aspect_pill", aspectLabel), icon: "aspectratio")
                         }.buttonStyle(.dialbirdPillFocus)
+                        #if os(tvOS)
+                        .focused($tvChromeFocus, equals: "aspect")
+                        #endif
 
                         Button {
                             model.store.refreshTrackOptions(slotIndex: 0)
@@ -838,6 +892,9 @@ struct PlayerOverlayView: View {
                         } label: {
                             DialbirdPill(title: model.loc("player_audio_tracks"), icon: "captions.bubble")
                         }.buttonStyle(.dialbirdPillFocus)
+                        #if os(tvOS)
+                        .focused($tvChromeFocus, equals: "tracks")
+                        #endif
 
                         if sp.feedOptions.count > 1 {
                             ForEach(Array(sp.feedOptions.enumerated()), id: \.offset) { idx, feed in
@@ -851,6 +908,9 @@ struct PlayerOverlayView: View {
                                     )
                                 }
                                 .buttonStyle(.dialbirdPillFocus)
+                                #if os(tvOS)
+                                .focused($tvChromeFocus, equals: "feed_\(idx)")
+                                #endif
                             }
                         }
 
@@ -863,6 +923,9 @@ struct PlayerOverlayView: View {
                                     icon: "arrow.triangle.branch"
                                 )
                             }.buttonStyle(.dialbirdPillFocus)
+                            #if os(tvOS)
+                            .focused($tvChromeFocus, equals: "variants")
+                            #endif
                         }
 
                         let episodes = sp.adjacentEpisodes.isEmpty ? model.store.getAdjacentSeriesEpisodes() : sp.adjacentEpisodes
@@ -875,6 +938,9 @@ struct PlayerOverlayView: View {
                                     icon: "list.number"
                                 )
                             }.buttonStyle(.dialbirdPillFocus)
+                            #if os(tvOS)
+                            .focused($tvChromeFocus, equals: "episodes")
+                            #endif
                         }
 
                         if !sp.jellyfinChapters.isEmpty {
@@ -886,6 +952,9 @@ struct PlayerOverlayView: View {
                                     icon: "bookmark"
                                 )
                             }.buttonStyle(.dialbirdPillFocus)
+                            #if os(tvOS)
+                            .focused($tvChromeFocus, equals: "chapters")
+                            #endif
                         }
 
                         if !sp.subtitleTracks.isEmpty || !sp.isLiveStream {
@@ -900,6 +969,9 @@ struct PlayerOverlayView: View {
                                     icon: "timer"
                                 )
                             }.buttonStyle(.dialbirdPillFocus)
+                            #if os(tvOS)
+                            .focused($tvChromeFocus, equals: "sub_sync")
+                            #endif
                         }
 
                         Button {
@@ -908,11 +980,16 @@ struct PlayerOverlayView: View {
                         } label: {
                             DialbirdPill(title: model.loc("player_stats_for_nerds"), isSelected: st.showStatsForNerds, icon: "chart.bar")
                         }.buttonStyle(.dialbirdPillFocus)
+                        #if os(tvOS)
+                        .focused($tvChromeFocus, equals: "stats")
+                        #endif
                     }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 6)
                 }
             }
             .padding(18)
-            .background(theme.overlayCard.opacity(0.9))
+            .background(dark.overlayCard)
         }
     }
 
@@ -988,36 +1065,41 @@ struct PlayerOverlayView: View {
         )
         let isProvider456Like = (hint == .providerHttp456 || httpCode == 456 || httpCode == 458 || httpCode == 511)
 
+        let dark = theme.darkOverlayTheme
         VStack(alignment: .leading, spacing: 12) {
             Text(message)
                 .font(DialbirdTheme.font(16, weight: .bold))
-                .foregroundStyle(theme.overlayText)
+                .foregroundStyle(dark.overlayText)
 
             if let httpCode {
                 Text("HTTP \(httpCode)")
                     .font(DialbirdTheme.font(13, weight: .semibold))
-                    .foregroundStyle(theme.warning)
+                    .foregroundStyle(dark.warning)
             }
 
             if let reasonText = recoveryGuidanceText(hint: hint, httpCode: httpCode) {
                 Text(reasonText)
                     .font(DialbirdTheme.font(12))
-                    .foregroundStyle(theme.overlayTextMuted)
+                    .foregroundStyle(dark.overlayTextMuted)
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
-                    Button(model.loc("common_retry")) {
+                    Button {
                         model.store.retryCurrentStream(forceSoftwareDecoder: false, resumePlayback: true)
+                    } label: {
+                        Text(model.loc("common_retry"))
+                            .foregroundStyle(dark.onAccent)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(theme.accent)
+                    .tint(dark.accent)
 
                     if model.store.canOfferSoftwareDecodingForCurrentError() {
                         Button(model.loc("player_decoder_software")) {
                             model.store.retryCurrentStream(forceSoftwareDecoder: true, resumePlayback: true)
                         }
                         .buttonStyle(.bordered)
+                        .foregroundStyle(dark.overlayText)
                     }
 
                     if hint == .authHttp403 || isProvider456Like || httpCode == 403 {
@@ -1025,6 +1107,7 @@ struct PlayerOverlayView: View {
                             showUserAgentPicker = true
                         }
                         .buttonStyle(.bordered)
+                        .foregroundStyle(dark.overlayText)
                     }
 
                     #if !os(tvOS)
@@ -1032,19 +1115,21 @@ struct PlayerOverlayView: View {
                         model.copyRedactedDiagnosticsToClipboard()
                     }
                     .buttonStyle(.bordered)
+                    .foregroundStyle(dark.overlayText)
                     #endif
 
                     Button(model.loc("common_close")) {
                         model.store.closeSinglePlayer(resumeGuidePreview: true)
                     }
                     .buttonStyle(.bordered)
+                    .foregroundStyle(dark.overlayText)
                 }
             }
         }
         .padding(20)
         .frame(maxWidth: 560)
-        .background(RoundedRectangle(cornerRadius: 16).fill(theme.overlayCard))
-        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(theme.overlayBorder, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 16).fill(dark.overlayCard))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(dark.overlayBorder, lineWidth: 1))
     }
 
     private func recoveryGuidanceText(hint: PlaybackRecoveryHint, httpCode: Int32?) -> String? {
@@ -1693,9 +1778,18 @@ struct PlayerOverlayView: View {
         let imaxTag = (snap.isImaxEnhanced || formatTelemetry.isImaxEnhanced) ? " · IMAX Enhanced" : ""
         let audioBadge = friendlyAudio.isEmpty ? "\(snap.audioChannels)ch" : "\(friendlyAudio) (\(snap.audioChannels)ch)"
 
+        let engineBadge = sp.activeEngineBackend.isEmpty
+            ? (model.playbackEngine.slotState(slotId: 0)?.activeEngineBackend ?? "")
+            : sp.activeEngineBackend
+
         VStack(alignment: .leading, spacing: 4) {
             Text(model.loc("player_stats_header"))
                 .font(DialbirdTheme.font(12, weight: .bold))
+            if !engineBadge.isEmpty {
+                Text(engineBadge)
+                    .font(DialbirdTheme.font(11, weight: .semibold))
+                    .foregroundStyle(theme.accentText)
+            }
             Text("\(snap.videoWidth)x\(snap.videoHeight) @ \(String(format: "%.1f", snap.frameRate))fps · \(snap.decoderMode) · \(friendlyHdr)\(imaxTag)")
                 .font(DialbirdTheme.font(11))
             if sp.isPlexPlayback {
@@ -1779,10 +1873,13 @@ struct PlayerOverlayView: View {
                 model.store.setVodCaptionOffsetMs(offsetMs: 0)
             }
             .buttonStyle(.bordered)
-            Button(model.loc("common_done")) {
+            Button {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     showSubSyncBar = false
                 }
+            } label: {
+                Text(model.loc("common_done"))
+                    .foregroundStyle(theme.onAccent)
             }
             .buttonStyle(.borderedProminent)
             .tint(theme.accent)
@@ -1976,10 +2073,16 @@ struct PlayerOverlayView: View {
     private func scheduleOsdAutoHide(for sp: ActivePlaybackState) {
         osdAutoHideTask?.cancel()
         osdAutoHideTask = nil
+        #if os(tvOS)
+        let isTvControlFocused = (tvChromeFocus != nil || tvTimelineFocused)
+        #else
+        let isTvControlFocused = false
+        #endif
         guard showControls,
               !sp.isPaused,
               sp.errorMessage == nil,
               !isScrubbing,
+              !isTvControlFocused,
               !showSideGuide,
               !showTracksSheet,
               !showUserAgentPicker,
@@ -1994,10 +2097,16 @@ struct PlayerOverlayView: View {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             guard !Task.isCancelled else { return }
             let curSp = model.uiState.singlePlayer
+            #if os(tvOS)
+            let stillTvControlFocused = (tvChromeFocus != nil || tvTimelineFocused)
+            #else
+            let stillTvControlFocused = false
+            #endif
             guard showControls,
                   !curSp.isPaused,
                   curSp.errorMessage == nil,
                   !isScrubbing,
+                  !stillTvControlFocused,
                   !showSideGuide,
                   !showTracksSheet,
                   !showUserAgentPicker,

@@ -10,7 +10,9 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -18,6 +20,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -43,6 +46,7 @@ import com.dialbird.app.recording.CommercialSkipMarkers
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingOrigin
 import com.dialbird.app.recording.SmbSharedDvrIndex
+import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.TvFocusRestoreScope
 import com.dialbird.app.ui.theme.*
 import com.dialbird.shared.ui.generated.resources.*
@@ -188,6 +192,12 @@ internal fun DispatcharrRecordingCard(
     }
 }
 
+internal fun isStaleSharedNasRecording(item: Recording, nowMs: Long): Boolean =
+    item.sourceId == Recording.NAS_SHARED_SOURCE_ID &&
+        item.status == Recording.ACTIVE &&
+        item.endMs > 0L &&
+        item.endMs + SmbSharedDvrIndex.STALE_ACTIVE_GRACE_MS < nowMs
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun LocalRecordingCard(
@@ -207,6 +217,7 @@ internal fun LocalRecordingCard(
     onStop: () -> Unit,
     onMoveToTrash: () -> Unit,
     onDelete: (rmFocusKey: String) -> Unit,
+    onOpenMore: (moreFocusKey: String) -> Unit,
 ) {
     val (displayStatus, displayDetail) = mapRecordingStatusAndDetail(item)
     val totalDurMs = progress?.durationMs?.takeIf { it > 0L }
@@ -268,61 +279,17 @@ internal fun LocalRecordingCard(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.fillMaxWidth(),
         )
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            DialbirdMetadataTag(
-                text = if (item.status == Recording.ACTIVE && isChasePlayReady) {
-                    stringResource(Res.string.recordings_badge_chase_play)
-                } else {
-                    displayStatus
-                },
-                tint = statusBadgeTint,
-            )
-            val originRes = when (item.origin) {
-                RecordingOrigin.SMB_NAS -> Res.string.recordings_origin_smb_nas
-                RecordingOrigin.DISPATCHARR_SERVER -> Res.string.recordings_origin_dispatcharr
-                RecordingOrigin.THIS_DEVICE -> Res.string.recordings_origin_this_device
-            }
-            DialbirdMetadataTag(text = stringResource(originRes), tint = DialbirdAccentText)
-            if (!item.isSmbStored) {
-                val (storageRes, storageTint) = if (item.isExternalStorage) {
-                    Res.string.recordings_badge_external_saf to DialbirdAccentText
-                } else {
-                    Res.string.recordings_badge_internal to DialbirdTextMuted
-                }
-                DialbirdMetadataTag(text = stringResource(storageRes), tint = storageTint)
-            }
-            val adMarkerCount = remember(item.adMarkersJson) { CommercialSkipMarkers.decode(item.adMarkersJson).size }
-            if (adMarkerCount > 0) {
-                DialbirdMetadataTag(
-                    text = stringResource(Res.string.recordings_badge_ad_breaks, adMarkerCount),
-                    tint = DialbirdAccentText,
-                )
-            }
-            if (item.failoverCount > 0) {
-                DialbirdMetadataTag(
-                    text = stringResource(Res.string.recordings_badge_failover),
-                    tint = DialbirdLiveGreen,
-                )
-            }
-            item.originDevice?.takeIf { it.isNotBlank() }?.let { origin ->
-                DialbirdMetadataTag(
-                    text = stringResource(Res.string.recordings_badge_origin_device, origin),
-                    tint = DialbirdTextMuted,
-                )
-            }
-        }
-        val paddingNote = buildList {
-            if (item.prePaddingMinutes > 0) add(stringResource(Res.string.recordings_pre_pad_tag, item.prePaddingMinutes))
-            if (item.postPaddingMinutes > 0) add(stringResource(Res.string.recordings_overtime_pad_tag, item.postPaddingMinutes))
-        }.joinToString(" / ")
-        val metaParts = buildList {
-            add(item.channelTitle)
-            add(dateLabel)
-            if (paddingNote.isNotEmpty()) add(paddingNote)
-        }
+        // D02: Prioritize recording condition/status, channel, and time; technical origin/storage/ad/device
+        // badges are shown on demand inside the secondary More menu alongside permanent deletion.
+        DialbirdMetadataTag(
+            text = if (item.status == Recording.ACTIVE && isChasePlayReady) {
+                stringResource(Res.string.recordings_badge_chase_play)
+            } else {
+                displayStatus
+            },
+            tint = statusBadgeTint,
+        )
+        val metaParts = listOf(item.channelTitle, dateLabel).filter { it.isNotBlank() }
         Text(metaParts.joinToString(" · "), color = DialbirdTextMuted, style = TabularTextStyle, fontSize = 13.sp)
         if (displayDetail.isNotBlank()) Text(displayDetail, color = DialbirdTextMuted, fontSize = 12.sp)
         val resumeProgress = progress?.takeIf { canResume }
@@ -390,16 +357,7 @@ internal fun LocalRecordingCard(
                     onPlay(false)
                 }
             }
-            val isStaleSharedNas = if (
-                item.sourceId == Recording.NAS_SHARED_SOURCE_ID &&
-                item.status == Recording.ACTIVE &&
-                item.endMs > 0L
-            ) {
-                val nowMs = LocalMinuteClockEpoch.current
-                item.endMs + SmbSharedDvrIndex.STALE_ACTIVE_GRACE_MS < nowMs
-            } else {
-                false
-            }
+            val isStaleSharedNas = isStaleSharedNasRecording(item, LocalMinuteClockEpoch.current)
             if (item.status == Recording.ACTIVE && !isStaleSharedNas) {
                 if (!mutationRestricted && item.sourceId != Recording.NAS_SHARED_SOURCE_ID) {
                     DialbirdActionPill(
@@ -415,19 +373,123 @@ internal fun LocalRecordingCard(
                         onClick = onMoveToTrash,
                     )
                 }
-                val rmKey = "rm_${item.id}"
-                DialbirdActionPill(
-                    stringResource(
-                        when {
-                            item.status == Recording.SCHEDULED -> Res.string.recordings_cancel_schedule
-                            canMoveToTrash -> Res.string.recordings_permanent_delete
-                            else -> Res.string.common_delete
-                        },
-                    ),
-                    accentTint = DialbirdRose,
-                    focusRequester = focusRestore.rememberRequester(rmKey),
+                if (item.status == Recording.SCHEDULED) {
+                    val rmKey = "rm_${item.id}"
+                    DialbirdActionPill(
+                        stringResource(Res.string.recordings_cancel_schedule),
+                        accentTint = DialbirdRose,
+                        focusRequester = focusRestore.rememberRequester(rmKey),
+                    ) {
+                        onDelete(rmKey)
+                    }
+                }
+            }
+            val moreKey = "more_${item.id}"
+            DialbirdActionPill(
+                label = stringResource(Res.string.common_more),
+                focusRequester = focusRestore.rememberRequester(moreKey),
+            ) {
+                onOpenMore(moreKey)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun RecordingDetailsAndActionsDialog(
+    item: Recording,
+    canDeletePermanently: Boolean,
+    zone: TimeZone,
+    use24HourTime: Boolean,
+    activeLocale: Locale,
+    onDeletePermanently: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val (_, displayDetail) = mapRecordingStatusAndDetail(item)
+    val dateLabel = remember(item.startMs, zone, use24HourTime, activeLocale) {
+        readableDateTimeLabel(item.startMs, zone, use24HourTime, activeLocale)
+    }
+    val adMarkerCount = remember(item.adMarkersJson) { CommercialSkipMarkers.decode(item.adMarkersJson).size }
+    val originRes = when (item.origin) {
+        RecordingOrigin.SMB_NAS -> Res.string.recordings_origin_smb_nas
+        RecordingOrigin.DISPATCHARR_SERVER -> Res.string.recordings_origin_dispatcharr
+        RecordingOrigin.THIS_DEVICE -> Res.string.recordings_origin_this_device
+    }
+    AdaptiveDialogScaffold(
+        title = item.title,
+        onDismissRequest = onDismiss,
+        maxWidth = 480.dp,
+        autoFocusCloseOnTv = true,
+        footer = if (canDeletePermanently) {
+            {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    onDelete(rmKey)
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.recordings_permanent_delete),
+                        accentTint = DialbirdRose,
+                        onClick = onDeletePermanently,
+                    )
+                }
+            }
+        } else null,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            val metaParts = listOf(item.channelTitle, dateLabel).filter { it.isNotBlank() }
+            if (metaParts.isNotEmpty()) {
+                Text(metaParts.joinToString(" · "), color = DialbirdTextMuted, style = TabularTextStyle, fontSize = 13.sp)
+            }
+            if (displayDetail.isNotBlank()) {
+                Text(displayDetail, color = DialbirdTextMuted, fontSize = 12.sp)
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                DialbirdMetadataTag(text = stringResource(originRes), tint = DialbirdAccentText)
+                val (storageRes, storageTint) = when {
+                    item.isSmbStored -> Res.string.recordings_badge_nas_smb to DialbirdAccentText
+                    item.isExternalStorage -> Res.string.recordings_badge_external_saf to DialbirdAccentText
+                    else -> Res.string.recordings_badge_internal to DialbirdTextMuted
+                }
+                DialbirdMetadataTag(text = stringResource(storageRes), tint = storageTint)
+                if (adMarkerCount > 0) {
+                    DialbirdMetadataTag(
+                        text = stringResource(Res.string.recordings_badge_ad_breaks, adMarkerCount),
+                        tint = DialbirdAccentText,
+                    )
+                }
+                if (item.failoverCount > 0) {
+                    DialbirdMetadataTag(
+                        text = stringResource(Res.string.recordings_badge_failover),
+                        tint = DialbirdLiveGreen,
+                    )
+                }
+                item.originDevice?.takeIf { it.isNotBlank() }?.let { origin ->
+                    DialbirdMetadataTag(
+                        text = stringResource(Res.string.recordings_badge_origin_device, origin),
+                        tint = DialbirdTextMuted,
+                    )
+                }
+                if (item.prePaddingMinutes > 0) {
+                    DialbirdMetadataTag(
+                        text = stringResource(Res.string.recordings_pre_pad_tag, item.prePaddingMinutes),
+                        tint = DialbirdTextMuted,
+                    )
+                }
+                if (item.postPaddingMinutes > 0) {
+                    DialbirdMetadataTag(
+                        text = stringResource(Res.string.recordings_overtime_pad_tag, item.postPaddingMinutes),
+                        tint = DialbirdTextMuted,
+                    )
                 }
             }
         }

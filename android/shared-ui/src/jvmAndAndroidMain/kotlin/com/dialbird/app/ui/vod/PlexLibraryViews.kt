@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -26,6 +27,7 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -48,6 +50,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -76,6 +80,7 @@ import com.dialbird.app.ui.ProfilePinPromptDialog
 import com.dialbird.app.ui.QrMatrixCanvas
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.TvFocusRestoreScope
+import com.dialbird.app.ui.theme.CinemaTokens
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdBorderSubtle
@@ -88,7 +93,6 @@ import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdShapeCard
 import com.dialbird.app.ui.theme.DialbirdTextMuted
-import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
@@ -115,29 +119,39 @@ fun PlexQuickSignInCard(
     var manualToken by remember { mutableStateOf("") }
     var manualName by rememberSaveable { mutableStateOf(plex.serverName) }
     var manualMachineId by rememberSaveable { mutableStateOf(plex.serverMachineId) }
+    val hasPin = plex.pinCode.isNotBlank()
     val qrMatrix = remember(plex.pinLinkUrl, plex.pinCode) {
-        if (plex.pinCode.isNotBlank()) qrMatrixProvider(plex.pinLinkUrl) else null
+        if (hasPin) qrMatrixProvider(plex.pinLinkUrl) else null
     }
+    val palette = LocalDialbirdColors.current
+    val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
 
     Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(DialbirdShapeCard)
             .background(DialbirdCardSurface)
-            .border(1.dp, DialbirdBorderSubtle, DialbirdShapeCard)
+            .border(CinemaTokens.BorderWidthHairline, DialbirdBorderSubtle, DialbirdShapeCard)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
-            text = stringResource(Res.string.plex_sign_in_title),
-            color = DialbirdWhite,
+            text = stringResource(
+                if (hasPin && qrMatrix != null) Res.string.plex_sign_in_title
+                else Res.string.plex_sign_in_pin_only_title,
+            ),
+            color = palette.textPrimary,
             fontSize = 18.sp,
             fontWeight = FontWeight.Bold,
             modifier = Modifier.semantics { heading() },
         )
         Text(
-            text = stringResource(Res.string.plex_sign_in_subtitle, plex.pinLinkUrl),
-            color = DialbirdTextMuted,
+            text = if (hasPin) {
+                stringResource(Res.string.plex_sign_in_subtitle, plex.pinLinkUrl)
+            } else {
+                stringResource(Res.string.plex_connect_code_prompt)
+            },
+            color = palette.textMuted,
             fontSize = 13.sp,
         )
 
@@ -152,49 +166,83 @@ fun PlexQuickSignInCard(
             )
         }
 
-        if (plex.pinCode.isNotBlank()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xFF0A1016))
-                    .border(1.dp, DialbirdGold.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
-                    .padding(16.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (qrMatrix != null) {
-                    QrMatrixCanvas(
-                        matrix = qrMatrix,
-                        contentDescription = plex.pinLinkUrl,
-                        modifier = Modifier
-                            .size(132.dp)
-                            .clip(RoundedCornerShape(8.dp)),
-                    )
+        if (hasPin) {
+            val qrPlate: @Composable () -> Unit = {
+                Box(
+                    modifier = Modifier
+                        .size(144.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.White)
+                        .border(CinemaTokens.BorderWidthHairline, palette.borderSubtle.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                        .padding(6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    qrMatrix?.let { matrix ->
+                        QrMatrixCanvas(
+                            matrix = matrix,
+                            contentDescription = plex.pinLinkUrl,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
                 }
+            }
+            val pinDetails: @Composable (Modifier, Boolean) -> Unit = { colMod, compactSpacing ->
                 Column(
-                    modifier = Modifier.weight(1f),
+                    modifier = colMod,
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
                         text = plex.pinCode,
-                        color = DialbirdAccentText,
+                        color = palette.accentText,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 34.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 6.sp,
+                        letterSpacing = if (compactSpacing) 4.sp else 6.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Clip,
                     )
                     Text(
                         text = stringResource(Res.string.plex_pin_waiting, plex.pinLinkUrl),
-                        color = DialbirdTextMuted,
+                        color = palette.textMuted,
                         fontSize = 12.sp,
                     )
                     if (plex.pinExpiresAtText.isNotBlank()) {
                         Text(
                             text = stringResource(Res.string.plex_pin_expires, plex.pinExpiresAtText),
-                            color = DialbirdTextSubtle,
+                            color = palette.textSubtle,
                             fontSize = 11.sp,
                         )
+                    }
+                }
+            }
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.cardFocused)
+                    .border(CinemaTokens.BorderWidthSemantic, palette.accent.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                    .padding(16.dp),
+            ) {
+                val stackVertically = qrMatrix != null && maxWidth < (144.dp + 16.dp + 196.dp * fontScale)
+                if (stackVertically) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        qrPlate()
+                        pinDetails(Modifier.fillMaxWidth(), true)
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (qrMatrix != null) {
+                            qrPlate()
+                        }
+                        pinDetails(Modifier.weight(1f), false)
                     }
                 }
             }
@@ -237,8 +285,8 @@ fun PlexQuickSignInCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
-                    .background(Color(0xFF0A1016))
-                    .border(1.dp, DialbirdBorderSubtle, RoundedCornerShape(10.dp))
+                    .background(palette.cardFocused)
+                    .border(CinemaTokens.BorderWidthHairline, palette.borderSubtle, RoundedCornerShape(10.dp))
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -554,10 +602,12 @@ internal fun PlexLibraryBody(
         state.activeProfile,
         plex,
         state.unifiedContinueWatching,
+        state.allEnabledChannels,
+        state.isProfileSelectionRequired,
     ) {
-        state.vodDownloads.filter { dl ->
-            dl.sourceId == "plex" && OfflineDownloadPolicy.canAccess(dl, state)
-        }
+        state.vodDownloads
+            .filter { dl -> dl.sourceId == "plex" && OfflineDownloadPolicy.canAccess(dl, state) }
+            .distinctBy { it.downloadId }
     }
     val uniqueSections = remember(plex.sections) { plex.sections.distinctBy { it.key } }
     val sectionRowState = rememberLazyListState()
@@ -697,6 +747,7 @@ internal fun PlexLibraryBody(
             state = sectionRowState,
             modifier = Modifier
                 .fillMaxWidth()
+                .selectableGroup()
                 .focusRequester(entryFocusRequester)
                 .focusGroup(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -705,6 +756,8 @@ internal fun PlexLibraryBody(
                 DialbirdActionPill(
                     label = stringResource(Res.string.plex_tab_home),
                     selected = !showLocalDownloads && plex.selectedSectionKey == null && plex.searchQuery.isBlank(),
+                    selectable = true,
+                    role = Role.Tab,
                     accentTint = DialbirdGold,
                     modifier = Modifier.focusProperties {
                         start = navigationFocusRequester ?: FocusRequester.Cancel
@@ -718,6 +771,8 @@ internal fun PlexLibraryBody(
                         label = sec.title,
                         focusRequester = activeSectionFocus.takeIf { sectionKey == sec.key },
                         selected = !showLocalDownloads && route == sec.key && plex.searchQuery.isBlank(),
+                        selectable = true,
+                        role = Role.Tab,
                         accentTint = DialbirdGold,
                         onClick = { navigate(sec.key) },
                     )
@@ -726,29 +781,28 @@ internal fun PlexLibraryBody(
                             label = stringResource(Res.string.plex_collections),
                             selected = inCollections,
                             selectable = true,
+                            role = Role.Tab,
                             accentTint = DialbirdGold,
                             onClick = { navigate(collectionIndex) },
                         )
                     }
                 }
             }
-            item(key = "plex_sec_downloads") {
-                DialbirdActionPill(
-                    label = if (plexDownloads.isNotEmpty()) {
-                        stringResource(Res.string.vod_downloads_tab_count, plexDownloads.size)
-                    } else {
-                        stringResource(Res.string.plex_tab_downloads)
-                    },
-                    selected = showLocalDownloads,
-                    accentTint = DialbirdLiveGreen,
-                    onClick = {
-                        if (onOpenDownloadsTab != null) {
-                            onOpenDownloadsTab()
+            if (onOpenDownloadsTab == null) {
+                item(key = "plex_sec_downloads") {
+                    DialbirdActionPill(
+                        label = if (plexDownloads.isNotEmpty()) {
+                            stringResource(Res.string.vod_downloads_tab_count, plexDownloads.size)
                         } else {
-                            showLocalDownloads = true
-                        }
-                    },
-                )
+                            stringResource(Res.string.plex_tab_downloads)
+                        },
+                        selected = showLocalDownloads,
+                        selectable = true,
+                        role = Role.Tab,
+                        accentTint = DialbirdGold,
+                        onClick = { showLocalDownloads = true },
+                    )
+                }
             }
         }
 

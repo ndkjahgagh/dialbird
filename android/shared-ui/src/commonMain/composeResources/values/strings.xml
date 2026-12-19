@@ -705,7 +705,7 @@
     <string name="settings_language_subtitle">Choose the app language or use the device language.</string>
     <string name="settings_theme_mode">Theme Mode</string>
     <string name="settings_light_mode_start">Light Mode Start (%1$s)</string>
-    <string name="settings_light_mode_subtitle">Switch to Clubhouse Light during bright daytime viewing</string>
+    <string name="settings_light_mode_subtitle">Switch to OLED Light during bright daytime viewing</string>
     <string name="settings_oled_dark_start">OLED Dark Start (%1$s)</string>
     <string name="settings_oled_dark_subtitle">Switch to True-Black OLED Dark for evening and dark-room viewing</string>
     <string name="settings_step_minus_1h">-1h</string>
@@ -2332,4 +2332,17 @@
     <string name="user_sync_smb_path_required">SMB sync path is required</string>
     <string name="settings_offline_max_storage_title">Offline Downloads Storage Limit</string>
     <string name="settings_offline_max_storage_unlimited">Unlimited</string>
+    <string name="guide_show_preview">Show preview</string>
+    <string name="guide_hide_preview">Hide preview</string>
+    <string name="guide_tune_live">Tune live</string>
+    <string name="guide_search_failed">Could not search the guide. Check your connection and try again.</string>
+    <string name="plex_connect_code_prompt">Get a code to connect Plex.</string>
+    <string name="plex_sign_in_pin_only_title">Connect with Plex PIN</string>
+    <string name="recordings_delete_permanent_title">Delete permanently?</string>
+    <string name="recordings_delete_permanent_body">"%1$s" will be permanently deleted and cannot be recovered.</string>
+    <string name="settings_theme_oled_light">OLED Light</string>
+    <string name="settings_theme_oled_dark">OLED Dark</string>
+    <string name="settings_schedule_start_time">Start time</string>
+    <string name="settings_schedule_end_time">End time</string>
+    <string name="settings_schedule_equal_time_hint">Start and end times cannot be the same.</string>
 </resources>

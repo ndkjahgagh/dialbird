@@ -1021,6 +1021,7 @@ internal class EpgGuideCoordinator(
             trimmed = trimmed,
             limit = liveLimit.coerceIn(1, 150),
             precomputedEpg = programs,
+            includeChannelNameMatches = false,
         )
         GuideCombinedSearchResult(programHits = programs, liveNowHits = liveNow)
     }
@@ -1056,6 +1057,7 @@ internal class EpgGuideCoordinator(
         limit: Int,
         precomputedEpg: List<EpgSearchResult>? = null,
         precomputedChannelIds: Set<String>? = null,
+        includeChannelNameMatches: Boolean = true,
     ): List<LiveNowSearchHit> {
         if (trimmed.isEmpty() || state.visibleChannels.isEmpty()) return emptyList()
         val nowSec = store.storePlatform.currentTimeMs() / 1000L
@@ -1127,25 +1129,27 @@ internal class EpgGuideCoordinator(
             }
         }
 
-        // 3. Matching station names not already surfaced via live EPG or Sports Hub.
-        val matchingChannels: List<ChannelEntity> = if (precomputedChannelIds != null) {
-            precomputedChannelIds.mapNotNull { visibleById[it] }
-        } else {
-            searchGuideChannels(trimmed, limit = limit)
-        }
-        for (ch in matchingChannels) {
-            if (ch.channelId in byChannelId) continue
-            val liveProg = EpgSelectionPolicy.selectCurrentAndNext(
-                state.epgByChannelId[ch.channelId].orEmpty(),
-                nowSec,
-            ).first?.takeIf { p ->
-                com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(p.contentRating, state.effectiveParentRules)
+        // 3. Matching station names not already surfaced via live EPG or Sports Hub (omitted for Programs-tab search per S02).
+        if (includeChannelNameMatches) {
+            val matchingChannels: List<ChannelEntity> = if (precomputedChannelIds != null) {
+                precomputedChannelIds.mapNotNull { visibleById[it] }
+            } else {
+                searchGuideChannels(trimmed, limit = limit)
             }
-            byChannelId[ch.channelId] = LiveNowSearchHit(
-                channel = ch,
-                program = liveProg,
-                matchKind = LiveSearchMatchKind.CHANNEL_NAME,
-            )
+            for (ch in matchingChannels) {
+                if (ch.channelId in byChannelId) continue
+                val liveProg = EpgSelectionPolicy.selectCurrentAndNext(
+                    state.epgByChannelId[ch.channelId].orEmpty(),
+                    nowSec,
+                ).first?.takeIf { p ->
+                    com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(p.contentRating, state.effectiveParentRules)
+                }
+                byChannelId[ch.channelId] = LiveNowSearchHit(
+                    channel = ch,
+                    program = liveProg,
+                    matchKind = LiveSearchMatchKind.CHANNEL_NAME,
+                )
+            }
         }
 
         return byChannelId.values.sortedWith(

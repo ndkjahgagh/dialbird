@@ -118,6 +118,17 @@ internal class DeepLinkCoordinator(
         maybeExecutePendingDeepLink()
     }
 
+    /** In-app recording open that honors an already-unlocked parental session (unlike external launcher deep links). */
+    fun openRecording(recordingId: String) {
+        if (recordingId.isBlank()) return
+        pendingDeepLink = PendingDeepLink.Recording(
+            recordingId = recordingId,
+            createdAtMs = store.storePlatform.elapsedRealtimeMs(),
+            fromExternalLauncher = false,
+        )
+        maybeExecutePendingDeepLink()
+    }
+
     fun handleDeepLinkCatchup(channelId: String, startEpochSec: Long) {
         if (channelId.isBlank() || startEpochSec <= 0L) return
         pendingDeepLink = PendingDeepLink.Catchup(

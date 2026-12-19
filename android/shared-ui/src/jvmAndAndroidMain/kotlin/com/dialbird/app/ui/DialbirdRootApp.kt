@@ -1,5 +1,6 @@
 package com.dialbird.app.ui
 
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.BringIntoViewSpec
@@ -33,6 +34,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onKeyEvent
@@ -133,6 +135,16 @@ fun DialbirdRootApp(
     val sectionRequesters = remember { NavSection.entries.associateWith { FocusRequester() } }
     val onDemandEntryRequester = remember { FocusRequester() }
     val homeEntryRequester = remember { FocusRequester() }
+    val sectionEntryRequesters = remember(homeEntryRequester, onDemandEntryRequester) {
+        NavSection.entries.associateWith { section ->
+            when (section) {
+                NavSection.HOME -> homeEntryRequester
+                NavSection.VOD_LIBRARY -> onDemandEntryRequester
+                else -> FocusRequester()
+            }
+        }
+    }
+    val activeContentEntry = sectionEntryRequesters.getValue(effectiveSection)
     // M259: Track whether homeEntryRequester has an attached node so header/rail fall back to geometric search when scrolled out.
     val homeEntryAttached = remember { mutableStateOf(false) }
     val activeTabRequester = sectionRequesters.getValue(effectiveSection)
@@ -353,11 +365,7 @@ fun DialbirdRootApp(
                                         sections = if (state.isTvDevice) tvSections else handheldSections,
                                         selected = effectiveSection,
                                         requesters = sectionRequesters,
-                                        entry = when (effectiveSection) {
-                                            NavSection.HOME -> homeEntryRequester
-                                            NavSection.VOD_LIBRARY -> onDemandEntryRequester
-                                            else -> null
-                                        },
+                                        entry = activeContentEntry,
                                         entryAttached = { effectiveSection != NavSection.HOME || homeEntryAttached.value },
                                         activeTimeZone = activeTimeZone,
                                         hasSyncError = hasSyncError,
@@ -382,6 +390,13 @@ fun DialbirdRootApp(
                                     Modifier
                                         .weight(1f)
                                         .fillMaxWidth()
+                                        .then(
+                                            if (effectiveSection != NavSection.HOME && effectiveSection != NavSection.VOD_LIBRARY) {
+                                                Modifier.focusRequester(activeContentEntry).focusGroup()
+                                            } else {
+                                                Modifier
+                                            },
+                                        )
                                         .onFocusChanged { homeContentHasFocus = effectiveSection == NavSection.HOME && it.hasFocus },
                                 ) {
                                     val navigation = if (showTvRail || wideHeader) activeTabRequester else null
@@ -428,11 +443,7 @@ fun DialbirdRootApp(
                             sections = tvSections,
                             selected = tvSelected,
                             requesters = sectionRequesters,
-                            contentEntry = when (effectiveSection) {
-                                NavSection.HOME -> homeEntryRequester
-                                NavSection.VOD_LIBRARY -> onDemandEntryRequester
-                                else -> null
-                            },
+                            contentEntry = activeContentEntry,
                             contentEntryAttached = { effectiveSection != NavSection.HOME || homeEntryAttached.value },
                             requestInitialFocus = !state.pendingContentFocusRestore && !state.pendingDirectoryFocusRestore,
                             activeTimeZone = activeTimeZone,

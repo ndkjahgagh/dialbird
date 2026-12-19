@@ -63,7 +63,157 @@ private struct AppleGuideProgramSearchTaskKey: Equatable {
     let listKey: String
 }
 
-private enum AppleGuideTimelineSegment: Identifiable {
+struct GuideTimelineGeometry: Equatable {
+    let channelColumnWidth: CGFloat
+    let columnGap: CGFloat
+    let slotSeconds: Int64
+    let slotCount: Int
+    let slotWidth: CGFloat
+
+    init(
+        channelColumnWidth: CGFloat = 210,
+        columnGap: CGFloat = 4,
+        slotSeconds: Int64 = 1800,
+        slotCount: Int = 6,
+        slotWidth: CGFloat = 170
+    ) {
+        self.channelColumnWidth = max(0, channelColumnWidth)
+        self.columnGap = max(0, columnGap)
+        self.slotSeconds = max(1, slotSeconds)
+        self.slotCount = max(1, slotCount)
+        self.slotWidth = max(1, slotWidth)
+    }
+
+    var timelineOriginX: CGFloat {
+        channelColumnWidth + columnGap
+    }
+
+    var totalGridWidth: CGFloat {
+        slotWidth * CGFloat(slotCount)
+    }
+
+    var totalRowWidth: CGFloat {
+        timelineOriginX + totalGridWidth
+    }
+
+    var windowDurationSeconds: Int64 {
+        slotSeconds * Int64(slotCount)
+    }
+
+    func offsetX(for epochSec: Int64, windowStart: Int64) -> CGFloat {
+        CGFloat(epochSec - windowStart) / CGFloat(slotSeconds) * slotWidth
+    }
+
+    func x(for epochSec: Int64, windowStart: Int64) -> CGFloat {
+        timelineOriginX + offsetX(for: epochSec, windowStart: windowStart)
+    }
+
+    func slotHeaderX(slotIndex: Int) -> CGFloat {
+        timelineOriginX + CGFloat(slotIndex) * slotWidth
+    }
+
+    func clampedOffsetX(for epochSec: Int64, windowStart: Int64) -> CGFloat? {
+        let windowEnd = windowStart + windowDurationSeconds
+        guard epochSec >= windowStart && epochSec <= windowEnd else { return nil }
+        return offsetX(for: epochSec, windowStart: windowStart)
+    }
+}
+
+struct AppleGuideProgramFocusKey: Hashable {
+    let channelId: String
+    let programStartEpochSec: Int64
+}
+
+struct AppleGuideProgramActionEligibility: Equatable {
+    enum PrimaryAction: Equatable {
+        case playCatchup
+        case scheduleRecording
+        case watchLive
+    }
+
+    let isLive: Bool
+    let isFuture: Bool
+    let isPastCatchupEligible: Bool
+    let canRecord: Bool
+    let canSetReminder: Bool
+    let canPlayCatchup: Bool
+    let primaryAction: PrimaryAction
+
+    static func evaluate(
+        channelHasCatchup: Bool,
+        isCatchupAvailableForProgram: Bool,
+        programStartEpochSec: Int64?,
+        programEndEpochSec: Int64?,
+        nowSec: Int64,
+        dvrAvailable: Bool,
+        isMutationRestricted: Bool,
+        replaysLocked: Bool
+    ) -> AppleGuideProgramActionEligibility {
+        guard let start = programStartEpochSec, let end = programEndEpochSec, end > start else {
+            return AppleGuideProgramActionEligibility(
+                isLive: false,
+                isFuture: false,
+                isPastCatchupEligible: false,
+                canRecord: false,
+                canSetReminder: false,
+                canPlayCatchup: false,
+                primaryAction: .watchLive
+            )
+        }
+        let isLive = start <= nowSec && nowSec < end
+        let isFuture = start > nowSec
+        let isEnded = end <= nowSec
+        let canRecord = dvrAvailable && !isMutationRestricted && end > nowSec
+        let canSetReminder = isFuture
+        let isPastCatchupEligible = isEnded && channelHasCatchup && isCatchupAvailableForProgram
+        let canPlayCatchup = isPastCatchupEligible && !replaysLocked
+        let primaryAction: PrimaryAction
+        if canPlayCatchup {
+            primaryAction = .playCatchup
+        } else if isFuture && canRecord {
+            primaryAction = .scheduleRecording
+        } else {
+            primaryAction = .watchLive
+        }
+        return AppleGuideProgramActionEligibility(
+            isLive: isLive,
+            isFuture: isFuture,
+            isPastCatchupEligible: isPastCatchupEligible,
+            canRecord: canRecord,
+            canSetReminder: canSetReminder,
+            canPlayCatchup: canPlayCatchup,
+            primaryAction: primaryAction
+        )
+    }
+
+    static func evaluate(
+        channel: ChannelEntity,
+        program: EpgProgramEntity?,
+        nowSec: Int64,
+        dvrAvailable: Bool,
+        isMutationRestricted: Bool,
+        replaysLocked: Bool
+    ) -> AppleGuideProgramActionEligibility {
+        let catchupOk: Bool
+        if let program {
+            catchupOk = StreamUrlResolver.shared.isCatchupAvailable(channel: channel, program: program, nowSec: nowSec)
+        } else {
+            catchupOk = false
+        }
+        return evaluate(
+            channelHasCatchup: channel.hasCatchup,
+            isCatchupAvailableForProgram: catchupOk,
+            programStartEpochSec: program?.startEpochSec,
+            programEndEpochSec: program?.endEpochSec,
+            nowSec: nowSec,
+            dvrAvailable: dvrAvailable,
+            isMutationRestricted: isMutationRestricted,
+            replaysLocked: replaysLocked
+        )
+    }
+}
+
+enum AppleGuideTimelineSegment: Identifiable {
     case gap(id: String, width: CGFloat)
     case program(id: String, program: EpgProgramEntity, width: CGFloat)
 
@@ -71,6 +221,13 @@ private enum AppleGuideTimelineSegment: Identifiable {
         switch self {
         case .gap(let id, _): return id
         case .program(let id, _, _): return id
+        }
+    }
+
+    var width: CGFloat {
+        switch self {
+        case .gap(_, let w): return w
+        case .program(_, _, let w): return w
         }
     }
 }
@@ -116,7 +273,10 @@ struct LiveGuideView: View {
     @State private var hasComputedChannels = false
     @State private var lastFilterKey: AppleGuideChannelListKey?
     @State private var manuallyStoppedPreviewId: String?
+    @State private var lastFocusRestoreKey: AppleGuideProgramFocusKey?
+    @State private var lastChannelFocusRestoreId: String?
     @FocusState private var focusedChannelId: String?
+    @FocusState private var focusedProgramKey: AppleGuideProgramFocusKey?
     @FocusState private var isSearchFieldFocused: Bool
 
     private var isInspectorSplit: Bool {
@@ -250,11 +410,35 @@ struct LiveGuideView: View {
                   let ch = displayed.first(where: { $0.channelId == fid }) else {
                 return
             }
+            lastChannelFocusRestoreId = fid
+            lastFocusRestoreKey = nil
             if curSt.isTvDevice || (curSt.previewInGuide && curSt.autoPreviewInGuide) {
                 let nowSec = Int64(Date().timeIntervalSince1970)
+                let curProg = (curSt.epgByChannelId[ch.channelId] ?? []).first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
                 inspectedSearchKey = nil
                 inspectedChannel = ch
-                inspectedProgram = (curSt.epgByChannelId[ch.channelId] ?? []).first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+                inspectedProgram = curProg
+            }
+        }
+        .onChange(of: focusedProgramKey) { _, pKey in
+            guard let pKey else { return }
+            lastFocusRestoreKey = pKey
+            lastChannelFocusRestoreId = pKey.channelId
+            if pKey.channelId != manuallyStoppedPreviewId {
+                manuallyStoppedPreviewId = nil
+            }
+            let curSt = model.uiState
+            guard let ch = displayed.first(where: { $0.channelId == pKey.channelId }) else { return }
+            let progList = windowPrograms[pKey.channelId] ?? curSt.epgByChannelId[pKey.channelId] ?? []
+            if let prog = progList.first(where: { $0.startEpochSec == pKey.programStartEpochSec }) {
+                inspectedSearchKey = nil
+                inspectedChannel = ch
+                inspectedProgram = prog
+            }
+        }
+        .onChange(of: st.singlePlayer.isSinglePlayerOpen) { wasOpen, isOpen in
+            if wasOpen && !isOpen {
+                scheduleGuideFocusRestore()
             }
         }
         .task(id: dwellKey) {
@@ -305,16 +489,20 @@ struct LiveGuideView: View {
                 model.store.stopGuidePreview()
             }
         }
-        .onChange(of: showChannelOptions) { _, open in
+        .onChange(of: showChannelOptions) { wasOpen, open in
             if open {
                 model.store.stopGuidePreview()
+            } else if wasOpen {
+                scheduleGuideFocusRestore()
             }
         }
-        .onChange(of: showCompactInspector) { _, open in
+        .onChange(of: showCompactInspector) { wasOpen, open in
             if open,
                let prevId = model.uiState.guidePreviewChannelId,
                inspectedChannel?.channelId != prevId {
                 model.store.stopGuidePreview()
+            } else if wasOpen && !open {
+                scheduleGuideFocusRestore()
             }
         }
         .onChange(of: st.isMutationRestricted) { _, restricted in
@@ -607,13 +795,17 @@ struct LiveGuideView: View {
     @ViewBuilder
     private func epgTimeGridPane(_ channels: [ChannelEntity], liveNowMatches: [LiveNowSearchHit], programMatches: [EpgSearchResult], state st: MainUiState, selectedId: String?) -> some View {
         let nowSec = Int64(Date().timeIntervalSince1970)
-        let slotSeconds: Int64 = 1800
-        let baseWindowStart = (nowSec / slotSeconds) * slotSeconds
-        let windowStart = baseWindowStart + Int64(gridWindowOffsetSteps) * slotSeconds
-        let slotCount = 6
-        let slotWidth: CGFloat = 170
-        let windowEnd = windowStart + Int64(slotCount) * slotSeconds
-        let totalGridWidth = slotWidth * CGFloat(slotCount)
+        let geometry = GuideTimelineGeometry(
+            channelColumnWidth: 210,
+            columnGap: 4,
+            slotSeconds: 1800,
+            slotCount: 6,
+            slotWidth: 170
+        )
+        let baseWindowStart = (nowSec / geometry.slotSeconds) * geometry.slotSeconds
+        let windowStart = baseWindowStart + Int64(gridWindowOffsetSteps) * geometry.slotSeconds
+        let windowEnd = windowStart + geometry.windowDurationSeconds
+        let playheadOffsetX = geometry.clampedOffsetX(for: nowSec, windowStart: windowStart)
         let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
 
         if channels.isEmpty {
@@ -752,154 +944,210 @@ struct LiveGuideView: View {
                 }
 
                 ScrollView([.vertical, .horizontal]) {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    // Time Header Row
-                    HStack(spacing: 0) {
-                        Text(model.loc("nav_tv_guide"))
-                            .font(DialbirdTheme.font(12, weight: .bold))
-                            .foregroundStyle(theme.textMuted)
-                            .frame(width: 210, alignment: .leading)
-                            .padding(.horizontal, 10)
+                LazyVStack(alignment: .leading, spacing: 6, pinnedViews: [.sectionHeaders]) {
+                    Section {
+                        // M206: Hoist Kotlin map/set bridges once per grid body instead of per row.
+                        let epgByChannel = st.epgByChannelId
+                        let favoriteIds = st.favoriteChannelIds
 
-                        ForEach(0..<slotCount, id: \.self) { idx in
-                            let t = windowStart + Int64(idx) * slotSeconds
-                            Text(DialbirdTimeFormatter.formatClockTime(epochSec: t, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))
-                                .font(DialbirdTheme.font(12, weight: .semibold))
-                                .foregroundStyle(theme.accentText)
-                                .frame(width: slotWidth, alignment: .leading)
-                                .padding(.horizontal, 6)
-                        }
-                    }
-                    .padding(.vertical, 6)
-                    .background(theme.drawer)
+                        ForEach(Array(channels.enumerated()), id: \.element.channelId) { rowIdx, ch in
+                            let progs = (windowPrograms[ch.channelId] ?? epgByChannel[ch.channelId] ?? [])
+                                .filter { $0.endEpochSec > windowStart && $0.startEpochSec < windowEnd }
+                                .sorted { $0.startEpochSec < $1.startEpochSec }
+                            let isSelected = (ch.channelId == selectedId)
+                            let isFav = favoriteIds.contains(ch.channelId)
 
-                    // M206: Hoist Kotlin map/set bridges once per grid body instead of per row.
-                    let epgByChannel = st.epgByChannelId
-                    let favoriteIds = st.favoriteChannelIds
-
-                    ForEach(Array(channels.enumerated()), id: \.element.channelId) { rowIdx, ch in
-                        let progs = (windowPrograms[ch.channelId] ?? epgByChannel[ch.channelId] ?? [])
-                            .filter { $0.endEpochSec > windowStart && $0.startEpochSec < windowEnd }
-                            .sorted { $0.startEpochSec < $1.startEpochSec }
-                        let isSelected = (ch.channelId == selectedId)
-                        let isFav = favoriteIds.contains(ch.channelId)
-
-                        HStack(spacing: 4) {
-                            HStack(spacing: 8) {
-                                Button {
-                                    let cur = progs.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
-                                    activateChannelRow(ch, currentProgram: cur, isSelected: isSelected, state: st)
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: 32)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(model.store.resolveDisplayChannelTitle(channel: ch, state: st))
-                                                .font(DialbirdTheme.font(13, weight: .semibold))
-                                                .foregroundStyle(theme.textPrimary)
-                                                .lineLimit(1)
-                                            if isChannelCurrentlyPlaying(ch, state: st) {
-                                                playingBadgeView()
+                            HStack(spacing: geometry.columnGap) {
+                                HStack(spacing: 8) {
+                                    Button {
+                                        let cur = progs.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+                                        activateChannelRow(ch, currentProgram: cur, isSelected: isSelected, state: st)
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: 32)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(model.store.resolveDisplayChannelTitle(channel: ch, state: st))
+                                                    .font(DialbirdTheme.font(13, weight: .semibold))
+                                                    .foregroundStyle(theme.textPrimary)
+                                                    .lineLimit(1)
+                                                if isChannelCurrentlyPlaying(ch, state: st) {
+                                                    playingBadgeView()
+                                                }
                                             }
                                         }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                     }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .buttonStyle(.dialbirdFocus(cornerRadius: 8))
-                                .focused($focusedChannelId, equals: ch.channelId)
-                                .onAppear {
-                                    // H53: Shift the lazy EPG chunk anchor when scrolling near the edge of the loaded chunk.
-                                    if abs(rowIdx - gridAnchorIndex) >= 32 {
-                                        gridAnchorIndex = rowIdx
-                                    }
-                                }
-
-                                Button {
-                                    model.store.toggleFavorite(channelId: ch.channelId, channelTitle: ch.title)
-                                } label: {
-                                    Image(systemName: isFav ? "star.fill" : "star")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(isFav ? theme.accentText : theme.textSubtle)
-                                        .padding(4)
-                                }
-                                .buttonStyle(.dialbirdFocus(cornerRadius: 8))
-                            }
-                            .padding(.horizontal, 10)
-                            .frame(width: 210, height: 58)
-                            .background(RoundedRectangle(cornerRadius: 8).fill(isSelected ? theme.cardFocused : theme.card))
-
-                            // Timeline cells with leading, inter-program, and trailing gap spacers aligned to wall-clock columns
-                            if progs.isEmpty {
-                                Button {
-                                    if let prevId = st.guidePreviewChannelId, prevId != ch.channelId {
-                                        model.store.stopGuidePreview()
-                                    }
-                                    inspectedSearchKey = nil
-                                    inspectedChannel = ch
-                                    inspectedProgram = nil
-                                } label: {
-                                    Text(ch.bucket.isEmpty ? model.loc("guide_no_schedule_info") : ch.bucket)
-                                        .font(DialbirdTheme.font(12))
-                                        .foregroundStyle(theme.textSubtle)
-                                        .frame(width: totalGridWidth, height: 58, alignment: .leading)
-                                        .padding(.horizontal, 10)
-                                        .background(RoundedRectangle(cornerRadius: 8).fill(theme.card.opacity(0.6)))
-                                }
-                                .buttonStyle(.dialbirdFocus(cornerRadius: 8, focusedScale: 1.01))
-                            } else {
-                                let segments = Self.buildTimelineSegments(
-                                    programs: progs,
-                                    windowStart: windowStart,
-                                    windowEnd: windowEnd,
-                                    slotSeconds: slotSeconds,
-                                    slotWidth: slotWidth
-                                )
-                                HStack(spacing: 0) {
-                                    ForEach(segments) { seg in
-                                        switch seg {
-                                        case .gap(_, let gapWidth):
-                                            RoundedRectangle(cornerRadius: 8)
-                                                .fill(theme.card.opacity(0.28))
-                                                .frame(width: max(0, gapWidth - 4), height: 58)
-                                                .padding(.horizontal, 2)
-                                        case .program(_, let prog, let cellWidth):
-                                            let isLiveNow = prog.startEpochSec <= nowSec && prog.endEpochSec > nowSec
-                                            Button {
-                                                if let prevId = st.guidePreviewChannelId, prevId != ch.channelId {
-                                                    model.store.stopGuidePreview()
-                                                }
-                                                inspectedSearchKey = nil
-                                                inspectedChannel = ch
-                                                inspectedProgram = prog
-                                            } label: {
-                                                VStack(alignment: .leading, spacing: 2) {
-                                                    Text(prog.title)
-                                                        .font(DialbirdTheme.font(12, weight: isLiveNow ? .bold : .medium))
-                                                        .foregroundStyle(theme.textPrimary)
-                                                        .lineLimit(1)
-                                                    Text(DialbirdTimeFormatter.formatClockTime(epochSec: prog.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))
-                                                        .font(DialbirdTheme.font(10))
-                                                        .foregroundStyle(isLiveNow ? theme.liveGreen : theme.textMuted)
-                                                        .lineLimit(1)
-                                                }
-                                                .padding(.horizontal, cellWidth >= 56 ? 8 : 4)
-                                                .frame(width: max(8, cellWidth - 4), height: 58, alignment: .leading)
-                                                .background(
-                                                    RoundedRectangle(cornerRadius: 8)
-                                                        .fill(isLiveNow ? theme.cardFocused : theme.card)
-                                                )
-                                                .overlay(
-                                                    RoundedRectangle(cornerRadius: 8)
-                                                        .strokeBorder(isLiveNow ? theme.accent.opacity(0.6) : theme.cardDivider, lineWidth: 1)
-                                                )
-                                            }
-                                            .buttonStyle(.dialbirdFocus(cornerRadius: 8, focusedScale: 1.02))
-                                            .padding(.horizontal, 2)
+                                    .buttonStyle(.dialbirdFocus(cornerRadius: 8))
+                                    .focused($focusedChannelId, equals: ch.channelId)
+                                    .onAppear {
+                                        // H53: Shift the lazy EPG chunk anchor when scrolling near the edge of the loaded chunk.
+                                        if abs(rowIdx - gridAnchorIndex) >= 32 {
+                                            gridAnchorIndex = rowIdx
                                         }
                                     }
+
+                                    Button {
+                                        model.store.toggleFavorite(channelId: ch.channelId, channelTitle: ch.title)
+                                    } label: {
+                                        Image(systemName: isFav ? "star.fill" : "star")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(isFav ? theme.accentText : theme.textSubtle)
+                                            .padding(4)
+                                    }
+                                    .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                                 }
-                                .frame(width: totalGridWidth, alignment: .leading)
+                                .padding(.horizontal, 10)
+                                .frame(width: geometry.channelColumnWidth, height: 58)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(isSelected ? theme.cardFocused : theme.card))
+
+                                // Timeline cells aligned strictly to GuideTimelineGeometry (0.0pt header drift).
+                                ZStack(alignment: .leading) {
+                                    if let playheadOffsetX {
+                                        Rectangle()
+                                            .fill(theme.accent.opacity(0.45))
+                                            .frame(width: 2, height: 58)
+                                            .offset(x: playheadOffsetX - 1)
+                                            .allowsHitTesting(false)
+                                    }
+
+                                    if progs.isEmpty {
+                                        Button {
+                                            if let prevId = st.guidePreviewChannelId, prevId != ch.channelId {
+                                                model.store.stopGuidePreview()
+                                            }
+                                            inspectedSearchKey = nil
+                                            inspectedChannel = ch
+                                            inspectedProgram = nil
+                                            lastFocusRestoreKey = nil
+                                            lastChannelFocusRestoreId = ch.channelId
+                                        } label: {
+                                            Text(ch.bucket.isEmpty ? model.loc("guide_no_schedule_info") : ch.bucket)
+                                                .font(DialbirdTheme.font(12))
+                                                .foregroundStyle(theme.textSubtle)
+                                                .padding(.horizontal, 10)
+                                                .frame(width: geometry.totalGridWidth, height: 58, alignment: .leading)
+                                                .background(RoundedRectangle(cornerRadius: 8).fill(theme.card.opacity(0.6)))
+                                        }
+                                        .buttonStyle(.dialbirdFocus(cornerRadius: 8, focusedScale: 1.01))
+                                    } else {
+                                        let segments = Self.buildTimelineSegments(
+                                            programs: progs,
+                                            windowStart: windowStart,
+                                            windowEnd: windowEnd,
+                                            geometry: geometry
+                                        )
+                                        HStack(spacing: 0) {
+                                            ForEach(segments) { seg in
+                                                switch seg {
+                                                case .gap(_, let gapWidth):
+                                                    let gapGutter: CGFloat = gapWidth >= 8 ? 2 : 0
+                                                    let gapFillWidth = max(0, gapWidth - gapGutter * 2)
+                                                    Group {
+                                                        if gapFillWidth > 0 {
+                                                            RoundedRectangle(cornerRadius: gapWidth >= 12 ? 8 : 3)
+                                                                .fill(theme.card.opacity(0.28))
+                                                                .frame(width: gapFillWidth, height: 58)
+                                                        } else {
+                                                            Color.clear.frame(width: gapWidth, height: 58)
+                                                        }
+                                                    }
+                                                    .padding(.horizontal, gapGutter)
+                                                    .frame(width: gapWidth, height: 58)
+                                                case .program(_, let prog, let cellWidth):
+                                                    let isLiveNow = prog.startEpochSec <= nowSec && prog.endEpochSec > nowSec
+                                                    let pFocusKey = AppleGuideProgramFocusKey(channelId: ch.channelId, programStartEpochSec: prog.startEpochSec)
+                                                    let cellGutter: CGFloat = cellWidth >= 8 ? 2 : 0
+                                                    let innerWidth = max(0, cellWidth - cellGutter * 2)
+                                                    let innerPad: CGFloat = cellWidth >= 56 ? 8 : (cellWidth >= 28 ? 3 : 0)
+                                                    let timeText = DialbirdTimeFormatter.formatClockTime(epochSec: prog.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)
+                                                    Button {
+                                                        if let prevId = st.guidePreviewChannelId, prevId != ch.channelId {
+                                                            model.store.stopGuidePreview()
+                                                        }
+                                                        inspectedSearchKey = nil
+                                                        inspectedChannel = ch
+                                                        inspectedProgram = prog
+                                                        lastFocusRestoreKey = pFocusKey
+                                                        lastChannelFocusRestoreId = ch.channelId
+                                                    } label: {
+                                                        Group {
+                                                            if cellWidth >= 28 {
+                                                                VStack(alignment: .leading, spacing: 2) {
+                                                                    Text(prog.title)
+                                                                        .font(DialbirdTheme.font(12, weight: isLiveNow ? .bold : .medium))
+                                                                        .foregroundStyle(theme.textPrimary)
+                                                                        .lineLimit(1)
+                                                                    Text(timeText)
+                                                                        .font(DialbirdTheme.font(10))
+                                                                        .foregroundStyle(isLiveNow ? theme.liveGreen : theme.textMuted)
+                                                                        .lineLimit(1)
+                                                                }
+                                                                .padding(.horizontal, innerPad)
+                                                                .frame(width: innerWidth, height: 58, alignment: .leading)
+                                                            } else {
+                                                                Color.clear
+                                                                    .frame(width: innerWidth, height: 58)
+                                                            }
+                                                        }
+                                                        .background(
+                                                            RoundedRectangle(cornerRadius: cellWidth >= 12 ? 8 : 3)
+                                                                .fill(isLiveNow ? theme.cardFocused : theme.card)
+                                                        )
+                                                        .overlay(
+                                                            RoundedRectangle(cornerRadius: cellWidth >= 12 ? 8 : 3)
+                                                                .strokeBorder(isLiveNow ? theme.accent.opacity(0.6) : theme.cardDivider, lineWidth: 1)
+                                                        )
+                                                        .clipped()
+                                                        .padding(.horizontal, cellGutter)
+                                                        .frame(width: cellWidth, height: 58, alignment: .leading)
+                                                        .contentShape(Rectangle())
+                                                    }
+                                                    .buttonStyle(.dialbirdFocus(cornerRadius: cellWidth >= 12 ? 8 : 3, focusedScale: 1.02))
+                                                    .focused($focusedProgramKey, equals: pFocusKey)
+                                                    .accessibilityLabel("\(model.store.resolveDisplayChannelTitle(channel: ch, state: st)), \(prog.title), \(timeText)")
+                                                }
+                                            }
+                                        }
+                                        .frame(width: geometry.totalGridWidth, alignment: .leading)
+                                    }
+                                }
+                                .frame(width: geometry.totalGridWidth, height: 58, alignment: .leading)
+                            }
+                            .frame(width: geometry.totalRowWidth, alignment: .leading)
+                        }
+                    } header: {
+                        // Pinned Time Header Row sharing exact GuideTimelineGeometry origin and slot widths
+                        HStack(spacing: geometry.columnGap) {
+                            Text(model.loc("nav_tv_guide"))
+                                .font(DialbirdTheme.font(12, weight: .bold))
+                                .foregroundStyle(theme.textMuted)
+                                .padding(.horizontal, 10)
+                                .frame(width: geometry.channelColumnWidth, alignment: .leading)
+
+                            HStack(spacing: 0) {
+                                ForEach(0..<geometry.slotCount, id: \.self) { idx in
+                                    let t = windowStart + Int64(idx) * geometry.slotSeconds
+                                    Text(DialbirdTimeFormatter.formatClockTime(epochSec: t, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))
+                                        .font(DialbirdTheme.font(12, weight: .semibold))
+                                        .foregroundStyle(theme.accentText)
+                                        .padding(.horizontal, 6)
+                                        .frame(width: geometry.slotWidth, alignment: .leading)
+                                }
+                            }
+                            .frame(width: geometry.totalGridWidth, alignment: .leading)
+                            .overlay(alignment: .bottomLeading) {
+                                if let playheadOffsetX {
+                                    Circle()
+                                        .fill(theme.accent)
+                                        .frame(width: 6, height: 6)
+                                        .offset(x: playheadOffsetX - 3, y: 3)
+                                        .allowsHitTesting(false)
+                                }
                             }
                         }
+                        .padding(.vertical, 6)
+                        .frame(width: geometry.totalRowWidth, alignment: .leading)
+                        .background(theme.drawer)
                     }
                 }
                 .padding(14)
@@ -1033,7 +1281,9 @@ struct LiveGuideView: View {
                                         Text(model.loc("common_live"))
                                             .font(DialbirdTheme.font(10, weight: .bold))
                                             .foregroundStyle(theme.accentText)
-                                    } else if hit.program.endEpochSec <= nowSec && hit.channel.hasCatchup {
+                                    } else if hit.program.endEpochSec <= nowSec &&
+                                                StreamUrlResolver.shared.isCatchupAvailable(channel: hit.channel, program: hit.program, nowSec: nowSec) &&
+                                                !(st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays) {
                                         Text(model.loc("guide_catchup_badge"))
                                             .font(DialbirdTheme.font(10, weight: .bold))
                                             .foregroundStyle(theme.accentText)
@@ -1194,10 +1444,13 @@ struct LiveGuideView: View {
                                 manuallyStoppedPreviewId = st.guidePreviewChannelId
                                 model.store.stopGuidePreview()
                             } label: {
+                                let dark = theme.darkOverlayTheme
                                 Image(systemName: "xmark.circle.fill")
                                     .font(.system(size: 18, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(8)
+                                    .foregroundStyle(dark.overlayText)
+                                    .padding(6)
+                                    .background(Circle().fill(dark.overlayCard))
+                                    .padding(4)
                             }
                             .buttonStyle(.dialbirdFocus(cornerRadius: 10))
                             .accessibilityLabel(model.loc("a11y_stop_preview"))
@@ -1222,35 +1475,80 @@ struct LiveGuideView: View {
                     }
                 }
 
-                let isCatchupCapable = model.store.isChannelOrSourceCatchupCapable(channel: ch, state: st)
                 let replaysLocked = st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays
+                let canDispatcharr = model.store.canRecordOnDispatcharr(channel: ch)
+                let canRecordProvider = model.isCompanionPaired || canDispatcharr
+                let dvrAvailable = st.enabledModules.effectiveDvr && canRecordProvider
+                let eligibility = AppleGuideProgramActionEligibility.evaluate(
+                    channel: ch,
+                    program: targetProg,
+                    nowSec: nowSec,
+                    dvrAvailable: dvrAvailable,
+                    isMutationRestricted: st.isMutationRestricted,
+                    replaysLocked: replaysLocked
+                )
 
                 HStack(spacing: 8) {
-                    Button(model.loc("guide_watch_live")) {
-                        showCompactInspector = false
-                        model.store.openChannelInSinglePlayer(
-                            channel: ch,
-                            feedOptions: [],
-                            activeFeedIdx: 0,
-                            gameId: nil,
-                            originTeamKey: nil,
-                            guideProgramStartSec: targetProg.map { KotlinLong(value: $0.startEpochSec) }
-                        )
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(theme.accent)
-
-                    if isCatchupCapable && !replaysLocked {
-                        Button(model.loc("guide_synthetic_catchup")) {
+                    if eligibility.primaryAction == .playCatchup, let prog = targetProg {
+                        Button(model.loc("guide_play_catchup_replay")) {
                             showCompactInspector = false
-                            model.store.playSyntheticCatchup(
+                            model.store.openCatchupProgram(
                                 channel: ch,
-                                program: nil,
-                                startEpochSec: nowSec - 3600,
-                                durationMinutes: 60
+                                program: prog,
+                                gameId: nil,
+                                originTeamKey: nil,
+                                startOver: false,
+                                overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(theme.accent)
+
+                        Button(model.loc("guide_watch_live")) {
+                            showCompactInspector = false
+                            model.store.openChannelInSinglePlayer(
+                                channel: ch,
+                                feedOptions: [],
+                                activeFeedIdx: 0,
+                                gameId: nil,
+                                originTeamKey: nil,
+                                guideProgramStartSec: nil
                             )
                         }
                         .buttonStyle(.bordered)
+                    } else if eligibility.primaryAction == .scheduleRecording, let prog = targetProg {
+                        Button(model.loc("guide_schedule_recording")) {
+                            scheduleGuideRecording(channel: ch, program: prog, state: st, canDispatcharr: canDispatcharr)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(theme.accent)
+
+                        Button(model.loc("guide_watch_live")) {
+                            showCompactInspector = false
+                            model.store.openChannelInSinglePlayer(
+                                channel: ch,
+                                feedOptions: [],
+                                activeFeedIdx: 0,
+                                gameId: nil,
+                                originTeamKey: nil,
+                                guideProgramStartSec: nil
+                            )
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        Button(model.loc("guide_watch_live")) {
+                            showCompactInspector = false
+                            model.store.openChannelInSinglePlayer(
+                                channel: ch,
+                                feedOptions: [],
+                                activeFeedIdx: 0,
+                                gameId: nil,
+                                originTeamKey: nil,
+                                guideProgramStartSec: targetProg.map { KotlinLong(value: $0.startEpochSec) }
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(theme.accent)
                     }
 
                     if !st.isMutationRestricted {
@@ -1262,6 +1560,7 @@ struct LiveGuideView: View {
                             pendingGroupingChoice = nil
                             pendingGroupingReset = false
                             inspectedChannel = ch
+                            lastChannelFocusRestoreId = ch.channelId
                             showCompactInspector = false
                             showChannelOptions = true
                         }
@@ -1309,43 +1608,13 @@ struct LiveGuideView: View {
                                     .buttonStyle(.bordered)
                                     .tint(isFollowed ? theme.accent : nil)
 
-                                    if st.enabledModules.effectiveDvr && !st.isMutationRestricted {
-                                        let canDispatcharr = model.store.canRecordOnDispatcharr(channel: ch)
-                                        let canRecord = model.isCompanionPaired || canDispatcharr
-                                        if canRecord {
+                                    if st.enabledModules.effectiveDvr && !st.isMutationRestricted && prog.endEpochSec > nowSec {
+                                        if eligibility.canRecord && eligibility.primaryAction != .scheduleRecording {
                                             Button(model.loc("guide_record_program")) {
-                                                Task {
-                                                    do {
-                                                        let err: String?
-                                                        if canDispatcharr {
-                                                            err = try await model.store.scheduleDispatcharrRecording(
-                                                                channel: ch,
-                                                                title: prog.title,
-                                                                startMs: prog.startEpochSec * 1000,
-                                                                endMs: prog.endEpochSec * 1000,
-                                                                prePaddingMin: st.dvrPrePaddingMin,
-                                                                postPaddingMin: st.dvrPostPaddingMin
-                                                            )
-                                                        } else {
-                                                            err = try await model.store.addRecording(
-                                                                channel: ch,
-                                                                title: prog.title,
-                                                                startMs: prog.startEpochSec * 1000,
-                                                                endMs: prog.endEpochSec * 1000,
-                                                                prePaddingMin: st.dvrPrePaddingMin,
-                                                                postPaddingMin: st.dvrPostPaddingMin
-                                                            )
-                                                        }
-                                                        if let err, !err.isEmpty {
-                                                            model.store.showToast(msg: err, action: nil)
-                                                        }
-                                                    } catch {
-                                                        model.store.showToast(msg: model.loc("err_recording_schedule_failed"), action: nil)
-                                                    }
-                                                }
+                                                scheduleGuideRecording(channel: ch, program: prog, state: st, canDispatcharr: canDispatcharr)
                                             }
                                             .buttonStyle(.bordered)
-                                        } else {
+                                        } else if !canRecordProvider {
                                             VStack(alignment: .leading, spacing: 2) {
                                                 Button(model.loc("guide_record_program")) {}
                                                     .buttonStyle(.bordered)
@@ -1358,7 +1627,7 @@ struct LiveGuideView: View {
                                         }
                                     }
 
-                                    if prog.startEpochSec > nowSec {
+                                    if eligibility.canSetReminder {
                                         Button(model.loc("guide_set_reminder")) {
                                             model.store.scheduleReminder(
                                                 title: prog.title,
@@ -1369,26 +1638,17 @@ struct LiveGuideView: View {
                                             )
                                         }
                                         .buttonStyle(.bordered)
-                                    } else if isCatchupCapable && !replaysLocked {
+                                    } else if eligibility.canPlayCatchup && eligibility.primaryAction != .playCatchup {
                                         Button(model.loc("common_catchup")) {
                                             showCompactInspector = false
-                                            if ch.hasCatchup {
-                                                model.store.openCatchupProgram(
-                                                    channel: ch,
-                                                    program: prog,
-                                                    gameId: nil,
-                                                    originTeamKey: nil,
-                                                    startOver: false,
-                                                    overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
-                                                )
-                                            } else {
-                                                model.store.playSyntheticCatchup(
-                                                    channel: ch,
-                                                    program: prog,
-                                                    startEpochSec: prog.startEpochSec,
-                                                    durationMinutes: 60
-                                                )
-                                            }
+                                            model.store.openCatchupProgram(
+                                                channel: ch,
+                                                program: prog,
+                                                gameId: nil,
+                                                originTeamKey: nil,
+                                                startOver: false,
+                                                overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
+                                            )
                                         }
                                         .buttonStyle(.bordered)
                                     }
@@ -1553,6 +1813,22 @@ struct LiveGuideView: View {
                     }
                 }
 
+                if model.store.isChannelOrSourceCatchupCapable(channel: ch, state: st) &&
+                    !(st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays) {
+                    Section(model.loc("common_catchup")) {
+                        Button(model.loc("guide_synthetic_catchup")) {
+                            let nowSec = Int64(Date().timeIntervalSince1970)
+                            showChannelOptions = false
+                            model.store.playSyntheticCatchup(
+                                channel: ch,
+                                program: nil,
+                                startEpochSec: nowSec - 3600,
+                                durationMinutes: 60
+                            )
+                        }
+                    }
+                }
+
                 Section {
                     Button(model.loc("guide_ctx_hide_channel"), role: .destructive) {
                         model.store.setChannelHidden(channelId: ch.channelId, hidden: true, title: ch.title)
@@ -1597,32 +1873,96 @@ struct LiveGuideView: View {
         return results
     }
 
-    private static func buildTimelineSegments(
+    private func scheduleGuideRecording(
+        channel ch: ChannelEntity,
+        program prog: EpgProgramEntity,
+        state st: MainUiState,
+        canDispatcharr: Bool
+    ) {
+        Task {
+            do {
+                let err: String?
+                if canDispatcharr {
+                    err = try await model.store.scheduleDispatcharrRecording(
+                        channel: ch,
+                        title: prog.title,
+                        startMs: prog.startEpochSec * 1000,
+                        endMs: prog.endEpochSec * 1000,
+                        prePaddingMin: st.dvrPrePaddingMin,
+                        postPaddingMin: st.dvrPostPaddingMin
+                    )
+                } else {
+                    err = try await model.store.addRecording(
+                        channel: ch,
+                        title: prog.title,
+                        startMs: prog.startEpochSec * 1000,
+                        endMs: prog.endEpochSec * 1000,
+                        prePaddingMin: st.dvrPrePaddingMin,
+                        postPaddingMin: st.dvrPostPaddingMin
+                    )
+                }
+                if let err, !err.isEmpty {
+                    model.store.showToast(msg: err, action: nil)
+                }
+            } catch {
+                model.store.showToast(msg: model.loc("err_recording_schedule_failed"), action: nil)
+            }
+        }
+    }
+
+    private func scheduleGuideFocusRestore() {
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !showChannelOptions,
+                  !showCompactInspector,
+                  !model.uiState.singlePlayer.isSinglePlayerOpen else {
+                return
+            }
+            let curSt = model.uiState
+            if isInspectorSplit && curSt.tvGuideGridMode && curSt.activeSection == .tvGuide,
+               let key = lastFocusRestoreKey,
+               cachedChannels.contains(where: { $0.channelId == key.channelId }) {
+                focusedProgramKey = key
+            } else if let cid = lastChannelFocusRestoreId ?? inspectedChannel?.channelId,
+                      cachedChannels.contains(where: { $0.channelId == cid }) {
+                focusedChannelId = cid
+            }
+        }
+    }
+
+    static func buildTimelineSegments(
         programs: [EpgProgramEntity],
         windowStart: Int64,
         windowEnd: Int64,
-        slotSeconds: Int64,
-        slotWidth: CGFloat
+        geometry: GuideTimelineGeometry
     ) -> [AppleGuideTimelineSegment] {
+        let sorted = programs.sorted { $0.startEpochSec < $1.startEpochSec }
         var segments: [AppleGuideTimelineSegment] = []
         var cursorSec = windowStart
-        for (idx, prog) in programs.enumerated() {
+        var cursorX: CGFloat = 0
+        for (idx, prog) in sorted.enumerated() {
             let clampedStart = max(cursorSec, prog.startEpochSec)
             let clampedEnd = min(windowEnd, prog.endEpochSec)
             guard clampedEnd > clampedStart else { continue }
             if clampedStart > cursorSec {
-                let gapWidth = CGFloat(clampedStart - cursorSec) / CGFloat(slotSeconds) * slotWidth
-                if gapWidth >= 1 {
+                let startX = geometry.offsetX(for: clampedStart, windowStart: windowStart)
+                let gapWidth = max(0, startX - cursorX)
+                if gapWidth > 0 {
                     segments.append(.gap(id: "gap-\(cursorSec)-\(clampedStart)-\(idx)", width: gapWidth))
                 }
+                cursorX = startX
             }
-            let cellWidth = max(1, CGFloat(clampedEnd - clampedStart) / CGFloat(slotSeconds) * slotWidth)
-            segments.append(.program(id: "prog-\(prog.startEpochSec)-\(prog.endEpochSec)-\(idx)", program: prog, width: cellWidth))
+            let endX = geometry.offsetX(for: clampedEnd, windowStart: windowStart)
+            let cellWidth = max(0, endX - cursorX)
+            if cellWidth > 0 {
+                segments.append(.program(id: "prog-\(prog.startEpochSec)-\(prog.endEpochSec)-\(idx)", program: prog, width: cellWidth))
+            }
+            cursorX = endX
             cursorSec = clampedEnd
         }
         if cursorSec < windowEnd {
-            let tailWidth = CGFloat(windowEnd - cursorSec) / CGFloat(slotSeconds) * slotWidth
-            if tailWidth >= 1 {
+            let tailWidth = max(0, geometry.totalGridWidth - cursorX)
+            if tailWidth > 0 {
                 segments.append(.gap(id: "tail-\(cursorSec)-\(windowEnd)", width: tailWidth))
             }
         }
@@ -2016,7 +2356,9 @@ struct LiveGuideView: View {
         inspectedProgram = hit.program
         inspectedSearchKey = snap.key
         let isLiveNow = hit.program.startEpochSec <= nowSec && hit.program.endEpochSec > nowSec
-        let isPastCatchup = hit.program.endEpochSec <= nowSec && hit.channel.hasCatchup
+        let isPastCatchup = hit.program.endEpochSec <= nowSec
+            && StreamUrlResolver.shared.isCatchupAvailable(channel: hit.channel, program: hit.program, nowSec: nowSec)
+            && !(st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays)
         if isLiveNow && (!isInspectorSplit || wasSame) {
             model.store.openChannelInSinglePlayer(
                 channel: hit.channel,

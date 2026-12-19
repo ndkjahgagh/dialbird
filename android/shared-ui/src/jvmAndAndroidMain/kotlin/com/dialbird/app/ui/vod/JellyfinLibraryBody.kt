@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
@@ -42,6 +43,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -197,6 +199,7 @@ internal fun JellyfinLibraryBody(
         LazyRow(
             state = viewRowState,
             modifier = Modifier
+                .selectableGroup()
                 .focusRequester(resolvedViewRowRequester)
                 .focusGroup(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -206,6 +209,8 @@ internal fun JellyfinLibraryBody(
                 DialbirdActionPill(
                     label = stringResource(Res.string.vod_home),
                     selected = jf.selectedViewId == null && jf.searchQuery.isBlank(),
+                    selectable = true,
+                    role = Role.Tab,
                     accentTint = DialbirdGold,
                     focusRequester = pillReq,
                     onPillFocusChanged = { focused -> if (focused) viewFocusReturn.lastFocusedKey = "jf_home" },
@@ -223,6 +228,8 @@ internal fun JellyfinLibraryBody(
                 DialbirdActionPill(
                     label = view.name,
                     selected = jf.selectedViewId == view.id,
+                    selectable = true,
+                    role = Role.Tab,
                     accentTint = DialbirdGold,
                     focusRequester = pillReq,
                     onPillFocusChanged = { focused -> if (focused) viewFocusReturn.lastFocusedKey = viewKey },

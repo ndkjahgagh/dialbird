@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -41,10 +42,14 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import coil3.ImageLoader
 import coil3.compose.AsyncImage
@@ -64,6 +69,7 @@ import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.sports.ChannelDirectoryPolicy
 import com.dialbird.app.sports.EpgSelectionPolicy
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
@@ -414,7 +420,10 @@ fun WatchNowHomeScreen(
     }
     val topGames = remember(state.games) { state.games.take(10) }
     val topRecordings = remember(state.recordings, state.trashedRecordingIds) {
-        state.recordings.filterNot { it.id in state.trashedRecordingIds }.take(8)
+        state.recordings
+            .filterNot { it.id in state.trashedRecordingIds }
+            .filter(::isDirectlyOpenableHomeRecording)
+            .take(8)
     }
     val smartContinuePreview12 = remember(smartContinueItems) { smartContinueItems.take(12) }
     val smartContinuePreview15 = remember(smartContinueItems) { smartContinueItems.take(15) }
@@ -1089,7 +1098,7 @@ fun WatchNowHomeScreen(
                         items(topRecordings, key = { "rec:${it.id}" }) { rec ->
                             DialbirdDoubleRingCard(
                                 modifier = Modifier.width(188.dp).homeFocus("rec:${rec.id}"),
-                                onClick = { viewModel.selectSection(NavSection.RECORDINGS) },
+                                onClick = { viewModel.openRecording(rec.id) },
                             ) {
                                 Column(
                                     Modifier.fillMaxWidth().padding(12.dp),
@@ -1102,8 +1111,9 @@ fun WatchNowHomeScreen(
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    val recStatus = stringResource(DialbirdStringMappers.recordingStatusLabelRes(rec))
                                     Text(
-                                        rec.channelTitle,
+                                        listOf(recStatus, rec.channelTitle).filter(String::isNotBlank).joinToString(" · "),
                                         color = palette.textMuted,
                                         style = MaterialTheme.typography.bodySmall,
                                         maxLines = 1,
@@ -1208,8 +1218,17 @@ fun WatchNowHomeScreen(
                                     )
                                     if (item.durationMs > 0L) {
                                         val progress = (item.positionMs.toFloat() / item.durationMs).coerceIn(0f, 1f)
-                                        Box(Modifier.fillMaxWidth().height(3.dp).clip(CircleShape).background(palette.cardDivider)) {
-                                            Box(Modifier.fillMaxWidth(progress).height(3.dp).background(palette.accent))
+                                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                            Box(
+                                                Modifier
+                                                    .fillMaxWidth()
+                                                    .height(4.dp)
+                                                    .clip(CircleShape)
+                                                    .background(CinemaGlassDarkPalette.overlayCard)
+                                                    .semantics { progressBarRangeInfo = ProgressBarRangeInfo(progress, 0f..1f) },
+                                            ) {
+                                                Box(Modifier.fillMaxWidth(progress).height(4.dp).background(CinemaGlassDarkPalette.accent))
+                                            }
                                         }
                                     }
                                 }

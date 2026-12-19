@@ -485,10 +485,28 @@ class TvGuidePagingAndFocusTest {
         )
 
         val unrendered = baseSlot.copy(firstFrameRendered = false)
-        assertEquals(GuidePreviewSlotVisualState(hasSlot = true, renderedChannelId = null), mapGuidePreviewSlotVisualState(unrendered))
+        assertEquals(
+            GuidePreviewSlotVisualState(
+                hasSlot = true,
+                slotChannelId = "ch-1",
+                status = SlotPlaybackStatus.READY,
+                firstFrameRendered = false,
+                renderedChannelId = null,
+            ),
+            mapGuidePreviewSlotVisualState(unrendered),
+        )
 
         val errored = baseSlot.copy(status = SlotPlaybackStatus.ERROR)
-        assertEquals(GuidePreviewSlotVisualState(hasSlot = true, renderedChannelId = null), mapGuidePreviewSlotVisualState(errored))
+        assertEquals(
+            GuidePreviewSlotVisualState(
+                hasSlot = true,
+                slotChannelId = "ch-1",
+                status = SlotPlaybackStatus.ERROR,
+                firstFrameRendered = true,
+                renderedChannelId = null,
+            ),
+            mapGuidePreviewSlotVisualState(errored),
+        )
 
         assertEquals(GuidePreviewSlotVisualState(hasSlot = false, renderedChannelId = null), mapGuidePreviewSlotVisualState(null))
     }

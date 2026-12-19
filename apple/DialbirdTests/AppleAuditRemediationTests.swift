@@ -1,0 +1,356 @@
+import XCTest
+import DialbirdCore
+@testable import Dialbird
+
+final class AppleAuditRemediationTests: XCTestCase {
+
+    func testDarkOverlayThemeAlwaysUsesDarkTokens() {
+        let light = DialbirdTheme.resolve(
+            mode: .light,
+            systemScheme: .light,
+            lightStartMin: 420,
+            darkStartMin: 1200,
+            isTv: false
+        )
+        XCTAssertFalse(light.isDark)
+
+        let darkOverlay = light.darkOverlayTheme
+        let darkTokens = DialbirdPaletteTokens.shared.CinemaGlassDark
+        XCTAssertTrue(darkOverlay.isDark)
+        XCTAssertEqual(darkOverlay.tokens.accent, darkTokens.accent)
+        XCTAssertEqual(darkOverlay.tokens.accentText, darkTokens.accentText)
+        XCTAssertEqual(darkOverlay.tokens.liveGreen, darkTokens.liveGreen)
+        XCTAssertEqual(darkOverlay.tokens.warning, darkTokens.warning)
+        XCTAssertEqual(darkOverlay.tokens.onAccent, darkTokens.onAccent)
+        XCTAssertEqual(darkOverlay.tokens.overlayCard, darkTokens.overlayCard)
+        XCTAssertEqual(darkOverlay.tokens.overlayText, darkTokens.overlayText)
+        XCTAssertEqual(darkOverlay.tokens.overlayTextMuted, darkTokens.overlayTextMuted)
+    }
+
+    @MainActor
+    func testGuideTimelineHeaderAndRowGeometryZeroDrift() {
+        let geometry = GuideTimelineGeometry(
+            channelColumnWidth: 210,
+            columnGap: 4,
+            slotSeconds: 1800,
+            slotCount: 6,
+            slotWidth: 170
+        )
+        let windowStart: Int64 = 1_700_000_400
+        let windowEnd = windowStart + geometry.windowDurationSeconds
+
+        // Slot 0..6 header X must match row time-to-X with 0.0pt drift.
+        for slotIdx in 0...6 {
+            let slotEpoch = windowStart + Int64(slotIdx) * geometry.slotSeconds
+            XCTAssertEqual(
+                geometry.slotHeaderX(slotIndex: slotIdx),
+                geometry.x(for: slotEpoch, windowStart: windowStart),
+                accuracy: 0.0,
+                "Header slot \(slotIdx) must align exactly with row slot X"
+            )
+        }
+
+        // Narrow 2-minute show (120s -> 11.333pt) and tiny 5s gap must preserve exact total width without inflation.
+        let shortProg = makeProgram(id: 1, start: windowStart + 5, end: windowStart + 125, title: "Update")
+        let overlappingProg = makeProgram(id: 2, start: windowStart + 100, end: windowStart + 1800, title: "News")
+        let lateProg = makeProgram(id: 3, start: windowStart + 3600, end: windowEnd, title: "Match")
+
+        let segments = LiveGuideView.buildTimelineSegments(
+            programs: [lateProg, shortProg, overlappingProg],
+            windowStart: windowStart,
+            windowEnd: windowEnd,
+            geometry: geometry
+        )
+
+        let totalWidth = segments.reduce(CGFloat(0)) { $0 + $1.width }
+        XCTAssertEqual(totalWidth, geometry.totalGridWidth, accuracy: 0.0001)
+
+        let shortSeg = segments.first {
+            if case .program(_, let p, _) = $0 { return p.id == 1 }
+            return false
+        }
+        XCTAssertNotNil(shortSeg)
+        XCTAssertEqual(
+            shortSeg?.width ?? 0,
+            CGFloat(120) / CGFloat(1800) * 170,
+            accuracy: 0.0001,
+            "Short programme width must not be visually inflated across adjacent slots"
+        )
+    }
+
+    func testGuideProgramActionEligibility() {
+        let nowSec: Int64 = 1_700_000_000
+
+        let live = AppleGuideProgramActionEligibility.evaluate(
+            channelHasCatchup: true,
+            isCatchupAvailableForProgram: false,
+            programStartEpochSec: nowSec - 600,
+            programEndEpochSec: nowSec + 1200,
+            nowSec: nowSec,
+            dvrAvailable: true,
+            isMutationRestricted: false,
+            replaysLocked: false
+        )
+        XCTAssertTrue(live.isLive)
+        XCTAssertFalse(live.isFuture)
+        XCTAssertTrue(live.canRecord)
+        XCTAssertFalse(live.canSetReminder)
+        XCTAssertFalse(live.canPlayCatchup)
+        XCTAssertEqual(live.primaryAction, .watchLive)
+
+        let liveRestricted = AppleGuideProgramActionEligibility.evaluate(
+            channelHasCatchup: true,
+            isCatchupAvailableForProgram: false,
+            programStartEpochSec: nowSec - 600,
+            programEndEpochSec: nowSec + 1200,
+            nowSec: nowSec,
+            dvrAvailable: true,
+            isMutationRestricted: true,
+            replaysLocked: false
+        )
+        XCTAssertFalse(liveRestricted.canRecord)
+
+        let future = AppleGuideProgramActionEligibility.evaluate(
+            channelHasCatchup: true,
+            isCatchupAvailableForProgram: false,
+            programStartEpochSec: nowSec + 1800,
+            programEndEpochSec: nowSec + 3600,
+            nowSec: nowSec,
+            dvrAvailable: true,
+            isMutationRestricted: false,
+            replaysLocked: false
+        )
+        XCTAssertTrue(future.isFuture)
+        XCTAssertTrue(future.canRecord)
+        XCTAssertTrue(future.canSetReminder)
+        XCTAssertFalse(future.canPlayCatchup)
+        XCTAssertEqual(future.primaryAction, .scheduleRecording)
+
+        let futureNoDvr = AppleGuideProgramActionEligibility.evaluate(
+            channelHasCatchup: false,
+            isCatchupAvailableForProgram: false,
+            programStartEpochSec: nowSec + 1800,
+            programEndEpochSec: nowSec + 3600,
+            nowSec: nowSec,
+            dvrAvailable: false,
+            isMutationRestricted: false,
+            replaysLocked: false
+        )
+        XCTAssertFalse(futureNoDvr.canRecord)
+        XCTAssertEqual(futureNoDvr.primaryAction, .watchLive)
+
+        let pastCatchup = AppleGuideProgramActionEligibility.evaluate(
+            channelHasCatchup: true,
+            isCatchupAvailableForProgram: true,
+            programStartEpochSec: nowSec - 7200,
+            programEndEpochSec: nowSec - 3600,
+            nowSec: nowSec,
+            dvrAvailable: true,
+            isMutationRestricted: false,
+            replaysLocked: false
+        )
+        XCTAssertFalse(pastCatchup.canRecord, "Ended programmes must not offer Record")
+        XCTAssertFalse(pastCatchup.canSetReminder)
+        XCTAssertTrue(pastCatchup.canPlayCatchup)
+        XCTAssertEqual(pastCatchup.primaryAction, .playCatchup)
+
+        let pastExpired = AppleGuideProgramActionEligibility.evaluate(
+            channelHasCatchup: true,
+            isCatchupAvailableForProgram: false,
+            programStartEpochSec: nowSec - 900_000,
+            programEndEpochSec: nowSec - 896_400,
+            nowSec: nowSec,
+            dvrAvailable: true,
+            isMutationRestricted: false,
+            replaysLocked: false
+        )
+        XCTAssertFalse(pastExpired.canPlayCatchup)
+        XCTAssertEqual(pastExpired.primaryAction, .watchLive)
+
+        let pastLocked = AppleGuideProgramActionEligibility.evaluate(
+            channelHasCatchup: true,
+            isCatchupAvailableForProgram: true,
+            programStartEpochSec: nowSec - 7200,
+            programEndEpochSec: nowSec - 3600,
+            nowSec: nowSec,
+            dvrAvailable: true,
+            isMutationRestricted: false,
+            replaysLocked: true
+        )
+        XCTAssertTrue(pastLocked.isPastCatchupEligible)
+        XCTAssertFalse(pastLocked.canPlayCatchup)
+        XCTAssertEqual(pastLocked.primaryAction, .watchLive)
+
+        // End-to-end check with Kotlin StreamUrlResolver.isCatchupAvailable
+        let catchupChannel = makeChannel(hasCatchup: true, catchupDays: 3)
+        let eligibleProg = makeProgram(id: 10, start: nowSec - 7200, end: nowSec - 3600, title: "Replay OK")
+        let expiredProg = makeProgram(id: 11, start: nowSec - 5 * 86_400, end: nowSec - 5 * 86_400 + 3600, title: "Too Old")
+
+        let evaluatedOk = AppleGuideProgramActionEligibility.evaluate(
+            channel: catchupChannel,
+            program: eligibleProg,
+            nowSec: nowSec,
+            dvrAvailable: true,
+            isMutationRestricted: false,
+            replaysLocked: false
+        )
+        XCTAssertTrue(evaluatedOk.canPlayCatchup)
+        XCTAssertEqual(evaluatedOk.primaryAction, .playCatchup)
+        XCTAssertFalse(evaluatedOk.canRecord)
+
+        let evaluatedExpired = AppleGuideProgramActionEligibility.evaluate(
+            channel: catchupChannel,
+            program: expiredProg,
+            nowSec: nowSec,
+            dvrAvailable: true,
+            isMutationRestricted: false,
+            replaysLocked: false
+        )
+        XCTAssertFalse(evaluatedExpired.canPlayCatchup)
+        XCTAssertEqual(evaluatedExpired.primaryAction, .watchLive)
+    }
+
+    func testCompactNavPolicyCapsVisibleTabsAtFive() {
+        let allEnabled = EnabledAppModules(
+            iptvLive: true,
+            sportsHub: true,
+            dvrRecordings: true,
+            iptvVod: true,
+            plex: true,
+            jellyfin: true,
+            pinPlexRail: true
+        )
+        let fullLayout = AppleNavPolicy.compactNavLayout(
+            modules: allEnabled,
+            showOnDemandTab: true,
+            isMultiViewSupported: true
+        )
+        XCTAssertEqual(fullLayout.primaryTabs.count, 4)
+        XCTAssertTrue(fullLayout.showMoreButton)
+        XCTAssertEqual(fullLayout.visibleSlotCount, 5)
+        XCTAssertTrue(fullLayout.overflowItems.contains { $0.section == .settings })
+        XCTAssertTrue(fullLayout.overflowItems.contains { $0.section == .recordings })
+        XCTAssertTrue(fullLayout.overflowItems.contains { $0.section == .vodLibrary })
+
+        let allSections = fullLayout.primaryTabs.map(\.section) + fullLayout.overflowItems.map(\.section)
+        XCTAssertEqual(allSections.count, Set(allSections).count, "Compact tabs and More overflow must not duplicate destinations")
+
+        let plexOnly = EnabledAppModules(
+            iptvLive: false,
+            sportsHub: false,
+            dvrRecordings: false,
+            iptvVod: false,
+            plex: true,
+            jellyfin: false,
+            pinPlexRail: false
+        )
+        let smallLayout = AppleNavPolicy.compactNavLayout(
+            modules: plexOnly,
+            showOnDemandTab: true,
+            isMultiViewSupported: false
+        )
+        XCTAssertFalse(smallLayout.showMoreButton)
+        XCTAssertTrue(smallLayout.overflowItems.isEmpty)
+        XCTAssertEqual(smallLayout.primaryTabs.map(\.section), [.home, .vodLibrary, .settings])
+        XCTAssertLessThanOrEqual(smallLayout.visibleSlotCount, 5)
+    }
+
+    func testScheduledThemeTimezoneWraparoundEqualTimesAndBoundary() throws {
+        let london = try XCTUnwrap(TimeZone(identifier: "Europe/London"))
+        let losAngeles = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
+
+        // 2026-06-15 12:00 UTC -> 13:00 BST (London daytime) and 05:00 PDT (LA nighttime)
+        let sampleInstant = try XCTUnwrap(
+            utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 12, minute: 0))
+        )
+        XCTAssertFalse(
+            DialbirdTheme.resolveIsDark(
+                mode: .scheduled,
+                systemScheme: .dark,
+                lightStartMin: 7 * 60,
+                darkStartMin: 20 * 60,
+                now: sampleInstant,
+                timeZone: london
+            )
+        )
+        XCTAssertTrue(
+            DialbirdTheme.resolveIsDark(
+                mode: .scheduled,
+                systemScheme: .light,
+                lightStartMin: 7 * 60,
+                darkStartMin: 20 * 60,
+                now: sampleInstant,
+                timeZone: losAngeles
+            )
+        )
+
+        // Overnight wraparound schedule: Light 22:00 -> 06:00, Dark 06:00 -> 22:00
+        let utc = try XCTUnwrap(TimeZone(identifier: "UTC"))
+        let at2300 = try XCTUnwrap(utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 23, minute: 0)))
+        let at0200 = try XCTUnwrap(utcCal.date(from: DateComponents(year: 2026, month: 6, day: 16, hour: 2, minute: 0)))
+        let at1200 = try XCTUnwrap(utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 12, minute: 0)))
+        XCTAssertFalse(DialbirdTheme.resolveIsDark(mode: .scheduled, systemScheme: .dark, lightStartMin: 22 * 60, darkStartMin: 6 * 60, now: at2300, timeZone: utc))
+        XCTAssertFalse(DialbirdTheme.resolveIsDark(mode: .scheduled, systemScheme: .dark, lightStartMin: 22 * 60, darkStartMin: 6 * 60, now: at0200, timeZone: utc))
+        XCTAssertTrue(DialbirdTheme.resolveIsDark(mode: .scheduled, systemScheme: .light, lightStartMin: 22 * 60, darkStartMin: 6 * 60, now: at1200, timeZone: utc))
+
+        // Equal start/end times resolve to Dark and have no next boundary transition.
+        XCTAssertTrue(
+            DialbirdTheme.resolveIsDark(
+                mode: .scheduled,
+                systemScheme: .light,
+                lightStartMin: 420,
+                darkStartMin: 420,
+                now: at1200,
+                timeZone: utc
+            )
+        )
+        XCTAssertNil(
+            DialbirdTheme.nextScheduleBoundaryDate(
+                after: at1200,
+                timeZone: utc,
+                lightStartMin: 420,
+                darkStartMin: 420
+            )
+        )
+
+        // Stepping onto the opposite boundary skips cleanly in both directions and across midnight.
+        XCTAssertEqual(DialbirdTheme.adjustedScheduleMinute(candidate: 450, delta: 30, otherBoundary: 450), 480)
+        XCTAssertEqual(DialbirdTheme.adjustedScheduleMinute(candidate: 390, delta: -30, otherBoundary: 390), 360)
+        XCTAssertEqual(DialbirdTheme.adjustedScheduleMinute(candidate: 1440, delta: 30, otherBoundary: 0), 30)
+
+        // Next boundary after 12:00 UTC with 07:00/20:00 schedule must be 20:00 UTC same day.
+        let nextBoundary = try XCTUnwrap(
+            DialbirdTheme.nextScheduleBoundaryDate(
+                after: at1200,
+                timeZone: utc,
+                lightStartMin: 7 * 60,
+                darkStartMin: 20 * 60
+            )
+        )
+        let expected2000 = try XCTUnwrap(utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 20, minute: 0)))
+        XCTAssertEqual(nextBoundary.timeIntervalSince1970, expected2000.timeIntervalSince1970, accuracy: 0.001)
+    }
+
+    private func makeChannel(hasCatchup: Bool, catchupDays: Int32) -> ChannelEntity {
+        ChannelEntity(
+            channelId: "ch_test", sourceId: "src", streamRef: "ref", tvgId: "ch", tvgIdLower: "ch",
+            tvgName: "Channel", title: "Channel", rawGroup: "General", bucket: "General", visibility: "visible",
+            channelNumber: nil, logoUrl: "", callSign: "", network: "", canonicalKey: "", secondaryNetworkKey: "",
+            fpsTier: 1, heightPx: 1080, hasCatchup: hasCatchup, catchupType: hasCatchup ? "default" : "",
+            catchupDays: catchupDays, catchupSource: "", streamUserAgent: "", streamReferer: "", normBlob: "",
+            paddedBlob: " ", sortOrder: 0, drmScheme: "", drmLicenseRef: "",
+            tvgShiftMinutes: 0, catchupCorrectionMinutes: 0, streamHeadersRef: "", isAdult: false
+        )
+    }
+
+    private func makeProgram(id: Int64, start: Int64, end: Int64, title: String) -> EpgProgramEntity {
+        EpgProgramEntity(
+            id: id, sourceId: "src", tvgIdLower: "ch", startEpochSec: start, endEpochSec: end,
+            title: title, subtitle: "", description: "", category: "", isLive: false, isNew: false,
+            iconUrl: "", normBlob: "", isSpecificMatchup: false, feedKey: 0, catchupId: "",
+            contentRating: "", isPreviouslyShown: false, isPremiere: false, originalAirDate: ""
+        )
+    }
+}

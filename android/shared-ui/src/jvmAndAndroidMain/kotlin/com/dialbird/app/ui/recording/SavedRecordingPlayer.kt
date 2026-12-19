@@ -132,10 +132,18 @@ import org.jetbrains.compose.resources.stringResource
 
 private val RECORDING_SPEED_OPTIONS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 private val SavedPlayerTopScrim = Brush.verticalGradient(
-    listOf(Color(0xEB070C0A), Color(0xBD070C0A), Color.Transparent),
+    listOf(
+        CinemaGlassDarkPalette.overlayScrimStrong.copy(alpha = 0.92f),
+        CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.74f),
+        Color.Transparent,
+    ),
 )
 private val SavedPlayerBottomScrim = Brush.verticalGradient(
-    listOf(Color.Transparent, Color(0xBA070C0A), Color(0xEC070C0A)),
+    listOf(
+        Color.Transparent,
+        CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.73f),
+        CinemaGlassDarkPalette.overlayScrimStrong.copy(alpha = 0.93f),
+    ),
 )
 
 @Immutable
@@ -155,6 +163,7 @@ private data class SavedPlayerLifecycleFlags(
 @Immutable
 private data class SavedPlayerTransportSnapshot(
     val isPlaying: Boolean = false,
+    val playWhenReady: Boolean = false,
     val currentPartIndex: Int = 0,
     val currentPositionMs: Long = 0L,
     val durationMs: Long = 0L,
@@ -293,52 +302,53 @@ internal fun SavedPlayer(
         value = overrideUris ?: withContext(Dispatchers.IO) { viewModel.resolveRecordingPlaybackUriStrings(item) }
     }
     val uris = urisState
-    if (uris == null) {
-        CompositionLocalProvider(
-            LocalDialbirdColors provides playbackPalette,
-            LocalVideoOverlaySurface provides true,
-        ) {
-            Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    CircularProgressIndicator(color = DialbirdAccentText)
-                    Text(
-                        stringResource(Res.string.recordings_opening),
-                        color = Color(0xFFE6E3DA),
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+    // D03: Bind dark video palette once at the SavedPlayer boundary so opening, unavailable,
+    // decode-error, buffering spinner, and transport controls all stay dark even in Light mode.
+    CompositionLocalProvider(
+        LocalDialbirdColors provides playbackPalette,
+        LocalVideoOverlaySurface provides true,
+    ) {
+        when {
+            uris == null -> {
+                Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CircularProgressIndicator(color = DialbirdAccentText)
+                        Text(
+                            stringResource(Res.string.recordings_opening),
+                            color = playbackPalette.overlayText,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 }
             }
-        }
-        return
-    }
-    if (uris.isEmpty()) {
-        // UI-P0-10: Solid dark backdrop + safe/overscan padding + initial TV focus on Close.
-        val unavailableBackFocus = remember { FocusRequester() }
-        LaunchedEffect(prefs.isTvDevice) {
-            if (prefs.isTvDevice) {
-                delay(40L)
-                runCatching { unavailableBackFocus.requestFocus() }
+            uris.isEmpty() -> {
+                // UI-P0-10: Solid dark backdrop + safe/overscan padding + initial TV focus on Close.
+                val unavailableBackFocus = remember { FocusRequester() }
+                LaunchedEffect(prefs.isTvDevice) {
+                    if (prefs.isTvDevice) {
+                        delay(40L)
+                        runCatching { unavailableBackFocus.requestFocus() }
+                    }
+                }
+                BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                    val safeX = if (prefs.isTvDevice) PlayQualityPolicies.tvOverscanHorizontalDp(maxWidth.value, immersive = false).dp else 20.dp
+                    val safeY = if (prefs.isTvDevice) PlayQualityPolicies.tvOverscanVerticalDp(maxHeight.value, immersive = false).dp else 20.dp
+                    Box(Modifier.windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal = safeX, vertical = safeY)) {
+                        DialbirdInfoCard(
+                            title = stringResource(Res.string.recordings_unavailable_title),
+                            body = stringResource(Res.string.recordings_unavailable_body),
+                            actionLabel = stringResource(Res.string.common_back),
+                            onAction = onClose,
+                            actionFocusRequester = unavailableBackFocus,
+                        )
+                    }
+                }
             }
-        }
-        BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
-            val safeX = if (prefs.isTvDevice) PlayQualityPolicies.tvOverscanHorizontalDp(maxWidth.value, immersive = false).dp else 20.dp
-            val safeY = if (prefs.isTvDevice) PlayQualityPolicies.tvOverscanVerticalDp(maxHeight.value, immersive = false).dp else 20.dp
-            Box(Modifier.windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal = safeX, vertical = safeY)) {
-                DialbirdInfoCard(
-                    title = stringResource(Res.string.recordings_unavailable_title),
-                    body = stringResource(Res.string.recordings_unavailable_body),
-                    actionLabel = stringResource(Res.string.common_back),
-                    onAction = onClose,
-                    actionFocusRequester = unavailableBackFocus,
-                )
-            }
-        }
-        return
-    }
+            else -> {
 
     val sessionKey = item.id to serverSession
     val adMarkers = remember(item.adMarkersJson) { CommercialSkipMarkers.decode(item.adMarkersJson) }
@@ -715,7 +725,7 @@ internal fun SavedPlayer(
                     }
                     ev.isSpaceKey() || ev.isMediaPlayPauseKey() -> {
                         if (isUp && !isCanceled && !playbackError) {
-                            player.setPlayWhenReady(!player.state.value.isPlaying)
+                            player.setPlayWhenReady(!player.state.value.playWhenReady)
                             bumpOsd()
                         }
                         true
@@ -822,127 +832,112 @@ internal fun SavedPlayer(
                 )
             }
             if (showControls) {
-                CompositionLocalProvider(
-                    LocalDialbirdColors provides playbackPalette,
-                    LocalVideoOverlaySurface provides true,
-                ) {
-                    SavedPlayerTopBar(
-                        item = item,
-                        isTvDevice = prefs.isTvDevice,
-                        commercialJumpSec = prefs.commercialJumpSec,
-                        playbackSpeed = playbackSpeed,
-                        showSpeedPicker = showSpeedPicker,
-                        speedToggleFocus = speedToggleFocus,
-                        tvSafeX = tvSafeX,
-                        tvSafeY = tvSafeY,
-                        osdKeepAlive = osdKeepAlive,
-                        modifier = Modifier.align(Alignment.TopCenter),
-                        onFocusChanged = { topBarFocused = it },
-                        onClose = onClose,
-                        onStartOver = {
-                            completed = false
-                            bookmarkTracker?.markExplicitSeek()
-                            if (serverSession != null) {
-                                viewModel.dvr.saveDispatcharrProgress(serverSession, 0L, 0L, ended = false, restart = true)
-                            }
-                            localRestartCleared = true
-                            clearLocalProgress()
-                            player.seekTo(0, 0L)
-                            player.setPlayWhenReady(true)
-                            bumpOsd()
-                        },
-                        onAdJump = { jumpSec ->
-                            seekRelativeCumulativeMs(jumpSec * 1_000L)
-                            bumpOsd()
-                        },
-                        onToggleSpeedPicker = {
-                            showSpeedPicker = !showSpeedPicker
-                            bumpOsd()
-                        },
-                        onSelectSpeed = { sp ->
-                            playbackSpeed = sp
-                            showSpeedPicker = false
-                            bumpOsd()
-                        },
-                    )
+                SavedPlayerTopBar(
+                    item = item,
+                    isTvDevice = prefs.isTvDevice,
+                    commercialJumpSec = prefs.commercialJumpSec,
+                    playbackSpeed = playbackSpeed,
+                    showSpeedPicker = showSpeedPicker,
+                    speedToggleFocus = speedToggleFocus,
+                    tvSafeX = tvSafeX,
+                    tvSafeY = tvSafeY,
+                    osdKeepAlive = osdKeepAlive,
+                    modifier = Modifier.align(Alignment.TopCenter),
+                    onFocusChanged = { topBarFocused = it },
+                    onClose = onClose,
+                    onStartOver = {
+                        completed = false
+                        bookmarkTracker?.markExplicitSeek()
+                        if (serverSession != null) {
+                            viewModel.dvr.saveDispatcharrProgress(serverSession, 0L, 0L, ended = false, restart = true)
+                        }
+                        localRestartCleared = true
+                        clearLocalProgress()
+                        player.seekTo(0, 0L)
+                        player.setPlayWhenReady(true)
+                        bumpOsd()
+                    },
+                    onAdJump = { jumpSec ->
+                        seekRelativeCumulativeMs(jumpSec * 1_000L)
+                        bumpOsd()
+                    },
+                    onToggleSpeedPicker = {
+                        showSpeedPicker = !showSpeedPicker
+                        bumpOsd()
+                    },
+                    onSelectSpeed = { sp ->
+                        playbackSpeed = sp
+                        showSpeedPicker = false
+                        bumpOsd()
+                    },
+                )
 
-                    SavedPlayerTransportBar(
-                        player = player,
-                        sessionKey = sessionKey,
-                        multipartTimeline = multipartTimeline,
-                        trackedPartCount = trackedUris.size,
-                        fallbackDurationMs = (item.endMs - item.startMs).coerceAtLeast(0L),
-                        isTvDevice = prefs.isTvDevice,
-                        isRtl = isRtl,
-                        playbackPalette = playbackPalette,
-                        playPauseFocus = playPauseFocus,
-                        tvSafeX = tvSafeX,
-                        tvSafeY = tvSafeY,
-                        osdKeepAlive = osdKeepAlive,
-                        modifier = Modifier.align(Alignment.BottomCenter),
-                        onFocusChanged = { bottomControlsFocused = it },
-                        onScrubbingChanged = { isScrubbing = it },
-                        onSeekToCumulativeMs = ::seekToCumulativeMs,
-                        onSeekRelativeCumulativeMs = ::seekRelativeCumulativeMs,
-                        onSeekToPartStart = { partIdx ->
-                            bookmarkTracker?.markExplicitSeek()
-                            player.seekTo(partIdx, 0L)
-                            bumpOsd()
-                        },
-                        onTogglePlayPause = { currentlyPlaying ->
-                            player.setPlayWhenReady(!currentlyPlaying)
-                            bumpOsd()
-                        },
-                        onBumpOsd = ::bumpOsd,
-                    )
-                }
+                SavedPlayerTransportBar(
+                    player = player,
+                    sessionKey = sessionKey,
+                    multipartTimeline = multipartTimeline,
+                    trackedPartCount = trackedUris.size,
+                    fallbackDurationMs = (item.endMs - item.startMs).coerceAtLeast(0L),
+                    isTvDevice = prefs.isTvDevice,
+                    isRtl = isRtl,
+                    playbackPalette = playbackPalette,
+                    playPauseFocus = playPauseFocus,
+                    tvSafeX = tvSafeX,
+                    tvSafeY = tvSafeY,
+                    osdKeepAlive = osdKeepAlive,
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                    onFocusChanged = { bottomControlsFocused = it },
+                    onScrubbingChanged = { isScrubbing = it },
+                    onSeekToCumulativeMs = ::seekToCumulativeMs,
+                    onSeekRelativeCumulativeMs = ::seekRelativeCumulativeMs,
+                    onSeekToPartStart = { partIdx ->
+                        bookmarkTracker?.markExplicitSeek()
+                        player.seekTo(partIdx, 0L)
+                        bumpOsd()
+                    },
+                    onTogglePlayPause = { currentPlayWhenReady ->
+                        player.setPlayWhenReady(!currentPlayWhenReady)
+                        bumpOsd()
+                    },
+                    onBumpOsd = ::bumpOsd,
+                )
             }
             activeAdBreak?.let { adBreak ->
-                CompositionLocalProvider(
-                    LocalDialbirdColors provides playbackPalette,
-                    LocalVideoOverlaySurface provides true,
+                val skipBottomOffset = if (showControls) 168.dp else 36.dp
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(end = 24.dp + tvSafeX, bottom = skipBottomOffset + tvSafeY),
                 ) {
-                    val skipBottomOffset = if (showControls) 168.dp else 36.dp
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .windowInsetsPadding(WindowInsets.safeDrawing)
-                            .padding(end = 24.dp + tvSafeX, bottom = skipBottomOffset + tvSafeY),
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.recordings_skip_commercial_btn),
+                        selected = true,
+                        accentTint = DialbirdGold,
+                        focusRequester = skipAdFocus,
                     ) {
-                        DialbirdActionPill(
-                            label = stringResource(Res.string.recordings_skip_commercial_btn),
-                            selected = true,
-                            accentTint = DialbirdGold,
-                            focusRequester = skipAdFocus,
-                        ) {
-                            skipActiveAdBreak(adBreak)
-                        }
+                        skipActiveAdBreak(adBreak)
                     }
                 }
             }
             if (adSkippedBannerVisible) {
-                CompositionLocalProvider(
-                    LocalDialbirdColors provides playbackPalette,
-                    LocalVideoOverlaySurface provides true,
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(top = maxOf(16.dp, tvSafeY), start = 24.dp + tvSafeX, end = 24.dp + tvSafeX)
+                        .clip(RoundedCornerShape(50))
+                        .background(DialbirdObsidian.copy(alpha = 0.92f))
+                        .border(1.dp, DialbirdGold.copy(alpha = 0.7f), RoundedCornerShape(50))
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .windowInsetsPadding(WindowInsets.safeDrawing)
-                            .padding(top = maxOf(16.dp, tvSafeY), start = 24.dp + tvSafeX, end = 24.dp + tvSafeX)
-                            .clip(RoundedCornerShape(50))
-                            .background(DialbirdObsidian.copy(alpha = 0.92f))
-                            .border(1.dp, DialbirdGold.copy(alpha = 0.7f), RoundedCornerShape(50))
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                    ) {
-                        Text(
-                            text = adSkippedMsg,
-                            color = DialbirdGold,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        )
-                    }
+                    Text(
+                        text = adSkippedMsg,
+                        color = DialbirdGold,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
                 }
             }
         }
@@ -999,6 +994,9 @@ internal fun SavedPlayer(
             }
         }
     }
+            }
+        }
+    }
 }
 
 @Composable
@@ -1008,19 +1006,32 @@ private fun SavedPlayerBufferingIndicator(
 ) {
     val bufferingFlow = remember(player) {
         player.state
-            .map { it.isBuffering && it.isPlaying }
+            .map { it.playWhenReady && it.isBuffering && !it.hasError }
             .distinctUntilChanged()
     }
-    val showSpinner by bufferingFlow.collectAsStateMultiplatform(
+    val shouldBuffer by bufferingFlow.collectAsStateMultiplatform(
         initial = remember(player) {
             val s = player.state.value
-            s.isBuffering && s.isPlaying
+            s.playWhenReady && s.isBuffering && !s.hasError
         },
     )
+    var showSpinner by remember(player) { mutableStateOf(false) }
+    LaunchedEffect(shouldBuffer) {
+        if (shouldBuffer) {
+            delay(250L)
+            showSpinner = true
+        } else {
+            showSpinner = false
+        }
+    }
     if (showSpinner) {
+        val bufferingDesc = stringResource(Res.string.recordings_buffering)
         CircularProgressIndicator(
             color = DialbirdAccentText,
-            modifier = modifier,
+            modifier = modifier.semantics {
+                liveRegion = LiveRegionMode.Polite
+                contentDescription = bufferingDesc
+            },
         )
     }
 }
@@ -1352,6 +1363,7 @@ private fun SavedPlayerTransportBar(
             .map { s ->
                 SavedPlayerTransportSnapshot(
                     isPlaying = s.isPlaying,
+                    playWhenReady = s.playWhenReady,
                     currentPartIndex = s.currentPartIndex,
                     currentPositionMs = s.currentPositionMs,
                     durationMs = s.durationMs,
@@ -1365,6 +1377,7 @@ private fun SavedPlayerTransportBar(
             val s = player.state.value
             SavedPlayerTransportSnapshot(
                 isPlaying = s.isPlaying,
+                playWhenReady = s.playWhenReady,
                 currentPartIndex = s.currentPartIndex,
                 currentPositionMs = s.currentPositionMs,
                 durationMs = s.durationMs,
@@ -1510,12 +1523,12 @@ private fun SavedPlayerTransportBar(
                     onBumpOsd()
                 }
                 DialbirdActionPill(
-                    label = stringResource(if (transport.isPlaying) Res.string.common_pause else Res.string.common_play),
+                    label = stringResource(if (transport.playWhenReady) Res.string.common_pause else Res.string.common_play),
                     selected = true,
                     accentTint = DialbirdGold,
                     focusRequester = playPauseFocus,
                 ) {
-                    onTogglePlayPause(transport.isPlaying)
+                    onTogglePlayPause(transport.playWhenReady)
                 }
                 DialbirdActionPill(stringResource(Res.string.player_seek_plus_15s)) {
                     onSeekRelativeCumulativeMs(15_000L)

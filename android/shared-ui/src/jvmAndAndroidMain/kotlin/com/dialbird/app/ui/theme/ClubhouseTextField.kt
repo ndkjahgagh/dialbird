@@ -70,28 +70,28 @@ fun clubhouseFieldColors(): TextFieldColors {
     val idleContainer = if (palette.isDark) palette.drawer else palette.pillIdle
     val focusedContainer = if (palette.isDark) palette.cardFocused else palette.card
     return OutlinedTextFieldDefaults.colors(
-        focusedTextColor = DialbirdWhite,
-        unfocusedTextColor = DialbirdWhite,
-        disabledTextColor = DialbirdTextSubtle,
-        errorTextColor = DialbirdWhite,
-        focusedLabelColor = DialbirdAccentText,
-        unfocusedLabelColor = DialbirdTextMuted,
-        errorLabelColor = DialbirdRose,
-        focusedPlaceholderColor = DialbirdTextMuted,
-        unfocusedPlaceholderColor = DialbirdTextMuted,
-        focusedSupportingTextColor = DialbirdTextMuted,
-        unfocusedSupportingTextColor = DialbirdTextMuted,
-        errorSupportingTextColor = DialbirdRose,
-        focusedBorderColor = ClubhouseFocus,
-        unfocusedBorderColor = DialbirdFieldOutline,
-        disabledBorderColor = DialbirdFieldOutline.copy(alpha = 0.5f),
-        errorBorderColor = DialbirdRose,
-        cursorColor = DialbirdAccentText,
-        errorCursorColor = DialbirdRose,
+        focusedTextColor = palette.textPrimary,
+        unfocusedTextColor = palette.textPrimary,
+        disabledTextColor = palette.textSubtle,
+        errorTextColor = palette.textPrimary,
+        focusedLabelColor = palette.accentText,
+        unfocusedLabelColor = palette.textMuted,
+        errorLabelColor = palette.error,
+        focusedPlaceholderColor = palette.textMuted,
+        unfocusedPlaceholderColor = palette.textMuted,
+        focusedSupportingTextColor = palette.textMuted,
+        unfocusedSupportingTextColor = palette.textMuted,
+        errorSupportingTextColor = palette.error,
+        focusedBorderColor = palette.focusRing,
+        unfocusedBorderColor = palette.fieldOutline,
+        disabledBorderColor = palette.fieldOutline.copy(alpha = 0.5f),
+        errorBorderColor = palette.error,
+        cursorColor = palette.accentText,
+        errorCursorColor = palette.error,
         focusedContainerColor = focusedContainer,
         unfocusedContainerColor = idleContainer,
         errorContainerColor = idleContainer,
-        disabledContainerColor = DialbirdObsidian,
+        disabledContainerColor = palette.canvas,
     )
 }
 
@@ -549,14 +549,15 @@ fun ClubhouseTextField(
 
 @Composable
 private fun TvFieldModeBadge(editing: Boolean) {
+    val palette = LocalDialbirdColors.current
     val badgeText = stringResource(if (editing) Res.string.a11y_tv_editing_badge else Res.string.a11y_tv_ok_to_edit)
-    val badgeTint = if (editing) DialbirdAccentText else ClubhouseFocus
+    val badgeTint = if (editing) palette.accentText else palette.focusRing
     Box(
         modifier = Modifier
             .drawWithCache {
-                val sw = 1.dp.toPx()
+                val sw = CinemaTokens.BorderWidthHairline.toPx()
                 val half = sw / 2f
-                val r = 6.dp.toPx()
+                val r = CinemaTokens.RadiusBadge.toPx()
                 val cr = CornerRadius(r, r)
                 val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
                 val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))

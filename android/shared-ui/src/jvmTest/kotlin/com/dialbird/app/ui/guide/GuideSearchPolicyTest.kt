@@ -1,10 +1,15 @@
 package com.dialbird.app.ui.guide
 
+import com.dialbird.app.EpgSearchResult
 import com.dialbird.app.JellyfinUiState
+import com.dialbird.app.LiveNowSearchHit
+import com.dialbird.app.LiveSearchMatchKind
 import com.dialbird.app.MainUiState
 import com.dialbird.app.PlexUiState
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.ParentRules
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.plex.PlexMediaItem
 import kotlinx.coroutines.CancellationException
@@ -58,6 +63,46 @@ class GuideSearchPolicyTest {
         cancelled.join()
         assertFalse(published)
         assertTrue(guideSearchHits<String> { error("source unavailable") }.isEmpty())
+        val err = guideSearchOutcome<String> { error("timeout") }
+        assertTrue(err is GuideSearchOutcome.Error)
+        assertEquals("timeout", (err as GuideSearchOutcome.Error).message)
+        val ok = guideSearchOutcome { listOf("News") }
+        assertEquals(GuideSearchOutcome.Success(listOf("News")), ok)
+    }
+
+    @Test
+    fun filteredProgramSearchExcludesChannelOnlyMatchesAndDeduplicatesAirings() {
+        val ch1 = ChannelEntity(channelId = "ch-1", sourceId = "src", streamRef = "https://x/1", title = "Unique Station")
+        val ch2 = ChannelEntity(channelId = "ch-2", sourceId = "src", streamRef = "https://x/2", title = "Sports HD")
+        val liveProg = EpgProgramEntity(sourceId = "src", tvgIdLower = "ch2", startEpochSec = 1000L, endEpochSec = 4600L, title = "Match")
+        val laterProg = EpgProgramEntity(sourceId = "src", tvgIdLower = "ch2", startEpochSec = 4600L, endEpochSec = 8200L, title = "Postgame")
+        val liveHits = listOf(
+            LiveNowSearchHit(channel = ch1, program = null, matchKind = LiveSearchMatchKind.CHANNEL_NAME),
+            LiveNowSearchHit(channel = ch2, program = liveProg, matchKind = LiveSearchMatchKind.EPG_LIVE),
+        )
+        val programHits = listOf(
+            EpgSearchResult(channel = ch2, program = liveProg),
+            EpgSearchResult(channel = ch2, program = laterProg),
+            EpgSearchResult(channel = ch2, program = laterProg),
+        )
+        val filtered = buildFilteredGuideProgramSearch(
+            isSavedPreset = false,
+            programHits = programHits,
+            liveNowHits = liveHits,
+        )
+        assertEquals(1, filtered.liveNowResults.size)
+        assertEquals("ch-2", filtered.liveNowResults.single().channel.channelId)
+        assertEquals(listOf(4600L), filtered.upcomingResults.map { it.program.startEpochSec })
+        assertEquals(2, filtered.totalCount)
+
+        // Unique station with no EPG produces zero Programs count and stays strictly in Channels.
+        val channelOnly = buildFilteredGuideProgramSearch(
+            isSavedPreset = false,
+            programHits = emptyList(),
+            liveNowHits = listOf(LiveNowSearchHit(channel = ch1, program = null, matchKind = LiveSearchMatchKind.CHANNEL_NAME)),
+        )
+        assertEquals(0, channelOnly.totalCount)
+        assertTrue(channelOnly.isEmpty)
     }
 
     @Test

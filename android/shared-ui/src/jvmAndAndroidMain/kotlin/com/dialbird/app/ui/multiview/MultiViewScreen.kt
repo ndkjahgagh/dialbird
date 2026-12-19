@@ -46,6 +46,9 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
@@ -70,8 +73,10 @@ import com.dialbird.app.ui.isDpadLeftKey
 import com.dialbird.app.ui.isDpadRightKey
 import com.dialbird.app.ui.isDpadUpKey
 import com.dialbird.app.ui.isVolumeKey
+import com.dialbird.app.ui.rememberAccessibilityRecommendedTimeoutMs
 import com.dialbird.app.ui.rememberPlatformFoldingState
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
+import com.dialbird.app.ui.theme.CinemaTokens
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdCardDivider
@@ -87,25 +92,39 @@ import com.dialbird.app.ui.theme.DialbirdShimmerBox
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.player.rememberVideoPalette
 import com.dialbird.app.ui.theme.LocalVideoOverlaySurface
+import com.dialbird.app.ui.theme.ProvideSharedShimmerPhase
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
 import kotlin.math.roundToInt
 
 private val MvToolbarShapeTv = RoundedCornerShape(12.dp)
 private val MvToolbarGroupShape = RoundedCornerShape(10.dp)
-private val MvHudBackdrop = Color(0xEC0A1016)
-private val MvHudBorder = Color(0x665E7790)
-private val MvHudDivider = Color(0x4D5E7790)
+private val MvHudBackdrop = CinemaGlassDarkPalette.overlayCard
+private val MvHudDivider = CinemaGlassDarkPalette.overlayDivider
 private val MvHudFadeLeft = Brush.horizontalGradient(listOf(MvHudBackdrop, Color.Transparent))
 private val MvHudFadeRight = Brush.horizontalGradient(listOf(Color.Transparent, MvHudBackdrop))
-private val MvNoticeBackdrop = Color(0x24FBBF24)
-private val MvNoticeBorder = Color(0x55FBBF24)
+private val MvNoticeBackdrop = CinemaGlassDarkPalette.warning.copy(alpha = 0.14f)
+private val MvNoticeBorder = CinemaGlassDarkPalette.warning.copy(alpha = 0.33f)
+
+private suspend fun awaitMultiViewKeepAliveOrDelay(timeoutMs: Long, channel: Channel<Unit>): Unit? = coroutineScope {
+    val timer = launch { delay(timeoutMs) }
+    try {
+        select<Unit?> {
+            channel.onReceiveCatching { res -> if (res.isSuccess) Unit else null }
+            timer.onJoin { null }
+        }
+    } finally {
+        timer.cancel()
+    }
+}
 
 private class MultiViewBookkeepingState(
     var prevHasTiles: Boolean,
@@ -266,10 +285,14 @@ fun MultiViewScreen(
         }
     }
 
-    LaunchedEffect(showControlsHud, toolbarHasFocus, mv.tileChannels.size, showChannelPicker, showPresetsDialog, swapTargetTileIndex, liveMatchTargetTileIndex) {
+    // M01: Use the player's accessibility-adjusted timeout and suspend auto-hide while ANY toolbar
+    // control (including pinned Stop) has focus.
+    val hudTimeoutMs = rememberAccessibilityRecommendedTimeoutMs(5_000)
+    LaunchedEffect(showControlsHud, toolbarHasFocus, mv.tileChannels.size, showChannelPicker, showPresetsDialog, swapTargetTileIndex, liveMatchTargetTileIndex, hudTimeoutMs) {
         if (showControlsHud && !toolbarHasFocus && mv.tileChannels.isNotEmpty() && !showChannelPicker && !showPresetsDialog && swapTargetTileIndex == null && liveMatchTargetTileIndex == null) {
+            while (hudKeepAlive.tryReceive().isSuccess) { }
             while (true) {
-                val signal = withTimeoutOrNull(5_000L) { hudKeepAlive.receive() }
+                val signal = awaitMultiViewKeepAliveOrDelay(hudTimeoutMs, hudKeepAlive)
                 if (signal == null) {
                     showControlsHud = false
                     break
@@ -306,12 +329,14 @@ fun MultiViewScreen(
     }
 
     if (!state.hasLoadedCatalog && !budget.isMultiViewSupported) {
-        Column(
-            modifier = Modifier.fillMaxSize().padding(vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            DialbirdShimmerBox(modifier = Modifier.fillMaxWidth().height(48.dp), cornerRadius = 10.dp)
-            DialbirdShimmerBox(modifier = Modifier.fillMaxWidth().weight(1f), cornerRadius = 12.dp)
+        ProvideSharedShimmerPhase {
+            Column(
+                modifier = Modifier.fillMaxSize().padding(vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                DialbirdShimmerBox(modifier = Modifier.fillMaxWidth().height(48.dp), cornerRadius = CinemaTokens.RadiusControl)
+                DialbirdShimmerBox(modifier = Modifier.fillMaxWidth().weight(1f), cornerRadius = CinemaTokens.RadiusCard)
+            }
         }
         return
     }
@@ -383,7 +408,7 @@ fun MultiViewScreen(
                     .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                if (availablePresets.size > 1 || visiblePresets.isNotEmpty()) {
+                if (availablePresets.size > 1) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -393,35 +418,24 @@ fun MultiViewScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (availablePresets.size > 1) {
-                            Row(
-                                modifier = Modifier
-                                    .selectableGroup()
-                                    .clip(MvToolbarGroupShape)
-                                    .background(DialbirdCardSurface)
-                                    .border(1.dp, DialbirdCardDivider, MvToolbarGroupShape)
-                                    .padding(4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                availablePresets.forEach { preset ->
-                                    DialbirdActionPill(
-                                        label = friendlyMultiViewPresetLabel(preset),
-                                        selected = mv.layoutPreset == preset,
-                                        selectable = true,
-                                        maxLines = 1,
-                                        onClick = { viewModel.setMultiViewLayoutPreset(preset) },
-                                    )
-                                }
+                        Row(
+                            modifier = Modifier
+                                .selectableGroup()
+                                .clip(MvToolbarGroupShape)
+                                .background(DialbirdCardSurface)
+                                .border(1.dp, DialbirdCardDivider, MvToolbarGroupShape)
+                                .padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            availablePresets.forEach { preset ->
+                                DialbirdActionPill(
+                                    label = friendlyMultiViewPresetLabel(preset),
+                                    selected = mv.layoutPreset == preset,
+                                    selectable = true,
+                                    maxLines = 1,
+                                    onClick = { viewModel.setMultiViewLayoutPreset(preset) },
+                                )
                             }
-                        }
-                        if (visiblePresets.isNotEmpty()) {
-                            DialbirdActionPill(
-                                label = stringResource(Res.string.multiview_presets_count, visiblePresets.size),
-                                selected = showPresetsDialog,
-                                accentTint = DialbirdGold,
-                                maxLines = 1,
-                                onClick = { showPresetsDialog = true },
-                            )
                         }
                     }
                 }
@@ -627,27 +641,41 @@ fun MultiViewScreen(
                                         }
                                     },
                                 )
+                                .pointerInput(hudKeepAlive) {
+                                    awaitPointerEventScope {
+                                        while (true) {
+                                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                                            if (event.type == PointerEventType.Press || event.type == PointerEventType.Move) {
+                                                bumpHudTimer()
+                                            }
+                                        }
+                                    }
+                                }
                                 .padding(horizontal = 10.dp, vertical = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
+                            // M01: Track focus and Down-key return across the ENTIRE toolbar row,
+                            // including the sibling pinned Stop button.
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onFocusChanged { toolbarHasFocus = it.hasFocus }
+                                    .onPreviewKeyEvent { event ->
+                                        if (event.type == KeyEventType.KeyDown && event.isDpadDownKey()) {
+                                            val renderedCount = minOf(mv.tileChannels.size, effectiveMaxTiles, tileFocus.size)
+                                            if (renderedCount > 0) {
+                                                runCatching { tileFocus[mv.focusedTileIndex.coerceIn(0, renderedCount - 1)].requestFocus() }
+                                                true
+                                            } else false
+                                        } else false
+                                    }
+                                    .focusGroup(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                             Box(modifier = Modifier.weight(1f)) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth()
-                                        .onFocusChanged { toolbarHasFocus = it.hasFocus }
-                                        .onPreviewKeyEvent { event ->
-                                            if (event.type == KeyEventType.KeyDown && event.isDpadDownKey()) {
-                                                val renderedCount = minOf(mv.tileChannels.size, effectiveMaxTiles, tileFocus.size)
-                                                if (renderedCount > 0) {
-                                                    runCatching { tileFocus[mv.focusedTileIndex.coerceIn(0, renderedCount - 1)].requestFocus() }
-                                                    true
-                                                } else false
-                                            } else false
-                                        }.focusGroup().horizontalScroll(toolbarScroll),
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(toolbarScroll),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
@@ -802,7 +830,7 @@ fun MultiViewScreen(
                                 ) {
                                     Text(
                                         text = mv.statusNotice,
-                                        color = Color(0xFFFDE68A),
+                                        color = CinemaGlassDarkPalette.overlayWarningText,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
                                     )

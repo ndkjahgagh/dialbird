@@ -43,6 +43,13 @@ data class DialbirdPalette(
     val overlayText: Color,
     val overlayTextMuted: Color,
     val overlayBorder: Color,
+    val overlayPanel: Color = Color(DialbirdPaletteTokens.CinemaGlassDark.overlayPanel),
+    val overlayScrim: Color = Color(DialbirdPaletteTokens.CinemaGlassDark.overlayScrim),
+    val overlayScrimStrong: Color = Color(DialbirdPaletteTokens.CinemaGlassDark.overlayScrimStrong),
+    val overlayErrorText: Color = Color(DialbirdPaletteTokens.CinemaGlassDark.overlayErrorText),
+    val overlayWarningText: Color = Color(DialbirdPaletteTokens.CinemaGlassDark.overlayWarningText),
+    val overlayDivider: Color = Color(DialbirdPaletteTokens.CinemaGlassDark.overlayDivider),
+    val overlayLogoPlate: Color = Color(DialbirdPaletteTokens.CinemaGlassDark.overlayLogoPlate),
 )
 
 private fun DialbirdPaletteTokenSet.toComposePalette(): DialbirdPalette = DialbirdPalette(
@@ -72,6 +79,13 @@ private fun DialbirdPaletteTokenSet.toComposePalette(): DialbirdPalette = Dialbi
     overlayText = Color(overlayText),
     overlayTextMuted = Color(overlayTextMuted),
     overlayBorder = Color(overlayBorder),
+    overlayPanel = Color(overlayPanel),
+    overlayScrim = Color(overlayScrim),
+    overlayScrimStrong = Color(overlayScrimStrong),
+    overlayErrorText = Color(overlayErrorText),
+    overlayWarningText = Color(overlayWarningText),
+    overlayDivider = Color(overlayDivider),
+    overlayLogoPlate = Color(overlayLogoPlate),
 )
 
 /** Canonical Cinema Glass OLED dark palette (#000000 canvas, Arctic Teal accent). */
@@ -103,15 +117,17 @@ val LocalCanForceOrientation = staticCompositionLocalOf { true }
 /** Cached active Dialbird locale provided once at root DialbirdAppTheme to avoid per-cell binder IPCs (P2-PERF-11). */
 val LocalDialbirdLocale = staticCompositionLocalOf<Locale?> { null }
 
+private val DarkErrorInk = Color(0xFF1A0706)
+
 fun dialbirdColorScheme(palette: DialbirdPalette): ColorScheme = if (palette.isDark) {
-    val computedOnPrimary = if (palette.accent.luminance() > 0.177f) palette.onAccent.takeIf { contrastFor(it, palette.accent) >= 4.5f } ?: Color(0xFF061820) else palette.onAccent
+    val computedOnPrimary = if (palette.accent.luminance() > 0.177f) palette.onAccent.takeIf { contrastFor(it, palette.accent) >= 4.5f } ?: CinemaGlassDarkPalette.onAccent else palette.onAccent
     darkColorScheme(
         primary = palette.accent,
         onPrimary = computedOnPrimary,
         primaryContainer = palette.cardFocused,
         onPrimaryContainer = palette.textPrimary,
         secondary = palette.liveGreen,
-        onSecondary = if (palette.liveGreen.luminance() > 0.177f) Color(0xFF061820) else Color.White,
+        onSecondary = if (palette.liveGreen.luminance() > 0.177f) CinemaGlassDarkPalette.onAccent else Color.White,
         background = palette.canvas,
         onBackground = palette.textPrimary,
         surface = palette.card,
@@ -127,7 +143,7 @@ fun dialbirdColorScheme(palette: DialbirdPalette): ColorScheme = if (palette.isD
         outline = palette.fieldOutline,
         outlineVariant = palette.cardDivider,
         error = palette.error,
-        onError = if (palette.error.luminance() > 0.177f) Color(0xFF1A0706) else Color.White,
+        onError = if (palette.error.luminance() > 0.177f) DarkErrorInk else Color.White,
     )
 } else {
     lightColorScheme(
@@ -136,7 +152,7 @@ fun dialbirdColorScheme(palette: DialbirdPalette): ColorScheme = if (palette.isD
         primaryContainer = palette.cardFocused,
         onPrimaryContainer = palette.textPrimary,
         secondary = palette.liveGreen,
-        onSecondary = if (palette.liveGreen.luminance() > 0.177f) Color(0xFF061820) else Color.White,
+        onSecondary = if (palette.liveGreen.luminance() > 0.177f) CinemaGlassDarkPalette.onAccent else Color.White,
         background = palette.canvas,
         onBackground = palette.textPrimary,
         surface = palette.card,
@@ -152,7 +168,7 @@ fun dialbirdColorScheme(palette: DialbirdPalette): ColorScheme = if (palette.isD
         outline = palette.fieldOutline,
         outlineVariant = palette.cardDivider,
         error = palette.error,
-        onError = if (palette.error.luminance() > 0.177f) Color(0xFF061820) else Color.White,
+        onError = if (palette.error.luminance() > 0.177f) CinemaGlassDarkPalette.onAccent else Color.White,
     )
 }
 

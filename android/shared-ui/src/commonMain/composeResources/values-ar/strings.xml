@@ -781,7 +781,7 @@
     <string name="settings_language_subtitle">اختر لغة التطبيق أو استخدم لغة الجهاز.</string>
     <string name="settings_theme_mode">وضع المظهر</string>
     <string name="settings_light_mode_start">بداية الوضع الفاتح (%1$s)</string>
-    <string name="settings_light_mode_subtitle">التبديل إلى فاتح Clubhouse أثناء المشاهدة النهارية الساطعة</string>
+    <string name="settings_light_mode_subtitle">التبديل إلى فاتح OLED أثناء المشاهدة النهارية الساطعة</string>
     <string name="settings_oled_dark_start">بداية داكن OLED (%1$s)</string>
     <string name="settings_oled_dark_subtitle">التبديل إلى داكن OLED بالأسود الحقيقي للمشاهدة المسائية وفي الغرف المظلمة</string>
     <string name="settings_step_minus_1h">⁦-1⁩ س</string>
@@ -2470,4 +2470,17 @@
     <string name="user_sync_smb_path_required">مسار مزامنة SMB مطلوب</string>
     <string name="settings_offline_max_storage_title">الحد الأقصى لتخزين التنزيلات دون اتصال</string>
     <string name="settings_offline_max_storage_unlimited">غير محدود</string>
+    <string name="guide_show_preview">إظهار المعاينة</string>
+    <string name="guide_hide_preview">إخفاء المعاينة</string>
+    <string name="guide_tune_live">ضبط البث المباشر</string>
+    <string name="guide_search_failed">تعذر البحث في الدليل. تحقق من اتصالك وأعد المحاولة.</string>
+    <string name="plex_connect_code_prompt">احصل على رمز لربط Plex.</string>
+    <string name="plex_sign_in_pin_only_title">الاتصال برمز Plex PIN</string>
+    <string name="recordings_delete_permanent_title">حذف نهائي؟</string>
+    <string name="recordings_delete_permanent_body">سيتم حذف "%1$s" نهائيًا ولا يمكن استرداده.</string>
+    <string name="settings_theme_oled_light">فاتح OLED</string>
+    <string name="settings_theme_oled_dark">داكن OLED</string>
+    <string name="settings_schedule_start_time">وقت البدء</string>
+    <string name="settings_schedule_end_time">وقت الانتهاء</string>
+    <string name="settings_schedule_equal_time_hint">لا يمكن أن يكون وقت البدء ووقت الانتهاء متطابقين.</string>
 </resources>

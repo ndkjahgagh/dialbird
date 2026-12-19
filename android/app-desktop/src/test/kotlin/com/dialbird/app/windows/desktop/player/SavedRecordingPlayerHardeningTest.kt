@@ -129,6 +129,13 @@ class SavedRecordingPlayerHardeningTest {
         try {
             player.setMediaItems(listOf("smb://dialbird-nas/Dialbird/show.ts"), startPartIndex = 0, startPositionMs = 0L)
 
+            // D01: Play intent tracks explicit pause/play independently of engine readiness.
+            player.setPlayWhenReady(false)
+            assertFalse("Pausing must clear playWhenReady intent", player.state.value.playWhenReady)
+            assertFalse("Pausing must clear isPlaying", player.state.value.isPlaying)
+            player.setPlayWhenReady(true)
+            assertTrue("Resuming must restore playWhenReady intent", player.state.value.playWhenReady)
+
             val callerThread = Thread.currentThread().name
             val t0 = System.nanoTime()
             player.handlePartEnded()

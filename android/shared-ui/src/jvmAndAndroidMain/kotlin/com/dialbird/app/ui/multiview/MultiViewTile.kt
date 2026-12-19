@@ -72,6 +72,7 @@ import com.dialbird.app.ui.isDpadDownKey
 import com.dialbird.app.ui.isDpadLeftKey
 import com.dialbird.app.ui.isDpadRightKey
 import com.dialbird.app.ui.requestFocusSafely
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -94,11 +95,19 @@ private val MvAudioPillShape = RoundedCornerShape(5.dp)
 private val MvIndexBadgeShape = RoundedCornerShape(4.dp)
 private val MvErrorCardShape = RoundedCornerShape(10.dp)
 private val MvTileBottomScrim = Brush.verticalGradient(
-    listOf(Color.Transparent, Color(0x880A1016), Color(0xF20A1016)),
+    listOf(
+        Color.Transparent,
+        CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.53f),
+        CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.95f),
+    ),
 )
-private val MvAudioBadgeFill = Color(0xCC101923)
+private val MvAudioBadgeFill = CinemaGlassDarkPalette.overlayLogoPlate.copy(alpha = 0.80f)
 private val ModernTileScrim = Brush.verticalGradient(
-    listOf(Color.Transparent, Color(0xBF0A1016), Color(0xFA0A1016)),
+    listOf(
+        Color.Transparent,
+        CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.75f),
+        CinemaGlassDarkPalette.overlayScrimStrong.copy(alpha = 0.98f),
+    ),
 )
 
 internal data class TileVideoVisualState(
@@ -256,7 +265,7 @@ internal fun MultiViewGridTile(
     // Keep the outer keyboard focus stroke independent of the selected audio source.
     val borderColor = when {
         modern && dpadFocused -> Color.White
-        modern -> Color(0xCC080B10)
+        modern -> CinemaGlassDarkPalette.overlayScrimStrong.copy(alpha = 0.80f)
         dpadFocused -> ClubhouseFocus
         isAudioPlaying -> DialbirdAccentText
         isFocusedTile -> Color(0x99FFFFFF)
@@ -417,7 +426,7 @@ internal fun MultiViewGridTile(
                     .align(Alignment.Center)
                     .padding(if (compactInsetError) 4.dp else 8.dp)
                     .clip(MvErrorCardShape)
-                    .background(Color(0xEC0A1016))
+                    .background(CinemaGlassDarkPalette.overlayPanel)
                     .border(1.dp, DialbirdRose, MvErrorCardShape)
                     .padding(if (compactInsetError) 6.dp else 10.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -425,7 +434,7 @@ internal fun MultiViewGridTile(
             ) {
                 Text(
                     text = stringResource(Res.string.multiview_tile_error, tileIndex + 1, errorMessage),
-                    color = Color(0xFFFFB09A),
+                    color = CinemaGlassDarkPalette.overlayErrorText,
                     fontSize = if (compactInsetError) 10.sp else 11.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = if (compactInsetError) 2 else 3,
@@ -477,10 +486,10 @@ internal fun MultiViewGridTile(
                 Box(
                     modifier = Modifier
                         .clip(MvIndexBadgeShape)
-                        .background(if (pipActive) palette.overlayCard else Color(0xAA0A1016))
+                        .background(if (pipActive) palette.overlayCard else palette.overlayScrim.copy(alpha = 0.67f))
                         .border(
                             1.dp,
-                            if (isAudioPlaying) DialbirdAccentText.copy(alpha = 0.78f) else Color(0x665E7790),
+                            if (isAudioPlaying) DialbirdAccentText.copy(alpha = 0.78f) else palette.overlayBorder.copy(alpha = 0.40f),
                             MvIndexBadgeShape,
                         )
                         .padding(horizontal = 5.dp, vertical = 1.dp),
@@ -488,7 +497,7 @@ internal fun MultiViewGridTile(
                 ) {
                     Text(
                         text = "${tileIndex + 1}",
-                        color = if (isAudioPlaying) DialbirdAccentText else Color(0xFFD6E2EE),
+                        color = if (isAudioPlaying) DialbirdAccentText else CinemaGlassDarkPalette.pillTextIdle,
                         style = TabularTextStyle,
                         fontSize = if (modern && isTv && !isPipSecondary) 12.sp else 10.sp,
                         fontWeight = FontWeight.Bold,

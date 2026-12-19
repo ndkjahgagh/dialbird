@@ -38,6 +38,8 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.data.desktop.DesktopOs
+import com.dialbird.app.data.desktop.detectDesktopOs
 import com.dialbird.app.i18n.DesktopAppLocale
 import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.player.VideoAspectMode
@@ -61,6 +63,7 @@ import com.dialbird.app.ui.theme.LocalCanForceOrientation
 import com.dialbird.app.ui.theme.LocalDialbirdLocale
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.LocalMinuteClockEpoch
+import com.dialbird.app.ui.theme.LocalMotionEnabled
 import com.dialbird.app.ui.theme.SystemTimeZoneRevision
 import com.dialbird.app.ui.theme.resolveDialbirdPalette
 import com.dialbird.app.ui.theme.resolveDisplayTimeZone
@@ -68,7 +71,10 @@ import com.dialbird.app.vm.ParentalIdleRelockPolicy
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.windows.desktop.player.WindowsLiveVideoSurface
 import com.dialbird.app.windows.desktop.player.WindowsSavedVideoSurface
+import com.sun.jna.Native
 import com.sun.jna.Platform
+import com.sun.jna.ptr.IntByReference
+import com.sun.jna.win32.StdCallLibrary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
@@ -89,6 +95,10 @@ import java.awt.event.AWTEventListener
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
 import java.awt.event.WindowStateListener
+import java.io.ByteArrayOutputStream
+import java.nio.charset.StandardCharsets
+import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -666,6 +676,7 @@ internal fun ApplicationScope.DesktopApplicationHost(
         resolveDisplayTimeZone(uiState.useDeviceLocalTimezone, uiState.manualTimezoneId)
     }
     var systemDark by remember { mutableStateOf(true) }
+    var motionEnabled by remember { mutableStateOf(true) }
     var minuteClockEpochMs by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         var lastTickMs = System.currentTimeMillis()
@@ -696,6 +707,15 @@ internal fun ApplicationScope.DesktopApplicationHost(
             delay(pollIntervalMs)
         }
     }
+    LaunchedEffect(isVisible, windowState.isMinimized) {
+        if (!isVisible || windowState.isMinimized) return@LaunchedEffect
+        val latestMotionEnabled = withContext(Dispatchers.IO) {
+            DesktopReducedMotionProbe.isMotionEnabled()
+        }
+        if (latestMotionEnabled != motionEnabled) {
+            motionEnabled = latestMotionEnabled
+        }
+    }
     LaunchedEffect(services.languageTagState.value) {
         withContext(Dispatchers.IO) {
             runSuspendCatching { services.strings.prewarm(services.languageTagState.value) }
@@ -713,7 +733,7 @@ internal fun ApplicationScope.DesktopApplicationHost(
         resolveDialbirdPalette(
             mode = uiState.themeMode,
             systemDark = systemDark,
-            nowMs = minuteClockEpochMs,
+            nowMs = if (uiState.themeMode == AppThemeMode.SCHEDULED) minuteClockEpochMs else 0L,
             timeZone = activeTimeZone,
             lightStartMin = uiState.themeLightStartMin,
             darkStartMin = uiState.themeDarkStartMin,
@@ -1048,6 +1068,7 @@ internal fun ApplicationScope.DesktopApplicationHost(
             LocalPlatformExtraOssComponents provides WindowsPlatformUiBridge.DESKTOP_EXTRA_OSS_COMPONENTS,
             LocalIsTvDevice provides false,
             LocalCanForceOrientation provides false,
+            LocalMotionEnabled provides motionEnabled,
             LocalMinuteClockEpoch provides minuteClockEpochMs,
             LocalDialbirdLocale provides activeLocale,
         ) {
@@ -1145,4 +1166,84 @@ internal fun ApplicationScope.DesktopApplicationHost(
         },
         onShowVolumeOsd = ::showVolumeOsd,
     )
+}
+
+/**
+ * Fail-safe desktop reduced-motion probe (`F02`):
+ * - **Windows:** `user32.dll!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION)` (`0` = animations disabled).
+ * - **Linux:** `gsettings get org.gnome.desktop.interface enable-animations` (`false` = animations disabled).
+ * - **macOS:** `defaults read com.apple.universalaccess reduceMotion` (`1` = reduced motion).
+ */
+internal object DesktopReducedMotionProbe {
+    private const val SPI_GETCLIENTAREAANIMATION = 0x1042
+    private const val COMMAND_TIMEOUT_MS = 1_000L
+    private const val MAX_STDOUT_BYTES = 256
+
+    private interface Win32MotionUser32 : StdCallLibrary {
+        fun SystemParametersInfoW(
+            uiAction: Int,
+            uiParam: Int,
+            pvParam: IntByReference,
+            fWinIni: Int,
+        ): Boolean
+    }
+
+    private val win32User32: Win32MotionUser32? by lazy {
+        if (!Platform.isWindows()) null
+        else runCatching { Native.load("user32", Win32MotionUser32::class.java) }.getOrNull()
+    }
+
+    fun isMotionEnabled(os: DesktopOs = detectDesktopOs()): Boolean = when (os) {
+        DesktopOs.WINDOWS -> runCatching {
+            val api = win32User32 ?: return@runCatching true
+            val enabled = IntByReference(1)
+            if (api.SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, enabled, 0)) {
+                enabled.value != 0
+            } else {
+                true
+            }
+        }.getOrDefault(true)
+        DesktopOs.LINUX -> runBoundedStdout(
+            listOf("gsettings", "get", "org.gnome.desktop.interface", "enable-animations"),
+        )?.let(::parseLinuxEnableAnimations) ?: true
+        DesktopOs.MACOS -> runBoundedStdout(
+            listOf("defaults", "read", "com.apple.universalaccess", "reduceMotion"),
+        )?.let(::parseMacOsReduceMotion) ?: true
+    }
+
+    internal fun parseLinuxEnableAnimations(stdout: String): Boolean? =
+        when (stdout.trim().trim('\'', '"').lowercase(Locale.ROOT)) {
+            "true" -> true
+            "false" -> false
+            else -> null
+        }
+
+    internal fun parseMacOsReduceMotion(stdout: String): Boolean? =
+        when (stdout.trim()) {
+            "0" -> true
+            "1" -> false
+            else -> null
+        }
+
+    private fun runBoundedStdout(command: List<String>): String? = runCatching {
+        val process = ProcessBuilder(command)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+        val finished = process.waitFor(COMMAND_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        if (!finished) {
+            process.destroyForcibly()
+            return@runCatching null
+        }
+        if (process.exitValue() != 0) return@runCatching null
+        val out = ByteArrayOutputStream()
+        process.inputStream.use { input ->
+            val buf = ByteArray(128)
+            while (out.size() < MAX_STDOUT_BYTES) {
+                val read = input.read(buf, 0, minOf(buf.size, MAX_STDOUT_BYTES - out.size()))
+                if (read <= 0) break
+                out.write(buf, 0, read)
+            }
+        }
+        out.toString(StandardCharsets.UTF_8)
+    }.getOrNull()
 }

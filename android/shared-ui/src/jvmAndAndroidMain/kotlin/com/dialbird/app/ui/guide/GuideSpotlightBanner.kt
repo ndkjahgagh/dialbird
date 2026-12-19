@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
@@ -30,11 +31,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -44,16 +53,24 @@ import com.dialbird.app.DialbirdStore
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.ReminderEntity
+import com.dialbird.app.data.ingest.DispatcharrRecordingStatus
+import com.dialbird.app.data.ingest.DispatcharrServerRecording
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.recording.Recording
 import com.dialbird.app.sports.EpgSelectionPolicy
 import com.dialbird.app.ui.PlatformVideoSurface
 import com.dialbird.app.ui.collectAsStateMultiplatform
+import com.dialbird.app.ui.isDpadDownKey
+import com.dialbird.app.ui.isDpadUpKey
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
+import com.dialbird.app.ui.theme.CinemaTokens
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdFavoritePill
@@ -66,11 +83,316 @@ import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.formatEpochClock
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.shared.ui.generated.resources.*
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import org.jetbrains.compose.resources.stringResource
 import java.util.TimeZone
+import kotlin.math.abs
+
+internal const val GUIDE_PREVIEW_PENDING_DELAY_MS: Long = 350L
+
+enum class GuideGapState {
+    NONE,
+    LOADING,
+    UNKNOWN,
+    UNAVAILABLE,
+}
+
+internal enum class GuideFocusOriginType {
+    CHANNEL,
+    PROGRAM,
+    GAP,
+}
+
+internal data class GuideFocusRestoreTarget(
+    val channelId: String,
+    val programStartSec: Long? = null,
+    val gapStartSec: Long? = null,
+    val originType: GuideFocusOriginType = GuideFocusOriginType.CHANNEL,
+)
+
+internal enum class GuidePreviewVisualState {
+    IDLE,
+    STARTING,
+    PENDING,
+    PLAYING,
+    UNAVAILABLE,
+}
+
+internal fun resolveGuidePreviewVisualState(
+    targetChannelId: String?,
+    slot0: PlayerSlotState?,
+    failedChannelId: String?,
+    pendingDelayElapsed: Boolean,
+): GuidePreviewVisualState {
+    if (targetChannelId.isNullOrBlank()) return GuidePreviewVisualState.IDLE
+    if (failedChannelId == targetChannelId) return GuidePreviewVisualState.UNAVAILABLE
+    if (slot0 != null && slot0.channelId == targetChannelId) {
+        if (slot0.status == SlotPlaybackStatus.ERROR) return GuidePreviewVisualState.UNAVAILABLE
+        if (slot0.firstFrameRendered) return GuidePreviewVisualState.PLAYING
+    }
+    return if (pendingDelayElapsed) GuidePreviewVisualState.PENDING else GuidePreviewVisualState.STARTING
+}
+
+internal enum class GuideProgramReplayEligibility {
+    DIRECT,
+    SYNTHETIC,
+    EXPIRED,
+    LOCKED,
+    NONE,
+}
+
+internal enum class GuideProgramTimeBand {
+    PAST,
+    LIVE,
+    FUTURE,
+}
+
+internal enum class GuideProgramRecordingStatus {
+    NONE,
+    SCHEDULED,
+    RECORDING,
+}
+
+internal enum class GuideProgramActionKind {
+    WATCH_LIVE,
+    TUNE_CHANNEL,
+    PLAY_CATCHUP,
+    START_OVER,
+    PLAY_SYNTHETIC_CATCHUP,
+    SAVE_CATCHUP,
+    VIEW_RECORDING_STATUS,
+    SCHEDULE_RECORDING,
+    RECORD_PROGRAM,
+    SET_REMINDER,
+    CANCEL_REMINDER,
+    FOLLOW_PROGRAMME,
+    UNFOLLOW_PROGRAMME,
+    CHANNEL_OPTIONS,
+}
+
+internal data class GuideProgramActionItem(
+    val kind: GuideProgramActionKind,
+    val isPrimary: Boolean = false,
+    val isSecondary: Boolean = false,
+    val isInitialFocus: Boolean = false,
+)
+
+internal data class GuideProgramActionPlan(
+    val timeBand: GuideProgramTimeBand,
+    val replayEligibility: GuideProgramReplayEligibility,
+    val recordingStatus: GuideProgramRecordingStatus,
+    val existingReminder: ReminderEntity?,
+    val actions: List<GuideProgramActionItem>,
+) {
+    val primaryAction: GuideProgramActionItem?
+        get() = actions.firstOrNull { it.isPrimary } ?: actions.firstOrNull()
+    val initialFocusAction: GuideProgramActionItem?
+        get() = actions.firstOrNull { it.isInitialFocus } ?: primaryAction
+}
+
+internal fun isProgramSyntheticCatchupEligible(
+    channel: ChannelEntity,
+    program: EpgProgramEntity,
+    nowSec: Long,
+    catchupCapableSourceIds: Set<String>,
+): Boolean {
+    val capable = channel.hasCatchup ||
+        channel.catchupDays > 0 ||
+        channel.catchupSource.isNotBlank() ||
+        channel.catchupType.isNotBlank() ||
+        channel.sourceId in catchupCapableSourceIds
+    if (!capable) return false
+    val startSec = program.providerStartEpochSec()
+    if (startSec <= 0L || program.startEpochSec >= nowSec || startSec >= nowSec) return false
+    val maxDays = channel.catchupDays.takeIf { it > 0 } ?: 7
+    val endSec = program.providerEndEpochSec()
+    val effectiveEnd = if (endSec > startSec) endSec else startSec + 3600L
+    return (nowSec - effectiveEnd) <= maxDays * 86_400L
+}
+
+internal fun resolveGuideProgramReplayEligibility(
+    channel: ChannelEntity,
+    program: EpgProgramEntity,
+    nowSec: Long,
+    allowCatchup: Boolean,
+    isSyntheticCatchupEligible: Boolean,
+): GuideProgramReplayEligibility {
+    val directAvailable = StreamUrlResolver.isCatchupAvailable(channel, program, nowSec)
+    val isPast = program.endEpochSec <= nowSec
+    if (!allowCatchup) {
+        return if (directAvailable || (isPast && (isSyntheticCatchupEligible || channel.hasCatchup))) {
+            GuideProgramReplayEligibility.LOCKED
+        } else {
+            GuideProgramReplayEligibility.NONE
+        }
+    }
+    return when {
+        directAvailable -> GuideProgramReplayEligibility.DIRECT
+        isPast && isSyntheticCatchupEligible -> GuideProgramReplayEligibility.SYNTHETIC
+        isPast && channel.hasCatchup -> GuideProgramReplayEligibility.EXPIRED
+        else -> GuideProgramReplayEligibility.NONE
+    }
+}
+
+internal fun findMatchingGuideRecordingStatus(
+    channel: ChannelEntity,
+    program: EpgProgramEntity,
+    recordings: List<Recording>,
+    dispatcharrRecordings: List<DispatcharrServerRecording>,
+): GuideProgramRecordingStatus {
+    var hasScheduled = false
+    val progStart = program.startEpochSec
+    val progEnd = program.endEpochSec
+    for (rec in recordings) {
+        if (rec.channelId != channel.channelId) continue
+        val recStart = rec.startMs / 1000L
+        val recEnd = rec.endMs / 1000L
+        val sameSlot = abs(recStart - progStart) <= 120L ||
+            (program.title.isNotBlank() && rec.title.equals(program.title, ignoreCase = true) && recEnd > progStart && recStart < progEnd)
+        if (!sameSlot) continue
+        when (rec.status) {
+            Recording.ACTIVE -> return GuideProgramRecordingStatus.RECORDING
+            Recording.SCHEDULED -> hasScheduled = true
+        }
+    }
+    for (rec in dispatcharrRecordings) {
+        if (rec.sourceId.isNotBlank() && rec.sourceId != channel.sourceId) continue
+        val channelMatch = rec.channelName.isNotBlank() && rec.channelName.equals(channel.title, ignoreCase = true)
+        val titleMatch = program.title.isNotBlank() && rec.title.equals(program.title, ignoreCase = true)
+        val sameSlot = abs(rec.startEpochSec - progStart) <= 120L && (channelMatch || titleMatch)
+        if (!sameSlot) continue
+        when (rec.status) {
+            DispatcharrRecordingStatus.RECORDING -> return GuideProgramRecordingStatus.RECORDING
+            DispatcharrRecordingStatus.SCHEDULED -> hasScheduled = true
+            else -> Unit
+        }
+    }
+    return if (hasScheduled) GuideProgramRecordingStatus.SCHEDULED else GuideProgramRecordingStatus.NONE
+}
+
+/** Single shared action ordering & eligibility resolver for Spotlight, ProgramDetailDialog, and Search (G01, G03, G11). */
+internal fun resolveGuideProgramActionPlan(
+    channel: ChannelEntity,
+    program: EpgProgramEntity,
+    nowSec: Long,
+    reminders: List<ReminderEntity>,
+    recordings: List<Recording> = emptyList(),
+    dispatcharrRecordings: List<DispatcharrServerRecording> = emptyList(),
+    allowCatchup: Boolean = true,
+    isSyntheticCatchupEligible: Boolean = false,
+    canSaveCatchup: Boolean = false,
+    canRecord: Boolean = true,
+    canManageReminders: Boolean = true,
+    canFollowProgramme: Boolean = true,
+    isFollowedProgramme: Boolean = false,
+    includeSecondaryDialogActions: Boolean = true,
+): GuideProgramActionPlan {
+    val timeBand = when {
+        nowSec in program.startEpochSec until program.endEpochSec -> GuideProgramTimeBand.LIVE
+        program.endEpochSec <= nowSec -> GuideProgramTimeBand.PAST
+        else -> GuideProgramTimeBand.FUTURE
+    }
+    val replayEligibility = resolveGuideProgramReplayEligibility(
+        channel = channel,
+        program = program,
+        nowSec = nowSec,
+        allowCatchup = allowCatchup,
+        isSyntheticCatchupEligible = isSyntheticCatchupEligible,
+    )
+    val recordingStatus = if (timeBand == GuideProgramTimeBand.PAST) {
+        GuideProgramRecordingStatus.NONE
+    } else {
+        findMatchingGuideRecordingStatus(channel, program, recordings, dispatcharrRecordings)
+    }
+    val existingReminder = reminders.firstOrNull {
+        it.channelId == channel.channelId && it.triggerEpochSec == program.startEpochSec
+    }
+    val actions = buildList {
+        when (timeBand) {
+            GuideProgramTimeBand.LIVE -> {
+                add(GuideProgramActionItem(GuideProgramActionKind.WATCH_LIVE, isPrimary = true, isInitialFocus = true))
+                if (replayEligibility == GuideProgramReplayEligibility.DIRECT) {
+                    add(GuideProgramActionItem(GuideProgramActionKind.START_OVER, isSecondary = true))
+                }
+                if (recordingStatus == GuideProgramRecordingStatus.RECORDING) {
+                    add(GuideProgramActionItem(GuideProgramActionKind.VIEW_RECORDING_STATUS, isSecondary = true))
+                } else if (recordingStatus == GuideProgramRecordingStatus.SCHEDULED) {
+                    add(GuideProgramActionItem(GuideProgramActionKind.VIEW_RECORDING_STATUS, isSecondary = true))
+                } else if (canRecord) {
+                    add(GuideProgramActionItem(GuideProgramActionKind.RECORD_PROGRAM, isSecondary = true))
+                }
+            }
+            GuideProgramTimeBand.PAST -> {
+                when (replayEligibility) {
+                    GuideProgramReplayEligibility.DIRECT -> {
+                        add(GuideProgramActionItem(GuideProgramActionKind.PLAY_CATCHUP, isPrimary = true, isInitialFocus = true))
+                        if (includeSecondaryDialogActions && canSaveCatchup) {
+                            add(GuideProgramActionItem(GuideProgramActionKind.SAVE_CATCHUP, isSecondary = true))
+                        }
+                        add(GuideProgramActionItem(GuideProgramActionKind.TUNE_CHANNEL, isSecondary = true))
+                    }
+                    GuideProgramReplayEligibility.SYNTHETIC -> {
+                        add(GuideProgramActionItem(GuideProgramActionKind.PLAY_SYNTHETIC_CATCHUP, isPrimary = true, isInitialFocus = true))
+                        add(GuideProgramActionItem(GuideProgramActionKind.TUNE_CHANNEL, isSecondary = true))
+                    }
+                    else -> {
+                        add(GuideProgramActionItem(GuideProgramActionKind.TUNE_CHANNEL, isPrimary = true, isInitialFocus = true))
+                    }
+                }
+            }
+            GuideProgramTimeBand.FUTURE -> {
+                val reminderKind = if (existingReminder != null) {
+                    GuideProgramActionKind.CANCEL_REMINDER
+                } else {
+                    GuideProgramActionKind.SET_REMINDER
+                }
+                when {
+                    recordingStatus != GuideProgramRecordingStatus.NONE -> {
+                        add(GuideProgramActionItem(GuideProgramActionKind.VIEW_RECORDING_STATUS, isPrimary = true, isInitialFocus = true))
+                        if (canManageReminders) {
+                            add(GuideProgramActionItem(reminderKind, isSecondary = true))
+                        }
+                        add(GuideProgramActionItem(GuideProgramActionKind.TUNE_CHANNEL, isSecondary = true))
+                    }
+                    canRecord -> {
+                        add(GuideProgramActionItem(GuideProgramActionKind.SCHEDULE_RECORDING, isPrimary = true, isInitialFocus = true))
+                        if (canManageReminders) {
+                            add(GuideProgramActionItem(reminderKind, isSecondary = true))
+                        }
+                        add(GuideProgramActionItem(GuideProgramActionKind.TUNE_CHANNEL, isSecondary = true))
+                    }
+                    canManageReminders -> {
+                        add(GuideProgramActionItem(reminderKind, isPrimary = true, isInitialFocus = true))
+                        add(GuideProgramActionItem(GuideProgramActionKind.TUNE_CHANNEL, isSecondary = true))
+                    }
+                    else -> {
+                        add(GuideProgramActionItem(GuideProgramActionKind.TUNE_CHANNEL, isPrimary = true, isInitialFocus = true))
+                    }
+                }
+            }
+        }
+        if (includeSecondaryDialogActions) {
+            if (program.title.isNotBlank() && canFollowProgramme) {
+                add(
+                    GuideProgramActionItem(
+                        if (isFollowedProgramme) GuideProgramActionKind.UNFOLLOW_PROGRAMME else GuideProgramActionKind.FOLLOW_PROGRAMME,
+                    ),
+                )
+            }
+            add(GuideProgramActionItem(GuideProgramActionKind.CHANNEL_OPTIONS))
+        }
+    }
+    return GuideProgramActionPlan(
+        timeBand = timeBand,
+        replayEligibility = replayEligibility,
+        recordingStatus = recordingStatus,
+        existingReminder = existingReminder,
+        actions = actions,
+    )
+}
 
 @Stable
 internal class GuideSpotlightFocusState(
@@ -80,22 +402,52 @@ internal class GuideSpotlightFocusState(
 ) {
     var focusedChannelId by mutableStateOf(initialChannelId)
     var focusedProgramStart by mutableStateOf(initialProgramStart)
+    var focusedGapStartSec by mutableStateOf<Long?>(null)
+    var focusedGapEndSec by mutableStateOf<Long?>(null)
+    var focusedGapState by mutableStateOf(GuideGapState.NONE)
+    var focusedIsChannelColumn by mutableStateOf(false)
+
+    // Pointer hover preview overlay metadata (N01): never modifies keyboard focus or tuning.
+    var hoverChannelId by mutableStateOf<String?>(null)
+    var hoverProgramStart by mutableStateOf<Long?>(null)
+    var hoverGapStartSec by mutableStateOf<Long?>(null)
+    var hoverGapEndSec by mutableStateOf<Long?>(null)
+    var hoverGapState by mutableStateOf(GuideGapState.NONE)
+    var hoverIsChannelColumn by mutableStateOf(false)
+
     // Navigation bookkeeping fields read only in key handlers / vertical jumps (no lazy row recomposition).
     var focusedRowIndex: Int by mutableIntStateOf(0)
     var anchorTimeEpoch: Long = initialAnchorEpoch
     var isVerticalJumping: Boolean = false
+
+    fun clearHover() {
+        if (hoverChannelId != null) {
+            hoverChannelId = null
+            hoverProgramStart = null
+            hoverGapStartSec = null
+            hoverGapEndSec = null
+            hoverGapState = GuideGapState.NONE
+            hoverIsChannelColumn = false
+        }
+    }
 }
 
 internal data class GuidePreviewSlotVisualState(
     val hasSlot: Boolean = false,
+    val slotChannelId: String? = null,
+    val status: SlotPlaybackStatus = SlotPlaybackStatus.IDLE,
+    val firstFrameRendered: Boolean = false,
     val renderedChannelId: String? = null,
 )
 
 internal fun mapGuidePreviewSlotVisualState(slot0: PlayerSlotState?): GuidePreviewSlotVisualState =
     GuidePreviewSlotVisualState(
         hasSlot = slot0 != null,
+        slotChannelId = slot0?.channelId?.takeIf { it.isNotBlank() },
+        status = slot0?.status ?: SlotPlaybackStatus.IDLE,
+        firstFrameRendered = slot0?.firstFrameRendered == true,
         renderedChannelId = slot0?.channelId?.takeIf {
-            slot0.status != SlotPlaybackStatus.ERROR && slot0.firstFrameRendered
+            it.isNotBlank() && slot0.status != SlotPlaybackStatus.ERROR && slot0.firstFrameRendered
         },
     )
 
@@ -123,9 +475,10 @@ private fun GuidePreviewSlotHost(
     previewAllowed: Boolean,
     reservePreviewFrame: Boolean,
     guidePreviewChannelId: String?,
+    failedPreviewChannelId: String?,
     bannerChannel: ChannelEntity?,
     isPhoneCompact: Boolean,
-    isTv: Boolean,
+    onRetryPreview: ((ChannelEntity) -> Unit)?,
 ) {
     if (isPhoneCompact) return
     val canQuerySlot = previewAllowed && guidePreviewChannelId != null
@@ -144,21 +497,55 @@ private fun GuidePreviewSlotHost(
             GuidePreviewSlotVisualState()
         },
     )
-    val previewHasSlot = canQuerySlot && slotVisual.hasSlot
     val bannerId = bannerChannel?.channelId
+    val activeTargetId = when {
+        previewAllowed && guidePreviewChannelId != null && guidePreviewChannelId == bannerId -> guidePreviewChannelId
+        previewAllowed && failedPreviewChannelId != null && failedPreviewChannelId == bannerId -> failedPreviewChannelId
+        else -> null
+    }
+    var pendingDelayElapsed by remember(activeTargetId) { mutableStateOf(false) }
+    val slotMatchesTarget = canQuerySlot && activeTargetId != null && slotVisual.slotChannelId == activeTargetId
+    val visualState = remember(activeTargetId, slotMatchesTarget, slotVisual, failedPreviewChannelId, pendingDelayElapsed) {
+        val slotState = if (slotMatchesTarget) {
+            PlayerSlotState(
+                slotId = 0,
+                channelId = slotVisual.slotChannelId.orEmpty(),
+                status = slotVisual.status,
+                firstFrameRendered = slotVisual.firstFrameRendered,
+            )
+        } else null
+        resolveGuidePreviewVisualState(
+            targetChannelId = activeTargetId,
+            slot0 = slotState,
+            failedChannelId = failedPreviewChannelId,
+            pendingDelayElapsed = pendingDelayElapsed,
+        )
+    }
+    LaunchedEffect(activeTargetId, visualState) {
+        if (activeTargetId != null && visualState == GuidePreviewVisualState.STARTING) {
+            delay(GUIDE_PREVIEW_PENDING_DELAY_MS)
+            pendingDelayElapsed = true
+        }
+    }
+    val previewHasSlot = canQuerySlot && slotVisual.hasSlot
     val palette = LocalDialbirdColors.current
+    val overlayColors = CinemaGlassDarkPalette
     if (previewHasSlot || reservePreviewFrame || previewAllowed) {
         val previewW = 192.dp
         val previewH = 108.dp
-        val matchingPreview = previewHasSlot && guidePreviewChannelId == bannerId
+        val matchingPreview = previewHasSlot && guidePreviewChannelId == bannerId && visualState != GuidePreviewVisualState.UNAVAILABLE
         Box(
             modifier = Modifier
                 .width(previewW)
                 .height(previewH)
                 .clip(GuidePreviewShape)
                 .border(
-                    1.5.dp,
-                    palette.textMuted.copy(alpha = 0.22f),
+                    CinemaTokens.BorderWidthSemantic,
+                    if (visualState == GuidePreviewVisualState.UNAVAILABLE) {
+                        palette.error.copy(alpha = 0.72f)
+                    } else {
+                        palette.textMuted.copy(alpha = 0.22f)
+                    },
                     GuidePreviewShape,
                 ),
             contentAlignment = Alignment.Center,
@@ -171,7 +558,7 @@ private fun GuidePreviewSlotHost(
                     modifier = Modifier.fillMaxSize(),
                 )
             }
-            if (!matchingPreview || slotVisual.renderedChannelId != guidePreviewChannelId) {
+            if (visualState != GuidePreviewVisualState.PLAYING) {
                 Box(
                     modifier = Modifier
                         .matchParentSize()
@@ -185,7 +572,50 @@ private fun GuidePreviewSlotHost(
                         ),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (bannerChannel != null) ChannelBadgeOrLogo(channel = bannerChannel, size = 64.dp)
+                    if (bannerChannel != null) ChannelBadgeOrLogo(channel = bannerChannel, size = 56.dp)
+                    when (visualState) {
+                        GuidePreviewVisualState.PENDING -> {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(6.dp)
+                                    .clip(GuideTimeHeaderShape)
+                                    .background(overlayColors.overlayPanel)
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                                    .semantics { liveRegion = LiveRegionMode.Polite },
+                            ) {
+                                Text(
+                                    text = stringResource(Res.string.common_loading),
+                                    color = overlayColors.overlayText,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        GuidePreviewVisualState.UNAVAILABLE -> {
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(4.dp)
+                                    .clip(GuideTimeHeaderShape)
+                                    .background(overlayColors.overlayPanel)
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                                    .semantics { liveRegion = LiveRegionMode.Polite },
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text(
+                                    text = stringResource(Res.string.provider_health_unavailable),
+                                    color = overlayColors.overlayErrorText,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        else -> Unit
+                    }
                 }
             }
         }
@@ -202,6 +632,7 @@ internal fun GuideSpotlightBanner(
     activePreview: ChannelEntity?,
     previewAllowed: Boolean,
     guidePreviewChannelId: String?,
+    failedPreviewChannelId: String? = null,
     autoPreviewEnabled: Boolean,
     reservePreviewFrame: Boolean,
     lazySliceSlot: (String) -> MutableState<LoadedGuideSlice?>,
@@ -213,35 +644,58 @@ internal fun GuideSpotlightBanner(
     isPhoneCompact: Boolean,
     viewModel: DialbirdStore,
     onToggleFavorite: (ChannelEntity) -> Unit,
+    allowCatchup: Boolean = true,
+    catchupCapableSourceIds: Set<String> = emptySet(),
+    reminders: List<ReminderEntity> = emptyList(),
+    recordings: List<Recording> = emptyList(),
+    dispatcharrRecordings: List<DispatcharrServerRecording> = emptyList(),
+    canManageReminders: Boolean = true,
+    onToggleReminder: ((ChannelEntity, EpgProgramEntity, ReminderEntity?) -> Unit)? = null,
+    onOpenProgramDetail: ((ChannelEntity, EpgProgramEntity) -> Unit)? = null,
+    onStopPreview: (() -> Unit)? = null,
+    onRetryPreview: ((ChannelEntity) -> Unit)? = null,
+    actionFocusRequester: FocusRequester? = null,
+    onNavigateUp: (() -> Boolean)? = null,
+    onNavigateDown: (() -> Boolean)? = null,
 ) {
     val isTv = LocalIsTvDevice.current
     val palette = LocalDialbirdColors.current
     val activeLocale = rememberActiveDialbirdLocale()
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-    val focusedId = spotlightState.focusedChannelId
-    val focusedStart = spotlightState.focusedProgramStart
+
+    val activeHoverId = spotlightState.hoverChannelId
+    val displayChannelId = activeHoverId ?: spotlightState.focusedChannelId
+    val displayProgramStart = if (activeHoverId != null) spotlightState.hoverProgramStart else spotlightState.focusedProgramStart
+    val displayGapStart = if (activeHoverId != null) spotlightState.hoverGapStartSec else spotlightState.focusedGapStartSec
+    val displayGapEnd = if (activeHoverId != null) spotlightState.hoverGapEndSec else spotlightState.focusedGapEndSec
+    val displayGapState = if (activeHoverId != null) spotlightState.hoverGapState else spotlightState.focusedGapState
     val focusedRowIdx = spotlightState.focusedRowIndex
+
     val channelsById = remember(channels) {
         HashMap<String, ChannelEntity>(channels.size).apply {
             for (ch in channels) put(ch.channelId, ch)
         }
     }
-    val explicitFocused = remember(channels, channelsById, focusedId, focusedRowIdx) {
-        if (focusedId == null) {
+    val explicitFocused = remember(channels, channelsById, displayChannelId, activeHoverId, focusedRowIdx) {
+        if (displayChannelId == null) {
             null
+        } else if (activeHoverId != null) {
+            channelsById[activeHoverId]
         } else {
-            channels.getOrNull(focusedRowIdx)?.takeIf { it.channelId == focusedId }
-                ?: channelsById[focusedId]
+            channels.getOrNull(focusedRowIdx)?.takeIf { it.channelId == displayChannelId }
+                ?: channelsById[displayChannelId]
         }
     }
     val fCh = explicitFocused ?: activePreview ?: channels.firstOrNull()
     val bannerId = fCh?.channelId
+    val isInspectingGap = bannerId != null && bannerId == displayChannelId && displayGapStart != null && displayGapEnd != null
     val bannerLazyPrograms = bannerId?.let { lazySliceSlot(it).value?.programs }
-    val fProg by remember(bannerId, focusedId, focusedStart, bannerLazyPrograms, epgByChannelId[bannerId], nowSecState) {
+    val fProg by remember(bannerId, displayChannelId, displayProgramStart, isInspectingGap, bannerLazyPrograms, epgByChannelId[bannerId], nowSecState) {
         derivedStateOf {
+            if (isInspectingGap) return@derivedStateOf null
             val id = bannerId ?: return@derivedStateOf null
             val currentPrograms = epgByChannelId[id].orEmpty()
-            val explicitStart = focusedStart?.takeIf { id == focusedId }
+            val explicitStart = displayProgramStart?.takeIf { id == displayChannelId }
             val selected = explicitStart?.let { start ->
                 bannerLazyPrograms?.firstOrNull { it.startEpochSec == start }
                     ?: currentPrograms.firstOrNull { it.startEpochSec == start }
@@ -251,86 +705,185 @@ internal fun GuideSpotlightBanner(
                 ?: bannerLazyPrograms?.let { EpgSelectionPolicy.selectCurrentAndNext(it, nowSecState.value).first }
         }
     }
-    val isLiveProg by remember(fProg, nowSecState) {
+    val actionPlan by remember(
+        fCh, fProg, nowSecState, reminders, recordings, dispatcharrRecordings,
+        allowCatchup, catchupCapableSourceIds, onRecordProgram, canManageReminders,
+    ) {
         derivedStateOf {
-            val cur = nowSecState.value
-            val prog = fProg
-            prog != null && cur in prog.startEpochSec until prog.endEpochSec
+            val ch = fCh ?: return@derivedStateOf null
+            val prog = fProg ?: return@derivedStateOf null
+            val curNow = nowSecState.value
+            val syntheticEligible = isProgramSyntheticCatchupEligible(ch, prog, curNow, catchupCapableSourceIds)
+            resolveGuideProgramActionPlan(
+                channel = ch,
+                program = prog,
+                nowSec = curNow,
+                reminders = reminders,
+                recordings = recordings,
+                dispatcharrRecordings = dispatcharrRecordings,
+                allowCatchup = allowCatchup,
+                isSyntheticCatchupEligible = syntheticEligible,
+                canRecord = onRecordProgram != null && prog.endEpochSec > curNow,
+                canManageReminders = canManageReminders && onToggleReminder != null,
+                includeSecondaryDialogActions = false,
+            )
         }
     }
-    val isPastCatchup by remember(fProg, fCh, nowSecState) {
-        derivedStateOf {
-            val cur = nowSecState.value
-            val prog = fProg
-            prog != null && fCh != null && prog.endEpochSec <= cur &&
-                StreamUrlResolver.isCatchupAvailable(fCh, prog, cur)
-        }
-    }
-    val isFutureProg by remember(fProg, nowSecState) {
-        derivedStateOf {
-            val cur = nowSecState.value
-            val prog = fProg
-            prog != null && prog.startEpochSec > cur
-        }
-    }
-    val timeRangeText = remember(fProg?.startEpochSec, fProg?.endEpochSec, activeTimeZone, use24HourTime, activeLocale, isRtl) {
-        val prog = fProg ?: return@remember ""
+    val isLiveProg = actionPlan?.timeBand == GuideProgramTimeBand.LIVE
+    val isPastCatchup = actionPlan?.timeBand == GuideProgramTimeBand.PAST &&
+        (actionPlan?.replayEligibility == GuideProgramReplayEligibility.DIRECT ||
+            actionPlan?.replayEligibility == GuideProgramReplayEligibility.SYNTHETIC)
+    val intervalStart = fProg?.startEpochSec ?: displayGapStart?.takeIf { isInspectingGap }
+    val intervalEnd = fProg?.endEpochSec ?: displayGapEnd?.takeIf { isInspectingGap }
+    val timeRangeText = remember(intervalStart, intervalEnd, activeTimeZone, use24HourTime, activeLocale, isRtl) {
+        if (intervalStart == null || intervalEnd == null || intervalEnd <= intervalStart) return@remember ""
         LocaleFormatters.bidiWrap(
-            "${formatEpochClock(prog.startEpochSec, activeTimeZone, use24HourTime, activeLocale)} – ${formatEpochClock(prog.endEpochSec, activeTimeZone, use24HourTime, activeLocale)}",
+            "${formatEpochClock(intervalStart, activeTimeZone, use24HourTime, activeLocale)} – ${formatEpochClock(intervalEnd, activeTimeZone, use24HourTime, activeLocale)}",
             isRtl,
         )
     }
+    val showPreviewRetry = previewAllowed && fCh != null && failedPreviewChannelId == fCh.channelId && onRetryPreview != null
+
     @Composable
     fun Actions() {
         val channel = fCh ?: return
         val program = fProg
+        val plan = actionPlan
         val primaryAccent = palette.accent
-        val recordProgram = program?.takeIf { onRecordProgram != null && it.endEpochSec > nowSecState.value }
+        val rowKeyMod = if (onNavigateUp != null || onNavigateDown != null) {
+            Modifier.onPreviewKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when {
+                    ev.isDpadUpKey() && onNavigateUp?.invoke() == true -> true
+                    ev.isDpadDownKey() && onNavigateDown?.invoke() == true -> true
+                    else -> false
+                }
+            }
+        } else {
+            Modifier
+        }
         Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            modifier = rowKeyMod.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            when {
-                isPastCatchup && program != null -> {
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.guide_play_catchup_replay),
-                        selected = true,
-                        accentTint = primaryAccent,
-                        maxLines = 1,
-                    ) { viewModel.openChannelInSinglePlayer(channel, guideProgramStartSec = program.startEpochSec) }
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.guide_watch_live),
-                        maxLines = 1,
-                    ) { viewModel.openChannelInSinglePlayer(channel, guideProgramStartSec = null) }
-                }
-                isFutureProg && recordProgram != null -> {
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.guide_schedule_recording),
-                        selected = true,
-                        accentTint = primaryAccent,
-                        maxLines = 1,
-                    ) { onRecordProgram?.invoke(channel, recordProgram) }
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.guide_watch_live),
-                        maxLines = 1,
-                    ) { viewModel.openChannelInSinglePlayer(channel, guideProgramStartSec = null) }
-                }
-                else -> {
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.guide_watch_live),
-                        selected = true,
-                        accentTint = primaryAccent,
-                        maxLines = 1,
-                    ) { viewModel.openChannelInSinglePlayer(channel, guideProgramStartSec = program?.startEpochSec) }
-                    if (recordProgram != null) {
-                        DialbirdActionPill(
-                            label = stringResource(Res.string.guide_record_program),
-                            maxLines = 1,
-                            onClick = { onRecordProgram?.invoke(channel, recordProgram) },
-                        )
+            if (isInspectingGap || program == null || plan == null) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.guide_tune_live),
+                    selected = true,
+                    accentTint = primaryAccent,
+                    focusRequester = actionFocusRequester,
+                    maxLines = 1,
+                ) { viewModel.openChannelInSinglePlayer(channel, guideProgramStartSec = null) }
+            } else {
+                plan.actions.forEachIndexed { idx, action ->
+                    val requester = if (idx == 0) actionFocusRequester else null
+                    val tint = if (action.isPrimary) primaryAccent else null
+                    when (action.kind) {
+                        GuideProgramActionKind.WATCH_LIVE -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_watch_live),
+                                selected = action.isPrimary,
+                                accentTint = tint,
+                                focusRequester = requester,
+                                maxLines = 1,
+                            ) { viewModel.openChannelInSinglePlayer(channel, guideProgramStartSec = program.startEpochSec) }
+                        }
+                        GuideProgramActionKind.TUNE_CHANNEL -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_tune_channel),
+                                selected = action.isPrimary,
+                                accentTint = tint,
+                                focusRequester = requester,
+                                maxLines = 1,
+                            ) { viewModel.openChannelInSinglePlayer(channel, guideProgramStartSec = program.startEpochSec) }
+                        }
+                        GuideProgramActionKind.PLAY_CATCHUP -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_play_catchup_replay),
+                                selected = action.isPrimary,
+                                accentTint = tint,
+                                focusRequester = requester,
+                                maxLines = 1,
+                            ) { viewModel.openCatchupProgram(channel, program) }
+                        }
+                        GuideProgramActionKind.START_OVER -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_start_over_catchup),
+                                selected = false,
+                                focusRequester = requester,
+                                maxLines = 1,
+                            ) { viewModel.openCatchupProgram(channel, program, startOver = true) }
+                        }
+                        GuideProgramActionKind.PLAY_SYNTHETIC_CATCHUP -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_synthetic_catchup),
+                                selected = action.isPrimary,
+                                accentTint = tint,
+                                focusRequester = requester,
+                                maxLines = 1,
+                            ) { viewModel.playSyntheticCatchup(channel, program) }
+                        }
+                        GuideProgramActionKind.VIEW_RECORDING_STATUS -> {
+                            val labelRes = if (plan.recordingStatus == GuideProgramRecordingStatus.RECORDING) {
+                                Res.string.recordings_status_recording
+                            } else {
+                                Res.string.recordings_status_scheduled
+                            }
+                            DialbirdActionPill(
+                                label = stringResource(labelRes),
+                                selected = action.isPrimary,
+                                accentTint = if (plan.recordingStatus == GuideProgramRecordingStatus.RECORDING) palette.error else tint,
+                                focusRequester = requester,
+                                maxLines = 1,
+                            ) { onOpenProgramDetail?.invoke(channel, program) }
+                        }
+                        GuideProgramActionKind.SCHEDULE_RECORDING -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_schedule_recording),
+                                selected = action.isPrimary,
+                                accentTint = tint,
+                                focusRequester = requester,
+                                maxLines = 1,
+                            ) { onRecordProgram?.invoke(channel, program) }
+                        }
+                        GuideProgramActionKind.RECORD_PROGRAM -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_record_program),
+                                selected = action.isPrimary,
+                                accentTint = tint,
+                                focusRequester = requester,
+                                maxLines = 1,
+                            ) { onRecordProgram?.invoke(channel, program) }
+                        }
+                        GuideProgramActionKind.SET_REMINDER -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_set_reminder),
+                                selected = action.isPrimary,
+                                accentTint = tint,
+                                focusRequester = requester,
+                                maxLines = 1,
+                            ) { onToggleReminder?.invoke(channel, program, null) }
+                        }
+                        GuideProgramActionKind.CANCEL_REMINDER -> {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.guide_cancel_reminder),
+                                selected = action.isPrimary,
+                                accentTint = tint,
+                                focusRequester = requester,
+                                maxLines = 1,
+                            ) { onToggleReminder?.invoke(channel, program, plan.existingReminder) }
+                        }
+                        else -> Unit
                     }
                 }
+            }
+            if (showPreviewRetry) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.common_retry),
+                    maxLines = 1,
+                    onClick = { onRetryPreview?.invoke(channel) },
+                )
             }
             DialbirdFavoritePill(
                 isFavorite = channel.channelId in favoriteChannelIds,
@@ -341,7 +894,13 @@ internal fun GuideSpotlightBanner(
                     label = "✕",
                     maxLines = 1,
                     contentDescription = stringResource(Res.string.a11y_stop_preview),
-                    onClick = { viewModel.stopGuidePreview(restoreDirectoryFocus = isTv) },
+                    onClick = {
+                        if (onStopPreview != null) {
+                            onStopPreview()
+                        } else {
+                            viewModel.stopGuidePreview(restoreDirectoryFocus = isTv)
+                        }
+                    },
                 )
             }
         }
@@ -360,9 +919,10 @@ internal fun GuideSpotlightBanner(
             previewAllowed = previewAllowed,
             reservePreviewFrame = reservePreviewFrame,
             guidePreviewChannelId = guidePreviewChannelId,
+            failedPreviewChannelId = failedPreviewChannelId,
             bannerChannel = fCh,
             isPhoneCompact = isPhoneCompact,
-            isTv = isTv,
+            onRetryPreview = onRetryPreview,
         )
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (isTv) 1.dp else 3.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -390,11 +950,25 @@ internal fun GuideSpotlightBanner(
                 fProg?.let { bannerProg ->
                     if (isLiveProg) DialbirdMetadataTag(stringResource(Res.string.common_live), DialbirdLiveGreen)
                     if (isPastCatchup) DialbirdMetadataTag(stringResource(Res.string.common_catchup), DialbirdAccentText)
+                    if (actionPlan?.recordingStatus == GuideProgramRecordingStatus.RECORDING) {
+                        DialbirdMetadataTag(stringResource(Res.string.recordings_status_recording), palette.error)
+                    } else if (actionPlan?.recordingStatus == GuideProgramRecordingStatus.SCHEDULED) {
+                        DialbirdMetadataTag(stringResource(Res.string.recordings_status_scheduled), DialbirdAccentText)
+                    }
                     if (bannerProg.isNew) DialbirdMetadataTag(stringResource(Res.string.common_new), DialbirdAccentText)
                 }
             }
+            val headlineText = when {
+                isInspectingGap -> when (displayGapState) {
+                    GuideGapState.LOADING -> stringResource(Res.string.common_loading)
+                    GuideGapState.UNAVAILABLE -> stringResource(Res.string.guide_schedule_unavailable)
+                    else -> stringResource(Res.string.guide_no_schedule_info)
+                }
+                fProg != null -> fProg?.title?.ifBlank { stringResource(Res.string.guide_live_broadcast) }.orEmpty()
+                else -> stringResource(Res.string.guide_schedule_unavailable)
+            }
             Text(
-                text = fProg?.title?.ifBlank { stringResource(Res.string.guide_live_broadcast) } ?: stringResource(Res.string.guide_schedule_unavailable),
+                text = headlineText,
                 color = palette.textPrimary,
                 fontSize = if (isTv) 21.sp else 24.sp,
                 fontWeight = FontWeight.Bold,
@@ -452,16 +1026,28 @@ internal fun GuideSpotlightBanner(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-            } else if (!isTv) {
-                val bucketText = fCh?.bucket?.let { DialbirdStringMappers.localizedBucketLabel(it) }.orEmpty()
-                if (bucketText.isNotBlank()) {
+            } else {
+                if (timeRangeText.isNotEmpty()) {
                     Text(
-                        text = bucketText,
+                        text = timeRangeText,
                         color = DialbirdTextMuted,
+                        style = TabularTextStyle,
                         fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                } else if (!isTv) {
+                    val bucketText = fCh?.bucket?.let { DialbirdStringMappers.localizedBucketLabel(it) }.orEmpty()
+                    if (bucketText.isNotBlank()) {
+                        Text(
+                            text = bucketText,
+                            color = DialbirdTextMuted,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
             Actions()

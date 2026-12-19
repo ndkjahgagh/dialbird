@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -26,6 +27,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -48,6 +50,7 @@ import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaStream
 import com.dialbird.app.plex.PlexPartSpan
 import com.dialbird.app.ui.AdaptiveDialogScaffold
+import com.dialbird.app.ui.DialbirdChevronGlyph
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
@@ -122,6 +125,8 @@ internal fun PlexDetailDialog(
     var selectedMode by remember(item.ratingKey, plex.preferredPlaybackMode) {
         mutableStateOf(plex.preferredPlaybackMode)
     }
+    var showPlaybackOptions by remember(item.ratingKey) { mutableStateOf(false) }
+    var showDownloadQualities by remember(playableTarget?.ratingKey) { mutableStateOf(false) }
     val primaryActionFocus = remember { FocusRequester() }
     val hasPrimaryFocusTarget = playableTarget != null || (isShowOrSeason && visibleChildren.isNotEmpty())
 
@@ -275,37 +280,62 @@ internal fun PlexDetailDialog(
                             modifier = Modifier.padding(bottom = 8.dp),
                         )
                     }
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        DialbirdActionPill(
-                            label = if (resumeMs != null) {
-                                stringResource(Res.string.recordings_resume_at, LocaleFormatters.formatDuration(resumeMs, isRtl))
-                            } else stringResource(Res.string.common_play),
-                            selected = true,
-                            accentTint = DialbirdGold,
-                            focusRequester = primaryActionFocus,
-                            onClick = { play(playableTarget) },
-                        )
-                        if (resumeMs != null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             DialbirdActionPill(
-                                label = stringResource(Res.string.player_start_over),
-                                onClick = { play(playableTarget, restart = true) },
+                                label = if (resumeMs != null) {
+                                    stringResource(Res.string.recordings_resume_at, LocaleFormatters.formatDuration(resumeMs, isRtl))
+                                } else stringResource(Res.string.common_play),
+                                selected = true,
+                                accentTint = DialbirdGold,
+                                focusRequester = primaryActionFocus,
+                                onClick = { play(playableTarget) },
+                            )
+                            if (resumeMs != null) {
+                                DialbirdActionPill(
+                                    label = stringResource(Res.string.player_start_over),
+                                    onClick = { play(playableTarget, restart = true) },
+                                )
+                            }
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.player_playback_options),
+                                leadingIcon = { tint -> DialbirdChevronGlyph(expanded = showPlaybackOptions, tint = tint, size = 12.dp) },
+                                onClick = { showPlaybackOptions = !showPlaybackOptions },
                             )
                         }
-                        listOf(
-                            PlexPlaybackMode.AUTO,
-                            PlexPlaybackMode.FORCE_DIRECT_PLAY,
-                            PlexPlaybackMode.FORCE_DIRECT_STREAM,
-                            PlexPlaybackMode.CONTROLLED_TRANSCODE,
-                        ).forEach { mode ->
-                            DialbirdActionPill(
-                                label = stringResource(plexPlaybackModeLabelRes(mode)),
-                                selected = selectedMode == mode,
-                                accentTint = DialbirdLiveGreen,
-                                onClick = { selectedMode = mode },
-                            )
+                        if (showPlaybackOptions) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = stringResource(Res.string.player_playback_options),
+                                    color = DialbirdTextMuted,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                FlowRow(
+                                    modifier = Modifier.selectableGroup(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    listOf(
+                                        PlexPlaybackMode.AUTO,
+                                        PlexPlaybackMode.FORCE_DIRECT_PLAY,
+                                        PlexPlaybackMode.FORCE_DIRECT_STREAM,
+                                        PlexPlaybackMode.CONTROLLED_TRANSCODE,
+                                    ).forEach { mode ->
+                                        DialbirdActionPill(
+                                            label = stringResource(plexPlaybackModeLabelRes(mode)),
+                                            selected = selectedMode == mode,
+                                            selectable = true,
+                                            role = Role.Tab,
+                                            accentTint = DialbirdGold,
+                                            onClick = { selectedMode = mode },
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -403,52 +433,74 @@ internal fun PlexDetailDialog(
                 OfflineDownloadPolicy.allowsEnqueue(item.librarySectionTitle, item.contentRating, state)
             if (downloadTarget != null || canManageRule) {
                 item(key = "plex_detail_dl") {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        if (downloadTarget != null) {
-                            DialbirdActionPill(
-                                label = stringResource(Res.string.plex_download_original),
-                                accentTint = DialbirdLiveGreen,
-                                onClick = { onDownload(downloadTarget, PlexDownloadMode.ORIGINAL) },
-                            )
-                            DialbirdActionPill(
-                                label = stringResource(Res.string.plex_download_qsv_1080p),
-                                onClick = { onDownload(downloadTarget, PlexDownloadMode.TRANSCODED_1080P_8M) },
-                            )
-                            DialbirdActionPill(
-                                label = stringResource(Res.string.plex_download_qsv_720p),
-                                onClick = { onDownload(downloadTarget, PlexDownloadMode.TRANSCODED_720P_4M) },
-                            )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (downloadTarget != null) {
+                                DialbirdActionPill(
+                                    label = stringResource(Res.string.vod_download),
+                                    leadingIcon = { tint -> DialbirdChevronGlyph(expanded = showDownloadQualities, tint = tint, size = 12.dp) },
+                                    onClick = { showDownloadQualities = !showDownloadQualities },
+                                )
+                            }
+                            if (canManageRule && plex.serverMachineId.isNotBlank()) {
+                                val activeRule = existingRule?.takeIf { it.enabled }
+                                val ruleActive = activeRule != null
+                                DialbirdActionPill(
+                                    label = if (activeRule != null) {
+                                        stringResource(Res.string.plex_smart_rule_active, activeRule.keepNextUnwatchedCount)
+                                    } else {
+                                        stringResource(Res.string.plex_smart_rule_next_n)
+                                    },
+                                    selected = ruleActive,
+                                    accentTint = DialbirdGold,
+                                    onClick = {
+                                        val nextRule = if (ruleActive) null else PlexDownloadRuleEntity(
+                                            profileId = state.activeProfile.id,
+                                            serverMachineId = plex.serverMachineId,
+                                            seriesRatingKey = seriesKey,
+                                            seriesTitle = seriesTitle,
+                                            keepNextUnwatchedCount = 3,
+                                            autoDeleteWatchedAndSynced = true,
+                                            wifiOnly = true,
+                                            downloadMode = PlexDownloadMode.ORIGINAL.name,
+                                            enabled = true,
+                                            updatedAtEpochMs = System.currentTimeMillis(),
+                                        )
+                                        onToggleSmartRule(nextRule, !ruleActive)
+                                    },
+                                )
+                            }
                         }
-                        if (canManageRule && plex.serverMachineId.isNotBlank()) {
-                            val activeRule = existingRule?.takeIf { it.enabled }
-                            val ruleActive = activeRule != null
-                            DialbirdActionPill(
-                                label = if (activeRule != null) {
-                                    stringResource(Res.string.plex_smart_rule_active, activeRule.keepNextUnwatchedCount)
-                                } else {
-                                    stringResource(Res.string.plex_smart_rule_next_n)
-                                },
-                                selected = ruleActive,
-                                accentTint = DialbirdGold,
-                                onClick = {
-                                    val nextRule = if (ruleActive) null else PlexDownloadRuleEntity(
-                                        profileId = state.activeProfile.id,
-                                        serverMachineId = plex.serverMachineId,
-                                        seriesRatingKey = seriesKey,
-                                        seriesTitle = seriesTitle,
-                                        keepNextUnwatchedCount = 3,
-                                        autoDeleteWatchedAndSynced = true,
-                                        wifiOnly = true,
-                                        downloadMode = PlexDownloadMode.ORIGINAL.name,
-                                        enabled = true,
-                                        updatedAtEpochMs = System.currentTimeMillis(),
-                                    )
-                                    onToggleSmartRule(nextRule, !ruleActive)
-                                },
-                            )
+                        if (downloadTarget != null && showDownloadQualities) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                DialbirdActionPill(
+                                    label = stringResource(Res.string.plex_download_original),
+                                    onClick = {
+                                        showDownloadQualities = false
+                                        onDownload(downloadTarget, PlexDownloadMode.ORIGINAL)
+                                    },
+                                )
+                                DialbirdActionPill(
+                                    label = stringResource(Res.string.plex_download_qsv_1080p),
+                                    onClick = {
+                                        showDownloadQualities = false
+                                        onDownload(downloadTarget, PlexDownloadMode.TRANSCODED_1080P_8M)
+                                    },
+                                )
+                                DialbirdActionPill(
+                                    label = stringResource(Res.string.plex_download_qsv_720p),
+                                    onClick = {
+                                        showDownloadQualities = false
+                                        onDownload(downloadTarget, PlexDownloadMode.TRANSCODED_720P_4M)
+                                    },
+                                )
+                            }
                         }
                     }
                 }

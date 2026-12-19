@@ -227,6 +227,15 @@ class ReimaginedTvTest {
         }
         compose.onNodeWithText("Watch live").assertIsDisplayed()
         capture("guide")
+        compose.runOnUiThread {
+            store.mutableUiState.update { it.copy(themeMode = AppThemeMode.LIGHT) }
+        }
+        compose.waitForIdle()
+        capture("guide-light")
+        compose.runOnUiThread {
+            store.mutableUiState.update { it.copy(themeMode = AppThemeMode.DARK_OLED) }
+        }
+        compose.waitForIdle()
 
         // Supply only a preview selection. No player, media surface or network is needed.
         compose.runOnUiThread {
@@ -234,7 +243,7 @@ class ReimaginedTvTest {
         }
         compose.waitForIdle()
         val before = releases
-        compose.onNodeWithText("Compact guide").requestFocus()
+        compose.onNodeWithText("Hide preview").requestFocus()
         press(KeyEvent.KEYCODE_DPAD_CENTER)
         compose.onNodeWithText("Show preview").assertIsFocused()
         compose.onNodeWithText("Watch live").assertDoesNotExist()
@@ -244,19 +253,24 @@ class ReimaginedTvTest {
         assertEquals(true, store.uiState.value.previewInGuide)
         capture("compact")
         press(KeyEvent.KEYCODE_DPAD_CENTER)
-        compose.onNodeWithText("Compact guide").assertIsFocused()
+        compose.onNodeWithText("Hide preview").assertIsFocused()
         compose.onNodeWithText("Watch live").assertIsDisplayed()
     }
 
     @Test
     fun appearanceSwitchesBetweenOledDarkAndLightWithoutChangingSection() {
         assertEquals(Color.Black, canvas)
-        compose.onNode(hasContentDescription("Light")).requestFocus()
+        compose.onNode(hasContentDescription("Theme Mode")).requestFocus()
         press(KeyEvent.KEYCODE_DPAD_CENTER)
-        compose.onNode(hasContentDescription("Dark")).assertIsDisplayed()
+        compose.onNodeWithText("OLED Light").assertIsDisplayed()
+        compose.onNodeWithText("OLED Dark").assertIsDisplayed()
+        compose.onNodeWithText("Auto").assertIsDisplayed()
+        compose.onNodeWithText("OLED Light").requestFocus()
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
         assertEquals(AppThemeMode.LIGHT, store.uiState.value.themeMode)
         assertEquals(Color(0xFFE2E8EE), canvas)
         capture("light")
+        compose.onNode(hasContentDescription("Theme Mode")).requestFocus()
         press(KeyEvent.KEYCODE_DPAD_RIGHT)
         compose.onNode(hasContentDescription("Settings")).assertIsFocused()
         assertEquals(NavSection.HOME, store.uiState.value.activeSection)
@@ -297,8 +311,7 @@ class ReimaginedTvTest {
             }
         }
         compose.waitForIdle()
-        compose.onNode(hasContentDescription("Light")).assertDoesNotExist()
-        compose.onNode(hasContentDescription("Dark")).assertDoesNotExist()
+        compose.onNode(hasContentDescription("Theme Mode")).assertDoesNotExist()
         compose.onNode(hasContentDescription("Sam · Kids")).assertIsDisplayed()
     }
 }

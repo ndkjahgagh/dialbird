@@ -21,6 +21,7 @@ internal class ChannelNumberInput(
         private set
     private var consumeRelease = false
     private var overflow by mutableStateOf(false)
+    val isOverflow get() = overflow
     val active get() = digits.isNotEmpty() || overflow
     val display: String @Composable get() = if (overflow) stringResource(Res.string.channel_digits_overflow) else digits
 

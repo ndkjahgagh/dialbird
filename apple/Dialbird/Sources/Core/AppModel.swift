@@ -164,7 +164,7 @@ final class AppModel {
         let syncBridge = AppleUserSyncBridge()
         self.userSyncBridge = syncBridge
 
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.1"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.2"
         #if os(tvOS)
         let dbBaseDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory

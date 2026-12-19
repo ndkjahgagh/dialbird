@@ -62,6 +62,7 @@ data class SavedRecordingPlaybackState(
     val currentPositionMs: Long = 0L,
     val durationMs: Long = 0L,
     val partDurationsMs: List<Long> = emptyList(),
+    val playWhenReady: Boolean = isPlaying,
 )
 
 interface PlatformSavedRecordingPlayer {
@@ -129,19 +130,19 @@ class NoopSavedRecordingPlayer : PlatformSavedRecordingPlayer {
     }
 
     override fun prepareAndPlay() {
-        _state.value = _state.value.copy(isPlaying = true, isBuffering = false)
+        _state.value = _state.value.copy(isPlaying = true, playWhenReady = true, isBuffering = false)
     }
 
     override fun play() {
-        _state.value = _state.value.copy(isPlaying = true)
+        _state.value = _state.value.copy(isPlaying = true, playWhenReady = true)
     }
 
     override fun pause() {
-        _state.value = _state.value.copy(isPlaying = false)
+        _state.value = _state.value.copy(isPlaying = false, playWhenReady = false)
     }
 
     override fun setPlayWhenReady(playWhenReady: Boolean) {
-        _state.value = _state.value.copy(isPlaying = playWhenReady)
+        _state.value = _state.value.copy(isPlaying = playWhenReady, playWhenReady = playWhenReady)
     }
 
     override fun seekTo(partIndex: Int, positionMs: Long) {
