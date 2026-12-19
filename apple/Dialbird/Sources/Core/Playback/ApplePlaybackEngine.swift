@@ -119,15 +119,15 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         if let audioRouteChangeObserver {
             NotificationCenter.default.removeObserver(audioRouteChangeObserver)
         }
-        teardownAllHandles(syncMain: false)
+        teardownAllHandles(syncMain: false, clearKotlinState: false)
     }
 
     override func releaseAll() {
         super.releaseAll()
-        teardownAllHandles(syncMain: false)
+        teardownAllHandles(syncMain: false, clearKotlinState: true)
     }
 
-    private func teardownAllHandles(syncMain: Bool) {
+    private func teardownAllHandles(syncMain: Bool, clearKotlinState: Bool) {
         handlesLock.lock()
         let remaining = Array(handles.values)
         handles.removeAll()
@@ -136,7 +136,9 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         for handle in remaining {
             handle.teardown(syncMain: syncMain)
             handle.clearDisplayCriteriaAfrIfNeeded()
-            removeSlotState(slotId: handle.slotId)
+            if clearKotlinState {
+                removeSlotState(slotId: handle.cachedSlotId)
+            }
         }
 
         telemetryLock.lock()
@@ -525,6 +527,9 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         case mpv
     }
 
+    /// Pure Swift mirror of Kotlin's `super.slotId` so `deinit`/`teardown` never dereference Kotlin
+    /// properties after `releaseAsAssociatedObject` clears the Kotlin backref (avoids SIGSEGV at 0x8).
+    let cachedSlotId: Int32
     weak var engine: ApplePlaybackEngine?
     let stateLock = NSLock()
 
@@ -677,6 +682,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     }
 
     init(slotId: Int32, engine: ApplePlaybackEngine) {
+        self.cachedSlotId = slotId
         self.engine = engine
         super.init(slotId: slotId)
     }
@@ -1847,7 +1853,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
 
         AppleOriginBoundAuthProxy.shared.revokeRoute(routeToRevoke)
         subRoutesToRevoke.forEach { AppleOriginBoundAuthProxy.shared.revokeRoute($0) }
-        engine?.clearFormatTelemetry(slotId: slotId)
+        engine?.clearFormatTelemetry(slotId: cachedSlotId)
 
         // All AVPlayer, KVO, NotificationCenter, PiP, and UIView/CALayer teardown is confined
         // to the Main Thread using detached local references (never depending on `[weak self]`,

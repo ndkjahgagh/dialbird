@@ -788,7 +788,7 @@ extension ApplePlayerSlotHandle {
 
     func clearDisplayCriteriaAfrIfNeeded() {
         #if os(tvOS)
-        guard slotId == 0 else { return }
+        guard cachedSlotId == 0 else { return }
         stateLock.lock()
         lastAppliedAfrKey = nil
         stateLock.unlock()
