@@ -1510,7 +1510,7 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
-    func settingsCard<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+    func settingsCard<Content: View>(_ title: String, @ViewBuilder content: @escaping () -> Content) -> some View {
         DialbirdSurfaceCard(padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 Text(title)
