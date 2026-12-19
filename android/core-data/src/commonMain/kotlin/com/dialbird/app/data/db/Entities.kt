@@ -219,7 +219,6 @@ data class ChannelFtsEntity(
 @Entity(
     tableName = "epg_programs",
     indices = [
-        Index(value = ["sourceId"]),
         Index(value = ["endEpochSec", "startEpochSec"]),
         Index(value = ["tvgIdLower", "startEpochSec", "endEpochSec"]),
         Index(value = ["sourceId", "feedKey", "startEpochSec", "endEpochSec"]),
@@ -244,6 +243,14 @@ data class EpgProgramEntity(
     @ColumnInfo(defaultValue = "0") val feedKey: Long = 0L,
     /** Sanitized XMLTV `catchup-id` persisted with the row so replays survive restarts and HTTP 304 (M02). */
     @ColumnInfo(defaultValue = "") val catchupId: String = "",
+    /** Sanitized XMLTV `<rating>` value (e.g. `TV-PG`, `PG-13`, `MPAA:R`). */
+    @ColumnInfo(defaultValue = "") val contentRating: String = "",
+    /** True when XMLTV included `<previously-shown/>` (enables New-only Auto-DVR rerun dedup). */
+    @ColumnInfo(defaultValue = "0") val isPreviouslyShown: Boolean = false,
+    /** True when XMLTV included `<premiere>`. */
+    @ColumnInfo(defaultValue = "0") val isPremiere: Boolean = false,
+    /** Sanitized XMLTV `<date>` original air date/year (e.g. `2026` or `20261218`). */
+    @ColumnInfo(defaultValue = "") val originalAirDate: String = "",
 ) {
     @field:Ignore
     private var displayOffsetSeconds = 0L
@@ -267,6 +274,10 @@ data class EpgProgramEntity(
             isSpecificMatchup == other.isSpecificMatchup &&
             feedKey == other.feedKey &&
             catchupId == other.catchupId &&
+            contentRating == other.contentRating &&
+            isPreviouslyShown == other.isPreviouslyShown &&
+            isPremiere == other.isPremiere &&
+            originalAirDate == other.originalAirDate &&
             sourceId == other.sourceId &&
             tvgIdLower == other.tvgIdLower &&
             title == other.title &&
@@ -364,6 +375,10 @@ data class EpgProgramStagingEntity(
     val isSpecificMatchup: Boolean = false,
     @ColumnInfo(defaultValue = "0") val feedKey: Long = 0L,
     @ColumnInfo(defaultValue = "") val catchupId: String = "",
+    @ColumnInfo(defaultValue = "") val contentRating: String = "",
+    @ColumnInfo(defaultValue = "0") val isPreviouslyShown: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val isPremiere: Boolean = false,
+    @ColumnInfo(defaultValue = "") val originalAirDate: String = "",
 )
 
 fun EpgProgramEntity.toStaging(
@@ -385,6 +400,10 @@ fun EpgProgramEntity.toStaging(
     isSpecificMatchup = isSpecificMatchup,
     feedKey = feedKeyOverride,
     catchupId = catchupId,
+    contentRating = contentRating,
+    isPreviouslyShown = isPreviouslyShown,
+    isPremiere = isPremiere,
+    originalAirDate = originalAirDate,
 )
 
 @Entity(
@@ -465,6 +484,8 @@ data class ChannelPrefEntity(
     val backupChannelId: String? = null,
     @ColumnInfo(defaultValue = "'AUTO'") val preferredEngine: String = "AUTO",
     @ColumnInfo(defaultValue = "100") val audioGainPercent: Int = 100,
+    /** Ordered up-to-3-slot backup chain JSON array (allows hidden/standby alternates). */
+    @ColumnInfo(defaultValue = "'[]'") val backupChannelIdsJson: String = "[]",
 ) {
     fun isDefault(): Boolean =
         !hidden &&
@@ -478,11 +499,31 @@ data class ChannelPrefEntity(
             customGroup == null &&
             backupChannelId == null &&
             preferredEngine == "AUTO" &&
-            audioGainPercent == 100
+            audioGainPercent == 100 &&
+            (backupChannelIdsJson.isBlank() || backupChannelIdsJson == "[]")
+
+    /** Returns ordered unique backup channel IDs (max 3), excluding self, merging legacy [backupChannelId]. */
+    fun effectiveBackupChannelIds(): List<String> {
+        val out = LinkedHashSet<String>(MAX_BACKUP_SLOTS)
+        backupChannelId?.trim()?.takeIf { it.isNotEmpty() && it != channelId }?.let(out::add)
+        val raw = backupChannelIdsJson.trim()
+        if (raw.startsWith("[") && raw.endsWith("]") && raw.length > 2) {
+            runCatching {
+                kotlinx.serialization.json.Json.decodeFromString<List<String>>(raw)
+            }.getOrDefault(emptyList()).forEach { id ->
+                val clean = id.trim()
+                if (clean.isNotEmpty() && clean != channelId && out.size < MAX_BACKUP_SLOTS) {
+                    out.add(clean)
+                }
+            }
+        }
+        return out.take(MAX_BACKUP_SLOTS)
+    }
 
     companion object {
         const val MAX_CUSTOM_TITLE_LENGTH = 80
         const val MAX_CUSTOM_GROUP_LENGTH = 60
+        const val MAX_BACKUP_SLOTS = 3
     }
 }
 
@@ -568,6 +609,10 @@ data class VodDownloadEntity(
     @ColumnInfo(defaultValue = "'[]'") val markersJson: String = "[]",
     @ColumnInfo(defaultValue = "''") val plexServerMachineId: String = "",
     @ColumnInfo(defaultValue = "''") val plexUserUuid: String = "",
+    /** Local persisted poster/still artwork path beside the downloaded media file (cleaned atomically on delete). */
+    @ColumnInfo(defaultValue = "''") val localPosterPath: String = "",
+    /** Local persisted backdrop artwork path beside the downloaded media file (cleaned atomically on delete). */
+    @ColumnInfo(defaultValue = "''") val localBackdropPath: String = "",
 ) {
     companion object {
         const val STATUS_QUEUED = "QUEUED"
@@ -621,13 +666,21 @@ data class ExtraEpgSourceEntity(
 data class AutoDvrRuleEntity(
     @PrimaryKey val id: String,
     val label: String,
-    val ruleType: String, // "TEAM" | "KEYWORD" | "CHANNEL_SHOW"
+    val ruleType: String, // "TEAM" | "KEYWORD" | "CHANNEL_SHOW" | "RECURRING"
     val matchQuery: String,
     val channelId: String? = null,
     val prePaddingMinutes: Int = 2,
     val postPaddingMinutes: Int = 30,
     val enabled: Boolean = true,
     val createdAtEpochMs: Long = currentEpochMillis(),
+    /** When true, skip reruns flagged `<previously-shown/>` and prefer `<new/>`/`<premiere/>`. */
+    @ColumnInfo(defaultValue = "0") val newOnly: Boolean = false,
+    /** Recurring wall-clock schedule: `"" | "DAILY" | "WEEKDAYS" | "WEEKLY:<1..7>" | "MONTHLY:<1..31>"`. */
+    @ColumnInfo(defaultValue = "''") val recurrenceRule: String = "",
+    /** Local wall-clock start time in minutes since midnight (`0..1439`), or `-1` when unset. */
+    @ColumnInfo(defaultValue = "-1") val recurrenceStartMinutes: Int = -1,
+    /** Duration in minutes for recurring wall-clock captures (`0` when unset). */
+    @ColumnInfo(defaultValue = "0") val recurrenceDurationMinutes: Int = 0,
 )
 
 @Entity(

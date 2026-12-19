@@ -52,6 +52,10 @@ class EpgProgramEntityEqualityTest {
             isSpecificMatchup = false,
             feedKey = 42L,
             catchupId = "cu-1",
+            contentRating = "TV-PG",
+            isPreviouslyShown = false,
+            isPremiere = false,
+            originalAirDate = "20261218",
         )
         val base = rawBase.withDisplayOffsetSeconds(120L)
 
@@ -72,6 +76,10 @@ class EpgProgramEntityEqualityTest {
             "isSpecificMatchup" to rawBase.copy(isSpecificMatchup = true).withDisplayOffsetSeconds(120L),
             "feedKey" to base.copyPreservingDisplayOffset(feedKey = 99L),
             "catchupId" to rawBase.copy(catchupId = "cu-2").withDisplayOffsetSeconds(120L),
+            "contentRating" to rawBase.copy(contentRating = "TV-MA").withDisplayOffsetSeconds(120L),
+            "isPreviouslyShown" to rawBase.copy(isPreviouslyShown = true).withDisplayOffsetSeconds(120L),
+            "isPremiere" to rawBase.copy(isPremiere = true).withDisplayOffsetSeconds(120L),
+            "originalAirDate" to rawBase.copy(originalAirDate = "20250101").withDisplayOffsetSeconds(120L),
             "displayOffsetSeconds" to base.withDisplayOffsetSeconds(180L),
         )
         for ((fieldName, mutated) in variants) {

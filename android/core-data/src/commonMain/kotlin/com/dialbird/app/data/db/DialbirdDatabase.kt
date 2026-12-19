@@ -47,7 +47,7 @@ expect open class DialbirdDatabaseCompanionBase()
         PlexOfflineProgressOutboxEntity::class,
         PlexDownloadRuleEntity::class,
     ],
-    version = 15,
+    version = 16,
     exportSchema = true,
 )
 @ConstructedBy(DialbirdDatabaseConstructor::class)
@@ -380,6 +380,35 @@ abstract class DialbirdDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_15_16 = object : Migration(15, 16) {
+            override fun migrate(connection: SQLiteConnection) {
+                // XMLTV <rating>, <previously-shown>, <premiere>, <date> on live + staging EPG tables.
+                connection.execSQL("ALTER TABLE `epg_programs` ADD COLUMN `contentRating` TEXT NOT NULL DEFAULT ''")
+                connection.execSQL("ALTER TABLE `epg_programs` ADD COLUMN `isPreviouslyShown` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `epg_programs` ADD COLUMN `isPremiere` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `epg_programs` ADD COLUMN `originalAirDate` TEXT NOT NULL DEFAULT ''")
+                connection.execSQL("ALTER TABLE `epg_programs_staging` ADD COLUMN `contentRating` TEXT NOT NULL DEFAULT ''")
+                connection.execSQL("ALTER TABLE `epg_programs_staging` ADD COLUMN `isPreviouslyShown` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `epg_programs_staging` ADD COLUMN `isPremiere` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `epg_programs_staging` ADD COLUMN `originalAirDate` TEXT NOT NULL DEFAULT ''")
+                // Multi-slot backup chains (up to 3 slots) on channel_prefs.
+                connection.execSQL("ALTER TABLE `channel_prefs` ADD COLUMN `backupChannelIdsJson` TEXT NOT NULL DEFAULT '[]'")
+                // Local offline artwork paths on vod_downloads.
+                connection.execSQL("ALTER TABLE `vod_downloads` ADD COLUMN `localPosterPath` TEXT NOT NULL DEFAULT ''")
+                connection.execSQL("ALTER TABLE `vod_downloads` ADD COLUMN `localBackdropPath` TEXT NOT NULL DEFAULT ''")
+                // New-only + recurring wall-clock fields on auto_dvr_rules.
+                connection.execSQL("ALTER TABLE `auto_dvr_rules` ADD COLUMN `newOnly` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `auto_dvr_rules` ADD COLUMN `recurrenceRule` TEXT NOT NULL DEFAULT ''")
+                connection.execSQL("ALTER TABLE `auto_dvr_rules` ADD COLUMN `recurrenceStartMinutes` INTEGER NOT NULL DEFAULT -1")
+                connection.execSQL("ALTER TABLE `auto_dvr_rules` ADD COLUMN `recurrenceDurationMinutes` INTEGER NOT NULL DEFAULT 0")
+                // P136: Drop redundant sourceId-only index covered by (sourceId, feedKey, startEpochSec, endEpochSec).
+                connection.execSQL("DROP INDEX IF EXISTS `index_epg_programs_sourceId`")
+                // Clear EPG validators once so existing databases backfill new XMLTV metadata on next sync.
+                connection.execSQL("UPDATE `playlist_sources` SET `epgEtag` = '', `epgLastModified` = ''")
+                connection.execSQL("UPDATE `extra_epg_sources` SET `etag` = ''")
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             RECORDING_MIGRATION,
             SOURCE_CAPABILITIES,
@@ -395,6 +424,7 @@ abstract class DialbirdDatabase : RoomDatabase() {
             MIGRATION_12_13,
             MIGRATION_13_14,
             MIGRATION_14_15,
+            MIGRATION_15_16,
         )
 
         internal val CHANNELS_FTS_TRIGGER_NAMES = listOf(
@@ -624,7 +654,8 @@ suspend fun DialbirdDatabase.searchWinningProgramsLikeStreamed(
         val sql =
             "SELECT e.id, e.sourceId, e.tvgIdLower, e.startEpochSec, e.endEpochSec, e.title, " +
                 "e.subtitle, e.description, e.category, e.isLive, e.isNew, e.iconUrl, " +
-                "e.normBlob, e.isSpecificMatchup, e.feedKey, e.catchupId " +
+                "e.normBlob, e.isSpecificMatchup, e.feedKey, e.catchupId, " +
+                "e.contentRating, e.isPreviouslyShown, e.isPremiere, e.originalAirDate " +
                 "FROM epg_programs e INDEXED BY index_epg_programs_tvgIdLower_startEpochSec_endEpochSec " +
                 "WHERE e.tvgIdLower IN ($placeholders) AND e.endEpochSec >= ? AND +e.sourceId = ? " +
                 "AND (e.title LIKE ? ESCAPE '\\' OR e.subtitle LIKE ? ESCAPE '\\' OR e.description LIKE ? ESCAPE '\\')"
@@ -661,6 +692,10 @@ suspend fun DialbirdDatabase.searchWinningProgramsLikeStreamed(
                             isSpecificMatchup = stmt.getLong(13) != 0L,
                             feedKey = stmt.getLong(14),
                             catchupId = stmt.getText(15),
+                            contentRating = stmt.getText(16),
+                            isPreviouslyShown = stmt.getLong(17) != 0L,
+                            isPremiere = stmt.getLong(18) != 0L,
+                            originalAirDate = stmt.getText(19),
                         ),
                     )
                 }

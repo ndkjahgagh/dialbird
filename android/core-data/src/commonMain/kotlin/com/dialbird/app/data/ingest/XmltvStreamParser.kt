@@ -44,7 +44,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
     private val DATE_RE = Regex("""^(\d{12,14})(?:\s*([+-]\d{2}:?\d{2}|Z))?$""", RegexOption.IGNORE_CASE)
     private val ONSCREEN_SE_RE = Regex("""\bS\s*(\d{1,3})\s*E\s*(\d{1,4})\b""", RegexOption.IGNORE_CASE)
     private val ONSCREEN_X_RE = Regex("""\b(\d{1,3})\s*[xX]\s*(\d{1,4})\b""")
-    private val PROGRAMME_TEXT_TAGS = setOf("title", "sub-title", "desc", "category", "episode-num")
+    private val PROGRAMME_TEXT_TAGS = setOf("title", "sub-title", "desc", "category", "episode-num", "date", "value")
 
     fun programCatchupKey(sourceId: String, tvgIdLower: String, startEpochSec: Long): String =
         "$sourceId|${tvgIdLower.trim().lowercase()}|$startEpochSec"
@@ -202,6 +202,14 @@ object XmltvStreamParser : XmltvStreamParserBase() {
         private var curIconUrl = ""
         private var curIsLive = false
         private var curIsNew = false
+        private var curIsPreviouslyShown = false
+        private var curIsPremiere = false
+        private var curContentRating = ""
+        private var curRatingPriority = -1
+        private var inRatingTag = false
+        private var curRatingSystem = ""
+        private val curRatingValue = StringBuilder()
+        private val curDate = StringBuilder()
         private var curCatchupId = ""
         private var curEpisodeTag = ""
         private var curEpisodeTagPriority = -1
@@ -353,6 +361,14 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     curIconUrl = ""
                     curIsLive = false
                     curIsNew = false
+                    curIsPreviouslyShown = false
+                    curIsPremiere = false
+                    curContentRating = ""
+                    curRatingPriority = -1
+                    inRatingTag = false
+                    curRatingSystem = ""
+                    curRatingValue.setLength(0)
+                    curDate.setLength(0)
                     curCatchupId = StreamUrlResolver.sanitizeHeaderValue(attrCatchupId.orEmpty()).take(256)
                     curEpisodeTag = ""
                     curEpisodeTagPriority = -1
@@ -388,6 +404,26 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     }
                     "live" -> curIsLive = true
                     "new" -> curIsNew = true
+                    "previously-shown" -> curIsPreviouslyShown = true
+                    "premiere" -> curIsPremiere = true
+                    "date" -> {
+                        curDate.setLength(0)
+                        activeField = curDate
+                    }
+                    "rating" -> {
+                        inRatingTag = true
+                        curRatingSystem = attrSystem?.trim().orEmpty()
+                        curRatingValue.setLength(0)
+                        activeField = null
+                    }
+                    "value" -> {
+                        if (inRatingTag) {
+                            curRatingValue.setLength(0)
+                            activeField = curRatingValue
+                        } else {
+                            activeField = null
+                        }
+                    }
                     else -> activeField = null
                 }
             }
@@ -448,6 +484,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                             val cat = SmartChannelMapper.sanitizeMetadataField(curCategory.toString()).take(128)
                             val normBlob = SmartChannelMapper.normalizeSearchBlob("$title $sub $desc")
                             val isMatchup = IngestRegexes.MATCHUP_HINT_RE.containsMatchIn("$title $sub")
+                            val airDate = SmartChannelMapper.sanitizeMetadataField(curDate.toString()).take(16)
                             val template = EpgProgramEntity(
                                 sourceId = sourceId,
                                 tvgIdLower = curTargetTvgIds.firstOrNull().orEmpty(),
@@ -463,6 +500,10 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                                 normBlob = normBlob,
                                 isSpecificMatchup = isMatchup,
                                 catchupId = UrlSecurityPolicy.sanitizeHeaderValue(curCatchupId).take(256),
+                                contentRating = curContentRating,
+                                isPreviouslyShown = curIsPreviouslyShown,
+                                isPremiere = curIsPremiere,
+                                originalAirDate = airDate,
                             )
                             if (curTargetTvgIds.isNotEmpty()) {
                                 queueProgramme(template, curTargetTvgIds, curCatchupId)
@@ -484,6 +525,36 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     curEpisodeTagPriority = -1
                     curEpisodeSystem = ""
                     curEpisodeRaw.setLength(0)
+                    curIsPreviouslyShown = false
+                    curIsPremiere = false
+                    curContentRating = ""
+                    curRatingPriority = -1
+                    inRatingTag = false
+                    curRatingSystem = ""
+                    curRatingValue.setLength(0)
+                    curDate.setLength(0)
+                    activeField = null
+                    activeTag = ""
+                    return
+                }
+                if (tagLower == "rating" && inRatingTag) {
+                    val rawVal = SmartChannelMapper.sanitizeMetadataField(curRatingValue.toString()).take(32)
+                    if (rawVal.isNotEmpty()) {
+                        val sysLower = curRatingSystem.lowercase()
+                        val prio = when {
+                            "vchip" in sysLower || "usa" in sysLower || "us" == sysLower -> 3
+                            "mpaa" in sysLower -> 2
+                            "bbfc" in sysLower || "fsk" in sysLower || "cbbfc" in sysLower -> 1
+                            else -> 0
+                        }
+                        if (prio >= curRatingPriority) {
+                            curContentRating = rawVal
+                            curRatingPriority = prio
+                        }
+                    }
+                    inRatingTag = false
+                    curRatingSystem = ""
+                    curRatingValue.setLength(0)
                     activeField = null
                     activeTag = ""
                     return
@@ -1070,5 +1141,5 @@ class PendingProgrammeBuffer(
 
     private fun weight(p: EpgProgramEntity): Int =
         p.title.length + p.subtitle.length + p.description.length + p.category.length +
-            p.iconUrl.length + p.normBlob.length
+            p.iconUrl.length + p.normBlob.length + p.contentRating.length + p.originalAirDate.length
 }

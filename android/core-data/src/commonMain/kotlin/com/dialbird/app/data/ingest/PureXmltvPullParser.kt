@@ -568,7 +568,8 @@ internal class PureXmltvPullParser(
             throw okio.IOException("Malformed or truncated XMLTV start tag <$tagLower>")
         }
 
-        val trackAttrs = tagLower == "channel" || tagLower == "programme" || tagLower == "icon" || tagLower == "episode-num"
+        val trackAttrs = tagLower == "channel" || tagLower == "programme" || tagLower == "icon" ||
+            tagLower == "episode-num" || tagLower == "rating"
         var attrId: String? = null
         var attrChannel: String? = null
         var attrStart: String? = null
@@ -619,7 +620,7 @@ internal class PureXmltvPullParser(
                     "channel" -> attrName == "id"
                     "programme" -> attrName == "channel" || attrName == "start" || attrName == "stop" || attrName == "catchup-id"
                     "icon" -> attrName == "src"
-                    "episode-num" -> attrName == "system"
+                    "episode-num", "rating" -> attrName == "system"
                     else -> false
                 }
                 if (attrValSb.length > ATTR_SB_SHRINK_THRESHOLD) {

@@ -8,16 +8,26 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.sports.GameEventItem
+import kotlinx.datetime.DateTimeUnit
+import kotlinx.datetime.Instant
+import kotlinx.datetime.LocalDateTime
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.isoDayNumber
+import kotlinx.datetime.plus
+import kotlinx.datetime.toInstant
+import kotlinx.datetime.toLocalDateTime
 import kotlin.math.abs
 
 object AutoDvrRuleTypes {
     const val TEAM = "TEAM"
     const val KEYWORD = "KEYWORD"
     const val CHANNEL_SHOW = "CHANNEL_SHOW"
+    const val RECURRING = "RECURRING"
 
     fun normalize(raw: String): String = when (raw.trim().uppercase()) {
         TEAM -> TEAM
         CHANNEL_SHOW -> CHANNEL_SHOW
+        RECURRING -> RECURRING
         else -> KEYWORD
     }
 }
@@ -456,6 +466,7 @@ object AutoDvrRuleEvaluator {
 
                     // 1. Match EPG programs against title + subtitle ONLY (not description) to prevent false team triggers (P1-DVR-01).
                     for (prog in validPrograms) {
+                        if (rule.newOnly && prog.isPreviouslyShown) continue
                         val haystack = buildString {
                             append(prog.title)
                             if (prog.subtitle.isNotBlank()) append(' ').append(prog.subtitle)
@@ -518,6 +529,7 @@ object AutoDvrRuleEvaluator {
 
                 AutoDvrRuleTypes.KEYWORD -> {
                     for (prog in validPrograms) {
+                        if (rule.newOnly && prog.isPreviouslyShown) continue
                         val matches = prog.title.contains(query, ignoreCase = true) ||
                             prog.subtitle.contains(query, ignoreCase = true) ||
                             prog.description.contains(query, ignoreCase = true)
@@ -547,7 +559,8 @@ object AutoDvrRuleEvaluator {
 
                     val winningSource = winningSourceByChannelId[targetCh.channelId]
                     val matchingProgs = validPrograms.filter { prog ->
-                        prog.tvgIdLower.equals(targetTvg, ignoreCase = true) &&
+                        !(rule.newOnly && prog.isPreviouslyShown) &&
+                            prog.tvgIdLower.equals(targetTvg, ignoreCase = true) &&
                             (winningSource == null || prog.sourceId == winningSource) &&
                             (prog.title.contains(query, ignoreCase = true) || prog.subtitle.contains(query, ignoreCase = true))
                     }
@@ -570,6 +583,36 @@ object AutoDvrRuleEvaluator {
                                 postPaddingMinutes = postPad,
                             )
                         )
+                    }
+                }
+
+                AutoDvrRuleTypes.RECURRING -> {
+                    val targetChId = rule.channelId?.trim().orEmpty()
+                    if (targetChId.isNotEmpty() && rule.recurrenceRule.isNotBlank() &&
+                        rule.recurrenceStartMinutes in 0..1439 && rule.recurrenceDurationMinutes in 1..480
+                    ) {
+                        val targetCh = channelById[targetChId]
+                        if (targetCh != null) {
+                            val occurrences = expandRecurringOccurrencesUtc(
+                                rule = rule,
+                                nowSec = nowSec,
+                                horizonDays = 7,
+                                maxOccurrences = maxPerRule.coerceIn(1, 7),
+                            )
+                            for ((occStart, occEnd) in occurrences) {
+                                ruleCandidates.add(
+                                    AutoDvrProgramCandidate(
+                                        rule = rule,
+                                        channel = targetCh,
+                                        title = rule.label.ifBlank { rule.matchQuery.ifBlank { targetCh.title } },
+                                        startEpochSec = occStart,
+                                        endEpochSec = occEnd,
+                                        prePaddingMinutes = prePad,
+                                        postPaddingMinutes = postPad,
+                                    )
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -968,5 +1011,51 @@ object AutoDvrRuleEvaluator {
             scheduledCount = scheduled,
             skippedCount = skipped,
         )
+    }
+
+    /**
+     * Expands a recurring wall-clock rule (`DAILY`, `WEEKDAYS`, `WEEKLY:<1..7>`, `MONTHLY:<1..31>`)
+     * into upcoming `[startEpochSec, endEpochSec)` pairs in [timeZone] without cutting off active captures.
+     */
+    fun expandRecurringOccurrencesUtc(
+        rule: AutoDvrRuleEntity,
+        nowSec: Long,
+        horizonDays: Int = 7,
+        maxOccurrences: Int = 5,
+        timeZone: TimeZone = TimeZone.currentSystemDefault(),
+    ): List<Pair<Long, Long>> {
+        val raw = rule.recurrenceRule.trim().uppercase()
+        val startMin = rule.recurrenceStartMinutes
+        val durMin = rule.recurrenceDurationMinutes
+        if (raw.isEmpty() || startMin !in 0..1439 || durMin !in 1..480) return emptyList()
+        val hour = startMin / 60
+        val minute = startMin % 60
+        val today = Instant.fromEpochSeconds(nowSec).toLocalDateTime(timeZone).date
+        val out = ArrayList<Pair<Long, Long>>(maxOccurrences)
+        for (offset in 0..horizonDays.coerceIn(0, 31)) {
+            if (out.size >= maxOccurrences) break
+            val day = today.plus(offset, DateTimeUnit.DAY)
+            val matches = when {
+                raw == "DAILY" -> true
+                raw == "WEEKDAYS" -> day.dayOfWeek.isoDayNumber in 1..5
+                raw.startsWith("WEEKLY:") -> {
+                    val targetIso = raw.removePrefix("WEEKLY:").toIntOrNull()
+                    targetIso != null && day.dayOfWeek.isoDayNumber == targetIso
+                }
+                raw.startsWith("MONTHLY:") -> {
+                    val targetDom = raw.removePrefix("MONTHLY:").toIntOrNull()
+                    targetDom != null && day.dayOfMonth == targetDom
+                }
+                else -> false
+            }
+            if (!matches) continue
+            val startInstant = LocalDateTime(day.year, day.monthNumber, day.dayOfMonth, hour, minute, 0, 0).toInstant(timeZone)
+            val startSec = startInstant.epochSeconds
+            val endSec = startSec + durMin * 60L
+            if (endSec > nowSec + MIN_FUTURE_END_LEAD_SEC) {
+                out.add(startSec to endSec)
+            }
+        }
+        return out
     }
 }

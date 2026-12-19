@@ -590,7 +590,8 @@ interface EpgProgramDao {
     @Query(
         "SELECT e.id, e.sourceId, e.tvgIdLower, e.startEpochSec, e.endEpochSec, e.title, e.subtitle, " +
             "'' AS description, e.category, e.isLive, e.isNew, '' AS iconUrl, '' AS normBlob, " +
-            "e.isSpecificMatchup, e.feedKey, e.catchupId " +
+            "e.isSpecificMatchup, e.feedKey, e.catchupId, " +
+            "e.contentRating, e.isPreviouslyShown, e.isPremiere, '' AS originalAirDate " +
             "FROM epg_programs e " +
             "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
             "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
@@ -629,7 +630,8 @@ interface EpgProgramDao {
     @Query(
         "SELECT e.id, e.sourceId, e.tvgIdLower, e.startEpochSec, e.endEpochSec, e.title, e.subtitle, " +
             "'' AS description, e.category, e.isLive, e.isNew, '' AS iconUrl, e.normBlob, " +
-            "e.isSpecificMatchup, e.feedKey, e.catchupId " +
+            "e.isSpecificMatchup, e.feedKey, e.catchupId, " +
+            "e.contentRating, e.isPreviouslyShown, e.isPremiere, '' AS originalAirDate " +
             "FROM epg_programs e " +
             "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
             "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
@@ -1161,10 +1163,12 @@ interface EpgProgramDao {
     @Query(
         "INSERT INTO epg_programs (" +
             "sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
-            "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey, catchupId" +
+            "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey, catchupId, " +
+            "contentRating, isPreviouslyShown, isPremiere, originalAirDate" +
             ") SELECT " +
             ":liveSourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
-            "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey, catchupId " +
+            "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey, catchupId, " +
+            "contentRating, isPreviouslyShown, isPremiere, originalAirDate " +
             "FROM epg_programs_staging WHERE sourceId = :stagingSourceId"
     )
     suspend fun copyStagingProgramsToLive(stagingSourceId: String, liveSourceId: String)
@@ -1934,7 +1938,9 @@ interface AutoDvrRuleDao {
 
     @Query(
         "UPDATE auto_dvr_rules SET label = :label, ruleType = :ruleType, matchQuery = :matchQuery, " +
-            "channelId = :channelId, prePaddingMinutes = :prePaddingMinutes, postPaddingMinutes = :postPaddingMinutes " +
+            "channelId = :channelId, prePaddingMinutes = :prePaddingMinutes, postPaddingMinutes = :postPaddingMinutes, " +
+            "newOnly = :newOnly, recurrenceRule = :recurrenceRule, " +
+            "recurrenceStartMinutes = :recurrenceStartMinutes, recurrenceDurationMinutes = :recurrenceDurationMinutes " +
             "WHERE id = :id"
     )
     suspend fun updateRule(
@@ -1945,6 +1951,10 @@ interface AutoDvrRuleDao {
         channelId: String?,
         prePaddingMinutes: Int,
         postPaddingMinutes: Int,
+        newOnly: Boolean = false,
+        recurrenceRule: String = "",
+        recurrenceStartMinutes: Int = -1,
+        recurrenceDurationMinutes: Int = 0,
     ): Int
 
     @Query("DELETE FROM auto_dvr_rules WHERE id = :id")
