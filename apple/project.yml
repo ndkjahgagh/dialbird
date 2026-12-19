@@ -109,6 +109,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: DialbirdTests
+        GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Dialbird.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Dialbird"
         BUNDLE_LOADER: "$(TEST_HOST)"
     dependencies:
@@ -124,6 +125,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: DialbirdTVTests
+        GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Dialbird.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Dialbird"
         BUNDLE_LOADER: "$(TEST_HOST)"
     dependencies:
