@@ -907,7 +907,11 @@ class WaveP32A2CoreVmTest {
             )
             store.catalogProjection.reloadCatalogFromDb(force = true)
             withTimeout(5_000L) {
-                while (store.uiState.value.visibleChannels.isEmpty() || store.uiState.value.sources.isEmpty()) {
+                while (
+                    store.uiState.value.visibleChannels.isEmpty() ||
+                    store.uiState.value.sources.isEmpty() ||
+                    store.uiState.value.isProfileSelectionRequired
+                ) {
                     delay(15L)
                 }
             }
@@ -918,7 +922,14 @@ class WaveP32A2CoreVmTest {
                     showOnboardingOverlay = false,
                 )
             }
-            assertTrue("Catch-up archive must be eligible before save", store.canSaveCatchup(ch, prog))
+            val stDiag = store.uiState.value
+            assertTrue(
+                "Catch-up archive must be eligible before save " +
+                    "(showOnDemand=${stDiag.showOnDemandTab}, restricted=${stDiag.isMutationRestricted}, " +
+                    "profileReq=${stDiag.isProfileSelectionRequired}, profile=${stDiag.activeProfile.id}, " +
+                    "sources=${stDiag.sources.size}, channels=${stDiag.visibleChannels.size})",
+                store.canSaveCatchup(ch, prog),
+            )
 
             // Occupy the single provider connection with an active viewer
             val quota = ProviderQuota.forSource(src.id, listOf(src), emptyMap())

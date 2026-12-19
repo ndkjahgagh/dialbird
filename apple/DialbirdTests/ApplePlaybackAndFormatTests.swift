@@ -124,7 +124,7 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             engineConfig: cfg,
             aspectMode: .fit
         )
-        engine.initOrUpdateSlotOpening(slotId: 0, config: slotCfg, streamUrl: "https://cdn.example.com/live/1.ts")
+        engine.beginOrUpdateSlotOpening(slotId: 0, config: slotCfg, streamUrl: "https://cdn.example.com/live/1.ts")
         engine.updateSlotEngineBackend(slotId: 0, backendName: "libmpv")
         XCTAssertEqual(engine.slotState(slotId: 0)?.audioGainPercent, 160)
         XCTAssertEqual(engine.slotState(slotId: 0)?.activeEngineBackend, "libmpv")
@@ -934,7 +934,8 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             customGroup: "Sports",
             backupChannelId: nil,
             preferredEngine: "AUTO",
-            audioGainPercent: 100
+            audioGainPercent: 100,
+            backupChannelIdsJson: "[]"
         )
         XCTAssertTrue(
             LiveGuideView.isChannelEligibleForGuideFilters(

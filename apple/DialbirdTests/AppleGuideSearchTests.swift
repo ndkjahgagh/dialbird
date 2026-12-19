@@ -104,7 +104,8 @@ final class AppleGuideSearchTests: XCTestCase {
                 id: 1, sourceId: channel.sourceId, tvgIdLower: channel.tvgIdLower, startEpochSec: 10,
                 endEpochSec: 20, title: "News at ten", subtitle: "", description: "", category: "",
                 isLive: true, isNew: false, iconUrl: "", normBlob: "", isSpecificMatchup: false,
-                feedKey: 0, catchupId: ""
+                feedKey: 0, catchupId: "",
+                contentRating: "", isPreviouslyShown: false, isPremiere: false, originalAirDate: ""
             )
         )
     }
