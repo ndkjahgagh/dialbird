@@ -36,6 +36,33 @@ internal object MpvTrackController {
         val proxySessionUrl: String?,
     )
 
+    internal fun displayLanguageName(rawCode: String): String {
+        val code = rawCode.trim().lowercase(Locale.ROOT)
+        if (code.isEmpty() || code == "und" || code == "unk") return ""
+        val iso2 = ISO_639_2B_TO_1[code] ?: code
+        val locale = Locale.forLanguageTag(iso2)
+        val display = locale.getDisplayLanguage(Locale.getDefault()).trim()
+        return if (display.isNotEmpty() && !display.equals(iso2, ignoreCase = true)) {
+            display.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString() }
+        } else {
+            code.uppercase(Locale.ROOT)
+        }
+    }
+
+    private val ISO_639_2B_TO_1 = mapOf(
+        "eng" to "en", "spa" to "es", "fra" to "fr", "fre" to "fr", "deu" to "de", "ger" to "de",
+        "ita" to "it", "por" to "pt", "nld" to "nl", "dut" to "nl", "pol" to "pl", "tur" to "tr",
+        "swe" to "sv", "ell" to "el", "gre" to "el", "ukr" to "uk", "rus" to "ru", "jpn" to "ja",
+        "kor" to "ko", "zho" to "zh", "chi" to "zh", "ara" to "ar", "hin" to "hi", "ces" to "cs",
+        "cze" to "cs", "ron" to "ro", "rum" to "ro", "slk" to "sk", "slo" to "sk", "cym" to "cy",
+        "wel" to "cy", "isl" to "is", "ice" to "is", "nor" to "no", "dan" to "da", "fin" to "fi",
+        "heb" to "he", "hun" to "hu", "vie" to "vi", "tha" to "th", "ind" to "id", "msa" to "ms",
+        "may" to "ms", "fas" to "fa", "per" to "fa", "cat" to "ca", "hrv" to "hr", "srp" to "sr",
+        "bul" to "bg", "lit" to "lt", "lav" to "lv", "est" to "et", "slv" to "sl", "mkd" to "mk",
+        "mac" to "mk", "sqi" to "sq", "alb" to "sq", "kat" to "ka", "geo" to "ka", "hye" to "hy",
+        "arm" to "hy", "eus" to "eu", "baq" to "eu", "glg" to "gl",
+    )
+
     fun parseTrackList(
         arr: JsonArray,
         activeSubtitles: List<ExternalSubtitleConfig>,
@@ -52,9 +79,10 @@ internal object MpvTrackController {
             val codec = obj["codec"]?.jsonPrimitive?.content.orEmpty()
             val ch = obj["demux-channel-count"]?.jsonPrimitive?.intOrNull ?: 0
             val isDefault = obj["default"]?.jsonPrimitive?.booleanOrNull ?: false
+            val langLabel = displayLanguageName(lang)
             val label = listOfNotNull(
                 title.takeIf { it.isNotBlank() },
-                lang.takeIf { it.isNotBlank() }?.uppercase(Locale.ROOT),
+                langLabel.takeIf { it.isNotBlank() },
                 codec.takeIf { it.isNotBlank() }?.uppercase(Locale.ROOT),
             ).joinToString(" · ").ifBlank { "Track $id" }
             when (type) {

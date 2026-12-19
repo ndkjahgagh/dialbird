@@ -230,6 +230,23 @@ object ParentalGate {
     }
 
     /**
+     * EPG programme rating check for Live TV & Auto-DVR. When [contentRating] is blank, defaults to
+     * fail-open unless [failClosedUnrated] is true so feeds omitting XMLTV `<rating>` remain usable.
+     */
+    fun allowsEpgProgramRating(
+        contentRating: String?,
+        rules: ParentRules,
+        failClosedUnrated: Boolean = false,
+    ): Boolean {
+        if (!rules.restricted) return true
+        val raw = contentRating?.trim().orEmpty()
+        if (raw.isEmpty()) {
+            return if (failClosedUnrated) allowsRating(raw, rules) else true
+        }
+        return allowsRating(raw, rules)
+    }
+
+    /**
      * Category gate plus (when [contentRating] is passed) the item rating ceiling. Omitting
      * [contentRating] performs a category-only check; passing null/blank for an item fails closed
      * under a restricted ceiling.

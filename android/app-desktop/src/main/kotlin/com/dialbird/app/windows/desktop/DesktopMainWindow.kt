@@ -170,7 +170,10 @@ internal object DesktopMainWindowPolicies {
 }
 
 @Composable
-internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppServices) {
+internal fun ApplicationScope.DesktopApplicationHost(
+    services: DesktopAppServices,
+    startFullscreen: Boolean = false,
+) {
     val store = services.store
     val prefs = services.prefs
     val appScope = services.appScope
@@ -209,6 +212,11 @@ internal fun ApplicationScope.DesktopApplicationHost(services: DesktopAppService
             windowState = windowState,
             initialPrePlacement = if (savedBounds.maximized) WindowPlacement.Maximized else WindowPlacement.Floating,
         )
+    }
+    LaunchedEffect(startFullscreen) {
+        if (startFullscreen && !services.startMinimized && !fullscreenState.isFullscreen) {
+            fullscreenState.enterFullscreen()
+        }
     }
     var primaryWindow by remember { mutableStateOf<Window?>(null) }
     val uiState by store.uiState.collectAsState()

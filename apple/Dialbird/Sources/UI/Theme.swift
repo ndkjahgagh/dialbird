@@ -693,3 +693,10 @@ struct QualityTagBadge: View {
             )
     }
 }
+
+extension View {
+    /// Respects system Reduce Motion preference (`accessibilityReduceMotion`) for Dialbird UI transitions.
+    func dialbirdMotionAnimation<V: Equatable>(_ animation: Animation?, value: V, reduceMotion: Bool) -> some View {
+        self.animation(reduceMotion ? nil : animation, value: value)
+    }
+}

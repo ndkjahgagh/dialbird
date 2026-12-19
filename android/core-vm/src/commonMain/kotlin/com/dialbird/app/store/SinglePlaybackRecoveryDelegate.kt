@@ -1609,8 +1609,9 @@ internal class SinglePlaybackRecoveryDelegate(
     private fun findNextPeer(current: ChannelEntity): ChannelEntity? {
         val state = store.uiStateHolder.value
         val projected = store.catalogProjection.enabledChannelsById[current.channelId] ?: current
-        val explicitBackupId = state.channelPrefs[current.channelId]?.backupChannelId?.trim().orEmpty()
-        if (explicitBackupId.isNotEmpty() && explicitBackupId !in playback.singleSessionTriedChannelIds) {
+        val explicitBackupIds = state.channelPrefs[current.channelId]?.effectiveBackupChannelIds().orEmpty()
+        for (explicitBackupId in explicitBackupIds) {
+            if (explicitBackupId in playback.singleSessionTriedChannelIds) continue
             val explicitMatch = (store.catalogProjection.rawEnabledChannelsById[explicitBackupId]
                 ?: state.allEnabledChannels.firstOrNull { it.channelId == explicitBackupId })
                 ?.takeIf { store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs) }

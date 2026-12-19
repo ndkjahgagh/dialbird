@@ -121,8 +121,9 @@ fun main(args: Array<String>) {
         paths = paths,
     ) ?: return
 
+    val startFullscreen = args.contains("--fullscreen")
     application(exitProcessOnExit = true) {
-        DesktopApplicationHost(services)
+        DesktopApplicationHost(services, startFullscreen = startFullscreen)
     }
 }
 
