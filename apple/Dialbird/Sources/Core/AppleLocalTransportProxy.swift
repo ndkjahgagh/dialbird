@@ -1311,7 +1311,7 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         let customAuthHeaderNames: Set<String>
     }
 
-    private struct PinnedSessionPoolKey: Hashable {
+    fileprivate struct PinnedSessionPoolKey: Hashable {
         let scheme: String
         let routeKey: ApplePinnedRouteCacheKey
     }
