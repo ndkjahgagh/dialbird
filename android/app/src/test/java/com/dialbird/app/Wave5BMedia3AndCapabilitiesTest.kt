@@ -869,6 +869,32 @@ class Wave5BMedia3AndCapabilitiesTest {
     }
 
     @Test
+    fun progressiveUhdStartupWaitExpiresOnlyTheExtraReserve() {
+        for ((profile, deadlineMs) in listOf(
+            LiveBufferProfile.NORMAL to 3_000L,
+            LiveBufferProfile.LARGE to 4_000L,
+            LiveBufferProfile.EXTRA_LARGE to 5_000L,
+        )) {
+            val policy = playbackPolicy(profile)
+            val floorUs = policy.bufferForPlaybackUs
+            val reserveUs = deadlineMs * 1_000L
+            fun tune(bufferedUs: Long, waitedMs: Long) =
+                policy.canStartPlayback(true, false, bufferedUs, C.TIME_UNSET, false, waitedMs)
+
+            assertTrue(tune(reserveUs, 100L))
+            assertFalse(tune(reserveUs - 1L, deadlineMs - 1L))
+            assertTrue(tune(floorUs, deadlineMs))
+            assertFalse(tune(floorUs - 1L, deadlineMs * 3L))
+            assertFalse(tune(0L, deadlineMs * 3L))
+            assertFalse(policy.canStartPlayback(false, false, floorUs - 1L, C.TIME_UNSET, false, deadlineMs))
+            assertFalse(policy.canStartPlayback(true, true, reserveUs, C.TIME_UNSET, false, deadlineMs))
+        }
+        val fast = playbackPolicy(LiveBufferProfile.FAST_ZAP)
+        assertTrue(fast.canStartPlayback(true, false, 400_000L, C.TIME_UNSET, false))
+        assertFalse(fast.canStartPlayback(true, false, 399_999L, C.TIME_UNSET, false, 9_000L))
+    }
+
+    @Test
     fun progressiveUhdRebufferWaitExpiresOnlyTheExtraReserve() {
         for ((profile, deadlineMs) in listOf(
             LiveBufferProfile.NORMAL to 4_500L,
@@ -888,22 +914,44 @@ class Wave5BMedia3AndCapabilitiesTest {
             assertFalse(resume(0L, deadlineMs * 3L))
             assertTrue(policy.canStartPlayback(true, true, 300_000L, C.TIME_UNSET, true, 1L))
             assertTrue(policy.canStartPlayback(false, true, floorUs, C.TIME_UNSET, false, 1L))
-            assertFalse(policy.canStartPlayback(true, false, 1_000_000L, C.TIME_UNSET, false, deadlineMs * 3L))
         }
     }
 
     @Test
+    fun progressiveUhdTuneRestartsOnVideoChangeAndNeverSpendsTheRecoveryWait() {
+        val wait = DynamicAdaptiveLoadControl.UhdReserveState()
+        val period = MediaSource.MediaPeriodId("live")
+        val first = Format.Builder().setId("a").setWidth(3840).setHeight(2160).build()
+        val second = first.buildUpon().setId("b").build()
+        fun elapsed(nowMs: Long, rebuffering: Boolean = false) =
+            wait.elapsedMs(nowMs, period, 0L, rebuffering, C.TIME_UNSET)
+
+        wait.selectedFormat = first
+        assertEquals(0L, elapsed(9_000L))
+        wait.selectedFormat = first
+        assertEquals(3_000L, elapsed(12_000L))
+        assertEquals(0L, elapsed(12_100L, rebuffering = true))
+        assertEquals(4_500L, elapsed(16_600L, rebuffering = true))
+        assertEquals(0L, elapsed(16_700L))
+        wait.selectedFormat = second
+        assertEquals(0L, elapsed(17_000L))
+        wait.selectedFormat = null
+        wait.selectedFormat = second
+        assertEquals(0L, elapsed(18_000L))
+    }
+
+    @Test
     fun progressiveUhdRebufferWaitRestartsOnResumeSeekAndNewEpisode() {
-        val wait = DynamicAdaptiveLoadControl.UhdRebufferWait()
+        val wait = DynamicAdaptiveLoadControl.UhdReserveState()
         val period = MediaSource.MediaPeriodId("first")
         // The first decision may arrive well after the player first entered buffering.
-        assertEquals(0L, wait.elapsedMs(9_000L, period, 120_000L, 1_000L))
-        assertEquals(4_500L, wait.elapsedMs(13_500L, MediaSource.MediaPeriodId("first"), 120_000L, 1_000L))
+        assertEquals(0L, wait.elapsedMs(9_000L, period, 120_000L, true, 1_000L))
+        assertEquals(4_500L, wait.elapsedMs(13_500L, MediaSource.MediaPeriodId("first"), 120_000L, true, 1_000L))
         wait.reset()
-        assertEquals(0L, wait.elapsedMs(14_000L, period, 120_000L, 1_000L))
-        assertEquals(0L, wait.elapsedMs(15_000L, period, 120_000L, 14_999L))
-        assertEquals(0L, wait.elapsedMs(16_000L, period, 200_000L, 14_999L))
-        assertEquals(0L, wait.elapsedMs(17_000L, MediaSource.MediaPeriodId("second"), 200_000L, 14_999L))
+        assertEquals(0L, wait.elapsedMs(14_000L, period, 120_000L, true, 1_000L))
+        assertEquals(0L, wait.elapsedMs(15_000L, period, 120_000L, true, 14_999L))
+        assertEquals(0L, wait.elapsedMs(16_000L, period, 200_000L, true, 14_999L))
+        assertEquals(0L, wait.elapsedMs(17_000L, MediaSource.MediaPeriodId("second"), 200_000L, true, 14_999L))
     }
 
     @Test

@@ -62,14 +62,14 @@ class DynamicAdaptiveLoadControl(
             bufferedPlayoutUs: Long,
             targetLiveOffsetUs: Long,
             allocatorFull: Boolean,
-            rebufferWaitMs: Long = 0L,
+            reserveWaitMs: Long = 0L,
         ): Boolean {
             var requiredUs = if (rebuffering) bufferForPlaybackAfterRebufferUs else bufferForPlaybackUs
             if (uhd && progressiveUhdStartUs > 0L) {
                 val reserveUs = progressiveUhdStartUs + if (rebuffering) 1_500_000L else 0L
-                // Under sustained undersupply, fetching the extra seconds can take much longer
-                // than playing them. Bound only the extra wait, keeping the profile's normal floor.
-                if (!rebuffering || rebufferWaitMs < reserveUs / 1_000L) {
+                // Give the stream one reserve's worth of wall time to fill it. At the
+                // deadline only the extra UHD wait expires, on both tune and recovery.
+                if (reserveWaitMs < reserveUs / 1_000L) {
                     requiredUs = maxOf(requiredUs, reserveUs)
                 }
             }
@@ -83,11 +83,21 @@ class DynamicAdaptiveLoadControl(
         }
     }
 
-    // Confined to the player's playback thread. The Media3 timestamp identifies the episode,
-    // but the wait starts at our first readiness decision, after the renderers are ready.
-    internal class UhdRebufferWait {
+    // The playback thread starts each wait at its first readiness decision. Time spent
+    // opening the stream or preparing renderers must not consume a healthy tune's reserve.
+    internal class UhdReserveState {
+        @Volatile
+        var selectedFormat: Format? = null
+            set(value) {
+                // Repeated callbacks for the same video (e.g. audio selection) must
+                // not keep pushing the deadline out.
+                if (field != value) reset()
+                field = value
+            }
+
         private var period: MediaSource.MediaPeriodId? = null
         private var positionUs = C.TIME_UNSET
+        private var recovering = false
         private var episodeMs = C.TIME_UNSET
         private var startedMs = C.TIME_UNSET
 
@@ -95,14 +105,17 @@ class DynamicAdaptiveLoadControl(
             nowMs: Long,
             mediaPeriodId: MediaSource.MediaPeriodId,
             playbackPositionUs: Long,
+            rebuffering: Boolean,
             lastRebufferRealtimeMs: Long,
         ): Long {
+            val episode = if (rebuffering) lastRebufferRealtimeMs else C.TIME_UNSET
             if (period != mediaPeriodId || positionUs != playbackPositionUs ||
-                episodeMs != lastRebufferRealtimeMs || nowMs < startedMs
+                recovering != rebuffering || episodeMs != episode || nowMs < startedMs
             ) {
                 period = mediaPeriodId
                 positionUs = playbackPositionUs
-                episodeMs = lastRebufferRealtimeMs
+                recovering = rebuffering
+                episodeMs = episode
                 startedMs = nowMs
             }
             return nowMs - startedMs
@@ -116,8 +129,7 @@ class DynamicAdaptiveLoadControl(
     private class PlayerLoadingState(
         @Volatile var isLoading: Boolean = false,
         @Volatile var selectedBitrateBps: Long = 0L,
-        @Volatile var selectedUhd: Boolean = false,
-        val rebufferWait: UhdRebufferWait = UhdRebufferWait(),
+        val uhdReserve: UhdReserveState = UhdReserveState(),
     )
 
     private val stateLock = Any()
@@ -186,11 +198,11 @@ class DynamicAdaptiveLoadControl(
         trackSelections: Array<out ExoTrackSelection?>,
     ) {
         val selectedTracks = ArrayList<Pair<Int, Long>>(trackSelections.size)
-        var selectedUhd = false
+        var selectedUhdFormat: Format? = null
         for (sel in trackSelections) {
             if (sel == null) continue
             val fmt = sel.selectedFormat ?: continue
-            if (isUhdVideo(sel.trackGroup.type, fmt.width, fmt.height)) selectedUhd = true
+            if (isUhdVideo(sel.trackGroup.type, fmt.width, fmt.height)) selectedUhdFormat = fmt
             val bps = when {
                 fmt.bitrate != Format.NO_VALUE && fmt.bitrate > 0 -> fmt.bitrate.toLong()
                 fmt.averageBitrate != Format.NO_VALUE && fmt.averageBitrate > 0 -> fmt.averageBitrate.toLong()
@@ -203,7 +215,7 @@ class DynamicAdaptiveLoadControl(
         synchronized(stateLock) {
             val state = playerStates.getOrPut(parameters.playerId) { PlayerLoadingState() }
             state.selectedBitrateBps = effectiveBps
-            state.selectedUhd = selectedUhd
+            state.uhdReserve.selectedFormat = selectedUhdFormat
             updateAllocatorTargetBufferSizeLocked()
         }
     }
@@ -241,7 +253,7 @@ class DynamicAdaptiveLoadControl(
         val totalTargetBytes = totalTargetBufferBytes(policy)
         val allocatedBytes = allocator.totalBytesAllocated.toLong()
         val targetBufferSizeReached = allocatedBytes >= totalTargetBytes
-        var minBufferUs = policy.loadingMinimumUs(state.selectedUhd)
+        var minBufferUs = policy.loadingMinimumUs(state.uhdReserve.selectedFormat != null)
         if (parameters.playbackSpeed > 1f) {
             val scaledMinUs = Util.getMediaDurationForPlayoutDuration(minBufferUs, parameters.playbackSpeed)
             minBufferUs = minOf(scaledMinUs, policy.maxBufferUs)
@@ -270,13 +282,14 @@ class DynamicAdaptiveLoadControl(
     override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean {
         val state = playerStates.computeIfAbsent(parameters.playerId) { PlayerLoadingState() }
         val policy = activePolicy
-        val uhd = state.selectedUhd
-        val timedRebuffer = parameters.rebuffering && uhd && policy.progressiveUhdStartUs > 0L
-        val waitedMs = if (timedRebuffer) {
-            state.rebufferWait.elapsedMs(
+        val uhd = state.uhdReserve.selectedFormat != null
+        val timedReserve = uhd && policy.progressiveUhdStartUs > 0L
+        val waitedMs = if (timedReserve) {
+            state.uhdReserve.elapsedMs(
                 SystemClock.elapsedRealtime(),
                 parameters.mediaPeriodId,
                 parameters.playbackPositionUs,
+                parameters.rebuffering,
                 parameters.lastRebufferRealtimeMs,
             )
         } else {
@@ -291,9 +304,9 @@ class DynamicAdaptiveLoadControl(
             ),
             targetLiveOffsetUs = parameters.targetLiveOffsetUs,
             allocatorFull = allocator.totalBytesAllocated.toLong() >= totalTargetBufferBytes(policy),
-            rebufferWaitMs = waitedMs,
+            reserveWaitMs = waitedMs,
         )
-        if (ready || !timedRebuffer) state.rebufferWait.reset()
+        if (ready || !timedReserve) state.uhdReserve.reset()
         return ready
     }
 

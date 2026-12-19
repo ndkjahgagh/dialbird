@@ -199,20 +199,13 @@ class Media3MultiViewRemediationTest {
     }
 
     @Test
-    fun shareOnlyLastTwoSmallClearAvcTilesInFullGridOnConstrainedMtk() {
-        fun share(grid: Boolean = true, low: Boolean = true, slot: Int = 3, secure: Boolean = false,
+    fun shareOnlySmallClearAvcTilesOnConstrainedMtk() {
+        fun share(grid: Boolean = true, low: Boolean = true, secure: Boolean = false,
                   mime: String = "video/avc", width: Int = 1280, height: Int = 720,
-                  name: String? = "c2.mtk.avc.decoder", count: Int = 4, fps: Float = -1f,
-                  level: Int? = android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel31) =
-            DialbirdRenderersFactory.shouldShareAvcLoad(
-                grid, low, slot, secure, mime, width, height, name, count, fps,
-            ) { level }
+                  name: String? = "c2.mtk.avc.decoder") =
+            MultiViewAvcBudget.eligible(grid, low, secure, mime, width, height, name)
         assertTrue(share())
         assertTrue(share(width = 720, height = 576))
-        for (slot in 0..1) assertFalse(share(slot = slot))
-        assertTrue(share(slot = 2))
-        assertFalse(share(slot = 2, count = 3))
-        assertFalse(share(slot = 2, secure = true))
         assertFalse(share(secure = true))
         assertFalse(share(grid = false))
         assertFalse(share(low = false))
@@ -244,11 +237,9 @@ class Media3MultiViewRemediationTest {
     }
 
     @Test
-    fun secondSoftwareDecoderStaysOffForHighRateAndUnclassified720p() {
+    fun neverPreferSoftwareForHighRateAndUnclassified720p() {
         fun allow(fps: Float, width: Int = 1280, height: Int = 720, level: Int? = null) =
-            DialbirdRenderersFactory.shouldShareAvcLoad(
-                true, true, 2, false, "video/avc", width, height, "c2.mtk.avc.decoder", 4, fps,
-            ) { level }
+            MultiViewAvcBudget.load(width, height, fps) { level } != MultiViewAvcBudget.Load.HEAVY
         val l31 = android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel31
         val l32 = android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel32
         assertTrue(allow(29.97f))

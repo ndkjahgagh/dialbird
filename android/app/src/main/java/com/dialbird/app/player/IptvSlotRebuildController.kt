@@ -78,6 +78,7 @@ internal fun IptvPlayerPool.ext_rebuildAndReplay(
     preferExtensionAudio: Boolean = slot.requestedPreferExtensionAudio,
     isMultiView: Boolean = slot.isMultiViewMode,
     resumePositionMs: Long = resolveHotplugOrRebuildResumePositionMs(slot),
+    automaticSoftwareRetry: Boolean = slot.automaticSoftwareRetry,
 ): Boolean {
     val savedReq = slot.lastPlaybackRequest ?: return false
     if (slot.released || poolReleased) return false
@@ -120,6 +121,7 @@ internal fun IptvPlayerPool.ext_rebuildAndReplay(
             config = updatedConfig,
             isLiveContent = isLive,
         )
+        rebuilt.automaticSoftwareRetry = automaticSoftwareRetry && updatedConfig.videoDecoderMode == VideoDecoderMode.SOFTWARE
         applyTrackSelectionSnapshot(rebuilt, savedTrackSnapshot)
         applyLiveSettings(slotIndex, updatedConfig, savedAspect)
         playStream(
@@ -212,6 +214,12 @@ internal fun IptvPlayerPool.ext_watchVideoOutput(slot: ManagedSlot) {
         isPoolReleased = { poolReleased },
         isSlotCurrent = { idx, s -> slots[idx] === s },
         isBackgroundAudioOnly = { isBackgroundAudioOnly },
+        onRestoreFrameRateCap = {
+            // Reapply the current layout rather than overriding the adaptive or thermal limit.
+            lastMultiViewLayoutParams?.let { snap ->
+                updateMultiViewTileVideoCaps(snap.layout, snap.focusedSlotIndex, snap.tileCount, snap.smartScalingEnabled)
+            }
+        },
         onVideoStall = { idx, channelId ->
             if (slots[idx]?.currentFormat == StreamFormat.HLS) {
                 slots[idx]?.hlsDiscontinuityStallSeen = true
@@ -250,9 +258,10 @@ internal fun IptvPlayerPool.ext_scheduleTileNoFirstFrameWatchdog(slot: ManagedSl
 internal fun IptvPlayerPool.ext_escalateMultiViewTileToSoftwareDecoder(slot: ManagedSlot): Boolean {
     if (!slot.isMultiViewMode || slot.requestedVideoDecoderMode == VideoDecoderMode.SOFTWARE) return false
     if (slots[slot.slotIndex] !== slot || slot.released || poolReleased) return false
-    return rebuildAndReplay(
+    return ext_rebuildAndReplay(
         slot = slot,
         updatedConfig = slot.lastEngineConfig.copy(videoDecoderMode = VideoDecoderMode.SOFTWARE),
+        automaticSoftwareRetry = true,
     )
 }
 
@@ -362,6 +371,7 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
             if (managed.hfrDropBurstDetector.recordDrops(nowMs, droppedFrames, fps)) {
                 managed.hfrDropBurstCount++
                 if (managed.isMultiViewMode) {
+                    managed.fpsCollapseDetector.onDropBurst()
                     // P0-09: Guard TrackSelector mutation idempotently (`maxVideoFrameRate > 30`)
                     // and NEVER invoke notifySlotUpdated() on drop bursts (avoiding 6s thermal IPC + Compose storm).
                     val curParams = managed.trackSelector.parameters
@@ -511,6 +521,7 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
             }
             if (reason == Player.DISCONTINUITY_REASON_SEEK) {
                 managed.audioTrackStallDetector.reset()
+                managed.fpsCollapseDetector.reset()
                 managed.videoOutputGuard.suspendObservation()
             }
         }

@@ -399,12 +399,13 @@ class IptvPlayerPool(
         @Volatile internal var isPrimaryOrFocusedMultiViewTile: Boolean = slotIndex == 0
         @Volatile internal var thermalForceDecimation: Boolean = false
         @Volatile internal var dropBurstForceDecimation: Boolean = false
+        @Volatile internal var automaticSoftwareRetry: Boolean = false
         internal val forceTemporalDecimation: Boolean
             get() = thermalForceDecimation || dropBurstForceDecimation
         @Volatile internal var hlsDiscontinuityStallSeen: Boolean = false
         @Volatile internal var lastAspectMode: VideoAspectMode = VideoAspectMode.FIT
         internal var transport: ViewerTransport? = null
-        internal var lastEngineConfig: PlayerEngineConfig = PlayerEngineConfig()
+        @Volatile internal var lastEngineConfig: PlayerEngineConfig = PlayerEngineConfig()
         internal var lastEnableMediaSession: Boolean = false
         internal var lastPlaybackRequest: ResolvedPlaybackRequest? = null
         internal var lastForcedFormat: StreamFormat = StreamFormat.AUTO
@@ -450,6 +451,7 @@ class IptvPlayerPool(
     }
 
     internal val slots = ConcurrentHashMap<Int, ManagedSlot>()
+    private val multiViewAvcBudget = MultiViewAvcBudget()
     internal var focusedAudioSlot = 0
     internal val _slot0NativeCues = MutableStateFlow<List<Cue>>(emptyList())
     val slot0NativeCues: StateFlow<List<Cue>> = _slot0NativeCues.asStateFlow()
@@ -1013,6 +1015,12 @@ class IptvPlayerPool(
         bitstreamForceFailed = bitstreamForceFailed,
         bluetoothAudioActive = bluetoothAudioActive,
         isConstrainedSoc = isConstrainedMultiViewSoc(context),
+        avcBudget = multiViewAvcBudget,
+        automaticSoftwareRetry = { slots[slotIndex]?.automaticSoftwareRetry == true },
+        tileCountProvider = {
+            // The renderer survives layout changes. Read the latest in-place slot config.
+            slots[slotIndex]?.lastEngineConfig?.multiViewTileCount ?: config.multiViewTileCount
+        },
         syncOffsetRef = syncOffsetRef,
         captionOffsetUsRef = captionOffsetUs,
         broadcastLoudnessModeProvider = { broadcastLoudnessModeRef.get() },
@@ -1489,6 +1497,8 @@ class IptvPlayerPool(
         )
         slots[slotIndex]?.let { existing ->
             if (existing.configSignature == structuralSignature) {
+                // Watchdog rebuilds reapply their retry marker before preparing the item.
+                existing.automaticSoftwareRetry = false
                 existing.audioPipelineSignature = audioPipelineSignature
                 existing.loadControl.updatePolicy(bufferPolicy)
                 existing.liveSpeedControl.updateProfile(config.liveBufferProfile)

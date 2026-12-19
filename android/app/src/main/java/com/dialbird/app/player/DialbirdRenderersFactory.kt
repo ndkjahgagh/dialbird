@@ -168,6 +168,9 @@ internal object DialbirdRenderersFactory {
         bitstreamForceFailed: Boolean,
         bluetoothAudioActive: Boolean,
         isConstrainedSoc: Boolean,
+        avcBudget: MultiViewAvcBudget,
+        automaticSoftwareRetry: () -> Boolean,
+        tileCountProvider: () -> Int,
         syncOffsetRef: AtomicLong,
         captionOffsetUsRef: AtomicLong,
         broadcastLoudnessModeProvider: () -> BroadcastLoudnessMode,
@@ -237,6 +240,13 @@ internal object DialbirdRenderersFactory {
                     private val secondaryDecimator = SecondaryTileFrameDecimator()
                     private val outputCadence = MultiViewOutputCadence()
                     private var previousOutputFormat: Format? = null
+                    private val decoderOwner = Any()
+                    private val manageDecoders = isMultiView && isConstrainedSoc
+
+                    private fun avcLoad(format: Format) =
+                        MultiViewAvcBudget.load(format.width, format.height, format.frameRate) {
+                            MediaCodecUtil.getCodecProfileAndLevel(format)?.second
+                        }
 
                     // Media3 checks format support separately from decoder initialization.
                     // An adaptive group must skip the UHD variant during track selection too.
@@ -255,22 +265,41 @@ internal object DialbirdRenderersFactory {
                         // Reject only the unsafe rendition before codec creation. Media3 can
                         // still choose an HD track from the same adaptive group.
                         if (isUnsafeGridFormat(isMultiView, format)) return mutableListOf()
-                        val baseInfos = super.getDecoderInfos(mediaCodecSelector, format, requiresSecureDecoder)
-                        // This MediaTek family advertises more AVC instances than it can sustain.
-                        // Reserve the second software decoder for lower-rate streams. Two
-                        // simultaneous 720p60 software decodes starve the lower row on this SoC.
-                        if (shouldShareAvcLoad(
-                                isMultiView, isConstrainedSoc, slotIndex, requiresSecureDecoder,
-                                format.sampleMimeType, format.width, format.height, baseInfos.firstOrNull()?.name,
-                                config.multiViewTileCount, format.frameRate,
-                            ) {
-                                MediaCodecUtil.getCodecProfileAndLevel(format)?.second
+                        var baseInfos = super.getDecoderInfos(mediaCodecSelector, format, requiresSecureDecoder)
+                        // Watchdog rebuilds also use the software-preferring selector. Only an
+                        // explicit user preference may bypass the shared automatic CPU budget.
+                        if (manageDecoders && config.videoDecoderMode == VideoDecoderMode.SOFTWARE &&
+                            automaticSoftwareRetry() && !requiresSecureDecoder &&
+                            baseInfos.any { IptvPlayerPool.isSoftwareCodec(it.name, it.softwareOnly) }
+                        ) {
+                            val load = if (format.sampleMimeType == MimeTypes.VIDEO_H264) avcLoad(format)
+                                else MultiViewAvcBudget.Load.HEAVY
+                            val order = avcBudget.select(
+                                decoderOwner, tileCountProvider(), isPrimaryOrFocusedTileProvider(), load, retry = true,
+                            )
+                            if (order == MultiViewAvcBudget.Order.HARDWARE) {
+                                baseInfos = baseInfos.filterNot { IptvPlayerPool.isSoftwareCodec(it.name, it.softwareOnly) }
+                                    .toMutableList()
                             }
+                        }
+                        if (config.videoDecoderMode != VideoDecoderMode.SOFTWARE &&
+                            MultiViewAvcBudget.eligible(
+                                isMultiView, isConstrainedSoc, requiresSecureDecoder, format.sampleMimeType,
+                                format.width, format.height, baseInfos.firstOrNull()?.name,
+                            )
                         ) {
                             val androidAvc = MediaCodecSelector.DEFAULT
                                 .getDecoderInfos(MimeTypes.VIDEO_H264, false, false)
                                 .firstOrNull { it.name == "c2.android.avc.decoder" && it.isFormatSupported(context, format) }
-                            if (androidAvc != null) return (listOf(androidAvc) + baseInfos).toMutableList()
+                            if (androidAvc != null) {
+                                return when (avcBudget.select(
+                                    decoderOwner, tileCountProvider(), isPrimaryOrFocusedTileProvider(), avcLoad(format),
+                                )) {
+                                    MultiViewAvcBudget.Order.HARDWARE -> baseInfos
+                                    MultiViewAvcBudget.Order.SOFTWARE_FIRST -> (listOf(androidAvc) + baseInfos).toMutableList()
+                                    MultiViewAvcBudget.Order.HARDWARE_FIRST -> (baseInfos + androidAvc).toMutableList()
+                                }
+                            }
                         }
                         if (supportsDvDisplay || !format.sampleMimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true)) {
                             return baseInfos
@@ -286,6 +315,37 @@ internal object DialbirdRenderersFactory {
                                 mediaCodecSelector.getDecoderInfos(MimeTypes.VIDEO_H264, requiresSecureDecoder, false)
                             },
                         ).toMutableList()
+                    }
+
+                    override fun onCodecInitialized(
+                        name: String,
+                        configuration: MediaCodecAdapter.Configuration,
+                        initializedTimestampMs: Long,
+                        initializationDurationMs: Long,
+                    ) {
+                        super.onCodecInitialized(name, configuration, initializedTimestampMs, initializationDurationMs)
+                        if (manageDecoders) {
+                            val software = IptvPlayerPool.isSoftwareCodec(name, configuration.codecInfo.softwareOnly)
+                            // Reconcile fallback and explicitly selected codecs, including non-AVC CPU load.
+                            val load = when {
+                                !software -> null
+                                name == "c2.android.avc.decoder" -> avcLoad(configuration.format)
+                                else -> MultiViewAvcBudget.Load.HEAVY
+                            }
+                            avcBudget.initialized(decoderOwner, load)
+                        }
+                    }
+
+                    override fun onCodecReleased(name: String) {
+                        if (manageDecoders) avcBudget.release(decoderOwner)
+                        super.onCodecReleased(name)
+                    }
+
+                    override fun onDisabled() {
+                        super.onDisabled()
+                        // An abandoned initialization has no codec-release callback. Media3 may
+                        // also retain a warm codec, in which case its reservation must survive.
+                        if (manageDecoders && codec == null) avcBudget.release(decoderOwner)
                     }
 
                     override fun getCodecMaxValues(
@@ -336,6 +396,15 @@ internal object DialbirdRenderersFactory {
                         newFormat: Format,
                         allowMediaFormatReplacement: Boolean,
                     ): DecoderReuseEvaluation {
+                        // Re-evaluate an adaptive upgrade before a small CPU tile becomes a second HD decode.
+                        if (manageDecoders && (config.videoDecoderMode != VideoDecoderMode.SOFTWARE || automaticSoftwareRetry()) &&
+                            codecInfo.name == "c2.android.avc.decoder" && avcLoad(newFormat) > avcLoad(oldFormat)
+                        ) {
+                            return DecoderReuseEvaluation(
+                                codecInfo.name, oldFormat, newFormat, DecoderReuseEvaluation.REUSE_RESULT_NO,
+                                DecoderReuseEvaluation.DISCARD_REASON_APP_OVERRIDE,
+                            )
+                        }
                         val overrideEval = HdrBitstreamRewriters.evaluateCodecReuseOverride(
                             codecName = codecInfo.name,
                             oldFormat = oldFormat,
@@ -440,6 +509,8 @@ internal object DialbirdRenderersFactory {
                     }
 
                     override fun onReset() {
+                        // Also covers a codec whose initialization failed before onCodecInitialized.
+                        if (manageDecoders) avcBudget.release(decoderOwner)
                         resetOutputCadence()
                         super.onReset()
                     }
@@ -617,33 +688,6 @@ internal object DialbirdRenderersFactory {
     ): Boolean = grid && device.equals("G17", ignoreCase = true) &&
         manufacturer.equals("TCL", ignoreCase = true) && format.sampleMimeType == MimeTypes.VIDEO_H265 &&
         (format.width >= 3840 || format.height >= 2160)
-
-    internal fun shouldShareAvcLoad(
-        grid: Boolean,
-        constrained: Boolean,
-        slot: Int,
-        secure: Boolean,
-        mime: String?,
-        width: Int,
-        height: Int,
-        firstDecoder: String?,
-        tileCount: Int,
-        frameRate: Float,
-        avcLevel: () -> Int?,
-    ): Boolean {
-        if (!grid || !constrained || secure || firstDecoder != "c2.mtk.avc.decoder" ||
-            mime != MimeTypes.VIDEO_H264 || width !in 1..1280 || height !in 1..720
-        ) return false
-        if (slot == 3) return true
-        if (slot != 2 || tileCount != 4) return false
-        if (frameRate > 0f) return frameRate <= 30f
-        if (width <= 960 && height <= 540) return true
-        // At 1280x720, AVC Level 3.1 fits 30 pictures/s. Do not assume an unknown
-        // 720p feed is safe for a second software decoder based on dimensions alone.
-        if (width != 1280 || height != 720) return false
-        val level = avcLevel() ?: return false
-        return level in 1..MediaCodecInfo.CodecProfileLevel.AVCLevel31
-    }
 
     // Goldfish's emulated AVC codec can stall all four tiles after the first frames.
     // Avoid a watchdog restart when Android's AVC codec is already available. Never

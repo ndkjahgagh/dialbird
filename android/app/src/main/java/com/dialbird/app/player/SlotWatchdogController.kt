@@ -11,6 +11,7 @@ import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.ExoPlaybackException
 import com.dialbird.app.R
 import com.dialbird.app.i18n.AppLocaleContext
@@ -165,9 +166,8 @@ internal class TileLivenessTracker {
 }
 
 /**
- * `PL-P1-00a` & `PL-P2-3`: Measures actual presented FPS from `renderedOutputBufferCount` delta
- * over a rolling window and flags sustained rendered-FPS collapse (e.g., MT9689 5.2 fps collapse
- * on a 59.94 fps broadcast stream where `renderedOutputBufferCount` still increments slowly).
+ * Measure disjoint intervals so a single burst of dropped frames cannot count as repeated
+ * evidence. A stopped renderer belongs to VideoOutputGuard, not the low-cadence fallback.
  */
 internal class SustainedFpsCollapseDetector(
     private val minWindowMs: Long = 8_000L,
@@ -176,18 +176,30 @@ internal class SustainedFpsCollapseDetector(
     private val minNominalFraction: Float = 0.30f,
 ) {
     data class Measurement(
-        val measuredFps: Float,
-        val isDegradedCollapse: Boolean,
+        val measuredFps: Float = 0f,
+        val isDegradedCollapse: Boolean = false,
+        val isRecovered: Boolean = false,
+        val canRetryFullRate: Boolean = false,
     )
 
     private var windowStartElapsedMs: Long = Long.MIN_VALUE
     private var windowStartRendered: Long = -1L
-    private var degradedSinceElapsedMs: Long = Long.MIN_VALUE
+    private var windowStartDropped: Long = -1L
+    private var lastRendered = -1L
+    private var lastDropped = -1L
+    private var degradedMs = 0L
+    private var healthyMs = 0L
+    private var stableMs = 0L
+
+    fun onDropBurst() {
+        healthyMs = 0L
+        stableMs = 0L
+    }
 
     fun reset() {
         windowStartElapsedMs = Long.MIN_VALUE
-        windowStartRendered = -1L
-        degradedSinceElapsedMs = Long.MIN_VALUE
+        degradedMs = 0L
+        onDropBurst()
     }
 
     fun sample(
@@ -195,45 +207,49 @@ internal class SustainedFpsCollapseDetector(
         renderedCount: Long?,
         declaredFps: Float,
         eligible: Boolean,
+        droppedCount: Long = 0L,
     ): Measurement {
-        if (!eligible || renderedCount == null || renderedCount < 0L) {
+        if (!eligible || renderedCount == null || renderedCount < 0L || droppedCount < 0L) {
             reset()
-            return Measurement(measuredFps = 0f, isDegradedCollapse = false)
+            return Measurement()
         }
-        if (windowStartElapsedMs == Long.MIN_VALUE || renderedCount < windowStartRendered) {
+        val restarted = renderedCount < lastRendered || droppedCount < lastDropped
+        lastRendered = renderedCount
+        lastDropped = droppedCount
+        if (restarted || windowStartElapsedMs == Long.MIN_VALUE || nowElapsedMs < windowStartElapsedMs) {
+            reset()
             windowStartElapsedMs = nowElapsedMs
             windowStartRendered = renderedCount
-            degradedSinceElapsedMs = Long.MIN_VALUE
-            return Measurement(measuredFps = 0f, isDegradedCollapse = false)
+            windowStartDropped = droppedCount
+            return Measurement()
         }
         val elapsedMs = nowElapsedMs - windowStartElapsedMs
-        if (elapsedMs < 1_500L) {
-            return Measurement(measuredFps = 0f, isDegradedCollapse = false)
-        }
-        val deltaFrames = (renderedCount - windowStartRendered).coerceAtLeast(0L)
-        val measuredFps = (deltaFrames.toFloat() * 1_000f) / elapsedMs.toFloat()
-        if (elapsedMs >= minWindowMs) {
-            // Slide window anchor forward smoothly on long steady playback.
-            windowStartElapsedMs = nowElapsedMs
-            windowStartRendered = renderedCount
-        }
-        val nominalFloor = if (declaredFps >= minNominalFps) {
-            minOf(minAbsoluteFps, declaredFps * minNominalFraction)
-        } else {
-            0f
-        }
-        val currentlyCollapsed = nominalFloor > 0f && measuredFps < nominalFloor
-        if (!currentlyCollapsed) {
-            degradedSinceElapsedMs = Long.MIN_VALUE
-            return Measurement(measuredFps = measuredFps, isDegradedCollapse = false)
-        }
-        if (degradedSinceElapsedMs == Long.MIN_VALUE) {
-            degradedSinceElapsedMs = nowElapsedMs - elapsedMs
-        }
-        val sustainedMs = nowElapsedMs - degradedSinceElapsedMs
+        if (elapsedMs < 1_500L) return Measurement()
+        val measuredFps = (renderedCount - windowStartRendered) * 1_000f / elapsedMs
+        val droppedFps = (droppedCount - windowStartDropped) * 1_000f / elapsedMs
+        windowStartElapsedMs = nowElapsedMs
+        windowStartRendered = renderedCount
+        windowStartDropped = droppedCount
+
+        // TS often omits frameRate. After heavy loss the presentation estimator observes only
+        // the surviving frames. Count decoder drops independently, excluding intentional skips.
+        val nominal = declaredFps.takeIf { it >= minNominalFps } ?: 0f
+        val observed = if (droppedFps >= minAbsoluteFps) measuredFps + droppedFps else 0f
+        val floor = minOf(minAbsoluteFps, maxOf(nominal, observed) * minNominalFraction)
+        val collapsed = measuredFps > 0f && measuredFps < floor
+        val healthy = measuredFps >= 15f && droppedFps <= measuredFps * minNominalFraction
+        // A delayed main-thread tick alone must not arm or clear the mitigation.
+        val evidenceMs = minOf(elapsedMs, minWindowMs / 2L)
+        degradedMs = if (collapsed) degradedMs + evidenceMs else 0L
+        healthyMs = if (healthy) healthyMs + evidenceMs else 0L
+        // A forced HFR cap can mask a continuing overload. Give that protection a
+        // longer cooldown and only lift it after three windows of near-lossless output.
+        stableMs = if (healthy && droppedFps <= measuredFps * 0.02f) stableMs + evidenceMs else 0L
         return Measurement(
             measuredFps = measuredFps,
-            isDegradedCollapse = sustainedMs >= minWindowMs,
+            isDegradedCollapse = degradedMs >= minWindowMs,
+            isRecovered = healthyMs >= minWindowMs,
+            canRetryFullRate = stableMs >= 3 * minWindowMs,
         )
     }
 }
@@ -459,6 +475,7 @@ internal object SlotWatchdogController {
         isSlotCurrent: (Int, IptvPlayerPool.ManagedSlot) -> Boolean,
         isBackgroundAudioOnly: () -> Boolean,
         onVideoStall: (Int, String) -> Unit,
+        onRestoreFrameRateCap: () -> Unit,
         onEscalateTileToSoftwareDecoder: (IptvPlayerPool.ManagedSlot) -> Boolean = { false },
         onStopStreamPreserveItems: (IptvPlayerPool.ManagedSlot) -> Unit,
         onStreamUnavailable: (Int, PlaybackErrorCode, String) -> Unit,
@@ -471,6 +488,8 @@ internal object SlotWatchdogController {
         val player = slot.player
         val index = slot.slotIndex
         val tick = object : Runnable {
+            private var previousCounters: DecoderCounters? = null
+
             override fun run() {
                 if (isPoolReleased() || !isSlotCurrent(index, slot) || slot.released || slot.prepGen != gen ||
                     slot.frameWatchdog !== this
@@ -485,10 +504,11 @@ internal object SlotWatchdogController {
                     slot.pendingSeekRunnable == null && slot.scrubbingOffRunnable == null &&
                     player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) &&
                     (slot.lastPlaybackRequest?.quota == null || StreamCapacity.device.owns(slot))
-                val rendered = if (!eligible) null else player.videoDecoderCounters?.let {
-                    it.ensureUpdated()
-                    it.renderedOutputBufferCount.toLong()
-                }
+                val counters = if (eligible) player.videoDecoderCounters else null
+                if (counters !== previousCounters) slot.fpsCollapseDetector.reset()
+                previousCounters = counters
+                counters?.ensureUpdated()
+                val rendered = counters?.renderedOutputBufferCount?.toLong()
                 val nowMs = SystemClock.elapsedRealtime()
                 val declaredFps = slot.videoFpsFloat.takeIf { it > 0f }
                     ?: player.videoFormat?.frameRate?.takeIf { it > 0f }
@@ -497,7 +517,8 @@ internal object SlotWatchdogController {
                     nowElapsedMs = nowMs,
                     renderedCount = rendered,
                     declaredFps = declaredFps,
-                    eligible = eligible,
+                    eligible = eligible && slot.firstFrameRendered,
+                    droppedCount = if (slot.isMultiViewMode) counters?.droppedBufferCount?.toLong() ?: 0L else 0L,
                 )
                 if (fpsMeasurement.measuredFps > 0f) {
                     slot.measuredPresentedFpsFloat = fpsMeasurement.measuredFps
@@ -513,8 +534,22 @@ internal object SlotWatchdogController {
                             "DEGRADED_COMPOSITION/VDEC_STARVED on slot=$index: presented=${fpsMeasurement.measuredFps}fps vs declared=${declaredFps}fps",
                         )
                     }
-                } else if (!fpsMeasurement.isDegradedCollapse && fpsMeasurement.measuredFps >= 15f) {
+                } else if (fpsMeasurement.isRecovered) {
                     slot.degradedCompositionDetected = false
+                    if (slot.isMultiViewMode) {
+                        val liftCap = fpsMeasurement.canRetryFullRate && slot.hfrDropBurstCount > 0
+                        if (liftCap) {
+                            slot.hfrDropBurstCount = 0
+                            slot.hfrDropBurstDetector.reset()
+                        }
+                        slot.dropBurstForceDecimation = multiViewDropDecimation(
+                            isPrimary = slot.isPrimaryOrFocusedMultiViewTile,
+                            tileCount = slot.lastEngineConfig.multiViewTileCount,
+                            dropBursts = slot.hfrDropBurstCount,
+                            degradedComposition = false,
+                        )
+                        if (liftCap) onRestoreFrameRateCap()
+                    }
                 }
 
                 // PL-P1-00a: For TextureView tiles, require BOTH renderedOutputBufferCount AND
@@ -555,6 +590,7 @@ internal object SlotWatchdogController {
                             isSlotCurrent = isSlotCurrent,
                             isBackgroundAudioOnly = isBackgroundAudioOnly,
                             onVideoStall = onVideoStall,
+                            onRestoreFrameRateCap = onRestoreFrameRateCap,
                             onEscalateTileToSoftwareDecoder = onEscalateTileToSoftwareDecoder,
                             onStopStreamPreserveItems = onStopStreamPreserveItems,
                             onStreamUnavailable = onStreamUnavailable,
