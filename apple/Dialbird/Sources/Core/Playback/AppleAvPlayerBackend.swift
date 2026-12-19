@@ -760,7 +760,7 @@ extension ApplePlayerSlotHandle {
         stateLock.unlock()
         if alreadyApplied { return }
 
-        let switchDelayMs = max(0, Int(cfg.engineConfig.afrSwitchDelayMs))
+        let switchDelayMs = max(0, Int(engine?.afrSwitchDelayMsProvider?() ?? 0))
         let expectedGen = currentOpenGeneration()
         Self.runOnMainAsync { [weak self] in
             guard let self, self.isCurrentGeneration(expectedGen) else { return }

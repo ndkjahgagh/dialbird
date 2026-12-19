@@ -102,6 +102,7 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
     var plexActiveBaseUrlProvider: (() -> String)?
     var nowPlayingTitleProvider: ((Int32) -> (title: String, subtitle: String)?)?
     var afrScopeProvider: (() -> AfrScope)?
+    var afrSwitchDelayMsProvider: (() -> Int32)?
 
     var audioInterruptionObserver: NSObjectProtocol?
     var audioRouteChangeObserver: NSObjectProtocol?

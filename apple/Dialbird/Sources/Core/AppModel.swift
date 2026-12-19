@@ -266,6 +266,9 @@ final class AppModel {
         engine.afrScopeProvider = { [weak weakContainerRef] in
             weakContainerRef?.uiState.value.afrScope ?? .all
         }
+        engine.afrSwitchDelayMsProvider = { [weak weakContainerRef] in
+            weakContainerRef?.uiState.value.afrSwitchDelayMs ?? 0
+        }
         downloadManager.setMaxOfflineStorageBytesProvider { [weak weakContainerRef] in
             weakContainerRef?.maxOfflineStorageBytes ?? 0
         }
