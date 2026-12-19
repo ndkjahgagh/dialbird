@@ -80,7 +80,7 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
         XCTAssertNil(AppleCryptoBridge.shared.open(keyBytes: keyBytes, iv: badIv16, ciphertextWithTag: sealed))
 
         // Verify KMP StreamFieldCipher fails closed when sealed payload is tampered.
-        let keyB64 = StreamFieldCipher.Companion.shared.newKey()
+        let keyB64 = Data(kotlinByteArray: AppleCryptoBridge.shared.randomBytes(count: 32)).base64EncodedString()
         let cipher = StreamFieldCipher(encodedKey: keyB64)
         let sealedStr = cipher.seal(value: "https://stream.example.com/live/1.ts", aad: KotlinByteArray(size: 0))
         XCTAssertTrue(sealedStr.hasPrefix(StreamFieldCipher.Companion.shared.PREFIX))
@@ -548,7 +548,7 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
         XCTAssertNil(AppleCryptoBridge.shared.openWithAad(keyBytes: keyBytes, iv: badIv16, ciphertextWithTag: sealedWithAad, aad: aad))
 
         // Verify KMP StreamFieldCipher v2 AAD envelopes interoperate end-to-end with registered AppleCryptoBridge.
-        let keyB64 = StreamFieldCipher.Companion.shared.newKey()
+        let keyB64 = Data(kotlinByteArray: AppleCryptoBridge.shared.randomBytes(count: 32)).base64EncodedString()
         let cipher = StreamFieldCipher(encodedKey: keyB64)
         let v2Sealed = cipher.seal(value: "https://provider.example/secret.m3u8", aad: aad)
         XCTAssertTrue(v2Sealed.hasPrefix(StreamFieldCipher.Companion.shared.PREFIX_V2))
